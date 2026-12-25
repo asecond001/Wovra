@@ -1,14 +1,14 @@
 #!/bin/sh
-# Runs cargo from PATH, or from the project-local toolchain link in .tools/rust
-# (git-ignored; point it at any Rust toolchain directory that contains bin/cargo).
+# Runs cargo using Wovra's project-local Rust toolchain in .tools/ when present,
+# falling back to PATH. Never depends on external project directories.
 root=$(cd "$(dirname "$0")/.." && pwd)
-if ! command -v cargo >/dev/null 2>&1; then
-  if [ ! -x "$root/.tools/rust/bin/cargo" ]; then
-    echo "cargo not found: install Rust 1.91+ or link a toolchain at .tools/rust" >&2
-    exit 127
-  fi
-  PATH="$root/.tools/rust/bin:$PATH"
-  CARGO_HOME="${CARGO_HOME:-$root/.tools/cargo}"
-  export PATH CARGO_HOME
+if [ -x "$root/.tools/cargo/bin/cargo" ]; then
+  RUSTUP_HOME="$root/.tools/rustup"
+  CARGO_HOME="$root/.tools/cargo"
+  PATH="$root/.tools/cargo/bin:$PATH"
+  export RUSTUP_HOME CARGO_HOME PATH
+elif ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo not found: install Rust 1.91+ into .tools/ or PATH" >&2
+  exit 127
 fi
 exec cargo "$@"

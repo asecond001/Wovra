@@ -1,0 +1,11 @@
+#!/bin/sh
+# Runs npm using Wovra's project-local Node.js toolchain in .tools/node when present.
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [ -x "$root/.tools/node/bin/npm" ]; then
+  PATH="$root/.tools/node/bin:$PATH"
+  export PATH
+elif ! command -v npm >/dev/null 2>&1; then
+  echo "npm not found: install Node.js into .tools/node or PATH" >&2
+  exit 127
+fi
+exec npm "$@"
