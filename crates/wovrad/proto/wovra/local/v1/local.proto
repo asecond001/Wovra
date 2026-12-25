@@ -1,0 +1,298 @@
+syntax = "proto3";
+
+// Local IPC protocol between desktop UI (Electron main process) and wovrad.
+// Evolves independently from the multi-device wire protocol (wovra.v1).
+// Transport: owner-only Unix domain socket with varint length-prefixed frames.
+package wovra.local.v1;
+
+message LocalRequest {
+  uint64 request_id = 1;
+  oneof body {
+    PingRequest ping = 2;
+    OpenRequest open = 3;
+    PageRequest page = 4;
+    BubblesRequest bubbles = 5;
+    DraftRequest draft = 6;
+    SaveDraftRequest save_draft = 7;
+    SendRequest send = 8;
+    FollowUpRequest follow_up = 9;
+    CancelRequest cancel = 10;
+    ConnectedRequest connected = 11;
+    ReceiveRequest receive = 12;
+    OutgoingRequest outgoing = 13;
+    SetViewportRequest set_viewport = 14;
+    ScrubRequest scrub = 15;
+    StatsRequest stats = 16;
+  }
+}
+
+message LocalResponse {
+  uint64 request_id = 1;
+  oneof body {
+    ErrorResponse error = 2;
+    PingResponse ping = 3;
+    OkResponse ok = 4;
+    PageResponse page = 5;
+    BubblesResponse bubbles = 6;
+    DraftResponse draft = 7;
+    BubbleResponse bubble = 8;
+    CancelResponse cancel = 9;
+    FrameResponse frame = 10;
+    NextResponse next = 11;
+    FramesResponse frames = 12;
+    ScrubResponse scrub = 13;
+    StatsResponse stats = 14;
+  }
+}
+
+enum LocalErrorCode {
+  LOCAL_ERROR_UNSPECIFIED = 0;
+  CORRUPT = 1;
+  NEWER_VERSION = 2;
+  LOCKED = 3;
+  ONLINE_ONLY = 4;
+  ID_REUSED = 5;
+  INVALID = 6;
+  STORAGE = 7;
+  CLOSED = 8;
+}
+
+message ErrorResponse {
+  LocalErrorCode code = 1;
+  string message = 2;
+  uint64 found_version = 3;
+  uint64 supported_version = 4;
+}
+
+message OkResponse {}
+
+message PingRequest {}
+
+message PingResponse {
+  uint32 pid = 1;
+  string workspace = 2;
+  string db_path = 3;
+  string socket_path = 4;
+}
+
+message OpenRequest {
+  string path = 1;
+  string workspace = 2;
+}
+
+message PageRequest {
+  string session = 1;
+  bool has_before = 2;
+  uint64 before_ord = 3;
+  uint32 limit = 4;
+}
+
+enum BlockAuthor {
+  BLOCK_AUTHOR_UNSPECIFIED = 0;
+  BLOCK_AUTHOR_USER = 1;
+  BLOCK_AUTHOR_AGENT = 2;
+}
+
+message Block {
+  string session = 1;
+  string block_id = 2;
+  uint64 ord = 3;
+  uint64 rev = 4;
+  string text = 5;
+  bool sealed = 6;
+  bool deleted = 7;
+  BlockAuthor author = 8;
+}
+
+message OrdRange {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
+message PageResponse {
+  repeated Block blocks = 1;
+  repeated OrdRange gaps = 2;
+  bool locked = 3;
+  bool has_more = 4;
+}
+
+message BubblesRequest {
+  string session = 1;
+}
+
+enum BubbleState {
+  BUBBLE_STATE_UNSPECIFIED = 0;
+  BUBBLE_STATE_SAVED = 1;
+  BUBBLE_STATE_SENT = 2;
+  BUBBLE_STATE_ACCEPTED = 3;
+  BUBBLE_STATE_REJECTED = 4;
+  BUBBLE_STATE_WITHDRAWN = 5;
+  BUBBLE_STATE_NEEDS_REVIEW = 6;
+}
+
+message PendingBubble {
+  string command_id = 1;
+  uint64 order = 2;
+  string session = 3;
+  string task = 4;
+  string text = 5;
+  BubbleState state = 6;
+  string depends_on = 7;
+  uint64 task_rev = 8;
+  string block_id = 9;
+  bool has_error = 10;
+  int32 error_code = 11;
+  string error_message = 12;
+}
+
+message BubblesResponse {
+  repeated PendingBubble bubbles = 1;
+}
+
+message DraftRequest {
+  string session = 1;
+}
+
+message DraftResponse {
+  bool has_draft = 1;
+  string text = 2;
+}
+
+message SaveDraftRequest {
+  string session = 1;
+  bool has_text = 2;
+  string text = 3;
+}
+
+message SendRequest {
+  string command_id = 1;
+  string session = 2;
+  string task = 3;
+  string text = 4;
+  uint64 budget_units = 5;
+  string pinned_runner = 6;
+  bool retry_safe = 7;
+}
+
+message FollowUpRequest {
+  string command_id = 1;
+  string session = 2;
+  string task = 3;
+  bool has_expected_rev = 4;
+  uint64 expected_rev = 5;
+  string text = 6;
+}
+
+message BubbleResponse {
+  PendingBubble bubble = 1;
+}
+
+message CancelRequest {
+  string submit_command_id = 1;
+  string cancel_command_id = 2;
+}
+
+enum CancelOutcome {
+  CANCEL_OUTCOME_UNSPECIFIED = 0;
+  CANCEL_OUTCOME_WITHDRAWN = 1;
+  CANCEL_OUTCOME_QUEUED = 2;
+  CANCEL_OUTCOME_NOT_FOUND = 3;
+}
+
+message CancelResponse {
+  CancelOutcome outcome = 1;
+}
+
+message ConnectedRequest {}
+
+message FrameResponse {
+  bytes frame = 1;
+}
+
+message ReceiveRequest {
+  bytes frame = 1;
+  bool has_viewport_first_ord = 2;
+  uint64 viewport_first_ord = 3;
+}
+
+enum BlockChangeKind {
+  BLOCK_CHANGE_KIND_UNSPECIFIED = 0;
+  BLOCK_CHANGE_KIND_INSERTED = 1;
+  BLOCK_CHANGE_KIND_UPDATED = 2;
+  BLOCK_CHANGE_KIND_DELETED = 3;
+  BLOCK_CHANGE_KIND_EVICTED = 4;
+}
+
+message BlockChange {
+  string block_id = 1;
+  uint64 ord = 2;
+  uint64 rev = 3;
+  BlockChangeKind kind = 4;
+  uint64 insert_index = 5;
+  bool before_viewport = 6;
+}
+
+enum NextKind {
+  NEXT_KIND_UNSPECIFIED = 0;
+  NEXT_KIND_IDLE = 1;
+  NEXT_KIND_CHANGED = 2;
+  NEXT_KIND_BEHIND = 3;
+  NEXT_KIND_INTENT = 4;
+  NEXT_KIND_LOCKED = 5;
+  NEXT_KIND_DEVICE_REVOKED = 6;
+  NEXT_KIND_OUTDATED_HOME = 7;
+}
+
+message NextResponse {
+  NextKind kind = 1;
+  string feed = 2;
+  string session = 3;
+  bool full_reload = 4;
+  bool items_changed = 5;
+  repeated BlockChange changes = 6;
+  bool any_before_viewport = 7;
+  string command_id = 8;
+}
+
+message OutgoingRequest {
+  string active_session = 1;
+  repeated string feeds = 2;
+  uint32 tail = 3;
+  uint32 page_size = 4;
+  uint32 max_commands = 5;
+}
+
+message FramesResponse {
+  repeated bytes frames = 1;
+}
+
+message SetViewportRequest {
+  string session = 1;
+  bool has_first_visible_ord = 2;
+  uint64 first_visible_ord = 3;
+}
+
+message ScrubRequest {}
+
+message ScrubResponse {
+  bool clean = 1;
+}
+
+message StatsRequest {
+  string session = 1;
+}
+
+message StatsResponse {
+  uint64 present_blocks = 1;
+  uint64 max_ord = 2;
+  uint64 gap_count = 3;
+  uint64 pending_bubbles = 4;
+  bool has_draft = 5;
+  bool locked = 6;
+  bool ready = 7;
+  uint64 generation = 8;
+  uint64 seq = 9;
+  uint64 db_bytes = 10;
+  uint64 wal_bytes = 11;
+  uint64 shm_bytes = 12;
+}
