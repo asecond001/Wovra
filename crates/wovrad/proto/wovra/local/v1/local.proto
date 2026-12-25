@@ -23,6 +23,7 @@ message LocalRequest {
     SetViewportRequest set_viewport = 14;
     ScrubRequest scrub = 15;
     StatsRequest stats = 16;
+    M1CallRequest m1_call = 17;
   }
 }
 
@@ -42,6 +43,7 @@ message LocalResponse {
     FramesResponse frames = 12;
     ScrubResponse scrub = 13;
     StatsResponse stats = 14;
+    M1CallResponse m1_call = 15;
   }
 }
 
@@ -295,4 +297,13 @@ message StatsResponse {
   uint64 db_bytes = 10;
   uint64 wal_bytes = 11;
   uint64 shm_bytes = 12;
+}
+
+message M1CallRequest {
+  string method = 1;
+  string params_json = 2;
+}
+
+message M1CallResponse {
+  string result_json = 1;
 }

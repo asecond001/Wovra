@@ -64,7 +64,8 @@
     - **Delivery / Build UUID**：`b1e7d267-6811-4de9-96fe-784764dd705d`
     - **处理状态**：`processingState = VALID`
     - **出口合规**：`usesNonExemptEncryption = false`（已由 `Info.plist` 自动通过，不卡合规审核）
-    - **测试分发**：`internalBuildState = IN_BETA_TESTING`（已自动分发至 `Internal` 内部测试组 `6bfe2c25-71f0-4dea-9f4a-352bfe13e2b1`，`autoNotifyEnabled = true`，可直接于 iPhone 18 Pro Max TestFlight 安装并查看顶部可折叠实测指标面板）。
+    - **测试分发**：`internalBuildState = IN_BETA_TESTING`（已自动分发至 `Internal` 内部测试组 `6bfe2c25-71f0-4dea-9f4a-352bfe13e2b1`，`autoNotifyEnabled = true`）。
+    - **真机验收**：已于 iPhone 18 Pro Max 安装 TestFlight `0.1.0 (1)` 并完成真机离线实测，用户确认通过并正式转入 M1（首接 Codex）。
 
 ### 4. 桌面最小壳（`crates/wovrad` + `desktop/` Electron + React）
 

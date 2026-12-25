@@ -1280,6 +1280,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wovra-m1"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "wovra-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1327,10 +1339,13 @@ dependencies = [
  "prost-build",
  "protox",
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "wovra-client",
+ "wovra-m1",
  "wovra-protocol",
 ]
 

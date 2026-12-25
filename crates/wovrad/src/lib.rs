@@ -7,11 +7,13 @@ pub mod local_v1 {
     include!(concat!(env!("OUT_DIR"), "/wovra.local.v1.rs"));
 }
 
+mod m1_rpc;
+
 use local_v1::{
     Block, BlockAuthor, BlockChange, BlockChangeKind, BubbleResponse, BubbleState, BubblesResponse,
     CancelOutcome, CancelResponse, DraftResponse, ErrorResponse, FrameResponse, FramesResponse,
-    LocalErrorCode, LocalRequest, LocalResponse, NextKind, NextResponse, OkResponse, OrdRange,
-    PageResponse, PendingBubble, PingResponse, ScrubResponse, StatsResponse,
+    LocalErrorCode, LocalRequest, LocalResponse, M1CallResponse, NextKind, NextResponse,
+    OkResponse, OrdRange, PageResponse, PendingBubble, PingResponse, ScrubResponse, StatsResponse,
     local_request::Body as ReqBody, local_response::Body as ResBody,
 };
 use prost::Message;
@@ -32,6 +34,7 @@ use wovra_client::{
     CancelOutcome as CCancelOutcome, ClientError, ClientNext, FollowUpRequest, OpenConfig,
     PendingBubble as CPendingBubble, SendRequest, WovraClient,
 };
+use wovra_m1::M1Engine;
 
 /// Upper bound for one local IPC frame (4 MiB; covers a 200-block page safely).
 pub const MAX_LOCAL_FRAME: usize = 4 * 1024 * 1024;
@@ -103,9 +106,11 @@ pub async fn write_frame<W: AsyncWrite + Unpin, M: Message>(
     Ok(())
 }
 
-/// Shared daemon state holding the open Replica.
+/// Shared daemon state holding the open Replica and M1 workbench engine.
 pub struct DaemonState {
     client: RwLock<Arc<WovraClient>>,
+    m1: Arc<M1Engine>,
+    workspace_dir: PathBuf,
     socket_path: PathBuf,
     expected_uid: u32,
 }
@@ -116,10 +121,28 @@ impl DaemonState {
         workspace: impl Into<String>,
         socket_path: impl AsRef<Path>,
     ) -> Result<Arc<Self>, ClientError> {
-        let cfg = OpenConfig { workspace: workspace.into(), ..OpenConfig::default() };
-        let client = WovraClient::open_with(db_path, cfg)?;
+        let workspace = workspace.into();
+        let cfg = OpenConfig { workspace: workspace.clone(), ..OpenConfig::default() };
+        let client = WovraClient::open_with(db_path.as_ref(), cfg)?;
+        let m1_dir = db_path
+            .as_ref()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("m1");
+        let m1 = M1Engine::open(&m1_dir, format!("local-{}", std::process::id()))
+            .map_err(|e| ClientError::Storage(format!("m1 init failed: {e}")))?;
+        let workspace_dir = std::env::var("WOVRA_WORKSPACE_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| m1_dir.clone())
+            });
         Ok(Arc::new(Self {
             client: RwLock::new(Arc::new(client)),
+            m1: Arc::new(m1),
+            workspace_dir,
             socket_path: socket_path.as_ref().to_path_buf(),
             expected_uid: rustix::process::geteuid().as_raw(),
         }))
@@ -346,6 +369,17 @@ impl DaemonState {
                     wal_bytes: s.wal_bytes,
                     shm_bytes: s.shm_bytes,
                 }))
+            }
+            ReqBody::M1Call(r) => {
+                let res_json = m1_rpc::handle_m1_call(
+                    Arc::clone(&self.m1),
+                    self.workspace_dir.clone(),
+                    r.method,
+                    r.params_json,
+                )
+                .await
+                .map_err(ClientError::Invalid)?;
+                Ok(ResBody::M1Call(M1CallResponse { result_json: res_json }))
             }
         }
     }
