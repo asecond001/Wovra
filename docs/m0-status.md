@@ -56,13 +56,15 @@
   - 待发提交（`FULL + F_FULLFSYNC`）: **3.69 ms**；`scrub()` 截断 WAL 至 `0 B`: **3.65 ms**；
   - 连续上翻 5 页（已载 360 块，iPhone 18 Pro Max 440×956 pt 视口）：**最大锚点偏移 0.0000 pt**（预算 ≤ 2 pt）；
   - Debug 测试宿主启动到首行可交互：**721.12 ms**（预算 ≤ 800 ms；真机 Release 指标待 TestFlight 装机后直接在指标面板核验）。
-- **Release Archive 与 TestFlight 状态**：
-  - **本地 Release Archive 已通过**：`ios/build/Wovra.xcarchive`（`iphoneos` arm64 Release，Bundle ID `dev.wovra.ios`，Version `0.1.0 (1)`，Team `PLDKGC2B26`）通过 `builtin-validationUtility -validate-for-store` 商店校验；`Info.plist` 已含 `ITSAppUsesNonExemptEncryption = false`。
-  - **ASC API 鉴权与 `xcodebuild` 云导出连通性已验证通过**：已只读定位到本机现有 App Store Connect API Key（未改动外部项目文件、未复制或打印密钥），`GET /v1/apps`、`GET /v1/bundleIds`、`GET /v1/certificates` 及 `xcodebuild -exportArchive -authenticationKeyPath ...` 均鉴权通过（账号下已有 6 个 App 与 2 张有效 `Apple Distribution` 证书，尚无 Wovra App 记录）。
-  - **TestFlight 上传当前唯一阻塞（需用户在苹果后台建 Bundle ID 与 App 记录）**：
-    1. 当前 ASC API Key 权限调用 `POST /v1/bundleIds` 返回 `403 FORBIDDEN_ERROR`（无权在 Developer Portal 新建 Bundle ID），且 Apple ASC API 本身不支持无头新建 App 记录；
-    2. `xcodebuild -exportArchive` 实测回报：`App record with bundle identifier "dev.wovra.ios" not found on App Store Connect`；
-    3. 待用户在 Apple Developer Portal 注册 Bundle ID 并在 App Store Connect 新建 Wovra App 记录后，即可直接用 [scripts/upload-testflight.sh](../scripts/upload-testflight.sh) 完成无头导出与 TestFlight 上传。
+- **Release Archive 与 TestFlight 状态（已上线内部测试）**：
+  - **App 信息**：`Wovra`（App Store Connect App ID `6852103389`，Bundle ID `com.asecond.wovra`，SKU `wovra-ios-asecond`，Team `PLDKGC2B26`）。
+  - **正式签名包与上传**：使用临时隔离钥匙串（不污染登录钥匙串、未修改外部项目、无私钥入库）+ `Wovra App Store` Profile 导出 `Wovra.ipa`（15.0 MB，含完整 10 万块样本副本库），经 `xcrun altool --upload-app` 无报错上传成功。
+  - **TestFlight 核验结果**：
+    - **Version / Build**：`0.1.0 (1)`
+    - **Delivery / Build UUID**：`b1e7d267-6811-4de9-96fe-784764dd705d`
+    - **处理状态**：`processingState = VALID`
+    - **出口合规**：`usesNonExemptEncryption = false`（已由 `Info.plist` 自动通过，不卡合规审核）
+    - **测试分发**：`internalBuildState = IN_BETA_TESTING`（已自动分发至 `Internal` 内部测试组 `6bfe2c25-71f0-4dea-9f4a-352bfe13e2b1`，`autoNotifyEnabled = true`，可直接于 iPhone 18 Pro Max TestFlight 安装并查看顶部可折叠实测指标面板）。
 
 ### 4. 桌面最小壳（`crates/wovrad` + `desktop/` Electron + React）
 
