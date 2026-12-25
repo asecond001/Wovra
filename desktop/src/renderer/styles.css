@@ -1,0 +1,159 @@
+:root {
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  background: #0f131a;
+  color: #e6edf5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px;
+  background: #161c26;
+  border-bottom: 1px solid #263042;
+  gap: 12px;
+}
+
+.meta {
+  color: #93a4bc;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+}
+
+.status-strip {
+  padding: 6px 14px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #8ab4f8;
+  background: #121822;
+  border-bottom: 1px solid #222b3a;
+}
+
+.timeline {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px;
+}
+
+.card {
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border: 1px solid #263042;
+  background: #171e2b;
+}
+
+.block-card.user {
+  background: #15253a;
+  border-color: #294c7a;
+}
+
+.gap-card {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}
+
+.bubble-card {
+  background: rgba(99, 102, 241, 0.14);
+  border-color: rgba(129, 140, 248, 0.55);
+}
+
+.card-meta {
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #94a3b8;
+  margin-bottom: 4px;
+}
+
+.card-body {
+  font-size: 13.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bubble-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.composer {
+  padding: 10px 14px;
+  background: #161c26;
+  border-top: 1px solid #263042;
+}
+
+.followup-banner {
+  font-size: 12px;
+  color: #a5b4fc;
+  margin-bottom: 6px;
+}
+
+.composer-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+textarea {
+  flex: 1;
+  background: #0d1118;
+  color: #e6edf5;
+  border: 1px solid #2d394e;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  resize: none;
+}
+
+button {
+  background: #222c3d;
+  color: #e6edf5;
+  border: 1px solid #33415a;
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+button.primary {
+  background: #2563eb;
+  border-color: #3b82f6;
+  font-weight: 600;
+}
+
+button.danger {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
