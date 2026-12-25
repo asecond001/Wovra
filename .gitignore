@@ -1,0 +1,28 @@
+# Build output
+/target/
+node_modules/
+dist/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# Project-local toolchain links, dependency caches
+/.tools/
+
+# Local data and test artefacts
+*.db
+*.db-wal
+*.db-shm
+/var/
+*.log
+
+# Secrets and machine-local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.claude/settings.local.json
+
+.DS_Store
