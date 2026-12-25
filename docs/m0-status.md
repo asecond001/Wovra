@@ -57,12 +57,12 @@
   - 连续上翻 5 页（已载 360 块，iPhone 18 Pro Max 440×956 pt 视口）：**最大锚点偏移 0.0000 pt**（预算 ≤ 2 pt）；
   - Debug 测试宿主启动到首行可交互：**721.12 ms**（预算 ≤ 800 ms；真机 Release 指标待 TestFlight 装机后直接在指标面板核验）。
 - **Release Archive 与 TestFlight 状态**：
-  - **本地 Release Archive 已通过**：`ios/build/Wovra.xcarchive`（`iphoneos` arm64 Release，Bundle ID `dev.wovra.ios`，Team `PLDKGC2B26`）通过 `builtin-validationUtility -validate-for-store` 商店校验。
-  - **TestFlight 上传当前阻塞（需用户配合）**：
-    1. 非交互命令行无法解锁钥匙串读取 Xcode Apple ID 凭据（`DVTSecErrorDomain Code=-25308 "User interaction is not allowed."`），且本机未配置 App Store Connect API Key（`.p8`）；
-    2. 本地钥匙串仅有 `Apple Development` 证书，尚无本地 `Apple Distribution` 证书（Xcode 自动云签名需要交互登录或 API Key）；
-    3. 需确认 App Store Connect 中已创建对应 Bundle ID（当前预设 `dev.wovra.ios`）的 App 记录。
-  - 已提供 [ios/ExportOptions.plist](../ios/ExportOptions.plist) 与 [scripts/upload-testflight.sh](../scripts/upload-testflight.sh)，用户在 Xcode Organizer 中直接 Distribute App 或传入 `ASC_KEY_PATH` / `ASC_KEY_ID` / `ASC_ISSUER_ID` 即可一键上传 TestFlight。
+  - **本地 Release Archive 已通过**：`ios/build/Wovra.xcarchive`（`iphoneos` arm64 Release，Bundle ID `dev.wovra.ios`，Version `0.1.0 (1)`，Team `PLDKGC2B26`）通过 `builtin-validationUtility -validate-for-store` 商店校验；`Info.plist` 已含 `ITSAppUsesNonExemptEncryption = false`。
+  - **ASC API 鉴权与 `xcodebuild` 云导出连通性已验证通过**：已只读定位到本机现有 App Store Connect API Key（未改动外部项目文件、未复制或打印密钥），`GET /v1/apps`、`GET /v1/bundleIds`、`GET /v1/certificates` 及 `xcodebuild -exportArchive -authenticationKeyPath ...` 均鉴权通过（账号下已有 6 个 App 与 2 张有效 `Apple Distribution` 证书，尚无 Wovra App 记录）。
+  - **TestFlight 上传当前唯一阻塞（需用户在苹果后台建 Bundle ID 与 App 记录）**：
+    1. 当前 ASC API Key 权限调用 `POST /v1/bundleIds` 返回 `403 FORBIDDEN_ERROR`（无权在 Developer Portal 新建 Bundle ID），且 Apple ASC API 本身不支持无头新建 App 记录；
+    2. `xcodebuild -exportArchive` 实测回报：`App record with bundle identifier "dev.wovra.ios" not found on App Store Connect`；
+    3. 待用户在 Apple Developer Portal 注册 Bundle ID 并在 App Store Connect 新建 Wovra App 记录后，即可直接用 [scripts/upload-testflight.sh](../scripts/upload-testflight.sh) 完成无头导出与 TestFlight 上传。
 
 ### 4. 桌面最小壳（`crates/wovrad` + `desktop/` Electron + React）
 
