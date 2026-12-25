@@ -1,0 +1,631 @@
+syntax = "proto3";
+
+// Wovra wire protocol v1. See docs/architecture-decision.md, section 6.2.
+//
+// Compatibility rules:
+//  * Never reuse or renumber a field. Additive changes only within a major version.
+//  * Unknown envelope fields are tolerated. A feature the receiver must understand
+//    is listed in Envelope.required_features and refused when unknown.
+//  * Command payloads are strict: an unknown field makes the command invalid, because
+//    silently dropping a constraint could widen what the sender asked for.
+//  * The sender's identity comes from the authenticated connection, never from a field.
+package wovra.v1;
+
+message Envelope {
+  uint32 protocol_version = 1;
+  string workspace = 2;
+  string message_id = 3;
+  string trace_id = 4;
+  repeated string required_features = 5;
+
+  oneof body {
+    // Connection
+    Hello hello = 10;
+    Welcome welcome = 11;
+    Error error = 12;
+    // Client -> Home
+    CommandFrame command = 20;
+    Query query = 21;
+    Subscribe subscribe = 22;
+    SnapshotRequest snapshot_request = 23;
+    HistoryRequest history_request = 24;
+    // Home -> client
+    Accepted accepted = 30;
+    QueryResult query_result = 31;
+    Event event = 32;
+    Snapshot snapshot = 33;
+    HistoryPage history_page = 34;
+    CompactedBatch compacted_batch = 35;
+    // Runner -> Home
+    Heartbeat heartbeat = 40;
+    Claimed claimed = 41;
+    Started started = 42;
+    Chunk chunk = 43;
+    Renew renew = 44;
+    Wait wait = 45;
+    EffectRequest effect_request = 46;
+    Complete complete = 47;
+    AttemptReport attempt_report = 48;
+    InputRead input_read = 49;
+    // Home -> Runner
+    Lease lease = 60;
+    LeaseAck lease_ack = 61;
+    ChunkAck chunk_ack = 62;
+    CompleteAck complete_ack = 63;
+    StopOrder stop_order = 64;
+    EffectStatus effect_status = 65;
+    InputDelivery input_delivery = 66;
+    ReportAck report_ack = 67;
+  }
+}
+
+// ---------------------------------------------------------------- connection
+
+// Feeds: "directory" (all tasks), "approvals", "session:<id>".
+message Cursor {
+  uint64 generation = 1;
+  uint64 seq = 2;
+}
+
+message Hello {
+  // Major versions the peer can speak, ascending.
+  repeated uint32 versions = 1;
+  repeated string features = 2;
+  uint32 max_frame_bytes = 3;
+  // feed -> last contiguously applied position
+  map<string, Cursor> cursors = 4;
+  // Highest Home identity this peer has trusted. A Home that sees a newer one
+  // than its own seals itself (split-brain guard).
+  HomeIdentity known_home = 5;
+}
+
+message HomeIdentity {
+  string home_id = 1;
+  // High 32 bits: incarnation (bumped by restore). Low 32 bits: restart counter.
+  uint64 epoch = 2;
+}
+
+message Welcome {
+  uint32 version = 1;
+  repeated string features = 2;
+  uint32 max_frame_bytes = 3;
+  HomeIdentity home = 4;
+  HomeMode mode = 5;
+}
+
+enum HomeMode {
+  HOME_MODE_UNSPECIFIED = 0;
+  HOME_MODE_ACTIVE = 1;
+  // Restored from backup; the previous Home has not been confirmed isolated.
+  HOME_MODE_RESTORED_READ_ONLY = 2;
+  // Superseded by a newer Home. Terminal.
+  HOME_MODE_SEALED = 3;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  // Compare with the returned current state.
+  VERSION_CONFLICT = 1;
+  // Same command or action id with different content.
+  ID_REUSED = 2;
+  // The lease does not match the active one. Stop immediately.
+  STALE_LEASE = 3;
+  // Device or scope no longer authorised. Stop immediately.
+  REVOKED = 4;
+  // Position is no longer replayable. Take a snapshot.
+  CURSOR_EXPIRED = 5;
+  // Outcome unknown. Only reconciliation is allowed.
+  RESULT_UNKNOWN = 6;
+
+  INVALID_MESSAGE = 100;
+  UNSUPPORTED = 101;
+  PERMISSION_DENIED = 102;
+  NOT_FOUND = 103;
+  BUDGET_EXCEEDED = 104;
+  HOME_READ_ONLY = 105;
+}
+
+message Error {
+  ErrorCode code = 1;
+  // Command, action or subscription the error refers to.
+  string ref_id = 2;
+  string message = 3;
+  // For VERSION_CONFLICT: what the entity looks like now.
+  string entity = 4;
+  uint64 current_rev = 5;
+  TaskState current_state = 6;
+}
+
+// ------------------------------------------------------------------ commands
+
+// `payload` is an encoded Command. The exact bytes are kept for retries and
+// digested for de-duplication, so re-encoding can never change a command.
+message CommandFrame {
+  string command_id = 1;
+  bytes payload = 2;
+}
+
+message Command {
+  oneof kind {
+    Submit submit = 1;
+    FollowUp follow_up = 2;
+    Pause pause = 3;
+    Resume resume = 4;
+    Cancel cancel = 5;
+    Decide decide = 6;
+    DeleteBlock delete_block = 7;
+    ResolveTask resolve_task = 8;
+    ResolveEffect resolve_effect = 9;
+    RevokeDevice revoke_device = 10;
+    SetSessionAccess set_session_access = 11;
+    ConfirmIsolation confirm_isolation = 12;
+  }
+}
+
+message Submit {
+  string task = 1;
+  string session = 2;
+  // User text shown as the bubble for this turn.
+  string text = 3;
+  // Content digest or object reference of the frozen input.
+  string input = 4;
+  string base = 5;
+  repeated string needs = 6;
+  // Empty: any eligible runner. Otherwise the task waits for exactly this one.
+  string pinned_runner = 7;
+  uint64 budget_units = 8;
+  // The author asserts the task can be repeated in isolation.
+  bool retry_safe = 9;
+}
+
+message FollowUp {
+  string task = 1;
+  uint64 expected_rev = 2;
+  string text = 3;
+}
+
+message Pause {
+  string task = 1;
+  uint64 expected_rev = 2;
+}
+
+message Resume {
+  string task = 1;
+  uint64 expected_rev = 2;
+}
+
+message Cancel {
+  string task = 1;
+  uint64 expected_rev = 2;
+  // Set when the Submit may not have arrived yet; blocks its late delivery.
+  string submit_command = 3;
+}
+
+enum Verdict {
+  VERDICT_UNSPECIFIED = 0;
+  VERDICT_APPROVE = 1;
+  VERDICT_DENY = 2;
+}
+
+// Online only. Bound to exactly what the approver saw.
+message Decide {
+  string approval = 1;
+  string action_id = 2;
+  bytes params_digest = 3;
+  uint64 policy_generation = 4;
+  Verdict verdict = 5;
+}
+
+message DeleteBlock {
+  string session = 1;
+  string block_id = 2;
+  uint64 expected_rev = 3;
+}
+
+enum Resolution {
+  RESOLUTION_UNSPECIFIED = 0;
+  // Start a new attempt.
+  RESOLUTION_RETRY = 1;
+  RESOLUTION_FAIL = 2;
+  // The user confirms the old process is stopped, completing a cancellation.
+  RESOLUTION_CONFIRM_STOPPED = 3;
+}
+
+message ResolveTask {
+  string task = 1;
+  uint64 expected_rev = 2;
+  Resolution resolution = 3;
+}
+
+message ResolveEffect {
+  string action_id = 1;
+  // True: it did happen, `receipt` records the evidence. False: it did not; a
+  // repeat needs a fresh approval.
+  bool happened = 2;
+  string receipt = 3;
+}
+
+message RevokeDevice {
+  string device = 1;
+}
+
+message SetSessionAccess {
+  string device = 1;
+  bool all_sessions = 2;
+  repeated string sessions = 3;
+}
+
+message ConfirmIsolation {
+  // How the operator knows the previous Home can no longer act.
+  string evidence = 1;
+}
+
+message Query {
+  string command_id = 1;
+}
+
+message Accepted {
+  string command_id = 1;
+  string task = 2;
+  uint64 rev = 3;
+  TaskState state = 4;
+  // Formal entity created for the local bubble, if any.
+  string block_id = 5;
+  // True when an existing receipt was returned.
+  bool replayed = 6;
+}
+
+message QueryResult {
+  string command_id = 1;
+  oneof outcome {
+    Accepted accepted = 2;
+    Error rejected = 3;
+    // Home has never seen this command.
+    bool unknown = 4;
+  }
+}
+
+// ----------------------------------------------------------------- execution
+
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  QUEUED = 1;
+  LEASED = 2;
+  CLAIMED = 3;
+  RUNNING = 4;
+  WAITING_INPUT = 5;
+  WAITING_APPROVAL = 6;
+  VERIFYING = 7;
+  SUCCEEDED = 8;
+  FAILED = 9;
+  CANCEL_REQUESTED = 10;
+  CANCELLED = 11;
+  RECONCILING = 12;
+  PAUSE_REQUESTED = 13;
+  PAUSED = 14;
+}
+
+// Every execution write must match the active lease exactly.
+message LeaseRef {
+  string task = 1;
+  string attempt = 2;
+  uint64 epoch = 3;
+  uint64 fence = 4;
+}
+
+message Heartbeat {
+  repeated string capabilities = 1;
+  uint32 slots = 2;
+}
+
+message Lease {
+  LeaseRef ref = 1;
+  string home_id = 2;
+  string runner = 3;
+  uint64 ttl_ms = 4;
+  string session = 5;
+  string input = 6;
+  string base = 7;
+  // Number of the first input this attempt will be given.
+  uint64 first_input = 8;
+  // Where the previous attempt left off, if it saved anything.
+  string checkpoint = 9;
+}
+
+// `echo` is the runner's own monotonic clock when it sent the message.
+message Claimed {
+  LeaseRef ref = 1;
+  uint64 echo = 2;
+}
+message Started {
+  LeaseRef ref = 1;
+  uint64 echo = 2;
+}
+message Renew {
+  LeaseRef ref = 1;
+  uint64 echo = 2;
+}
+
+// Execution may start only after the ack for Claimed. The runner's stop line is
+// echo + ttl_ms: measured from its own send time, so a delayed ack can never
+// push the stop line past the deadline Home is using.
+message LeaseAck {
+  LeaseRef ref = 1;
+  LeasePhase phase = 2;
+  uint64 ttl_ms = 3;
+  uint64 echo = 4;
+}
+
+enum LeasePhase {
+  LEASE_PHASE_UNSPECIFIED = 0;
+  LEASE_PHASE_CLAIMED = 1;
+  LEASE_PHASE_STARTED = 2;
+  LEASE_PHASE_RENEWED = 3;
+}
+
+message Chunk {
+  LeaseRef ref = 1;
+  // Contiguous from 1 within the attempt.
+  uint64 chunk_no = 2;
+  string block_id = 3;
+  // UTF-8 byte offset of `text` within the block.
+  uint64 base_offset = 4;
+  string text = 5;
+  // Present on the last chunk of a block.
+  BlockSeal seal = 6;
+}
+
+message BlockSeal {
+  uint64 total_len = 1;
+  bytes sha256 = 2;
+}
+
+message ChunkAck {
+  string attempt = 1;
+  // Highest contiguous chunk durably stored; the runner may drop up to here.
+  uint64 through = 2;
+}
+
+enum WaitKind {
+  WAIT_KIND_UNSPECIFIED = 0;
+  WAIT_KIND_INPUT = 1;
+}
+
+message Wait {
+  LeaseRef ref = 1;
+  WaitKind kind = 2;
+  string checkpoint = 3;
+  uint64 last_chunk = 4;
+}
+
+// Asks Home to perform (or report on) an external write. `action_id` is stable
+// across attempts.
+message EffectRequest {
+  LeaseRef ref = 1;
+  string action_id = 2;
+  string kind = 3;
+  string target = 4;
+  // Precondition on the target, e.g. the expected old commit.
+  string expected_old = 5;
+  bytes params_digest = 6;
+  string checkpoint = 7;
+  uint64 last_chunk = 8;
+}
+
+enum EffectState {
+  EFFECT_STATE_UNSPECIFIED = 0;
+  PROPOSED = 1;
+  AUTHORIZED = 2;
+  SENDING = 3;
+  UNKNOWN = 4;
+  DONE = 5;
+  DENIED = 6;
+  REJECTED_BY_REMOTE = 7;
+}
+
+message EffectStatus {
+  string action_id = 1;
+  EffectState state = 2;
+  string receipt = 3;
+}
+
+message Complete {
+  LeaseRef ref = 1;
+  uint64 last_chunk = 2;
+  string manifest = 3;
+  uint64 cost_units = 4;
+}
+
+message CompleteAck {
+  string attempt = 1;
+  // False: output is missing or an open block remains; resend after `through`.
+  bool accepted = 2;
+  uint64 through = 3;
+}
+
+// What the runner can prove about an attempt's process.
+enum ProcessEvidence {
+  PROCESS_EVIDENCE_UNSPECIFIED = 0;
+  NEVER_STARTED = 1;
+  STOPPED = 2;
+  INDETERMINATE = 3;
+}
+
+// Accepted for an old lease too, but only as evidence; never advances results.
+message AttemptReport {
+  LeaseRef ref = 1;
+  ProcessEvidence evidence = 2;
+}
+
+message ReportAck {
+  string attempt = 1;
+}
+
+message StopOrder {
+  LeaseRef ref = 1;
+}
+
+message InputDelivery {
+  LeaseRef ref = 1;
+  uint64 input_no = 2;
+  string text = 3;
+}
+
+// The worker has consumed inputs up to and including `through`.
+message InputRead {
+  LeaseRef ref = 1;
+  uint64 through = 2;
+}
+
+// ---------------------------------------------------------------------- sync
+
+message Event {
+  string feed = 1;
+  uint64 generation = 2;
+  uint64 seq = 3;
+  // Command or attempt that caused it. For tracing only, never for merging.
+  string cause = 4;
+  oneof kind {
+    BlockAppended block_appended = 10;
+    BlockSealed block_sealed = 11;
+    BlockDeleted block_deleted = 12;
+    TaskChanged task_changed = 13;
+    ApprovalChanged approval_changed = 14;
+    InputProgress input_progress = 15;
+  }
+}
+
+enum Author {
+  AUTHOR_UNSPECIFIED = 0;
+  USER = 1;
+  AGENT = 2;
+}
+
+message BlockAppended {
+  string block_id = 1;
+  uint64 ord = 2;
+  uint64 rev = 3;
+  uint64 base_offset = 4;
+  string text = 5;
+  Author author = 6;
+}
+
+message BlockSealed {
+  string block_id = 1;
+  uint64 ord = 2;
+  uint64 rev = 3;
+  uint64 total_len = 4;
+  bytes sha256 = 5;
+}
+
+message BlockDeleted {
+  string block_id = 1;
+  uint64 ord = 2;
+  uint64 rev = 3;
+}
+
+message TaskChanged {
+  string task = 1;
+  uint64 rev = 2;
+  TaskState state = 3;
+  string session = 4;
+  string reason = 5;
+  string runner = 6;
+}
+
+enum ApprovalState {
+  APPROVAL_STATE_UNSPECIFIED = 0;
+  PENDING = 1;
+  APPROVED = 2;
+  REFUSED = 3;
+  CONSUMED = 4;
+  INVALIDATED = 5;
+}
+
+message ApprovalChanged {
+  string approval = 1;
+  string action_id = 2;
+  string task = 3;
+  ApprovalState state = 4;
+  string kind = 5;
+  string target = 6;
+  string expected_old = 7;
+  bytes params_digest = 8;
+  uint64 policy_generation = 9;
+  uint64 expires_at_ms = 10;
+}
+
+message InputProgress {
+  string task = 1;
+  uint64 input_no = 2;
+  // False: stored by Home. True: read by the worker.
+  bool read = 3;
+  string command_id = 4;
+}
+
+// `subscription` is chosen by the client for each (re)subscription. Replies echo
+// it so that pages requested before a reset are discarded.
+message Subscribe {
+  string feed = 1;
+  uint64 subscription = 2;
+  Cursor after = 3;
+}
+
+message SnapshotRequest {
+  string feed = 1;
+  uint64 subscription = 2;
+  uint32 tail_blocks = 3;
+}
+
+message Block {
+  string block_id = 1;
+  uint64 ord = 2;
+  uint64 rev = 3;
+  string text = 4;
+  bool sealed = 5;
+  bool deleted = 6;
+  Author author = 7;
+}
+
+message Snapshot {
+  string feed = 1;
+  uint64 generation = 2;
+  uint64 subscription = 3;
+  // Baseline H: events after this position follow.
+  uint64 watermark = 4;
+  // Tail window, ascending by ord, tombstones included.
+  repeated Block blocks = 5;
+  // Lowest ord the window covers; 0 when the session is empty.
+  uint64 covers_from = 6;
+  uint64 covers_to = 7;
+  // Latest event per task, approval and input in this feed.
+  repeated Event items = 8;
+}
+
+message HistoryRequest {
+  string feed = 1;
+  uint64 generation = 2;
+  uint64 subscription = 3;
+  uint64 before_ord = 4;
+  uint32 limit = 5;
+}
+
+message HistoryPage {
+  string feed = 1;
+  uint64 generation = 2;
+  uint64 subscription = 3;
+  repeated Block blocks = 4;
+  uint64 covers_from = 5;
+  uint64 covers_to = 6;
+}
+
+// Replaces every event in [from_seq, to_seq]: final values plus deletions.
+message CompactedBatch {
+  string feed = 1;
+  uint64 generation = 2;
+  uint64 subscription = 3;
+  uint64 from_seq = 4;
+  uint64 to_seq = 5;
+  repeated Block blocks = 6;
+  repeated Event items = 7;
+}

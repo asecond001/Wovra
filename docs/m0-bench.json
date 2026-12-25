@@ -1,0 +1,83 @@
+{
+  "build": "release",
+  "consistency": {
+    "seed": 20261225,
+    "blocks": 100000,
+    "items": 1,
+    "home_digest": "13aa8d97016354e67d750a532407ca765d3bb0fef4d44b76b0542190693bedec",
+    "paged_replica_digest": "13aa8d97016354e67d750a532407ca765d3bb0fef4d44b76b0542190693bedec",
+    "compacted_replica_digest": "13aa8d97016354e67d750a532407ca765d3bb0fef4d44b76b0542190693bedec",
+    "full_access_digest": "9925bbc97fa27f531b899fed6b830ecb2686bdf8804b10efff46f85ad66cddb0",
+    "build_s": 3.920426833,
+    "paged_sync_s": 0.371486875,
+    "sync_replies": 501,
+    "sync_mib": 44.157368659973145
+  },
+  "replica_db_mib": 61.55078125,
+  "latency": [
+    {
+      "name": "replica: open database + first tail 60",
+      "samples": 100,
+      "p50_us": 416.417,
+      "p95_us": 503.375,
+      "p99_us": 557.625,
+      "max_us": 631.208
+    },
+    {
+      "name": "replica: tail 60 (open connection)",
+      "samples": 2000,
+      "p50_us": 37.667,
+      "p95_us": 39.416,
+      "p99_us": 45.416,
+      "max_us": 89.5
+    },
+    {
+      "name": "replica: page of 60 at a random position",
+      "samples": 2000,
+      "p50_us": 52.75,
+      "p95_us": 72.125,
+      "p99_us": 83.167,
+      "max_us": 201.875
+    },
+    {
+      "name": "replica: page of 60, scrolling up",
+      "samples": 1600,
+      "p50_us": 50.917,
+      "p95_us": 67.417,
+      "p99_us": 78.083,
+      "max_us": 89.875
+    },
+    {
+      "name": "outbox commit: FULL + F_FULLFSYNC",
+      "samples": 500,
+      "p50_us": 3046.417,
+      "p95_us": 4085.833,
+      "p99_us": 7258.125,
+      "max_us": 10651.958
+    },
+    {
+      "name": "outbox commit: FULL, plain fsync",
+      "samples": 1000,
+      "p50_us": 51.875,
+      "p95_us": 115.375,
+      "p99_us": 146.167,
+      "max_us": 351.667
+    },
+    {
+      "name": "home: serve tail snapshot of 40",
+      "samples": 2000,
+      "p50_us": 25.125,
+      "p95_us": 26.958,
+      "p99_us": 30.709,
+      "max_us": 516.333
+    },
+    {
+      "name": "home: serve history page of 200",
+      "samples": 1000,
+      "p50_us": 143.292,
+      "p95_us": 177.875,
+      "p99_us": 199.709,
+      "max_us": 239.042
+    }
+  ]
+}

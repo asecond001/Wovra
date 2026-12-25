@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/wovra-protocol", "crates/wovra-core", "crates/wovra-store", "crates/wovra-sim"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace.dependencies]
+wovra-protocol = { path = "crates/wovra-protocol" }
+wovra-core = { path = "crates/wovra-core" }
+wovra-store = { path = "crates/wovra-store" }
+prost = "0.14.6"
+pbjson = "0.9.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = "line-tables-only"
+
+# The simulator is CPU bound; keep `cargo test` quick without losing assertions.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

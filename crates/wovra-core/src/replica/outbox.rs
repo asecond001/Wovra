@@ -1,0 +1,327 @@
+//! Drafts and intents. Saving an intent, clearing the draft and showing the
+//! pending bubble are one transaction; the bubble disappears only once the block
+//! named in the receipt is present.
+
+use super::ReplicaTx;
+use crate::incarnation;
+use serde::{Deserialize, Serialize};
+use wovra_protocol::{
+    ProtocolError, freeze_command, thaw_command,
+    v1::{self, command::Kind, query_result},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IntentState {
+    /// Saved on this device, never sent.
+    Saved,
+    /// Sent at least once; the outcome is not known here.
+    Sent,
+    Accepted,
+    Rejected,
+    /// Taken back before any delivery attempt.
+    Withdrawn,
+    /// Accepted by, or sent to, a Home that was since restored from a backup
+    /// without it. Shown to the user; never re-sent automatically.
+    NeedsReview,
+}
+
+impl IntentState {
+    pub const ALL: [IntentState; 6] = [
+        IntentState::Saved,
+        IntentState::Sent,
+        IntentState::Accepted,
+        IntentState::Rejected,
+        IntentState::Withdrawn,
+        IntentState::NeedsReview,
+    ];
+    pub const OPEN: [IntentState; 2] = [IntentState::Saved, IntentState::Sent];
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Intent {
+    pub command_id: String,
+    /// Local save order.
+    pub order: u64,
+    pub session: String,
+    pub task: String,
+    pub state: IntentState,
+    /// Exact bytes to send. Final once `state` leaves `Saved`.
+    pub payload: Vec<u8>,
+    /// Must be accepted first; also supplies the revision when it was unknown.
+    pub depends_on: Option<String>,
+    /// Text shown as a pending bubble.
+    pub bubble: Option<String>,
+    pub task_rev: u64,
+    pub block_id: String,
+    pub error: Option<(i32, String)>,
+    /// Epoch of the Home that this was last sent to or accepted by.
+    pub home_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError<E> {
+    Store(E),
+    Invalid(ProtocolError),
+    /// Approvals and permission changes are never queued.
+    OnlineOnly,
+    IdReused,
+    /// The session is no longer authorised on this device.
+    Locked,
+}
+
+impl<E> From<E> for SaveError<E> {
+    fn from(e: E) -> Self {
+        SaveError::Store(e)
+    }
+}
+
+fn target(kind: &Kind) -> Option<(String, Option<String>)> {
+    match kind {
+        Kind::Submit(m) => Some((m.task.clone(), Some(m.text.clone()))),
+        Kind::FollowUp(m) => Some((m.task.clone(), Some(m.text.clone()))),
+        Kind::Pause(m) => Some((m.task.clone(), None)),
+        Kind::Resume(m) => Some((m.task.clone(), None)),
+        Kind::Cancel(m) => Some((m.task.clone(), None)),
+        Kind::DeleteBlock(_) => Some((String::new(), None)),
+        _ => None,
+    }
+}
+
+/// Marks "use the revision from the command this depends on".
+pub const REV_FROM_DEPENDENCY: u64 = u64::MAX;
+
+/// Durably records what the user asked for. Returns the stored intent.
+pub fn save_intent<T: ReplicaTx>(
+    tx: &mut T,
+    command_id: &str,
+    session: &str,
+    kind: Kind,
+) -> Result<Intent, SaveError<T::Error>> {
+    let (task, text) = target(&kind).ok_or(SaveError::OnlineOnly)?;
+    let feed = wovra_protocol::Feed::session(session).to_string();
+    if tx.pos(&feed)?.is_some_and(|p| p.locked) {
+        return Err(SaveError::Locked);
+    }
+    let frame = freeze_command(command_id, kind).map_err(SaveError::Invalid)?;
+    if let Some(old) = tx.intent(command_id)? {
+        return if old.payload == frame.payload { Ok(old) } else { Err(SaveError::IdReused) };
+    }
+    // Commands on one task go out in the order the user gave them.
+    let depends_on = if task.is_empty() {
+        None
+    } else {
+        // An accepted one can still supply the revision.
+        let group = tx.intents_of_task(&task)?;
+        let last = |want: &[IntentState]| group.iter().rfind(|i| want.contains(&i.state));
+        last(&IntentState::OPEN).or_else(|| last(&[IntentState::Accepted])).map(|i| i.command_id.clone())
+    };
+    let intent = Intent {
+        command_id: command_id.to_owned(),
+        order: 0,
+        session: session.to_owned(),
+        task,
+        state: IntentState::Saved,
+        payload: frame.payload,
+        depends_on,
+        bubble: text.filter(|t| !t.is_empty()),
+        task_rev: 0,
+        block_id: String::new(),
+        error: None,
+        home_epoch: 0,
+    };
+    tx.put_intent(&intent)?;
+    if intent.bubble.is_some() {
+        tx.set_draft(session, None)?;
+    }
+    Ok(tx.intent(command_id)?.unwrap_or(intent))
+}
+
+fn fail<T: ReplicaTx>(tx: &mut T, mut i: Intent, code: v1::ErrorCode, msg: &str) -> Result<(), T::Error> {
+    i.state = IntentState::Rejected;
+    i.error = Some((code as i32, msg.to_owned()));
+    tx.put_intent(&i)
+}
+
+/// Frames that may be sent now, oldest first. Each is marked `Sent` in this
+/// transaction, *before* the bytes leave, so "never sent" can be trusted later.
+pub fn take_sendable<T: ReplicaTx>(tx: &mut T, max: usize) -> Result<Vec<v1::CommandFrame>, T::Error> {
+    let epoch = tx.home()?.map_or(0, |h| h.1);
+    let mut out = vec![];
+    for mut i in tx.intents(&IntentState::OPEN)? {
+        if out.len() == max {
+            break;
+        }
+        if i.state == IntentState::Saved {
+            if let Some(dep) = &i.depends_on {
+                let dep = tx.intent(dep)?;
+                match dep.as_ref().map(|d| d.state) {
+                    Some(IntentState::Accepted) => {
+                        let rev = dep.map_or(0, |d| d.task_rev);
+                        if !bind_revision(&mut i, rev) {
+                            fail(tx, i, v1::ErrorCode::InvalidMessage, "saved command is unreadable")?;
+                            continue;
+                        }
+                    }
+                    Some(IntentState::Saved | IntentState::Sent) => continue,
+                    _ => {
+                        fail(tx, i, v1::ErrorCode::VersionConflict, "an earlier command did not go through")?;
+                        continue;
+                    }
+                }
+            }
+            i.state = IntentState::Sent;
+            i.home_epoch = epoch;
+            tx.put_intent(&i)?;
+        }
+        out.push(v1::CommandFrame { command_id: i.command_id, payload: i.payload });
+    }
+    Ok(out)
+}
+
+/// Fills in the revision learnt from the dependency, once, before first sending.
+fn bind_revision(i: &mut Intent, rev: u64) -> bool {
+    let Ok(mut kind) = thaw_command(&i.payload) else { return false };
+    let slot = match &mut kind {
+        Kind::FollowUp(m) => &mut m.expected_rev,
+        Kind::Pause(m) => &mut m.expected_rev,
+        Kind::Resume(m) => &mut m.expected_rev,
+        Kind::Cancel(m) => &mut m.expected_rev,
+        _ => return true,
+    };
+    if *slot != REV_FROM_DEPENDENCY {
+        return true;
+    }
+    if rev == 0 {
+        return false;
+    }
+    *slot = rev;
+    match freeze_command(&i.command_id, kind) {
+        Ok(f) => {
+            i.payload = f.payload;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn on_accepted<T: ReplicaTx>(tx: &mut T, a: &v1::Accepted) -> Result<(), T::Error> {
+    let Some(mut i) = tx.intent(&a.command_id)? else { return Ok(()) };
+    if i.state == IntentState::Withdrawn {
+        return Ok(());
+    }
+    i.state = IntentState::Accepted;
+    i.task_rev = a.rev;
+    i.block_id = a.block_id.clone();
+    i.error = None;
+    i.home_epoch = tx.home()?.map_or(0, |h| h.1);
+    tx.put_intent(&i)
+}
+
+/// A refusal of the command itself. Transient refusals keep it queued.
+pub fn on_error<T: ReplicaTx>(tx: &mut T, e: &v1::Error) -> Result<(), T::Error> {
+    let Some(i) = tx.intent(&e.ref_id)? else { return Ok(()) };
+    let code = v1::ErrorCode::try_from(e.code).unwrap_or_default();
+    if code == v1::ErrorCode::HomeReadOnly || i.state == IntentState::Accepted {
+        return Ok(());
+    }
+    fail(tx, i, code, &e.message)
+}
+
+pub fn on_query_result<T: ReplicaTx>(tx: &mut T, q: &v1::QueryResult) -> Result<(), T::Error> {
+    match &q.outcome {
+        Some(query_result::Outcome::Accepted(a)) => on_accepted(tx, a),
+        Some(query_result::Outcome::Rejected(e)) => {
+            on_error(tx, &v1::Error { ref_id: q.command_id.clone(), ..e.clone() })
+        }
+        Some(query_result::Outcome::Unknown(_)) => {
+            let Some(mut i) = tx.intent(&q.command_id)? else { return Ok(()) };
+            let now = tx.home()?.map_or(0, |h| h.1);
+            if matches!(i.state, IntentState::Sent | IntentState::Accepted)
+                && incarnation(i.home_epoch) < incarnation(now)
+            {
+                i.state = IntentState::NeedsReview;
+                tx.put_intent(&i)?;
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+/// Records the Home we are connected to. Returns command ids that must be
+/// queried before anything else is sent, because they went to a Home that has
+/// since been replaced by a restored backup.
+pub fn on_welcome<T: ReplicaTx>(tx: &mut T, h: &v1::HomeIdentity) -> Result<Vec<String>, T::Error> {
+    if let Some((_, seen)) = tx.home()?
+        && h.epoch < seen
+    {
+        return Ok(vec![]); // an old Home; the caller must not talk to it
+    }
+    tx.set_home(&h.home_id, h.epoch)?;
+    stale_intents(tx)
+}
+
+pub fn stale_intents<T: ReplicaTx>(tx: &T) -> Result<Vec<String>, T::Error> {
+    let now = tx.home()?.map_or(0, |h| h.1);
+    Ok(tx
+        .intents(&[IntentState::Sent, IntentState::Accepted])?
+        .into_iter()
+        .filter(|i| incarnation(i.home_epoch) < incarnation(now))
+        .map(|i| i.command_id)
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalCancel {
+    /// Never left this device: gone, together with commands that build on it.
+    Withdrawn,
+    /// May have been delivered: a cancellation was queued instead.
+    Queued,
+    NotFound,
+}
+
+/// Cancels a task from its Submit, whether or not Home has seen it.
+pub fn cancel_submission<T: ReplicaTx>(
+    tx: &mut T,
+    submit_command: &str,
+    cancel_id: &str,
+) -> Result<LocalCancel, SaveError<T::Error>> {
+    let Some(submit) = tx.intent(submit_command)? else { return Ok(LocalCancel::NotFound) };
+    let group = tx.intents_of_task(&submit.task)?;
+    if submit.state == IntentState::Saved {
+        for mut i in group.into_iter().filter(|i| i.state == IntentState::Saved) {
+            i.state = IntentState::Withdrawn;
+            tx.put_intent(&i)?;
+        }
+        return Ok(LocalCancel::Withdrawn);
+    }
+    for mut i in group.into_iter().filter(|i| i.state == IntentState::Saved) {
+        i.state = IntentState::Withdrawn;
+        tx.put_intent(&i)?;
+    }
+    let kind = Kind::Cancel(v1::Cancel {
+        task: submit.task.clone(),
+        expected_rev: 0,
+        submit_command: submit_command.to_owned(),
+    });
+    let mut cancel = save_intent(tx, cancel_id, &submit.session, kind)?;
+    // Deliberately not ordered after the Submit: overtaking it is the point.
+    cancel.depends_on = None;
+    tx.put_intent(&cancel)?;
+    Ok(LocalCancel::Queued)
+}
+
+/// Local bubbles still needing display: not yet replaced by their formal block.
+pub fn pending_bubbles<T: ReplicaTx>(tx: &T, session: &str) -> Result<Vec<Intent>, T::Error> {
+    let mut out = vec![];
+    for i in tx.intents(&IntentState::ALL)? {
+        if i.session != session || i.bubble.is_none() || i.state == IntentState::Withdrawn {
+            continue;
+        }
+        if i.state == IntentState::Accepted && tx.has_block(session, &i.block_id)? {
+            continue;
+        }
+        out.push(i);
+    }
+    Ok(out)
+}
