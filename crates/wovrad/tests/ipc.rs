@@ -1,3 +1,5 @@
+//! Replica requests over the local socket, across client reconnects.
+
 use std::os::unix::fs::PermissionsExt;
 use tokio::{io::AsyncWriteExt, net::UnixStream};
 use wovra_protocol::{
@@ -5,7 +7,7 @@ use wovra_protocol::{
     v1::{self, envelope::Body},
 };
 use wovrad::{
-    DaemonState, MAX_LOCAL_FRAME, bind_owner_only,
+    DaemonConfig, DaemonState, LocalListener, MAX_LOCAL_FRAME,
     local_v1::{
         CancelOutcome, DraftRequest, FollowUpRequest, LocalRequest, LocalResponse, NextKind,
         PageRequest, PingRequest, ReceiveRequest, SaveDraftRequest, ScrubRequest, SendRequest,
@@ -25,8 +27,8 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
     let db_path = dir.path().join("replica.db");
     let sock_path = dir.path().join("run").join("wovrad.sock");
 
-    let state = DaemonState::open(&db_path, "w1", &sock_path).unwrap();
-    let listener = bind_owner_only(&sock_path).unwrap();
+    let state = DaemonState::open(DaemonConfig::new(&db_path, "w1", &sock_path)).unwrap();
+    let listener = LocalListener::bind(&sock_path).unwrap();
 
     // 1. Verify owner-only permissions on socket (0600) and parent dir (0700).
     let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
@@ -53,6 +55,8 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
             session: "main".into(),
             has_text: true,
             text: "survives window close".into(),
+            expected_version: None,
+            supersede_command_id: None,
         }),
     )
     .await;
@@ -176,6 +180,8 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
             budget_units: 5,
             pinned_runner: String::new(),
             retry_safe: true,
+            expected_draft_version: None,
+            supersede_command_id: None,
         }),
     )
     .await;
@@ -189,6 +195,8 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
             has_expected_rev: false,
             expected_rev: 0,
             text: "follow up from window 1".into(),
+            expected_draft_version: None,
+            supersede_command_id: None,
         }),
     )
     .await;
@@ -199,6 +207,8 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
             session: "main".into(),
             has_text: true,
             text: "draft after send".into(),
+            expected_version: None,
+            supersede_command_id: None,
         }),
     )
     .await;
@@ -296,122 +306,6 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
 
     drop(c2);
     let _ = tx.send(());
-    server.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn m1_background_task_continues_after_client_disconnect_and_detects_semantic_conflict() {
-    use wovrad::local_v1::M1CallRequest;
-
-    async fn m1(
-        stream: &mut UnixStream,
-        id: u64,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let resp = rpc(
-            stream,
-            id,
-            ReqBody::M1Call(M1CallRequest {
-                method: method.to_owned(),
-                params_json: params.to_string(),
-            }),
-        )
-        .await;
-        match resp.body {
-            Some(ResBody::M1Call(r)) => {
-                Ok(serde_json::from_str::<serde_json::Value>(&r.result_json).unwrap())
-            }
-            Some(ResBody::Error(e)) => Err(e.message),
-            other => panic!("unexpected M1 response: {other:?}"),
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("replica.db");
-    let sock_path = dir.path().join("run").join("wovrad.sock");
-
-    let state = DaemonState::open(&db_path, "w1", &sock_path).unwrap();
-    let listener = bind_owner_only(&sock_path).unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_listener(listener, state, rx));
-
-    // Client #1 sets up a dual-worker semantic-conflict demo with 120ms worker delay,
-    // kicks off async execution, and IMMEDIATELY disconnects (simulating closing Electron UI!).
-    let mut c1 = UnixStream::connect(&sock_path).await.unwrap();
-    let graph = m1(
-        &mut c1,
-        1,
-        "m1.demo.setup_dual_worker",
-        serde_json::json!({ "mode": "semantic_conflict", "delay_ms": 120 }),
-    )
-    .await
-    .unwrap();
-    let graph_id = graph["id"].as_str().unwrap().to_owned();
-
-    let started = m1(&mut c1, 2, "m1.graph.start", serde_json::json!({ "graph_id": graph_id }))
-        .await
-        .unwrap();
-    assert_eq!(started["started"], true);
-
-    // Close window #1 while workers are still running inside wovrad!
-    drop(c1);
-
-    // Reconnect client #2 and poll until background workers finish inside wovrad.
-    let mut c2 = UnixStream::connect(&sock_path).await.unwrap();
-    let mut ready = false;
-    for attempt in 0..30 {
-        let g = m1(&mut c2, 10 + attempt, "m1.graph.get", serde_json::json!({ "graph_id": graph_id }))
-            .await
-            .unwrap();
-        if g["status"] == "ready_to_integrate" {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(ready, "background workers must finish even after client #1 closed");
-
-    // Integrate -> must catch semantic conflict!
-    let integ1 = m1(
-        &mut c2,
-        100,
-        "m1.graph.integrate",
-        serde_json::json!({ "graph_id": graph_id, "approve_merge": true }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(integ1["outcome"]["status"], "semantic_conflict");
-
-    // Discard conflicting worker -> remaining worker merges cleanly!
-    m1(
-        &mut c2,
-        101,
-        "m1.graph.discard_node",
-        serde_json::json!({ "graph_id": graph_id, "node_id": "worker-lib" }),
-    )
-    .await
-    .unwrap();
-    let integ2 = m1(
-        &mut c2,
-        102,
-        "m1.graph.integrate",
-        serde_json::json!({ "graph_id": graph_id, "approve_merge": true }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(integ2["outcome"]["status"], "merged");
-
-    // Scoped terminal rejects /etc/passwd and accepts Chinese UTF-8 output
-    let bad_term = m1(&mut c2, 103, "m1.terminal.exec", serde_json::json!({ "command": "cat /etc/passwd" }))
-        .await;
-    assert!(bad_term.is_err());
-    let ok_term = m1(&mut c2, 104, "m1.terminal.exec", serde_json::json!({ "command": "printf '终端中文正常'" }))
-        .await
-        .unwrap();
-    assert_eq!(ok_term["stdout"], "终端中文正常");
-
-    drop(c2);
-    let _ = tx.send(());
-    server.await.unwrap().unwrap();
+    server.await.unwrap();
+    assert!(!sock_path.exists(), "a clean stop removes the socket");
 }

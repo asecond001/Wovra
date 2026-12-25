@@ -1,437 +1,601 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { activatePanel, layoutProblem, presetToLayout, SAFE_LAYOUT } from "../shared/layout";
 import type {
-  BlockView,
+  ApprovalBinding,
+  CreateTaskInput,
+  DemoMode,
+  DiffChunk,
+  DiffTarget,
+  GraphDetail,
+  GraphSummary,
   LayoutConfig,
   M1Overview,
-  MemoryScope,
-  OrdRange,
+  PanelRef,
+  PanelType,
   PendingBubble,
   PingInfo,
-  ReplicaStats,
-  TaskGraph,
   ThemeConfig,
 } from "../shared/types";
-import { VirtualDiffViewer } from "./VirtualDiffViewer";
 import { DeclarativePluginPane } from "./DeclarativePluginPane";
+import { decodeDraft, DraftStore, type PendingSend } from "./draft";
+import { errorText } from "./errors";
+import {
+  describeOutcome,
+  HostAlert,
+  HostApprovalBar,
+  pendingBinding,
+  type DiffReview,
+} from "./HostBar";
+import { LayoutTree } from "./LayoutTree";
+import { EMPTY_MEMORY_FORM, MemoryPanel, type MemoryForm } from "./MemoryPanel";
+import { usePages } from "./pages";
+import { outdatedReason, type DiffSource } from "./plugins";
+import { SESSION, SessionPanel, useTimeline, type Timeline } from "./SessionPanel";
+import { TerminalPanel, useTerminal } from "./TerminalPanel";
+import { themeProblem, themeStyle } from "./theme";
+import { VirtualDiffViewer } from "./VirtualDiffViewer";
+import { EMPTY_TASK_FORM, isActive, WorkersPanel, type TaskForm } from "./WorkersPanel";
 
-type RowItem =
-  | { kind: "block"; key: string; block: BlockView }
-  | { kind: "gap"; key: string; range: OrdRange }
-  | { kind: "bubble"; key: string; bubble: PendingBubble };
+const POLL_ACTIVE_MS = 1_000;
+const POLL_IDLE_MS = 5_000;
+const DIFF_CHUNK_BYTES = 256 * 1024;
+const MAX_DIFF_BYTES = 64 * 1024 * 1024;
+const DIFF_ATTEMPTS = 3;
+const EMPTY_DIFF: DiffSource = {
+  title: "长 Diff 查看器",
+  text: "",
+  state: "complete",
+  totalBytes: 0,
+};
 
-const SESSION = "main";
-const ROW_ESTIMATE_PX = 94;
-const OVERSCAN = 12;
+const readGraphs = (pendingOnly: boolean) => async (cursor: string | null) => {
+  const page = await window.wovra.m1ListGraphs(cursor, pendingOnly);
+  return { items: page.graphs, next: page.next_cursor };
+};
+const listGraphs = readGraphs(false);
+const listPendingGraphs = readGraphs(true);
 
 export function App() {
-  const [ping, setPing] = useState<PingInfo | null>(null);
-  const [stats, setStats] = useState<ReplicaStats | null>(null);
-  const [overview, setOverview] = useState<M1Overview | null>(null);
-
-  const [blocks, setBlocks] = useState<BlockView[]>([]);
-  const [gaps, setGaps] = useState<OrdRange[]>([]);
-  const [bubbles, setBubbles] = useState<PendingBubble[]>([]);
-  const [hasMore, setHasMore] = useState(true);
-  const [loadingPage, setLoadingPage] = useState(false);
-
-  const [draft, setDraft] = useState("");
-  const [isComposing, setIsComposing] = useState(false);
-  const [followUpTask, setFollowUpTask] = useState<string | null>(null);
   const [status, setStatus] = useState("正在连接 wovrad (M1 工作台)…");
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [ping, setPing] = useState<PingInfo | null>(null);
+  const [overview, setOverview] = useState<M1Overview | null>(null);
+  const [selectedGraphId, setSelectedGraphId] = useState<string | null>(null);
+  const [buddyId, setBuddyId] = useState<string | null>(null);
 
-  const [selectedBuddyId, setSelectedBuddyId] = useState<string>("buddy-lead");
-  const [activeGraphId, setActiveGraphId] = useState<string | null>(null);
-  const [diffTitle, setDiffTitle] = useState<string>("长 Diff 查看器");
-  const [diffText, setDiffText] = useState<string>("");
+  const [draft] = useState(
+    () =>
+      new DraftStore(
+        (stored, expectedVersion, supersede) =>
+          window.wovra.saveDraft(SESSION, stored, expectedVersion, supersede),
+        // Repeating a known command changes nothing and tells its state.
+        async (known) => (await transmit(known, 0)).state === "withdrawn",
+        setStatus
+      )
+  );
+  const [followUpTask, setFollowUpTask] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [graphBusy, setGraphBusy] = useState(false);
 
-  // Memory proposal form
-  const [memScopeKind, setMemScopeKind] = useState<"user" | "buddy_private" | "project">("project");
-  const [memTitle, setMemTitle] = useState("");
-  const [memContent, setMemContent] = useState("");
+  const [diff, setDiff] = useState<DiffSource>(EMPTY_DIFF);
+  const [memoryForm, setMemoryForm] = useState<MemoryForm>(EMPTY_MEMORY_FORM);
+  const [taskForm, setTaskForm] = useState<TaskForm>(EMPTY_TASK_FORM);
 
-  // Scoped terminal state
-  const [termInput, setTermInput] = useState("");
-  const [termLog, setTermLog] = useState<string[]>([
-    "Wovra 隔离工作区终端已就绪（支持中文 UTF-8，自动拒绝 /etc/passwd、~/.ssh 等宿主越权路径）",
-  ]);
+  const timeline = useTimeline(setStatus);
+  const scrollMemory = useRef<number | null>(null);
 
-  const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportH, setViewportH] = useState(480);
-  const draftTimerRef = useRef<number | null>(null);
+  // ------------------------------------------------------------ overview polling
 
-  const activeGraph: TaskGraph | null = useMemo(() => {
-    if (!overview || overview.graphs.length === 0) return null;
-    if (activeGraphId) {
-      return overview.graphs.find((g) => g.id === activeGraphId) ?? overview.graphs[0];
-    }
-    return overview.graphs[0];
-  }, [overview, activeGraphId]);
-
-  const refreshM1 = useCallback(async () => {
-    const ov = await window.wovra.m1Overview();
-    setOverview(ov);
-    if (!activeGraphId && ov.graphs.length > 0) {
-      setActiveGraphId(ov.graphs[0].id);
-    }
-    return ov;
-  }, [activeGraphId]);
-
-  const refreshReplicaAux = useCallback(async () => {
-    const [bList, st] = await Promise.all([
-      window.wovra.bubbles(SESSION),
-      window.wovra.stats(SESSION),
-    ]);
-    setBubbles(bList);
-    setStats(st);
+  const overviewInFlight = useRef<Promise<M1Overview> | null>(null);
+  const pollOverview = useCallback((): Promise<M1Overview> => {
+    overviewInFlight.current ??= window.wovra
+      .m1Overview()
+      .then((ov) => {
+        setOverview(ov);
+        // Keeps whichever graph the user chose, even if they chose it during this call.
+        setSelectedGraphId((prev) => prev ?? ov.graphs[0]?.id ?? ov.pending_graphs[0]?.id ?? null);
+        return ov;
+      })
+      .finally(() => {
+        overviewInFlight.current = null;
+      });
+    return overviewInFlight.current;
   }, []);
 
+  /** After a write: a poll that was already running may predate it, so fetch once more. */
+  const refresh = useCallback(async () => {
+    await overviewInFlight.current?.catch(() => undefined);
+    await pollOverview();
+  }, [pollOverview]);
+
+  const connected = overview !== null;
+  const anyActive = overview?.graphs.some(isActive) ?? false;
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
+    if (!connected) return;
+    let stopped = false;
+    let timer = 0;
+    const tick = async () => {
+      try {
+        await pollOverview();
+        if (!stopped) setConnectionError(null);
+      } catch (err) {
+        if (!stopped) setConnectionError(errorText(err));
+      }
+      if (!stopped) timer = window.setTimeout(tick, anyActive ? POLL_ACTIVE_MS : POLL_IDLE_MS);
+    };
+    timer = window.setTimeout(tick, anyActive ? POLL_ACTIVE_MS : POLL_IDLE_MS);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [connected, anyActive, pollOverview]);
+
+  // ------------------------------------------------------------ first connection
+
+  const loadTimeline = timeline.load;
+  useEffect(() => {
+    let stopped = false;
+    let timer = 0;
+    const connect = async () => {
       try {
         const t0 = performance.now();
-        const [pInfo, page, bList, savedDraft, st, ov] = await Promise.all([
+        const [p, saved, ov] = await Promise.all([
           window.wovra.ping(),
-          window.wovra.page(SESSION, null, 60),
-          window.wovra.bubbles(SESSION),
           window.wovra.draft(SESSION),
-          window.wovra.stats(SESSION),
-          window.wovra.m1Overview(),
+          pollOverview(),
+          loadTimeline(),
         ]);
-        if (cancelled) return;
-        setPing(pInfo);
-        setBlocks(page.blocks);
-        setGaps(page.gaps);
-        setHasMore(page.hasMore);
-        setBubbles(bList);
-        setStats(st);
-        setOverview(ov);
-        if (ov.graphs.length > 0) setActiveGraphId(ov.graphs[0].id);
-        if (savedDraft) setDraft(savedDraft);
+        // Asked only after the draft was read: a message queued in between is then found here.
+        const doc = decodeDraft(saved.text);
+        const queued = doc.sends.length > 0 ? await queuedCommands() : new Set<string>();
+        if (stopped) return;
+        setPing(p);
+        draft.restore(doc, saved.version, queued);
+        const unfinished = draft.pending;
+        if (unfinished) setFollowUpTask((prev) => prev ?? unfinished.followUp);
+        setBuddyId((prev) => prev ?? ov.buddies[0]?.id ?? null);
+        setConnectionError(null);
         setStatus(
-          `已连接 wovrad (PID ${pInfo.pid}) · M1 就绪 · 首屏 60 块 ${(performance.now() - t0).toFixed(1)} ms`
+          (unfinished
+            ? "上次发送未完成，草稿已恢复 · "
+            : doc.sends.length > 0
+              ? "上次发送已确认入队，未重复发送 · "
+              : "") +
+          `已连接 wovrad (PID ${p.pid}) · 工作区 ${ov.workspace_id} · 首屏 60 块 ${(
+            performance.now() - t0
+          ).toFixed(1)} ms`
         );
-        requestAnimationFrame(() => {
-          const el = scrollerRef.current;
-          if (el) el.scrollTop = el.scrollHeight;
-        });
       } catch (err) {
-        if (!cancelled) setStatus(`连接失败: ${String(err)}`);
+        if (stopped) return;
+        setConnectionError(errorText(err));
+        setStatus("尚未连接 wovrad，稍后自动重试");
+        timer = window.setTimeout(connect, POLL_IDLE_MS);
       }
-    })();
-    return () => {
-      cancelled = true;
     };
-  }, []);
+    void connect();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [draft, loadTimeline, pollOverview]);
 
-  // Poll active graph while running so live updates stream cleanly in UI.
+  // ------------------------------------------------------------ draft durability
+
   useEffect(() => {
-    if (!activeGraph || activeGraph.status !== "running") return;
-    const id = window.setInterval(() => {
-      void refreshM1();
-    }, 600);
-    return () => window.clearInterval(id);
-  }, [activeGraph, refreshM1]);
+    const unsubscribe = window.wovra.onFlushRequest(() => draft.flush());
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!draft.dirty) return;
+      e.preventDefault();
+      draft.flush().catch((err: unknown) => setStatus(`草稿保存失败: ${errorText(err)}`));
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [draft]);
 
-  const rows: RowItem[] = useMemo(() => {
-    const out: RowItem[] = [];
-    const minLoaded = blocks[0]?.ord ?? 0;
-    const sortedGaps = [...gaps].sort((a, b) => a.start - b.start);
-    let gi = 0;
-    for (const b of blocks) {
-      while (gi < sortedGaps.length && sortedGaps[gi].end < b.ord) {
-        if (sortedGaps[gi].end + 1 >= minLoaded) {
-          out.push({
-            kind: "gap",
-            key: `gap:${sortedGaps[gi].start}-${sortedGaps[gi].end}`,
-            range: sortedGaps[gi],
-          });
-        }
-        gi++;
-      }
-      out.push({ kind: "block", key: `blk:${b.ord}:${b.blockId}`, block: b });
-    }
-    while (gi < sortedGaps.length) {
-      if (sortedGaps[gi].end + 1 >= minLoaded) {
-        out.push({
-          kind: "gap",
-          key: `gap:${sortedGaps[gi].start}-${sortedGaps[gi].end}`,
-          range: sortedGaps[gi],
-        });
-      }
-      gi++;
-    }
-    for (const bub of bubbles) {
-      out.push({ kind: "bubble", key: `bub:${bub.commandId}`, bubble: bub });
-    }
-    return out;
-  }, [blocks, gaps, bubbles]);
-
-  const loadOlderPage = useCallback(async () => {
-    if (loadingPage || !hasMore || blocks.length === 0) return;
-    setLoadingPage(true);
-    try {
-      const el = scrollerRef.current;
-      const prevHeight = el?.scrollHeight ?? 0;
-      const prevScrollTop = el?.scrollTop ?? 0;
-      const t0 = performance.now();
-      const page = await window.wovra.page(SESSION, blocks[0].ord, 60);
-      setHasMore(page.hasMore);
-      if (page.blocks.length > 0 || page.gaps.length > 0) {
-        setBlocks((prev) => {
-          const map = new Map<number, BlockView>();
-          for (const b of page.blocks) map.set(b.ord, b);
-          for (const b of prev) map.set(b.ord, b);
-          return Array.from(map.values()).sort((a, b) => a.ord - b.ord);
-        });
-        setGaps((prev) => {
-          const map = new Map<number, OrdRange>();
-          for (const g of prev) map.set(g.start, g);
-          for (const g of page.gaps) map.set(g.start, g);
-          return Array.from(map.values()).sort((a, b) => a.start - b.start);
-        });
-        requestAnimationFrame(() => {
-          if (el) {
-            const delta = el.scrollHeight - prevHeight;
-            el.scrollTop = prevScrollTop + Math.max(0, delta);
-          }
-        });
-      }
-      setStatus(`向上翻页 60 块耗时 ${(performance.now() - t0).toFixed(2)} ms`);
-    } catch (err) {
-      setStatus(`翻页失败: ${String(err)}`);
-    } finally {
-      setLoadingPage(false);
-    }
-  }, [blocks, hasMore, loadingPage]);
-
-  const onDraftChange = (val: string) => {
-    setDraft(val);
-    if (draftTimerRef.current !== null) window.clearTimeout(draftTimerRef.current);
-    draftTimerRef.current = window.setTimeout(async () => {
-      const t0 = performance.now();
-      await window.wovra.saveDraft(SESSION, val.length > 0 ? val : null);
-      setStatus(`草稿已落盘 (${(performance.now() - t0).toFixed(2)} ms)`);
-    }, 200);
-  };
-
-  const onSend = async () => {
-    const text = draft.trim();
-    if (!text) return;
-    if (draftTimerRef.current !== null) window.clearTimeout(draftTimerRef.current);
+  const sendLock = useRef(false);
+  const send = async () => {
+    if (sendLock.current || !draft.getText().trim()) return;
+    sendLock.current = true;
+    setSending(true);
     const t0 = performance.now();
+    let sent: string | null = null;
     try {
-      const suffix = Math.random().toString(36).slice(2, 10);
-      if (followUpTask) {
-        await window.wovra.followUp({
-          commandId: `desk-fu-${suffix}`,
-          session: SESSION,
-          task: followUpTask,
-          expectedRev: null,
-          text,
-        });
-        setStatus(`追问已落盘 (${(performance.now() - t0).toFixed(2)} ms)`);
-      } else {
-        await window.wovra.send({
-          commandId: `desk-cmd-${suffix}`,
-          session: SESSION,
-          task: `desk-task-${Date.now()}`,
-          text,
-          budgetUnits: 10,
-          pinnedRunner: "",
-          retrySafe: true,
-        });
-        setStatus(`待发气泡已落盘 (${(performance.now() - t0).toFixed(2)} ms)`);
+      const earlier = draft.pending;
+      const isRetry = earlier?.text === draft.getText() && earlier.followUp === followUpTask;
+      if (earlier && !isRetry) {
+        // The text was changed after an attempt with an unknown outcome. If that attempt did
+        // arrive, only what was added since is still to be sent.
+        if ((await queuedCommands()).has(earlier.commandId)) {
+          draft.confirmSend(earlier.commandId);
+          await timeline.refreshAux();
+        } else {
+          draft.forgetSend(earlier.commandId);
+        }
+        if (!draft.getText().trim()) {
+          setStatus("上一次发送已确认入队，没有新的内容需要发送");
+          return;
+        }
       }
-      setDraft("");
-      setFollowUpTask(null);
-      await refreshReplicaAux();
+      // An unconfirmed attempt keeps its ID, so wovrad recognises the repeat.
+      const attempt = await draft.beginSend(
+        draft.pending ?? {
+          commandId: `desk-cmd-${crypto.randomUUID()}`,
+          task: followUpTask ?? `desk-task-${crypto.randomUUID()}`,
+          followUp: followUpTask,
+        }
+      );
+      if (!attempt) {
+        setStatus("这份草稿刚在别处改过或已发送，这里已更新；请确认内容后再发送");
+        return;
+      }
+      const { commandId, followUp } = attempt;
+      sent = commandId;
+      const bubble = await transmit(attempt, attempt.expectedDraftVersion);
+      if (bubble.state === "withdrawn") {
+        draft.forgetSend(commandId, true);
+        setStatus("这条消息已在别处撤回，草稿保留；再次发送会作为新消息");
+        return;
+      }
+      draft.confirmSend(commandId);
+      draft.flush().catch((err: unknown) => setStatus(`草稿保存失败: ${errorText(err)}`));
+      setFollowUpTask((cur) => (cur === followUp ? null : cur));
+      scrollMemory.current = null;
+      await timeline.refreshAux();
+      setStatus(
+        `${followUp ? "追问" : "待发气泡"}已落盘 (${(performance.now() - t0).toFixed(2)} ms)`
+      );
     } catch (err) {
-      setStatus(`提交失败: ${String(err)}`);
+      if (sent !== null && errorText(err).includes("ERR_COMMAND_SUPERSEDED")) {
+        // Another window took this message over, changed it and sends it under its own ID.
+        draft.confirmSend(sent);
+        draft.flush().catch((e: unknown) => setStatus(`草稿保存失败: ${errorText(e)}`));
+        setStatus("另一窗口已接管并改写这条消息，本窗口没有重复发送");
+        return;
+      }
+      setStatus(`提交失败: ${errorText(err)}（草稿保留，重试沿用同一编号）`);
+    } finally {
+      sendLock.current = false;
+      setSending(false);
     }
   };
 
-  // M1 Actions
-  const switchTheme = async (theme: ThemeConfig) => {
-    const res = await window.wovra.m1SetTheme(JSON.stringify(theme));
-    await refreshM1();
-    setStatus(
-      res.fell_back
-        ? `主题对比度不达标已自动回退：${res.warning}`
-        : `已切换主题：${res.theme.name}（对比度 ${res.contrast_ratio.toFixed(1)}:1）`
+  // ------------------------------------------------------------ layout
+
+  const [layout, setLayout] = useState<LayoutConfig>(SAFE_LAYOUT);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const layoutLoaded = useRef(false);
+  useEffect(() => {
+    if (!overview || layoutLoaded.current) return;
+    layoutLoaded.current = true;
+    const problem = layoutProblem(overview.layout);
+    setLayoutError(problem);
+    if (!problem) setLayout(overview.layout);
+  }, [overview]);
+
+  const saveLayout = (next: LayoutConfig, done?: string) => {
+    setLayout(next);
+    window.wovra.m1SetLayout(next).then(
+      () => done && setStatus(done),
+      (err: unknown) => setStatus(`布局未保存: ${errorText(err)}`)
     );
   };
-
-  const updateLayout = async (patch: Partial<LayoutConfig>) => {
-    if (!overview) return;
-    const next = { ...overview.layout, ...patch };
-    await window.wovra.m1SetLayout(next);
-    await refreshM1();
-  };
-
-  const switchLayoutPreset = async (presetId: string) => {
-    const saved = await window.wovra.m1SetLayout({ preset_id: presetId });
-    await refreshM1();
-    setStatus(`已切换并持久化布局：${saved.name}`);
-  };
-
-  const launchDemoGraph = async (mode: "semantic_conflict" | "clean_merge" | "codex_live") => {
-    try {
-      const g = await window.wovra.m1SetupDemoGraph(mode, mode === "codex_live" ? 0 : 120);
-      setActiveGraphId(g.id);
-      await window.wovra.m1StartGraph(g.id);
-      await refreshM1();
-      setStatus(`已在 wovrad 后台启动任务图 ${g.id}（关闭窗口仍会继续执行）`);
-    } catch (err) {
-      setStatus(`启动任务图失败: ${String(err)}`);
+  /** In safe mode the stored layout is left untouched until the user picks a replacement. */
+  const adjustLayout = (next: LayoutConfig) => (layoutError ? setLayout(next) : saveLayout(next));
+  const chooseLayout = (preset: LayoutConfig) => {
+    const next = presetToLayout(preset);
+    const problem = layoutProblem(next);
+    if (problem) {
+      setStatus(`布局「${preset.name}」无效，未应用：${problem}`);
+      return;
     }
+    setLayoutError(null);
+    saveLayout(next, `已切换并保存布局：${next.name}`);
   };
+  const showPanel = (type: PanelType, tabId?: string) =>
+    adjustLayout(activatePanel(layout, type, tabId));
 
-  const integrateActive = async (approveMerge: boolean) => {
-    if (!activeGraph) return;
-    try {
-      const res = await window.wovra.m1IntegrateGraph(activeGraph.id, approveMerge);
-      await refreshM1();
-      if (res.outcome.combined_diff) {
-        setDiffTitle(`集成 Diff · ${activeGraph.id} (${res.outcome.status})`);
-        setDiffText(res.outcome.combined_diff);
-      }
-      setStatus(`集成结果: ${res.outcome.status}`);
-    } catch (err) {
-      setStatus(`集成失败: ${String(err)}`);
-    }
-  };
-
-  const discardWorker = async (nodeId: string) => {
-    if (!activeGraph) return;
-    await window.wovra.m1DiscardNode(activeGraph.id, nodeId);
-    await refreshM1();
-    setStatus(`已丢弃 Worker ${nodeId} 的改动`);
-  };
-
-  const submitMemoryProposal = async () => {
-    if (!overview || !memContent.trim()) return;
-    let scope: MemoryScope;
-    if (memScopeKind === "user") scope = { kind: "user" };
-    else if (memScopeKind === "buddy_private") {
-      scope = { kind: "buddy_private", buddy_id: selectedBuddyId, device_id: overview.local_device_id };
-    } else {
-      scope = { kind: "project", project_id: "wovra" };
-    }
-    const prop = await window.wovra.m1ProposeMemory({
-      id: `prop-${Date.now()}`,
-      scope,
-      title: memTitle.trim() || "未命名记忆提案",
-      content: memContent.trim(),
-      source: "lead_proposal",
-      proposed_by: selectedBuddyId,
-      allowed_models: ["codex"],
-    });
-    setMemTitle("");
-    setMemContent("");
-    await refreshM1();
-    setStatus(`记忆提案已提交（状态: ${prop.status}）`);
-  };
-
-  const testUnauthorizedRead = async () => {
-    if (!overview) return;
-    try {
-      await window.wovra.m1QueryMemory({
-        caller: {
-          actor_id: "untrusted-worker",
-          is_user: false,
-          device_id: "unknown-runner",
-          buddy_id: "buddy-reviewer",
-          project_id: "other-project",
-          task_id: null,
-          model: "unapproved-model",
-          allow_user_scope: false,
-          now_ms: Date.now(),
-        },
-        scope: { kind: "buddy_private", buddy_id: "buddy-lead", device_id: overview.local_device_id },
-      });
-      setStatus("警告：未拦截越权请求");
-    } catch (err) {
-      await refreshM1();
-      setStatus(`越权记忆读取已拒绝并记入审计：${String(err)}`);
-    }
-  };
-
-  const runTerminal = async (cmdOverride?: string) => {
-    const cmd = (cmdOverride ?? termInput).trim();
-    if (!cmd) return;
-    setTermInput("");
-    try {
-      const out = await window.wovra.m1ExecTerminal(cmd);
-      setTermLog((prev) => [
-        ...prev.slice(-80),
-        `$ ${cmd}`,
-        ...(out.stdout ? [out.stdout.trimEnd()] : []),
-        ...(out.stderr ? [`[stderr] ${out.stderr.trimEnd()}`] : []),
-        `[exit ${out.exit_code}]`,
-      ]);
-    } catch (err) {
-      await refreshM1();
-      setTermLog((prev) => [...prev.slice(-80), `$ ${cmd}`, `[DENIED] ${String(err)}`]);
-    }
-  };
-
-  const loadSampleLongDiff = async () => {
-    const sample = await window.wovra.m1SampleLargeDiff(4000);
-    setDiffTitle(`4,000 行长 Diff 样本（${(sample.bytes / 1024).toFixed(0)} KiB）`);
-    setDiffText(sample.diff);
-    await updateLayout({ active_center_tab: "diff" });
-  };
+  // ------------------------------------------------------------ theme
 
   const theme = overview?.theme;
-  const layout = overview?.layout;
-  const themeStyle = useMemo<CSSProperties>(() => {
-    if (!theme) return {};
-    return {
-      ["--bg-base" as string]: theme.tokens.bg_base,
-      ["--bg-panel" as string]: theme.tokens.bg_panel,
-      ["--bg-elevated" as string]: theme.tokens.bg_elevated,
-      ["--fg-primary" as string]: theme.tokens.fg_primary,
-      ["--fg-muted" as string]: theme.tokens.fg_muted,
-      ["--border-color" as string]: theme.tokens.border,
-      ["--accent" as string]: theme.tokens.accent,
-      ["--editor-bg" as string]: theme.tokens.editor_bg,
-      ["--terminal-bg" as string]: theme.tokens.terminal_bg,
-      ["--terminal-fg" as string]: theme.tokens.terminal_fg,
-      ["--font-ui" as string]: theme.fonts.ui,
-      ["--font-code" as string]: theme.fonts.code,
-      ["--font-term" as string]: theme.fonts.terminal,
-    };
-  }, [theme]);
+  const themeError = useMemo(() => (theme ? themeProblem(theme) : null), [theme]);
+  const style = useMemo(
+    () => (theme && !themeError ? themeStyle(theme) : undefined),
+    [theme, themeError]
+  );
+  const switchTheme = async (next: ThemeConfig) => {
+    try {
+      const res = await window.wovra.m1SetTheme(JSON.stringify(next));
+      await refresh();
+      setStatus(
+        res.fell_back
+          ? `主题不可用，已回退：${res.warning}`
+          : `已切换主题：${res.theme.name}（对比度 ${res.contrast_ratio.toFixed(1)}:1）`
+      );
+    } catch (err) {
+      setStatus(`切换主题失败: ${errorText(err)}`);
+    }
+  };
 
-  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_ESTIMATE_PX) - OVERSCAN);
-  const visibleCount = Math.ceil(viewportH / ROW_ESTIMATE_PX) + OVERSCAN * 2;
-  const endIdx = Math.min(rows.length, startIdx + visibleCount);
-  const topPad = startIdx * ROW_ESTIMATE_PX;
-  const bottomPad = Math.max(0, (rows.length - endIdx) * ROW_ESTIMATE_PX);
+  // ------------------------------------------------------------ task graphs
 
-  const pendingProposals = overview?.proposals.filter((p) => p.status === "pending").length ?? 0;
+  const olderGraphs = usePages("graphs", listGraphs, setStatus);
+  // Read again whenever the waiting graphs change, so a settled one does not linger.
+  const pendingKey = useMemo(
+    () =>
+      JSON.stringify([
+        overview?.pending_graph_total,
+        overview?.pending_graphs.map((g) => [g.id, g.version]),
+      ]),
+    [overview]
+  );
+  const olderPending = usePages(pendingKey, listPendingGraphs, setStatus);
+  const pending = useMemo(() => {
+    const rows = [...(overview?.pending_graphs ?? []), ...olderPending.items];
+    return rows.filter((g, i) => rows.findIndex((x) => x.id === g.id) === i);
+  }, [overview, olderPending.items]);
+  const live = useMemo(() => {
+    const rows = overview ? [...overview.pending_graphs, ...overview.graphs] : [];
+    return new Map(rows.map((g) => [g.id, g]));
+  }, [overview]);
+  const selectedLive = selectedGraphId ? live.get(selectedGraphId) : undefined;
+  const detail = useGraphDetail(selectedGraphId, selectedLive, overview, setStatus);
+  // Newest report wins: the overview, then the loaded detail, then the page it was listed on.
+  const graphs = useMemo(() => {
+    const rows = new Map<string, GraphSummary>(
+      [...olderGraphs.items, ...olderPending.items].map((g) => [g.id, g])
+    );
+    if (detail) rows.set(detail.id, detail);
+    for (const [id, g] of live) rows.set(id, g);
+    return [...rows.values()].sort((a, b) => b.created_at_ms - a.created_at_ms);
+  }, [olderGraphs.items, olderPending.items, detail, live]);
+  const summary = graphs.find((g) => g.id === selectedGraphId) ?? null;
+
+  const graphLock = useRef(false);
+  const graphAction = async (label: string, action: () => Promise<string>): Promise<boolean> => {
+    if (graphLock.current) return false;
+    graphLock.current = true;
+    setGraphBusy(true);
+    try {
+      const done = await action();
+      await refresh();
+      setStatus(done);
+      return true;
+    } catch (err) {
+      await refresh().catch(() => undefined);
+      setStatus(`${label}失败: ${errorText(err)}`);
+      return false;
+    } finally {
+      graphLock.current = false;
+      setGraphBusy(false);
+    }
+  };
+
+  const createAndStart = (create: () => Promise<{ graph_id: string }>) =>
+    graphAction("提交任务", async () => {
+      const { graph_id } = await create();
+      setSelectedGraphId(graph_id);
+      try {
+        await window.wovra.m1StartGraph(graph_id);
+      } catch (err) {
+        return `任务图 ${graph_id} 已创建，但启动失败: ${errorText(err)}`;
+      }
+      return `已在 wovrad 后台启动任务图 ${graph_id}（关闭窗口仍会继续执行）`;
+    });
+
+  const integrate = (graphId: string, binding: ApprovalBinding | null) =>
+    graphAction(binding ? "合并" : "组合测试", async () => {
+      const outcome = binding
+        ? await window.wovra.m1IntegrateGraph(graphId, true, binding)
+        : await window.wovra.m1IntegrateGraph(graphId, false);
+      return `集成结果: ${describeOutcome(outcome.status).text}`;
+    });
+
+  /** The one candidate whose whole diff was asked for, and whether all of it arrived. */
+  const [fullDiff, setFullDiff] = useState<{ candidateId: string; complete: boolean } | null>(null);
+  const diffRead = useRef(0);
+  const openDiff = (source: DiffSource) => {
+    diffRead.current++; // pieces still arriving belong to the diff that was open before
+    setDiff(source);
+    showPanel("diff");
+  };
+  const loadFullDiff = async (source: DiffSource) => {
+    const { target } = source;
+    if (!target) return;
+    const read = ++diffRead.current;
+    const superseded = () => read !== diffRead.current;
+    try {
+      const whole = await readWholeDiff(target, superseded);
+      if (superseded()) return;
+      if (!whole) {
+        setDiff({ ...source, text: "", totalBytes: 0, state: "not_ready" });
+        return;
+      }
+      const { text, totalBytes, complete } = whole;
+      setDiff({ ...source, text, totalBytes, state: complete ? "complete" : "incomplete" });
+      if ("candidateId" in target) setFullDiff({ candidateId: target.candidateId, complete });
+    } catch (err) {
+      if (!superseded()) setStatus(`加载完整 Diff 失败: ${errorText(err)}`);
+    }
+  };
+  const candidate = detail?.integration ?? null;
+  const review: DiffReview =
+    fullDiff && fullDiff.candidateId === candidate?.candidate_id
+      ? fullDiff.complete
+        ? "complete"
+        : "incomplete"
+      : candidate && !candidate.diff_truncated
+        ? "complete"
+        : "preview";
+  const diffOutdated = outdatedReason(diff, detail);
+
+  const terminal = useTerminal(() => void refresh().catch(() => undefined));
+
+  // ------------------------------------------------------------ rendering
+
+  const buddy = buddyId ?? overview?.buddies[0]?.id ?? "";
+  const pendingProposals = overview?.pending_proposal_total ?? 0;
+  const waitingElsewhere = pending.filter((g) => g.id !== summary?.id);
+  const waitingTotal =
+    (overview?.pending_graph_total ?? 0) - (pending.length - waitingElsewhere.length);
+  const toApprove = waitingElsewhere.filter((g) => pendingBinding(g)).length;
+
+  const tabLabel = (tab: PanelRef) =>
+    tab.panel_type === "memory" && pendingProposals > 0
+      ? `${tab.title} (${pendingProposals})`
+      : tab.title;
+
+  const renderPanel = (type: PanelType, pluginId: string | null) => {
+    if (type === "session") {
+      return (
+        <SessionPanel
+          timeline={timeline}
+          scrollMemory={scrollMemory}
+          draft={draft}
+          followUpTask={followUpTask}
+          onFollowUp={setFollowUpTask}
+          sending={sending}
+          onSend={() => void send()}
+          onStatus={setStatus}
+        />
+      );
+    }
+    if (!overview) return <div className="empty-hint">等待连接 wovrad…</div>;
+    switch (type) {
+      case "buddies":
+        return (
+          <BuddiesPanel
+            overview={overview}
+            buddyId={buddy}
+            onSelect={setBuddyId}
+            timeline={timeline}
+            pendingProposals={pendingProposals}
+            onStatus={setStatus}
+          />
+        );
+      case "diff":
+        return (
+          <VirtualDiffViewer
+            title={diff.title}
+            diffText={diffOutdated ? "" : diff.text}
+            state={diff.state}
+            totalBytes={diff.totalBytes}
+            outdated={diffOutdated}
+            onLoadFull={diff.target ? () => void loadFullDiff(diff) : undefined}
+            onLoadSample={() =>
+              void window.wovra.m1SampleLargeDiff(4000).then(
+                (s) =>
+                  openDiff({ ...EMPTY_DIFF, title: "长 Diff 样本", text: s.diff, totalBytes: s.bytes }),
+                (err: unknown) => setStatus(`加载样本失败: ${errorText(err)}`)
+              )
+            }
+          />
+        );
+      case "memory":
+        return (
+          <MemoryPanel
+            overview={overview}
+            buddyId={buddy}
+            form={memoryForm}
+            onForm={setMemoryForm}
+            refresh={refresh}
+            onStatus={setStatus}
+          />
+        );
+      case "workers":
+        return (
+          <WorkersPanel
+            overview={overview}
+            graphs={graphs}
+            more={{
+              loading: olderGraphs.loading,
+              done: olderGraphs.done,
+              load: () => olderGraphs.loadMore(new Set(graphs.map((g) => g.id))),
+            }}
+            pending={pending}
+            morePending={{
+              loading: olderPending.loading,
+              done: olderPending.done,
+              load: () => olderPending.loadMore(new Set(pending.map((g) => g.id))),
+            }}
+            buddyId={buddy}
+            summary={summary}
+            detail={detail}
+            busy={graphBusy}
+            form={taskForm}
+            onForm={setTaskForm}
+            onSelect={setSelectedGraphId}
+            onCreate={(input: CreateTaskInput) =>
+              createAndStart(() => window.wovra.m1CreateTask(input))
+            }
+            onDemo={(mode: DemoMode) =>
+              void createAndStart(() => window.wovra.m1SetupDemoGraph(mode))
+            }
+            onStart={(id) =>
+              void graphAction("启动", async () => {
+                await window.wovra.m1StartGraph(id);
+                return `已启动任务图 ${id}`;
+              })
+            }
+            onDiscard={(id, nodeId) =>
+              void graphAction("丢弃", async () => {
+                await window.wovra.m1DiscardNode(id, nodeId);
+                return `已丢弃 Worker ${nodeId} 的改动`;
+              })
+            }
+            onRetry={(id, nodeId) =>
+              void graphAction("重试", async () => {
+                await window.wovra.m1RetryNode(id, nodeId);
+                return `已重新启动 Worker ${nodeId}`;
+              })
+            }
+            onVerify={(id) => void integrate(id, null)}
+            onInspectDiff={openDiff}
+          />
+        );
+      case "plugin":
+        return (
+          <div className="scroll-pane">
+            <DeclarativePluginPane
+              plugins={overview.plugins}
+              graph={detail}
+              pluginId={pluginId}
+              onInspectDiff={openDiff}
+              onCreateDraft={(text) => {
+                const cur = draft.getText();
+                draft.set(cur ? `${cur}\n${text}` : text);
+                showPanel("session");
+                setStatus("扩展内容已填入草稿，确认后再发送");
+              }}
+            />
+          </div>
+        );
+      case "terminal":
+        return <TerminalPanel terminal={terminal} workspaceDir={overview.workspace_dir} />;
+    }
+  };
 
   return (
-    <div className="workbench" style={themeStyle}>
-      {/* Host-fixed trust & security header (immutable by theme.json per ADR §4.2) */}
+    <div className="workbench" style={style}>
       <header className="topbar">
         <div className="topbar-left">
           <strong>Wovra M1 工作台</strong>
           <span className="host-trust-badge">
-            wovrad PID {ping?.pid ?? "—"} · Sandbox+IPC 隔离 · Codex{" "}
-            {overview?.codex.available ? overview.codex.version ?? "ready" : "offline"}
+            wovrad PID {ping?.pid ?? "—"} · 账户 {overview?.account_id ?? "未核验"} · 工作区{" "}
+            {overview?.workspace_id ?? "未核验"} · Codex{" "}
+            {overview?.codex.available ? (overview.codex.version ?? "ready") : "offline"}
           </span>
         </div>
-
         <div className="topbar-controls">
           <div className="btn-group">
-            {(overview?.layout_presets ?? []).map((p) => (
+            {overview?.layout_presets.map((p) => (
               <button
                 key={p.preset_id}
-                className={layout?.preset_id === p.preset_id ? "active" : ""}
-                onClick={() => void switchLayoutPreset(p.preset_id)}
+                data-preset={p.preset_id}
+                className={!layoutError && layout.preset_id === p.preset_id ? "active" : ""}
+                onClick={() => chooseLayout(p)}
               >
                 {p.name}
               </button>
@@ -441,489 +605,269 @@ export function App() {
             aria-label="主题选择"
             value={theme?.id ?? ""}
             onChange={(e) => {
-              const target = overview?.theme_presets.find((t) => t.id === e.target.value);
-              if (target) void switchTheme(target);
+              const next = overview?.theme_presets.find((t) => t.id === e.target.value);
+              if (next) void switchTheme(next);
             }}
           >
-            {(overview?.theme_presets ?? []).map((t) => (
+            {overview?.theme_presets.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.name}
               </option>
             ))}
           </select>
           <button
-            onClick={() => void updateLayout({ show_terminal: !(layout?.show_terminal ?? true) })}
+            onClick={() => adjustLayout({ ...layout, show_terminal: !layout.show_terminal })}
           >
-            {layout?.show_terminal ? "隐藏终端" : "显示终端"}
+            {layout.show_terminal ? "隐藏终端" : "显示终端"}
           </button>
         </div>
       </header>
 
-      <div className="status-strip">{status}</div>
-
-      {/* 3-column dockable body */}
-      <div className="body-row">
-        {(layout?.show_left ?? true) && (
-          <aside className="pane left-pane" style={{ width: layout?.left_width_px ?? 240 }}>
-            <div className="pane-title">伙伴与角色 (Buddy / Persona)</div>
-            {(overview?.buddies ?? []).map((b) => {
-              const persona = overview?.personas.find((p) => p.id === b.persona_id);
-              return (
-                <div
-                  key={b.id}
-                  className={`buddy-item ${selectedBuddyId === b.id ? "selected" : ""}`}
-                  onClick={() => setSelectedBuddyId(b.id)}
-                >
-                  <div className="buddy-name">
-                    <span className="dot" style={{ background: b.accent_hex }} />
-                    {b.name}
-                  </div>
-                  <div className="meta">
-                    {persona ? `${persona.name} v${persona.version} · ${persona.model_preference}` : b.title}
-                  </div>
-                </div>
-              );
-            })}
-
-            <div className="pane-title" style={{ marginTop: 14 }}>
-              引擎适配器 (Codex)
-            </div>
-            <div className="sub-card">
-              <div className="kv-row">
-                <span>引擎</span>
-                <strong>{overview?.codex.engine ?? "codex"}</strong>
-              </div>
-              <div className="kv-row">
-                <span>沙箱模式</span>
-                <span className="meta">{overview?.codex.sandbox_mode ?? "workspace-write"}</span>
-              </div>
-              <div className="kv-row">
-                <span>状态</span>
-                <span className="meta">
-                  {overview?.codex.available ? overview.codex.version ?? "已就绪" : "未找到"}
-                </span>
-              </div>
-            </div>
-
-            <div className="pane-title" style={{ marginTop: 14 }}>
-              副本与扩展
-            </div>
-            <div className="sub-card">
-              <div className="meta">
-                本地块: {blocks.length} / {stats?.presentBlocks ?? 0} (缺页 {stats?.gapCount ?? 0})
-              </div>
-              <div className="meta">待审记忆提案: {pendingProposals}</div>
-              <div className="meta">声明式扩展: {overview?.plugins.length ?? 0}</div>
-              <button
-                style={{ marginTop: 8, width: "100%" }}
-                onClick={async () => {
-                  const clean = await window.wovra.scrub();
-                  await refreshReplicaAux();
-                  setStatus(`Replica WAL Scrub: ${clean ? "已截断归零" : "有读占用"}`);
-                }}
-              >
-                Scrub WAL
-              </button>
-            </div>
-          </aside>
-        )}
-
-        {/* Center tabbed workspace */}
-        <section className="pane center-pane">
-          <div className="tabbar">
-            <button
-              className={layout?.active_center_tab === "session" ? "active" : ""}
-              onClick={() => void updateLayout({ active_center_tab: "session" })}
-            >
-              会话时间线 (10万块)
-            </button>
-            <button
-              className={layout?.active_center_tab === "diff" ? "active" : ""}
-              onClick={() => void updateLayout({ active_center_tab: "diff" })}
-            >
-              长 Diff 查看器
-            </button>
-            <button
-              className={layout?.active_center_tab === "memory" ? "active" : ""}
-              onClick={() => void updateLayout({ active_center_tab: "memory" })}
-            >
-              记忆与提案 {pendingProposals > 0 ? `(${pendingProposals})` : ""}
-            </button>
-          </div>
-
-          {layout?.active_center_tab === "diff" && (
-            <VirtualDiffViewer
-              title={diffTitle}
-              diffText={diffText}
-              onLoadSample={() => void loadSampleLongDiff()}
-            />
-          )}
-
-          {layout?.active_center_tab === "memory" && (
-            <div className="scroll-pane">
-              <div className="sub-card">
-                <div className="sub-title">提交记忆提案（三域隔离 + 自动去重 + 用户确认）</div>
-                <div className="form-row">
-                  <select
-                    value={memScopeKind}
-                    onChange={(e) => setMemScopeKind(e.target.value as "user" | "buddy_private" | "project")}
-                  >
-                    <option value="project">项目域 (project:wovra)</option>
-                    <option value="buddy_private">伙伴私密域 (buddy_private)</option>
-                    <option value="user">用户域 (user)</option>
-                  </select>
-                  <input
-                    value={memTitle}
-                    onChange={(e) => setMemTitle(e.target.value)}
-                    placeholder="标题（例如：合入前必须跑组合测试）"
-                  />
-                </div>
-                <div className="form-row">
-                  <input
-                    value={memContent}
-                    onChange={(e) => setMemContent(e.target.value)}
-                    placeholder="记忆正文（支持中文）"
-                  />
-                  <button className="primary" onClick={() => void submitMemoryProposal()}>
-                    提议
-                  </button>
-                  <button className="danger" onClick={() => void testUnauthorizedRead()}>
-                    演练越权拒绝
-                  </button>
-                </div>
-              </div>
-
-              <div className="pane-title">待审提案 ({overview?.proposals.length ?? 0})</div>
-              {(overview?.proposals ?? []).map((p) => (
-                <div key={p.id} className="sub-card">
-                  <div className="kv-row">
-                    <strong>{p.title || "(已清除)"}</strong>
-                    <span className={`badge status-${p.status}`}>{p.status}</span>
-                  </div>
-                  <div className="meta">{p.content}</div>
-                  {p.status === "pending" && (
-                    <div className="bubble-actions">
-                      <button
-                        className="primary"
-                        onClick={async () => {
-                          await window.wovra.m1ApproveProposal(p.id);
-                          await refreshM1();
-                          setStatus(`已批准记忆提案 ${p.id}`);
-                        }}
-                      >
-                        批准入库
-                      </button>
-                      <button
-                        className="danger"
-                        onClick={async () => {
-                          await window.wovra.m1RejectProposal(p.id);
-                          await refreshM1();
-                        }}
-                      >
-                        拒绝
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))}
-
-              <div className="pane-title">已批准记忆 ({overview?.memories.length ?? 0})</div>
-              {(overview?.memories ?? []).map((m) => (
-                <div key={m.id} className="sub-card">
-                  <div className="kv-row">
-                    <strong>{m.title}</strong>
-                    <button
-                      className="danger"
-                      onClick={async () => {
-                        await window.wovra.m1DeleteMemory(m.id);
-                        await refreshM1();
-                        setStatus(`已墓碑删除记忆 ${m.id} 并执行 WAL Scrub`);
-                      }}
-                    >
-                      墓碑删除
-                    </button>
-                  </div>
-                  <div className="meta">
-                    域: {m.scope.kind} · 允许模型: {m.allowed_models.join(", ") || "all"} · {m.content}
-                  </div>
-                </div>
-              ))}
-
-              <div className="pane-title">安全拒绝审计日志</div>
-              {(overview?.audit_log ?? []).slice(0, 10).map((a) => (
-                <div key={a.id} className="meta audit-line">
-                  [{a.allowed ? "ALLOW" : "DENY"}] {a.actor} → {a.action} ({a.target}): {a.reason}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {(layout?.active_center_tab ?? "session") === "session" && (
-            <div className="session-col">
-              <div className="session-toolbar">
-                <span className="meta">
-                  session:main · 已载 {blocks.length} / {stats?.presentBlocks ?? 0} 块
-                </span>
-                <button onClick={() => void loadOlderPage()} disabled={!hasMore || loadingPage}>
-                  向上翻页 (+60)
-                </button>
-              </div>
-              <main
-                className="timeline"
-                ref={scrollerRef}
-                onScroll={(e) => {
-                  const el = e.currentTarget;
-                  setScrollTop(el.scrollTop);
-                  setViewportH(el.clientHeight);
-                  if (el.scrollTop < 240 && hasMore && !loadingPage) {
-                    void loadOlderPage();
-                  }
-                }}
-              >
-                <div style={{ height: topPad }} />
-                {rows.slice(startIdx, endIdx).map((row) => {
-                  if (row.kind === "gap") {
-                    const count = row.range.end - row.range.start + 1;
-                    return (
-                      <div key={row.key} className="card gap-card">
-                        <div className="card-meta">
-                          缺页范围 #{row.range.start} – #{row.range.end}（缺失 {count} 块）
-                        </div>
-                        <div className="card-body">显式缺页展示 · 本机未缓存此区间</div>
-                      </div>
-                    );
-                  }
-                  if (row.kind === "bubble") {
-                    const b = row.bubble;
-                    return (
-                      <div key={row.key} className="card bubble-card">
-                        <div className="card-meta">
-                          待发气泡 · {b.state.toUpperCase()} · task:{b.task}
-                        </div>
-                        <div className="card-body">{b.text}</div>
-                        <div className="bubble-actions">
-                          <button onClick={() => setFollowUpTask(b.task)}>追问</button>
-                          <button
-                            className="danger"
-                            onClick={async () => {
-                              const o = await window.wovra.cancel(
-                                b.commandId,
-                                `desk-cancel-${Date.now()}`
-                              );
-                              await refreshReplicaAux();
-                              setStatus(`取消结果: ${o}`);
-                            }}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  }
-                  const b = row.block;
-                  return (
-                    <div key={row.key} className={`card block-card ${b.author}`}>
-                      <div className="card-meta">
-                        #{b.ord} · {b.author.toUpperCase()} · r{b.rev} ·{" "}
-                        {b.deleted ? "DELETED" : b.sealed ? "SEALED" : "LIVE"}
-                      </div>
-                      <div className="card-body">
-                        {b.deleted ? "（此块已删除 · 墓碑保留）" : b.text.slice(0, 500)}
-                      </div>
-                    </div>
-                  );
-                })}
-                <div style={{ height: bottomPad }} />
-              </main>
-
-              {/* Chinese IME composition-safe composer */}
-              <footer className="composer">
-                {followUpTask && (
-                  <div className="meta" style={{ marginBottom: 4 }}>
-                    追问目标: {followUpTask}{" "}
-                    <button onClick={() => setFollowUpTask(null)}>取消追问</button>
-                  </div>
-                )}
-                <div className="composer-row">
-                  <textarea
-                    value={draft}
-                    onChange={(e) => onDraftChange(e.target.value)}
-                    onCompositionStart={() => setIsComposing(true)}
-                    onCompositionEnd={() => setIsComposing(false)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey && !isComposing) {
-                        e.preventDefault();
-                        void onSend();
-                      }
-                    }}
-                    placeholder="输入中文或指令（IME 组合输入安全，回车发送、Shift+回车换行，实时落盘至 wovrad）..."
-                    rows={2}
-                  />
-                  <button className="primary" onClick={() => void onSend()}>
-                    发送
-                  </button>
-                </div>
-              </footer>
-            </div>
-          )}
-        </section>
-
-        {/* Right pane: Multi-Worker DAG & Integrator / Declarative Plugin */}
-        {(layout?.show_right ?? true) && (
-          <aside className="pane right-pane" style={{ width: layout?.right_width_px ?? 360 }}>
-            <div className="tabbar">
-              <button
-                className={(layout?.active_right_tab ?? "workers") === "workers" ? "active" : ""}
-                onClick={() => void updateLayout({ active_right_tab: "workers" })}
-              >
-                双 Worker 任务图
-              </button>
-              <button
-                className={layout?.active_right_tab === "plugin" ? "active" : ""}
-                onClick={() => void updateLayout({ active_right_tab: "plugin" })}
-              >
-                声明式扩展
-              </button>
-            </div>
-
-            {layout?.active_right_tab === "plugin" ? (
-              <div className="scroll-pane">
-                <DeclarativePluginPane
-                  plugins={overview?.plugins ?? []}
-                  activeGraph={activeGraph}
-                  onInspectDiff={(t, d) => {
-                    setDiffTitle(t);
-                    setDiffText(d);
-                    void updateLayout({ active_center_tab: "diff" });
-                  }}
-                />
-              </div>
-            ) : (
-              <div className="scroll-pane">
-                <div className="worker-actions">
-                  <button className="primary" onClick={() => void launchDemoGraph("semantic_conflict")}>
-                    演练：双 Worker 语义冲突
-                  </button>
-                  <button onClick={() => void launchDemoGraph("clean_merge")}>
-                    演练：双 Worker 并发合并
-                  </button>
-                  <button onClick={() => void launchDemoGraph("codex_live")}>
-                    启动 Codex 隔离 Worker
-                  </button>
-                </div>
-
-                {activeGraph && (
-                  <div className="sub-card">
-                    <div className="kv-row">
-                      <strong>{activeGraph.goal}</strong>
-                      <span className={`badge status-${activeGraph.status}`}>
-                        {activeGraph.status}
-                      </span>
-                    </div>
-                    <div className="meta">
-                      基线 {activeGraph.base_commit.slice(0, 8)} · 预算 {activeGraph.budget_reserved}/
-                      {activeGraph.budget_total} · 组合测试: {activeGraph.combo_test_cmd ?? "无"}
-                    </div>
-
-                    {activeGraph.nodes.map((n) => (
-                      <div key={n.id} className="node-card">
-                        <div className="kv-row">
-                          <strong>{n.title}</strong>
-                          <span className={`badge status-${n.status}`}>
-                            {n.status} (×{n.run_count})
-                          </span>
-                        </div>
-                        <div className="meta">允许路径: {n.allowed_paths.join(", ")}</div>
-                        {n.summary && <div className="meta">{n.summary}</div>}
-                        <div className="bubble-actions">
-                          {n.diff && (
-                            <button
-                              onClick={() => {
-                                setDiffTitle(`Worker ${n.id} Diff`);
-                                setDiffText(n.diff);
-                                void updateLayout({ active_center_tab: "diff" });
-                              }}
-                            >
-                              看 Diff
-                            </button>
-                          )}
-                          {n.status === "completed" && (
-                            <button className="danger" onClick={() => void discardWorker(n.id)}>
-                              丢弃改动
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-
-                    <div className="bubble-actions" style={{ marginTop: 10 }}>
-                      <button onClick={() => void integrateActive(false)}>
-                        仅跑组合测试（候选）
-                      </button>
-                      <button className="primary" onClick={() => void integrateActive(true)}>
-                        批准并合并主分支
-                      </button>
-                    </div>
-
-                    {activeGraph.integration && (
-                      <div
-                        className={`host-integration-box ${
-                          activeGraph.integration.status === "semantic_conflict" ||
-                          activeGraph.integration.status === "text_conflict"
-                            ? "conflict"
-                            : "ok"
-                        }`}
-                      >
-                        <div>
-                          <strong>集成结论: {activeGraph.integration.status}</strong>
-                        </div>
-                        {activeGraph.integration.output && (
-                          <pre className="mini-pre">{activeGraph.integration.output}</pre>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </aside>
-        )}
+      <div className="status-strip" role="status">
+        {status}
       </div>
 
-      {/* Bottom Workspace-Scoped Terminal */}
-      {(layout?.show_terminal ?? true) && (
-        <section className="terminal-pane" style={{ height: layout?.terminal_height_px ?? 200 }}>
-          <div className="terminal-bar">
-            <span>隔离工作区终端 ({overview?.workspace_dir ?? "."})</span>
-            <div className="actions">
-              <button onClick={() => void runTerminal("printf '中文终端验证通过\\n' && pwd")}>
-                测中文输出
-              </button>
-              <button className="danger" onClick={() => void runTerminal("cat /etc/passwd")}>
-                测越权拒绝
-              </button>
-              <button onClick={() => setTermLog([])}>清空</button>
-            </div>
-          </div>
-          <div className="terminal-out">
-            {termLog.map((line, i) => (
-              <div key={i}>{line}</div>
-            ))}
-          </div>
-          <div className="terminal-input-row">
-            <span className="meta">$</span>
-            <input
-              value={termInput}
-              onChange={(e) => setTermInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void runTerminal();
-              }}
-              placeholder="输入工作区内命令（如 git status / ls / printf '你好'）..."
-            />
-            <button onClick={() => void runTerminal()}>执行</button>
-          </div>
-        </section>
+      {connectionError && (
+        <HostAlert tone="error" name="connection">
+          <strong>与 wovrad 的连接不可用</strong>
+          <span>{connectionError}</span>
+        </HostAlert>
       )}
+      {layoutError && (
+        <HostAlert tone="warn" name="safe-mode">
+          <strong>布局配置无效，已进入安全模式</strong>
+          <span>{layoutError}</span>
+          <button
+            className="host-secondary"
+            onClick={() => chooseLayout(overview?.layout_presets[0] ?? SAFE_LAYOUT)}
+          >
+            用默认布局替换
+          </button>
+        </HostAlert>
+      )}
+      {themeError && (
+        <HostAlert tone="warn" name="theme">
+          <strong>主题不可用，已使用内置配色</strong>
+          <span>{themeError}</span>
+        </HostAlert>
+      )}
+      {overview && summary && (
+        <HostApprovalBar
+          summary={summary}
+          detail={detail}
+          target={{
+            account: overview.account_id,
+            repoIdentity: overview.repo_identity,
+            repoPath: overview.workspace_dir,
+          }}
+          review={review}
+          busy={graphBusy}
+          onApprove={(binding) => void integrate(summary.id, binding)}
+          onInspect={() => {
+            if (!candidate?.candidate_id) return;
+            const source: DiffSource = {
+              title: `合并候选 ${candidate.candidate_sha?.slice(0, 12) ?? ""}`,
+              text: candidate.diff,
+              state: candidate.diff_truncated ? "preview" : "complete",
+              totalBytes: candidate.diff_total_bytes,
+              target: { graphId: summary.id, candidateId: candidate.candidate_id },
+            };
+            openDiff(source);
+            // Approving needs the whole diff, so do not wait for a second click.
+            if (candidate.diff_truncated) void loadFullDiff(source);
+          }}
+        />
+      )}
+      {waitingElsewhere.length > 0 && (
+        <HostAlert tone="pending" name="waiting">
+          <span>
+            另有 {waitingTotal} 个任务图等待处理
+            {toApprove > 0 && `，其中 ${toApprove} 个等待批准`}
+          </span>
+          <button
+            className="host-secondary"
+            onClick={() => setSelectedGraphId(waitingElsewhere[0].id)}
+          >
+            查看
+          </button>
+        </HostAlert>
+      )}
+
+      <LayoutTree
+        layout={layout}
+        renderPanel={renderPanel}
+        tabLabel={tabLabel}
+        onActivate={(tab) => showPanel(tab.panel_type, tab.id)}
+      />
+    </div>
+  );
+}
+
+/** Queues a message, or returns what became of it if wovrad has it already. */
+function transmit(send: PendingSend, expectedDraftVersion: number): Promise<PendingBubble> {
+  const { commandId, task, followUp } = send;
+  const message = { commandId, session: SESSION, task, text: send.text.trim(), expectedDraftVersion };
+  return followUp ? window.wovra.followUp(message) : window.wovra.send(message);
+}
+
+/** Messages wovrad already holds. */
+async function queuedCommands(): Promise<Set<string>> {
+  return new Set((await window.wovra.bubbles(SESSION)).map((b) => b.commandId));
+}
+
+/**
+ * Reads one immutable diff piece by piece. Pieces of different versions are never joined: if
+ * the version moves, everything read so far is thrown away and the read starts again.
+ * Null: the attempt has not produced a diff yet.
+ */
+async function readWholeDiff(
+  target: DiffTarget,
+  superseded: () => boolean
+): Promise<{ text: string; totalBytes: number; complete: boolean } | null> {
+  for (let attempt = 0; attempt < DIFF_ATTEMPTS; attempt++) {
+    const parts: string[] = [];
+    let first: DiffChunk | null = null;
+    let offset = 0;
+    let moved = false;
+    do {
+      const chunk = await window.wovra.m1GetDiff(target, offset, DIFF_CHUNK_BYTES);
+      if (!chunk.ready) return null;
+      first ??= chunk;
+      moved = chunk.version !== first.version || chunk.total_bytes !== first.total_bytes;
+      if (moved || superseded()) break;
+      parts.push(chunk.text);
+      offset = chunk.next_offset;
+      first.complete &&= chunk.complete;
+    } while (offset < first.total_bytes && offset < MAX_DIFF_BYTES);
+    if (moved) continue;
+    const text = parts.join("");
+    const received = new TextEncoder().encode(text).length;
+    return {
+      text,
+      totalBytes: first.total_bytes,
+      complete: first.complete && received === first.total_bytes,
+    };
+  }
+  throw new Error("候选在加载期间持续变化，已丢弃读到的内容，请稍后重试");
+}
+
+/**
+ * Loads one graph's detail, and again when its version moves. A graph the overview no longer
+ * lists has no version to watch, so it is read again with every overview instead. A single
+ * request runs at a time; changes that arrive meanwhile collapse into one follow-up request.
+ */
+function useGraphDetail(
+  id: string | null,
+  live: GraphSummary | undefined,
+  overview: M1Overview | null,
+  onStatus: (text: string) => void
+): GraphDetail | null {
+  const [detail, setDetail] = useState<GraphDetail | null>(null);
+  const wanted = useRef<{ id: string; key: unknown } | null>(null);
+  const running = useRef(false);
+  const [retry, setRetry] = useState(0);
+
+  const key = live ? `${live.id}@${live.version}:${live.updated_at_ms}` : overview;
+  useEffect(() => {
+    wanted.current = id && key ? { id, key } : null;
+    if (running.current) return;
+    running.current = true;
+    void (async () => {
+      let loaded: unknown = null;
+      try {
+        while (wanted.current && wanted.current.key !== loaded) {
+          const want = wanted.current;
+          const next = await window.wovra.m1GetGraph(want.id);
+          loaded = want.key;
+          if (wanted.current?.id === want.id) setDetail(next);
+        }
+      } catch (err) {
+        onStatus(`加载任务图详情失败: ${errorText(err)}`);
+        window.setTimeout(() => setRetry((n) => n + 1), 3_000);
+      } finally {
+        running.current = false;
+      }
+    })();
+  }, [id, key, retry, onStatus]);
+
+  return detail && detail.id === id ? detail : null;
+}
+
+function BuddiesPanel({
+  overview,
+  buddyId,
+  onSelect,
+  timeline,
+  pendingProposals,
+  onStatus,
+}: {
+  overview: M1Overview;
+  buddyId: string;
+  onSelect: (id: string) => void;
+  timeline: Timeline;
+  pendingProposals: number;
+  onStatus: (text: string) => void;
+}) {
+  const { codex } = overview;
+  const scrub = async () => {
+    try {
+      const clean = await window.wovra.scrub();
+      await timeline.refreshAux();
+      onStatus(`Replica WAL 清理: ${clean ? "已截断归零" : "仍有读占用，尚未完成"}`);
+    } catch (err) {
+      onStatus(`Replica WAL 清理失败: ${errorText(err)}`);
+    }
+  };
+
+  return (
+    <div className="scroll-pane">
+      <div className="pane-title">伙伴与角色</div>
+      {overview.buddies.map((b) => {
+        const persona = overview.personas.find((p) => p.id === b.persona_id);
+        return (
+          <button
+            key={b.id}
+            className={`buddy-item ${buddyId === b.id ? "selected" : ""}`}
+            aria-pressed={buddyId === b.id}
+            onClick={() => onSelect(b.id)}
+          >
+            <span className="buddy-name">
+              <span className="dot" style={{ background: b.accent_hex }} />
+              {b.name}
+            </span>
+            <span className="meta">
+              {persona ? `${persona.name} v${persona.version} · ${persona.model_preference}` : b.title}
+            </span>
+          </button>
+        );
+      })}
+
+      <div className="pane-title">引擎适配器</div>
+      <div className="sub-card">
+        <div className="kv-row">
+          <span>引擎</span>
+          <strong>{codex.engine}</strong>
+        </div>
+        <div className="kv-row">
+          <span>沙箱模式</span>
+          <span className="meta">{codex.sandbox_mode}</span>
+        </div>
+        <div className="kv-row">
+          <span>状态</span>
+          <span className="meta">{codex.available ? (codex.version ?? "已就绪") : "未找到"}</span>
+        </div>
+      </div>
+
+      <div className="pane-title">副本与扩展</div>
+      <div className="sub-card">
+        <div className="meta">
+          本地块: {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} (缺页{" "}
+          {timeline.stats?.gapCount ?? 0})
+        </div>
+        <div className="meta">待审记忆提案: {pendingProposals}</div>
+        <div className="meta">声明式扩展: {overview.plugins.length}</div>
+        <button onClick={() => void scrub()}>清理副本 WAL</button>
+      </div>
     </div>
   );
 }

@@ -1,0 +1,183 @@
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  type IpcMainInvokeEvent,
+  type WebContents,
+} from "electron";
+
+const RENDERER_INDEX = path.resolve(__dirname, "../../renderer/index.html");
+const PRELOAD = path.join(__dirname, "preload.js");
+const FLUSH_TIMEOUT_MS = 5_000;
+
+/** Windows this app created itself, by `webContents.id`. Nothing else may use the bridge. */
+const trustedWindows = new Map<number, BrowserWindow>();
+const pendingFlushes = new Map<string, (ok: boolean) => void>();
+let quitting = false;
+
+/** True only for the packaged entry document: exact file, no query, no fragment. */
+function isEntryUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === "file:" &&
+      u.host === "" &&
+      u.search === "" &&
+      u.hash === "" &&
+      fileURLToPath(u) === RENDERER_INDEX
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Rejects IPC unless it comes from the main frame of our own window showing our own page. */
+export function assertTrustedSender(event: IpcMainInvokeEvent): void {
+  const win = trustedWindows.get(event.sender.id);
+  const frame = event.senderFrame;
+  if (
+    !win ||
+    win.isDestroyed() ||
+    win.webContents !== event.sender ||
+    !frame ||
+    frame !== win.webContents.mainFrame ||
+    !isEntryUrl(frame.url)
+  ) {
+    throw new Error("ERR_IPC_UNTRUSTED_SENDER: IPC is limited to the Wovra workbench window");
+  }
+}
+
+function windowOptions(show: boolean): Electron.BrowserWindowConstructorOptions {
+  return {
+    width: 1360,
+    height: 860,
+    minWidth: 900,
+    minHeight: 560,
+    show,
+    title: "Wovra Desktop Workbench (M1)",
+    webPreferences: {
+      preload: PRELOAD,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      webviewTag: false,
+      allowRunningInsecureContent: false,
+    },
+  };
+}
+
+function harden(wc: WebContents): void {
+  const deny = (event: { preventDefault(): void }) => event.preventDefault();
+  wc.on("will-navigate", deny);
+  wc.on("will-frame-navigate", deny);
+  wc.on("will-redirect", deny);
+  wc.on("will-attach-webview", deny);
+  wc.setWindowOpenHandler(() => ({ action: "deny" }));
+  wc.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  wc.session.setPermissionCheckHandler(() => false);
+}
+
+export function registerFlushHandler(): void {
+  ipcMain.handle("wovra:flushDone", (event, token: unknown, ok: unknown) => {
+    assertTrustedSender(event);
+    if (typeof token !== "string") return;
+    pendingFlushes.get(token)?.(ok === true);
+  });
+}
+
+/** Asks the page to persist unsaved drafts and waits for wovrad's acknowledgement. */
+function requestFlush(wc: WebContents): Promise<boolean> {
+  const token = randomUUID();
+  return new Promise<boolean>((resolve) => {
+    const settle = (ok: boolean) => {
+      clearTimeout(timer);
+      pendingFlushes.delete(token);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => settle(false), FLUSH_TIMEOUT_MS);
+    pendingFlushes.set(token, settle);
+    wc.send("wovra:flushRequest", token);
+  });
+}
+
+/**
+ * Holds a close until the latest draft is on disk. If the page reports new input between
+ * the flush and the unload (`will-prevent-unload`), the close simply goes round again.
+ */
+function coordinateClose(win: BrowserWindow): void {
+  const wc = win.webContents;
+  let phase: "open" | "flushing" | "flushed" = "open";
+  let rendererAlive = true;
+
+  wc.on("render-process-gone", () => {
+    rendererAlive = false;
+  });
+  win.on("close", (event) => {
+    if (phase === "flushed" || !rendererAlive || wc.isLoadingMainFrame()) return;
+    event.preventDefault();
+    if (phase === "flushing") return;
+    phase = "flushing";
+    void requestFlush(wc).then(async (ok) => {
+      if (win.isDestroyed()) return;
+      if (ok) {
+        phase = "flushed";
+        win.close();
+        return;
+      }
+      const { response } = await dialog.showMessageBox(win, {
+        type: "warning",
+        message: "草稿尚未保存到 wovrad",
+        detail: "守护进程没有确认保存。现在关闭会丢失最近输入的内容。",
+        buttons: ["返回编辑", "放弃草稿并关闭"],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (win.isDestroyed()) return;
+      if (response === 1) {
+        win.destroy();
+      } else {
+        phase = "open";
+        quitting = false;
+      }
+    });
+  });
+  wc.on("will-prevent-unload", () => {
+    if (phase !== "flushed") return; // a reload: stay on the page, the draft is being saved
+    phase = "open";
+    setImmediate(() => {
+      if (!win.isDestroyed()) win.close();
+    });
+  });
+}
+
+export function createWindow(show = true): BrowserWindow {
+  const win = new BrowserWindow(windowOptions(show));
+  const id = win.webContents.id;
+  trustedWindows.set(id, win);
+  win.on("closed", () => {
+    trustedWindows.delete(id);
+    // Holding the close for a flush cancelled the original quit; finish it now.
+    if (quitting && trustedWindows.size === 0) app.quit();
+  });
+  harden(win.webContents);
+  coordinateClose(win);
+  void win.loadFile(RENDERER_INDEX);
+  return win;
+}
+
+/** The real page and preload in a window that was never registered as trusted (E2E only). */
+export async function openUnregisteredWindow(): Promise<BrowserWindow> {
+  const win = new BrowserWindow(windowOptions(false));
+  harden(win.webContents);
+  await win.loadFile(RENDERER_INDEX);
+  return win;
+}
+
+app.on("before-quit", () => {
+  quitting = true;
+});

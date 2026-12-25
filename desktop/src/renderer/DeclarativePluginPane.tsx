@@ -1,118 +1,167 @@
-import type { PluginManifest, TaskGraph } from "../shared/types";
+import { useState } from "react";
+import type { GraphDetail, PluginManifest } from "../shared/types";
+import { pluginBlock, projectPanel, type DiffSource, type PanelView } from "./plugins";
 
 interface DeclarativePluginPaneProps {
   plugins: PluginManifest[];
-  activeGraph: TaskGraph | null;
-  onInspectDiff: (title: string, diff: string) => void;
+  graph: GraphDetail | null;
+  /** Restricts the pane to the plugin named by the layout, when it names one. */
+  pluginId: string | null;
+  onInspectDiff: (diff: DiffSource) => void;
+  onCreateDraft: (text: string) => void;
 }
 
 /**
- * Declarative-only plugin host renderer (ADR §4.2):
- * renders task-list, chart, diff-card and form panels from validated `plugin.json`
- * without executing any untrusted JavaScript.
+ * Renders validated `plugin.json` panels without executing plugin code. Panels receive
+ * only the view produced by `projectPanel`, never the graph itself.
  */
 export function DeclarativePluginPane({
   plugins,
-  activeGraph,
+  graph,
+  pluginId,
   onInspectDiff,
+  onCreateDraft,
 }: DeclarativePluginPaneProps) {
+  const shown = pluginId ? plugins.filter((p) => p.id === pluginId) : plugins;
+  const locked = plugins.filter((p) => !shown.includes(p));
   return (
     <div className="plugin-pane">
-      {plugins.map((plugin) => (
-        <div key={plugin.id} className="plugin-card">
-          <div className="plugin-head">
-            <strong>{plugin.name}</strong>
-            <span className="meta">
-              {plugin.id}@{plugin.version}
-            </span>
-          </div>
-          <div className="meta" style={{ marginBottom: 8 }}>
-            {plugin.description}
-          </div>
-          <div className="perm-row">
-            {plugin.permissions.map((perm) => (
-              <span key={perm} className="perm-pill">
-                perm:{perm}
+      <div className="host-note" data-host="plugin-policy">
+        外部扩展安装已锁定：M1 仅展示内置清单，来源、签名与摘要校验开放前不接受外部安装。
+      </div>
+      {shown.length === 0 && (
+        <div className="empty-hint">布局引用的扩展 {pluginId ?? ""} 未安装，此处保留占位。</div>
+      )}
+      {shown.map((plugin) => {
+        const blocked = pluginBlock(plugin);
+        return (
+          <div key={plugin.id} className="plugin-card" data-plugin={plugin.id}>
+            <div className="plugin-head">
+              <strong>{plugin.name}</strong>
+              <span className="meta">
+                {plugin.id}@{plugin.version}
               </span>
-            ))}
-          </div>
-
-          {plugin.panels.map((panel) => (
-            <div key={panel.id} className="sub-card">
-              <div className="sub-title">
-                {panel.title} <span className="meta">({panel.kind})</span>
+            </div>
+            <div className="meta">{plugin.description}</div>
+            <div className="perm-row">
+              {plugin.permissions.map((perm) => (
+                <span key={perm} className="perm-pill">
+                  已授权:{perm}
+                </span>
+              ))}
+              {plugin.permissions.length === 0 && <span className="perm-pill">未授予任何权限</span>}
+            </div>
+            {blocked ? (
+              <div className="host-note" data-host="plugin-refused">
+                {blocked}
               </div>
-
-              {panel.kind === "task-list" && (
-                <div>
-                  {!activeGraph ? (
-                    <div className="meta">尚无活动任务图</div>
-                  ) : (
-                    activeGraph.nodes.map((n) => (
-                      <div key={n.id} className="kv-row">
-                        <span>{n.title}</span>
-                        <span className={`badge status-${n.status}`}>
-                          {n.status} · run×{n.run_count}
-                        </span>
-                      </div>
-                    ))
-                  )}
+            ) : (
+              plugin.panels.map((panel) => (
+                <div key={panel.id} className="sub-card" data-panel-kind={panel.kind}>
+                  <div className="sub-title">
+                    {panel.title} <span className="meta">({panel.kind})</span>
+                  </div>
+                  <Panel
+                    view={projectPanel(plugin, panel, graph)}
+                    onInspectDiff={onInspectDiff}
+                    onCreateDraft={onCreateDraft}
+                  />
                 </div>
-              )}
+              ))
+            )}
+          </div>
+        );
+      })}
+      {locked.length > 0 && (
+        <div className="meta">另有 {locked.length} 个扩展未在此布局中打开</div>
+      )}
+    </div>
+  );
+}
 
-              {panel.kind === "chart" && (
-                <div>
-                  {!activeGraph ? (
-                    <div className="meta">预算分布：0 / 0</div>
-                  ) : (
-                    <>
-                      <div className="meta" style={{ marginBottom: 6 }}>
-                        总预留 {activeGraph.budget_reserved} / {activeGraph.budget_total} units
-                      </div>
-                      {activeGraph.nodes.map((n) => {
-                        const pct = Math.min(
-                          100,
-                          Math.round((n.budget_units / Math.max(1, activeGraph.budget_total)) * 100)
-                        );
-                        return (
-                          <div key={n.id} className="bar-row">
-                            <span className="meta">{n.id}</span>
-                            <div className="bar-track">
-                              <div className="bar-fill" style={{ width: `${pct}%` }} />
-                            </div>
-                            <span className="meta">{n.budget_units}u</span>
-                          </div>
-                        );
-                      })}
-                    </>
-                  )}
-                </div>
-              )}
-
-              {panel.kind === "diff-card" && (
-                <div>
-                  {!activeGraph ? (
-                    <div className="meta">暂无候选 Diff</div>
-                  ) : (
-                    activeGraph.nodes
-                      .filter((n) => n.diff.length > 0)
-                      .map((n) => (
-                        <div key={n.id} className="kv-row">
-                          <span>
-                            {n.id} ({n.changed_files.join(", ")})
-                          </span>
-                          <button onClick={() => onInspectDiff(`Worker ${n.id} Diff`, n.diff)}>
-                            查看 Diff
-                          </button>
-                        </div>
-                      ))
-                  )}
-                </div>
-              )}
+function Panel({
+  view,
+  onInspectDiff,
+  onCreateDraft,
+}: {
+  view: PanelView;
+  onInspectDiff: DeclarativePluginPaneProps["onInspectDiff"];
+  onCreateDraft: DeclarativePluginPaneProps["onCreateDraft"];
+}) {
+  switch (view.kind) {
+    case "refused":
+      return (
+        <div className="host-note" data-host="plugin-refused">
+          {view.reason}
+        </div>
+      );
+    case "empty":
+      return <div className="meta">{view.text}</div>;
+    case "task-list":
+      return view.rows.map((r) => (
+        <div key={r.id} className="kv-row" data-plugin-task={r.id}>
+          <span>{r.title}</span>
+          <span className={`badge status-${r.status}`}>
+            {r.status} · run×{r.runs}
+          </span>
+        </div>
+      ));
+    case "chart":
+      return (
+        <div>
+          <div className="meta">
+            总预留 {view.reserved} / {view.limit} units
+          </div>
+          {view.bars.map((b) => (
+            <div key={b.id} className="bar-row">
+              <span className="meta">{b.id}</span>
+              <div className="bar-track">
+                <div className="bar-fill" style={{ width: `${b.percent}%` }} />
+              </div>
+              <span className="meta">{b.units}u</span>
             </div>
           ))}
         </div>
-      ))}
-    </div>
+      );
+    case "diff-card":
+      return view.cards.map((c) => (
+        <div key={c.id} className="kv-row" data-plugin-diff={c.id}>
+          <span>
+            {c.id} ({c.files.join(", ")})
+          </span>
+          <button onClick={() => onInspectDiff(c.source)}>
+            查看 Diff
+          </button>
+        </div>
+      ));
+    case "form":
+      return <DraftForm onCreateDraft={onCreateDraft} />;
+  }
+}
+
+/** The only thing a form may do is add text to the composer; sending stays with the user. */
+function DraftForm({ onCreateDraft }: { onCreateDraft: (text: string) => void }) {
+  const [text, setText] = useState("");
+  return (
+    <form
+      className="form-row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!text.trim()) return;
+        onCreateDraft(text.trim());
+        setText("");
+      }}
+    >
+      <textarea
+        value={text}
+        maxLength={4000}
+        rows={2}
+        aria-label="扩展表单内容"
+        onChange={(e) => setText(e.target.value)}
+      />
+      <button type="submit" disabled={!text.trim()}>
+        填入草稿
+      </button>
+    </form>
   );
 }

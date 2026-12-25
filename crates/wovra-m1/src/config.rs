@@ -4,7 +4,10 @@
 //! - `layout.json`: versioned Split / Tabs / Panel tree with 3 presets + safe-mode fallback.
 //! - `plugin.json`: declarative extension manifest with strict permission allowlist.
 
-use crate::error::{M1Error, Result};
+use crate::{
+    error::{ErrorCode, Result, fail},
+    util::{clip, sha256_hex},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -30,6 +33,27 @@ pub struct ThemeSemanticTokens {
     pub editor_bg: String,
     pub terminal_bg: String,
     pub terminal_fg: String,
+    /// Host state colours. Omitted ones are filled from the built-in theme of the same mode,
+    /// and all are contrast-checked, so approval and failure states stay readable.
+    #[serde(default)]
+    pub approve_bg: Option<String>,
+    #[serde(default)]
+    pub approve_fg: Option<String>,
+    #[serde(default)]
+    pub success: Option<String>,
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub danger: Option<String>,
+}
+
+fn state_colors(mode: &str) -> [Option<String>; 5] {
+    let c = match mode {
+        "light" => ["#1D4ED8", "#FFFFFF", "#166534", "#92400E", "#B91C1C"],
+        "high-contrast" => ["#1E3A8A", "#FFFFFF", "#4ADE80", "#FCD34D", "#FCA5A5"],
+        _ => ["#1D4ED8", "#FFFFFF", "#4ADE80", "#FBBF24", "#F87171"],
+    };
+    c.map(|v| Some(v.to_owned()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +78,7 @@ pub struct ThemeLoadResult {
 
 impl ThemeConfig {
     pub fn default_dark() -> Self {
+        let [approve_bg, approve_fg, success, warning, danger] = state_colors("dark");
         Self {
             schema_version: 1,
             id: "wovra-midnight".into(),
@@ -78,11 +103,17 @@ impl ThemeConfig {
                 editor_bg: "#0B0F16".into(),
                 terminal_bg: "#090C12".into(),
                 terminal_fg: "#E2ECF8".into(),
+                approve_bg,
+                approve_fg,
+                success,
+                warning,
+                danger,
             },
         }
     }
 
     pub fn default_light() -> Self {
+        let [approve_bg, approve_fg, success, warning, danger] = state_colors("light");
         Self {
             schema_version: 1,
             id: "wovra-daylight".into(),
@@ -102,11 +133,17 @@ impl ThemeConfig {
                 editor_bg: "#FAFBFD".into(),
                 terminal_bg: "#111827".into(),
                 terminal_fg: "#F3F4F6".into(),
+                approve_bg,
+                approve_fg,
+                success,
+                warning,
+                danger,
             },
         }
     }
 
     pub fn default_high_contrast() -> Self {
+        let [approve_bg, approve_fg, success, warning, danger] = state_colors("high-contrast");
         Self {
             schema_version: 1,
             id: "wovra-high-contrast".into(),
@@ -126,6 +163,11 @@ impl ThemeConfig {
                 editor_bg: "#000000".into(),
                 terminal_bg: "#000000".into(),
                 terminal_fg: "#FFFFFF".into(),
+                approve_bg,
+                approve_fg,
+                success,
+                warning,
+                danger,
             },
         }
     }
@@ -134,42 +176,107 @@ impl ThemeConfig {
         vec![Self::default_dark(), Self::default_light(), Self::default_high_contrast()]
     }
 
-    /// Parses and validates `theme.json`; falls back to default dark if WCAG contrast < 4.5:1.
+    /// Parses and validates `theme.json`; any problem yields the safe default plus a warning.
     pub fn load_with_fallback(json_str: &str) -> ThemeLoadResult {
-        let parsed: std::result::Result<ThemeConfig, _> = serde_json::from_str(json_str);
+        let parsed = serde_json::from_str::<ThemeConfig>(json_str)
+            .map_err(Into::into)
+            .and_then(|mut theme| {
+                theme.fill_state_colors();
+                theme.validate().map(|ratio| (theme, ratio))
+            });
         match parsed {
-            Ok(theme) => {
-                let ratio = contrast_ratio(&theme.tokens.bg_panel, &theme.tokens.fg_primary)
-                    .unwrap_or(0.0);
-                let min_ratio = if theme.mode == "high-contrast" { 7.0 } else { 4.5 };
-                if ratio < min_ratio {
-                    let fb = Self::default_dark();
-                    let fb_ratio = contrast_ratio(&fb.tokens.bg_panel, &fb.tokens.fg_primary)
-                        .unwrap_or(15.0);
-                    ThemeLoadResult {
-                        theme: fb,
-                        fell_back: true,
-                        warning: Some(format!(
-                            "theme contrast ratio {ratio:.2}:1 below required {min_ratio:.1}:1; reverted to safe default"
-                        )),
-                        contrast_ratio: fb_ratio,
-                    }
-                } else {
-                    ThemeLoadResult { theme, fell_back: false, warning: None, contrast_ratio: ratio }
-                }
+            Ok((theme, ratio)) => {
+                ThemeLoadResult { theme, fell_back: false, warning: None, contrast_ratio: ratio }
             }
             Err(e) => {
-                let fb = Self::default_dark();
-                let fb_ratio =
-                    contrast_ratio(&fb.tokens.bg_panel, &fb.tokens.fg_primary).unwrap_or(15.0);
+                let theme = Self::default_dark();
+                let contrast_ratio = theme.validate().unwrap_or(0.0);
                 ThemeLoadResult {
-                    theme: fb,
+                    theme,
                     fell_back: true,
-                    warning: Some(format!("invalid theme.json ({e}); reverted to safe default")),
-                    contrast_ratio: fb_ratio,
+                    warning: Some(format!("{e}; reverted to the safe default theme")),
+                    contrast_ratio,
                 }
             }
         }
+    }
+
+    fn fill_state_colors(&mut self) {
+        let [approve_bg, approve_fg, success, warning, danger] = state_colors(&self.mode);
+        let t = &mut self.tokens;
+        for (slot, default) in [
+            (&mut t.approve_bg, approve_bg),
+            (&mut t.approve_fg, approve_fg),
+            (&mut t.success, success),
+            (&mut t.warning, warning),
+            (&mut t.danger, danger),
+        ] {
+            if slot.is_none() {
+                *slot = default;
+            }
+        }
+    }
+
+    /// Checks every token and returns the primary text contrast ratio.
+    pub fn validate(&self) -> Result<f64> {
+        let bad = |why: String| fail(ErrorCode::InvalidTheme, why);
+        if self.schema_version != 1 {
+            return bad(format!("unsupported theme schema {}", self.schema_version));
+        }
+        if !matches!(self.mode.as_str(), "dark" | "light" | "high-contrast") {
+            return bad("theme mode must be dark, light or high-contrast".into());
+        }
+        if !matches!(self.density.as_str(), "compact" | "comfortable") {
+            return bad("theme density must be compact or comfortable".into());
+        }
+        if self.id.is_empty() || self.id.len() > 64 || self.name.is_empty() || self.name.len() > 128 {
+            return bad("theme id or name has an invalid length".into());
+        }
+        let f = &self.fonts;
+        for font in [&f.ui, &f.body, &f.code, &f.terminal] {
+            // Font stacks are placed in CSS, so nothing may end the declaration.
+            let safe = |c: char| c.is_alphanumeric() || matches!(c, ' ' | ',' | '\'' | '"' | '-' | '_' | '.');
+            if font.trim().is_empty() || font.len() > 256 || !font.chars().all(safe) {
+                return bad(format!("invalid font stack {:?}", clip(font, 60)));
+            }
+        }
+
+        let t = &self.tokens;
+        let opt = |v: &Option<String>| v.clone().unwrap_or_default();
+        let (approve_bg, approve_fg) = (opt(&t.approve_bg), opt(&t.approve_fg));
+        let (success, warning, danger) = (opt(&t.success), opt(&t.warning), opt(&t.danger));
+        for (name, value) in [
+            ("bg_base", &t.bg_base), ("bg_panel", &t.bg_panel), ("bg_elevated", &t.bg_elevated),
+            ("fg_primary", &t.fg_primary), ("fg_muted", &t.fg_muted), ("border", &t.border), ("accent", &t.accent),
+            ("editor_bg", &t.editor_bg), ("terminal_bg", &t.terminal_bg), ("terminal_fg", &t.terminal_fg),
+            ("approve_bg", &approve_bg), ("approve_fg", &approve_fg),
+            ("success", &success), ("warning", &warning), ("danger", &danger),
+        ] {
+            if relative_luminance(value).is_none() {
+                return bad(format!("token {name} is not a #RRGGBB colour: {:?}", clip(value, 40)));
+            }
+        }
+        let text = if self.mode == "high-contrast" { 7.0 } else { 4.5 };
+        let mut pairs = vec![
+            ("terminal_fg/terminal_bg", &t.terminal_fg, &t.terminal_bg, text),
+            ("fg_primary/editor_bg", &t.fg_primary, &t.editor_bg, text),
+            ("approve_fg/approve_bg", &approve_fg, &approve_bg, text),
+            ("accent/bg_panel", &t.accent, &t.bg_panel, 3.0),
+        ];
+        for bg in [&t.bg_base, &t.bg_panel, &t.bg_elevated] {
+            pairs.push(("fg_primary/background", &t.fg_primary, bg, text));
+            pairs.push(("fg_muted/background", &t.fg_muted, bg, 4.5));
+            pairs.push(("success/background", &success, bg, 4.5));
+            pairs.push(("warning/background", &warning, bg, 4.5));
+            pairs.push(("danger/background", &danger, bg, 4.5));
+        }
+        for (name, fg, bg, min) in pairs {
+            let ratio = contrast_ratio(fg, bg).unwrap_or(0.0);
+            if ratio < min {
+                return bad(format!("contrast {name} is {ratio:.2}:1, below {min:.1}:1"));
+            }
+        }
+        Ok(contrast_ratio(&t.fg_primary, &t.bg_panel).unwrap_or(0.0))
     }
 }
 
@@ -181,15 +288,16 @@ pub fn contrast_ratio(hex_a: &str, hex_b: &str) -> Option<f64> {
 }
 
 fn relative_luminance(hex: &str) -> Option<f64> {
-    let s = hex.trim().strip_prefix('#')?;
-    if s.len() != 6 {
+    let digits = hex.strip_prefix('#')?.as_bytes();
+    if digits.len() != 6 || !digits.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let ch = |i: usize| -> Option<f64> {
-        let v = u8::from_str_radix(&s[i..i + 2], 16).ok()? as f64 / 255.0;
-        Some(if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) })
+    let ch = |i: usize| -> f64 {
+        let nibble = |b: u8| f64::from((b as char).to_digit(16).unwrap_or(0));
+        let v = (nibble(digits[i]) * 16.0 + nibble(digits[i + 1])) / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
-    Some(0.2126 * ch(0)? + 0.7152 * ch(2)? + 0.0722 * ch(4)?)
+    Some(0.2126 * ch(0) + 0.7152 * ch(2) + 0.0722 * ch(4))
 }
 
 // ----------------------------------------------------------------- layout.json
@@ -335,8 +443,100 @@ impl LayoutConfig {
 
     pub fn load_or_safe_mode(json_str: &str) -> (Self, bool) {
         match serde_json::from_str::<LayoutConfig>(json_str) {
-            Ok(cfg) if cfg.schema_version == 1 => (cfg, false),
+            Ok(cfg) if cfg.validate().is_ok() => (cfg, false),
             _ => (Self::buddy_chat(), true),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let bad = |why: String| fail(ErrorCode::InvalidLayout, why);
+        if self.schema_version != 1 {
+            return bad(format!("unsupported layout schema {}", self.schema_version));
+        }
+        if self.preset_id.is_empty() || self.preset_id.len() > 64 || self.name.is_empty() || self.name.len() > 128 {
+            return bad("layout preset or name has an invalid length".into());
+        }
+        for (name, value, range) in [
+            ("left_width_px", self.left_width_px, 120..=800),
+            ("right_width_px", self.right_width_px, 160..=1200),
+            ("terminal_height_px", self.terminal_height_px, 80..=1000),
+        ] {
+            if !range.contains(&value) {
+                return bad(format!("{name} {value} is outside {}..={}", range.start(), range.end()));
+            }
+        }
+        if !matches!(self.active_center_tab.as_str(), "session" | "diff" | "memory") {
+            return bad("active_center_tab is unknown".into());
+        }
+        if !matches!(self.active_right_tab.as_str(), "workers" | "plugin") {
+            return bad("active_right_tab is unknown".into());
+        }
+        let mut ids = BTreeSet::new();
+        self.root.validate(0, &mut ids)
+    }
+}
+
+const PANEL_TYPES: &[&str] = &["buddies", "session", "diff", "memory", "workers", "plugin", "terminal"];
+const MAX_LAYOUT_DEPTH: usize = 6;
+const MAX_LAYOUT_NODES: usize = 48;
+
+fn check_panel(panel_type: &str, plugin_id: Option<&str>) -> Result<()> {
+    if !PANEL_TYPES.contains(&panel_type) {
+        return fail(ErrorCode::InvalidLayout, format!("unknown panel type {:?}", clip(panel_type, 40)));
+    }
+    let known_plugin = plugin_id.is_some_and(|id| PluginManifest::builtin(id).is_some());
+    if (panel_type == "plugin") != known_plugin || (plugin_id.is_some() && !known_plugin) {
+        return fail(ErrorCode::InvalidLayout, "a plugin panel needs a built-in plugin id, other panels none");
+    }
+    Ok(())
+}
+
+impl LayoutNode {
+    fn validate(&self, depth: usize, ids: &mut BTreeSet<String>) -> Result<()> {
+        let bad = |why: &str| fail(ErrorCode::InvalidLayout, why);
+        let mut claim = |id: &str| -> Result<()> {
+            if id.is_empty() || id.len() > 64 || !ids.insert(id.to_owned()) {
+                return bad("layout node ids must be unique and 1..=64 bytes");
+            }
+            if ids.len() > MAX_LAYOUT_NODES { bad("layout has too many nodes") } else { Ok(()) }
+        };
+        if depth > MAX_LAYOUT_DEPTH {
+            return bad("layout is nested too deeply");
+        }
+        match self {
+            Self::Split { id, direction, ratios, children } => {
+                claim(id)?;
+                if !matches!(direction.as_str(), "horizontal" | "vertical") {
+                    return bad("split direction must be horizontal or vertical");
+                }
+                if children.is_empty() || ratios.len() != children.len() {
+                    return bad("split needs one ratio per child");
+                }
+                if !ratios.iter().all(|r| r.is_finite() && (0.05..=1.0).contains(r))
+                    || (ratios.iter().sum::<f64>() - 1.0).abs() > 0.02
+                {
+                    return bad("split ratios must be at least 0.05 and add up to 1");
+                }
+                children.iter().try_for_each(|c| c.validate(depth + 1, ids))
+            }
+            Self::Tabs { id, active_tab, tabs } => {
+                claim(id)?;
+                for tab in tabs {
+                    claim(&tab.id)?;
+                    if tab.title.is_empty() || tab.title.len() > 128 {
+                        return bad("tab titles must be 1..=128 bytes");
+                    }
+                    check_panel(&tab.panel_type, tab.plugin_id.as_deref())?;
+                }
+                if !tabs.iter().any(|t| t.id == *active_tab || t.panel_type == *active_tab) {
+                    return bad("active_tab does not name one of the tabs");
+                }
+                Ok(())
+            }
+            Self::Panel { id, panel_type, plugin_id } => {
+                claim(id)?;
+                check_panel(panel_type, plugin_id.as_deref())
+            }
         }
     }
 }
@@ -376,27 +576,49 @@ pub struct PluginManifest {
     pub commands: Vec<PluginCommandSpec>,
 }
 
+/// Declarative plugin API implemented by this host.
+pub const PLUGIN_API: (u32, u32) = (1, 0);
+
 impl PluginManifest {
+    /// The signed-off set shipped with this build. Nothing else can be active in M1.
+    pub fn builtins() -> Vec<Self> {
+        vec![Self::builtin_worker_metrics()]
+    }
+
+    pub fn builtin(id: &str) -> Option<Self> {
+        Self::builtins().into_iter().find(|p| p.id == id)
+    }
+
+    /// Digest over everything except the digest field itself.
+    pub fn computed_digest(&self) -> String {
+        let mut bare = self.clone();
+        bare.source_digest.clear();
+        let body = serde_json::to_vec(&bare).unwrap_or_default();
+        format!("sha256:{}", sha256_hex(&body))
+    }
+
     pub fn validate(&self) -> Result<()> {
+        let bad = |why: String| fail(ErrorCode::PluginInvalid, why);
         if self.id.trim().is_empty() || self.version.trim().is_empty() {
-            return Err(M1Error::InvalidPlugin("plugin id and version are required".into()));
+            return bad("plugin id and version are required".into());
         }
-        let allowed: BTreeSet<&str> = ALLOWED_PLUGIN_PERMISSIONS.iter().copied().collect();
-        for perm in &self.permissions {
-            if !allowed.contains(perm.as_str()) {
-                return Err(M1Error::InvalidPlugin(format!(
-                    "unknown or forbidden plugin permission: {perm}"
-                )));
-            }
+        if let Some(perm) = self.permissions.iter().find(|p| !ALLOWED_PLUGIN_PERMISSIONS.contains(&p.as_str())) {
+            return fail(
+                ErrorCode::PluginPermissionDenied,
+                format!("unknown or forbidden plugin permission {:?}", clip(perm, 60)),
+            );
         }
-        let kinds: BTreeSet<&str> = ALLOWED_PANEL_KINDS.iter().copied().collect();
-        for panel in &self.panels {
-            if !kinds.contains(panel.kind.as_str()) {
-                return Err(M1Error::InvalidPlugin(format!(
-                    "unsupported declarative panel kind: {}",
-                    panel.kind
-                )));
-            }
+        if let Some(panel) = self.panels.iter().find(|p| !ALLOWED_PANEL_KINDS.contains(&p.kind.as_str())) {
+            return bad(format!("unsupported declarative panel kind {:?}", clip(&panel.kind, 60)));
+        }
+        if !self.panels.is_empty() && !self.permissions.iter().any(|p| p == "openPanel") {
+            return fail(ErrorCode::PluginPermissionDenied, "panels need the openPanel permission");
+        }
+        if !api_compatible(&self.api_range) {
+            return bad(format!("plugin API {:?} does not match host API {}.{}", clip(&self.api_range, 40), PLUGIN_API.0, PLUGIN_API.1));
+        }
+        if self.source_digest != self.computed_digest() {
+            return bad("plugin digest does not match its contents".into());
         }
         Ok(())
     }
@@ -404,30 +626,37 @@ impl PluginManifest {
     /// Rejects silent permission expansion across upgrades (ADR §4.2).
     pub fn check_upgrade_from(&self, old: &PluginManifest) -> Result<()> {
         self.validate()?;
-        let old_set: BTreeSet<&str> = old.permissions.iter().map(String::as_str).collect();
-        let added: Vec<&str> = self
-            .permissions
-            .iter()
-            .map(String::as_str)
-            .filter(|p| !old_set.contains(p))
-            .collect();
+        let added: Vec<_> = self.permissions.iter().filter(|p| !old.permissions.contains(p)).collect();
         if !added.is_empty() {
-            return Err(M1Error::InvalidPlugin(format!(
-                "permission expansion {:?} requires explicit user approval; keeping previous version {}",
-                added, old.version
-            )));
+            return fail(
+                ErrorCode::PluginPermissionDenied,
+                format!("permission expansion {added:?} needs explicit user approval; keeping {}", old.version),
+            );
         }
         Ok(())
     }
 
+    /// M1 accepts a manifest only if it is one of the built-ins, unchanged.
+    pub fn check_install(&self) -> Result<()> {
+        if let Some(builtin) = Self::builtin(&self.id) {
+            if *self == builtin {
+                return Ok(());
+            }
+            self.validate()?;
+            return fail(ErrorCode::PluginBuiltinImmutable, format!("built-in plugin {} cannot be replaced", self.id));
+        }
+        self.validate()?;
+        fail(ErrorCode::PluginExternalDisabled, "external plugins are disabled in M1")
+    }
+
     pub fn builtin_worker_metrics() -> Self {
-        Self {
+        let mut plugin = Self {
             id: "wovra.worker-metrics".into(),
             version: "1.0.0".into(),
             name: "Worker 任务与预算面板".into(),
             description: "声明式扩展样例：展示隔离 Worker 进度、预算使用柱图与候选 Diff 卡片（无可执行脚本）".into(),
             api_range: "^1.0".into(),
-            source_digest: "builtin-declarative-v1".into(),
+            source_digest: String::new(),
             permissions: vec!["subscribe".into(), "openPanel".into()],
             panels: vec![
                 PluginPanelSpec {
@@ -454,6 +683,135 @@ impl PluginManifest {
                 title: "打开 Worker 指标扩展面板".into(),
                 action: "openPanel:wovra.worker-metrics".into(),
             }],
+        };
+        plugin.source_digest = plugin.computed_digest();
+        plugin
+    }
+}
+
+/// Supports the caret and exact forms used by `plugin.json`: `^1`, `^1.0`, `1.0`.
+fn api_compatible(range: &str) -> bool {
+    let (caret, version) = match range.strip_prefix('^') {
+        Some(v) => (true, v),
+        None => (false, range),
+    };
+    let parts: Option<Vec<u32>> = version.split('.').map(|p| p.parse().ok()).collect();
+    match parts.as_deref() {
+        Some([major]) => *major == PLUGIN_API.0,
+        Some([major, minor] | [major, minor, _]) => {
+            *major == PLUGIN_API.0 && if caret { *minor <= PLUGIN_API.1 } else { *minor == PLUGIN_API.1 }
         }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn theme_with(token: &str, value: &str) -> ThemeLoadResult {
+        let mut v = serde_json::to_value(ThemeConfig::default_dark()).unwrap();
+        v["tokens"][token] = json!(value);
+        ThemeConfig::load_with_fallback(&v.to_string())
+    }
+
+    #[test]
+    fn builtin_themes_and_layouts_are_valid() {
+        for t in ThemeConfig::builtins() {
+            t.validate().unwrap_or_else(|e| panic!("{}: {e}", t.id));
+        }
+        for l in LayoutConfig::presets() {
+            l.validate().unwrap();
+        }
+        for p in PluginManifest::builtins() {
+            p.validate().unwrap();
+            p.check_install().unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_colours_fall_back_without_panicking() {
+        // "中文" is six bytes, which used to slice through a character boundary.
+        for bad in ["#中文", "#中文字", "#ééé", "#12345", "#1234567", "123456", "#+1+1+1", "#GGGGGG", " #111111", ""] {
+            let r = theme_with("bg_panel", bad);
+            assert!(r.fell_back, "{bad:?}");
+            assert!(r.warning.unwrap().contains("ERR_THEME_INVALID"));
+            assert_eq!(r.theme, ThemeConfig::default_dark());
+        }
+    }
+
+    #[test]
+    fn every_text_and_state_colour_is_contrast_checked() {
+        for token in ["fg_primary", "fg_muted", "terminal_fg", "success", "warning", "danger", "accent"] {
+            assert!(theme_with(token, "#151B26").fell_back, "{token}");
+        }
+        assert!(theme_with("approve_bg", "#FFFFFF").fell_back);
+        assert!(theme_with("editor_bg", "#ECF2FA").fell_back);
+
+        // Themes written before the state colours existed still load and get safe ones.
+        let mut v = serde_json::to_value(ThemeConfig::default_light()).unwrap();
+        v["tokens"].as_object_mut().unwrap().retain(|k, _| !["approve_bg", "approve_fg", "success", "warning", "danger"].contains(&k.as_str()));
+        let r = ThemeConfig::load_with_fallback(&v.to_string());
+        assert!(!r.fell_back, "{:?}", r.warning);
+        assert_eq!(r.theme, ThemeConfig::default_light());
+
+        v["fonts"]["ui"] = json!("x; } body { display: none");
+        assert!(ThemeConfig::load_with_fallback(&v.to_string()).fell_back);
+        v["fonts"]["ui"] = json!("'苹方', sans-serif");
+        assert!(!ThemeConfig::load_with_fallback(&v.to_string()).fell_back);
+    }
+
+    #[test]
+    fn broken_layout_trees_enter_safe_mode() {
+        let good = serde_json::to_value(LayoutConfig::buddy_chat()).unwrap();
+        let cases: [(&str, Value); 9] = [
+            ("/schema_version", json!(2)),
+            ("/left_width_px", json!(5)),
+            ("/active_center_tab", json!("不存在")),
+            ("/root/ratios", json!([0.5])),
+            ("/root/ratios", json!([0.99, 0.01])),
+            ("/root/direction", json!("diagonal")),
+            ("/root/children/1/panel_type", json!("shell")),
+            ("/root/children/1/id", json!("root")),
+            ("/root/children/0/children/1/active_tab", json!("nope")),
+        ];
+        for (pointer, value) in cases {
+            let mut broken = good.clone();
+            *broken.pointer_mut(pointer).unwrap() = value;
+            let (layout, safe_mode) = LayoutConfig::load_or_safe_mode(&broken.to_string());
+            assert!(safe_mode, "{pointer}");
+            assert_eq!(layout, LayoutConfig::buddy_chat());
+        }
+        assert!(!LayoutConfig::load_or_safe_mode(&good.to_string()).1);
+    }
+
+    #[test]
+    fn only_unchanged_builtin_plugins_are_accepted() {
+        let resign = |mut p: PluginManifest| {
+            p.source_digest = p.computed_digest();
+            p
+        };
+        let code = |p: PluginManifest| p.check_install().unwrap_err().code();
+        let builtin = PluginManifest::builtin_worker_metrics();
+
+        let mut p = builtin.clone();
+        p.permissions.push("execShell".into());
+        assert_eq!(code(resign(p)), ErrorCode::PluginPermissionDenied);
+        let mut p = builtin.clone();
+        p.name = "Impostor".into();
+        assert_eq!(code(p.clone()), ErrorCode::PluginInvalid, "stale digest");
+        assert_eq!(code(resign(p)), ErrorCode::PluginBuiltinImmutable);
+        let mut p = builtin.clone();
+        p.id = "example.external".into();
+        assert_eq!(code(resign(p)), ErrorCode::PluginExternalDisabled);
+        for range in ["^2.0", "^1.5", ">=1", "", "*"] {
+            let mut p = builtin.clone();
+            p.api_range = range.into();
+            assert_eq!(code(resign(p)), ErrorCode::PluginInvalid, "{range}");
+        }
+        let mut p = builtin.clone();
+        p.permissions.push("privateStorage".into());
+        assert_eq!(resign(p).check_upgrade_from(&builtin).unwrap_err().code(), ErrorCode::PluginPermissionDenied);
     }
 }

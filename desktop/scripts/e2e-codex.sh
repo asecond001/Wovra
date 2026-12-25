@@ -1,0 +1,36 @@
+#!/bin/sh
+# Stand-in for the Codex CLI, used only by verify-desktop.sh (as WOVRA_CODEX_BIN).
+# It takes the arguments wovrad passes to the real one, makes one fixed edit and reports it as
+# JSONL, so a task runs through the whole daemon without a model, a login or the network.
+set -eu
+
+if [ "${1:-}" = "--version" ]; then
+  echo "codex-cli 0.0.0-e2e"
+  exit 0
+fi
+[ "${1:-}" = "exec" ] || { echo "e2e-codex: unexpected command: $*" >&2; exit 2; }
+
+work=
+last_message=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) work=$2; shift ;;
+    -o) last_message=$2; shift ;;
+  esac
+  shift
+done
+prompt=$(cat)
+case "$prompt" in
+  *double*lib.py*) ;;
+  *) echo "e2e-codex: this is not the task it can do" >&2; exit 3 ;;
+esac
+
+# Leaves time to look at an attempt that has produced nothing yet.
+case "$prompt" in *慢速*) sleep 4 ;; esac
+
+echo '{"type":"thread.started","thread_id":"e2e"}'
+echo '{"type":"turn.started"}'
+printf '\ndef double(x):\n    return x * 2\n' >>"$work/lib.py"
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","text":"lib.py"}}'
+printf 'added double(x) to lib.py\n' >"$last_message"
+echo '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}'

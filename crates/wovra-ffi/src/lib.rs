@@ -41,6 +41,10 @@ impl From<ClientError> for FfiError {
             ClientError::IdReused => FfiError::IdReused,
             ClientError::Invalid(message) => FfiError::Invalid { message },
             ClientError::Storage(message) => FfiError::Storage { message },
+            // A mismatch also appears later, once another client has claimed the replica.
+            e @ (ClientError::OwnershipMismatch(_) | ClientError::Unclaimed(_) | ClientError::Superseded) => {
+                FfiError::Invalid { message: e.to_string() }
+            }
             ClientError::Closed => FfiError::Closed,
         }
     }
@@ -394,8 +398,10 @@ impl WovraReplicaHandle {
             budget_units: req.budget_units,
             pinned_runner: req.pinned_runner,
             retry_safe: req.retry_safe,
+            expected_draft_version: None,
+            supersede_command_id: None,
         })?;
-        Ok(out.into())
+        Ok(out.bubble.into())
     }
 
     pub fn follow_up(&self, req: FfiFollowUpRequest) -> Result<FfiPendingBubble, FfiError> {
@@ -405,8 +411,10 @@ impl WovraReplicaHandle {
             task: req.task,
             expected_rev: req.expected_rev,
             text: req.text,
+            expected_draft_version: None,
+            supersede_command_id: None,
         })?;
-        Ok(out.into())
+        Ok(out.bubble.into())
     }
 
     pub fn cancel(

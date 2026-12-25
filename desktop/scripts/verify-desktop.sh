@@ -1,47 +1,129 @@
 #!/bin/sh
-# End-to-end verification of wovrad + Electron + React against the 100k-block Replica DB:
-#  - Verifies renderer sandbox / contextIsolation / no-Node hardening
-#  - Reads 100k blocks + explicit gap [99851..=99880] over Unix socket local.proto IPC
-#  - Closes Window #1, verifies wovrad stays running with the same PID
-#  - Reopens Window #2, verifies history blocks, draft and pending bubble persist
+# End-to-end verification of wovrad + Electron + React against the 100k-block Replica DB.
+# The checks themselves live in desktop/src/main/e2e.ts. This script owns the environment:
+# a private directory, a scratch Git workspace, and every wovrad started from it.
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-tmp_dir=$(mktemp -d /tmp/wovra-desktop-e2e.XXXXXX)
-db="$tmp_dir/replica-100k.db"
-sock="$tmp_dir/run/wovrad.sock"
 sample="$root/ios/WovraApp/Resources/wovra-sample-100k.db"
+wovrad="${WOVRA_DAEMON_BIN:-$root/target/release/wovrad}"
+time_limit=330
+
+tmp_dir=$(mktemp -d /tmp/wovra-desktop-e2e.XXXXXX)
+pids="$tmp_dir/wovrad.pids"
+main_pids="$tmp_dir/wovrad-main.pids"
+sock="$tmp_dir/run/wovrad.sock"
+electron_pid=
+watchdog_pid=
+
+# True only while the PID still belongs to a wovrad serving our private socket.
+is_ours() {
+  ps -p "$1" -o command= 2>/dev/null | grep -qF -- "$sock"
+}
 
 cleanup() {
-  if [ -n "${daemon_pid:-}" ]; then
-    kill "$daemon_pid" 2>/dev/null || true
+  status=$?
+  trap - EXIT INT TERM HUP
+  for pid in $watchdog_pid $electron_pid; do
+    kill "$pid" 2>/dev/null || true
+  done
+  if [ -f "$pids" ]; then
+    while read -r pid; do
+      is_ours "$pid" || continue
+      kill -TERM "$pid" 2>/dev/null || true
+      n=0
+      while is_ours "$pid" && [ "$n" -lt 50 ]; do
+        sleep 0.1
+        n=$((n + 1))
+      done
+      if is_ours "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    done <"$pids"
   fi
   rm -rf "$tmp_dir"
+  exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
+if [ ! -x "$wovrad" ]; then
+  echo "wovrad not found at $wovrad; build it with: scripts/cargo build --release -p wovrad" >&2
+  exit 1
+fi
 if [ ! -f "$sample" ]; then
   "$root/scripts/cargo" run --release -p wovra-sim -- export-replica \
     --output "$sample" --blocks 100000 --gap 99851-99880
 fi
-cp "$sample" "$db"
+mkdir -p "$tmp_dir/data" "$tmp_dir/workspace"
+cp "$sample" "$tmp_dir/data/replica-100k.db"
+
+# Scratch workspace: the terminal and task checks never touch a real repository.
+(
+  cd "$tmp_dir/workspace"
+  git init -q -b main
+  printf 'def calc(x):\n    return x + 1\n' >lib.py
+  git add lib.py
+  git -c user.name=wovra-e2e -c user.email=e2e@wovra.invalid -c commit.gpgsign=false \
+    commit -q -m "e2e workspace"
+)
+
+# Electron launches the daemon detached, so record the PID before wovrad even starts:
+# `exec` keeps it, and cleanup works no matter how early anything else fails.
+launcher="$tmp_dir/launch-wovrad"
+cat >"$launcher" <<LAUNCHER
+#!/bin/sh
+echo "\$\$" >>"$pids"
+case " \$* " in *" $sock "*) echo "\$\$" >>"$main_pids" ;; esac
+exec "$wovrad" "\$@"
+LAUNCHER
+chmod 700 "$launcher"
+
+# Tasks run through the real daemon with a scripted engine and a login that is not one.
+mkdir -p "$tmp_dir/codex-login"
+printf '{"OPENAI_API_KEY":"e2e-not-a-credential"}\n' >"$tmp_dir/codex-login/auth.json"
+export WOVRA_CODEX_BIN="$root/desktop/scripts/e2e-codex.sh"
+export CODEX_HOME="$tmp_dir/codex-login"
 
 export PATH="$root/.tools/node/bin:$PATH"
 export WOVRA_E2E_VERIFY=1
-export WOVRA_DB="$db"
+export WOVRA_DB="$tmp_dir/data/replica-100k.db"
 export WOVRA_SOCKET="$sock"
-export WOVRA_DAEMON_BIN="$root/target/release/wovrad"
+export WOVRA_WORKSPACE=e2e
+export WOVRA_ACCOUNT=e2e-account
+export WOVRA_WORKSPACE_DIR="$tmp_dir/workspace"
+export WOVRA_DAEMON_BIN="$launcher"
 
-out=$("$root/desktop/node_modules/.bin/electron" "$root/desktop" 2>&1) || {
-  echo "$out" >&2
-  exit 1
-}
-echo "$out"
+"$root/desktop/node_modules/.bin/electron" "$root/desktop" --user-data-dir="$tmp_dir/electron" \
+  >"$tmp_dir/out.log" 2>&1 &
+electron_pid=$!
+(
+  # Take the sleep down with us, or it would keep the caller's output pipe open.
+  sleep "$time_limit" &
+  trap 'kill $! 2>/dev/null; exit 0' TERM
+  wait $!
+  echo "verify-desktop: no result after ${time_limit}s, stopping Electron" >&2
+  kill "$electron_pid" 2>/dev/null
+) &
+watchdog_pid=$!
 
-line=$(printf "%s\n" "$out" | grep "^WOVRA_DESKTOP_E2E=" | tail -n 1)
-if [ -z "$line" ]; then
-  echo "Missing WOVRA_DESKTOP_E2E output line" >&2
+result=0
+wait "$electron_pid" || result=$?
+electron_pid=
+cat "$tmp_dir/out.log"
+
+if [ "$result" -ne 0 ]; then
+  echo "verify-desktop: failed (exit $result)" >&2
   exit 1
 fi
-daemon_pid=$(printf "%s" "${line#WOVRA_DESKTOP_E2E=}" | "$root/scripts/node" -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.step1.daemonPid);")
-echo "Verified wovrad PID $daemon_pid survived window close/reopen; cleaning up test daemon."
+if ! grep -q '^WOVRA_DESKTOP_E2E={"ok":true,' "$tmp_dir/out.log"; then
+  echo "verify-desktop: no passing WOVRA_DESKTOP_E2E result line" >&2
+  exit 1
+fi
+# The checks on replica ownership start further daemons, each on a socket of its own.
+if [ "$(wc -l <"$main_pids")" -ne 1 ]; then
+  echo "verify-desktop: expected one wovrad on $sock, got: $(tr '\n' ' ' <"$main_pids")" >&2
+  exit 1
+fi
+echo "verify-desktop: passed; stopping test wovrad $(cat "$main_pids")"

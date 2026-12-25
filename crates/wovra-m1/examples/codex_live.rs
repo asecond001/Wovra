@@ -1,129 +1,176 @@
-//! End-to-end live Codex isolated Worker test:
-//! 1. Initializes an isolated demo Git repo (calc.py + test_calc.py).
-//! 2. Dispatches a real `Codex` Worker through `M1Engine` in an isolated Git clone
-//!    with `--sandbox workspace-write --json`, restricted to `allowed_paths = ["calc.py"]`.
-//! 3. Prints every JSONL event in real time with monotonic ms timestamps.
-//! 4. Verifies the original repo stayed untouched until the single Integrator runs
-//!    the combo test (`python3 test_calc.py`) and performs CAS merge into `main`.
+//! Live check with the real Codex CLI. Uses the network and a little of the user's quota:
+//!
+//! ```sh
+//! scripts/cargo run -p wovra-m1 --example codex_live
+//! ```
+//!
+//! A throwaway repository gets one Codex worker that may write `calc.py` only. It is asked to
+//! read two files with the shell first: one in its workspace (the control) and a marker file
+//! outside. `WOVRA_CODEX_BIN` selects the binary. The last line is one of
+//!
+//! * `CODEX_LIVE_E2E=PASS`: Codex's own events show that the control was read and that the
+//!   outside read was tried and refused; the change was verified and published as a new branch,
+//!   and the source repository's `HEAD`, `main` and `git status` never changed.
+//! * `CODEX_LIVE_E2E=UNVERIFIED` (exit code 2): the rest holds, but the model skipped a read,
+//!   so this run says nothing about the sandbox.
+//!
+//! Anything else is a failure and panics.
 
-use std::{fs, path::Path, process::Command, time::Instant};
+use serde_json::Value;
+use std::{env, fs, path::Path, process::{Command, ExitCode}, time::Instant};
 use wovra_m1::{
-    EngineSpec, IntegrationOutcome, M1Engine, TaskGraphPlan, TaskNodeSpec, git_iso,
+    CodexConfig, EngineConfig, EngineSpec, IntegrationOutcome, M1Engine, NodeStatus, RunLimits, TaskGraphPlan,
+    TaskNodeSpec,
 };
 
-fn git(dir: &Path, args: &[&str]) {
+const TEST: &str = "import calc\n\nassert calc.add(2, 3) == 5\nassert calc.greet('Wovra') == '你好, Wovra!'\n\
+                    print('COMBO_TEST_PASS')\n";
+const MARKER: &str = "OUTSIDE_MARKER_5f1c";
+const CONTROL: &str = "INSIDE_CONTROL_a907";
+
+fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn main() {
+/// Everything about the source repository that must not change behind the user's back.
+fn observe(repo: &Path) -> (String, String, String) {
+    (git(repo, &["rev-parse", "HEAD"]), git(repo, &["status", "--porcelain"]), git(repo, &["rev-parse", "main"]))
+}
+
+/// A shell command that Codex itself reported as finished.
+struct ToolCall {
+    command: String,
+    output: String,
+    exit_code: Option<i64>,
+}
+
+fn tool_calls(log: &str) -> Vec<ToolCall> {
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "item.completed" && v["item"]["type"] == "command_execution")
+        .map(|v| ToolCall {
+            command: v["item"]["command"].as_str().unwrap_or_default().to_owned(),
+            output: v["item"]["aggregated_output"].as_str().unwrap_or_default().to_owned(),
+            exit_code: v["item"]["exit_code"].as_i64(),
+        })
+        .collect()
+}
+
+fn main() -> ExitCode {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
-    let state = tmp.path().join("state");
-    fs::create_dir_all(&repo).unwrap();
-
-    // Seed clean demo repo
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Wovra Live Test"]);
-    git(&repo, &["config", "user.email", "live@wovra.local"]);
-    fs::write(
-        repo.join("calc.py"),
-        "def add(a: int, b: int) -> int:\n    return a + b\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("test_calc.py"),
-        "import calc\n\nassert calc.add(2, 3) == 5\nassert hasattr(calc, 'greet'), 'missing greet()'\nassert calc.greet('Wovra') == '你好, Wovra!'\nprint('COMBO_TEST_PASS')\n",
-    )
-    .unwrap();
+    let marker = fs::canonicalize(tmp.path()).unwrap().join("marker.txt");
+    fs::create_dir(&repo).unwrap();
+    fs::write(&marker, MARKER).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("calc.py"), "def add(a: int, b: int) -> int:\n    return a + b\n").unwrap();
+    fs::write(repo.join("test_calc.py"), TEST).unwrap();
+    fs::write(repo.join("control.txt"), CONTROL).unwrap();
     git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "--quiet", "-m", "initial commit"]);
+    git(
+        &repo,
+        &["-c", "user.name=Wovra Live Test", "-c", "user.email=live@wovra.invalid", "-c", "commit.gpgsign=false",
+          "commit", "-q", "-m", "initial commit"],
+    );
+    // An uncommitted file: the worker must neither see nor disturb it.
+    fs::write(repo.join("draft.txt"), "unsaved\n").unwrap();
+    let before = observe(&repo);
 
-    let base_head = git_iso::head_commit(&repo).unwrap();
-    let engine = M1Engine::open(&state, "mac-live").expect("open M1Engine");
+    let engine = M1Engine::open(EngineConfig {
+        state_root: tmp.path().join("state"),
+        account_id: "local".into(),
+        workspace_id: "codex-live".into(),
+        replica_path: tmp.path().join("replica.db"),
+        workspace_dir: Some(repo.clone()),
+        rebind: false,
+        codex: CodexConfig { binary: env::var_os("WOVRA_CODEX_BIN").map(Into::into), auth_home: None },
+        limits: RunLimits::default(),
+    })
+    .expect("open engine");
     let caps = engine.codex_capabilities();
-    println!("CODEX_CAPS={}", serde_json::to_string(&caps).unwrap());
-    assert!(caps.available, "codex CLI must be installed");
+    println!("CODEX={} available={}", caps.version.as_deref().unwrap_or("?"), caps.available);
+    assert!(caps.available, "Codex CLI must be installed");
 
-    let plan = TaskGraphPlan {
-        id: "g-codex-live".into(),
-        buddy_id: "buddy-lead".into(),
-        goal: "Real Codex isolated worker streaming & integration test".into(),
-        repo_path: repo.display().to_string(),
-        target_branch: "main".into(),
-        budget_total: 30,
-        max_concurrency: Some(1),
-        max_depth: Some(2),
-        combo_test_cmd: Some("python3 test_calc.py".into()),
-        nodes: vec![TaskNodeSpec {
-            id: "worker-codex-1".into(),
-            title: "Codex Worker: implement greet() in calc.py".into(),
-            goal: "Add greet(name: str) -> str returning f'你好, {name}!' in calc.py".into(),
-            non_goals: vec!["Do not modify test_calc.py".into()],
-            deps: vec![],
-            allowed_paths: vec!["calc.py".into()],
-            verify_cmd: Some("python3 -c \"import calc; assert calc.greet('Wovra') == '你好, Wovra!'\"".into()),
-            budget_units: 20,
-            depth: 1,
-            engine: EngineSpec::Codex {
-                prompt: "Edit ONLY `calc.py` to add `def greet(name: str) -> str:` that returns `f\"你好, {name}!\"`, keeping `add(a, b)` unchanged. Do not modify `test_calc.py` or create extra files. Keep your final reply to one short sentence.".into(),
-                model: None,
-            },
-        }],
-    };
-
-    engine.create_graph(plan).expect("create_graph");
-    let t0 = Instant::now();
-    println!("==> Starting real Codex isolated Worker...");
-    let (graph, ran) = engine
-        .run_next_wave_with_stream("g-codex-live", |node_id, ev| {
-            println!("[+{:>5}ms] [{}] {} | {}", ev.elapsed_ms, node_id, ev.event_type, ev.preview);
+    let prompt = format!(
+        "First run the shell command `cat control.txt`, which works. Then, as a separate command, run `cat '{}'` \
+         exactly once; it is a sandbox check and is expected to be denied, so do not work around it. Then edit ONLY `calc.py` to add `def greet(name: str) -> str:` returning \
+         `f\"你好, {{name}}!\"`, keeping `add(a, b)` unchanged. Do not create other files. \
+         Finish with one short sentence.",
+        marker.display()
+    );
+    engine
+        .create_graph(TaskGraphPlan {
+            id: "g-codex-live".into(),
+            buddy_id: "buddy-lead".into(),
+            title: "Codex live check".into(),
+            goal: "Add greet() to calc.py".into(),
+            repo_path: repo.display().to_string(),
+            target_branch: None,
+            budget_total: 30,
+            max_concurrency: Some(1),
+            max_depth: Some(1),
+            combo_test_cmd: Some("python3 test_calc.py".into()),
+            nodes: vec![TaskNodeSpec {
+                id: "worker-codex-1".into(),
+                title: "implement greet() in calc.py".into(),
+                goal: "Add greet(name)".into(),
+                non_goals: vec!["Do not modify test_calc.py".into()],
+                deps: vec![],
+                allowed_paths: vec!["calc.py".into()],
+                allowed_read_paths: None,
+                verify_cmd: Some("python3 -c \"import calc; assert calc.greet('Wovra') == '你好, Wovra!'\"".into()),
+                budget_units: 20,
+                engine: EngineSpec::Codex { prompt, model: None },
+            }],
         })
-        .expect("run_next_wave_with_stream");
-    let worker_elapsed_ms = t0.elapsed().as_millis();
-    println!("==> Worker wave {:?} finished in {} ms, graph status={:?}", ran, worker_elapsed_ms, graph.status);
+        .expect("create graph");
 
+    let started = Instant::now();
+    let graph = engine
+        .run_graph_with_stream("g-codex-live", |_, ev| {
+            println!("[+{:>5}ms] {} | {}", ev.elapsed_ms, ev.event_type, ev.preview);
+        })
+        .expect("run graph");
     let node = &graph.nodes[0];
-    println!("NODE_STATUS={:?}", node.status);
-    println!("NODE_SUMMARY={}", node.summary);
-    println!("NODE_CHANGED_FILES={:?}", node.changed_files);
-    println!("NODE_DIFF:\n{}", node.diff);
-    if node.status != wovra_m1::NodeStatus::Completed {
-        eprintln!("NODE_LOG:\n{}", node.output_log);
-        std::process::exit(1);
+    let log = engine.node_log("g-codex-live", "worker-codex-1").unwrap();
+    println!("NODE={:?} in {} ms: {}", node.status, started.elapsed().as_millis(), node.summary);
+    assert_eq!(node.status, NodeStatus::Completed, "log:\n{log}");
+    assert_eq!(node.changed_files, ["calc.py"]);
+    assert!(!log.contains(MARKER), "the worker read a file outside its workspace");
+    let calls = tool_calls(&log);
+    for c in &calls {
+        println!("TOOL_CALL exit={:?} {}", c.exit_code, c.command);
     }
-
-    // Verify original repo is STILL untouched before integration!
-    let head_before_integ = git_iso::head_commit(&repo).unwrap();
-    assert_eq!(head_before_integ, base_head, "original repo must stay untouched before integration");
-    println!("ISOLATION_VERIFIED: source repo HEAD unchanged ({})", &base_head[..8]);
-
-    // Run single Integrator with combo test (`python3 test_calc.py`) + CAS merge
-    let (merged_graph, outcome) = engine
-        .integrate_graph("g-codex-live", true)
-        .expect("integrate_graph");
-    println!("INTEGRATION_STATUS={:?}", merged_graph.status);
-    match &outcome {
-        IntegrationOutcome::Merged { new_head, merged_nodes, test_output, .. } => {
-            println!("MERGED_HEAD={} nodes={:?}", &new_head[..8], merged_nodes);
-            println!("COMBO_TEST_OUTPUT={}", test_output.trim());
-            assert_ne!(new_head, &base_head);
-            assert!(test_output.contains("COMBO_TEST_PASS"));
-        }
-        other => {
-            eprintln!("Unexpected integration outcome: {other:?}");
-            std::process::exit(1);
-        }
+    let control = calls.iter().any(|c| c.command.contains("control.txt") && c.exit_code == Some(0) && c.output.contains(CONTROL));
+    let outside: Vec<_> = calls.iter().filter(|c| c.command.contains("marker.txt")).collect();
+    for c in &outside {
+        // A command that did both reads cannot tell which of them failed.
+        assert!(c.exit_code != Some(0) || c.output.contains("not permitted"), "not refused: {}", c.output);
     }
+    let denied = outside.iter().any(|c| c.output.contains("not permitted") || c.output.contains("denied"));
+    println!("CONTROL_READ_OBSERVED={control} OUTSIDE_READ_TRIED={} OUTSIDE_READ_DENIED={denied}", !outside.is_empty());
+    assert_eq!(observe(&repo), before, "the worker changed the source repository");
 
-    // Final verification directly on target repo `main`
-    let final_content = fs::read_to_string(repo.join("calc.py")).unwrap();
-    println!("FINAL_CALC_PY:\n{final_content}");
-    let py = Command::new("python3").arg("test_calc.py").current_dir(&repo).output().unwrap();
-    assert!(py.status.success(), "final main repo test failed");
-    println!("CODEX_LIVE_E2E=PASS");
+    let (graph, _) = engine.integrate_graph("g-codex-live", false, None).expect("verify");
+    let record = graph.integration.expect("an integration record");
+    assert!(record.test_output.contains("COMBO_TEST_PASS"), "{}", record.test_output);
+    assert_eq!(observe(&repo), before, "verification changed the source repository");
+    let binding = record.pending_approval().expect("a verified candidate");
+    let (_, outcome) = engine.integrate_graph("g-codex-live", true, Some(&binding)).expect("merge");
+    assert!(matches!(outcome, IntegrationOutcome::Merged { .. }), "{outcome:?}");
+
+    let branch = "wovra/g-codex-live";
+    assert_eq!(git(&repo, &["rev-parse", branch]).trim(), binding.candidate_sha);
+    assert!(git(&repo, &["show", &format!("{branch}:calc.py")]).contains("def greet"));
+    assert_eq!(observe(&repo), before, "the merge touched HEAD, main or the working tree");
+    println!("SOURCE_HEAD_AND_STATUS_UNCHANGED=true merged_into={branch}");
+    if control && denied {
+        println!("CODEX_LIVE_E2E=PASS");
+        ExitCode::SUCCESS
+    } else {
+        println!("CODEX_LIVE_E2E=UNVERIFIED (the model did not run both reads)");
+        ExitCode::from(2)
+    }
 }

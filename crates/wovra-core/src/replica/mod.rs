@@ -98,7 +98,11 @@ pub trait ReplicaTx {
     fn clear_projection(&mut self, feed: &str) -> Result<(), Self::Error>;
 
     fn draft(&self, session: &str) -> Result<Option<String>, Self::Error>;
+    /// Stores or clears the draft. Every save, and clearing one that exists, raises
+    /// [`ReplicaTx::draft_version`].
     fn set_draft(&mut self, session: &str, text: Option<&str>) -> Result<(), Self::Error>;
+    /// Never decreases, also not when the draft is cleared; 0 if none was ever saved.
+    fn draft_version(&self, session: &str) -> Result<u64, Self::Error>;
 
     fn intent(&self, command_id: &str) -> Result<Option<Intent>, Self::Error>;
     /// Inserts (assigning `order` when zero) or updates by command id.
@@ -107,6 +111,11 @@ pub trait ReplicaTx {
     /// Intents in the given states, in the order they were saved.
     fn intents(&self, states: &[IntentState]) -> Result<Vec<Intent>, Self::Error>;
     fn intents_of_task(&self, task: &str) -> Result<Vec<Intent>, Self::Error>;
+
+    /// Whether [`ReplicaTx::set_superseded`] was ever called for this command.
+    fn superseded(&self, command_id: &str) -> Result<bool, Self::Error>;
+    /// Bars a command id from the outbox for good.
+    fn set_superseded(&mut self, command_id: &str, session: &str) -> Result<(), Self::Error>;
 
     /// Home this replica is paired with: (home id, highest epoch seen).
     fn home(&self) -> Result<Option<(String, u64)>, Self::Error>;

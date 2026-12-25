@@ -1,0 +1,2146 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { app, type BrowserWindow } from "electron";
+import type { GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
+import { SAFE_LAYOUT } from "../shared/layout";
+import { testHooks } from "./ipc";
+import {
+  connectOrLaunchDaemon,
+  type DaemonLaunchOptions,
+  LocalIpcClient,
+  verifyDaemon,
+} from "./localIpc";
+import { disconnect, resolveConfig, withDaemon } from "./session";
+import { createWindow, openUnregisteredWindow } from "./windows";
+
+/**
+ * Drives the real window against a real wovrad. Input goes through the page's own
+ * DevTools input channel, so key, IME and mouse events take Chromium's normal path.
+ * Rejections are compared with exact error codes; "it threw something" never passes.
+ */
+
+const RUN_LIMIT_MS = 300_000;
+const DRAFT = "关闭窗口前最后一刻输入的中文草稿";
+
+interface Check {
+  name: string;
+  ok: boolean;
+  /** Seconds since the run began, to show where a slow run spends its time. */
+  at: string;
+  detail?: unknown;
+}
+
+const checks: Check[] = [];
+
+function check(name: string, ok: boolean, detail?: unknown): void {
+  const at = process.uptime().toFixed(1);
+  checks.push(ok ? { name, ok, at } : { name, ok, at, detail });
+}
+
+function equal(name: string, got: unknown, want: unknown): void {
+  check(name, JSON.stringify(got) === JSON.stringify(want), { got, want });
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function codeOf(p: Promise<unknown>): Promise<string> {
+  try {
+    await p;
+    return "RESOLVED";
+  } catch (err) {
+    const text = String((err as Error)?.message ?? err);
+    return /ERR_[A-Z0-9_]+/.exec(text)?.[0] ?? `NO_CODE: ${text}`;
+  }
+}
+
+class Page {
+  private constructor(readonly win: BrowserWindow) {}
+
+  static async open(): Promise<Page> {
+    const win = createWindow(false);
+    win.webContents.setBackgroundThrottling(false);
+    const page = new Page(win);
+    await new Promise<void>((r) => win.webContents.once("did-finish-load", () => r()));
+    win.webContents.debugger.attach("1.3");
+    await page.cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await page.until(`document.querySelector("[data-preset]")`, "workbench connected");
+    return page;
+  }
+
+  js<T>(code: string): Promise<T> {
+    return this.win.webContents.executeJavaScript(code) as Promise<T>;
+  }
+
+  /** Error code of a bridge call, "RESOLVED" when it succeeded. */
+  async code(call: string): Promise<string> {
+    return this.js<string>(`(async () => {
+      try { await window.wovra.${call}; return "RESOLVED"; }
+      catch (e) {
+        const m = String(e && e.message || e);
+        return (/ERR_[A-Z0-9_]+/.exec(m) || ["NO_CODE: " + m])[0];
+      }
+    })()`);
+  }
+
+  async until(expr: string, what: string, timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await this.js<boolean>(`!!(${expr})`)) return;
+      await sleep(50);
+    }
+    const status = await this.js<string>(
+      `[...document.querySelectorAll(".status-strip,.host-alert")].map((e) => e.innerText).join(" | ")`
+    );
+    throw new Error(`timed out waiting for ${what}; page says: ${status}`);
+  }
+
+  cdp(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    return this.win.webContents.debugger.sendCommand(method, params);
+  }
+
+  text(selector: string): Promise<string> {
+    return this.js(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? ""`);
+  }
+
+  value(selector: string): Promise<string> {
+    return this.js(`document.querySelector(${JSON.stringify(selector)})?.value ?? ""`);
+  }
+
+  count(selector: string): Promise<number> {
+    return this.js(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
+  }
+
+  /**
+   * Real mouse click; fails if something else covers the element. Live updates can move a
+   * button between measuring and pressing, so a click that landed elsewhere is repeated.
+   */
+  async click(selector: string): Promise<void> {
+    const q = JSON.stringify(selector);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await this.until(`document.querySelector(${q}) && !document.querySelector(${q}).disabled`, selector);
+      const at = await this.js<{ x: number; y: number; hit: boolean }>(`(async () => {
+        const el = document.querySelector(${q});
+        el.scrollIntoView({ block: "center" });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        window.__clicked = false;
+        el.addEventListener("click", () => (window.__clicked = true), { capture: true, once: true });
+        const r = el.getBoundingClientRect();
+        const x = r.x + r.width / 2, y = r.y + r.height / 2;
+        const top = document.elementFromPoint(x, y);
+        return { x, y, hit: !!top && (el === top || el.contains(top)) };
+      })()`);
+      if (at.hit) {
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await this.cdp("Input.dispatchMouseEvent", {
+            type,
+            x: at.x,
+            y: at.y,
+            button: "left",
+            clickCount: 1,
+          });
+        }
+        if (await this.js<boolean>("window.__clicked")) return;
+      }
+      await sleep(100);
+    }
+    throw new Error(`${selector} is covered, off screen or never received the click`);
+  }
+
+  async type(text: string): Promise<void> {
+    await this.cdp("Input.insertText", { text });
+  }
+
+  async enter(keyCode = 13): Promise<void> {
+    const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: keyCode };
+    await this.cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
+    await this.cdp("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+  }
+
+  /** Opens an IME composition, confirms Enter is ignored during it, then commits. */
+  async composeThenCommit(
+    selector: string,
+    preedit: string,
+    committed: string,
+    sentCount: () => Promise<number>
+  ): Promise<{ composing: boolean[]; ignored: boolean; value: string }> {
+    await this.click(selector);
+    await this.js(`(() => {
+      window.__keys = [];
+      document.querySelector(${JSON.stringify(selector)}).addEventListener("keydown",
+        (e) => window.__keys.push(e.isComposing), { capture: true });
+    })()`);
+    const before = await sentCount();
+    await this.cdp("Input.imeSetComposition", {
+      text: preedit,
+      selectionStart: preedit.length,
+      selectionEnd: preedit.length,
+    });
+    await this.enter(229); // what macOS and Windows report while an IME owns the key
+    await this.enter(13); // engines that report the plain key code while composing
+    await sleep(300);
+    const ignored = (await sentCount()) === before && (await this.value(selector)) === preedit;
+    const composing = await this.js<boolean[]>("window.__keys");
+    await this.type(committed);
+    return { composing, ignored, value: await this.value(selector) };
+  }
+
+  async close(): Promise<void> {
+    if (this.win.isDestroyed()) return;
+    const closed = new Promise<void>((r) => this.win.once("closed", () => r()));
+    this.win.close();
+    await closed;
+  }
+
+  /** Kills the renderer abruptly without graceful close flush (simulates a crash/exit). */
+  async destroy(): Promise<void> {
+    if (this.win.isDestroyed()) return;
+    const closed = new Promise<void>((r) => this.win.once("closed", () => r()));
+    this.win.destroy();
+    await closed;
+  }
+}
+
+const COMPOSER = '[data-input="composer"]';
+const TERMINAL = '[data-input="terminal"]';
+const outbox = () => withDaemon((s) => s.data.bubbles("main"));
+const outboxSize = async () => (await outbox()).length;
+const storedDraft = async () => (await withDaemon((s) => s.data.draft("main"))).text;
+const clearDraft = () =>
+  withDaemon(async (s) => s.data.saveDraft("main", null, (await s.data.draft("main")).version, null));
+
+async function eventually(what: string, holds: () => Promise<boolean>, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await holds())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await sleep(50);
+  }
+}
+
+/** Commit a branch of the scratch workspace points to, read with Git itself; null if absent. */
+function workspaceRef(ref: string): string | null {
+  try {
+    return execFileSync("/usr/bin/git", ["rev-parse", "--verify", "--quiet", ref], {
+      cwd: resolveConfig().workspaceDir,
+      encoding: "utf8",
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+async function checkSecurity(page: Page): Promise<void> {
+  const surface = await page.js<Record<string, boolean>>(`({
+    noRequire: typeof window.require === "undefined",
+    noProcess: typeof window.process === "undefined",
+    noRawSync: ["connected", "receive", "outgoing", "setViewport", "m1InstallPlugin"]
+      .every((k) => !(k in window.wovra)),
+    frozen: Object.isFrozen(window.wovra)
+  })`);
+  equal("renderer surface", surface, {
+    noRequire: true,
+    noProcess: true,
+    noRawSync: true,
+    frozen: true,
+  });
+
+  const foreign = await openUnregisteredWindow();
+  const foreignCode = await foreign.webContents.executeJavaScript(
+    `window.wovra.ping().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
+  );
+  foreign.destroy();
+  equal("unregistered window with the same page is refused", foreignCode, "ERR_IPC_UNTRUSTED_SENDER");
+
+  const sha = "a".repeat(40);
+  const binding = `{candidate_sha:"${sha}",expected_target_sha:"${sha}",test_digest:"sha256:0123456789"}`;
+  const invalid: [string, string][] = [
+    ['approveMerge "false"', `m1IntegrateGraph("g1", "false", ${binding})`],
+    ["approveMerge 1", `m1IntegrateGraph("g1", 1, ${binding})`],
+    ["approval without binding", `m1IntegrateGraph("g1", true)`],
+    ["approval with empty digest", `m1IntegrateGraph("g1", true, {...${binding}, test_digest:""})`],
+    ["binding on a dry run", `m1IntegrateGraph("g1", false, ${binding})`],
+    ["forged caller", `m1QueryMemory({scope:{kind:"user"}, caller:{is_user:true}})`],
+    ["forged is_user", `m1QueryMemory({scope:{kind:"user"}, is_user:true})`],
+    ["forged device", `m1QueryMemory({scope:{kind:"buddy_private",buddy_id:"b",device_id:"x"}})`],
+    ["forged project", `m1ProposeMemory({scope:{kind:"project",project_id:"x"},title:"t",content:"c"})`],
+    ["forged source", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",source:"user_direct"})`],
+    [
+      "task path traversal",
+      `m1CreateTask({title:"t",prompt:"p",allowed_paths:["../x"],engine:"codex"})`,
+    ],
+    [
+      "task command with a second line",
+      `m1CreateTask({title:"t",prompt:"p",allowed_paths:["x"],engine:"codex",combo_test_cmd:"true\\nfalse"})`,
+    ],
+    ["empty combo test", `m1CreateTask({title:"t",prompt:"p",allowed_paths:["x"],engine:"codex",combo_test_cmd:" "})`],
+    ["diff without a candidate", `m1GetDiff({graphId:"g1"}, 0, 1024)`],
+    ["diff of two things", `m1GetDiff({graphId:"g1",candidateId:"c",attemptId:"a"}, 0, 1024)`],
+    ["page limit", `page("main", null, 100000)`],
+    ["graph id path", `m1GetGraph("../../etc")`],
+    ["broken layout", `m1SetLayout({schema_version:1,root:{type:"panel"}})`],
+  ];
+  for (const [name, call] of invalid) {
+    equal(`invalid argument: ${name}`, await page.code(call), "ERR_IPC_INVALID_ARG");
+  }
+}
+
+async function checkDaemonBinding(pid: number): Promise<void> {
+  const cfg = resolveConfig();
+  const refusal = await connectOrLaunchDaemon({
+    ...cfg,
+    socketPath: `${cfg.socketPath}.refused`,
+    daemonBinary: path.resolve(__dirname, "../../../scripts/e2e-refusing-daemon.sh"),
+  }).then(
+    () => "started",
+    (e: unknown) => String(e)
+  );
+  check(
+    "a daemon that refuses to start is quoted, not waited for",
+    refusal.includes("ERR_DAEMON_UNAVAILABLE") && refusal.includes("ERR_WORKSPACE_REBIND_REQUIRED"),
+    refusal
+  );
+  equal(
+    "daemon of another workspace is refused",
+    await codeOf(connectOrLaunchDaemon({ ...cfg, workspace: "other-workspace" })),
+    "ERR_DAEMON_MISMATCH"
+  );
+  equal(
+    "daemon of another account is refused",
+    await codeOf(connectOrLaunchDaemon({ ...cfg, account: "other-account" })),
+    "ERR_DAEMON_MISMATCH"
+  );
+  equal(
+    "daemon of another directory is refused",
+    await codeOf(connectOrLaunchDaemon({ ...cfg, workspaceDir: "/usr" })),
+    "ERR_DAEMON_MISMATCH"
+  );
+  equal(
+    "daemon of another database is refused",
+    await codeOf(connectOrLaunchDaemon({ ...cfg, dbPath: `${cfg.dbPath}.other` })),
+    "ERR_DAEMON_MISMATCH"
+  );
+
+  // Forged replies of an otherwise genuine daemon.
+  type Reply = Record<string, unknown>;
+  const handshake = (forgePing: Reply, forgeOverview: Reply) => {
+    const client = new LocalIpcClient(cfg.socketPath, cfg.protoPath, async (call) => {
+      await verifyDaemon(cfg, async (payload) => {
+        const reply = await call(payload);
+        if (payload.ping) return { ...reply, ping: { ...(reply.ping as Reply), ...forgePing } };
+        const overview = JSON.parse(String((reply.m1Call as Reply).resultJson)) as Reply;
+        return { ...reply, m1Call: { resultJson: JSON.stringify({ ...overview, ...forgeOverview }) } };
+      });
+    });
+    return codeOf(client.connect()).finally(() => client.close());
+  };
+  equal("handshake: genuine replies are accepted", await handshake({}, {}), "RESOLVED");
+  for (const [name, ping, overview] of [
+    ["ping names another repository", { repoIdentity: "git:other" }, {}],
+    ["overview names another repository", {}, { repo_identity: "git:other" }],
+    ["overview knows no repository", {}, { repo_identity: null }],
+    ["repository identity is missing", { repoIdentity: undefined }, { repo_identity: undefined }],
+    ["daemon predates conditional drafts", {}, { memory_revision: undefined }],
+  ] as [string, Reply, Reply][]) {
+    equal(`handshake: ${name}`, await handshake(ping, overview), "ERR_DAEMON_MISMATCH");
+  }
+  const known = await withDaemon(async (s) => s.identity());
+  const moved = new LocalIpcClient(cfg.socketPath, cfg.protoPath, async (call) => {
+    await verifyDaemon(cfg, call, { ...known, repoIdentity: "git:earlier" });
+  });
+  equal("handshake: repository changed since this window connected", await codeOf(moved.connect()), "ERR_DAEMON_MISMATCH");
+  moved.close();
+
+  let handshakes = 0;
+  const client = new LocalIpcClient(cfg.socketPath, cfg.protoPath, async (call) => {
+    handshakes++;
+    await call({ ping: {} });
+  });
+  const pids = await Promise.all(Array.from({ length: 20 }, () => client.ping()));
+  check("concurrent connects share one handshake", handshakes === 1 && pids.length === 20, handshakes);
+  const doomed = codeOf(client.ping());
+  await sleep(0);
+  client.close();
+  const revived = await client.ping();
+  await doomed;
+  await sleep(100); // let the old socket's close event arrive
+  const after = await client.ping();
+  check(
+    "an old connection closing leaves the new one alone",
+    revived.pid === pid && after.pid === pid && handshakes === 2,
+    { handshakes }
+  );
+  client.close();
+}
+
+/** The default replica of every account and workspace is its own file. */
+function checkDefaultPaths(): void {
+  const names = ["WOVRA_ACCOUNT", "WOVRA_WORKSPACE", "WOVRA_DB"];
+  const saved = names.map((n) => process.env[n]);
+  const pathFor = (account: string, workspace: string) => {
+    process.env.WOVRA_ACCOUNT = account;
+    process.env.WOVRA_WORKSPACE = workspace;
+    delete process.env.WOVRA_DB;
+    return resolveConfig().dbPath;
+  };
+  const owners = [["a", "main"], ["b", "main"], ["a", "other"], ["A", "main"], ["a/main", "x"], ["a", "main/x"]];
+  const paths = owners.map(([account, workspace]) => pathFor(account, workspace));
+  const again = pathFor("a", "main");
+  names.forEach((n, i) => {
+    if (saved[i] === undefined) delete process.env[n];
+    else process.env[n] = saved[i];
+  });
+  check(
+    "default replica: one per account and workspace, stable across starts",
+    new Set(paths.map((p) => p.toLowerCase())).size === owners.length && again === paths[0],
+    paths
+  );
+}
+
+/** One replica file, reopened by a restarted wovrad for the same and for other owners. */
+async function checkReplicaOwnership(): Promise<void> {
+  const cfg = resolveConfig();
+  const mine: DaemonLaunchOptions = {
+    ...cfg,
+    socketPath: `${cfg.socketPath}.owner`,
+    dbPath: path.join(path.dirname(cfg.dbPath), "owned", "replica.db"),
+  };
+  /** Starts wovrad, uses it and waits until it has exited. */
+  const during = async <T>(
+    opts: DaemonLaunchOptions,
+    use: (s: Awaited<ReturnType<typeof connectOrLaunchDaemon>>) => Promise<T>
+  ): Promise<T> => {
+    const s = await connectOrLaunchDaemon(opts);
+    const { pid } = await s.data.ping();
+    try {
+      return await use(s);
+    } finally {
+      s.close();
+      process.kill(pid);
+      await eventually("the extra wovrad to exit", async () => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+    }
+  };
+  const read = async (opts: DaemonLaunchOptions) =>
+    during(opts, async (s) => [
+      (await s.data.draft("main")).text,
+      (await s.data.bubbles("main")).map((b) => b.text),
+    ]);
+
+  const draft = "只属于第一个账户的草稿";
+  const message = "只属于第一个账户的待发消息";
+  await during(mine, async (s) => {
+    await s.data.send({
+      commandId: "e2e-owner-1",
+      session: "main",
+      task: "e2e-owner",
+      text: message,
+      expectedDraftVersion: 0,
+    });
+    await s.data.saveDraft("main", draft, (await s.data.draft("main")).version, null);
+  });
+  for (const [what, other] of [
+    ["account", { ...mine, account: "second-account" }],
+    ["workspace", { ...mine, workspace: "second-workspace" }],
+  ] as const) {
+    const answer = await connectOrLaunchDaemon(other).then(
+      (s) => {
+        s.close();
+        return "started";
+      },
+      (e: unknown) => String(e)
+    );
+    check(
+      `replica of another ${what} is refused after a restart`,
+      answer.includes("ERR_REPLICA_OWNERSHIP_MISMATCH") && !answer.includes("第一个账户的"),
+      answer
+    );
+  }
+  equal(
+    "the other account starts with a replica of its own, without the first one's data",
+    await read({
+      ...mine,
+      account: "second-account",
+      dbPath: path.join(path.dirname(mine.dbPath), "second", "replica.db"),
+    }),
+    [null, []]
+  );
+  equal("the first account still has its draft and message", await read(mine), [draft, [message]]);
+}
+
+async function checkReplica(page: Page): Promise<void> {
+  const r = await page.js<{ maxOrd: number; tail: number; gaps: { start: number; end: number }[] }>(
+    `(async () => {
+      const stats = await window.wovra.stats("main");
+      const p1 = await window.wovra.page("main", null, 60);
+      const p2 = await window.wovra.page("main", p1.blocks[0].ord, 60);
+      const p3 = await window.wovra.page("main", p2.blocks[0].ord, 60);
+      return { maxOrd: stats.maxOrd, tail: p1.blocks.length, gaps: p3.gaps };
+    })()`
+  );
+  equal("100k replica tail", [r.maxOrd, r.tail], [100000, 60]);
+  check("explicit gap", r.gaps.some((g) => g.start === 99851 && g.end === 99880), r.gaps);
+}
+
+async function checkComposer(page: Page): Promise<void> {
+  const ime = await page.composeThenCommit(COMPOSER, "ni hao", "组合输入的中文消息", outboxSize);
+  equal("composer: Enter really arrived during composition", ime.composing, [true, true]);
+  check("composer: Enter during composition does not send", ime.ignored, ime);
+  equal("composer: committed text", ime.value, "组合输入的中文消息");
+
+  // Hold the send open while the user keeps typing and presses Enter again.
+  let release = () => {};
+  testHooks.beforeSend = () => new Promise<void>((r) => (release = r));
+  await page.enter();
+  await page.until(`document.querySelector('[data-action="send"]').disabled`, "send in flight");
+  await page.type("，发送期间新打的字");
+  await page.enter();
+  await sleep(150);
+  testHooks.beforeSend = undefined;
+  release();
+  await page.until(`document.querySelector("[data-bubble]")`, "sent bubble");
+  await page.until(`!document.querySelector('[data-action="send"]').disabled`, "send finished");
+  const bubbles = await withDaemon((s) => s.data.bubbles("main"));
+  equal("composer: sent exactly once", bubbles.map((b) => b.text), ["组合输入的中文消息"]);
+  equal("composer: text typed during the send survives", await page.value(COMPOSER), "，发送期间新打的字");
+}
+
+async function checkTerminal(page: Page): Promise<void> {
+  const lines = () => page.count(".terminal-out > div");
+  const ime = await page.composeThenCommit(TERMINAL, "ls", "ls", lines);
+  equal("terminal: Enter really arrived during composition", ime.composing, [true, true]);
+  check("terminal: Enter during composition does not run", ime.ignored, ime);
+  await page.enter();
+  await page.until(`/\\[exit 0\\]/.test(document.querySelector(".terminal-out").innerText)`, "ls output");
+  check("terminal: safe command runs", (await page.text(".terminal-out")).includes("lib.py"), undefined);
+
+  equal(
+    "terminal: shell syntax is refused",
+    await page.code(`m1ExecTerminal("ls && pwd")`),
+    "ERR_SANDBOX_SHELL_DISABLED"
+  );
+  equal(
+    "terminal: path outside the workspace is refused",
+    await page.code(`m1ExecTerminal("cat /etc/passwd")`),
+    "ERR_SANDBOX_PATH_DENIED"
+  );
+}
+
+async function checkDiff(page: Page): Promise<void> {
+  await page.click('[data-tab="diff"]');
+  await page.js(`[...document.querySelectorAll(".diff-header button")].at(-1).click()`);
+  await page.until(`document.querySelectorAll(".diff-files .chip").length > 1`, "sample diff");
+  const sample = await page.js<{ lines: number; bytes: number; diff: string }>(
+    `window.wovra.m1SampleLargeDiff(4000)`
+  );
+  const shell = await page.js<{ lines: string; bytes: string; rows: number }>(`(() => {
+    const s = document.querySelector(".diff-shell");
+    return { lines: s.dataset.lines, bytes: s.dataset.bytes,
+             rows: document.querySelectorAll(".diff-line").length };
+  })()`);
+  equal(
+    "diff: line and UTF-8 byte counts match wovrad",
+    [Number(shell.lines), Number(shell.bytes)],
+    [sample.lines, sample.bytes]
+  );
+  check("diff: only a window of rows is mounted", shell.rows > 0 && shell.rows < 250, shell.rows);
+
+  const box = await page.js<{ x: number; y: number }>(`(() => {
+    const r = document.querySelector(".diff-scroller").getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`);
+  await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", ...box, deltaX: 0, deltaY: 6000 });
+  await page.until(
+    `document.querySelector(".diff-scroller").scrollTop > 3000 &&
+     Number(document.querySelector(".diff-line .diff-ln").innerText) > 100`,
+    "diff scrolled by wheel"
+  );
+  check("diff: wheel scrolling renders later lines", true);
+
+  await page.click(".diff-files .chip:last-child");
+  const anchor = await page.js<string>(`(async () => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const s = document.querySelector(".diff-scroller"), top = s.getBoundingClientRect().top;
+    const row = [...document.querySelectorAll(".diff-line")]
+      .find((e) => e.getBoundingClientRect().bottom > top + 1);
+    return row ? row.innerText : "";
+  })()`);
+  check("diff: file chip jumps to its header", /diff --git .*App\.tsx/.test(anchor), anchor);
+}
+
+async function checkThemeAndLayout(page: Page): Promise<void> {
+  const fellBack = await page.js<boolean>(`(async () => {
+    const ov = await window.wovra.m1Overview();
+    const bad = { ...ov.theme, tokens: { ...ov.theme.tokens, bg_panel: "#222222", fg_primary: "#262626" } };
+    return (await window.wovra.m1SetTheme(JSON.stringify(bad))).fell_back;
+  })()`);
+  equal("low-contrast theme falls back", fellBack, true);
+
+  await page.click('[data-preset="code-review"]');
+  await page.until(`document.querySelector('[data-panel="diff"]')`, "code-review shows the diff panel");
+  const stored = await withDaemon((s) => s.m1.m1Call("m1.overview"));
+  const saved = (stored as M1Overview).layout;
+  equal("layout preset persisted", saved.preset_id, "code-review");
+}
+
+async function checkMemory(page: Page): Promise<void> {
+  await page.click('[data-tab="memory"]');
+  const p = await page.js<{ id: string; version: number; content_digest: string }>(
+    `window.wovra.m1ProposeMemory({ scope: { kind: "project" }, title: "合入规则", content: "合入前必须跑组合测试" })`
+  );
+  const approve = (version: number, digest: string) =>
+    page.code(`m1ApproveProposal(${JSON.stringify(p.id)}, ${version}, ${JSON.stringify(digest)})`);
+  equal(
+    "memory: approval of other content is refused",
+    await approve(p.version, "0".repeat(64)),
+    "ERR_PROPOSAL_DIGEST_MISMATCH"
+  );
+  equal(
+    "memory: approval of another version is refused",
+    await approve(p.version + 1, p.content_digest),
+    "ERR_PROPOSAL_VERSION_CONFLICT"
+  );
+  await page.click(`[data-proposal="${p.id}"] [data-action="approve-proposal"]`);
+  await page.click('[data-memory] [data-action="delete-memory"]');
+  await page.until(`document.querySelector("[data-memory] .host-chip")`, "deletion state");
+  const chips = await page.js<string[]>(
+    `[...document.querySelectorAll("[data-memory] .host-chip")].map((e) => e.innerText)`
+  );
+  check(
+    "memory: logical deletion and WAL scrub are shown separately",
+    chips.length === 2 && chips[0] === "逻辑已删" && chips[1].startsWith("WAL 物理擦除"),
+    chips
+  );
+}
+
+type Combo = "missing" | "failing" | "passing" | "handoff";
+
+/** Fills in the real form and follows the task until its candidate has been verified. */
+async function runFormTask(page: Page, combo: Combo): Promise<GraphDetail> {
+  const fill = async (label: string, text: string) => {
+    await page.click(`[data-form="task"] [aria-label="${label}"]`);
+    await page.type(text);
+  };
+  const title = `补充接口 ${combo}`;
+  await fill("任务标题", title);
+  await fill("任务描述", "在 lib.py 中新增 double(x)，返回 x 的两倍");
+  await fill("允许修改的路径", "lib.py");
+  if (combo !== "missing") {
+    await fill("验收命令", `python3 -c "import lib; lib.double(1)"`);
+    await fill(
+      "组合测试命令",
+      `python3 -c "import lib; assert lib.double(2) == ${combo === "failing" ? 5 : 4}"`
+    );
+  }
+  if (combo === "handoff") await fill("目标分支", "main");
+  await page.click('[data-form="task"] [type="submit"]');
+  const find = `window.wovra.m1Overview().then((o) => o.graphs.find((g) => g.title === ${JSON.stringify(title)})?.id ?? "")`;
+  let id = "";
+  await eventually(`task "${title}"`, async () => (id = await page.js<string>(find)) !== "");
+  const get = () => page.js<GraphDetail>(`window.wovra.m1GetGraph("${id}")`);
+  await eventually(`task "${title}" to finish`, async () => (await get()).status !== "running", 60_000);
+  const done = await get();
+  equal(
+    `task (${combo} combo test): the worker ran through wovrad`,
+    [done.status, done.nodes.map((n) => [n.status, n.changed_files, n.diff.includes("+def double(x):")])],
+    ["ready_to_integrate", [["completed", ["lib.py"], true]]]
+  );
+  equal(`task (${combo} combo test): the form is empty again`, await page.value('[aria-label="任务标题"]'), "");
+
+  await page.until(`document.querySelector('[data-active-graph="${id}"]')`, "new task selected");
+  await page.click('[data-action="verify"]');
+  await eventually("a verification result", async () => (await get()).integration !== null, 60_000);
+  return get();
+}
+
+/** Form → main process → wovrad → isolated worker → candidate → approval, for every kind of outcome. */
+async function checkTaskChain(page: Page): Promise<void> {
+  equal(
+    "task form: incomplete task cannot be submitted",
+    await page.js(`document.querySelector('[data-form="task"] [type="submit"]').disabled`),
+    true
+  );
+  const canApprove = () => page.js<boolean>(`!!document.querySelector('[data-host="approve"]:not(:disabled)')`);
+
+  const missing = await runFormTask(page, "missing");
+  await page.until(`document.querySelector('.host-warn [data-outcome="unverified"]')`, "unverified notice");
+  equal("no combo test: candidate is unverified", [missing.integration?.status, missing.integration?.tests_run], [
+    "unverified",
+    false,
+  ]);
+  check(
+    "no combo test: the reason is shown and approval is disabled",
+    (await page.text('[data-host="approval-block"]')).length > 0 && !(await canApprove()),
+    await page.text('[data-host="approval"]')
+  );
+  const forged = {
+    candidate_sha: missing.integration?.candidate_sha ?? "a".repeat(40),
+    expected_target_sha: missing.integration?.expected_target_sha ?? "0".repeat(40),
+    test_digest: missing.integration?.test_digest ?? "0".repeat(64),
+  };
+  equal(
+    "no combo test: wovrad refuses an approval sent anyway",
+    await page.code(`m1IntegrateGraph("${missing.id}", true, ${JSON.stringify(forged)})`),
+    "ERR_COMBO_TEST_REQUIRED"
+  );
+  equal("no combo test: nothing was published", workspaceRef(missing.target_ref), null);
+
+  const failing = await runFormTask(page, "failing");
+  await page.until(`document.querySelector('.host-error [data-outcome="semantic_conflict"]')`, "failed test");
+  check("failing combo test: cannot be approved", !(await canApprove()), failing.integration);
+  equal("failing combo test: nothing was published", workspaceRef(failing.target_ref), null);
+
+  const passing = await runFormTask(page, "passing");
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "approval offered");
+  equal("passing combo test: tests ran", passing.integration?.tests_run, true);
+  const ov = await page.js<M1Overview>("window.wovra.m1Overview()");
+  equal(
+    "approval bar shows the real repository and reference",
+    await page.js(
+      `Object.fromEntries([...document.querySelectorAll("[data-target]")].map((e) => [e.dataset.target, e.innerText]))`
+    ),
+    {
+      repo_path: passing.repo_path,
+      repo_identity: ov.repo_identity,
+      account_id: resolveConfig().account,
+      target_ref: `refs/heads/wovra/${passing.id}`,
+    }
+  );
+  equal("own workspace needs no extra confirmation", await page.count('[data-host="foreign-repo"]'), 0);
+  await page.click('[data-host="approve"]');
+  await page.until(`document.querySelector('.host-ok [data-outcome="merged"]')`, "published", 60_000);
+  equal(
+    "passing combo test: exactly the approved candidate was published",
+    workspaceRef(passing.target_ref),
+    passing.integration?.candidate_sha
+  );
+
+  await checkRetry(page);
+
+  const main = workspaceRef("refs/heads/main");
+  const handoff = await runFormTask(page, "handoff");
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "approval offered");
+  await page.click('[data-host="approve"]');
+  await page.until(`document.querySelector('.host-warn [data-outcome="hand_off_required"]')`, "hand-off", 60_000);
+  equal(
+    "existing branch: the candidate gets its own branch and the existing one stays put",
+    [workspaceRef(`refs/heads/wovra/${handoff.id}`), workspaceRef("refs/heads/main")],
+    [handoff.integration?.candidate_sha, main]
+  );
+}
+
+/** While a retry has produced nothing, nothing of the attempt before may stand in for it. */
+async function checkRetry(page: Page): Promise<void> {
+  const title = "重试演练";
+  for (const [label, text] of [
+    ["任务标题", title],
+    ["任务描述", "慢速：在 lib.py 中新增 double(x)，返回 x 的两倍"],
+    ["允许修改的路径", "lib.py"],
+    ["验收命令", `python3 -c "raise SystemExit(1)"`],
+  ]) {
+    await page.click(`[data-form="task"] [aria-label="${label}"]`);
+    await page.type(text);
+  }
+  await page.click('[data-form="task"] [type="submit"]');
+  const find = `window.wovra.m1Overview().then((o) => o.graphs.find((g) => g.title === "${title}")?.id ?? "")`;
+  let id = "";
+  await eventually("the retry task", async () => (id = await page.js<string>(find)) !== "");
+  const node = async () => (await page.js<GraphDetail>(`window.wovra.m1GetGraph("${id}")`)).nodes[0];
+  await eventually("the first attempt to fail", async () => (await node()).status === "failed", 60_000);
+  const first = await node();
+  await page.until(`document.querySelector('[data-active-graph="${id}"] [data-action="retry"]')`, "retry offered");
+  await page.click('[data-action="node-log"]');
+  await page.until(`document.querySelector(".node-card .mini-pre")`, "log of the first attempt");
+  await page.click('[data-action="node-diff"]');
+  await page.until(`document.querySelectorAll(".diff-line").length > 0`, "diff of the first attempt");
+
+  await page.click('[data-action="retry"]');
+  let second = first;
+  await eventually("the second attempt", async () => {
+    second = await node();
+    return second.status === "running" && second.attempt_id !== first.attempt_id;
+  });
+  await page.until(`document.querySelector('[data-diff-state="outdated"]')`, "old diff dropped");
+  check(
+    "retry: the open diff says the new attempt has none yet",
+    (await page.text(".diff-shell .host-note")).includes("当前尝试尚未产出 Diff") && (await page.count(".diff-line")) === 0,
+    await page.text(".diff-shell")
+  );
+  await page.click('[data-tab="workers"]');
+  equal(
+    "retry: neither the old log nor the old diff is offered",
+    [await page.count(".node-card .mini-pre"), await page.count('[data-action="node-diff"]')],
+    [0, 0]
+  );
+  await page.click('[data-action="node-log"]');
+  await page.until(`document.querySelector(".node-card .mini-pre")`, "log pane");
+  equal("retry: the log says so as well", await page.text(".node-card .mini-pre"), "当前尝试尚未产出日志。");
+  const chunk = await page.js<{ ready: boolean; text: string }>(
+    `window.wovra.m1GetDiff({ graphId: "${id}", attemptId: "${second.attempt_id}" }, 0, 1024)`
+  );
+  equal("retry: wovrad reports the attempt as not ready", [chunk.ready, chunk.text], [false, ""]);
+  equal("retry: all of that was during the second attempt", (await node()).status, "running");
+
+  await eventually("the second attempt to fail", async () => (await node()).status === "failed", 60_000);
+  await page.until(`document.querySelector('[data-action="node-diff"]')`, "diff of the second attempt");
+  await page.click('[data-action="node-diff"]');
+  await page.until(`document.querySelectorAll(".diff-line").length > 0`, "new diff shown");
+  check("retry: the finished attempt shows its own diff", (await node()).attempt_id === second.attempt_id);
+  await page.click('[data-tab="workers"]');
+}
+
+async function checkPlugins(page: Page, graphNodes: string[]): Promise<void> {
+  await page.click('[data-tab="plugin"]');
+  await page.until(`document.querySelector("[data-plugin-task]")`, "plugin task list");
+  check("plugin: granted subscribe shows tasks", true);
+
+  const patch = (f: (p: PluginManifest) => PluginManifest) => {
+    testHooks.overview = (ov) => ({ ...ov, plugins: ov.plugins.map(f) });
+  };
+  patch((p) => ({ ...p, permissions: ["openPanel"] }));
+  await page.until(`!document.querySelector("[data-plugin-task]")`, "subscribe withdrawn");
+  const pane = await page.text(".plugin-pane");
+  check(
+    "plugin: without subscribe no task or diff data is rendered",
+    (await page.count("[data-plugin-diff]")) === 0 &&
+      (await page.count('[data-host="plugin-refused"]')) >= 3 &&
+      graphNodes.every((t) => !pane.includes(t)),
+    pane
+  );
+
+  patch((p) => ({
+    ...p,
+    permissions: ["openPanel", "createDraft"],
+    panels: [
+      { id: "f", title: "表单", kind: "form", data_source: "m1.draft" },
+      { id: "x", title: "脚本", kind: "script", data_source: "m1.draft" },
+    ],
+  }));
+  await page.until(`document.querySelector('[data-panel-kind="form"] textarea')`, "form panel");
+  check(
+    "plugin: unknown panel kind is refused",
+    (await page.text('[data-panel-kind="script"]')).includes("未知面板类型"),
+    undefined
+  );
+  const queued = await outboxSize();
+  await page.click('[data-panel-kind="form"] textarea');
+  await page.type("扩展表单内容");
+  await page.click('[data-panel-kind="form"] button');
+  await page.until(`document.querySelector('${COMPOSER}')?.value.includes("扩展表单内容")`, "form draft");
+  check("plugin: form only fills the draft", (await outboxSize()) === queued, undefined);
+  testHooks.overview = undefined;
+
+  const external: PluginManifest = {
+    id: "evil.shell",
+    version: "1.0.0",
+    name: "x",
+    description: "x",
+    api_range: "^1.0",
+    source_digest: "",
+    permissions: ["subscribe"],
+    panels: [],
+    commands: [],
+  };
+  // A correct digest (over the compact manifest with an empty digest field, in declaration
+  // order), so that being external is the only reason left to refuse it.
+  external.source_digest = `sha256:${createHash("sha256").update(JSON.stringify(external)).digest("hex")}`;
+  equal(
+    "plugin: external installation is closed",
+    await codeOf(withDaemon((s) => s.m1.m1Call("m1.plugin.install", { ...external }))),
+    "ERR_PLUGIN_EXTERNAL_DISABLED"
+  );
+}
+
+/** Approval needs the whole diff of this very candidate; anything less keeps the warning up. */
+async function checkCandidateDiff(page: Page, g: GraphDetail): Promise<void> {
+  const state = () => page.js<string>(`document.querySelector(".diff-shell")?.dataset.diffState ?? ""`);
+  const blocked = () => page.js<boolean>(`document.querySelector('[data-host="approve"]').disabled`);
+  const bump = Date.now();
+  testHooks.overview = (o) => ({
+    ...o,
+    graphs: o.graphs.map((x) => ({ ...x, version: x.version + bump })),
+    pending_graphs: o.pending_graphs.map((x) => ({ ...x, version: x.version + bump })),
+  });
+  testHooks.graph = (x) =>
+    x.integration ? { ...x, integration: { ...x.integration, diff_truncated: true, diff: "diff --git a/x b/x\n" } } : x;
+  await page.until(`document.querySelector('[data-host="approve"]').disabled`, "preview blocks approval");
+
+  // wovrad says it does not have everything.
+  testHooks.diffChunk = (c) => ({ ...c, complete: false });
+  await page.click('[data-host="inspect-candidate"]');
+  await page.until(`document.querySelector('[data-diff-state="incomplete"]')`, "incomplete diff");
+  check("incomplete diff keeps its warning and blocks approval", await blocked(), await state());
+
+  // Another client verifies again while the pieces are being read.
+  let reads = 0;
+  testHooks.diffChunk = (c) => ({ ...c, version: ++reads, next_offset: Math.min(c.next_offset, c.offset + 1) });
+  await page.click('[data-action="load-full-diff"]');
+  await page.until(`document.querySelector(".status-strip").innerText.includes("持续变化")`, "mixed versions");
+  equal("pieces of different versions are never joined", [await state(), await blocked()], ["incomplete", true]);
+
+  testHooks.diffChunk = undefined;
+  await page.click('[data-action="load-full-diff"]');
+  await page.until(`document.querySelector('[data-diff-state="complete"]')`, "complete diff");
+  equal(
+    "complete diff has every byte wovrad announced",
+    Number(await page.js(`document.querySelector(".diff-shell").dataset.bytes`)),
+    g.integration?.diff_total_bytes
+  );
+  await page.until(`!document.querySelector('[data-host="approve"]').disabled`, "approval after full review");
+
+  testHooks.graph = (x) =>
+    x.integration ? { ...x, integration: { ...x.integration, candidate_id: "another-candidate" } } : x;
+  testHooks.overview = (o) => ({
+    ...o,
+    graphs: o.graphs.map((x) => ({ ...x, version: x.version + bump + 1 })),
+    pending_graphs: o.pending_graphs.map((x) => ({ ...x, version: x.version + bump + 1 })),
+  });
+  await page.until(`document.querySelector('[data-diff-state="outdated"]')`, "outdated diff");
+  equal("a replaced candidate's diff is dropped", await page.count(".diff-line"), 0);
+  testHooks.graph = undefined;
+  testHooks.overview = undefined;
+  await page.until(`!document.querySelector('[data-diff-state="outdated"]')`, "real candidate");
+  await page.click('[data-tab="workers"]');
+}
+
+/** Pretends the integration ended in `outcome`, with a new version so the page refetches. */
+async function showOutcome(page: Page, outcome: string | null): Promise<void> {
+  const bump = outcome ? Date.now() : 0;
+  testHooks.overview = outcome
+    ? (o) => ({
+        ...o,
+        graphs: o.graphs.map((x) => ({ ...x, version: x.version + bump })),
+        pending_graphs: o.pending_graphs.map((x) => ({ ...x, version: x.version + bump })),
+      })
+    : undefined;
+  testHooks.graph = outcome
+    ? (x) => ({ ...x, integration: { ...x.integration!, status: outcome } })
+    : undefined;
+  await page.until(
+    outcome
+      ? `document.querySelector('[data-outcome="${outcome}"]')`
+      : `!document.querySelector(".host-warn [data-outcome], .host-error [data-outcome]")`,
+    outcome ?? "real outcome"
+  );
+}
+
+async function checkIntegration(page: Page, graphId: string): Promise<void> {
+  const status = () => page.js<string>(`window.wovra.m1GetGraph("${graphId}").then((g) => g.status)`);
+  // An old graph waiting for the user stays reachable even when the overview is cut short.
+  testHooks.overview = (o) => ({
+    ...o,
+    graphs: [],
+    pending_graphs: [...o.graphs, ...o.pending_graphs].filter((g) => g.id === graphId).slice(0, 1),
+    pending_graph_total: 1,
+  });
+  // What is left of the history: this graph and the one that is selected.
+  await page.until(`document.querySelectorAll("[data-graph]").length <= 2`, "short overview");
+  await page.click(`[data-pending-graph="${graphId}"]`);
+  await page.until(`document.querySelector('[data-active-graph="${graphId}"]')`, "pending graph selected");
+  check("a waiting graph outside the overview can be opened", true);
+  await page.click('[data-action="more-graphs"]');
+  await page.until(`document.querySelectorAll("[data-graph]").length > 2`, "older graphs");
+  check("older graphs are loaded page by page", true);
+  testHooks.overview = undefined;
+
+  await page.click(`[data-graph="${graphId}"]`);
+  await page.until(`document.querySelector('[data-active-graph="${graphId}"]')`, "history selection");
+  for (let i = 0; i < 200 && (await status()) === "running"; i++) await sleep(100);
+  equal("background graph finished after the window closed", await status(), "ready_to_integrate");
+
+  await page.click('[data-action="verify"]');
+  await page.until(`document.querySelector('[data-outcome="semantic_conflict"]')`, "conflict", 60_000);
+  check(
+    "semantic conflict uses the host error style",
+    (await page.count('.host-error [data-outcome="semantic_conflict"]')) === 1,
+    undefined
+  );
+
+  await page.click('[data-node-card="worker-lib"] [data-action="discard"]');
+  await page.until(
+    `!document.querySelector('[data-node-card="worker-lib"] [data-action="discard"]')`,
+    "worker discarded"
+  );
+  await page.click('[data-action="verify"]');
+  // The demo runs on its own throwaway repository, not on the open workspace.
+  await page.until(`document.querySelector('[data-host="foreign-repo"]')`, "approval offered", 60_000);
+  equal(
+    "another repository must be confirmed before approving",
+    await page.js(`document.querySelector('[data-host="approve"]').disabled`),
+    true
+  );
+  await page.click('[data-host="foreign-repo"] input');
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "approval unlocked");
+
+  const g = await page.js<GraphDetail>(`window.wovra.m1GetGraph("${graphId}")`);
+  const ov = await page.js<M1Overview>("window.wovra.m1Overview()");
+  const row = ov.graphs.find((x) => x.id === graphId)!;
+  const binding = {
+    candidate_sha: row.pending_approval_candidate_sha,
+    expected_target_sha: row.pending_approval_expected_target_sha,
+    test_digest: row.pending_approval_test_digest,
+  };
+  const shown = await page.js<Record<string, string>>(
+    `Object.fromEntries([...document.querySelectorAll("[data-binding]")].map((e) => [e.dataset.binding, e.innerText]))`
+  );
+  equal("approval bar shows the exact binding", shown, binding);
+
+  // A hostile but valid theme must not change the approval control.
+  const look = () =>
+    page.js<string[]>(`(() => {
+      const s = getComputedStyle(document.querySelector('[data-host="approve"]'));
+      return [s.backgroundColor, s.color, s.borderColor];
+    })()`);
+  const before = await look();
+  testHooks.overview = (o) => ({
+    ...o,
+    theme: { ...o.theme, tokens: { ...o.theme.tokens, accent: "#ffffff" } },
+  });
+  await page.until(
+    `getComputedStyle(document.querySelector(".workbench")).getPropertyValue("--accent").trim() === "#ffffff"`,
+    "hostile theme applied"
+  );
+  equal("theme cannot restyle the approval control", await look(), before);
+  equal("approval control colors", before, [
+    "rgb(255, 255, 255)",
+    "rgb(11, 37, 69)",
+    "rgb(88, 166, 255)",
+  ]);
+  testHooks.overview = undefined;
+
+  // A dirty target pauses the merge but leaves the approval open: both must be visible.
+  await showOutcome(page, "working_tree_dirty");
+  check(
+    "paused merge warns next to the open approval",
+    (await page.count('.host-warn [data-outcome="working_tree_dirty"]')) === 1 &&
+      (await page.count('[data-host="approve"]')) === 1,
+    undefined
+  );
+  await showOutcome(page, null);
+  await checkCandidateDiff(page, g);
+
+  // More graphs wait than one overview carries: the rest is read from the pending list.
+  testHooks.overview = (o) => ({ ...o, graphs: [], pending_graphs: [], pending_graph_total: 1 });
+  await page.until(`!document.querySelector("[data-pending-graph]")`, "no listed pending graphs");
+  await page.click('[data-action="more-pending"]');
+  await page.until(`document.querySelector('[data-pending-graph="${graphId}"]')`, "waiting graph from the list");
+  check("waiting graphs beyond the overview are loaded on request", true);
+  testHooks.overview = undefined;
+
+  // The workspace was bound to another directory since: reading stays possible, nothing else.
+  testHooks.graph = (x) => ({ ...x, workspace_bound: false });
+  testHooks.overview = (o) => {
+    const unbound = (x: GraphSummary) => ({ ...x, workspace_bound: false, version: x.version + Date.now() });
+    return { ...o, graphs: o.graphs.map(unbound), pending_graphs: o.pending_graphs.map(unbound) };
+  };
+  await page.until(`document.querySelector('[data-host="unbound"]')`, "read-only notice");
+  equal(
+    "graph of an earlier directory is read-only",
+    await page.js(`["approve", null].map((h) => document.querySelector(h ? '[data-host="approve"]' : '[data-action="verify"]').disabled)`),
+    [true, true]
+  );
+  testHooks.graph = undefined;
+  testHooks.overview = undefined;
+  await page.until(`!document.querySelector('[data-host="unbound"]')`, "bound again");
+
+  const wrong = { ...binding, candidate_sha: "0".repeat(40) };
+  equal(
+    "approval bound to another candidate is refused",
+    await page.code(`m1IntegrateGraph("${graphId}", true, ${JSON.stringify(wrong)})`),
+    "ERR_APPROVAL_BINDING_MISMATCH"
+  );
+  check("nothing merged by refused approvals", (await status()) !== "merged", g.status);
+
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "approval still open");
+  await page.click('[data-host="approve"]');
+  await page.until(`document.querySelector('.host-ok [data-outcome="merged"]')`, "merged", 60_000);
+  equal("approved candidate merged", await status(), "merged");
+
+  for (const outcome of [
+    "base_moved",
+    "text_conflict",
+    "working_tree_dirty",
+    "target_checked_out",
+    "hand_off_required",
+    "unverified",
+    "some_new_state",
+  ]) {
+    await showOutcome(page, outcome);
+    const cls = await page.js<string>(
+      `document.querySelector('[data-outcome="${outcome}"]').closest(".host-alert").className`
+    );
+    check(`${outcome} is never green`, /host-(warn|error)/.test(cls) && !cls.includes("host-ok"), cls);
+  }
+  await showOutcome(page, null);
+}
+
+async function showComposer(page: Page): Promise<void> {
+  await page.until(`document.querySelector('[data-tab="session"], ${COMPOSER}')`, "session panel");
+  if ((await page.count(COMPOSER)) === 0) await page.click('[data-tab="session"]');
+}
+
+/** Closes the window at the worst moments of a send. The text must be queued exactly once. */
+async function checkSendRecovery(): Promise<void> {
+  const times = async (text: string) => (await outbox()).filter((b) => b.text === text).length;
+  const never = new Promise<void>(() => {});
+  await clearDraft();
+
+  // 1. Queued, but the window closes before it hears so.
+  const once = "确认丢失的消息";
+  const later = "，确认之前接着写的内容";
+  const a = await Page.open();
+  await showComposer(a);
+  await a.click(COMPOSER);
+  await a.type(once);
+  testHooks.afterSend = () => never;
+  await a.enter();
+  await eventually("message in the outbox", async () => (await times(once)) === 1);
+  await a.type(later);
+  await a.close();
+  testHooks.afterSend = undefined;
+  const b = await Page.open();
+  await showComposer(b);
+  await b.until(`document.querySelector('${COMPOSER}').value`, "reconciled draft");
+  equal("queued before closing: only the later text is left", await b.value(COMPOSER), later);
+  await eventually("reconciled draft on disk", async () => (await storedDraft()) === later);
+  await b.click(COMPOSER);
+  await b.enter();
+  await eventually("later text in the outbox", async () => (await times(later)) === 1);
+  equal("queued before closing: not sent twice", [await times(once), await times(once + later)], [1, 0]);
+  await b.until(`!document.querySelector('[data-action="send"]').disabled`, "send finished");
+
+  // 2. The window closes before wovrad ever sees the message.
+  const lost = "没有送到守护进程的消息";
+  const ids: string[] = [];
+  let fail = () => {};
+  testHooks.beforeSend = (id) => {
+    ids.push(id);
+    return new Promise<void>((_ok, no) => (fail = () => no(new Error("ERR_E2E: window is gone"))));
+  };
+  await b.type(lost);
+  await b.enter();
+  await eventually("send under way", async () => ids.length === 1);
+  check("the ID is on disk before anything is sent", (await storedDraft())?.includes(ids[0]) === true, undefined);
+  await b.close();
+  fail();
+  equal("lost before queueing: nothing was queued", await times(lost), 0);
+  testHooks.beforeSend = async (id) => void ids.push(id);
+  const c = await Page.open();
+  await showComposer(c);
+  await c.until(`document.querySelector('${COMPOSER}').value`, "restored draft");
+  equal("lost before queueing: the text is back", await c.value(COMPOSER), lost);
+  await c.click(COMPOSER);
+  await c.enter();
+  await eventually("retried message", async () => (await times(lost)) === 1);
+  equal(
+    "lost before queueing: the retry keeps its command ID",
+    [ids.length, ids[1], (await outbox()).find((x) => x.text === lost)?.commandId],
+    [2, ids[0], ids[0]]
+  );
+  testHooks.beforeSend = undefined;
+  await c.until(`!document.querySelector('[data-action="send"]').disabled`, "send finished");
+
+  // 3. Same window: the confirmation fails, the user edits and sends again.
+  testHooks.afterSend = () => Promise.reject(new Error("ERR_E2E: reply lost"));
+  await c.type("回执失败");
+  await c.enter();
+  await c.until(`document.querySelector(".status-strip").innerText.includes("reply lost")`, "failed reply");
+  testHooks.afterSend = undefined;
+  await c.type("后补充");
+  await c.enter();
+  await eventually("added text", async () => (await times("后补充")) === 1);
+  equal("edited after a lost reply: only the addition is sent", [await times("回执失败"), await times("回执失败后补充")], [1, 0]);
+  await c.until(`document.querySelector('${COMPOSER}').value === ""`, "empty composer");
+  await c.close();
+  equal("nothing is left to send", await storedDraft(), null);
+}
+
+/** Two windows share one stored draft. Whatever either one was told is saved must survive. */
+async function checkTwoWindows(): Promise<void> {
+  const times = async (text: string) => (await outbox()).filter((b) => b.text === text).length;
+  await clearDraft();
+  const a = await Page.open();
+  const b = await Page.open();
+  for (const w of [a, b]) {
+    await showComposer(w);
+    await w.click(COMPOSER);
+  }
+  let release = () => {};
+  let held = false;
+  const hold = () => {
+    held = true;
+    return new Promise<void>((r) => (release = r));
+  };
+
+  // B saves after A's message was queued and before A hears so.
+  testHooks.afterSend = hold;
+  await a.type("甲的第一条");
+  await a.enter();
+  await eventually("A's message in the outbox", async () => held && (await times("甲的第一条")) === 1);
+  const afterQueue = "乙在入队之后保存的草稿";
+  await b.type(afterQueue);
+  await eventually("B's draft on disk", async () => (await storedDraft()) === afterQueue);
+  testHooks.afterSend = undefined;
+  release();
+  await a.until(`document.querySelector('${COMPOSER}').value === ${JSON.stringify(afterQueue)}`, "A shows B's draft");
+  await sleep(400); // longer than the debounce of A's own clearing
+  equal(
+    "two windows: a draft saved between queueing and confirmation survives",
+    [await storedDraft(), await b.value(COMPOSER), await times("甲的第一条")],
+    [afterQueue, afterQueue, 1]
+  );
+  await a.close();
+  await b.close();
+  equal("two windows: it also survives closing both", await storedDraft(), afterQueue);
+
+  // B saves after A pressed send and before the message is queued.
+  await clearDraft();
+  const c = await Page.open();
+  const d = await Page.open();
+  for (const w of [c, d]) {
+    await showComposer(w);
+    await w.click(COMPOSER);
+  }
+  held = false;
+  testHooks.beforeSend = hold;
+  await c.type("甲的第二条");
+  await c.enter();
+  await eventually("A's send under way", async () => held);
+  const beforeQueue = "乙在入队之前保存的草稿";
+  await d.type(beforeQueue);
+  await eventually("B's draft on disk", async () => (await storedDraft())?.includes(beforeQueue) === true);
+  equal("two windows: B saved before A's message was queued", await times("甲的第二条"), 0);
+  testHooks.beforeSend = undefined;
+  release();
+  await eventually("A's message in the outbox", async () => (await times("甲的第二条")) === 1);
+  check("two windows: queueing leaves the other window's draft alone", (await storedDraft())?.includes(beforeQueue) === true);
+  await eventually("only B's draft is left", async () => (await storedDraft()) === beforeQueue);
+  equal(
+    "two windows: both show it",
+    [await c.value(COMPOSER), await d.value(COMPOSER)],
+    [beforeQueue, beforeQueue]
+  );
+
+  // Both show the same draft now. A sends it; B, still showing it, presses send as well.
+  await c.click(COMPOSER);
+  await c.enter();
+  await eventually("the shared draft in the outbox", async () => (await times(beforeQueue)) === 1);
+  await c.until(`document.querySelector('${COMPOSER}').value === ""`, "A's composer empty");
+  equal("two windows: B has not noticed yet", await d.value(COMPOSER), beforeQueue);
+  await d.click(COMPOSER);
+  await d.enter();
+  await d.until(`document.querySelector(".status-strip").innerText.includes("刚在别处改过")`, "B is told");
+  equal(
+    "two windows: a shared draft is sent once",
+    [await times(beforeQueue), await d.value(COMPOSER), await storedDraft()],
+    [1, "", null]
+  );
+  await c.close();
+  await d.close();
+}
+
+/** A window takes over a message another one is still sending, changes it and sends it first. */
+async function checkTakeover(): Promise<void> {
+  const text = "生成日报";
+  const added = "，只含今天";
+  const mine = async () => (await outbox()).filter((b) => b.text.startsWith(text)).map((b) => b.text);
+  await clearDraft();
+  const a = await Page.open();
+  await showComposer(a);
+  await a.click(COMPOSER);
+  let release = () => {};
+  let oldId = "";
+  testHooks.beforeSend = (id) => {
+    oldId = id;
+    return new Promise<void>((r) => (release = r));
+  };
+  await a.type(text);
+  await a.enter();
+  await eventually("A's send under way", async () => oldId !== "");
+  testHooks.beforeSend = undefined;
+
+  const b = await Page.open();
+  await showComposer(b);
+  await b.until(`document.querySelector('${COMPOSER}').value === "${text}"`, "B takes the message over");
+  await b.click(COMPOSER);
+  await b.type(added);
+  await b.enter();
+  await eventually("B's message in the outbox", async () => (await mine()).length > 0);
+  equal("takeover: B's version is queued while A still waits", await mine(), [text + added]);
+
+  let refused = "";
+  testHooks.sendFailed = (id, err) => {
+    if (id === oldId) refused = /ERR_[A-Z_]+/.exec(String(err))?.[0] ?? String(err);
+  };
+  release();
+  await eventually("wovrad's answer to A", async () => refused !== "");
+  testHooks.sendFailed = undefined;
+  equal("takeover: A's late request is refused", refused, "ERR_COMMAND_SUPERSEDED");
+  await a.until(`document.querySelector(".status-strip").innerText.includes("另一窗口已接管")`, "A is told");
+  await sleep(400); // longer than the debounce of A's own clearing
+  equal(
+    "takeover: exactly one task, nothing left to send twice",
+    [await mine(), await a.value(COMPOSER), await b.value(COMPOSER), await storedDraft()],
+    [[text + added], "", "", null]
+  );
+  await a.close();
+  await b.close();
+
+  // The other order: the old message did get through before the changed one replaces it.
+  const early = "整理周报";
+  const c = await Page.open();
+  await showComposer(c);
+  await c.click(COMPOSER);
+  let oldBubble = "";
+  testHooks.beforeSend = (id) => {
+    oldBubble = id;
+    return new Promise<void>((r) => (release = r));
+  };
+  await c.type(early);
+  await c.enter();
+  await eventually("the first send under way", async () => oldBubble !== "");
+  testHooks.beforeSend = undefined;
+  const d = await Page.open();
+  await showComposer(d);
+  await d.until(`document.querySelector('${COMPOSER}').value === "${early}"`, "taken over again");
+  release();
+  await eventually("the first message in the outbox", async () => (await outbox()).some((x) => x.commandId === oldBubble));
+  const version = (await withDaemon((s) => s.data.draft("main"))).version;
+  equal(
+    "takeover: wovrad reports a message that was queued first",
+    (await withDaemon((s) => s.data.saveDraft("main", null, version, oldBubble))).alreadyQueued,
+    true
+  );
+  await d.click(COMPOSER);
+  await d.type("，附上图表");
+  await d.enter();
+  await eventually("the addition in the outbox", async () => (await outbox()).some((x) => x.text === "，附上图表"));
+  equal(
+    "takeover: a message that was queued first is not repeated",
+    (await outbox()).filter((x) => x.text.includes(early)).map((x) => x.text),
+    [early]
+  );
+  await c.close();
+
+  // Text typed while a send is under way keeps the draft from being cleared. If that send is
+  // then withdrawn, wovrad still knows its ID, but nothing of the text has gone out.
+  const back = "撤回后重写";
+  let withdrawn = "";
+  testHooks.beforeSend = (id) => {
+    withdrawn = id;
+    return new Promise<void>((r) => (release = r));
+  };
+  testHooks.afterSend = () => Promise.reject(new Error("ERR_E2E: reply lost"));
+  await d.until(`document.querySelector('${COMPOSER}').value === ""`, "empty composer");
+  await sleep(300);
+  await d.click(COMPOSER);
+  await d.type(back);
+  await d.enter();
+  await eventually("the send to be withdrawn", async () => withdrawn !== "");
+  await d.type("，第二版");
+  await eventually("the added text on disk", async () => (await storedDraft())?.includes("，第二版") === true);
+  release();
+  await d.until(`document.querySelector(".status-strip").innerText.includes("reply lost")`, "failed reply");
+  testHooks.beforeSend = undefined;
+  testHooks.afterSend = undefined;
+  equal(
+    "withdrawn: the first attempt is taken back",
+    await withDaemon((s) => s.data.cancel(withdrawn, "e2e-cancel-2")),
+    "withdrawn"
+  );
+  await d.enter();
+  await eventually("the rewritten message", async () => (await outbox()).some((x) => x.text.endsWith("，第二版")));
+  equal(
+    "withdrawn: the whole text is sent, not just the addition",
+    (await outbox()).filter((x) => x.text.endsWith("，第二版")).map((x) => x.text),
+    [`${back}，第二版`]
+  );
+  await d.until(`document.querySelector('${COMPOSER}').value === ""`, "empty composer");
+  await d.close();
+
+  // P0-1: A sends "生成日报" paused before queueing; B appends "，明天也要生成日报" (which ends
+  // with the same phrase), debounce saves v2, then B hits Enter. Before B's takeover saveDraft
+  // reaches wovrad, A queues, confirms and flushes v3. B receives applied=false, alreadyQueued=true
+  // and must keep the entire "，明天也要生成日报" without chopping off the trailing "生成日报".
+  const repeatBase = "生成日报";
+  const repeatAdded = "，明天也要生成日报";
+  await clearDraft();
+  const rA = await Page.open();
+  await showComposer(rA);
+  await rA.click(COMPOSER);
+  let rOldId = "";
+  let releaseRA = () => {};
+  testHooks.beforeSend = (id) => {
+    rOldId = id;
+    return new Promise<void>((r) => (releaseRA = r));
+  };
+  await rA.type(repeatBase);
+  await rA.enter();
+  await eventually("P0-1 A's send under way", async () => rOldId !== "");
+  testHooks.beforeSend = undefined;
+
+  const rB = await Page.open();
+  await showComposer(rB);
+  await rB.until(`document.querySelector('${COMPOSER}').value === "${repeatBase}"`, "P0-1 B restores A's draft");
+  await rB.click(COMPOSER);
+  await rB.type(repeatAdded);
+  await eventually("P0-1 B's debounced draft on disk", async () => {
+    const raw = await storedDraft();
+    return raw !== null && raw.includes(rOldId) && raw.includes(repeatAdded);
+  });
+
+  let heldTakeover = false;
+  let releaseTakeover = () => {};
+  let observedConflict: { applied: boolean; alreadyQueued: boolean } | null = null;
+  testHooks.beforeSaveDraft = (req) => {
+    if (req.supersede === rOldId && !heldTakeover) {
+      heldTakeover = true;
+      return new Promise<void>((r) => (releaseTakeover = r));
+    }
+    return Promise.resolve();
+  };
+  testHooks.afterSaveDraft = (res) => {
+    if (res.supersede === rOldId) {
+      observedConflict = { applied: res.saved.applied, alreadyQueued: res.saved.alreadyQueued };
+    }
+    return Promise.resolve();
+  };
+  await rB.enter();
+  await eventually("P0-1 B's takeover save paused", async () => heldTakeover);
+
+  // Now A queues, confirms and flushes v3 ("，明天也要生成日报") before B's saveDraft lands.
+  releaseRA();
+  await eventually("P0-1 A's message queued", async () => (await outbox()).some((x) => x.commandId === rOldId));
+  await eventually("P0-1 A flushed clean draft v3", async () => (await storedDraft()) === repeatAdded);
+
+  testHooks.beforeSaveDraft = undefined;
+  releaseTakeover();
+  await eventually("P0-1 B observed takeover conflict", async () => observedConflict !== null);
+  testHooks.afterSaveDraft = undefined;
+  await rB.until(`!document.querySelector('[data-action="send"]').disabled`, "P0-1 B send settled");
+  await sleep(350);
+  equal("takeover conflict: server reported applied=false, alreadyQueued=true", observedConflict, {
+    applied: false,
+    alreadyQueued: true,
+  });
+  equal(
+    "takeover conflict: trailing repeated text is not truncated",
+    [await rB.value(COMPOSER), await storedDraft()],
+    [repeatAdded, repeatAdded]
+  );
+  equal(
+    "takeover conflict: only A's original message was queued",
+    (await outbox()).filter((x) => x.text.includes(repeatAdded)).length,
+    0
+  );
+  await rA.close();
+  await rB.close();
+  const rC = await Page.open();
+  await showComposer(rC);
+  await rC.until(`document.querySelector('${COMPOSER}').value === ${JSON.stringify(repeatAdded)}`, "P0-1 reopened draft");
+  equal("takeover conflict: full text survives closing and reopening", await rC.value(COMPOSER), repeatAdded);
+  await rC.close();
+
+  // P0-1(r6): While B's takeover saveDraft is in flight, the user rewrites B's composer via
+  // select-all + paste containing the same line/prefix ("改用以下模板\n生成日报\n发给团队" and
+  // "改用以下模板\n生成日报后分发\n发给团队"), OR keeps the original text with user newlines
+  // ("\n\n正文"). The late alreadyQueued reply must never delete newly pasted lines or eat
+  // user-typed newlines.
+  const runTakeoverConflictVariant = async (
+    label: string,
+    orig: string,
+    added: string,
+    rewriteWhileInFlight: string | null,
+    expectedFinal: string
+  ): Promise<void> => {
+    const beforeCount = (await outbox()).filter((x) => x.text === orig).length;
+    await clearDraft();
+    const vA = await Page.open();
+    await showComposer(vA);
+    await vA.click(COMPOSER);
+    let vOldId = "";
+    let releaseVA = () => {};
+    testHooks.beforeSend = (id) => {
+      vOldId = id;
+      return new Promise<void>((r) => (releaseVA = r));
+    };
+    await vA.type(orig);
+    await vA.enter();
+    await eventually(`${label}: A's send under way`, async () => vOldId !== "");
+    testHooks.beforeSend = undefined;
+
+    const vB = await Page.open();
+    await showComposer(vB);
+    await vB.until(`document.querySelector('${COMPOSER}').value === ${JSON.stringify(orig)}`, `${label}: B restores A`);
+    await vB.click(COMPOSER);
+    await vB.type(added);
+    await eventually(`${label}: B's debounced draft on disk`, async () => {
+      const raw = await storedDraft();
+      return raw !== null && raw.includes(vOldId) && raw.includes(JSON.stringify(added));
+    });
+
+    let held = false;
+    let releaseSave = () => {};
+    let conflict: { applied: boolean; alreadyQueued: boolean } | null = null;
+    testHooks.beforeSaveDraft = (req) => {
+      if (req.supersede === vOldId && !held) {
+        held = true;
+        return new Promise<void>((r) => (releaseSave = r));
+      }
+      return Promise.resolve();
+    };
+    testHooks.afterSaveDraft = (res) => {
+      if (res.supersede === vOldId) {
+        conflict = { applied: res.saved.applied, alreadyQueued: res.saved.alreadyQueued };
+      }
+      return Promise.resolve();
+    };
+    await vB.enter();
+    await eventually(`${label}: B's takeover save paused`, async () => held);
+
+    // A queues, confirms and flushes v3 while B's takeover save is still paused.
+    releaseVA();
+    await eventually(`${label}: A queued`, async () => (await outbox()).some((x) => x.commandId === vOldId));
+    await eventually(`${label}: A flushed v3`, async () => (await storedDraft()) === added);
+
+    // Optionally rewrite B's entire composer via select-all + paste before releasing the save.
+    if (rewriteWhileInFlight !== null) {
+      await vB.click(COMPOSER);
+      await vB.js(`document.querySelector('${COMPOSER}').select()`);
+      await vB.type(rewriteWhileInFlight);
+      await vB.until(
+        `document.querySelector('${COMPOSER}').value === ${JSON.stringify(rewriteWhileInFlight)}`,
+        `${label}: B pasted rewrite`
+      );
+    }
+
+    testHooks.beforeSaveDraft = undefined;
+    releaseSave();
+    await eventually(`${label}: B observed conflict`, async () => conflict !== null);
+    testHooks.afterSaveDraft = undefined;
+    await vB.until(`!document.querySelector('[data-action="send"]').disabled`, `${label}: B settled`);
+    await eventually(`${label}: persisted draft matches expected`, async () => (await storedDraft()) === expectedFinal);
+    await sleep(350);
+    equal(`${label}: server reported applied=false, alreadyQueued=true`, conflict, {
+      applied: false,
+      alreadyQueued: true,
+    });
+    equal(`${label}: B composer and persisted draft match verbatim`, [await vB.value(COMPOSER), await storedDraft()], [
+      expectedFinal,
+      expectedFinal,
+    ]);
+    equal(
+      `${label}: single enqueue for original send`,
+      (await outbox()).filter((x) => x.text === orig).length - beforeCount,
+      1
+    );
+    await vA.close();
+    await vB.close();
+    const vC = await Page.open();
+    await showComposer(vC);
+    await vC.until(
+      `document.querySelector('${COMPOSER}').value === ${JSON.stringify(expectedFinal)}`,
+      `${label}: C reopened draft`
+    );
+    equal(`${label}: C reopened draft matches verbatim`, await vC.value(COMPOSER), expectedFinal);
+    await vC.close();
+  };
+
+  await runTakeoverConflictVariant(
+    "takeover rewrite (exact line)",
+    "生成日报",
+    "，明天也要生成日报",
+    "改用以下模板\n生成日报\n发给团队",
+    "改用以下模板\n生成日报\n发给团队"
+  );
+  await runTakeoverConflictVariant(
+    "takeover rewrite (prefix line)",
+    "生成日报",
+    "，明天也要生成日报",
+    "改用以下模板\n生成日报后分发\n发给团队",
+    "改用以下模板\n生成日报后分发\n发给团队"
+  );
+  await runTakeoverConflictVariant(
+    "takeover keep user newlines",
+    "生成日报",
+    "\n\n正文",
+    null,
+    "\n\n正文"
+  );
+
+  // P1-1(a): B's takeover saveDraft lands after A queued cmdA (while v2 is still on disk).
+  // wovrad refuses with applied=false, alreadyQueued=true without writing a new send ID.
+  // B then exits right inside wasWithdrawn. A finishes and C opens: zero duplicate tasks.
+  const p1Text = "中断原任务";
+  const p1Add = "，中断追加内容";
+  await clearDraft();
+  const wA = await Page.open();
+  await showComposer(wA);
+  await wA.click(COMPOSER);
+  let wOldId = "";
+  let releaseWA = () => {};
+  let holdAfterWA = () => {};
+  let afterWAHeld = false;
+  testHooks.beforeSend = (id) => {
+    wOldId = id;
+    return new Promise<void>((r) => (releaseWA = r));
+  };
+  testHooks.afterSend = () => {
+    afterWAHeld = true;
+    return new Promise<void>((r) => (holdAfterWA = r));
+  };
+  await wA.type(p1Text);
+  await wA.enter();
+  await eventually("P1-1 A's send under way", async () => wOldId !== "");
+  testHooks.beforeSend = undefined;
+
+  const wB = await Page.open();
+  await showComposer(wB);
+  await wB.until(`document.querySelector('${COMPOSER}').value === "${p1Text}"`, "P1-1 B restores A");
+  await wB.click(COMPOSER);
+  await wB.type(p1Add);
+  await eventually("P1-1 B debounced v2", async () => {
+    const raw = await storedDraft();
+    return raw !== null && raw.includes(wOldId) && raw.includes(p1Add);
+  });
+
+  let p1SaveHeld = false;
+  let releaseP1Save = () => {};
+  let p1SaveReply: { applied: boolean; alreadyQueued: boolean } | null = null;
+  testHooks.beforeSaveDraft = (req) => {
+    if (req.supersede === wOldId && !p1SaveHeld) {
+      p1SaveHeld = true;
+      return new Promise<void>((r) => (releaseP1Save = r));
+    }
+    return Promise.resolve();
+  };
+  testHooks.afterSaveDraft = (res) => {
+    if (res.supersede === wOldId) {
+      p1SaveReply = { applied: res.saved.applied, alreadyQueued: res.saved.alreadyQueued };
+    }
+    return Promise.resolve();
+  };
+  await wB.enter();
+  await eventually("P1-1 B takeover save paused", async () => p1SaveHeld);
+
+  // Let A queue cmdA in wovrad, while pausing A at afterSend so v2 is still on disk.
+  releaseWA();
+  await eventually("P1-1 A queued cmdA", async () => afterWAHeld && (await outbox()).some((x) => x.commandId === wOldId));
+
+  // Intercept B's wasWithdrawn check (which calls send(wOldId) with expectedDraftVersion=0) and
+  // close B immediately inside wasWithdrawn to simulate a crash before B cleans up.
+  let inWasWithdrawn = false;
+  let releaseWithdrawn = () => {};
+  testHooks.beforeSend = (id) => {
+    if (id === wOldId) {
+      inWasWithdrawn = true;
+      return new Promise<void>((r) => (releaseWithdrawn = r));
+    }
+    return Promise.resolve();
+  };
+  testHooks.beforeSaveDraft = undefined;
+  releaseP1Save();
+  await eventually("P1-1 B entered wasWithdrawn", async () => inWasWithdrawn && p1SaveReply !== null);
+  testHooks.afterSaveDraft = undefined;
+  equal("takeover abort: server refused replacement write", p1SaveReply, {
+    applied: false,
+    alreadyQueued: true,
+  });
+  check(
+    "takeover abort: no replacement send ID was persisted to disk",
+    (await storedDraft())?.includes(wOldId) === true,
+    await storedDraft()
+  );
+
+  // Destroy B abruptly mid-wasWithdrawn, then let A complete confirmation and flush.
+  await wB.destroy();
+  testHooks.beforeSend = undefined;
+  releaseWithdrawn();
+  testHooks.afterSend = undefined;
+  holdAfterWA();
+  await eventually("P1-1 A flushed clean draft", async () => (await storedDraft()) === p1Add);
+  await wA.close();
+
+  const wC = await Page.open();
+  await showComposer(wC);
+  await wC.until(`document.querySelector('${COMPOSER}').value === ${JSON.stringify(p1Add)}`, "P1-1 C restores only addition");
+  equal("takeover abort: reopened window keeps only the unsent addition", await wC.value(COMPOSER), p1Add);
+  await wC.click(COMPOSER);
+  await wC.enter();
+  await eventually("P1-1 C sent addition", async () => (await outbox()).some((x) => x.text === p1Add));
+  equal(
+    "takeover abort: zero duplicate tasks after exiting at wasWithdrawn",
+    (await outbox()).filter((x) => x.text.includes(p1Text)).map((x) => x.text),
+    [p1Text]
+  );
+  await wC.close();
+
+  // P1-1(b): B's takeover saveDraft succeeds before A queues, then the saveDraft reply is lost
+  // and B closes. A must receive ERR_COMMAND_SUPERSEDED, and C sends only B's rewritten message.
+  const lostBase = "回执丢失原稿";
+  const lostAdd = "，由丙窗口续发";
+  await clearDraft();
+  const lA = await Page.open();
+  await showComposer(lA);
+  await lA.click(COMPOSER);
+  let lOldId = "";
+  let releaseLA = () => {};
+  testHooks.beforeSend = (id) => {
+    lOldId = id;
+    return new Promise<void>((r) => (releaseLA = r));
+  };
+  await lA.type(lostBase);
+  await lA.enter();
+  await eventually("P1-1(b) A paused", async () => lOldId !== "");
+  testHooks.beforeSend = undefined;
+
+  const lB = await Page.open();
+  await showComposer(lB);
+  await lB.until(`document.querySelector('${COMPOSER}').value === "${lostBase}"`, "P1-1(b) B restores");
+  await lB.click(COMPOSER);
+  await lB.type(lostAdd);
+  let lostReplyHit = false;
+  testHooks.afterSaveDraft = (res) => {
+    if (res.supersede === lOldId && res.saved.applied) {
+      lostReplyHit = true;
+      return Promise.reject(new Error("ERR_E2E: save reply lost"));
+    }
+    return Promise.resolve();
+  };
+  await lB.enter();
+  await eventually("P1-1(b) takeover save persisted before reply lost", async () => lostReplyHit);
+  testHooks.afterSaveDraft = undefined;
+  await lB.destroy();
+
+  let lRefused = "";
+  testHooks.sendFailed = (id, err) => {
+    if (id === lOldId) lRefused = /ERR_[A-Z_]+/.exec(String(err))?.[0] ?? String(err);
+  };
+  releaseLA();
+  await eventually("P1-1(b) A refused", async () => lRefused !== "");
+  testHooks.sendFailed = undefined;
+  equal("takeover lost reply: A is still refused with ERR_COMMAND_SUPERSEDED", lRefused, "ERR_COMMAND_SUPERSEDED");
+  await lA.close();
+
+  const lC = await Page.open();
+  await showComposer(lC);
+  await lC.until(`document.querySelector('${COMPOSER}').value === ${JSON.stringify(lostBase + lostAdd)}`, "P1-1(b) C takes over");
+  await lC.click(COMPOSER);
+  await lC.enter();
+  await eventually("P1-1(b) C queued rewritten task", async () => (await outbox()).some((x) => x.text === lostBase + lostAdd));
+  equal(
+    "takeover lost reply: exactly one task queued after third-window recovery",
+    (await outbox()).filter((x) => x.text.includes(lostBase)).map((x) => x.text),
+    [lostBase + lostAdd]
+  );
+  await lC.close();
+}
+
+/** Text of a deleted memory must leave every window, wherever it was cached. */
+async function checkMemoryPrivacy(): Promise<void> {
+  const secret = "已删正文标记-7391";
+  const tail = "长提案末尾标记-5527";
+  const reader = await Page.open();
+  const other = await Page.open();
+  const visible = (text: string) => reader.js<boolean>(`document.body.innerText.includes(${JSON.stringify(text)})`);
+  const add = (title: string, content: string) =>
+    other.js<{ id: string; version: number; content_digest: string }>(
+      `window.wovra.m1ProposeMemory(${JSON.stringify({ scope: { kind: "project" }, title, content })})`
+    );
+  const approve = (p: { id: string; version: number; content_digest: string }) =>
+    other.js(`window.wovra.m1ApproveProposal("${p.id}", ${p.version}, "${p.content_digest}")`);
+  const erase = (title: string) =>
+    other.js<string>(`window.wovra.m1Overview().then(async (o) => {
+      const m = o.memories.find((x) => x.title === ${JSON.stringify(title)});
+      await window.wovra.m1DeleteMemory(m.id);
+      return m.id;
+    })`);
+  const search = () => reader.js(`[...document.querySelectorAll("button")].find((b) => b.innerText === "检索").click()`);
+  const results = "[data-memory-results]";
+
+  await reader.click('[data-tab="memory"]');
+  await approve(await add("检索后删除", secret));
+  await reader.until(`document.querySelector(".status-strip") && document.body.innerText.includes("检索后删除")`, "memory listed");
+  await search();
+  await reader.until(`document.querySelector("${results}")?.innerText.includes("${secret}")`, "search result");
+  await reader.js(`(() => {
+    const s = document.querySelector('[aria-label="记忆域"]');
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(s, "user");
+    s.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await reader.until(`!document.querySelector("${results}")`, "results of the other scope dropped");
+  check("memory: switching the scope drops the old results", true);
+  await reader.js(`(() => {
+    const s = document.querySelector('[aria-label="记忆域"]');
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(s, "project");
+    s.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await search();
+  await reader.until(`document.querySelector("${results}")?.innerText.includes("${secret}")`, "search result again");
+
+  // A second search has already read the text when the other window deletes it.
+  let release = () => {};
+  let read = false;
+  testHooks.afterQuery = () => {
+    read = true;
+    return new Promise<void>((r) => (release = r));
+  };
+  await reader.until(`![...document.querySelectorAll("button")].find((b) => b.innerText === "检索").disabled`, "idle");
+  await search();
+  await eventually("second search", async () => read);
+  const id = await erase("检索后删除");
+  await reader.until(`document.querySelector('[data-memory="${id}"] .host-chip')`, "deletion seen in the first window");
+  check("memory: deleting in another window removes cached results", !(await visible(secret)));
+  await reader.js(`(() => {
+    window.__leaked = false;
+    new MutationObserver(() => {
+      if (document.body.innerText.includes(${JSON.stringify(secret)})) window.__leaked = true;
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+  })()`);
+  testHooks.afterQuery = undefined;
+  release();
+  await reader.until(`document.querySelector(".status-strip").innerText.includes("结果已丢弃")`, "late reply refused");
+  equal("memory: a late reply never brings the text back", [await visible(secret), await reader.js("window.__leaked")], [false, false]);
+
+  // Full text of a long proposal, read on request.
+  const long = await add("长提案", "长".repeat(600) + tail);
+  await reader.click(`[data-proposal="${long.id}"] .bubble-actions button`);
+  await reader.until(`document.body.innerText.includes("${tail}")`, "full proposal");
+  await approve(long);
+  await erase("长提案");
+  await reader.until(`!document.body.innerText.includes("${tail}")`, "full text dropped");
+  await sleep(300);
+  check("memory: full proposal text is dropped with its memory", !(await visible(tail)));
+
+  // The list itself reaches past the overview.
+  await approve(await add("仍然有效", "旧记忆正文"));
+  testHooks.overview = (o) => ({ ...o, memories: [], proposals: [] });
+  await reader.until(`!document.querySelector("[data-memory]")`, "short memory list");
+  await reader.click('[data-action="more-memories"]');
+  await reader.until(
+    `document.querySelector('[data-memory] [data-action="delete-memory"]') && document.body.innerText.includes("旧记忆正文")`,
+    "older memories"
+  );
+  check("memory: entries outside the overview can still be deleted", !(await visible(secret)) && !(await visible(tail)));
+
+  // An older memory is deleted between two polls, and so much else happens that neither the
+  // lists nor the audit log of the next overview show it. Only the revision tells.
+  const old = "挤出审计窗口的正文-8842";
+  testHooks.overview = undefined;
+  const older = await add("较旧的记忆", old);
+  await approve(older);
+  let frozen: M1Overview | null = null;
+  let last: M1Overview | null = null;
+  testHooks.overview = (o) => (last = frozen ?? { ...o, memories: [], proposals: [] });
+  await reader.until(`![...document.querySelectorAll("button")].find((b) => b.innerText === "检索").disabled`, "idle");
+  await reader.until(`!document.querySelector("[data-memory-results]") && !document.querySelector("[data-proposal]")`, "short lists");
+  const openOlder = async () => {
+    await reader.until(`document.querySelector("[data-memory]") || document.querySelector('[data-action="more-memories"]')`, "older memories");
+    if ((await reader.count("[data-memory]")) === 0) await reader.click('[data-action="more-memories"]');
+    await reader.until(`[...document.querySelectorAll("[data-memory]")].some((e) => e.innerText.includes("${old}"))`, "old memory listed");
+  };
+  await openOlder();
+  await search();
+  await reader.until(`document.querySelector("${results}")?.innerText.includes("${old}")`, "old memory found");
+  read = false;
+  testHooks.afterQuery = () => {
+    read = true;
+    return new Promise<void>((r) => (release = r));
+  };
+  await reader.until(`![...document.querySelectorAll("button")].find((b) => b.innerText === "检索").disabled`, "idle");
+  await search();
+  await eventually("a search under way", async () => read);
+
+  frozen = last;
+  const before = await withDaemon((s) => s.m1.m1Call("m1.overview"));
+  const oldId = (before as M1Overview).memories.find((m) => m.title === "较旧的记忆")!.id;
+  await other.js(`window.wovra.m1DeleteMemory("${oldId}")`);
+  for (let i = 0; i < 45; i++) {
+    const denied = await codeOf(withDaemon((s) => s.exec.m1Call("m1.terminal.exec", { command: `ls /etc/e2e-${i}` })));
+    if (denied === "RESOLVED") throw new Error("the command must be refused");
+  }
+  const now = (await withDaemon((s) => s.m1.m1Call("m1.overview"))) as M1Overview;
+  check(
+    "memory: the deletion has left the audit window",
+    now.audit_log.length > 0 && !now.audit_log.some((e) => e.action === "memory_delete"),
+    now.audit_log.map((e) => e.action)
+  );
+  check("memory: until the next poll the old text is still cached", await visible(old));
+  frozen = null;
+  await reader.until(`!document.body.innerText.includes("${old}")`, "old text dropped");
+  check("memory: a changed revision alone drops search results and older pages", true);
+  testHooks.afterQuery = undefined;
+  release();
+  await reader.until(`document.querySelector(".status-strip").innerText.includes("结果已丢弃")`, "late reply refused");
+  await sleep(300);
+  check("memory: a search that read the old revision is refused", !(await visible(old)));
+  testHooks.overview = undefined;
+  await reader.close();
+  await other.close();
+}
+
+/** Expiry is no write: no revision moves and no poll is needed for the text to disappear. */
+async function checkMemoryExpiry(): Promise<void> {
+  const secret = "到期正文标记-4417";
+  const tail = "到期长文末尾-6093";
+  const reader = await Page.open();
+  await reader.click('[data-tab="memory"]');
+  const visible = (text: string) => reader.js<boolean>(`document.body.innerText.includes("${text}")`);
+  const searching = `[...document.querySelectorAll("button")].find((b) => b.innerText === "检索")`;
+  const search = () => reader.js(`${searching}.click()`);
+  const overview = async () => (await withDaemon((s) => s.m1.m1Call("m1.overview"))) as M1Overview;
+
+  const expires = Date.now() + 14_000;
+  const scope = { kind: "project", project_id: resolveConfig().workspace };
+  const propose = (id: string, title: string, content: string, expires_at_ms?: number) =>
+    withDaemon((s) =>
+      s.m1.m1Call("m1.memory.propose", {
+        id,
+        scope,
+        title,
+        content,
+        source: "user_direct",
+        allowed_models: ["codex"],
+        ...(expires_at_ms === undefined ? {} : { expires_at_ms }),
+      })
+    ) as Promise<{ version: number; content_digest: string; status: string; linked_memory_id: string | null }>;
+  const short = await propose("e2e-expiring", "短期记忆", secret, expires);
+  await propose("e2e-expiring-long", "短期长提案", "长".repeat(600) + tail, expires);
+  await withDaemon((s) =>
+    s.m1.m1Call("m1.memory.approve", {
+      proposal_id: "e2e-expiring",
+      expected_version: short.version,
+      expected_digest: short.content_digest,
+    })
+  );
+  // P1-2: Propose the exact same content with NO expiry; it deduplicates onto the short-lived
+  // memory and must expire together with it without any write.
+  const dedupTitle = "去重无期限提案-5182";
+  const dedup = await propose("e2e-expiring-dedup", dedupTitle, secret);
+  equal(
+    "memory: duplicate proposal without expiry links to the short-lived memory",
+    [dedup.status.toLowerCase(), dedup.linked_memory_id !== null],
+    ["deduplicated", true]
+  );
+
+  const isListed = `[...document.querySelectorAll("[data-memory]")].some((e) => e.innerText.includes("${secret}"))`;
+  await reader.until(isListed, "expiring memory listed");
+  await reader.until(`document.querySelector('[data-proposal="e2e-expiring-dedup"]')`, "deduplicated proposal listed");
+  await reader.click('[data-proposal="e2e-expiring-long"] .bubble-actions button');
+  await reader.until(`document.body.innerText.includes("${tail}")`, "full text of the expiring proposal");
+  await reader.until(`!${searching}.disabled`, "idle");
+  await search();
+  await reader.until(`document.querySelector("[data-memory-results]")?.innerText.includes("${secret}")`, "search hit");
+  if ((await reader.count('[data-action="more-memories"]')) > 0) await reader.click('[data-action="more-memories"]');
+
+  // Verify wovrad itself propagated the linked memory's expiry onto the deduplicated proposal,
+  // then freeze the overview AND blank out the proposal's own expires_at_ms to also verify
+  // desktop's local linked_memory_id expiry merge.
+  const before = await overview();
+  const dedupRow = before.proposals.find((p) => p.id === "e2e-expiring-dedup");
+  equal("memory: wovrad propagates linked memory expiry to deduplicated proposal", dedupRow?.expires_at_ms, expires);
+  let last: M1Overview | null = null;
+  testHooks.overview = (o) =>
+    (last ??= {
+      ...o,
+      proposals: o.proposals.map((p) =>
+        p.id === "e2e-expiring-dedup" ? { ...p, expires_at_ms: null } : p
+      ),
+    });
+  let release = () => {};
+  let read = false;
+  testHooks.afterQuery = () => {
+    read = true;
+    return new Promise<void>((r) => (release = r));
+  };
+  await reader.until(`!${searching}.disabled`, "idle");
+  await search();
+  await eventually("a search under way", async () => read);
+  equal(
+    "memory: shown until it expires",
+    [Date.now() < expires, await visible(secret), await visible(tail), await visible(dedupTitle)],
+    [true, true, true, true]
+  );
+  await sleep(expires - Date.now() + 250);
+  equal(
+    "memory: expired text and deduplicated proposal are gone without any write",
+    [
+      await visible(secret),
+      await visible(tail),
+      await visible(dedupTitle),
+      await reader.count('[data-proposal="e2e-expiring-dedup"]'),
+    ],
+    [false, false, false, 0]
+  );
+  await reader.js(`(() => {
+    window.__leaked = false;
+    new MutationObserver(() => {
+      if (document.body.innerText.includes("${secret}")) window.__leaked = true;
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+  })()`);
+  testHooks.afterQuery = undefined;
+  release();
+  await reader.until(`!${searching}.disabled`, "late reply");
+  await sleep(300);
+  equal(
+    "memory: a late reply does not bring expired text back",
+    [await visible(secret), await reader.js("window.__leaked")],
+    [false, false]
+  );
+  check(
+    "memory: an expired proposal cannot be approved",
+    await reader.js(`document.querySelector('[data-proposal="e2e-expiring-long"] [data-action="approve-proposal"]').disabled`)
+  );
+  testHooks.overview = undefined;
+
+  const after = await overview();
+  equal("memory: nothing was written meanwhile", after.memory_revision, before.memory_revision);
+  const page = (await withDaemon((s) => s.m1.m1Call("m1.memory.list", { limit: 100 }))) as { memories: { content: string }[] };
+  check(
+    "memory: wovrad lists no expired memory or deduplicated proposal either",
+    ![...after.memories, ...page.memories].some((m) => m.content.includes(secret)) &&
+      !after.proposals.some((p) => p.id === "e2e-expiring-dedup" || p.content.includes(secret)),
+    { memories: after.memories, proposals: after.proposals }
+  );
+  equal(
+    "memory: reading an expired deduplicated proposal detail is refused",
+    await codeOf(withDaemon((s) => s.m1.m1Call("m1.memory.proposal", { proposal_id: "e2e-expiring-dedup" }))),
+    "ERR_MEMORY_UNAUTHORIZED"
+  );
+  await reader.close();
+}
+
+async function checkLayoutTree(): Promise<void> {
+  const custom: LayoutConfig = {
+    ...SAFE_LAYOUT,
+    root: {
+      type: "split",
+      id: "custom-root",
+      direction: "horizontal",
+      ratios: [0.25, 0.75],
+      children: [
+        { type: "panel", id: "only-diff", panel_type: "diff" },
+        { type: "panel", id: "only-session", panel_type: "session" },
+      ],
+    },
+  };
+  testHooks.overview = (ov) => ({ ...ov, layout: custom });
+  const a = await Page.open();
+  await a.until(`document.querySelector('[data-node="custom-root"]')`, "custom tree");
+  const geometry = await a.js<{ panels: string[]; share: number }>(`(() => {
+    const cells = [...document.querySelectorAll('[data-node="custom-root"] > .split-cell')];
+    const w = cells.map((c) => c.getBoundingClientRect().width);
+    return { panels: [...document.querySelectorAll("[data-panel]")].map((e) => e.dataset.panel),
+             share: w[0] / (w[0] + w[1]) };
+  })()`);
+  equal("layout.root decides which panels exist", geometry.panels, ["diff", "session"]);
+  check("layout.root ratios decide sizes", Math.abs(geometry.share - 0.25) < 0.02, geometry.share);
+  await a.close();
+
+  testHooks.overview = (ov) => ({
+    ...ov,
+    layout: { ...custom, root: { ...custom.root, ratios: [5, 0.1] } as LayoutConfig["root"] },
+  });
+  const b = await Page.open();
+  await b.until(`document.querySelector('[data-host="safe-mode"]')`, "safe mode notice");
+  check("broken layout falls back to safe mode", (await b.count('[data-panel="session"]')) === 1, undefined);
+  await b.close();
+  testHooks.overview = undefined;
+}
+
+async function scenario(): Promise<number> {
+  const first = await Page.open();
+  const { pid } = await withDaemon((s) => s.data.ping());
+  await checkSecurity(first);
+  await checkDaemonBinding(pid);
+  checkDefaultPaths();
+  await checkReplicaOwnership();
+  await checkReplica(first);
+  await checkComposer(first);
+  await checkTerminal(first);
+  await checkDiff(first);
+  await checkThemeAndLayout(first);
+  await checkMemory(first);
+
+  const { graph_id } = await first.js<{ graph_id: string }>(
+    `window.wovra.m1SetupDemoGraph("semantic_conflict").then(async (g) => {
+      await window.wovra.m1StartGraph(g.graph_id);
+      return g;
+    })`
+  );
+
+  // Close within the 200 ms draft debounce, while the graph is still running.
+  await first.click('[data-tab="session"]');
+  await first.js(`document.querySelector('${COMPOSER}').select()`);
+  await first.click(COMPOSER);
+  await first.js(`document.querySelector('${COMPOSER}').select()`);
+  const typed = Date.now();
+  await first.type(DRAFT);
+  const closing = first.close();
+  const delay = Date.now() - typed;
+  await closing;
+  check("window closed inside the draft debounce", delay < 200, delay);
+  disconnect();
+
+  process.kill(pid, 0); // throws if wovrad died with the window
+  equal("draft typed right before closing is on disk", await storedDraft(), DRAFT);
+  equal("same wovrad after reconnecting", (await withDaemon((s) => s.data.ping())).pid, pid);
+
+  const second = await Page.open();
+  await second.until(`document.querySelector('[data-panel="session"], [data-panel="diff"]')`, "panels");
+  if ((await second.count(COMPOSER)) === 0) await second.click('[data-tab="session"]');
+  await second.until(`document.querySelector('${COMPOSER}')?.value`, "restored draft");
+  equal("draft is back in the composer", await second.value(COMPOSER), DRAFT);
+  await second.click('[data-tab="workers"]');
+  await checkTaskChain(second);
+  const nodes = await second.js<string[]>(
+    `window.wovra.m1GetGraph("${graph_id}").then((g) => g.nodes.map((n) => n.title))`
+  );
+  await checkIntegration(second, graph_id);
+  await checkPlugins(second, nodes);
+
+  const bubble = (await outbox())[0];
+  equal("outbox cancel", await second.js(`window.wovra.cancel("${bubble.commandId}", "e2e-cancel-1")`), "withdrawn");
+  equal("replica scrub", await second.js("window.wovra.scrub()"), true);
+  await second.close();
+
+  await checkSendRecovery();
+  await checkTwoWindows();
+  await checkTakeover();
+  await checkMemoryPrivacy();
+  await checkMemoryExpiry();
+  await checkLayoutTree();
+  return pid;
+}
+
+export async function runE2e(): Promise<void> {
+  const limit = setTimeout(() => {
+    console.error(`WOVRA_DESKTOP_E2E_ERROR: exceeded ${RUN_LIMIT_MS} ms`);
+    app.exit(1);
+  }, RUN_LIMIT_MS);
+  let daemonPid = 0;
+  let error: string | undefined;
+  try {
+    daemonPid = await scenario();
+  } catch (err) {
+    error = String((err as Error)?.stack ?? err);
+  }
+  clearTimeout(limit);
+  disconnect();
+  const failed = checks.filter((c) => !c.ok);
+  const ok = !error && failed.length === 0;
+  for (const c of checks) {
+    console.log(`${c.ok ? "ok  " : "FAIL"} [${c.at}s] ${c.name}${c.ok ? "" : ` ${JSON.stringify(c.detail)}`}`);
+  }
+  if (error) console.error(`WOVRA_DESKTOP_E2E_ERROR: ${error}`);
+  console.log(
+    "WOVRA_DESKTOP_E2E=" +
+      JSON.stringify({ ok, passed: checks.length - failed.length, failed: failed.length, daemonPid })
+  );
+  app.exit(ok ? 0 : 1);
+}

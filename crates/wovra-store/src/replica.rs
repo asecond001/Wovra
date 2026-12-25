@@ -1,6 +1,9 @@
-use crate::{Durability, Fault, Result, StoreError, open, open_readonly, serve::WindowSummary};
+use crate::{Durability, Fault, Result, StoreError, connect, open_readonly, schema_version, serve::WindowSummary};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use wovra_core::{
     digest::WindowDigest,
     replica::{BlockRow, Coverage, FeedPos, Intent, IntentState, ReplicaTx},
@@ -29,8 +32,36 @@ CREATE INDEX intent_state ON intent (state, ord);
 CREATE INDEX intent_task ON intent (task, ord);
 ";
 
+/// Added in version 2: whose data this is, and how often each draft was changed.
+const SCHEMA_2: &str = "
+CREATE TABLE owner (id INTEGER PRIMARY KEY CHECK (id = 1), account_id TEXT NOT NULL, workspace_id TEXT NOT NULL);
+CREATE TABLE draft_version (session TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID;
+INSERT INTO draft_version SELECT session, 1 FROM draft;
+";
+
+/// Added in version 3: sends another window replaced before they were queued.
+const SCHEMA_3: &str = "
+CREATE TABLE superseded_commands (command_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                                  superseded_at_ms INTEGER NOT NULL) WITHOUT ROWID;
+";
+
+pub const REPLICA_SCHEMA_VERSION: i64 = 3;
+
+/// The one account and workspace a replica may hold data of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    pub account_id: String,
+    pub workspace_id: String,
+}
+
+/// A connection for one owner, or for a replica that nobody owns.
+///
+/// A replica without an owner may be taken over by another client at any time, so the owner is
+/// compared in every transaction, in the same snapshot as the data. From the moment of the
+/// takeover this connection reads and writes nothing any more.
 pub struct ReplicaDb {
     conn: Connection,
+    owner: Option<Owner>,
     fault: Option<Fault>,
 }
 
@@ -57,14 +88,69 @@ pub struct SessionStats {
 }
 
 impl ReplicaDb {
+    /// Opens a replica that belongs to nobody in particular, as on a single-account device.
     pub fn open(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
-        Ok(Self { conn: open(path.as_ref(), durability, SCHEMA)?, fault: None })
+        Self::open_for(path, durability, None, false)
+    }
+
+    /// Opens the replica of `owner` and records that owner on first use. Any other owner, and
+    /// a caller that names none, is refused before anything can be read.
+    ///
+    /// A replica from before owners were recorded is taken over silently only if it holds no
+    /// user input and never synchronised; otherwise `claim` must confirm whose it is. A refused
+    /// database keeps its old schema.
+    pub fn open_for(
+        path: impl AsRef<Path>,
+        durability: Durability,
+        owner: Option<&Owner>,
+        claim: bool,
+    ) -> Result<Self> {
+        let mut conn = connect(path.as_ref(), durability)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = schema_version(&tx, REPLICA_SCHEMA_VERSION)?;
+        if version < 1 {
+            tx.execute_batch(SCHEMA)?;
+        }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_2)?;
+        }
+        if version < 3 {
+            tx.execute_batch(SCHEMA_3)?;
+            tx.pragma_update(None, "user_version", REPLICA_SCHEMA_VERSION)?;
+        }
+        let recorded = read_owner(&tx)?;
+        match (&recorded, owner) {
+            (None, None) => {}
+            (None, Some(new)) => {
+                let private: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM draft) OR EXISTS (SELECT 1 FROM intent) OR EXISTS (SELECT 1 FROM home)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if private && !claim {
+                    return Err(StoreError::Unclaimed);
+                }
+                tx.execute("INSERT INTO owner VALUES (1, ?1, ?2)", [&new.account_id, &new.workspace_id])?;
+            }
+            (Some(known), Some(asking)) if known == asking => {}
+            _ => return Err(StoreError::OtherOwner),
+        }
+        tx.commit()?;
+        Ok(Self { conn, owner: owner.cloned(), fault: None })
+    }
+
+    /// The recorded owner, whoever that is by now.
+    pub fn owner(&self) -> Result<Option<Owner>> {
+        read_owner(&self.conn)
     }
 
     /// Opens an existing replica in read-only mode (`SQLITE_OPEN_READ_ONLY` +
     /// `PRAGMA query_only = ON`) for concurrent UI pagination off the writer thread.
-    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self { conn: open_readonly(path.as_ref())?, fault: None })
+    pub fn open_readonly(path: impl AsRef<Path>, owner: Option<&Owner>) -> Result<Self> {
+        let conn = open_readonly(path.as_ref(), REPLICA_SCHEMA_VERSION)?;
+        let db = Self { conn, owner: owner.cloned(), fault: None };
+        db.read(|_| Ok(()))?;
+        Ok(db)
     }
 
     pub fn inject(&mut self, fault: Fault) {
@@ -78,6 +164,7 @@ impl ReplicaDb {
     ) -> std::result::Result<R, E> {
         let tx =
             self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
+        require_owner(&tx, self.owner.as_ref())?;
         let mut t = SqlTx { tx };
         let r = f(&mut t)?;
         if self.fault == Some(Fault::BeforeCommit) {
@@ -92,7 +179,9 @@ impl ReplicaDb {
 
     /// Runs `f` on a consistent read snapshot.
     pub fn read<R>(&self, f: impl FnOnce(&SqlTx<'_>) -> Result<R>) -> Result<R> {
-        f(&SqlTx { tx: self.conn.unchecked_transaction()? })
+        let tx = self.conn.unchecked_transaction()?;
+        require_owner(&tx, self.owner.as_ref())?;
+        f(&SqlTx { tx })
     }
 
     /// Newest `limit` blocks, or those before `before` when paging up. Only
@@ -146,19 +235,22 @@ impl ReplicaDb {
 
     /// Latest event per item key in a feed.
     pub fn items(&self, feed: &Feed) -> Result<Vec<v1::Event>> {
-        let mut st = self.conn.prepare_cached("SELECT body FROM item WHERE feed = ?1 ORDER BY key")?;
-        let mut q = st.query([feed.to_string()])?;
-        let mut out = vec![];
-        while let Some(r) = q.next()? {
-            out.push(decode_event(r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?);
-        }
-        Ok(out)
+        self.read(|t| {
+            let mut st = t.tx.prepare_cached("SELECT body FROM item WHERE feed = ?1 ORDER BY key")?;
+            let mut q = st.query([feed.to_string()])?;
+            let mut out = vec![];
+            while let Some(r) = q.next()? {
+                out.push(decode_event(r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?);
+            }
+            Ok(out)
+        })
     }
 
-    /// Rows of any kind that still belong to a session; zero after revocation.
+    /// Rows with content of a session; zero after revocation. The bare ids of superseded
+    /// commands are not counted: they stay barred.
     pub fn residue(&self, session: &str) -> Result<usize> {
         let feed = Feed::session(session).to_string();
-        let n: i64 = self.conn.query_row(
+        let count = |t: &SqlTx<'_>| Ok(t.tx.query_row(
             "SELECT (SELECT COUNT(*) FROM block WHERE session = ?1)
                   + (SELECT COUNT(*) FROM coverage WHERE session = ?1)
                   + (SELECT COUNT(*) FROM draft WHERE session = ?1)
@@ -166,13 +258,14 @@ impl ReplicaDb {
                   + (SELECT COUNT(*) FROM stash WHERE feed = ?2)
                   + (SELECT COUNT(*) FROM intent WHERE json_extract(body, '$.session') = ?1)",
             [session, &feed],
-            |r| r.get(0),
-        )?;
-        Ok(n as usize)
+            |r| r.get::<_, i64>(0),
+        )?);
+        Ok(self.read(count)? as usize)
     }
 
     /// Removes erased content from the WAL. Call after a deletion or revocation.
     pub fn scrub(&self) -> Result<bool> {
+        self.read(|_| Ok(()))?;
         crate::scrub(&self.conn)
     }
 
@@ -201,6 +294,7 @@ impl ReplicaDb {
         })
     }
 
+    /// The bare connection, for diagnosis and tests. Nothing checks the owner here.
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -209,6 +303,15 @@ impl ReplicaDb {
 /// Open transaction implementing the storage side of the replica rules.
 pub struct SqlTx<'a> {
     tx: Transaction<'a>,
+}
+
+fn read_owner(conn: &Connection) -> Result<Option<Owner>> {
+    let row = |r: &Row<'_>| Ok(Owner { account_id: r.get(0)?, workspace_id: r.get(1)? });
+    Ok(conn.prepare_cached("SELECT account_id, workspace_id FROM owner")?.query_row([], row).optional()?)
+}
+
+fn require_owner(conn: &Connection, expected: Option<&Owner>) -> Result<()> {
+    if read_owner(conn)?.as_ref() == expected { Ok(()) } else { Err(StoreError::OtherOwner) }
 }
 
 fn block_row(r: &Row<'_>) -> rusqlite::Result<BlockRow> {
@@ -400,14 +503,29 @@ impl ReplicaTx for SqlTx<'_> {
             .optional()?)
     }
     fn set_draft(&mut self, session: &str, text: Option<&str>) -> Result<()> {
-        match text {
+        let changed = match text {
             Some(t) => self
                 .tx
                 .prepare_cached("INSERT OR REPLACE INTO draft (session, text) VALUES (?1, ?2)")?
                 .execute([session, t])?,
             None => self.tx.prepare_cached("DELETE FROM draft WHERE session = ?1")?.execute([session])?,
         };
+        if changed > 0 {
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO draft_version VALUES (?1, 1) ON CONFLICT (session) DO UPDATE SET version = version + 1",
+                )?
+                .execute([session])?;
+        }
         Ok(())
+    }
+    fn draft_version(&self, session: &str) -> Result<u64> {
+        let version: Option<i64> = self
+            .tx
+            .prepare_cached("SELECT version FROM draft_version WHERE session = ?1")?
+            .query_row([session], |r| r.get(0))
+            .optional()?;
+        Ok(version.unwrap_or_default() as u64)
     }
 
     fn intent(&self, command_id: &str) -> Result<Option<Intent>> {
@@ -438,6 +556,17 @@ impl ReplicaTx for SqlTx<'_> {
     }
     fn intents_of_task(&self, task: &str) -> Result<Vec<Intent>> {
         self.load_intents("SELECT ord, body FROM intent WHERE task = ?1 ORDER BY ord", [task])
+    }
+
+    fn superseded(&self, command_id: &str) -> Result<bool> {
+        Ok(self.tx.prepare_cached("SELECT 1 FROM superseded_commands WHERE command_id = ?1")?.exists([command_id])?)
+    }
+    fn set_superseded(&mut self, command_id: &str, session: &str) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        self.tx
+            .prepare_cached("INSERT OR IGNORE INTO superseded_commands VALUES (?1, ?2, ?3)")?
+            .execute(params![command_id, session, now])?;
+        Ok(())
     }
 
     fn home(&self) -> Result<Option<(String, u64)>> {

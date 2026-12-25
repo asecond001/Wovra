@@ -44,6 +44,7 @@ message LocalResponse {
     ScrubResponse scrub = 13;
     StatsResponse stats = 14;
     M1CallResponse m1_call = 15;
+    SaveDraftResponse save_draft = 16;
   }
 }
 
@@ -75,6 +76,11 @@ message PingResponse {
   string workspace = 2;
   string db_path = 3;
   string socket_path = 4;
+  // Project directory; empty if the daemon was started without one.
+  string workspace_dir = 5;
+  string account_id = 6;
+  // Repository the workspace is bound to; empty if the directory is not one.
+  string repo_identity = 7;
 }
 
 message OpenRequest {
@@ -158,12 +164,36 @@ message DraftRequest {
 message DraftResponse {
   bool has_draft = 1;
   string text = 2;
+  // Raised by every save and every clearing of this session's draft, never lowered; also
+  // counts on while there is no draft. 0 means none was ever saved.
+  uint64 version = 3;
 }
 
 message SaveDraftRequest {
   string session = 1;
   bool has_text = 2;
   string text = 3;
+  // Save or clear only while the stored draft is at this version. Absent: unconditionally.
+  optional uint64 expected_version = 4;
+  // A send this draft replaces, taken over from another window for example. If that command is
+  // already in the outbox and not withdrawn, the draft is left unchanged (`applied = false,
+  // already_queued = true`). Otherwise, if the draft is saved, that command is marked superseded:
+  // a late request with its ID fails with ERR_COMMAND_SUPERSEDED. Nothing is given up if the
+  // draft is not saved.
+  optional string supersede_command_id = 5;
+}
+
+// What is stored after a save. If `applied` is false, either the command to be superseded was
+// already queued (`already_queued = true`) or the draft had another version than expected; in
+// either case nothing was changed, and the rest shows the current stored draft.
+message SaveDraftResponse {
+  uint64 version = 1;
+  bool applied = 2;
+  bool has_draft = 3;
+  string current_text = 4;
+  // The command named in `supersede_command_id` is in the outbox (not withdrawn) and stays there.
+  // When true, `applied` is false and the draft was not modified.
+  bool already_queued = 5;
 }
 
 message SendRequest {
@@ -174,6 +204,14 @@ message SendRequest {
   uint64 budget_units = 5;
   string pinned_runner = 6;
   bool retry_safe = 7;
+  // Version of the draft `text` was taken from. A draft saved since then is kept; the command
+  // is queued either way. Absent: any draft is cleared.
+  optional uint64 expected_draft_version = 8;
+  // An earlier send that this one replaces. If that one is in the outbox already, this one is
+  // not queued, the draft stays, and the reply shows the earlier one with `already_queued`.
+  // Otherwise this one is queued, and the earlier one never will be: a late request with its
+  // ID fails with ERR_COMMAND_SUPERSEDED.
+  optional string supersede_command_id = 9;
 }
 
 message FollowUpRequest {
@@ -183,10 +221,19 @@ message FollowUpRequest {
   bool has_expected_rev = 4;
   uint64 expected_rev = 5;
   string text = 6;
+  // As in SendRequest.
+  optional uint64 expected_draft_version = 7;
+  // As in SendRequest.
+  optional string supersede_command_id = 8;
 }
 
 message BubbleResponse {
   PendingBubble bubble = 1;
+  // The draft as this command left it. If `draft_cleared` is false, a newer one was kept.
+  uint64 draft_version = 2;
+  bool draft_cleared = 3;
+  // `bubble` is the command that was to be superseded. The requested one was not queued.
+  bool already_queued = 4;
 }
 
 message CancelRequest {

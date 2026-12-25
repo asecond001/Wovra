@@ -1,0 +1,448 @@
+//! Bounded child-process supervisor shared by Git, Codex and verification commands.
+//!
+//! Every child runs in its own process group with a deadline and byte caps on both output
+//! streams. All exits, including early errors, pass through [`ChildGuard`], which kills the
+//! whole group and reaps the child.
+//!
+//! A run counts as finished only when the child exited and both streams were read to their
+//! real end. A read error or a pipe that something still holds open is reported as such.
+//! Reading on after the exit ends at a time fixed when the child exits, never later than the
+//! deadline of the whole run; output that keeps trickling in does not extend it.
+//!
+//! With an `on_spawn` hook the child starts behind a gate: it waits until the hook has
+//! recorded it and runs nothing if the daemon dies first.
+
+use crate::{
+    error::{ErrorCode, M1Error, Result, fail},
+    process,
+};
+use std::{
+    io::{Read, Write},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const POLL: Duration = Duration::from_millis(20);
+/// How long pipes may stay open after the child exited, whatever still arrives through them.
+const DRAIN: Duration = Duration::from_secs(2);
+/// Unread chunks per run. A full queue makes the child wait instead of filling our memory.
+const QUEUE: usize = 32;
+const GATE: &str = r#"IFS= read -r go && [ "$go" = start ] && exec "$@"; exit 125"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    Exited,
+    TimedOut,
+    Cancelled,
+    OutputLimit,
+    /// The child exited, but reading its output failed.
+    ReadError,
+    /// The child exited, but something still held its output open when the time was up. Whether
+    /// that is still running is not known.
+    Undrained,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub timeout: Duration,
+    pub max_stdout: usize,
+    pub max_stderr: usize,
+}
+
+impl Limits {
+    pub const fn new(timeout: Duration, max_stdout: usize, max_stderr: usize) -> Self {
+        Self { timeout, max_stdout, max_stderr }
+    }
+}
+
+#[derive(Debug)]
+pub struct Supervised {
+    pub termination: Termination,
+    /// `None` when the child was killed by a signal.
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub elapsed: Duration,
+}
+
+impl Supervised {
+    /// Turns a forced stop into its error code; an ordinary exit passes through.
+    pub fn completed(self, what: &str) -> Result<Self> {
+        let code = match self.termination {
+            Termination::Exited => return Ok(self),
+            Termination::TimedOut => ErrorCode::ProcessTimeout,
+            Termination::Cancelled => ErrorCode::ProcessCancelled,
+            Termination::OutputLimit => ErrorCode::ProcessOutputLimit,
+            Termination::Undrained => {
+                return fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("{what} exited, but a process it started still holds its output open and may be running"),
+                );
+            }
+            Termination::ReadError => {
+                return fail(ErrorCode::ProcessStream, format!("{what} exited, but its output could not be read to the end"));
+            }
+        };
+        fail(code, format!("{what} was stopped after {} ms", self.elapsed.as_millis()))
+    }
+}
+
+pub type SpawnHook<'a> = &'a mut dyn FnMut(u32) -> Result<()>;
+pub type OutputHook<'a> = &'a mut dyn FnMut(&[u8]);
+
+/// Optional hooks for a supervised run.
+#[derive(Default)]
+pub struct Hooks<'a> {
+    pub stdin: Option<Vec<u8>>,
+    pub cancel: Option<&'a AtomicBool>,
+    /// Called once with the child's PID, which is also its process-group ID, before the child
+    /// runs anything. An error keeps it from ever starting.
+    pub on_spawn: Option<SpawnHook<'a>>,
+    pub on_stdout: Option<OutputHook<'a>>,
+    /// Standard output goes to `on_stdout` only. It is neither kept nor limited in size.
+    pub stream_only: bool,
+}
+
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+    /// Recorded children may start tools in groups of their own; those are stopped too.
+    tree: bool,
+}
+
+impl ChildGuard {
+    fn stop(&mut self) {
+        if !self.reaped {
+            if self.tree {
+                process::kill_tree(self.child.id());
+            }
+            kill_group(self.child.id());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Kills a process group we created. `std` has no safe `killpg`, so `/bin/kill` sends it.
+#[cfg(unix)]
+pub(crate) fn kill_group(pgid: u32) {
+    if pgid > 1 {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pgid}")])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_group(_pgid: u32) {}
+
+enum Event {
+    Out(Vec<u8>),
+    Err(Vec<u8>),
+    /// One stream ended; `false` means with a read error.
+    End(bool),
+}
+
+fn pump(mut pipe: impl Read + Send + 'static, tx: mpsc::SyncSender<Event>, wrap: fn(Vec<u8>) -> Event) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        let clean = loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => {
+                    if tx.send(wrap(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break false,
+            }
+        };
+        let _ = tx.send(Event::End(clean));
+    });
+}
+
+/// Puts the gate in front of `cmd`. The child's arguments and directory stay the same; its
+/// environment is exactly what the caller set, because registered commands never inherit ours.
+fn gated(cmd: &Command) -> Command {
+    let mut gate = Command::new("/bin/sh");
+    gate.args(["-c", GATE, "wovra-gate"]).arg(cmd.get_program()).args(cmd.get_args()).env_clear();
+    gate.envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    if let Some(dir) = cmd.get_current_dir() {
+        gate.current_dir(dir);
+    }
+    gate
+}
+
+pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Supervised> {
+    let what = cmd.get_program().to_string_lossy().into_owned();
+    let mut stdin = hooks.stdin.take();
+    if hooks.on_spawn.is_some() {
+        cmd = gated(&cmd);
+        stdin = Some([b"start\n", stdin.unwrap_or_default().as_slice()].concat());
+    }
+    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let started = Instant::now();
+    let child =
+        cmd.spawn().map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
+    let mut guard = ChildGuard { child, reaped: false, tree: hooks.on_spawn.is_some() };
+    if let Some(on_spawn) = hooks.on_spawn.as_mut() {
+        on_spawn(guard.child.id())?;
+    }
+
+    if let (Some(bytes), Some(mut pipe)) = (stdin, guard.child.stdin.take()) {
+        // A child that exits early closes the pipe; that is reported through its exit status.
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    let mut open = 0;
+    if let Some(p) = guard.child.stdout.take() {
+        open += 1;
+        pump(p, tx.clone(), Event::Out);
+    }
+    if let Some(p) = guard.child.stderr.take() {
+        open += 1;
+        pump(p, tx.clone(), Event::Err);
+    }
+    drop(tx);
+
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut exit: Option<std::process::ExitStatus> = None;
+    let mut clean = true;
+    let deadline = started + limits.timeout;
+    let mut drain_until = deadline;
+    let termination = loop {
+        let event = rx.recv_timeout(POLL);
+        let over = match event {
+            Ok(Event::Out(bytes)) => {
+                let over = !hooks.stream_only && append(&mut stdout, &bytes, limits.max_stdout);
+                if let Some(cb) = hooks.on_stdout.as_mut() {
+                    cb(&bytes);
+                }
+                over
+            }
+            Ok(Event::Err(bytes)) => append(&mut stderr, &bytes, limits.max_stderr),
+            Ok(Event::End(ok)) => {
+                open -= 1;
+                clean &= ok;
+                false
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // A reader that vanished without a word did not reach the end either.
+                clean &= open == 0;
+                open = 0;
+                if exit.is_none() {
+                    std::thread::sleep(POLL);
+                }
+                false
+            }
+        };
+        if over {
+            break Termination::OutputLimit;
+        }
+        // The end of everything comes first: a finished run is not turned into a stopped one.
+        if exit.is_some() && open == 0 {
+            break if clean { Termination::Exited } else { Termination::ReadError };
+        }
+        if hooks.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            break Termination::Cancelled;
+        }
+        if exit.is_none() {
+            if Instant::now() >= deadline {
+                break Termination::TimedOut;
+            }
+            if let Some(status) = guard.child.try_wait()? {
+                exit = Some(status);
+                guard.reaped = true;
+                // Background processes left in the group would keep the pipes open.
+                kill_group(guard.child.id());
+                drain_until = deadline.min(Instant::now() + DRAIN);
+            }
+        } else if Instant::now() >= drain_until {
+            break Termination::Undrained;
+        }
+    };
+    guard.stop();
+    Ok(Supervised {
+        termination,
+        exit_code: exit.and_then(|s| s.code()),
+        stdout,
+        stderr,
+        elapsed: started.elapsed(),
+    })
+}
+
+fn append(buf: &mut Vec<u8>, bytes: &[u8], cap: usize) -> bool {
+    let room = cap.saturating_sub(buf.len());
+    buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    bytes.len() > room
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(script);
+        c
+    }
+
+    const SMALL: Limits = Limits::new(Duration::from_secs(10), 4096, 4096);
+
+    #[test]
+    fn times_out_and_kills_the_whole_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("late");
+        let script = format!("(sleep 1; echo x > '{}') & sleep 30", mark.display());
+        let limits = Limits { timeout: Duration::from_millis(200), ..SMALL };
+        let out = run(sh(&script), limits, Hooks::default()).unwrap();
+        assert_eq!(out.termination, Termination::TimedOut);
+        assert_eq!(out.completed("x").unwrap_err().code(), ErrorCode::ProcessTimeout);
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(!mark.exists(), "grandchild outlived its group");
+    }
+
+    #[test]
+    fn output_is_capped() {
+        let out = run(sh("yes"), SMALL, Hooks::default()).unwrap();
+        assert_eq!(out.termination, Termination::OutputLimit);
+        assert_eq!(out.stdout.len(), 4096);
+    }
+
+    #[test]
+    fn cancel_and_stdin_and_exit_code() {
+        let cancel = AtomicBool::new(true);
+        let hooks = Hooks { cancel: Some(&cancel), ..Hooks::default() };
+        assert_eq!(run(sh("sleep 30"), SMALL, hooks).unwrap().termination, Termination::Cancelled);
+
+        let hooks = Hooks { stdin: Some(b"abc".to_vec()), ..Hooks::default() };
+        let out = run(sh("cat; echo err >&2; exit 7"), SMALL, hooks).unwrap();
+        assert_eq!((out.exit_code, out.stdout, out.stderr), (Some(7), b"abc".to_vec(), b"err\n".to_vec()));
+    }
+
+    #[test]
+    fn failing_spawn_hook_still_reaps_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let mut pid = 0;
+        let mut hook = |p: u32| {
+            pid = p;
+            fail(ErrorCode::Storage, "simulated")
+        };
+        let hooks = Hooks { on_spawn: Some(&mut hook), ..Hooks::default() };
+        let script = format!("echo x > '{}'; sleep 30", ran.display());
+        assert_eq!(run(sh(&script), SMALL, hooks).unwrap_err().code(), ErrorCode::Storage);
+        let alive = Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status();
+        assert!(!alive.unwrap().success());
+        assert!(!ran.exists(), "an unrecorded child must not run anything");
+    }
+
+    #[test]
+    fn a_recorded_child_waits_at_the_gate_and_keeps_its_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let mut cmd = sh(&format!("echo x > '{}'; cat; echo \"$KEEP\"; echo \"[${{USER:-none}}]\"", ran.display()));
+        cmd.env_clear().env("KEEP", "a b\"c").env("PATH", "/usr/bin:/bin");
+        let mut hook = |_| {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!ran.exists(), "started before it was recorded");
+            Ok(())
+        };
+        let hooks = Hooks { on_spawn: Some(&mut hook), stdin: Some(b"line 1\nstart\n".to_vec()), ..Hooks::default() };
+        let out = run(cmd, SMALL, hooks).unwrap().completed("x").unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "line 1\nstart\na b\"c\n[none]\n");
+        assert!(ran.exists());
+    }
+
+    /// What the child sees if the daemon is killed between starting and recording it.
+    #[test]
+    fn the_gate_opens_for_nobody_but_a_living_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let mut child = gated(&sh(&format!("echo x > '{}'", ran.display()))).stdin(Stdio::piped()).spawn().unwrap();
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(125));
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn output_held_open_or_unreadable_is_not_a_clean_end() {
+        // The background process leaves the group first, so it survives the group's end.
+        let out = run(sh("perl -MPOSIX -e 'setsid(); sleep 6' & sleep 0.5; echo done"), SMALL, Hooks::default()).unwrap();
+        assert_eq!((out.termination, out.exit_code), (Termination::Undrained, Some(0)));
+        assert_eq!(out.completed("x").unwrap_err().code(), ErrorCode::ProcessUnconfirmed);
+
+        // Nor does it matter that it keeps writing: the end was fixed when the child exited, and
+        // is never later than the deadline of the run. A cancellation still counts meanwhile.
+        let chatty = "perl -MPOSIX -e 'setsid(); $| = 1; for (1..40) { print \"x\"; select(undef, undef, undef, 0.2) }' & sleep 0.5";
+        for (timeout, least, most) in [(10_000, 2400, 4000), (1500, 1400, 2200)] {
+            let limits = Limits { timeout: Duration::from_millis(timeout), ..SMALL };
+            let out = run(sh(chatty), limits, Hooks::default()).unwrap();
+            assert_eq!((out.termination, out.exit_code), (Termination::Undrained, Some(0)));
+            assert!((least..most).contains(&out.elapsed.as_millis()), "{timeout}: {:?}", out.elapsed);
+            assert!(out.stdout.len() > 2, "it did keep writing");
+        }
+        let cancel = AtomicBool::new(false);
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1200));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            run(sh(chatty), SMALL, Hooks { cancel: Some(&cancel), ..Hooks::default() }).unwrap()
+        });
+        assert_eq!(out.termination, Termination::Cancelled);
+        assert!(out.elapsed < Duration::from_millis(2000), "{:?}", out.elapsed);
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated"))
+            }
+        }
+        for (clean, source) in [(false, Box::new(Broken) as Box<dyn Read + Send>), (true, Box::new(std::io::empty()))] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            pump(source, tx, Event::Out);
+            assert!(matches!(rx.recv(), Ok(Event::End(c)) if c == clean));
+        }
+    }
+
+    /// The last output of a child arrives completely even when it is larger than the queue.
+    #[test]
+    fn a_slow_reader_loses_nothing() {
+        let mut seen = 0usize;
+        let mut slow = |b: &[u8]| {
+            seen += b.len();
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let hooks = Hooks { on_stdout: Some(&mut slow), ..Hooks::default() };
+        let limits = Limits::new(Duration::from_secs(30), 8 << 20, 4096);
+        let out = run(sh("head -c 3000000 /dev/zero"), limits, hooks).unwrap().completed("x").unwrap();
+        assert_eq!((out.stdout.len(), seen), (3_000_000, 3_000_000));
+    }
+}

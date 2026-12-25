@@ -10,7 +10,10 @@ pub struct MemReplica {
     pub items: BTreeMap<(String, String), v1::Event>,
     pub stash: BTreeMap<(String, u64), v1::Event>,
     pub drafts: BTreeMap<String, String>,
+    pub draft_versions: BTreeMap<String, u64>,
     pub intents: BTreeMap<String, Intent>,
+    /// Session by command id.
+    pub superseded: BTreeMap<String, String>,
     pub home: Option<(String, u64)>,
     pub next_order: u64,
 }
@@ -76,11 +79,17 @@ impl ReplicaTx for MemReplica {
         Ok(self.drafts.get(session).cloned())
     }
     fn set_draft(&mut self, session: &str, text: Option<&str>) -> Result<(), Infallible> {
-        match text {
+        let old = match text {
             Some(t) => self.drafts.insert(session.to_owned(), t.to_owned()),
             None => self.drafts.remove(session),
         };
+        if text.is_some() || old.is_some() {
+            *self.draft_versions.entry(session.to_owned()).or_default() += 1;
+        }
         Ok(())
+    }
+    fn draft_version(&self, session: &str) -> Result<u64, Infallible> {
+        Ok(self.draft_versions.get(session).copied().unwrap_or_default())
     }
     fn intent(&self, command_id: &str) -> Result<Option<Intent>, Infallible> {
         Ok(self.intents.get(command_id).cloned())
@@ -107,6 +116,13 @@ impl ReplicaTx for MemReplica {
         let mut v: Vec<_> = self.intents.values().filter(|i| i.task == task).cloned().collect();
         v.sort_by_key(|i| i.order);
         Ok(v)
+    }
+    fn superseded(&self, command_id: &str) -> Result<bool, Infallible> {
+        Ok(self.superseded.contains_key(command_id))
+    }
+    fn set_superseded(&mut self, command_id: &str, session: &str) -> Result<(), Infallible> {
+        self.superseded.entry(command_id.to_owned()).or_insert_with(|| session.to_owned());
+        Ok(())
     }
     fn home(&self) -> Result<Option<(String, u64)>, Infallible> {
         Ok(self.home.clone())

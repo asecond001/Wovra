@@ -1,6 +1,8 @@
 //! `wovrad`: local background daemon holding a Wovra Replica and serving
-//! desktop clients over an owner-only Unix domain socket using varint
-//! length-prefixed `local.proto` frames and peer-UID verification.
+//! desktop clients over an owner-only local transport using varint
+//! length-prefixed `local.proto` frames.
+//!
+//! One daemon serves exactly one `(account, workspace, replica)` for its whole lifetime.
 
 #[allow(clippy::all)]
 pub mod local_v1 {
@@ -8,33 +10,38 @@ pub mod local_v1 {
 }
 
 mod m1_rpc;
+mod transport;
+
+pub use transport::{LocalConnection, LocalListener};
 
 use local_v1::{
     Block, BlockAuthor, BlockChange, BlockChangeKind, BubbleResponse, BubbleState, BubblesResponse,
     CancelOutcome, CancelResponse, DraftResponse, ErrorResponse, FrameResponse, FramesResponse,
     LocalErrorCode, LocalRequest, LocalResponse, M1CallResponse, NextKind, NextResponse,
-    OkResponse, OrdRange, PageResponse, PendingBubble, PingResponse, ScrubResponse, StatsResponse,
+    OkResponse, OrdRange, PageResponse, PendingBubble, PingResponse, SaveDraftResponse, ScrubResponse,
+    StatsResponse,
     local_request::Body as ReqBody, local_response::Body as ResBody,
 };
 use prost::Message;
 use std::{
-    fs,
-    io,
-    os::unix::fs::PermissionsExt,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
-    sync::RwLock,
+    sync::{Semaphore, mpsc, oneshot},
 };
 use wovra_client::{
     BlockAuthor as CAuthor, BlockChangeKind as CChangeKind, BubbleState as CBubbleState,
-    CancelOutcome as CCancelOutcome, ClientError, ClientNext, FollowUpRequest, OpenConfig,
-    PendingBubble as CPendingBubble, SendRequest, WovraClient,
+    CancelOutcome as CCancelOutcome, ClientError, ClientNext, FollowUpRequest, OpenConfig, Owner,
+    PendingBubble as CPendingBubble, Queued, SendRequest, WovraClient,
 };
-use wovra_m1::M1Engine;
+use wovra_m1::{
+    AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error, RunLimits,
+    util::{sha256_hex, validate_id},
+};
 
 /// Upper bound for one local IPC frame (4 MiB; covers a 200-block page safely).
 pub const MAX_LOCAL_FRAME: usize = 4 * 1024 * 1024;
@@ -49,8 +56,6 @@ pub enum IpcError {
     FrameTooLarge { len: usize, max: usize },
     #[error("malformed varint length prefix")]
     MalformedLength,
-    #[error("peer uid {peer} does not match daemon uid {expected}")]
-    UnauthorizedPeer { peer: u32, expected: u32 },
     #[error("unexpected EOF")]
     Eof,
 }
@@ -106,97 +111,177 @@ pub async fn write_frame<W: AsyncWrite + Unpin, M: Message>(
     Ok(())
 }
 
-/// Shared daemon state holding the open Replica and M1 workbench engine.
+/// Where the replica of one account's workspace lives unless a path was given. The directory
+/// name is a digest, so names that differ only in case stay apart on every file system.
+pub fn default_replica_path(base: &Path, account: &str, workspace: &str) -> PathBuf {
+    let key = sha256_hex(serde_json::json!([account, workspace]).to_string().as_bytes());
+    base.join("replicas").join(&key[..32]).join("replica.db")
+}
+
+/// What a daemon serves. Fixed at launch.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub db_path: PathBuf,
+    pub socket_path: PathBuf,
+    pub workspace: String,
+    pub account: String,
+    /// Project directory for tasks and the terminal. Without it both refuse to run.
+    pub workspace_dir: Option<PathBuf>,
+    /// The user confirmed that a replica holding data without a recorded owner is this account's.
+    pub claim_replica: bool,
+    /// The user confirmed that the workspace moved to another directory or repository.
+    pub rebind_workspace: bool,
+    /// Private state directory. Default: `wovra-state` next to the replica.
+    pub state_dir: Option<PathBuf>,
+    pub codex: CodexConfig,
+    pub limits: RunLimits,
+}
+
+impl DaemonConfig {
+    pub fn new(db_path: impl Into<PathBuf>, workspace: impl Into<String>, socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+            socket_path: socket_path.into(),
+            workspace: workspace.into(),
+            account: "local".into(),
+            workspace_dir: None,
+            claim_replica: false,
+            rebind_workspace: false,
+            state_dir: None,
+            codex: CodexConfig::default(),
+            limits: RunLimits::default(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("{0}")]
+    Engine(#[from] M1Error),
+    #[error("{0}")]
+    Replica(#[from] ClientError),
+    #[error("{0}")]
+    Io(#[from] io::Error),
+}
+
+/// Slow methods running at once across all clients.
+const MAX_SLOW_CALLS: usize = 16;
+/// Requests a client may queue before the daemon stops reading from it.
+const QUEUE: usize = 64;
+
+/// The open replica and workbench engine of one workspace.
 pub struct DaemonState {
-    client: RwLock<Arc<WovraClient>>,
+    client: Arc<WovraClient>,
     m1: Arc<M1Engine>,
-    workspace_dir: PathBuf,
     socket_path: PathBuf,
-    expected_uid: u32,
+    slow_calls: Arc<Semaphore>,
 }
 
 impl DaemonState {
-    pub fn open(
-        db_path: impl AsRef<Path>,
-        workspace: impl Into<String>,
-        socket_path: impl AsRef<Path>,
-    ) -> Result<Arc<Self>, ClientError> {
-        let workspace = workspace.into();
-        let cfg = OpenConfig { workspace: workspace.clone(), ..OpenConfig::default() };
-        let client = WovraClient::open_with(db_path.as_ref(), cfg)?;
-        let m1_dir = db_path
-            .as_ref()
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join("m1");
-        let m1 = M1Engine::open(&m1_dir, format!("local-{}", std::process::id()))
-            .map_err(|e| ClientError::Storage(format!("m1 init failed: {e}")))?;
-        let workspace_dir = std::env::var("WOVRA_WORKSPACE_DIR")
-            .ok()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| m1_dir.clone())
-            });
+    /// Opens the replica first: if it belongs to somebody else, nothing at all is created or
+    /// recovered for this account. Then takes the workspace lock and recovers its state.
+    pub fn open(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
+        let file = config.db_path.file_name().ok_or_else(|| {
+            M1Error::new(ErrorCode::InvalidArgument, format!("{} names no database file", config.db_path.display()))
+        })?;
+        let parent = config.db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        // One spelling of the path, so the binding check cannot be confused by aliases.
+        let parent = fs::canonicalize(parent)?;
+        let db_path = parent.join(file);
+        validate_id("workspace", &config.workspace)?;
+        validate_id("account", &config.account)?;
+        let owner = Owner { account_id: config.account.clone(), workspace_id: config.workspace.clone() };
+        let client = WovraClient::open_with(
+            &db_path,
+            OpenConfig {
+                workspace: config.workspace.clone(),
+                owner: Some(owner),
+                claim: config.claim_replica,
+                ..OpenConfig::default()
+            },
+        )?;
+        let m1 = M1Engine::open(EngineConfig {
+            state_root: config.state_dir.unwrap_or_else(|| parent.join("wovra-state")),
+            account_id: config.account,
+            workspace_id: config.workspace,
+            replica_path: db_path.clone(),
+            workspace_dir: config.workspace_dir,
+            rebind: config.rebind_workspace,
+            codex: config.codex,
+            limits: config.limits,
+        })?;
         Ok(Arc::new(Self {
-            client: RwLock::new(Arc::new(client)),
+            client: Arc::new(client),
             m1: Arc::new(m1),
-            workspace_dir,
-            socket_path: socket_path.as_ref().to_path_buf(),
-            expected_uid: rustix::process::geteuid().as_raw(),
+            socket_path: config.socket_path,
+            slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
         }))
     }
 
-    pub fn expected_uid(&self) -> u32 {
-        self.expected_uid
+    pub fn engine(&self) -> &Arc<M1Engine> {
+        &self.m1
     }
 
-    async fn current_client(&self) -> Arc<WovraClient> {
-        Arc::clone(&*self.client.read().await)
+    fn current_client(&self) -> Arc<WovraClient> {
+        Arc::clone(&self.client)
     }
 
-    pub async fn dispatch(&self, req: LocalRequest) -> LocalResponse {
-        let request_id = req.request_id;
-        let body = match req.body {
-            Some(b) => match self.handle_body(b).await {
-                Ok(res) => res,
-                Err(err) => map_error(err),
-            },
-            None => ResBody::Error(ErrorResponse {
-                code: LocalErrorCode::Invalid as i32,
-                message: "request body is empty".into(),
-                found_version: 0,
-                supported_version: 0,
-            }),
+    /// Checks that a client means this daemon's replica and workspace. Nothing is switched.
+    fn check_binding(&self, path: &str, workspace: &str) -> Result<(), M1Error> {
+        let path = Path::new(path);
+        let resolved = match (path.parent(), path.file_name()) {
+            (Some(dir), Some(file)) => fs::canonicalize(dir).ok().map(|d| d.join(file)),
+            _ => None,
         };
-        LocalResponse { request_id, body: Some(body) }
+        if workspace == self.client.workspace() && resolved.as_deref() == Some(self.client.path()) {
+            return Ok(());
+        }
+        Err(M1Error::new(
+            ErrorCode::WorkspaceBindingMismatch,
+            format!("this daemon serves workspace {:?} only", self.client.workspace()),
+        ))
+    }
+
+    async fn m1_call(self: Arc<Self>, session: AuthenticatedSession, method: String, params: String) -> ResBody {
+        let done = tokio::task::spawn_blocking(move || {
+            let value = m1_rpc::call(&self.m1, &session, &method, &params)?;
+            Ok::<_, M1Error>(serde_json::to_string(&value)?)
+        })
+        .await;
+        match done {
+            Ok(Ok(result_json)) => ResBody::M1Call(M1CallResponse { result_json }),
+            Ok(Err(e)) => m1_error(&e),
+            Err(e) => m1_error(&M1Error::new(ErrorCode::Internal, e.to_string())),
+        }
+    }
+
+    async fn replica_call(&self, body: ReqBody) -> ResBody {
+        self.handle_body(body).await.unwrap_or_else(map_error)
     }
 
     async fn handle_body(&self, body: ReqBody) -> Result<ResBody, ClientError> {
         match body {
             ReqBody::Ping(_) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 Ok(ResBody::Ping(PingResponse {
                     pid: std::process::id(),
                     workspace: c.workspace().to_owned(),
                     db_path: c.path().display().to_string(),
                     socket_path: self.socket_path.display().to_string(),
+                    workspace_dir: self.m1.workspace_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+                    account_id: self.m1.account_id().to_owned(),
+                    repo_identity: self.m1.repo_identity().unwrap_or_default(),
                 }))
             }
             ReqBody::Open(r) => {
-                let ws = if r.workspace.is_empty() { "w1".to_owned() } else { r.workspace };
-                let path = PathBuf::from(r.path);
-                let new_client = tokio::task::spawn_blocking(move || {
-                    WovraClient::open_with(path, OpenConfig { workspace: ws, ..OpenConfig::default() })
-                })
-                .await
-                .map_err(|e| ClientError::Storage(e.to_string()))??;
-                *self.client.write().await = Arc::new(new_client);
+                if let Err(e) = self.check_binding(&r.path, &r.workspace) {
+                    return Ok(m1_error(&e));
+                }
                 Ok(ResBody::Ok(OkResponse {}))
             }
             ReqBody::Page(r) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let before = r.has_before.then_some(r.before_ord);
                 let limit = if r.limit == 0 { 60 } else { r.limit as usize };
                 let page = tokio::task::spawn_blocking(move || c.page(&r.session, before, limit))
@@ -231,7 +316,7 @@ impl DaemonState {
                 }))
             }
             ReqBody::Bubbles(r) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let list = tokio::task::spawn_blocking(move || c.bubbles(&r.session))
                     .await
                     .map_err(|e| ClientError::Storage(e.to_string()))??;
@@ -240,27 +325,35 @@ impl DaemonState {
                 }))
             }
             ReqBody::Draft(r) => {
-                let c = self.current_client().await;
-                let draft = tokio::task::spawn_blocking(move || c.draft(&r.session))
+                let c = self.current_client();
+                let draft = tokio::task::spawn_blocking(move || c.draft_state(&r.session))
                     .await
                     .map_err(|e| ClientError::Storage(e.to_string()))??;
-                Ok(ResBody::Draft(match draft {
-                    Some(text) => DraftResponse { has_draft: true, text },
-                    None => DraftResponse { has_draft: false, text: String::new() },
+                Ok(ResBody::Draft(DraftResponse {
+                    has_draft: draft.text.is_some(),
+                    text: draft.text.unwrap_or_default(),
+                    version: draft.version,
                 }))
             }
             ReqBody::SaveDraft(r) => {
-                let c = self.current_client().await;
-                tokio::task::spawn_blocking(move || {
-                    c.save_draft(&r.session, r.has_text.then_some(r.text.as_str()))
+                let c = self.current_client();
+                let saved = tokio::task::spawn_blocking(move || {
+                    let text = r.has_text.then_some(r.text.as_str());
+                    c.save_draft_if(&r.session, text, r.expected_version, r.supersede_command_id.as_deref())
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
-                Ok(ResBody::Ok(OkResponse {}))
+                Ok(ResBody::SaveDraft(SaveDraftResponse {
+                    version: saved.draft.version,
+                    applied: saved.applied,
+                    has_draft: saved.draft.text.is_some(),
+                    current_text: saved.draft.text.unwrap_or_default(),
+                    already_queued: saved.already_queued,
+                }))
             }
             ReqBody::Send(r) => {
-                let c = self.current_client().await;
-                let bubble = tokio::task::spawn_blocking(move || {
+                let c = self.current_client();
+                let queued = tokio::task::spawn_blocking(move || {
                     c.send(SendRequest {
                         command_id: r.command_id,
                         session: r.session,
@@ -269,29 +362,33 @@ impl DaemonState {
                         budget_units: r.budget_units,
                         pinned_runner: r.pinned_runner,
                         retry_safe: r.retry_safe,
+                        expected_draft_version: r.expected_draft_version,
+                        supersede_command_id: r.supersede_command_id,
                     })
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
-                Ok(ResBody::Bubble(BubbleResponse { bubble: Some(to_proto_bubble(bubble)) }))
+                Ok(ResBody::Bubble(bubble_response(queued)))
             }
             ReqBody::FollowUp(r) => {
-                let c = self.current_client().await;
-                let bubble = tokio::task::spawn_blocking(move || {
+                let c = self.current_client();
+                let queued = tokio::task::spawn_blocking(move || {
                     c.follow_up(FollowUpRequest {
                         command_id: r.command_id,
                         session: r.session,
                         task: r.task,
                         expected_rev: r.has_expected_rev.then_some(r.expected_rev),
                         text: r.text,
+                        expected_draft_version: r.expected_draft_version,
+                        supersede_command_id: r.supersede_command_id,
                     })
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
-                Ok(ResBody::Bubble(BubbleResponse { bubble: Some(to_proto_bubble(bubble)) }))
+                Ok(ResBody::Bubble(bubble_response(queued)))
             }
             ReqBody::Cancel(r) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let outcome = tokio::task::spawn_blocking(move || {
                     c.cancel(&r.submit_command_id, &r.cancel_command_id)
                 })
@@ -306,14 +403,14 @@ impl DaemonState {
                 }))
             }
             ReqBody::Connected(_) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let frame = tokio::task::spawn_blocking(move || c.connected())
                     .await
                     .map_err(|e| ClientError::Storage(e.to_string()))??;
                 Ok(ResBody::Frame(FrameResponse { frame }))
             }
             ReqBody::Receive(r) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let next = tokio::task::spawn_blocking(move || {
                     if r.has_viewport_first_ord {
                         c.receive_at_viewport(&r.frame, Some(r.viewport_first_ord))
@@ -326,7 +423,7 @@ impl DaemonState {
                 Ok(ResBody::Next(to_proto_next(next)))
             }
             ReqBody::Outgoing(r) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let frames = tokio::task::spawn_blocking(move || {
                     let active = (!r.active_session.is_empty()).then_some(r.active_session.as_str());
                     let tail = if r.tail == 0 { 40 } else { r.tail };
@@ -339,19 +436,19 @@ impl DaemonState {
                 Ok(ResBody::Frames(FramesResponse { frames }))
             }
             ReqBody::SetViewport(r) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 c.set_viewport(&r.session, r.has_first_visible_ord.then_some(r.first_visible_ord));
                 Ok(ResBody::Ok(OkResponse {}))
             }
             ReqBody::Scrub(_) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let clean = tokio::task::spawn_blocking(move || c.scrub())
                     .await
                     .map_err(|e| ClientError::Storage(e.to_string()))??;
                 Ok(ResBody::Scrub(ScrubResponse { clean }))
             }
             ReqBody::Stats(r) => {
-                let c = self.current_client().await;
+                let c = self.current_client();
                 let s = tokio::task::spawn_blocking(move || c.stats(&r.session))
                     .await
                     .map_err(|e| ClientError::Storage(e.to_string()))??;
@@ -370,76 +467,137 @@ impl DaemonState {
                     shm_bytes: s.shm_bytes,
                 }))
             }
-            ReqBody::M1Call(r) => {
-                let res_json = m1_rpc::handle_m1_call(
-                    Arc::clone(&self.m1),
-                    self.workspace_dir.clone(),
-                    r.method,
-                    r.params_json,
-                )
-                .await
-                .map_err(ClientError::Invalid)?;
-                Ok(ResBody::M1Call(M1CallResponse { result_json: res_json }))
-            }
+            // Routed by `serve_connection` before it gets here.
+            ReqBody::M1Call(_) => Err(ClientError::Invalid("unexpected m1 call".into())),
         }
     }
 }
 
-/// Binds an owner-only Unix domain socket (`0o700` parent directory, `0o600` socket file).
-pub fn bind_owner_only(socket_path: &Path) -> io::Result<UnixListener> {
-    if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
-    if socket_path.exists() {
-        fs::remove_file(socket_path)?;
-    }
-    let listener = UnixListener::bind(socket_path)?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+fn m1_error(e: &M1Error) -> ResBody {
+    let code = match e.code() {
+        ErrorCode::Storage | ErrorCode::Io | ErrorCode::Internal | ErrorCode::AuditWriteFailed => {
+            LocalErrorCode::Storage
+        }
+        _ => LocalErrorCode::Invalid,
+    };
+    error_body(code, e.to_string())
 }
 
-/// Verifies peer UID via OS socket credentials (`LOCAL_PEERCRED` / `SO_PEERCRED`).
-pub fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), IpcError> {
-    let cred = stream.peer_cred()?;
-    let peer_uid = cred.uid();
-    if peer_uid != expected_uid {
-        return Err(IpcError::UnauthorizedPeer { peer: peer_uid, expected: expected_uid });
-    }
-    Ok(())
+fn error_body(code: LocalErrorCode, message: String) -> ResBody {
+    ResBody::Error(ErrorResponse { code: code as i32, message, found_version: 0, supported_version: 0 })
 }
 
-/// Serves one authenticated local IPC connection until the client disconnects.
-pub async fn serve_connection(mut stream: UnixStream, state: Arc<DaemonState>) -> Result<(), IpcError> {
-    verify_peer_uid(&stream, state.expected_uid())?;
-    while let Some(req) = read_frame::<_, LocalRequest>(&mut stream).await? {
-        let resp = state.dispatch(req).await;
-        write_frame(&mut stream, &resp).await?;
+/// Sends one reply. A reply that is too large becomes an error for that request only.
+async fn send_reply<W: AsyncWrite + Unpin>(writer: &mut W, reply: LocalResponse) -> Result<(), IpcError> {
+    match write_frame(writer, &reply).await {
+        Err(IpcError::FrameTooLarge { len, max }) => {
+            let body = error_body(
+                LocalErrorCode::Invalid,
+                format!("ERR_RESPONSE_TOO_LARGE: the reply has {len} bytes, the limit is {max}"),
+            );
+            write_frame(writer, &LocalResponse { request_id: reply.request_id, body: Some(body) }).await
+        }
+        other => other,
     }
-    Ok(())
 }
 
-/// Accepts connections indefinitely until `shutdown` resolves.
-pub async fn serve_listener(
-    listener: UnixListener,
-    state: Arc<DaemonState>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
-) -> io::Result<()> {
+/// Serves one authenticated connection until the client disconnects.
+///
+/// Replies carry the request ID and may overtake each other. Replica requests keep their
+/// order, and so do quick `m1.*` calls; slow ones run beside both. A merge that takes minutes
+/// therefore never holds up a draft being saved.
+pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonState>) -> Result<(), IpcError> {
+    let LocalConnection { mut reader, mut writer, user } = connection;
+    let session = AuthenticatedSession::User(user);
+    let (replies, mut outbox) = mpsc::channel::<LocalResponse>(QUEUE);
+    let writing = tokio::spawn(async move {
+        while let Some(reply) = outbox.recv().await {
+            send_reply(&mut writer, reply).await?;
+        }
+        Ok::<_, IpcError>(())
+    });
+    let (quick, mut quick_queue) = mpsc::channel::<(u64, String, String)>(QUEUE);
+    {
+        let (state, session, replies) = (Arc::clone(&state), session.clone(), replies.clone());
+        tokio::spawn(async move {
+            while let Some((request_id, method, params)) = quick_queue.recv().await {
+                let body = Arc::clone(&state).m1_call(session.clone(), method, params).await;
+                // The client left; what the call changed is stored regardless.
+                let _ = replies.send(LocalResponse { request_id, body: Some(body) }).await;
+            }
+        });
+    }
+
+    let read = loop {
+        let LocalRequest { request_id, body } = match read_frame::<_, LocalRequest>(&mut reader).await {
+            Ok(Some(req)) => req,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        };
+        let body = match body {
+            Some(ReqBody::M1Call(call)) if m1_rpc::is_slow(&call.method) => {
+                match Arc::clone(&state.slow_calls).try_acquire_owned() {
+                    Ok(permit) => {
+                        let (state, session, replies) = (Arc::clone(&state), session.clone(), replies.clone());
+                        tokio::spawn(async move {
+                            let body = state.m1_call(session, call.method, call.params_json).await;
+                            drop(permit);
+                            let _ = replies.send(LocalResponse { request_id, body: Some(body) }).await;
+                        });
+                        continue;
+                    }
+                    Err(_) => error_body(LocalErrorCode::Invalid, "ERR_BUSY: too many tasks are being processed".into()),
+                }
+            }
+            Some(ReqBody::M1Call(call)) => {
+                if quick.send((request_id, call.method, call.params_json)).await.is_err() {
+                    break Ok(());
+                }
+                continue;
+            }
+            Some(body) => state.replica_call(body).await,
+            None => error_body(LocalErrorCode::Invalid, "request body is empty".into()),
+        };
+        if replies.send(LocalResponse { request_id, body: Some(body) }).await.is_err() {
+            break Ok(());
+        }
+    };
+    // Finish outstanding replies: the client may have closed only its sending side.
+    drop((quick, replies));
+    read.and(writing.await.unwrap_or(Ok(())))
+}
+
+/// Accepts clients until `shutdown` resolves, then removes the socket.
+pub async fn serve_listener(listener: LocalListener, state: Arc<DaemonState>, mut shutdown: oneshot::Receiver<()>) {
     loop {
         tokio::select! {
-            _ = &mut shutdown => break,
-            res = listener.accept() => {
-                let (stream, _) = res?;
-                let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if let Err(err) = serve_connection(stream, st).await {
-                        eprintln!("wovrad client error: {err}");
-                    }
-                });
-            }
+            _ = &mut shutdown => return,
+            accepted = listener.accept() => match accepted {
+                Ok(connection) => {
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        if let Err(err) = serve_connection(connection, state).await {
+                            eprintln!("wovrad: client error: {err}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    // A rejected peer or a temporary shortage must not end the daemon.
+                    eprintln!("wovrad: connection refused: {e}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
         }
     }
-    Ok(())
+}
+
+fn bubble_response(q: Queued) -> BubbleResponse {
+    BubbleResponse {
+        bubble: Some(to_proto_bubble(q.bubble)),
+        draft_version: q.draft.version,
+        draft_cleared: q.draft.text.is_none(),
+        already_queued: q.already_queued,
+    }
 }
 
 fn to_proto_bubble(b: CPendingBubble) -> PendingBubble {
@@ -528,7 +686,10 @@ fn map_error(err: ClientError) -> ResBody {
         ClientError::Locked => (LocalErrorCode::Locked, 0, 0),
         ClientError::OnlineOnly => (LocalErrorCode::OnlineOnly, 0, 0),
         ClientError::IdReused => (LocalErrorCode::IdReused, 0, 0),
-        ClientError::Invalid(_) => (LocalErrorCode::Invalid, 0, 0),
+        ClientError::Invalid(_)
+        | ClientError::OwnershipMismatch(_)
+        | ClientError::Unclaimed(_)
+        | ClientError::Superseded => (LocalErrorCode::Invalid, 0, 0),
         ClientError::Storage(_) => (LocalErrorCode::Storage, 0, 0),
         ClientError::Closed => (LocalErrorCode::Closed, 0, 0),
     };

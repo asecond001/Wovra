@@ -5,20 +5,38 @@ import { spawn } from "node:child_process";
 import protobuf from "protobufjs";
 import type {
   BlockAuthor,
-  BlockChange,
   BlockView,
   BubbleState,
   CancelOutcome,
+  DraftSaved,
   FollowUpInput,
-  NextResult,
   PageView,
   PendingBubble,
   PingInfo,
   ReplicaStats,
   SendInput,
+  StoredDraft,
 } from "../shared/types";
 
 const MAX_LOCAL_FRAME = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT_MS = 5_000;
+const DEFAULT_TIMEOUT_MS = 10_000;
+
+/** Transport-level failure with a stable code the UI and E2E can match on. */
+export class LocalIpcError extends Error {
+  constructor(
+    readonly code:
+      | "ERR_IPC_CLOSED"
+      | "ERR_IPC_TIMEOUT"
+      | "ERR_IPC_FRAME"
+      | "ERR_DAEMON_MISMATCH"
+      | "ERR_DAEMON_UNAVAILABLE",
+    message: string
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "LocalIpcError";
+  }
+}
 
 function encodeVarint(n: number): Buffer {
   const bytes: number[] = [];
@@ -87,40 +105,6 @@ function mapCancelOutcome(v: number): CancelOutcome {
   return "notFound";
 }
 
-function mapChangeKind(v: number): BlockChange["kind"] {
-  switch (v) {
-    case 1:
-      return "inserted";
-    case 2:
-      return "updated";
-    case 3:
-      return "deleted";
-    case 4:
-      return "evicted";
-    default:
-      return "updated";
-  }
-}
-
-function mapNextKind(v: number): NextResult["kind"] {
-  switch (v) {
-    case 2:
-      return "changed";
-    case 3:
-      return "behind";
-    case 4:
-      return "intent";
-    case 5:
-      return "locked";
-    case 6:
-      return "deviceRevoked";
-    case 7:
-      return "outdatedHome";
-    default:
-      return "idle";
-  }
-}
-
 function mapBubble(raw: Record<string, unknown>): PendingBubble {
   return {
     commandId: String(raw.commandId ?? ""),
@@ -138,117 +122,238 @@ function mapBubble(raw: Record<string, unknown>): PendingBubble {
   };
 }
 
+function mapPing(resp: Record<string, unknown>): PingInfo {
+  const p = resp.ping as Record<string, unknown>;
+  return {
+    pid: toNum(p.pid),
+    workspace: String(p.workspace ?? ""),
+    dbPath: String(p.dbPath ?? ""),
+    socketPath: String(p.socketPath ?? ""),
+  };
+}
+
+function m1Request(method: string, params: Record<string, unknown>): Record<string, unknown> {
+  return { m1Call: { method, paramsJson: JSON.stringify(params) } };
+}
+
+function m1Result(resp: Record<string, unknown>): unknown {
+  return JSON.parse(String((resp.m1Call as Record<string, unknown>).resultJson ?? "null"));
+}
+
 interface PendingCall {
   resolve: (resp: Record<string, unknown>) => void;
   reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
 }
+
+/**
+ * Everything belonging to one socket lives here, so a late `close`/`error`/`data`
+ * from an old socket can only ever touch its own buffer and its own requests.
+ */
+interface Connection {
+  readonly gen: number;
+  readonly socket: net.Socket;
+  recvBuf: Buffer;
+  readonly inflight: Map<number, PendingCall>;
+  closed: boolean;
+}
+
+/** Issues one raw request on the connection being verified. */
+export type HandshakeCall = (
+  payload: Record<string, unknown>
+) => Promise<Record<string, unknown>>;
 
 /**
  * Unix domain socket client speaking varint length-prefixed `wovra.local.v1`
  * protobuf frames to `wovrad`. Lives exclusively in the Electron main process.
+ *
+ * `verifyPeer` runs on every new connection before any caller can use it: a daemon
+ * that was replaced between two connects is checked again, not trusted from memory.
  */
 export class LocalIpcClient {
-  private readonly socketPath: string;
-  private readonly protoPath: string;
   private root: protobuf.Root | null = null;
   private LocalRequest!: protobuf.Type;
   private LocalResponse!: protobuf.Type;
-  private socket: net.Socket | null = null;
-  private recvBuf: Buffer = Buffer.alloc(0);
+  private current: Connection | null = null;
+  private connecting: Promise<Connection> | null = null;
+  private connectionGen = 0;
   private nextId = 1;
-  private readonly inflight = new Map<number, PendingCall>();
 
-  constructor(socketPath: string, protoPath: string) {
-    this.socketPath = socketPath;
-    this.protoPath = protoPath;
-  }
+  constructor(
+    private readonly socketPath: string,
+    private readonly protoPath: string,
+    private readonly verifyPeer?: (call: HandshakeCall) => Promise<void>
+  ) {}
 
   private async ensureProto(): Promise<void> {
     if (this.root) return;
-    this.root = await protobuf.load(this.protoPath);
-    this.LocalRequest = this.root.lookupType("wovra.local.v1.LocalRequest");
-    this.LocalResponse = this.root.lookupType("wovra.local.v1.LocalResponse");
+    const root = await protobuf.load(this.protoPath);
+    this.LocalRequest = root.lookupType("wovra.local.v1.LocalRequest");
+    this.LocalResponse = root.lookupType("wovra.local.v1.LocalResponse");
+    this.root = root;
   }
 
   async connect(): Promise<void> {
+    await this.acquire();
+  }
+
+  /** Concurrent callers share one in-flight handshake. */
+  private acquire(): Promise<Connection> {
+    if (this.current && !this.current.closed) return Promise.resolve(this.current);
+    if (this.connecting) return this.connecting;
+    const attempt = this.openConnection(++this.connectionGen).finally(() => {
+      if (this.connecting === attempt) this.connecting = null;
+    });
+    this.connecting = attempt;
+    return attempt;
+  }
+
+  private async openConnection(gen: number): Promise<Connection> {
     await this.ensureProto();
-    if (this.socket && !this.socket.destroyed) return;
-    await new Promise<void>((resolve, reject) => {
+    const socket = await new Promise<net.Socket>((resolve, reject) => {
       const sock = net.createConnection(this.socketPath);
+      const timer = setTimeout(() => {
+        sock.destroy();
+        reject(new LocalIpcError("ERR_IPC_TIMEOUT", `connect to ${this.socketPath} timed out`));
+      }, CONNECT_TIMEOUT_MS);
       const onError = (err: Error) => {
+        clearTimeout(timer);
         sock.destroy();
         reject(err);
       };
       sock.once("error", onError);
       sock.once("connect", () => {
+        clearTimeout(timer);
         sock.off("error", onError);
-        this.socket = sock;
-        sock.on("data", (chunk: Buffer) => this.onData(chunk));
-        sock.on("error", (err) => this.failAll(err));
-        sock.on("close", () => {
-          this.socket = null;
-          this.failAll(new Error("wovrad socket closed"));
-        });
-        resolve();
+        resolve(sock);
       });
     });
+
+    const conn: Connection = {
+      gen,
+      socket,
+      recvBuf: Buffer.alloc(0),
+      inflight: new Map(),
+      closed: false,
+    };
+    socket.on("data", (chunk: Buffer) => this.onData(conn, chunk));
+    socket.on("error", (err) =>
+      this.teardown(conn, new LocalIpcError("ERR_IPC_CLOSED", err.message))
+    );
+    socket.on("close", () =>
+      this.teardown(conn, new LocalIpcError("ERR_IPC_CLOSED", "wovrad socket closed"))
+    );
+
+    try {
+      await this.verifyPeer?.((payload) => this.request(conn, payload, DEFAULT_TIMEOUT_MS));
+      if (gen !== this.connectionGen || conn.closed) {
+        throw new LocalIpcError("ERR_IPC_CLOSED", "connection superseded during handshake");
+      }
+    } catch (err) {
+      this.teardown(conn, new LocalIpcError("ERR_IPC_CLOSED", "handshake failed"));
+      throw err;
+    }
+    this.current = conn;
+    return conn;
   }
 
   close(): void {
-    if (this.socket) {
-      this.socket.destroy();
-      this.socket = null;
+    this.connectionGen++; // an attempt still handshaking must not install itself
+    if (this.current) {
+      this.teardown(this.current, new LocalIpcError("ERR_IPC_CLOSED", "client closed"));
     }
-    this.failAll(new Error("LocalIpcClient closed"));
   }
 
-  private failAll(err: Error): void {
-    for (const [, p] of this.inflight) {
+  /** Ends one connection generation: drops its half frame and rejects only its requests. */
+  private teardown(conn: Connection, err: Error): void {
+    if (conn.closed) return;
+    conn.closed = true;
+    conn.recvBuf = Buffer.alloc(0);
+    conn.socket.destroy();
+    if (this.current === conn) this.current = null;
+    const pending = [...conn.inflight.values()];
+    conn.inflight.clear();
+    for (const p of pending) {
+      clearTimeout(p.timer);
       p.reject(err);
     }
-    this.inflight.clear();
   }
 
-  private onData(chunk: Buffer): void {
-    this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
-    while (this.recvBuf.length > 0) {
-      const header = tryDecodeVarint(this.recvBuf);
-      if (!header) return;
-      if (header.value > MAX_LOCAL_FRAME) {
-        this.failAll(new Error(`Frame ${header.value} exceeds MAX_LOCAL_FRAME`));
-        this.socket?.destroy();
-        return;
-      }
-      const total = header.used + header.value;
-      if (this.recvBuf.length < total) return;
-      const payload = this.recvBuf.subarray(header.used, total);
-      this.recvBuf = this.recvBuf.subarray(total);
-      const decoded = this.LocalResponse.decode(payload);
-      const obj = this.LocalResponse.toObject(decoded, {
-        longs: Number,
-        enums: Number,
-        bytes: Uint8Array,
-        defaults: true,
-        oneofs: true,
-      }) as Record<string, unknown>;
-      const reqId = toNum(obj.requestId);
-      const pending = this.inflight.get(reqId);
-      if (pending) {
-        this.inflight.delete(reqId);
+  private onData(conn: Connection, chunk: Buffer): void {
+    if (conn.closed) return;
+    conn.recvBuf = conn.recvBuf.length === 0 ? chunk : Buffer.concat([conn.recvBuf, chunk]);
+    try {
+      while (conn.recvBuf.length > 0) {
+        const header = tryDecodeVarint(conn.recvBuf);
+        if (!header) return;
+        if (header.value > MAX_LOCAL_FRAME) {
+          throw new Error(`frame of ${header.value} bytes exceeds the 4 MiB limit`);
+        }
+        const total = header.used + header.value;
+        if (conn.recvBuf.length < total) return;
+        const payload = conn.recvBuf.subarray(header.used, total);
+        conn.recvBuf = conn.recvBuf.subarray(total);
+        const obj = this.LocalResponse.toObject(this.LocalResponse.decode(payload), {
+          longs: Number,
+          enums: Number,
+          bytes: Uint8Array,
+          defaults: true,
+          oneofs: true,
+        }) as Record<string, unknown>;
+        const reqId = toNum(obj.requestId);
+        const pending = conn.inflight.get(reqId);
+        if (!pending) continue;
+        conn.inflight.delete(reqId);
+        clearTimeout(pending.timer);
         pending.resolve(obj);
       }
+    } catch (err) {
+      this.teardown(conn, new LocalIpcError("ERR_IPC_FRAME", String((err as Error).message)));
     }
   }
 
-  private async call(payloadObj: Record<string, unknown>): Promise<Record<string, unknown>> {
-    await this.connect();
-    const requestId = this.nextId++;
-    const msg = this.LocalRequest.create({ requestId, ...payloadObj });
-    const encoded = Buffer.from(this.LocalRequest.encode(msg).finish());
-    const frame = Buffer.concat([encodeVarint(encoded.length), encoded]);
+  private async call(
+    payload: Record<string, unknown>,
+    timeoutMs = DEFAULT_TIMEOUT_MS
+  ): Promise<Record<string, unknown>> {
+    return this.request(await this.acquire(), payload, timeoutMs);
+  }
 
-    return await new Promise<Record<string, unknown>>((resolve, reject) => {
-      this.inflight.set(requestId, {
+  private request(
+    conn: Connection,
+    payload: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<Record<string, unknown>> {
+    const requestId = this.nextId++;
+    const encoded = Buffer.from(
+      this.LocalRequest.encode(this.LocalRequest.create({ requestId, ...payload })).finish()
+    );
+    if (encoded.length > MAX_LOCAL_FRAME) {
+      return Promise.reject(new LocalIpcError("ERR_IPC_FRAME", "request exceeds the 4 MiB limit"));
+    }
+    if (conn.closed) {
+      return Promise.reject(new LocalIpcError("ERR_IPC_CLOSED", "wovrad socket closed"));
+    }
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      // wovrad answers replica requests of one connection in order, so an overdue one may
+      // be holding up everything behind it. Drop the generation; the next call reconnects.
+      const timer = setTimeout(() => {
+        conn.inflight.delete(requestId);
+        const what = Object.keys(payload)[0];
+        reject(
+          new LocalIpcError(
+            "ERR_IPC_TIMEOUT",
+            `${what} got no reply in ${timeoutMs} ms; its outcome is unknown, refresh before retrying`
+          )
+        );
+        this.teardown(
+          conn,
+          new LocalIpcError("ERR_IPC_CLOSED", `connection reset after ${what} timed out`)
+        );
+      }, timeoutMs);
+      conn.inflight.set(requestId, {
+        timer,
+        reject,
         resolve: (resp) => {
           if (resp.body === "error") {
             const e = resp.error as Record<string, unknown>;
@@ -257,26 +362,15 @@ export class LocalIpcClient {
           }
           resolve(resp);
         },
-        reject,
       });
-      this.socket!.write(frame, (err) => {
-        if (err) {
-          this.inflight.delete(requestId);
-          reject(err);
-        }
+      conn.socket.write(Buffer.concat([encodeVarint(encoded.length), encoded]), (err) => {
+        if (err) this.teardown(conn, new LocalIpcError("ERR_IPC_CLOSED", err.message));
       });
     });
   }
 
   async ping(): Promise<PingInfo> {
-    const resp = await this.call({ ping: {} });
-    const p = resp.ping as Record<string, unknown>;
-    return {
-      pid: toNum(p.pid),
-      workspace: String(p.workspace ?? ""),
-      dbPath: String(p.dbPath ?? ""),
-      socketPath: String(p.socketPath ?? ""),
-    };
+    return mapPing(await this.call({ ping: {} }));
   }
 
   async page(session: string, beforeOrd: number | null, limit: number): Promise<PageView> {
@@ -316,20 +410,35 @@ export class LocalIpcClient {
     return list.map(mapBubble);
   }
 
-  async draft(session: string): Promise<string | null> {
+  async draft(session: string): Promise<StoredDraft> {
     const resp = await this.call({ draft: { session } });
     const d = resp.draft as Record<string, unknown>;
-    return d.hasDraft ? String(d.text ?? "") : null;
+    return { text: d.hasDraft ? String(d.text ?? "") : null, version: toNum(d.version) };
   }
 
-  async saveDraft(session: string, text: string | null): Promise<void> {
-    await this.call({
+  /** Stores or clears the draft only while the stored one is still at `expectedVersion`. */
+  async saveDraft(
+    session: string,
+    text: string | null,
+    expectedVersion: number,
+    supersede: string | null
+  ): Promise<DraftSaved> {
+    const resp = await this.call({
       saveDraft: {
         session,
         hasText: text !== null && text.length > 0,
         text: text ?? "",
+        expectedVersion,
+        ...(supersede === null ? {} : { supersedeCommandId: supersede }),
       },
     });
+    const d = resp.saveDraft as Record<string, unknown>;
+    return {
+      applied: d.applied === true,
+      alreadyQueued: d.alreadyQueued === true,
+      text: d.hasDraft ? String(d.currentText ?? "") : null,
+      version: toNum(d.version),
+    };
   }
 
   async send(input: SendInput): Promise<PendingBubble> {
@@ -342,6 +451,7 @@ export class LocalIpcClient {
         budgetUnits: input.budgetUnits ?? 10,
         pinnedRunner: input.pinnedRunner ?? "",
         retrySafe: input.retrySafe ?? true,
+        expectedDraftVersion: input.expectedDraftVersion,
       },
     });
     const b = (resp.bubble as Record<string, unknown>).bubble as Record<string, unknown>;
@@ -358,6 +468,7 @@ export class LocalIpcClient {
         hasExpectedRev: hasRev,
         expectedRev: hasRev ? input.expectedRev : 0,
         text: input.text,
+        expectedDraftVersion: input.expectedDraftVersion,
       },
     });
     const b = (resp.bubble as Record<string, unknown>).bubble as Record<string, unknown>;
@@ -368,67 +479,6 @@ export class LocalIpcClient {
     const resp = await this.call({ cancel: { submitCommandId, cancelCommandId } });
     const c = resp.cancel as Record<string, unknown>;
     return mapCancelOutcome(toNum(c.outcome));
-  }
-
-  async connected(): Promise<Uint8Array> {
-    const resp = await this.call({ connected: {} });
-    const f = resp.frame as Record<string, unknown>;
-    return new Uint8Array((f.frame as Uint8Array) ?? []);
-  }
-
-  async receive(frame: Uint8Array, viewportFirstOrd?: number | null): Promise<NextResult> {
-    const hasVp = viewportFirstOrd !== undefined && viewportFirstOrd !== null;
-    const resp = await this.call({
-      receive: {
-        frame,
-        hasViewportFirstOrd: hasVp,
-        viewportFirstOrd: hasVp ? viewportFirstOrd : 0,
-      },
-    });
-    const n = resp.next as Record<string, unknown>;
-    const rawChanges = (n.changes as Record<string, unknown>[]) ?? [];
-    return {
-      kind: mapNextKind(toNum(n.kind)),
-      feed: String(n.feed ?? ""),
-      session: String(n.session ?? ""),
-      fullReload: Boolean(n.fullReload),
-      itemsChanged: Boolean(n.itemsChanged),
-      changes: rawChanges.map((c) => ({
-        blockId: String(c.blockId ?? ""),
-        ord: toNum(c.ord),
-        rev: toNum(c.rev),
-        kind: mapChangeKind(toNum(c.kind)),
-        insertIndex: toNum(c.insertIndex),
-        beforeViewport: Boolean(c.beforeViewport),
-      })),
-      anyBeforeViewport: Boolean(n.anyBeforeViewport),
-      commandId: String(n.commandId ?? ""),
-    };
-  }
-
-  async outgoing(activeSession: string | null, feeds: string[]): Promise<Uint8Array[]> {
-    const resp = await this.call({
-      outgoing: {
-        activeSession: activeSession ?? "",
-        feeds,
-        tail: 40,
-        pageSize: 200,
-        maxCommands: 64,
-      },
-    });
-    const f = resp.frames as Record<string, unknown>;
-    const list = (f.frames as Uint8Array[]) ?? [];
-    return list.map((b) => new Uint8Array(b));
-  }
-
-  async setViewport(session: string, firstVisibleOrd: number | null): Promise<void> {
-    await this.call({
-      setViewport: {
-        session,
-        hasFirstVisibleOrd: firstVisibleOrd !== null,
-        firstVisibleOrd: firstVisibleOrd ?? 0,
-      },
-    });
   }
 
   async scrub(): Promise<boolean> {
@@ -456,60 +506,224 @@ export class LocalIpcClient {
     };
   }
 
-  async m1Call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    const resp = await this.call({
-      m1Call: {
-        method,
-        paramsJson: JSON.stringify(params),
-      },
-    });
-    const m = resp.m1Call as Record<string, unknown>;
-    return JSON.parse(String(m.resultJson ?? "{}")) as T;
+  /** Returns the decoded JSON untyped; `contract.ts` turns it into typed values. */
+  async m1Call(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = DEFAULT_TIMEOUT_MS
+  ): Promise<unknown> {
+    return m1Result(await this.call(m1Request(method, params), timeoutMs));
   }
 }
 
 export interface DaemonLaunchOptions {
   socketPath: string;
   dbPath: string;
+  account: string;
   workspace: string;
+  workspaceDir: string;
   daemonBinary: string;
+  /** Null: next to the replica. */
+  stateDir: string | null;
   protoPath: string;
+}
+
+/** Identity the daemon proved during the handshake. */
+export interface DaemonIdentity {
+  pid: number;
+  accountId: string;
+  workspaceId: string;
+  workspaceDir: string;
+  dbPath: string;
+  localDeviceId: string;
+  /** Repository the workspace is bound to; empty if its directory is not one. */
+  repoIdentity: string;
+}
+
+/**
+ * Separate connections keep a long integration or terminal command, or the timeout that
+ * ends one, from affecting draft saves and polling.
+ */
+export interface DaemonSession {
+  /** Replica reads, drafts, outbox. */
+  data: LocalIpcClient;
+  /** Short M1 reads and writes. */
+  m1: LocalIpcClient;
+  /** Integration and terminal commands, which may run for minutes. */
+  exec: LocalIpcClient;
+  identity(): DaemonIdentity;
+  close(): void;
+}
+
+function canonical(p: string): string {
+  const abs = path.resolve(p);
+  try {
+    return fs.realpathSync.native(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** Exported so the E2E run can check it against forged replies. */
+export async function verifyDaemon(
+  opts: DaemonLaunchOptions,
+  call: HandshakeCall,
+  /** What an earlier connection of the same session proved. */
+  known: DaemonIdentity | null = null
+): Promise<DaemonIdentity> {
+  const pong = await call({ ping: {} });
+  const ping = mapPing(pong);
+  const ov = (m1Result(await call(m1Request("m1.overview", {}))) ?? {}) as Record<string, unknown>;
+
+  const problems: string[] = [];
+  const same = (label: string, got: unknown, want: string, isPath: boolean) => {
+    if (typeof got !== "string" || got === "") {
+      problems.push(`${label} 缺失`);
+    } else if ((isPath ? canonical(got) : got) !== (isPath ? canonical(want) : want)) {
+      problems.push(`${label}: 守护进程为 ${got}，本窗口需要 ${want}`);
+    }
+  };
+  same("account", (pong.ping as Record<string, unknown>).accountId, opts.account, false);
+  same("account_id", ov.account_id, opts.account, false);
+  same("workspace", ping.workspace, opts.workspace, false);
+  same("db_path", ping.dbPath, opts.dbPath, true);
+  same("workspace_id", ov.workspace_id, opts.workspace, false);
+  same("m1.db_path", ov.db_path, opts.dbPath, true);
+  same("workspace_dir", ov.workspace_dir, opts.workspaceDir, true);
+  // Empty means the directory is no Git repository; both replies must agree on that as well.
+  const pingRepo = (pong.ping as Record<string, unknown>).repoIdentity;
+  const repoIdentity = ov.repo_identity === null ? "" : ov.repo_identity;
+  if (typeof pingRepo !== "string" || typeof repoIdentity !== "string") {
+    problems.push("repo_identity 缺失");
+  } else if (pingRepo !== repoIdentity) {
+    problems.push(`repo_identity: ping 为 ${pingRepo || "空"}，overview 为 ${repoIdentity || "空"}`);
+  } else if (known && known.repoIdentity !== repoIdentity) {
+    problems.push(
+      `repo_identity: 本窗口已连接的仓库为 ${known.repoIdentity || "空"}，现在变为 ${repoIdentity || "空"}`
+    );
+  }
+  // Came together with conditional draft saves. An earlier wovrad would silently ignore the
+  // condition and overwrite what another window stored.
+  if (typeof ov.memory_revision !== "number") {
+    problems.push("守护进程版本过旧，缺少 memory_revision；请退出它并使用新版本");
+  }
+  if (typeof ov.local_device_id !== "string" || !ov.local_device_id) {
+    problems.push("local_device_id 缺失");
+  }
+  if (problems.length > 0) {
+    throw new LocalIpcError(
+      "ERR_DAEMON_MISMATCH",
+      `${opts.socketPath} 上的 wovrad 不属于当前账户或工作区（${problems.join("；")}）`
+    );
+  }
+  return {
+    pid: ping.pid,
+    accountId: opts.account,
+    workspaceId: String(ov.workspace_id),
+    workspaceDir: String(ov.workspace_dir),
+    dbPath: ping.dbPath,
+    localDeviceId: String(ov.local_device_id),
+    repoIdentity: String(repoIdentity),
+  };
+}
+
+function nobodyListening(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  return code === "ENOENT" || code === "ECONNREFUSED";
 }
 
 /**
  * Connects to an existing `wovrad`, or launches it detached so it continues
  * running after the Electron UI window closes.
+ *
+ * A new daemon is started only when nothing is listening. A daemon that answers but
+ * belongs to another workspace, or is slow, is reported and never displaced.
  */
-export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<LocalIpcClient> {
-  const client = new LocalIpcClient(opts.socketPath, opts.protoPath);
-  try {
-    await client.ping();
-    return client;
-  } catch {
-    // Not running yet: spawn detached so closing Electron never terminates wovrad.
-    if (!fs.existsSync(opts.daemonBinary)) {
-      throw new Error(`wovrad binary not found at ${opts.daemonBinary}`);
-    }
-    const dir = path.dirname(opts.socketPath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const child = spawn(
-      opts.daemonBinary,
-      ["--socket", opts.socketPath, "--db", opts.dbPath, "--workspace", opts.workspace],
-      { detached: true, stdio: "ignore" }
-    );
-    child.unref();
+export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<DaemonSession> {
+  let identity: DaemonIdentity | null = null;
+  const lane = () =>
+    new LocalIpcClient(opts.socketPath, opts.protoPath, async (call) => {
+      identity = await verifyDaemon(opts, call, identity);
+    });
+  const session: DaemonSession = {
+    data: lane(),
+    m1: lane(),
+    exec: lane(),
+    identity: () => {
+      if (!identity) throw new LocalIpcError("ERR_DAEMON_UNAVAILABLE", "handshake not completed");
+      return identity;
+    },
+    close: () => {
+      session.data.close();
+      session.m1.close();
+      session.exec.close();
+    },
+  };
 
-    const deadline = Date.now() + 8000;
-    let lastErr: unknown;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 80));
-      try {
-        await client.ping();
-        return client;
-      } catch (e) {
-        lastErr = e;
-      }
-    }
-    throw new Error(`Timed out waiting for wovrad on ${opts.socketPath}: ${String(lastErr)}`);
+  try {
+    await session.data.connect();
+    return session;
+  } catch (err) {
+    if (!nobodyListening(err)) throw err;
   }
+
+  if (!fs.existsSync(opts.daemonBinary)) {
+    throw new LocalIpcError("ERR_DAEMON_UNAVAILABLE", `wovrad not found at ${opts.daemonBinary}`);
+  }
+  fs.mkdirSync(path.dirname(opts.socketPath), { recursive: true, mode: 0o700 });
+  if (!fs.statSync(opts.workspaceDir, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new LocalIpcError(
+      "ERR_DAEMON_UNAVAILABLE",
+      `workspace directory does not exist: ${opts.workspaceDir}`
+    );
+  }
+  // A file rather than a pipe: wovrad outlives this app and must be able to keep writing.
+  const logPath = `${opts.socketPath}.log`;
+  const log = fs.openSync(logPath, "w", 0o600);
+  const child = spawn(
+    opts.daemonBinary,
+    [
+      ...["--socket", opts.socketPath, "--db", opts.dbPath],
+      ...["--workspace", opts.workspace, "--account", opts.account],
+      ...(opts.stateDir === null ? [] : ["--state-dir", opts.stateDir]),
+    ],
+    {
+      detached: true,
+      stdio: ["ignore", "ignore", log],
+      cwd: opts.workspaceDir,
+      env: { ...process.env, WOVRA_WORKSPACE_DIR: opts.workspaceDir },
+    }
+  );
+  fs.closeSync(log);
+  let failure: string | null = null;
+  child.once("error", (e) => {
+    failure = String(e);
+  });
+  // It refuses to start for reasons only the user can settle, such as a changed workspace.
+  child.once("exit", (code) => {
+    failure = `exited with ${code}`;
+    try {
+      failure = fs.readFileSync(logPath, "utf8").trim().slice(-2_000) || failure;
+    } catch {
+      // The log only adds detail.
+    }
+  });
+  child.unref();
+
+  const deadline = Date.now() + 8000;
+  let lastErr: unknown;
+  while (Date.now() < deadline && failure === null) {
+    await new Promise((r) => setTimeout(r, 80));
+    try {
+      await session.data.connect();
+      return session;
+    } catch (e) {
+      if (!nobodyListening(e)) throw e;
+      lastErr = e;
+    }
+  }
+  throw new LocalIpcError(
+    "ERR_DAEMON_UNAVAILABLE",
+    `wovrad did not come up on ${opts.socketPath}: ${failure ?? String(lastErr)}`
+  );
 }

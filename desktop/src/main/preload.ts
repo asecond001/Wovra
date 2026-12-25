@@ -1,74 +1,72 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type {
-  FollowUpInput,
-  LayoutConfig,
-  MemoryScope,
-  PluginManifest,
-  SendInput,
-  WovraBridge,
-} from "../shared/types";
+import type { WovraBridge } from "../shared/types";
 
-// Strict preload: exposes ONLY the fixed wovra-client + M1 workbench methods.
-// Renderer runs with sandbox=true, contextIsolation=true, nodeIntegration=false.
-const api: WovraBridge = Object.freeze({
+// Strict preload: exposes only the fixed workbench methods below. Raw sync frames and
+// plugin installation are deliberately not reachable from the page.
+// Runs with sandbox=true, contextIsolation=true, nodeIntegration=false.
+
+let flushDraft: (() => Promise<void>) | null = null;
+
+ipcRenderer.on("wovra:flushRequest", async (_event, token: string) => {
+  let ok = true;
+  try {
+    await flushDraft?.();
+  } catch {
+    ok = false;
+  }
+  await ipcRenderer.invoke("wovra:flushDone", token, ok);
+});
+
+const api: WovraBridge = Object.freeze<WovraBridge>({
   ping: () => ipcRenderer.invoke("wovra:ping"),
-  page: (session: string, beforeOrd: number | null, limit: number) =>
-    ipcRenderer.invoke("wovra:page", session, beforeOrd, limit),
-  bubbles: (session: string) => ipcRenderer.invoke("wovra:bubbles", session),
-  draft: (session: string) => ipcRenderer.invoke("wovra:draft", session),
-  saveDraft: (session: string, text: string | null) =>
-    ipcRenderer.invoke("wovra:saveDraft", session, text),
-  send: (input: SendInput) => ipcRenderer.invoke("wovra:send", input),
-  followUp: (input: FollowUpInput) => ipcRenderer.invoke("wovra:followUp", input),
-  cancel: (submitCommandId: string, cancelCommandId: string) =>
+  page: (session, beforeOrd, limit) => ipcRenderer.invoke("wovra:page", session, beforeOrd, limit),
+  bubbles: (session) => ipcRenderer.invoke("wovra:bubbles", session),
+  draft: (session) => ipcRenderer.invoke("wovra:draft", session),
+  saveDraft: (session, text, expectedVersion, supersede) =>
+    ipcRenderer.invoke("wovra:saveDraft", session, text, expectedVersion, supersede),
+  send: (input) => ipcRenderer.invoke("wovra:send", input),
+  followUp: (input) => ipcRenderer.invoke("wovra:followUp", input),
+  cancel: (submitCommandId, cancelCommandId) =>
     ipcRenderer.invoke("wovra:cancel", submitCommandId, cancelCommandId),
-  connected: () => ipcRenderer.invoke("wovra:connected"),
-  receive: (frame: Uint8Array, viewportFirstOrd?: number | null) =>
-    ipcRenderer.invoke("wovra:receive", frame, viewportFirstOrd ?? null),
-  outgoing: (activeSession: string | null, feeds: string[]) =>
-    ipcRenderer.invoke("wovra:outgoing", activeSession, feeds),
-  setViewport: (session: string, firstVisibleOrd: number | null) =>
-    ipcRenderer.invoke("wovra:setViewport", session, firstVisibleOrd),
   scrub: () => ipcRenderer.invoke("wovra:scrub"),
-  stats: (session: string) => ipcRenderer.invoke("wovra:stats", session),
+  stats: (session) => ipcRenderer.invoke("wovra:stats", session),
 
-  // Fixed M1 workbench methods
   m1Overview: () => ipcRenderer.invoke("wovra:m1:overview"),
-  m1SetTheme: (themeJson: string) => ipcRenderer.invoke("wovra:m1:setTheme", themeJson),
-  m1SetLayout: (layout: Partial<LayoutConfig>) => ipcRenderer.invoke("wovra:m1:setLayout", layout),
-  m1InstallPlugin: (manifest: PluginManifest) =>
-    ipcRenderer.invoke("wovra:m1:installPlugin", manifest),
-  m1ProposeMemory: (input: {
-    id: string;
-    scope: MemoryScope;
-    title: string;
-    content: string;
-    source: string;
-    proposed_by: string;
-    allowed_models?: string[];
-  }) => ipcRenderer.invoke("wovra:m1:proposeMemory", input),
-  m1ApproveProposal: (proposalId: string, memoryId?: string) =>
-    ipcRenderer.invoke("wovra:m1:approveProposal", proposalId, memoryId),
-  m1RejectProposal: (proposalId: string) =>
-    ipcRenderer.invoke("wovra:m1:rejectProposal", proposalId),
-  m1DeleteMemory: (memoryId: string) => ipcRenderer.invoke("wovra:m1:deleteMemory", memoryId),
-  m1QueryMemory: (input: {
-    caller: Record<string, unknown>;
-    scope: MemoryScope;
-    keyword?: string;
-  }) => ipcRenderer.invoke("wovra:m1:queryMemory", input),
-  m1SetupDemoGraph: (
-    mode: "semantic_conflict" | "clean_merge" | "codex_live",
-    delayMs?: number
-  ) => ipcRenderer.invoke("wovra:m1:setupDemoGraph", mode, delayMs ?? 0),
-  m1StartGraph: (graphId: string) => ipcRenderer.invoke("wovra:m1:startGraph", graphId),
-  m1GetGraph: (graphId: string) => ipcRenderer.invoke("wovra:m1:getGraph", graphId),
-  m1DiscardNode: (graphId: string, nodeId: string) =>
-    ipcRenderer.invoke("wovra:m1:discardNode", graphId, nodeId),
-  m1IntegrateGraph: (graphId: string, approveMerge: boolean) =>
-    ipcRenderer.invoke("wovra:m1:integrateGraph", graphId, approveMerge),
-  m1SampleLargeDiff: (lines?: number) => ipcRenderer.invoke("wovra:m1:sampleLargeDiff", lines),
-  m1ExecTerminal: (command: string) => ipcRenderer.invoke("wovra:m1:execTerminal", command),
+  m1SetTheme: (themeJson) => ipcRenderer.invoke("wovra:m1:setTheme", themeJson),
+  m1SetLayout: (layout) => ipcRenderer.invoke("wovra:m1:setLayout", layout),
+  m1ProposeMemory: (input) => ipcRenderer.invoke("wovra:m1:proposeMemory", input),
+  m1GetProposal: (proposalId) => ipcRenderer.invoke("wovra:m1:getProposal", proposalId),
+  m1ApproveProposal: (proposalId, expectedVersion, expectedDigest) =>
+    ipcRenderer.invoke("wovra:m1:approveProposal", proposalId, expectedVersion, expectedDigest),
+  m1RejectProposal: (proposalId, expectedVersion) =>
+    ipcRenderer.invoke("wovra:m1:rejectProposal", proposalId, expectedVersion),
+  m1DeleteMemory: (memoryId) => ipcRenderer.invoke("wovra:m1:deleteMemory", memoryId),
+  m1QueryMemory: (input) => ipcRenderer.invoke("wovra:m1:queryMemory", input),
+  m1ListMemories: (cursor) => ipcRenderer.invoke("wovra:m1:listMemories", cursor),
+  m1ListGraphs: (cursor, pendingOnly) =>
+    ipcRenderer.invoke("wovra:m1:listGraphs", cursor, pendingOnly),
+  m1CreateTask: (input) => ipcRenderer.invoke("wovra:m1:createTask", input),
+  m1SetupDemoGraph: (mode) => ipcRenderer.invoke("wovra:m1:setupDemoGraph", mode),
+  m1StartGraph: (graphId) => ipcRenderer.invoke("wovra:m1:startGraph", graphId),
+  m1GetGraph: (graphId) => ipcRenderer.invoke("wovra:m1:getGraph", graphId),
+  m1GetNodeLog: (graphId, nodeId, attemptId, offset, limit) =>
+    ipcRenderer.invoke("wovra:m1:getNodeLog", graphId, nodeId, attemptId, offset, limit),
+  m1GetDiff: (target, offset, limit) =>
+    ipcRenderer.invoke("wovra:m1:getDiff", target, offset, limit),
+  m1RetryNode: (graphId, nodeId) => ipcRenderer.invoke("wovra:m1:retryNode", graphId, nodeId),
+  m1DiscardNode: (graphId, nodeId) => ipcRenderer.invoke("wovra:m1:discardNode", graphId, nodeId),
+  // Forwarded untouched: the main process type-checks approveMerge and the binding.
+  m1IntegrateGraph: (graphId, approveMerge, approvalBinding) =>
+    ipcRenderer.invoke("wovra:m1:integrateGraph", graphId, approveMerge, approvalBinding),
+  m1SampleLargeDiff: (lines) => ipcRenderer.invoke("wovra:m1:sampleLargeDiff", lines),
+  m1ExecTerminal: (command) => ipcRenderer.invoke("wovra:m1:execTerminal", command),
+
+  onFlushRequest: (flush) => {
+    flushDraft = flush;
+    return () => {
+      if (flushDraft === flush) flushDraft = null;
+    };
+  },
 });
 
 contextBridge.exposeInMainWorld("wovra", api);

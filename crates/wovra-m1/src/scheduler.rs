@@ -1,0 +1,873 @@
+//! Graph execution: durable acceptance, fenced attempts, cancellation and crash recovery.
+//!
+//! One attempt owns one directory whose parts are kept apart: `work` for the engine, `codex`
+//! for the engine's login and temporary files, `index` and `git` for the host's Git, and
+//! `verify` for the check command. `codex` is gone before a check command starts.
+
+use crate::{
+    binding,
+    codex::{self, EngineSpec, RunContext, StreamEvent},
+    engine::M1Engine,
+    error::{ErrorCode, M1Error, Result, fail},
+    fault,
+    git_iso::{CandidateRef, Composition, GraphRepo},
+    graph::{self, GraphStatus, NodeStatus, TaskGraph, TaskNode},
+    isolation::Isolated,
+    memory,
+    process,
+    sandbox::parse_patterns,
+    session::{AuthenticatedSession, WorkerSession},
+    store::{self, Artifact, Settlement},
+    supervisor::Limits,
+    util::{clip, now_wall_ms},
+    workdir::{WorkRoot, WorkdirKind},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::Cell,
+    collections::hash_map::Entry,
+    fs::File,
+    io::Read,
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const STOP_DEADLINE: Duration = Duration::from_secs(20);
+/// Part of a diff kept in the database, for reading after the private repository is gone.
+const STORED_DIFF: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartReceipt {
+    pub graph_id: String,
+    /// The request is stored; work continues even if the daemon restarts now.
+    pub started: bool,
+    /// Another client had already started this graph; nothing was claimed twice.
+    pub already_running: bool,
+}
+
+/// Lets a discard stop one attempt and wait until it has really ended.
+#[derive(Default)]
+pub(crate) struct AttemptControl {
+    cancel: AtomicBool,
+    done: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl AttemptControl {
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.signal.notify_all();
+    }
+
+    fn stop(&self, deadline: Instant) -> bool {
+        self.cancel.store(true, Ordering::SeqCst);
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = deadline.saturating_duration_since(Instant::now());
+        *self.signal.wait_timeout_while(done, left, |d| !*d).unwrap_or_else(PoisonError::into_inner).0
+    }
+}
+
+/// Entry of a running combo test in the list that [`M1Engine::shutdown`] works through.
+pub(crate) struct Enlisted<'a> {
+    engine: &'a M1Engine,
+    id: String,
+    control: Arc<AttemptControl>,
+}
+
+impl Enlisted<'_> {
+    pub(crate) fn cancel(&self) -> &AtomicBool {
+        &self.control.cancel
+    }
+}
+
+impl Drop for Enlisted<'_> {
+    fn drop(&mut self) {
+        self.engine.controls.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+        self.control.finish();
+    }
+}
+
+/// The answer to a start request, shared by everyone who asked while it was being stored.
+#[derive(Default)]
+pub(crate) struct Acceptance {
+    result: Mutex<Option<Result<()>>>,
+    signal: Condvar,
+}
+
+impl Acceptance {
+    fn announce(&self, result: Result<()>) {
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+        self.signal.notify_all();
+    }
+
+    fn wait(&self) -> Result<()> {
+        let guard = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = self.signal.wait_while(guard, |r| r.is_none()).unwrap_or_else(PoisonError::into_inner);
+        done.clone().unwrap_or(Ok(()))
+    }
+}
+
+pub(crate) enum Coordinator {
+    /// A start request is being stored; nothing has been promised to anyone yet.
+    Accepting(Arc<Acceptance>),
+    /// The request is stored. The flag asks for another scheduling round.
+    Running { look_again: bool },
+}
+
+enum Entered {
+    /// This caller stored the request and now has to coordinate the graph.
+    First,
+    /// Someone else did; the request is stored.
+    Joined,
+}
+
+struct Claim {
+    attempt_id: String,
+    token: u64,
+    node: TaskNode,
+    control: Arc<AttemptControl>,
+}
+
+#[derive(Default)]
+struct AttemptReport {
+    engine_started: Cell<bool>,
+    baseline: Option<String>,
+    candidate: Option<String>,
+    changed_files: Vec<String>,
+    diff: StoredDiff,
+    summary: String,
+    log: String,
+    secrets: Vec<String>,
+}
+
+/// Beginning of a diff with the size and completeness of the whole.
+#[derive(Clone, Default)]
+pub(crate) struct StoredDiff {
+    pub text: String,
+    pub total: u64,
+    /// The whole diff can be read page by page.
+    pub complete: bool,
+}
+
+impl From<StoredDiff> for Artifact {
+    fn from(d: StoredDiff) -> Self {
+        Self { diff_complete: d.complete || d.total == 0, diff: d.text, diff_total: d.total, ..Self::default() }
+    }
+}
+
+impl M1Engine {
+    // ---------------------------------------------------------------- starting
+
+    /// Records the request, then runs the graph on a background thread. Returns only after
+    /// the request is stored, also for a caller that merely joined another one's request.
+    pub fn start_graph(self: &Arc<Self>, graph_id: &str) -> Result<StartReceipt> {
+        let receipt = |already_running| StartReceipt { graph_id: graph_id.into(), started: true, already_running };
+        if matches!(self.enter_coordinator(graph_id)?, Entered::Joined) {
+            return Ok(receipt(true));
+        }
+        let engine = Arc::clone(self);
+        let id = graph_id.to_owned();
+        std::thread::spawn(move || {
+            // Failures are stored in the graph's `last_error`, where clients can see them.
+            let _ = engine.coordinate(&id, &|_, _| {});
+        });
+        Ok(receipt(false))
+    }
+
+    /// Runs a graph on the calling thread until nothing more can be scheduled.
+    pub fn run_graph(&self, graph_id: &str) -> Result<TaskGraph> {
+        self.run_graph_with_stream(graph_id, |_, _| {})
+    }
+
+    pub fn run_graph_with_stream<F>(&self, graph_id: &str, on_event: F) -> Result<TaskGraph>
+    where
+        F: Fn(&str, &StreamEvent) + Sync,
+    {
+        if matches!(self.enter_coordinator(graph_id)?, Entered::Joined) {
+            return fail(ErrorCode::GraphNotStartable, format!("graph {graph_id} is already being run"));
+        }
+        self.coordinate(graph_id, &on_event)?;
+        self.get_graph(graph_id)
+    }
+
+    /// Continues every graph whose start was accepted before a restart. One that cannot
+    /// continue says so in its `last_error` and holds up neither the others nor the daemon.
+    pub fn resume_accepted_graphs(self: &Arc<Self>) -> Result<Vec<String>> {
+        let ids = store::resumable_ids(&self.db())?;
+        let mut resumed = Vec::new();
+        for id in ids {
+            let g = self.get_graph(&id)?;
+            if !self.is_bound(&g) || graph::select_ready(&g).is_empty() {
+                continue;
+            }
+            match self.start_graph(&id) {
+                Ok(_) => resumed.push(id),
+                Err(e) => self.note_error(&id, &e)?,
+            }
+        }
+        Ok(resumed)
+    }
+
+    pub(crate) fn note_error(&self, graph_id: &str, e: &M1Error) -> Result<()> {
+        store::mutate(&mut self.db(), graph_id, |_, g| {
+            g.last_error = Some(e.to_string());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn accept_start(&self, graph_id: &str) -> Result<()> {
+        fault::hit("start.accept", graph_id)?;
+        let g = self.get_graph(graph_id)?;
+        binding::require(&self.db(), &g)?;
+        if !g.is_final() {
+            self.source(&g)?;
+        }
+        store::mutate(&mut self.db(), graph_id, |tx, g| {
+            binding::require(tx, g)?;
+            g.refresh_status();
+            match g.status {
+                GraphStatus::Merged | GraphStatus::HandedOff => {
+                    return fail(ErrorCode::GraphMerged, "the result of this graph is already published");
+                }
+                GraphStatus::Running => {}
+                other => {
+                    return fail(ErrorCode::GraphNotStartable, format!("graph is {other:?}; no node can be started"));
+                }
+            }
+            g.started_at_ms.get_or_insert_with(now_wall_ms);
+            g.last_error = None;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Has the start request stored exactly once. Whoever asks meanwhile gets the same answer
+    /// at the same time; whoever asks later makes the coordinator look again.
+    fn enter_coordinator(&self, graph_id: &str) -> Result<Entered> {
+        let map = || self.coordinators.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = match map().entry(graph_id.to_owned()) {
+            Entry::Occupied(mut e) => match e.get_mut() {
+                Coordinator::Running { look_again } => {
+                    *look_again = true;
+                    return Ok(Entered::Joined);
+                }
+                Coordinator::Accepting(a) => Err(Arc::clone(a)),
+            },
+            Entry::Vacant(e) => {
+                let a = Arc::<Acceptance>::default();
+                e.insert(Coordinator::Accepting(Arc::clone(&a)));
+                Ok(a)
+            }
+        };
+        let acceptance = match pending {
+            Ok(a) => a,
+            Err(other) => return other.wait().map(|()| Entered::Joined),
+        };
+        // Nobody may wait forever for an answer that a panic swallowed.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.accept_start(graph_id)))
+            .unwrap_or_else(|_| fail(ErrorCode::Internal, "storing the start request panicked"));
+        if result.is_ok() {
+            map().insert(graph_id.into(), Coordinator::Running { look_again: false });
+        } else {
+            map().remove(graph_id);
+        }
+        acceptance.announce(result.clone());
+        result.map(|()| Entered::First)
+    }
+
+    fn abandon_coordinator(&self, graph_id: &str) {
+        self.coordinators.lock().unwrap_or_else(PoisonError::into_inner).remove(graph_id);
+    }
+
+    /// Leaves unless another start request arrived since the last scheduling round.
+    fn leave_coordinator(&self, graph_id: &str) -> bool {
+        let mut active = self.coordinators.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Coordinator::Running { look_again }) = active.get_mut(graph_id)
+            && *look_again
+        {
+            *look_again = false;
+            return false;
+        }
+        active.remove(graph_id);
+        true
+    }
+
+    fn coordinate(&self, graph_id: &str, on_event: &(dyn Fn(&str, &StreamEvent) + Sync)) -> Result<()> {
+        loop {
+            let result = self.drain_graph(graph_id, on_event);
+            if let Err(e) = &result {
+                // The result itself still reaches the caller if this note cannot be stored.
+                let _ = self.note_error(graph_id, e);
+                self.abandon_coordinator(graph_id);
+                return result;
+            }
+            if self.leave_coordinator(graph_id) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Starts nodes as soon as slots free up and stores each result as it arrives.
+    fn drain_graph(&self, graph_id: &str, on_event: &(dyn Fn(&str, &StreamEvent) + Sync)) -> Result<()> {
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<Result<()>>();
+            let mut running = 0usize;
+            let mut first_error = None;
+            loop {
+                if first_error.is_none() && !self.is_shutting_down() {
+                    match self.claim_ready(graph_id) {
+                        Ok(claims) => {
+                            for claim in claims {
+                                running += 1;
+                                let tx = tx.clone();
+                                scope.spawn(move || {
+                                    let _ = tx.send(self.run_claim(graph_id, claim, on_event));
+                                });
+                            }
+                        }
+                        Err(e) => first_error = Some(e),
+                    }
+                }
+                if running == 0 {
+                    return first_error.map_or(Ok(()), Err);
+                }
+                let finished = rx.recv().unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread vanished"));
+                running -= 1;
+                if let Err(e) = finished {
+                    first_error.get_or_insert(e);
+                }
+            }
+        })
+    }
+
+    /// Atomically marks ready nodes `Running` under a new fencing token.
+    fn claim_ready(&self, graph_id: &str) -> Result<Vec<Claim>> {
+        let g = self.get_graph(graph_id)?;
+        if !graph::select_ready(&g).is_empty() {
+            self.source(&g)?;
+        }
+        let (_, claims) = store::mutate(&mut self.db(), graph_id, |tx, g| {
+            binding::require(tx, g)?;
+            g.refresh_status();
+            let mut claims = Vec::new();
+            for id in graph::select_ready(g) {
+                let reserved = store::reserve(tx, g, g.node(&id)?);
+                let node = g.node_mut(&id)?;
+                if let Err(e) = reserved {
+                    node.status = NodeStatus::Failed;
+                    node.summary = e.to_string();
+                    continue;
+                }
+                let attempt_id = WorkRoot::new_id(tx, WorkdirKind::Attempt)?;
+                node.clear_result();
+                node.status = NodeStatus::Running;
+                node.run_count += 1;
+                node.attempt_token += 1;
+                node.attempt_id = Some(attempt_id.clone());
+                let engine = match node.engine {
+                    EngineSpec::Codex { .. } => "codex",
+                    EngineSpec::Scripted { .. } => "scripted",
+                };
+                store::insert_attempt(tx, &attempt_id, graph_id, &id, node.attempt_token, engine)?;
+                claims.push(Claim {
+                    attempt_id,
+                    token: node.attempt_token,
+                    node: node.clone(),
+                    control: Arc::default(),
+                });
+            }
+            g.refresh_status();
+            Ok(claims)
+        })?;
+        let mut controls = self.controls.lock().unwrap_or_else(PoisonError::into_inner);
+        for c in &claims {
+            controls.insert(c.attempt_id.clone(), Arc::clone(&c.control));
+            c.control.cancel.store(self.is_shutting_down(), Ordering::SeqCst);
+        }
+        Ok(claims)
+    }
+
+    // --------------------------------------------------------------- one attempt
+
+    fn run_claim(&self, graph_id: &str, claim: Claim, on_event: &(dyn Fn(&str, &StreamEvent) + Sync)) -> Result<()> {
+        let mut report = AttemptReport::default();
+        let mut outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.execute(graph_id, &claim, &mut report, on_event)
+        }))
+        .unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread panicked"));
+        if let Err(e) = self.confirm_ended(&claim.attempt_id) {
+            outcome = Err(e);
+        }
+        let unconfirmed = matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
+        let stored = self.store_attempt(graph_id, &claim, outcome, report);
+        // Only a stored result makes the directory disposable, and only without its processes.
+        let reclaimed = if stored.is_ok() && !unconfirmed { self.reclaim(&claim.attempt_id) } else { Ok(()) };
+        self.controls.lock().unwrap_or_else(PoisonError::into_inner).remove(&claim.attempt_id);
+        claim.control.finish();
+        stored.and(reclaimed)
+    }
+
+    /// Stores the identity of a child that is waiting to be let go. `phase` is the step of an
+    /// attempt that begins with it.
+    pub(crate) fn register(&self, owner: &str, pid: u32, phase: Option<&str>) -> Result<()> {
+        let child = process::identify(pid)?;
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
+        store::add_process(&tx, owner, &child)?;
+        if let Some(phase) = phase {
+            store::attempt_phase(&tx, owner, phase)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Makes sure nothing recorded for `owner` is running any more. The record stays until
+    /// that is certain.
+    pub(crate) fn confirm_ended(&self, owner: &str) -> Result<()> {
+        if store::processes(&self.db(), owner)?.is_empty() {
+            return Ok(());
+        }
+        self.stop_leftover(owner)
+    }
+
+    /// Like [`M1Engine::confirm_ended`], but searches even if nothing was recorded.
+    pub(crate) fn stop_leftover(&self, owner: &str) -> Result<()> {
+        let recorded = store::processes(&self.db(), owner)?;
+        Result::from(process::stop_leftover(owner, &recorded))?;
+        store::clear_processes(&self.db(), owner)
+    }
+
+    /// Before the user's decision about an uncertain node counts, its last attempt must have
+    /// ended for certain. Then its directory can go as well.
+    ///
+    /// A graph of another binding is refused before anything is stopped or removed.
+    fn settle_uncertain(&self, graph_id: &str, node_id: &str) -> Result<()> {
+        let g = self.get_graph(graph_id)?;
+        binding::require(&self.db(), &g)?;
+        let node = g.node(node_id)?;
+        match &node.attempt_id {
+            Some(attempt) if node.status == NodeStatus::Reconciling => {
+                self.stop_leftover(attempt)?;
+                self.reclaim(attempt)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn execute(
+        &self,
+        graph_id: &str,
+        claim: &Claim,
+        report: &mut AttemptReport,
+        on_event: &(dyn Fn(&str, &StreamEvent) + Sync),
+    ) -> Result<()> {
+        let node = &claim.node;
+        let g = self.get_graph(graph_id)?;
+        let dir = self.work.create_named(&self.db(), WorkdirKind::Attempt, graph_id, claim.attempt_id.clone())?.path;
+        let (work, private, index) = (dir.join("work"), dir.join("codex"), dir.join("index"));
+        for d in [&work, &private, &index] {
+            crate::util::create_private_dir(d)?;
+        }
+
+        let repo = self.graph_repo(&g)?;
+        let upstream = g.upstream_of(&node.id);
+        let baseline = match repo.compose(&g.base_commit, &candidates(&g, |n| upstream.contains(&n.id)))? {
+            Composition::Clean(commit) => commit,
+            Composition::Conflict { message, .. } => {
+                return fail(ErrorCode::UpstreamUnavailable, format!("upstream results conflict: {message}"));
+            }
+        };
+        report.baseline = Some(baseline.clone());
+        let mut read = parse_patterns(&node.allowed_read_paths)?;
+        read.extend(parse_patterns(&node.allowed_paths)?);
+        let (tree, snapshot) = repo.materialize(&baseline, &work, &dir.join("git"), &read)?;
+
+        let ran = self.codex.run(
+            &node.engine,
+            &mut RunContext {
+                work: &work,
+                private: &private,
+                allowed_write: &node.allowed_paths,
+                timeout: self.limits.engine_timeout,
+                cancel: &claim.control.cancel,
+                // Once the phase is stored, a crash leaves the cost undetermined.
+                on_spawn: &mut |pid| self.register(&claim.attempt_id, pid, Some("engine")),
+                started: &report.engine_started,
+                on_event: &mut |ev| on_event(&node.id, ev),
+                log: &mut report.log,
+                secrets: &mut report.secrets,
+            },
+        );
+        // Whatever the engine did: first its processes, then its login must be gone.
+        self.confirm_ended(&claim.attempt_id)?;
+        codex::remove_private(&private)?;
+        report.summary = ran?;
+
+        // The file tree is checked before any command from the repository may run.
+        let changes = tree.review(&node.allowed_paths, &snapshot.omitted)?;
+        report.changed_files = changes.iter().map(|c| c.path.clone()).collect();
+        if !changes.is_empty() {
+            let message = format!("wovra({}): {}", node.id, clip(&node.title, 120));
+            let commit = repo.commit_changes(&baseline, &changes, &message, &index)?;
+            repo.pin(&format!("attempts/{}", claim.attempt_id), &commit)?;
+            report.diff = self.read_diff(&repo, &baseline, &commit)?;
+            report.candidate = Some(commit);
+        }
+
+        if let Some(command) = &node.verify_cmd {
+            store::attempt_phase(&self.db(), &claim.attempt_id, "verify")?;
+            // Verification sees a clean checkout of the committed candidate, not leftovers.
+            let area = dir.join("verify");
+            let (checkout, scratch) = (area.join("work"), area.join("scratch"));
+            for d in [&area, &checkout, &scratch] {
+                crate::util::create_private_dir(d)?;
+            }
+            let commit = report.candidate.as_deref().unwrap_or(&baseline);
+            repo.materialize(commit, &checkout, &dir.join("verify-git"), &read)?;
+            let check = Isolated {
+                work: &checkout,
+                scratch: &scratch,
+                denied: &private,
+                tag: &claim.attempt_id,
+                limits: Limits::new(self.limits.verify_timeout, codex::MAX_LOG_BYTES, codex::MAX_LOG_BYTES),
+                cancel: &claim.control.cancel,
+            };
+            let out = check.run(command, &mut |pid| self.register(&claim.attempt_id, pid, None))?;
+            report.log.push_str(&format!("[verify `{command}` exit={}]\n{}{}", out.exit_code, out.stdout, out.stderr));
+            if out.exit_code != 0 {
+                return fail(ErrorCode::VerifyFailed, format!("verification exited with {}", out.exit_code));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes a diff in the graph's repository and returns the part worth storing.
+    pub(crate) fn read_diff(&self, repo: &GraphRepo, from: &str, to: &str) -> Result<StoredDiff> {
+        let file = File::open(repo.diff_file(from, to)?)?;
+        let total = file.metadata()?.len();
+        let mut bytes = Vec::new();
+        file.take(STORED_DIFF).read_to_end(&mut bytes)?;
+        let text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                let valid = e.utf8_error().valid_up_to();
+                String::from_utf8_lossy(&e.as_bytes()[..valid]).into_owned()
+            }
+        };
+        Ok(StoredDiff { text, total, complete: total <= self.limits.max_diff_bytes })
+    }
+
+    /// Stores one result if the attempt still owns its node.
+    fn store_attempt(&self, graph_id: &str, claim: &Claim, outcome: Result<()>, mut report: AttemptReport) -> Result<()> {
+        if self.is_shutting_down() && matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessCancelled) {
+            // Stopped by the daemon itself: startup recovery decides, exactly as after a crash.
+            return fail(ErrorCode::ProcessCancelled, "daemon is shutting down");
+        }
+        // The last gate: nothing below stores text that has not passed it.
+        let clean = |text: &str| codex::redact(text, &report.secrets);
+        report.log = clean(&report.log);
+        report.summary = clean(&report.summary);
+        let outcome = outcome.map_err(|e| M1Error::new(e.code(), clean(e.message())));
+        if report.log.len() > codex::MAX_LOG_BYTES {
+            report.log.truncate(report.log.floor_char_boundary(codex::MAX_LOG_BYTES));
+            report.log.push_str("\n[log truncated]\n");
+        }
+        store::mutate(&mut self.db(), graph_id, |tx, g| {
+            let node = g.node_mut(&claim.node.id)?;
+            if node.attempt_token != claim.token || node.status != NodeStatus::Running {
+                return store::finish_attempt(tx, &claim.attempt_id, "superseded", "a newer decision exists");
+            }
+            store::settle(
+                tx,
+                graph_id,
+                &claim.node.id,
+                if report.engine_started.get() { Settlement::Consume } else { Settlement::Release },
+            )?;
+            node.log_total_bytes = report.log.len() as u64;
+            node.changed_files.clone_from(&report.changed_files);
+            node.diff_total_bytes = report.diff.total;
+            node.diff_complete = report.diff.complete || report.diff.total == 0;
+            let made = Artifact { changed_files: report.changed_files, log: report.log, ..report.diff.into() };
+            store::put_artifact(tx, graph_id, &claim.attempt_id, &made)?;
+            match &outcome {
+                Ok(()) => {
+                    node.status = NodeStatus::Completed;
+                    node.baseline_commit = report.baseline;
+                    node.candidate_commit = report.candidate;
+                    node.summary = report.summary;
+                    store::finish_attempt(tx, &claim.attempt_id, "completed", "")?;
+                }
+                Err(e) => {
+                    // With a login copy or a process left behind the user has to look first.
+                    let uncertain = matches!(e.code(), ErrorCode::CredentialCleanup | ErrorCode::ProcessUnconfirmed);
+                    node.status = if uncertain { NodeStatus::Reconciling } else { NodeStatus::Failed };
+                    node.candidate_commit = None;
+                    node.summary = e.to_string();
+                    store::finish_attempt(tx, &claim.attempt_id, "failed", &e.to_string())?;
+                }
+            }
+            g.refresh_status();
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The graph's private repository, created on first use.
+    pub(crate) fn graph_repo(&self, g: &TaskGraph) -> Result<GraphRepo> {
+        // Two first nodes may arrive together; only one creates the repository.
+        let _creating = self.repo_setup.lock().unwrap_or_else(PoisonError::into_inner);
+        let source = self.source(g)?;
+        let existing = self.work.find(&self.db(), WorkdirKind::GraphRepo, &g.id)?;
+        if let Some(dir) = existing {
+            let repo = GraphRepo::open(&dir.path);
+            if repo.has_commit(&g.base_commit)? {
+                return Ok(repo);
+            }
+            if g.nodes.iter().any(|n| n.candidate_commit.is_some()) {
+                return fail(ErrorCode::UpstreamUnavailable, "the graph's private repository lost its base commit");
+            }
+            // Creation was interrupted before any result existed: start over.
+            self.reclaim(&dir.id)?;
+        }
+        let dir = self.work.create(&self.db(), WorkdirKind::GraphRepo, &g.id)?;
+        let created = GraphRepo::create(&dir.path, &source, &g.base_commit);
+        if created.is_err() {
+            self.reclaim(&dir.id)?;
+        }
+        created
+    }
+
+    // -------------------------------------------------------- discard and retry
+
+    /// Drops a node's result. A running attempt is stopped and confirmed dead first, then the
+    /// decision is stored; its directory is removed only after that.
+    pub fn discard_node(&self, graph_id: &str, node_id: &str) -> Result<TaskGraph> {
+        self.settle_uncertain(graph_id, node_id)?;
+        let deadline = Instant::now() + STOP_DEADLINE;
+        loop {
+            let (graph, running) = store::mutate(&mut self.db(), graph_id, |tx, g| {
+                binding::require(tx, g)?;
+                match g.status {
+                    GraphStatus::Merged | GraphStatus::HandedOff => {
+                        return fail(ErrorCode::GraphMerged, "a published graph cannot be changed");
+                    }
+                    GraphStatus::Merging => return fail(ErrorCode::GraphNotReady, "a merge is in progress"),
+                    _ => {}
+                }
+                g.node(node_id)?;
+                let downstream = g.downstream_of(node_id);
+                let running: Vec<String> = g
+                    .nodes
+                    .iter()
+                    .filter(|n| n.id == node_id || downstream.contains(&n.id))
+                    .filter(|n| n.status == NodeStatus::Running)
+                    .filter_map(|n| n.attempt_id.clone())
+                    .collect();
+                if !running.is_empty() {
+                    return Ok(running);
+                }
+                store::settle(tx, graph_id, node_id, Settlement::Release)?;
+                let node = g.node_mut(node_id)?;
+                node.status = NodeStatus::Discarded;
+                node.candidate_commit = None;
+                node.baseline_commit = None;
+                node.summary = "discarded by user".into();
+                for id in &downstream {
+                    let n = g.node_mut(id)?;
+                    if n.status == NodeStatus::Completed {
+                        // Built on a result that no longer exists.
+                        n.status = NodeStatus::Blocked;
+                        n.candidate_commit = None;
+                        n.baseline_commit = None;
+                        n.summary = format!("upstream {node_id} was discarded");
+                    }
+                }
+                g.integration = None;
+                if g.status == GraphStatus::Conflict {
+                    g.status = GraphStatus::Running;
+                }
+                g.refresh_status();
+                if g.is_finished() {
+                    WorkRoot::schedule(tx, graph_id)?;
+                }
+                memory::audit(tx, "user", "node_discard", &format!("{graph_id}/{node_id}"), true, "discarded")?;
+                Ok(vec![])
+            })?;
+            if running.is_empty() {
+                self.clean_up(false)?;
+                return Ok(graph);
+            }
+            for attempt in running {
+                let control = self.controls.lock().unwrap_or_else(PoisonError::into_inner).get(&attempt).cloned();
+                match control {
+                    Some(c) if !c.stop(deadline) => {
+                        return fail(ErrorCode::StopTimeout, format!("node {node_id} did not stop; nothing was discarded"));
+                    }
+                    Some(_) => {}
+                    // Claimed but not registered yet, or just finishing.
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            if Instant::now() >= deadline {
+                return fail(ErrorCode::StopTimeout, format!("node {node_id} did not stop; nothing was discarded"));
+            }
+        }
+    }
+
+    /// Queues a failed or uncertain node again, reserving its budget anew.
+    pub fn retry_node(&self, graph_id: &str, node_id: &str) -> Result<TaskGraph> {
+        self.settle_uncertain(graph_id, node_id)?;
+        let (graph, ()) = store::mutate(&mut self.db(), graph_id, |tx, g| {
+            binding::require(tx, g)?;
+            if g.is_final() || g.status == GraphStatus::Merging {
+                return fail(ErrorCode::GraphMerged, "a published graph cannot be changed");
+            }
+            let node = g.node(node_id)?;
+            if !matches!(node.status, NodeStatus::Failed | NodeStatus::Reconciling) {
+                return fail(ErrorCode::GraphNotStartable, format!("node {node_id} is {:?}, not failed", node.status));
+            }
+            store::reserve(tx, g, node)?;
+            let node = g.node_mut(node_id)?;
+            // Until the next attempt is claimed, the last one is still the one that is shown.
+            node.status = NodeStatus::Queued;
+            node.summary.clear();
+            g.integration = None;
+            g.status = GraphStatus::Running;
+            g.refresh_status();
+            Ok(())
+        })?;
+        Ok(graph)
+    }
+
+    /// Identity of a running worker, derived from stored facts only.
+    pub fn worker_session(&self, graph_id: &str, node_id: &str) -> Result<AuthenticatedSession> {
+        let g = self.get_graph(graph_id)?;
+        let node = g.node(node_id)?;
+        match (&node.status, &node.attempt_id) {
+            (NodeStatus::Running, Some(attempt)) => Ok(AuthenticatedSession::Worker(WorkerSession {
+                graph_id: g.id.clone(),
+                node_id: node.id.clone(),
+                attempt_id: attempt.clone(),
+                attempt_token: node.attempt_token,
+                buddy_id: g.buddy_id.clone(),
+                project_id: g.project_id.clone(),
+                allowed_models: node.policy.models.clone(),
+            })),
+            _ => fail(ErrorCode::PolicyDenied, format!("node {node_id} has no running attempt")),
+        }
+    }
+
+    // --------------------------------------------------------------- shutdown
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Lists something that runs child processes, so that a shutdown stops it and waits.
+    pub(crate) fn enlist(&self, id: &str) -> Enlisted<'_> {
+        let control = Arc::<AttemptControl>::default();
+        self.controls.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned(), Arc::clone(&control));
+        if self.is_shutting_down() {
+            control.cancel.store(true, Ordering::SeqCst);
+        }
+        Enlisted { engine: self, id: id.to_owned(), control }
+    }
+
+    /// Stops all attempts and combo tests and waits for their processes. Their nodes are
+    /// settled by recovery.
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + STOP_DEADLINE;
+        // Repeated, because something may have been about to start.
+        while Instant::now() < deadline {
+            let controls: Vec<_> =
+                self.controls.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
+            if controls.is_empty() {
+                return;
+            }
+            for c in &controls {
+                c.cancel.store(true, Ordering::SeqCst);
+            }
+            for c in controls {
+                c.stop(deadline);
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- recovery
+
+    /// Settles attempts left `running` by a crash. Runs once, before clients are served and
+    /// while holding the state lock, so no live attempt can be mistaken for a leftover.
+    ///
+    /// If it cannot be confirmed that an attempt's processes ended, its directory stays and
+    /// its node waits for the user instead of being queued again.
+    pub(crate) fn recover_attempts(&self) -> Result<()> {
+        let leftovers = store::running_attempts(&self.db())?;
+        for a in leftovers {
+            let ended = self.stop_leftover(&a.id);
+            let real_engine = a.engine != "scripted";
+            // Before the engine started nothing can have been charged; scripted edits are free
+            // and repeatable. Anything else must not be run or billed twice on a guess.
+            let free = a.phase == "preparing" || !real_engine;
+            store::mutate(&mut self.db(), &a.graph_id, |tx, g| {
+                store::finish_attempt(tx, &a.id, "interrupted", &a.phase)?;
+                let node = g.node_mut(&a.node_id)?;
+                if node.attempt_token != a.token || node.status != NodeStatus::Running {
+                    return Ok(());
+                }
+                if free && ended.is_ok() {
+                    node.status = NodeStatus::Queued;
+                    node.summary = "interrupted by a restart; queued again".into();
+                } else {
+                    let (cost, what) = if free {
+                        (Settlement::Release, "restart before the engine had cost anything")
+                    } else if a.phase == "verify" {
+                        (Settlement::Consume, "restart during verification; the engine had finished")
+                    } else {
+                        (Settlement::Unknown, "restart while the engine was running; cost and progress are unknown")
+                    };
+                    store::settle(tx, &a.graph_id, &a.node_id, cost)?;
+                    node.status = NodeStatus::Reconciling;
+                    let doubt = ended.as_ref().err().map(|e| format!(" {}.", e.message())).unwrap_or_default();
+                    node.summary = format!("{what}.{doubt} Retry or discard this node");
+                }
+                g.refresh_status();
+                Ok(())
+            })?;
+        }
+        for kind in [WorkdirKind::Attempt, WorkdirKind::Integration] {
+            let dirs = self.work.active(&self.db(), kind)?;
+            for (id, graph) in dirs {
+                match self.stop_leftover(&id) {
+                    Ok(()) => self.reclaim(&id)?,
+                    Err(e) => match self.note_error(&graph, &e) {
+                        Err(missing) if missing.code() == ErrorCode::NotFound => {}
+                        other => other?,
+                    },
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Completed candidates accepted by `include`, in dependency order.
+pub(crate) fn candidates(g: &TaskGraph, include: impl Fn(&TaskNode) -> bool) -> Vec<CandidateRef> {
+    g.topological()
+        .into_iter()
+        .map(|i| &g.nodes[i])
+        .filter(|n| n.status == NodeStatus::Completed && include(n))
+        .filter_map(|n| {
+            Some(CandidateRef {
+                node_id: n.id.clone(),
+                baseline: n.baseline_commit.clone()?,
+                candidate: n.candidate_commit.clone()?,
+            })
+        })
+        .collect()
+}

@@ -26,7 +26,7 @@ use wovra_protocol::{
 use wovra_store::{Durability, ReplicaDb, SqlTx, StoreError, WriteQueue};
 
 pub use wovra_core::replica::REV_FROM_DEPENDENCY;
-pub use wovra_store::Durability as ClientDurability;
+pub use wovra_store::{Durability as ClientDurability, Owner};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
@@ -34,12 +34,20 @@ pub enum ClientError {
     Corrupt(String),
     #[error("replica schema version {found} is newer than supported version {supported}")]
     NewerVersion { found: u64, supported: u64 },
+    /// The replica is recorded as another account's or workspace's. Nothing was read.
+    #[error("ERR_REPLICA_OWNERSHIP_MISMATCH: {0}")]
+    OwnershipMismatch(String),
+    /// User data without a recorded owner; opening it needs [`OpenConfig::claim`].
+    #[error("ERR_REPLICA_UNCLAIMED: {0}")]
+    Unclaimed(String),
     #[error("session is locked (access revoked)")]
     Locked,
     #[error("command requires an online connection and cannot be queued")]
     OnlineOnly,
     #[error("command id was already used with different payload")]
     IdReused,
+    #[error("ERR_COMMAND_SUPERSEDED: another send replaced this command before it was queued")]
+    Superseded,
     #[error("invalid argument or protocol frame: {0}")]
     Invalid(String),
     #[error("storage error: {0}")]
@@ -55,6 +63,8 @@ impl From<StoreError> for ClientError {
                 found: found.max(0) as u64,
                 supported: supported.max(0) as u64,
             },
+            e @ StoreError::OtherOwner => ClientError::OwnershipMismatch(e.to_string()),
+            e @ StoreError::Unclaimed => ClientError::Unclaimed(e.to_string()),
             e if e.is_corrupt() => ClientError::Corrupt(e.to_string()),
             StoreError::Protocol(p) => ClientError::Invalid(p.to_string()),
             other => ClientError::Storage(other.to_string()),
@@ -70,6 +80,7 @@ impl From<SaveError<StoreError>> for ClientError {
             SaveError::OnlineOnly => ClientError::OnlineOnly,
             SaveError::IdReused => ClientError::IdReused,
             SaveError::Locked => ClientError::Locked,
+            SaveError::Superseded => ClientError::Superseded,
         }
     }
 }
@@ -81,11 +92,15 @@ pub struct OpenConfig {
     pub workspace: String,
     pub durability: Durability,
     pub queue_depth: usize,
+    /// Whose data the replica may hold. Recorded on first use and checked ever after.
+    pub owner: Option<Owner>,
+    /// The user confirmed that an old replica without a recorded owner is theirs.
+    pub claim: bool,
 }
 
 impl Default for OpenConfig {
     fn default() -> Self {
-        Self { workspace: "w1".to_owned(), durability: Durability::Full, queue_depth: 64 }
+        Self { workspace: "w1".to_owned(), durability: Durability::Full, queue_depth: 64, owner: None, claim: false }
     }
 }
 
@@ -217,6 +232,12 @@ pub struct SendRequest {
     pub budget_units: u64,
     pub pinned_runner: String,
     pub retry_safe: bool,
+    /// Draft version `text` was taken from. A draft saved since then is kept. `None` clears
+    /// whatever draft there is.
+    pub expected_draft_version: Option<u64>,
+    /// An earlier send this one replaces, whose request may still be on its way. Exactly one
+    /// of the two is queued: see [`Queued::already_queued`].
+    pub supersede_command_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +249,45 @@ pub struct FollowUpRequest {
     /// the preceding command is accepted.
     pub expected_rev: Option<u64>,
     pub text: String,
+    /// See [`SendRequest::expected_draft_version`].
+    pub expected_draft_version: Option<u64>,
+    /// See [`SendRequest::supersede_command_id`].
+    pub supersede_command_id: Option<String>,
+}
+
+/// The draft of a session as stored right now.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DraftState {
+    /// Raised by every save and every clearing; never lowered. 0 if no draft was ever saved.
+    pub version: u64,
+    pub text: Option<String>,
+}
+
+impl DraftState {
+    fn read<T: ReplicaTx>(tx: &T, session: &str) -> std::result::Result<Self, T::Error> {
+        Ok(Self { version: tx.draft_version(session)?, text: tx.draft(session)? })
+    }
+}
+
+/// Outcome of a conditional save; `draft` is what is stored afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftSaved {
+    /// False if the draft was not at the expected version. Nothing was changed then.
+    pub applied: bool,
+    pub draft: DraftState,
+    /// The command to be superseded is already in the outbox (and not withdrawn) and stays
+    /// queued. No draft was written when this is set.
+    pub already_queued: bool,
+}
+
+/// A queued command together with the draft that remained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub bubble: PendingBubble,
+    pub draft: DraftState,
+    /// `bubble` is the command that was to be superseded. The requested one was not queued,
+    /// and the draft is unchanged.
+    pub already_queued: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,8 +389,8 @@ impl WovraClient {
 
     pub fn open_with(path: impl AsRef<Path>, config: OpenConfig) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let rw = ReplicaDb::open(&path, config.durability)?;
-        let ro = ReplicaDb::open_readonly(&path)?;
+        let rw = ReplicaDb::open_for(&path, config.durability, config.owner.as_ref(), config.claim)?;
+        let ro = ReplicaDb::open_readonly(&path, config.owner.as_ref())?;
         let writer = WriteQueue::new(rw, config.queue_depth.max(1));
         let writer_tid =
             writer.run(|_| std::thread::current().id()).ok_or(ClientError::Closed)?;
@@ -422,20 +482,60 @@ impl WovraClient {
         Ok(reader.read(|t| t.draft(session))?)
     }
 
+    /// Draft and version from one snapshot (read-only).
+    pub fn draft_state(&self, session: &str) -> Result<DraftState> {
+        let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
+        Ok(reader.read(|t| DraftState::read(t, session))?)
+    }
+
     /// Durably saves or clears the draft on the writer thread. Returns only after commit.
     pub fn save_draft(&self, session: &str, text: Option<&str>) -> Result<()> {
+        self.save_draft_if(session, text, None, None).map(|_| ())
+    }
+
+    /// Like [`Self::save_draft`], but leaves a draft alone that is no longer at `expected`.
+    ///
+    /// `supersede` names a send whose text went into this draft. If that command is already in
+    /// the outbox and has not been withdrawn, nothing is written and `applied = false,
+    /// already_queued = true` is returned with the stored draft. Otherwise, in the transaction
+    /// that saves the draft, that command is given up for good. If the draft is not saved,
+    /// nothing is given up.
+    pub fn save_draft_if(
+        &self,
+        session: &str,
+        text: Option<&str>,
+        expected: Option<u64>,
+        supersede: Option<&str>,
+    ) -> Result<DraftSaved> {
+        let supersede = supersede.map(|id| command_id(id).map(str::to_owned)).transpose()?;
         let session = session.to_owned();
         let text = text.filter(|t| !t.is_empty()).map(str::to_owned);
         self.writer
             .run(move |db| {
-                db.write::<_, StoreError>(|t| t.set_draft(&session, text.as_deref()))
-                    .map_err(ClientError::from)
+                db.write::<_, StoreError>(|t| {
+                    if let Some(old) = &supersede
+                        && t.intent(old)?.is_some_and(|i| i.state != IntentState::Withdrawn)
+                    {
+                        return Ok(DraftSaved {
+                            applied: false,
+                            draft: DraftState::read(t, &session)?,
+                            already_queued: true,
+                        });
+                    }
+                    let applied = replica::save_draft(t, &session, text.as_deref(), expected)?;
+                    if applied && let Some(old) = &supersede {
+                        t.set_superseded(old, &session)?;
+                    }
+                    Ok(DraftSaved { applied, draft: DraftState::read(t, &session)?, already_queued: false })
+                })
+                .map_err(ClientError::from)
             })
             .ok_or(ClientError::Closed)?
     }
 
-    /// Durably queues a `Submit` command and clears the draft atomically.
-    pub fn send(&self, req: SendRequest) -> Result<PendingBubble> {
+    /// Durably queues a `Submit` command and clears the draft it came from atomically.
+    pub fn send(&self, req: SendRequest) -> Result<Queued> {
+        let take_over = (req.expected_draft_version, req.supersede_command_id);
         let kind = Kind::Submit(v1::Submit {
             task: req.task,
             session: req.session.clone(),
@@ -445,18 +545,18 @@ impl WovraClient {
             retry_safe: req.retry_safe,
             ..Default::default()
         });
-        self.enqueue_command(&req.command_id, &req.session, kind)
+        self.enqueue(&req.command_id, &req.session, kind, take_over)
     }
 
-    /// Durably queues a `FollowUp` command and clears the draft atomically.
-    pub fn follow_up(&self, req: FollowUpRequest) -> Result<PendingBubble> {
+    /// Durably queues a `FollowUp` command and clears the draft it came from atomically.
+    pub fn follow_up(&self, req: FollowUpRequest) -> Result<Queued> {
         let expected_rev = req.expected_rev.unwrap_or(REV_FROM_DEPENDENCY);
         let kind = Kind::FollowUp(v1::FollowUp {
             task: req.task,
             expected_rev,
             text: req.text,
         });
-        self.enqueue_command(&req.command_id, &req.session, kind)
+        self.enqueue(&req.command_id, &req.session, kind, (req.expected_draft_version, req.supersede_command_id))
     }
 
     /// Withdraws an unsent submission locally, or queues a `Cancel` command if
@@ -484,14 +584,41 @@ impl WovraClient {
         session: &str,
         kind: Kind,
     ) -> Result<PendingBubble> {
-        let command_id = command_id.to_owned();
+        self.enqueue(command_id, session, kind, (None, None)).map(|q| q.bubble)
+    }
+
+    /// `take_over` holds the draft version the text came from and the command it replaces.
+    fn enqueue(
+        &self,
+        id: &str,
+        session: &str,
+        kind: Kind,
+        (draft_version, supersede): (Option<u64>, Option<String>),
+    ) -> Result<Queued> {
+        if let Some(old) = &supersede
+            && command_id(old)? == id
+        {
+            return Err(ClientError::Invalid("a command cannot supersede itself".into()));
+        }
+        let id = id.to_owned();
         let session = session.to_owned();
         self.writer
             .run(move |db| {
                 db.write::<_, ClientError>(|t| {
-                    replica::save_intent(t, &command_id, &session, kind)
-                        .map(PendingBubble::from)
-                        .map_err(ClientError::from)
+                    // A repeated request that did its work before gets the same answer again.
+                    let repeated = t.intent(&id)?.is_some();
+                    if let Some(old) = supersede.filter(|_| !repeated) {
+                        if let Some(queued) = t.intent(&old)?.filter(|i| i.state != IntentState::Withdrawn) {
+                            return Ok(Queued {
+                                bubble: queued.into(),
+                                draft: DraftState::read(t, &session)?,
+                                already_queued: true,
+                            });
+                        }
+                        t.set_superseded(&old, &session)?;
+                    }
+                    let intent = replica::save_intent_from_draft(t, &id, &session, kind, draft_version)?;
+                    Ok(Queued { bubble: intent.into(), draft: DraftState::read(t, &session)?, already_queued: false })
                 })
             })
             .ok_or(ClientError::Closed)?
@@ -638,6 +765,10 @@ impl WovraClient {
         let env = envelope(&self.workspace, id, body);
         encode(&env).map_err(|e| ClientError::Invalid(e.to_string()))
     }
+}
+
+fn command_id(id: &str) -> Result<&str> {
+    if id.is_empty() { Err(ClientError::Invalid("empty command id".into())) } else { Ok(id) }
 }
 
 fn feed_of_body(body: &Body) -> Option<&str> {
@@ -821,6 +952,9 @@ impl ReplicaTx for TrackingTx<'_, '_> {
     fn set_draft(&mut self, session: &str, text: Option<&str>) -> wovra_store::Result<()> {
         self.inner.set_draft(session, text)
     }
+    fn draft_version(&self, session: &str) -> wovra_store::Result<u64> {
+        self.inner.draft_version(session)
+    }
     fn intent(&self, command_id: &str) -> wovra_store::Result<Option<Intent>> {
         self.inner.intent(command_id)
     }
@@ -835,6 +969,12 @@ impl ReplicaTx for TrackingTx<'_, '_> {
     }
     fn intents_of_task(&self, task: &str) -> wovra_store::Result<Vec<Intent>> {
         self.inner.intents_of_task(task)
+    }
+    fn superseded(&self, command_id: &str) -> wovra_store::Result<bool> {
+        self.inner.superseded(command_id)
+    }
+    fn set_superseded(&mut self, command_id: &str, session: &str) -> wovra_store::Result<()> {
+        self.inner.set_superseded(command_id, session)
     }
     fn home(&self) -> wovra_store::Result<Option<(String, u64)>> {
         self.inner.home()

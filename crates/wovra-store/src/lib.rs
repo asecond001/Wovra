@@ -13,7 +13,7 @@ mod serve;
 pub use home::HomeDb;
 pub use objects::ObjectStore;
 pub use queue::WriteQueue;
-pub use replica::{Page, ReplicaDb, SessionStats, SqlTx};
+pub use replica::{Owner, Page, REPLICA_SCHEMA_VERSION, ReplicaDb, SessionStats, SqlTx};
 pub use runner::RunnerDb;
 pub use serve::{HomeReader, serve, window_digest};
 
@@ -34,11 +34,17 @@ pub enum StoreError {
     Corrupt(String),
     #[error("database schema version {found} is newer than supported version {supported}")]
     NewerSchema { found: i64, supported: i64 },
+    /// Does not say whose it is.
+    #[error("this replica belongs to another account or workspace")]
+    OtherOwner,
+    #[error("this replica holds drafts or commands but does not say whose they are; it has to be claimed explicitly")]
+    Unclaimed,
     /// A test-injected crash. The handle is dead; reopen the database.
     #[error("injected crash {0:?}")]
     Crashed(Fault),
 }
 
+/// Version of the Home and Runner databases; the replica counts its own.
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
 
 impl StoreError {
@@ -80,6 +86,25 @@ pub enum Durability {
 }
 
 fn open(path: &Path, durability: Durability, schema: &str) -> Result<Connection> {
+    let conn = connect(path, durability)?;
+    if schema_version(&conn, SUPPORTED_SCHEMA_VERSION)? == 0 {
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE; {schema} PRAGMA user_version = {SUPPORTED_SCHEMA_VERSION}; COMMIT;"
+        ))?;
+    }
+    Ok(conn)
+}
+
+/// The stored version, if this build can handle it. 0 is an empty database.
+fn schema_version(conn: &Connection, supported: i64) -> Result<i64> {
+    match conn.query_row("PRAGMA user_version", [], |r| r.get(0))? {
+        found if found > supported => Err(StoreError::NewerSchema { found, supported }),
+        found if found < 0 => Err(StoreError::Corrupt(format!("invalid negative schema version {found}"))),
+        found => Ok(found),
+    }
+}
+
+fn connect(path: &Path, durability: Durability) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
@@ -101,32 +126,17 @@ fn open(path: &Path, durability: Durability, schema: &str) -> Result<Connection>
          PRAGMA cache_size = -16000;"
     ))?;
     conn.set_prepared_statement_cache_capacity(128);
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    match version {
-        0 => conn.execute_batch(&format!(
-            "BEGIN IMMEDIATE; {schema} PRAGMA user_version = {SUPPORTED_SCHEMA_VERSION}; COMMIT;"
-        ))?,
-        v if v == SUPPORTED_SCHEMA_VERSION => {}
-        v if v > SUPPORTED_SCHEMA_VERSION => {
-            return Err(StoreError::NewerSchema { found: v, supported: SUPPORTED_SCHEMA_VERSION });
-        }
-        v => return Err(StoreError::Corrupt(format!("invalid negative schema version {v}"))),
-    }
     Ok(conn)
 }
 
-pub(crate) fn open_readonly(path: &Path) -> Result<Connection> {
+pub(crate) fn open_readonly(path: &Path, version: i64) -> Result<Connection> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -16000;")?;
     conn.set_prepared_statement_cache_capacity(128);
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    match version {
-        v if v == SUPPORTED_SCHEMA_VERSION => Ok(conn),
-        v if v > SUPPORTED_SCHEMA_VERSION => {
-            Err(StoreError::NewerSchema { found: v, supported: SUPPORTED_SCHEMA_VERSION })
-        }
+    match schema_version(&conn, version)? {
+        v if v == version => Ok(conn),
         v => Err(StoreError::Corrupt(format!("unexpected schema version {v} in read-only replica"))),
     }
 }

@@ -67,6 +67,8 @@ pub enum SaveError<E> {
     IdReused,
     /// The session is no longer authorised on this device.
     Locked,
+    /// Another command took this one's place before it was queued, see [`supersede`].
+    Superseded,
 }
 
 impl<E> From<E> for SaveError<E> {
@@ -97,6 +99,18 @@ pub fn save_intent<T: ReplicaTx>(
     session: &str,
     kind: Kind,
 ) -> Result<Intent, SaveError<T::Error>> {
+    save_intent_from_draft(tx, command_id, session, kind, None)
+}
+
+/// Like [`save_intent`], but only clears the draft version the text was taken from. A draft
+/// saved since then, for example by another window, stays. `None` clears any draft.
+pub fn save_intent_from_draft<T: ReplicaTx>(
+    tx: &mut T,
+    command_id: &str,
+    session: &str,
+    kind: Kind,
+    draft_version: Option<u64>,
+) -> Result<Intent, SaveError<T::Error>> {
     let (task, text) = target(&kind).ok_or(SaveError::OnlineOnly)?;
     let feed = wovra_protocol::Feed::session(session).to_string();
     if tx.pos(&feed)?.is_some_and(|p| p.locked) {
@@ -105,6 +119,9 @@ pub fn save_intent<T: ReplicaTx>(
     let frame = freeze_command(command_id, kind).map_err(SaveError::Invalid)?;
     if let Some(old) = tx.intent(command_id)? {
         return if old.payload == frame.payload { Ok(old) } else { Err(SaveError::IdReused) };
+    }
+    if tx.superseded(command_id)? {
+        return Err(SaveError::Superseded);
     }
     // Commands on one task go out in the order the user gave them.
     let depends_on = if task.is_empty() {
@@ -131,9 +148,37 @@ pub fn save_intent<T: ReplicaTx>(
     };
     tx.put_intent(&intent)?;
     if intent.bubble.is_some() {
-        tx.set_draft(session, None)?;
+        save_draft(tx, session, None, draft_version)?;
     }
     Ok(tx.intent(command_id)?.unwrap_or(intent))
+}
+
+/// Stores or clears the draft unless it is no longer at the `expected` version. Returns
+/// whether it did.
+pub fn save_draft<T: ReplicaTx>(
+    tx: &mut T,
+    session: &str,
+    text: Option<&str>,
+    expected: Option<u64>,
+) -> Result<bool, T::Error> {
+    if let Some(version) = expected
+        && version != tx.draft_version(session)?
+    {
+        return Ok(false);
+    }
+    tx.set_draft(session, text)?;
+    Ok(true)
+}
+
+/// Gives up a command whose request may still be on its way, so that it and its replacement
+/// cannot both go out. If it was queued already, it is returned and stays as it is; otherwise
+/// it can never be queued afterwards.
+pub fn supersede<T: ReplicaTx>(tx: &mut T, command_id: &str, session: &str) -> Result<Option<Intent>, T::Error> {
+    let queued = tx.intent(command_id)?;
+    if queued.is_none() {
+        tx.set_superseded(command_id, session)?;
+    }
+    Ok(queued)
 }
 
 fn fail<T: ReplicaTx>(tx: &mut T, mut i: Intent, code: v1::ErrorCode, msg: &str) -> Result<(), T::Error> {

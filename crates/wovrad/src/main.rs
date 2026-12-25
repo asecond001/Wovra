@@ -1,77 +1,157 @@
-use std::{env, path::PathBuf, process::ExitCode};
-use wovrad::{DaemonState, bind_owner_only, serve_listener};
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use wovra_m1::CodexConfig;
+use wovrad::{DaemonConfig, DaemonState, LocalListener, default_replica_path, serve_listener};
 
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+const USAGE: &str = "wovrad [--socket PATH] [--db PATH] [--workspace ID] [--workspace-dir DIR]
+       [--state-dir DIR] [--account ID] [--rebind-workspace] [--claim-replica]
+
+Environment: WOVRA_SOCKET, WOVRA_DB, WOVRA_WORKSPACE, WOVRA_WORKSPACE_DIR, WOVRA_CODEX_BIN
+Tasks and the terminal need a workspace directory; there is no default.
+
+A workspace stays bound to the directory and repository it was first opened with. Pass
+--rebind-workspace once to confirm that it now means another one. Earlier tasks can then
+still be read, but not continued or published.
+
+Every account and workspace has a replica of its own below ~/.wovra/replicas. A replica
+belongs to the account and workspace that first opened it and is refused to all others, also
+when named with --db. One from an earlier version that holds drafts or commands but no owner
+needs --claim-replica once, to confirm that it is this account's.";
+
+/// How often postponed erasure and directory removal are tried again.
+const MAINTENANCE: Duration = Duration::from_secs(30);
+
+fn config(args: &[String]) -> Result<DaemonConfig, String> {
+    let base = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".wovra");
+    let path = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut db = path("WOVRA_DB");
+    let mut c = DaemonConfig::new(
+        PathBuf::new(),
+        env::var("WOVRA_WORKSPACE").unwrap_or_else(|_| "w1".into()),
+        path("WOVRA_SOCKET").unwrap_or_else(|| base.join("wovrad.sock")),
+    );
+    c.workspace_dir = path("WOVRA_WORKSPACE_DIR");
+    c.codex = CodexConfig { binary: path("WOVRA_CODEX_BIN"), auth_home: None };
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--rebind-workspace" {
+            c.rebind_workspace = true;
+            continue;
+        }
+        if flag == "--claim-replica" {
+            c.claim_replica = true;
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--socket" => c.socket_path = value.into(),
+            "--db" => db = Some(value.into()),
+            "--workspace" => c.workspace = value.clone(),
+            "--workspace-dir" => c.workspace_dir = Some(value.into()),
+            "--state-dir" => c.state_dir = Some(value.into()),
+            "--account" => c.account = value.clone(),
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    c.db_path = db.unwrap_or_else(|| {
+        // The device identity stays shared by all accounts of this installation.
+        c.state_dir.get_or_insert_with(|| base.join("wovra-state"));
+        let old = base.join("replica.db");
+        if old.exists() {
+            eprintln!("wovrad: {} from an earlier version is not used; open it with --db", old.display());
+        }
+        default_replica_path(&base, &c.account, &c.workspace)
+    });
+    Ok(c)
 }
 
-fn default_dir() -> PathBuf {
-    env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".wovra")
+#[cfg(unix)]
+async fn stop_requested() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("wovrad --socket <path> --db <path> [--workspace w1]");
-        return ExitCode::SUCCESS;
-    }
+#[cfg(not(unix))]
+async fn stop_requested() {
+    let _ = tokio::signal::ctrl_c().await;
+}
 
-    let base = default_dir();
-    let socket_path = flag(&args, "--socket")
-        .or_else(|| env::var("WOVRA_SOCKET").ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| base.join("wovrad.sock"));
-    let db_path = flag(&args, "--db")
-        .or_else(|| env::var("WOVRA_DB").ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| base.join("replica.db"));
-    let workspace = flag(&args, "--workspace")
-        .or_else(|| env::var("WOVRA_WORKSPACE").ok())
-        .unwrap_or_else(|| "w1".to_owned());
-
-    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        eprintln!("wovrad: failed to create db directory {}: {e}", parent.display());
-        return ExitCode::FAILURE;
-    }
-
-    let state = match DaemonState::open(&db_path, &workspace, &socket_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("wovrad: failed to open replica {}: {e}", db_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    let listener = match bind_owner_only(&socket_path) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("wovrad: failed to bind socket {}: {e}", socket_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
-
+async fn run(config: DaemonConfig) -> Result<(), String> {
+    let socket_path = config.socket_path.clone();
+    let db_path = config.db_path.clone();
+    let state = DaemonState::open(config).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let listener =
+        LocalListener::bind(&socket_path).map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
+    // Only a daemon that clients can reach continues work accepted before a restart.
+    let resumed = state.engine().resume_accepted_graphs().map_err(|e| e.to_string())?;
     println!(
-        "{{\"status\":\"ready\",\"pid\":{},\"uid\":{},\"socket\":\"{}\",\"db\":\"{}\"}}",
-        std::process::id(),
-        state.expected_uid(),
-        socket_path.display(),
-        db_path.display()
+        "{}",
+        serde_json::json!({
+            "status": "ready",
+            "pid": std::process::id(),
+            "socket": socket_path,
+            "db": db_path,
+            "account_id": state.engine().account_id(),
+            "workspace_id": state.engine().workspace_id(),
+            "workspace_dir": state.engine().workspace_dir(),
+            "repo_identity": state.engine().repo_identity(),
+            "resumed": resumed,
+        })
     );
 
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let engine = Arc::clone(state.engine());
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = tx.send(());
+        let mut tick = tokio::time::interval(MAINTENANCE);
+        loop {
+            tick.tick().await;
+            let engine = Arc::clone(&engine);
+            let done = tokio::task::spawn_blocking(move || engine.maintain()).await;
+            if let Ok(Err(e)) = done {
+                eprintln!("wovrad: maintenance: {e}");
+            }
+        }
     });
 
-    let res = serve_listener(listener, state, rx).await;
-    let _ = std::fs::remove_file(&socket_path);
-    match res {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        stop_requested().await;
+        let _ = stop.send(());
+    });
+    let engine = Arc::clone(state.engine());
+    serve_listener(listener, state, stopped).await;
+    let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("wovrad: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = config(&args).and_then(|c| runtime.block_on(run(c)));
+    // Calls still running keep only stored state; do not wait for them.
+    runtime.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("wovrad: listener error: {e}");
+            eprintln!("wovrad: {e}");
             ExitCode::FAILURE
         }
     }

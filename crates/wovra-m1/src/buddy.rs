@@ -12,6 +12,9 @@ pub struct Persona {
     pub output_format: String,
     pub model_preference: String,
     pub allowed_tools: Vec<String>,
+    /// Models a task may name explicitly. Empty: only the engine's own default.
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
     pub max_budget_units: u64,
 }
 
@@ -27,10 +30,13 @@ pub struct Buddy {
     pub shared_preferences: Vec<String>,
 }
 
+pub const LEAD_PERSONA: &str = "persona-lead";
+pub const WORKER_PERSONA: &str = "persona-worker-coder";
+
 pub fn default_personas() -> Vec<Persona> {
     vec![
         Persona {
-            id: "persona-lead".into(),
+            id: LEAD_PERSONA.into(),
             version: 1,
             name: "Lead 协调者".into(),
             role_summary: "拆解任务图、分配隔离 Worker 并主持集成测试".into(),
@@ -38,10 +44,11 @@ pub fn default_personas() -> Vec<Persona> {
             output_format: "structured-plan-and-diff".into(),
             model_preference: "codex".into(),
             allowed_tools: vec!["plan_dag".into(), "spawn_worker".into(), "integrate".into(), "memory_propose".into()],
+            allowed_models: vec![],
             max_budget_units: 100,
         },
         Persona {
-            id: "persona-worker-coder".into(),
+            id: WORKER_PERSONA.into(),
             version: 1,
             name: "隔离编码 Worker".into(),
             role_summary: "在独立 Git 副本内按边界实现改动并自测".into(),
@@ -49,6 +56,7 @@ pub fn default_personas() -> Vec<Persona> {
             output_format: "patch-and-test-summary".into(),
             model_preference: "codex".into(),
             allowed_tools: vec!["read_workspace".into(), "write_workspace".into(), "run_verify".into()],
+            allowed_models: vec![],
             max_budget_units: 30,
         },
         Persona {
@@ -60,6 +68,7 @@ pub fn default_personas() -> Vec<Persona> {
             output_format: "review-checklist".into(),
             model_preference: "codex".into(),
             allowed_tools: vec!["read_workspace".into(), "diff_inspect".into()],
+            allowed_models: vec![],
             max_budget_units: 20,
         },
     ]
@@ -72,7 +81,7 @@ pub fn default_buddies(local_device_id: &str) -> Vec<Buddy> {
             name: "流萤 · Lead".into(),
             title: "工作区主协调伙伴".into(),
             accent_hex: "#4F7CFF".into(),
-            persona_id: "persona-lead".into(),
+            persona_id: LEAD_PERSONA.into(),
             private_device_id: local_device_id.to_owned(),
             shared_preferences: vec!["中文沟通".into(), "结论先行".into(), "合入前必跑组合测试".into()],
         },

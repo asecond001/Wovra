@@ -1284,6 +1284,7 @@ name = "wovra-m1"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

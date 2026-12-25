@@ -138,18 +138,19 @@ fn a_bad_seal_discards_the_text_and_refetches() {
     assert!(next_backfill(&r, "s1", 40).unwrap().is_some());
 }
 
+fn submit(task: &str) -> v1::command::Kind {
+    v1::command::Kind::Submit(v1::Submit {
+        task: task.into(),
+        session: "s1".into(),
+        text: "hi".into(),
+        budget_units: 1,
+        ..Default::default()
+    })
+}
+
 #[test]
 fn unsent_work_can_be_withdrawn_but_sent_work_needs_home() {
     let mut r = MemReplica::default();
-    let submit = |t: &str| {
-        v1::command::Kind::Submit(v1::Submit {
-            task: t.into(),
-            session: "s1".into(),
-            text: "hi".into(),
-            budget_units: 1,
-            ..Default::default()
-        })
-    };
     save_intent(&mut r, "c1", "s1", submit("t1")).unwrap();
     let follow = v1::command::Kind::FollowUp(v1::FollowUp {
         task: "t1".into(),
@@ -169,4 +170,37 @@ fn unsent_work_can_be_withdrawn_but_sent_work_needs_home() {
 
     let decide = v1::command::Kind::Decide(v1::Decide::default());
     assert_eq!(save_intent(&mut r, "d1", "s1", decide), Err(SaveError::OnlineOnly));
+}
+
+/// An intent takes only the draft it was written from; a newer one survives in every order.
+#[test]
+fn an_intent_consumes_only_the_draft_it_came_from() {
+    let mut r = MemReplica::default();
+    r.set_draft("s1", Some("A")).unwrap();
+    let a = r.draft_version("s1").unwrap();
+    assert!(save_draft(&mut r, "s1", Some("B"), Some(a)).unwrap());
+    save_intent_from_draft(&mut r, "c1", "s1", submit("t1"), Some(a)).unwrap();
+    assert!(r.intents.contains_key("c1"));
+    assert_eq!(r.draft("s1").unwrap().as_deref(), Some("B"));
+
+    let b = r.draft_version("s1").unwrap();
+    save_intent_from_draft(&mut r, "c2", "s1", submit("t2"), Some(b)).unwrap();
+    assert_eq!((r.draft("s1").unwrap(), r.draft_version("s1").unwrap()), (None, b + 1));
+    // Clearing nothing is no change, a late save of the consumed version is refused.
+    r.set_draft("s1", None).unwrap();
+    assert_eq!(r.draft_version("s1").unwrap(), b + 1);
+    assert!(!save_draft(&mut r, "s1", Some("B"), Some(b)).unwrap());
+    assert_eq!(r.draft("s1").unwrap(), None);
+}
+
+#[test]
+fn a_superseded_command_is_never_queued_and_a_queued_one_not_superseded() {
+    let mut r = MemReplica::default();
+    assert_eq!(supersede(&mut r, "old", "s1"), Ok(None));
+    assert_eq!(save_intent(&mut r, "old", "s1", submit("t1")), Err(SaveError::Superseded));
+    let new = save_intent(&mut r, "new", "s1", submit("t2")).unwrap();
+    assert_eq!(supersede(&mut r, "new", "s1"), Ok(Some(new.clone())));
+    // Repeating the queued one stays harmless.
+    assert_eq!(save_intent(&mut r, "new", "s1", submit("t2")), Ok(new));
+    assert_eq!(r.intents.len(), 1);
 }
