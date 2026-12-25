@@ -1,0 +1,497 @@
+import Foundation
+
+/// Production UniFFI pairing provider directly invoking Rust `wovra-net` / `wovra-ffi`
+/// (`ffiPairBegin` and `ffiPairFinish`) off the main thread.
+final class LiveFfiPairingProvider: WovraPairingProvider {
+    private let queue = DispatchQueue(label: "dev.wovra.ffi.pairing", qos: .userInitiated)
+
+    func beginPairing(qrPayload: String, deviceName: String) async throws -> PairingSessionInfo {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                assert(!Thread.isMainThread, "LiveFfiPairingProvider.beginPairing must never run on main thread")
+                do {
+                    let s = try ffiPairBegin(qrPayload: qrPayload, deviceName: deviceName)
+                    cont.resume(returning: PairingSessionInfo(
+                        pairingId: s.pairingId,
+                        workspace: s.workspace,
+                        homeCertFp: s.homeCertFp,
+                        shortCode: s.shortCode,
+                        pairingAddr: s.pairingAddr,
+                        syncAddr: s.syncAddr,
+                        clientKeyPem: s.clientKeyPem,
+                        expiresAtMs: s.expiresAtMs
+                    ))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error))
+                }
+            }
+        }
+    }
+
+    func finishPairing(session: PairingSessionInfo) async throws -> PairedIdentity {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                assert(!Thread.isMainThread, "LiveFfiPairingProvider.finishPairing must never run on main thread")
+                do {
+                    let ffiSession = FfiPairingSession(
+                        pairingId: session.pairingId,
+                        workspace: session.workspace,
+                        homeCertFp: session.homeCertFp,
+                        shortCode: session.shortCode,
+                        pairingAddr: session.pairingAddr,
+                        syncAddr: session.syncAddr,
+                        clientKeyPem: session.clientKeyPem,
+                        expiresAtMs: session.expiresAtMs
+                    )
+                    let id = try ffiPairFinish(session: ffiSession)
+                    cont.resume(returning: PairedIdentity(
+                        workspace: id.workspace,
+                        deviceId: id.deviceId,
+                        homeCertPem: id.homeCertPem,
+                        clientCertPem: id.clientCertPem,
+                        clientKeyPem: id.clientKeyPem,
+                        syncAddr: id.syncAddr,
+                        homeCertFp: id.homeCertFp
+                    ))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error))
+                }
+            }
+        }
+    }
+}
+
+/// Production UniFFI sync transport directly wrapping `FfiSyncHandle`.
+/// - All FFI calls run on a dedicated background serial queue, never blocking UIKit main thread.
+/// - Passes a Data-Protected `wovra-object-staging/` directory on connect (P1-8).
+/// - Returns real `authorizedSessions()` without faking current session on empty catalog (R2 P0-3).
+/// - Supports `reconnectIfNeeded()` & `.disconnected` control events for Home-restart recovery (R2 P1-5).
+final class LiveFfiSyncTransport: WovraSyncTransport {
+    private let queue = DispatchQueue(label: "dev.wovra.ffi.sync", qos: .userInitiated)
+    private var syncHandle: FfiSyncHandle?
+    private var clientHandle: WovraReplicaHandle?
+    private var activeSessionName: String = ReplicaService.defaultSession
+    private(set) var lastStagingDirURL: URL?
+
+    func connect(
+        replicaService: ReplicaService,
+        identity: PairedIdentity,
+        activeSession: String,
+        stagingDir: URL
+    ) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                assert(!Thread.isMainThread, "LiveFfiSyncTransport.connect must never run on main thread")
+                do {
+                    guard let client = replicaService.rawFfiHandle() else {
+                        throw SyncTransportError.invalid(message: "本地副本尚未打开")
+                    }
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    try? fm.setAttributes(
+                        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                        ofItemAtPath: stagingDir.path
+                    )
+                    self.lastStagingDirURL = stagingDir
+                    self.activeSessionName = activeSession
+
+                    self.syncHandle?.disconnect()
+                    self.clientHandle = client
+                    let ffiIdentity = FfiPairedIdentity(
+                        workspace: identity.workspace,
+                        deviceId: identity.deviceId,
+                        homeCertPem: identity.homeCertPem,
+                        clientCertPem: identity.clientCertPem,
+                        clientKeyPem: identity.clientKeyPem,
+                        syncAddr: identity.syncAddr,
+                        homeCertFp: identity.homeCertFp
+                    )
+                    self.syncHandle = try FfiSyncHandle.connect(
+                        client: client,
+                        identity: ffiIdentity,
+                        activeSession: activeSession,
+                        stagingDir: stagingDir.path
+                    )
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: activeSession))
+                }
+            }
+        }
+    }
+
+    func setActiveSession(_ session: String) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                self.activeSessionName = session
+                guard let handle = self.syncHandle else {
+                    cont.resume()
+                    return
+                }
+                do {
+                    try handle.setActiveSession(session: session)
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: session))
+                }
+            }
+        }
+    }
+
+    /// Gate 2 R3 P0-1: Queries Rust's throwing `getSessionDirectory()` (never swallows errors into `[]`).
+    func authorizedSessionDirectory() async throws -> SessionDirectorySnapshot {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(throwing: SyncTransportError.network(message: "同步连接尚未建立，无法查询授权会话目录"))
+                    return
+                }
+                do {
+                    let dir = try handle.getSessionDirectory()
+                    cont.resume(returning: Self.mapDirectory(dir))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                }
+            }
+        }
+    }
+
+    func pollEvents(maxEvents: UInt32) async throws -> [SyncEvent] {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(returning: [])
+                    return
+                }
+                let events = handle.pollEvents(maxEvents: maxEvents).map(Self.mapEvent)
+                cont.resume(returning: events)
+            }
+        }
+    }
+
+    func listSessionTasks(session: String) async throws -> [SessionTaskRef] {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(returning: [])
+                    return
+                }
+                let tasks = handle.listSessionTasks(session: session).map { t in
+                    SessionTaskRef(
+                        taskId: t.taskId,
+                        rev: t.rev,
+                        state: t.state,
+                        submitCommandId: t.submitCommandId
+                    )
+                }
+                cont.resume(returning: tasks)
+            }
+        }
+    }
+
+    func syncOnce() async throws -> SyncStatusSnapshot {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(throwing: SyncTransportError.network(message: "同步连接尚未建立"))
+                    return
+                }
+                do {
+                    let s = try handle.syncOnce()
+                    cont.resume(returning: Self.mapStatus(s))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                }
+            }
+        }
+    }
+
+    func reconnectIfNeeded() async throws -> SyncStatusSnapshot {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(throwing: SyncTransportError.network(message: "同步连接尚未建立"))
+                    return
+                }
+                do {
+                    let s = try handle.reconnectIfNeeded()
+                    cont.resume(returning: Self.mapStatus(s))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                }
+            }
+        }
+    }
+
+    func currentStatus() async -> SyncStatusSnapshot {
+        await withCheckedContinuation { cont in
+            queue.async {
+                if let handle = self.syncHandle {
+                    cont.resume(returning: Self.mapStatus(handle.status()))
+                } else {
+                    cont.resume(returning: .empty)
+                }
+            }
+        }
+    }
+
+    func currentMetrics() async -> SyncMetricsSnapshot {
+        await withCheckedContinuation { cont in
+            queue.async {
+                if let handle = self.syncHandle {
+                    let m = handle.metrics()
+                    cont.resume(returning: SyncMetricsSnapshot(
+                        connectMs: Double(m.connectMs),
+                        catchupMs: Double(m.catchupMs),
+                        lastEventLatencyMs: Double(m.lastEventLatencyMs),
+                        bytesRx: m.bytesRx,
+                        bytesTx: m.bytesTx,
+                        reconnectCount: m.reconnectCount
+                    ))
+                } else {
+                    cont.resume(returning: .zero)
+                }
+            }
+        }
+    }
+
+    func listApprovals() async throws -> [ApprovalItem] {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(throwing: SyncTransportError.onlineOnly)
+                    return
+                }
+                do {
+                    let list = try handle.listApprovals().map(Self.mapApproval)
+                    cont.resume(returning: list)
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                }
+            }
+        }
+    }
+
+    func decideApproval(approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(throwing: SyncTransportError.onlineOnly)
+                    return
+                }
+                do {
+                    let ffiVerdict: FfiApprovalVerdict = (verdict == .approve) ? .approve : .deny
+                    let updated = try handle.decideApproval(
+                        approvalId: approval.approvalId,
+                        actionId: approval.actionId,
+                        paramsDigestHex: approval.paramsDigestHex,
+                        policyGeneration: approval.policyGeneration,
+                        verdict: ffiVerdict
+                    )
+                    cont.resume(returning: Self.mapApproval(updated))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                }
+            }
+        }
+    }
+
+    func fetchObjectDiff(objectSha256: String, session: String) async throws -> String {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let handle = self.syncHandle else {
+                    cont.resume(throwing: SyncTransportError.notCachedOffline)
+                    return
+                }
+                do {
+                    let diff = try handle.fetchObjectDiff(objectSha256: objectSha256, session: session)
+                    cont.resume(returning: diff)
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: session))
+                }
+            }
+        }
+    }
+
+    func confirmReauthorizationCommitted(session: String, policyGeneration: UInt64) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard let handle = self.syncHandle, let client = self.clientHandle else {
+                    cont.resume(throwing: SyncTransportError.network(message: "同步连接未就绪"))
+                    return
+                }
+                do {
+                    let dir = try handle.getSessionDirectory()
+                    let allowed = (dir.mode == .all || dir.sessions.contains(session))
+                        && !dir.revokedSessions.contains(session)
+                    guard dir.policyGeneration >= policyGeneration && allowed else {
+                        cont.resume(throwing: SyncTransportError.reverifyRequired(
+                            message: "Rust 尚未确认会话 \(session) 在代次 \(policyGeneration) 的重授清理提交"
+                        ))
+                        return
+                    }
+                    // Verify on the real Rust WovraReplicaHandle that single-transaction old-gen cleanup + unlock
+                    // has actually committed (throws SessionLocked / ReverifyRequired / DiskFull if uncommitted!).
+                    _ = try client.page(session: session, before: nil, limit: 1)
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: session))
+                }
+            }
+        }
+    }
+
+    func disconnect() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.syncHandle?.disconnect()
+                self.syncHandle = nil
+                self.clientHandle = nil
+                cont.resume()
+            }
+        }
+    }
+
+    private static func mapOutcome(_ o: FfiSyncOutcome) -> SyncOutcome {
+        switch o {
+        case .complete: return .complete
+        case .incomplete: return .incomplete
+        case .failed: return .failed
+        }
+    }
+
+    private static func mapDirectory(_ d: FfiSessionDirectory) -> SessionDirectorySnapshot {
+        SessionDirectorySnapshot(
+            allSessions: d.mode == .all,
+            sessions: d.sessions,
+            policyGeneration: d.policyGeneration,
+            revokedSessions: d.revokedSessions,
+            reauthorizedSessions: d.reauthorizedSessions
+        )
+    }
+
+    /// Maps `FfiSyncStatus` directly reusing the authoritative `sessionDirectory` verified
+    /// by Rust during the same `syncOnce()` / `reconnectIfNeeded()` turn — ZERO secondary RPCs! (R3 P0-1, P1-2)
+    private static func mapStatus(_ s: FfiSyncStatus) -> SyncStatusSnapshot {
+        let outcome = mapOutcome(s.outcome)
+        let directory = s.sessionDirectory.map(mapDirectory)
+        return SyncStatusSnapshot(
+            connected: s.connected,
+            revoked: s.revoked,
+            outcome: outcome,
+            lastSyncMs: s.lastSyncMs,
+            homeId: s.homeId,
+            homeEpoch: s.homeEpoch,
+            policyGeneration: s.policyGeneration,
+            pendingOutboxCount: s.pendingOutboxCount,
+            lastError: s.lastError,
+            sessionDirectory: directory
+        )
+    }
+
+    private static func mapApproval(_ a: FfiApproval) -> ApprovalItem {
+        ApprovalItem(
+            approvalId: a.approvalId,
+            taskId: a.taskId,
+            actionId: a.actionId,
+            title: a.title,
+            summary: a.summary,
+            diffPreview: a.diffPreview,
+            paramsDigestHex: a.paramsDigestHex,
+            policyGeneration: a.policyGeneration,
+            expiresAtMs: a.expiresAtMs,
+            status: a.status,
+            decidedBy: a.decidedBy
+        )
+    }
+
+    private static func mapEvent(_ e: FfiSyncEvent) -> SyncEvent {
+        switch e {
+        case .blocksChanged(let session, let maxOrd, let generation):
+            return .blocksChanged(session: session, maxOrd: maxOrd, generation: generation)
+        case .sessionRevoked(let session, let reason, let policyGeneration):
+            return .sessionRevoked(session: session, policyGeneration: policyGeneration, reason: reason)
+        case .deviceRevoked(let reason):
+            return .deviceRevoked(reason: reason)
+        case .disconnected(let reason):
+            return .disconnected(reason: reason)
+        case .approvalsUpdated:
+            return .approvalsUpdated
+        case .outboxUpdated(let session):
+            return .outboxUpdated(session: session)
+        }
+    }
+}
+
+/// Centralized mapping from UniFFI `FfiError` & Foundation storage errors to `SyncTransportError`.
+/// Strictly isolates `PermissionDenied`, `SessionLocked`, `TlsUntrusted`, `OfflineGrantExpired`, and `DeviceRevoked`.
+enum LiveFfiErrorMapper {
+    static func map(_ error: Error, defaultSession: String = ReplicaService.defaultSession) -> SyncTransportError {
+        if let syncErr = error as? SyncTransportError {
+            return syncErr
+        }
+        if let ffiErr = error as? FfiError {
+            switch ffiErr {
+            case .OfflineGrantExpired(let message):
+                return .offlineGrantExpired(expiresAtMs: 0, policyGeneration: 0, message: message)
+            case .PermissionDenied(let message):
+                return .permissionDenied(message: message)
+            case .SessionLocked(let session):
+                return .sessionLocked(session: session, message: "会话 \(session) 已被锁定")
+            case .TlsUntrusted(let message):
+                return .tlsUntrusted(message: message)
+            case .DeviceRevoked(let message):
+                return .deviceRevoked(message: message)
+            case .ReverifyRequired(let message):
+                return .reverifyRequired(message: message)
+            case .DiskFull(let message):
+                return .diskFull(message: message)
+            case .Network(let message):
+                return .network(message: message)
+            case .PairingFailed(let message):
+                return .pairingFailed(message: message)
+            case .VersionConflict(let currentRev, let message):
+                return .versionConflict(currentRev: currentRev, message: message)
+            case .NotCachedOffline:
+                return .notCachedOffline
+            case .OnlineOnly:
+                return .onlineOnly
+            case .Locked:
+                return .sessionLocked(session: defaultSession, message: "会话已锁定")
+            case .Storage(let message):
+                if isDiskFullMessage(message) {
+                    return .diskFull(message: message)
+                }
+                return .invalid(message: message)
+            case .Corrupt(let message), .Invalid(let message):
+                return .invalid(message: message)
+            case .NewerVersion(let found, let supported):
+                return .invalid(message: "数据库版本 \(found) 高于客户端支持版本 \(supported)")
+            case .IdReused:
+                return .invalid(message: "命令 ID 重复且内容不一致")
+            case .Closed:
+                return .invalid(message: "本地副本写入队列已关闭")
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError {
+            return .diskFull(message: ns.localizedDescription)
+        }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) {
+            return .diskFull(message: ns.localizedDescription)
+        }
+        if isDiskFullMessage(error.localizedDescription) {
+            return .diskFull(message: error.localizedDescription)
+        }
+        return .invalid(message: error.localizedDescription)
+    }
+
+    static func isDiskFullMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("disk full")
+            || lower.contains("database or disk is full")
+            || lower.contains("no space left")
+            || lower.contains("enospc")
+            || lower.contains("sqlite_full")
+    }
+}

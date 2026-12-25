@@ -356,6 +356,35 @@ pub fn cancel_submission<T: ReplicaTx>(
     Ok(LocalCancel::Queued)
 }
 
+/// Cancels any confirmed formal task by `(task_id, expected_rev)`, even when the task was
+/// submitted by another device and this replica holds no local `Submit` intent for it.
+pub fn cancel_task<T: ReplicaTx>(
+    tx: &mut T,
+    session: &str,
+    task_id: &str,
+    expected_rev: u64,
+    cancel_id: &str,
+) -> Result<LocalCancel, SaveError<T::Error>> {
+    // Withdraw any unsent local follow-ups/commands still sitting in `Saved` for this task.
+    for mut i in tx
+        .intents_of_task(task_id)?
+        .into_iter()
+        .filter(|i| i.state == IntentState::Saved)
+    {
+        i.state = IntentState::Withdrawn;
+        tx.put_intent(&i)?;
+    }
+    let kind = Kind::Cancel(v1::Cancel {
+        task: task_id.to_owned(),
+        expected_rev,
+        submit_command: String::new(),
+    });
+    let mut cancel = save_intent(tx, cancel_id, session, kind)?;
+    cancel.depends_on = None;
+    tx.put_intent(&cancel)?;
+    Ok(LocalCancel::Queued)
+}
+
 /// Local bubbles still needing display: not yet replaced by their formal block.
 pub fn pending_bubbles<T: ReplicaTx>(tx: &T, session: &str) -> Result<Vec<Intent>, T::Error> {
     let mut out = vec![];

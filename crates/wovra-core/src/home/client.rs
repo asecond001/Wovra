@@ -447,6 +447,13 @@ fn decide(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::Decide) -> Res {
         return Err(conflict("approval expired"));
     }
     let mut e = tx.effect(&a.action_id).ok_or_else(|| Reject::new(ErrorCode::NotFound, "no action"))?;
+    if e.state != EffectState::Proposed
+        || e.approval.as_deref() != Some(a.id.as_str())
+        || e.task != a.task
+        || e.params_digest != a.params_digest
+    {
+        return Err(conflict("approval no longer matches the active effect"));
+    }
     let mut t = tx.task(&a.task).ok_or_else(|| Reject::new(ErrorCode::NotFound, "no task"))?;
     let approve = m.verdict == Verdict::Approve as i32;
     a.state = if approve { v1::ApprovalState::Approved } else { v1::ApprovalState::Refused };

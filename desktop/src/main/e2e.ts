@@ -248,8 +248,12 @@ async function checkSecurity(page: Page): Promise<void> {
   const foreignCode = await foreign.webContents.executeJavaScript(
     `window.wovra.ping().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
   );
+  const foreignM2Code = await foreign.webContents.executeJavaScript(
+    `window.wovra.m2HomeStatus().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
+  );
   foreign.destroy();
   equal("unregistered window with the same page is refused", foreignCode, "ERR_IPC_UNTRUSTED_SENDER");
+  equal("unregistered window is refused on M2 IPC", foreignM2Code, "ERR_IPC_UNTRUSTED_SENDER");
 
   const sha = "a".repeat(40);
   const binding = `{candidate_sha:"${sha}",expected_target_sha:"${sha}",test_digest:"sha256:0123456789"}`;
@@ -278,6 +282,84 @@ async function checkSecurity(page: Page): Promise<void> {
     ["page limit", `page("main", null, 100000)`],
     ["graph id path", `m1GetGraph("../../etc")`],
     ["broken layout", `m1SetLayout({schema_version:1,root:{type:"panel"}})`],
+    ["m2 start shell host", `m2HomeStart({bind_host:"127.0.0.1;id"})`],
+    ["m2 start bad port", `m2HomeStart({pairing_port:70000})`],
+    ["m2 start extra field", `m2HomeStart({unknown:1})`],
+    ["m2 invite short ttl", `m2CreateInvite({ttl_secs:1})`],
+    ["m2 invite ttl over 120s", `m2CreateInvite({ttl_secs:121})`],
+    [
+      "m2 pairing empty short_code",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"",roles:["read"],session_access:{mode:"only",sessions:["main"]}})`,
+    ],
+    [
+      "m2 pairing empty roles",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"123456",roles:[],session_access:{mode:"only",sessions:["main"]}})`,
+    ],
+    [
+      "m2 pairing unknown role",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"123456",roles:["admin"],session_access:{mode:"only",sessions:["main"]}})`,
+    ],
+    [
+      "m2 pairing legacy allowed_sessions refused",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"123456",roles:["read"],allowed_sessions:["main"]})`,
+    ],
+    [
+      "m2 pairing wildcard in only sessions",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"123456",roles:["read"],session_access:{mode:"only",sessions:["*"]}})`,
+    ],
+    [
+      "m2 pairing extra field in all mode",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"123456",roles:["read"],session_access:{mode:"all",sessions:[]}})`,
+    ],
+    [
+      "m2 pairing unknown access mode",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"123456",roles:["read"],session_access:{mode:"any"}})`,
+    ],
+    [
+      "m2 pairing bad session",
+      `m2ApprovePairing({pairing_id:"p1",short_code:"123456",roles:["read"],session_access:{mode:"only",sessions:["../bad"]}})`,
+    ],
+    [
+      "m2 approval boolean verdict",
+      `m2DecideApproval({approval_id:"ap/1.1",action_id:"act1",params_digest_hex:"${"a".repeat(64)}",policy_generation:1,verdict:true})`,
+    ],
+    [
+      "m2 approval invalid verdict",
+      `m2DecideApproval({approval_id:"ap/1.1",action_id:"act1",params_digest_hex:"${"a".repeat(64)}",policy_generation:1,verdict:"yes"})`,
+    ],
+    [
+      "m2 approval non-hex digest",
+      `m2DecideApproval({approval_id:"ap/1.1",action_id:"act1",params_digest_hex:"not-a-hex-digest",policy_generation:1,verdict:"approve"})`,
+    ],
+    [
+      "m2 approval zero policy_generation",
+      `m2DecideApproval({approval_id:"ap/1.1",action_id:"act1",params_digest_hex:"${"a".repeat(64)}",policy_generation:0,verdict:"approve"})`,
+    ],
+    [
+      "m2 approval traversal id",
+      `m2DecideApproval({approval_id:"ap/../1",action_id:"act1",params_digest_hex:"${"a".repeat(64)}",policy_generation:1,verdict:"approve"})`,
+    ],
+    [
+      "m2 approval leading slash id",
+      `m2DecideApproval({approval_id:"/ap/1",action_id:"act1",params_digest_hex:"${"a".repeat(64)}",policy_generation:1,verdict:"approve"})`,
+    ],
+    [
+      "m2 approval double slash id",
+      `m2DecideApproval({approval_id:"ap//1",action_id:"act1",params_digest_hex:"${"a".repeat(64)}",policy_generation:1,verdict:"approve"})`,
+    ],
+    [
+      "m2 approval whitespace id",
+      `m2DecideApproval({approval_id:"ap/1 2",action_id:"act1",params_digest_hex:"${"a".repeat(64)}",policy_generation:1,verdict:"approve"})`,
+    ],
+    ["m2 revoke bad device id", `m2RevokeDevice("../etc")`],
+    [
+      "m2 sessions bad session id",
+      `m2SetDeviceSessions("dev-1", {mode:"only",sessions:["../bad"]})`,
+    ],
+    [
+      "m2 sessions wildcard in only",
+      `m2SetDeviceSessions("dev-1", {mode:"only",sessions:["*"]})`,
+    ],
   ];
   for (const [name, call] of invalid) {
     equal(`invalid argument: ${name}`, await page.code(call), "ERR_IPC_INVALID_ARG");
@@ -2053,6 +2135,515 @@ async function checkLayoutTree(): Promise<void> {
   testHooks.overview = undefined;
 }
 
+/**
+ * Verifies the M2 Devices/Pairing/Online-Approvals panel end-to-end:
+ * 1) Live wovrad M2 RPCs (must exist — no silent skip!): Home start/stop, 2-min invite + SVG QR,
+ *    genuine UI approval of a real `ap/...` approval (must succeed with zero error and move to
+ *    decided list), and genuine concurrent conflict on a second `ap/...` approval asserting the
+ *    exact Home conflict error code, winner, and terminal status.
+ * 2) Explicit `session_access` (`only` empty != `all`, secondary confirm for `all`), real
+ *    `connected` online/offline state, protected `home-local` operator card, and device revocation.
+ * 3) Desktop timeline ↔ Home sync pump: desktop send promoted to Home block and remote/phone
+ *    follow-up rendered live in Desktop's SessionPanel without reloading.
+ */
+async function checkM2DevicesAndApprovals(): Promise<void> {
+  const daemonSupportsM2 = await withDaemon((s) => s.m1.m1Call("m2.home.status")).then(
+    () => true,
+    () => false
+  );
+  check("m2 live: wovrad implements m2.home.status", daemonSupportsM2);
+
+  const page = await Page.open();
+  await page.click('[data-left-tab="devices"]');
+  await page.until(`document.querySelector('[data-panel="devices-pairing"]')`, "M2 panel open");
+
+  if (daemonSupportsM2) {
+    await page.click('[data-action="m2-home-start"]');
+    await page.until(
+      `document.querySelector('[data-m2="home-running"]')?.innerText.includes("运行中")`,
+      "M2 live home started"
+    );
+    await page.until(
+      `document.querySelector('[data-m2-local-operator="home-local"]')`,
+      "M2 live home-local operator shown"
+    );
+    equal(
+      "m2 live: home-local is separated and has no revoke button",
+      await page.count('[data-m2-local-operator="home-local"] [data-action="m2-revoke-device"]'),
+      0
+    );
+
+    await page.click('[data-action="m2-create-invite"]');
+    await page.until(`document.querySelector('[data-m2="qr-svg"] path')`, "M2 live QR rendered");
+    const liveQr = await page.js<{ payload: string; pathLen: number; countdown: string }>(`({
+      payload: document.querySelector('[data-m2="qr-payload"]')?.innerText ?? "",
+      pathLen: (document.querySelector('[data-m2="qr-svg"] path')?.getAttribute("d") ?? "").length,
+      countdown: document.querySelector('[data-m2="invite-countdown"]')?.innerText ?? ""
+    })`);
+    check(
+      "m2 live: invite generates SVG QR, JSON payload, and <=120s countdown",
+      liveQr.payload.length > 10 && liveQr.pathLen > 50 && /\d+s/.test(liveQr.countdown),
+      liveQr
+    );
+
+    // P1-1(a): Real UI approval on a real slash-scoped Home approval ID (e.g. `ap/1.1`) MUST SUCCEED.
+    await page.click('[data-action="m2-create-test-approval"]');
+    await page.until(`document.querySelector('[data-m2-approval]')`, "M2 live approval #1 listed");
+    const firstId = await page.js<string>(
+      `document.querySelector('[data-m2-approval]').dataset.m2Approval`
+    );
+    check("m2 live: Home created a valid approval ID (allows slash like ap/1.1)", firstId.length > 0, firstId);
+    await page.click(`[data-m2-approval="${firstId}"] [data-action="m2-approval-approve"]`);
+    await page.until(
+      `document.querySelector('[data-m2-decided-approval="${firstId}"]')`,
+      "M2 live approval #1 succeeded and moved to decided list"
+    );
+    equal(
+      "m2 live: genuine UI approval of ap/... succeeds with zero error",
+      [
+        await page.count('[data-m2="approval-error"]'),
+        await page.count(`[data-m2-approval="${firstId}"]`),
+        await page.js<string>(
+          `document.querySelector('[data-m2-decided-approval="${firstId}"]').dataset.m2ApprovalStatus`
+        ),
+        (await page.text(`[data-m2-decided-approval="${firstId}"] [data-m2="decided-by"]`)).includes(
+          "home-local"
+        ),
+      ],
+      [0, 0, "approved", true]
+    );
+
+    // P1-1(b): Second real approval — first client approves directly, then UI clicks approve and
+    // must receive the genuine Home conflict code (NEVER ERR_IPC_INVALID_ARG) and display winner.
+    await page.click('[data-action="m2-create-test-approval"]');
+    await page.until(`document.querySelector('[data-m2-approval]')`, "M2 live approval #2 listed");
+    const secondId = await page.js<string>(
+      `document.querySelector('[data-m2-approval]').dataset.m2Approval`
+    );
+    const liveStatus = (await withDaemon((s) => s.m1.m1Call("m2.home.status"))) as {
+      pending_approvals: {
+        approval_id: string;
+        action_id: string;
+        params_digest_hex: string;
+        policy_generation: number;
+      }[];
+    };
+    const liveApp = liveStatus.pending_approvals.find((a) => a.approval_id === secondId);
+    check("m2 live: second pending approval found on Home", liveApp !== undefined, secondId);
+    if (liveApp) {
+      const winnerRes = (await withDaemon((s) =>
+        s.m1.m1Call("m2.approval.decide", {
+          approval_id: liveApp.approval_id,
+          action_id: liveApp.action_id,
+          params_digest_hex: liveApp.params_digest_hex,
+          policy_generation: liveApp.policy_generation,
+          verdict: "approve",
+        })
+      )) as { status: string; decided_by?: string | null };
+      equal(
+        "m2 live: first concurrent decider wins with approved status",
+        [winnerRes.status.toLowerCase(), Boolean(winnerRes.decided_by)],
+        ["approved", true]
+      );
+      await page.click(`[data-m2-approval="${secondId}"] [data-action="m2-approval-approve"]`);
+      await page.until(`document.querySelector('[data-m2="approval-error"].host-error')`, "M2 live conflict shown");
+      const errText = await page.text('[data-m2="approval-error"]');
+      check(
+        "m2 live: second decider gets real Home conflict code (not ERR_IPC_INVALID_ARG)",
+        /ERR_(VERSION|APPROVAL)_CONFLICT/.test(errText) && !errText.includes("ERR_IPC_INVALID_ARG"),
+        errText
+      );
+      await page.until(
+        `document.querySelector('[data-m2-decided-approval="${secondId}"]')`,
+        "M2 live approval #2 moved to decided list"
+      );
+      const decidedMeta = await page.text(`[data-m2-decided-approval="${secondId}"] [data-m2="decided-by"]`);
+      check(
+        "m2 live: decided list shows winner identity and terminal state",
+        decidedMeta.includes(String(winnerRes.decided_by)) && decidedMeta.includes("approved"),
+        decidedMeta
+      );
+    }
+
+    // P1-2: Desktop timeline ↔ Home sync pump verification: send via normal Desktop composer,
+    // verify delivery to Home and peer follow-up syncing back into Desktop's SessionPanel.
+    await showComposer(page);
+    const desktopMsg = "桌面经Home同步测试消息-M2";
+    await page.click(COMPOSER);
+    await page.type(desktopMsg);
+    await page.enter();
+    const syncedDesktop = await withDaemon(async (s) => {
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline) {
+        const p = await s.data.page("main", null, 20);
+        if (p.blocks.some((b) => b.text.includes(desktopMsg))) return true;
+        await sleep(150);
+      }
+      return false;
+    });
+    check("m2 sync: desktop composer send delivers via Home into formal timeline block", syncedDesktop);
+    if (syncedDesktop) {
+      await page.until(
+        `document.querySelector(".timeline")?.innerText.includes(${JSON.stringify(desktopMsg)})`,
+        "desktop timeline shows synced block"
+      );
+      check("m2 sync: desktop SessionPanel renders synced block live", true);
+    }
+
+    await page.click('[data-left-tab="devices"]');
+    await page.click('[data-action="m2-home-stop"]');
+    await page.until(
+      `document.querySelector('[data-m2="home-running"]')?.innerText.includes("已停止")`,
+      "M2 live home stopped"
+    );
+  }
+
+  // Deterministic UI workflow for explicit `session_access`, real `connected` status, protected
+  // `home-local`, short-code pairing, revocation, and decided approval separation through the real
+  // preload -> IPC validator -> contract decoder -> React panel pipeline.
+  const digestHex = "b".repeat(64);
+  type SimAccess = { mode: "all" } | { mode: "only"; sessions: string[] };
+  const sim = {
+    running: false,
+    workspace: resolveConfig().workspace,
+    home_id: "home-e2e-m2",
+    home_epoch: 1,
+    policy_generation: 1,
+    pairing_addr: null as string | null,
+    sync_addr: null as string | null,
+    home_cert_fp: "sha256:" + "c".repeat(64),
+    devices: [
+      {
+        device_id: "home-local",
+        name: "home-local",
+        roles: ["read", "submit", "approve", "execute", "manage"],
+        session_access: { mode: "all" } as SimAccess,
+        cert_fp: "sha256:" + "c".repeat(64),
+        connected: true,
+        is_local_operator: true,
+        revoked: false,
+      },
+    ] as {
+      device_id: string;
+      name: string;
+      roles: string[];
+      session_access: SimAccess;
+      cert_fp: string;
+      connected: boolean;
+      is_local_operator: boolean;
+      revoked: boolean;
+    }[],
+    pending_pairings: [] as {
+      pairing_id: string;
+      device_name: string;
+      short_code: string;
+      requested_roles: string[];
+      expires_at_ms: number;
+    }[],
+    pending_approvals: [] as {
+      approval_id: string;
+      task_id: string;
+      action_id: string;
+      title: string;
+      summary: string;
+      diff_preview: string;
+      params_digest_hex: string;
+      policy_generation: number;
+      expires_at_ms: number;
+      status: string;
+      decided_by: string | null;
+    }[],
+    decided_approvals: [] as {
+      approval_id: string;
+      task_id: string;
+      action_id: string;
+      title: string;
+      summary: string;
+      diff_preview: string;
+      params_digest_hex: string;
+      policy_generation: number;
+      expires_at_ms: number;
+      status: string;
+      decided_by: string | null;
+    }[],
+  };
+
+  testHooks.m2Call = async (method, params) => {
+    switch (method) {
+      case "m2.home.status":
+        return { ...sim };
+      case "m2.home.start":
+        sim.running = true;
+        sim.pairing_addr = `${String(params.bind_host ?? "192.168.1.50")}:${Number(params.pairing_port ?? 9443)}`;
+        sim.sync_addr = `${String(params.bind_host ?? "192.168.1.50")}:${Number(params.sync_port ?? 9444)}`;
+        return { ...sim };
+      case "m2.home.stop":
+        sim.running = false;
+        sim.pairing_addr = null;
+        sim.sync_addr = null;
+        return { ...sim };
+      case "m2.pairing.create_invite": {
+        const ttl = Number(params.ttl_secs ?? 120);
+        if (ttl > 120) throw new Error("ERR_INVALID_ARGUMENT: ttl_secs exceeds 120");
+        const exp = Date.now() + ttl * 1000;
+        const payload = JSON.stringify({
+          v: 1,
+          invite_id: "inv-e2e-01",
+          pairing_addr: sim.pairing_addr,
+          sync_addr: sim.sync_addr,
+          home_cert_fp: sim.home_cert_fp,
+          expires_at_ms: exp,
+        });
+        sim.pending_pairings = [
+          {
+            pairing_id: "pair-iphone-1",
+            device_name: "Alice 的 iPhone",
+            short_code: "482913",
+            requested_roles: ["read", "submit"],
+            expires_at_ms: exp,
+          },
+        ];
+        return {
+          invite_id: "inv-e2e-01",
+          qr_payload: payload,
+          expires_at_ms: exp,
+          home_cert_fp: sim.home_cert_fp,
+          pairing_addr: sim.pairing_addr,
+          sync_addr: sim.sync_addr,
+        };
+      }
+      case "m2.pairing.approve": {
+        const idx = sim.pending_pairings.findIndex((p) => p.pairing_id === params.pairing_id);
+        if (idx < 0) throw new Error("ERR_NOT_FOUND: pairing not found");
+        const p = sim.pending_pairings[idx];
+        if (p.short_code !== params.short_code) throw new Error("ERR_SHORT_CODE_MISMATCH: wrong short code");
+        sim.pending_pairings.splice(idx, 1);
+        sim.policy_generation++;
+        const session_access = params.session_access as SimAccess;
+        const dev = {
+          device_id: String(params.device_id ?? "dev-iphone-1"),
+          name: p.device_name,
+          roles: params.roles as string[],
+          session_access,
+          cert_fp: "sha256:" + "d".repeat(64),
+          connected: false, // freshly paired, not yet connected over sync mTLS
+          is_local_operator: false,
+          revoked: false,
+        };
+        sim.devices.push(dev);
+        return {
+          pairing_id: p.pairing_id,
+          device_id: dev.device_id,
+          roles: dev.roles,
+          session_access: dev.session_access,
+          policy_generation: sim.policy_generation,
+        };
+      }
+      case "m2.pairing.reject":
+        sim.pending_pairings = sim.pending_pairings.filter((p) => p.pairing_id !== params.pairing_id);
+        return {};
+      case "m2.device.set_sessions": {
+        const dev = sim.devices.find((d) => d.device_id === params.device_id);
+        if (!dev) throw new Error("ERR_NOT_FOUND: device");
+        dev.session_access = params.session_access as SimAccess;
+        sim.policy_generation++;
+        return {
+          device_id: dev.device_id,
+          session_access: dev.session_access,
+          policy_generation: sim.policy_generation,
+        };
+      }
+      case "m2.device.revoke": {
+        const dev = sim.devices.find((d) => d.device_id === params.device_id);
+        if (!dev) throw new Error("ERR_NOT_FOUND: device");
+        if (dev.is_local_operator) throw new Error("ERR_FORBIDDEN: cannot revoke home-local");
+        dev.revoked = true;
+        dev.connected = false;
+        sim.policy_generation++;
+        return {
+          device_id: dev.device_id,
+          revoked: true,
+          policy_generation: sim.policy_generation,
+        };
+      }
+      case "m2.approval.create_test": {
+        const item = {
+          approval_id: `ap/1.${sim.pending_approvals.length + sim.decided_approvals.length + 1}`,
+          task_id: String(params.task_id),
+          action_id: String(params.action_id),
+          title: String(params.title),
+          summary: String(params.summary),
+          diff_preview: String(params.diff_preview),
+          params_digest_hex: digestHex,
+          policy_generation: sim.policy_generation,
+          expires_at_ms: Date.now() + 180_000,
+          status: "pending",
+          decided_by: null,
+        };
+        sim.pending_approvals.push(item);
+        return item;
+      }
+      case "m2.approval.decide": {
+        const id = String(params.approval_id);
+        const already = sim.decided_approvals.find((a) => a.approval_id === id);
+        if (already) {
+          throw new Error(`ERR_VERSION_CONFLICT (rev 1): already decided by ${already.decided_by}`);
+        }
+        const idx = sim.pending_approvals.findIndex((a) => a.approval_id === id);
+        if (idx < 0) throw new Error("ERR_NOT_FOUND: approval");
+        const [item] = sim.pending_approvals.splice(idx, 1);
+        const decided = {
+          ...item,
+          status: params.verdict === "approve" ? "approved" : "denied",
+          decided_by: "home-local",
+        };
+        sim.decided_approvals.unshift(decided);
+        return {
+          approval_id: decided.approval_id,
+          action_id: decided.action_id,
+          verdict: String(params.verdict),
+          status: decided.status,
+          policy_generation: sim.policy_generation,
+          decided_by: decided.decided_by,
+        };
+      }
+      default:
+        throw new Error(`ERR_NOT_FOUND: ${method}`);
+    }
+  };
+
+  try {
+    await page.click('[data-action="m2-home-refresh"]');
+    await page.until(
+      `document.querySelector('[data-m2="home-id"]')?.innerText === "home-e2e-m2"`,
+      "M2 simulated state loaded"
+    );
+    await page.click('[data-action="m2-home-start"]');
+    await page.until(
+      `document.querySelector('[data-m2="pairing-addr"]')?.innerText === "192.168.1.50:9443"`,
+      "M2 LAN home started"
+    );
+    equal(
+      "m2 ui: LAN address shows no loopback warning",
+      await page.count('[data-m2="loopback-warn"]'),
+      0
+    );
+    equal(
+      "m2 ui: home-local is protected in its own section with no revoke button",
+      [
+        await page.count('[data-m2-local-operator="home-local"]'),
+        await page.count('[data-m2-local-operator="home-local"] [data-action="m2-revoke-device"]'),
+      ],
+      [1, 0]
+    );
+
+    // 1. Invite + pure-SVG QR + countdown
+    await page.click('[data-action="m2-create-invite"]');
+    await page.until(`document.querySelector('[data-m2="qr-svg"] path')`, "M2 QR rendered");
+
+    // 2. P0-2: Clear sessions in `only` mode -> must issue `{ mode: "only", sessions: [] }`, NEVER `all`!
+    await page.until(`document.querySelector('[data-m2-pairing="pair-iphone-1"]')`, "pending pairing visible");
+    equal(
+      "m2 ui: displays 6-digit short code",
+      await page.text('[data-m2-pairing="pair-iphone-1"] [data-m2="short-code"]'),
+      "482913"
+    );
+    await page.click('[data-m2-pairing="pair-iphone-1"] [data-m2-input="short-code"]');
+    await page.type("482913");
+    await page.click('[data-m2-pairing="pair-iphone-1"] [data-m2-input="allowed-sessions"]');
+    await page.js(`document.querySelector('[data-m2-pairing="pair-iphone-1"] [data-m2-input="allowed-sessions"]').select()`);
+    await page.cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+    await page.until(
+      `document.querySelector('[data-m2-pairing="pair-iphone-1"] [data-m2="empty-sessions-note"]')`,
+      "empty sessions warning shown"
+    );
+    await page.click('[data-m2-pairing="pair-iphone-1"] [data-action="m2-approve-pairing"]');
+    await page.until(`document.querySelector('[data-m2-device="dev-iphone-1"]')`, "device issued");
+
+    // P2-1: Freshly paired (disconnected) device MUST show `离线`, NOT `在线`; scope MUST be empty `only`!
+    equal(
+      "m2 ui: empty sessions stay only:[] (never all) and disconnected device shows 离线",
+      [
+        await page.text('[data-m2-device="dev-iphone-1"] [data-m2="device-scope"]'),
+        await page.text('[data-m2-device="dev-iphone-1"] [data-m2="device-state"]'),
+      ],
+      ["会话范围: 无会话权限 (only: 空)", "离线"]
+    );
+
+    // Simulate device establishing live mTLS connection -> flips to `在线`.
+    sim.devices.find((d) => d.device_id === "dev-iphone-1")!.connected = true;
+    await page.click('[data-action="m2-home-refresh"]');
+    await page.until(
+      `document.querySelector('[data-m2-device="dev-iphone-1"] [data-m2="device-state"]')?.innerText === "在线"`,
+      "connected device shows 在线"
+    );
+
+    // P0-2: Switching device to `all` requires secondary confirmation checkbox before save enables!
+    await page.click('[data-m2-device="dev-iphone-1"] [data-m2-device-access-mode="all"]');
+    equal(
+      "m2 ui: mode=all requires explicit secondary confirmation before save",
+      await page.js<boolean>(`document.querySelector('[data-m2-device="dev-iphone-1"] [data-action="m2-save-sessions"]').disabled`),
+      true
+    );
+    await page.click('[data-m2-device="dev-iphone-1"] [data-m2-confirm-all-sessions]');
+    await page.until(
+      `!document.querySelector('[data-m2-device="dev-iphone-1"] [data-action="m2-save-sessions"]').disabled`,
+      "save enabled after all-sessions confirm"
+    );
+    await page.click('[data-m2-device="dev-iphone-1"] [data-action="m2-save-sessions"]');
+    await page.until(
+      `document.querySelector('[data-m2-device="dev-iphone-1"] [data-m2="device-scope"]')?.innerText.includes("全部会话")`,
+      "scope echoed as all"
+    );
+
+    // Revoke remote device with host-fixed confirm bar.
+    await page.click('[data-m2-device="dev-iphone-1"] [data-action="m2-revoke-device"]');
+    await page.until(`document.querySelector('[data-host="m2-revoke-confirm"].host-error')`, "host revoke confirm");
+    await page.click('[data-action="m2-confirm-revoke"]');
+    await page.until(
+      `document.querySelector('[data-m2-device="dev-iphone-1"] [data-m2="device-state"]')?.innerText === "已撤销"`,
+      "device revoked"
+    );
+    equal("m2 ui: device revocation bumps policy_generation", await page.text('[data-m2="policy-generation"]'), "4");
+
+    // Online approval #1 (ap/1.1) succeeds cleanly; #2 (ap/1.2) hits conflict and shows winner.
+    await page.click('[data-action="m2-create-test-approval"]');
+    await page.until(`document.querySelector('[data-m2-approval="ap/1.1"].host-pending')`, "sim ap/1.1 visible");
+    await page.click('[data-m2-approval="ap/1.1"] [data-action="m2-approval-approve"]');
+    await page.until(`document.querySelector('[data-m2-decided-approval="ap/1.1"]')`, "sim ap/1.1 approved");
+    equal("m2 ui: ap/1.1 approved with zero error", await page.count('[data-m2="approval-error"]'), 0);
+
+    await page.click('[data-action="m2-create-test-approval"]');
+    await page.until(`document.querySelector('[data-m2-approval="ap/1.2"].host-pending')`, "sim ap/1.2 visible");
+    const [stolen] = sim.pending_approvals.splice(0, 1);
+    sim.decided_approvals.unshift({ ...stolen, status: "denied", decided_by: "dev-iphone-1" });
+    await page.click('[data-m2-approval="ap/1.2"] [data-action="m2-approval-approve"]');
+    await page.until(`document.querySelector('[data-m2="approval-error"].host-error')`, "sim conflict alert");
+    const simErr = await page.text('[data-m2="approval-error"]');
+    check(
+      "m2 ui: approval conflict shows exact Home conflict code and winner",
+      simErr.includes("ERR_VERSION_CONFLICT") && simErr.includes("dev-iphone-1"),
+      simErr
+    );
+    await page.until(`document.querySelector('[data-m2-decided-approval="ap/1.2"]')`, "sim ap/1.2 decided card");
+    equal(
+      "m2 ui: decided section shows terminal status and winning device",
+      await page.text('[data-m2-decided-approval="ap/1.2"] [data-m2="decided-by"]'),
+      "裁决者: dev-iphone-1 · 终态: denied"
+    );
+
+    await page.click('[data-action="m2-home-stop"]');
+    await page.until(
+      `document.querySelector('[data-m2="home-running"]')?.innerText === "已停止"`,
+      "M2 home stopped"
+    );
+  } finally {
+    testHooks.m2Call = undefined;
+    await page.close();
+  }
+}
+
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
@@ -2115,6 +2706,7 @@ async function scenario(): Promise<number> {
   await checkMemoryPrivacy();
   await checkMemoryExpiry();
   await checkLayoutTree();
+  await checkM2DevicesAndApprovals();
   return pid;
 }
 

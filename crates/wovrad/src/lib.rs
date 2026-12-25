@@ -10,6 +10,7 @@ pub mod local_v1 {
 }
 
 mod m1_rpc;
+mod m2_rpc;
 mod transport;
 
 pub use transport::{LocalConnection, LocalListener};
@@ -173,6 +174,7 @@ const QUEUE: usize = 64;
 pub struct DaemonState {
     client: Arc<WovraClient>,
     m1: Arc<M1Engine>,
+    m2: Arc<m2_rpc::M2HomeManager>,
     socket_path: PathBuf,
     slow_calls: Arc<Semaphore>,
 }
@@ -192,17 +194,31 @@ impl DaemonState {
         validate_id("workspace", &config.workspace)?;
         validate_id("account", &config.account)?;
         let owner = Owner { account_id: config.account.clone(), workspace_id: config.workspace.clone() };
-        let client = WovraClient::open_with(
+        let client = Arc::new(WovraClient::open_with(
             &db_path,
             OpenConfig {
                 workspace: config.workspace.clone(),
                 owner: Some(owner),
                 claim: config.claim_replica,
+                // P1-1: Built-in desktop HomeLocal operator does not apply 24h mobile offline lockout.
+                enforce_offline_grant: false,
                 ..OpenConfig::default()
             },
-        )?;
+        )?);
+        let state_root = config.state_dir.unwrap_or_else(|| parent.join("wovra-state"));
+        let home_key = sha256_hex(
+            serde_json::json!([&config.account, &config.workspace]).to_string().as_bytes(),
+        );
+        let home_dir = state_root.join("home").join(&home_key[..24]);
+        let home_id = format!("home-{}", &home_key[..12]);
+        let m2 = Arc::new(m2_rpc::M2HomeManager::new(
+            home_dir,
+            config.workspace.clone(),
+            home_id,
+            Arc::clone(&client),
+        ));
         let m1 = M1Engine::open(EngineConfig {
-            state_root: config.state_dir.unwrap_or_else(|| parent.join("wovra-state")),
+            state_root,
             account_id: config.account,
             workspace_id: config.workspace,
             replica_path: db_path.clone(),
@@ -212,8 +228,9 @@ impl DaemonState {
             limits: config.limits,
         })?;
         Ok(Arc::new(Self {
-            client: Arc::new(client),
+            client,
             m1: Arc::new(m1),
+            m2,
             socket_path: config.socket_path,
             slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
         }))
@@ -221,6 +238,40 @@ impl DaemonState {
 
     pub fn engine(&self) -> &Arc<M1Engine> {
         &self.m1
+    }
+
+    pub async fn stop_m2_home(&self) {
+        self.m2.stop_if_running().await;
+    }
+
+    /// Test-only helper exposing the desktop replica client (e.g. for controllable clock tests).
+    pub fn desktop_client_for_test(&self) -> Arc<WovraClient> {
+        Arc::clone(&self.client)
+    }
+
+    /// Test-only helper to inject `count` initial local-sync attach failures on `m2.home.start`
+    /// so tests can verify the lifecycle-managed background retry task recovers automatically.
+    pub fn inject_m2_attach_failures_for_test(&self, count: u32) {
+        self.m2.inject_attach_failures_for_test(count);
+    }
+
+    /// Test-only helper to tune desktop local sync pass quotas/timeouts for `Incomplete` continuation tests.
+    pub fn set_m2_local_sync_limits_for_test(
+        &self,
+        max_sync_passes: usize,
+        max_commands_per_pass: usize,
+        sync_pass_timeout: std::time::Duration,
+    ) {
+        self.m2.set_local_sync_limits_for_test(
+            max_sync_passes,
+            max_commands_per_pass,
+            sync_pass_timeout,
+        );
+    }
+
+    /// Test-only helper returning the running `HomeRuntime` if M2 Home is started.
+    pub async fn m2_home_runtime_for_test(&self) -> Option<Arc<wovra_net::HomeRuntime>> {
+        self.m2.running_runtime_for_test().await
     }
 
     fn current_client(&self) -> Arc<WovraClient> {
@@ -244,6 +295,15 @@ impl DaemonState {
     }
 
     async fn m1_call(self: Arc<Self>, session: AuthenticatedSession, method: String, params: String) -> ResBody {
+        if method.starts_with("m2.") {
+            return match self.m2.call(&session, &method, &params).await {
+                Ok(value) => match serde_json::to_string(&value) {
+                    Ok(result_json) => ResBody::M1Call(M1CallResponse { result_json }),
+                    Err(e) => m1_error(&M1Error::from(e)),
+                },
+                Err(e) => m1_error(&e),
+            };
+        }
         let done = tokio::task::spawn_blocking(move || {
             let value = m1_rpc::call(&self.m1, &session, &method, &params)?;
             Ok::<_, M1Error>(serde_json::to_string(&value)?)
@@ -353,6 +413,7 @@ impl DaemonState {
             }
             ReqBody::Send(r) => {
                 let c = self.current_client();
+                let sess = r.session.clone();
                 let queued = tokio::task::spawn_blocking(move || {
                     c.send(SendRequest {
                         command_id: r.command_id,
@@ -368,10 +429,12 @@ impl DaemonState {
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
+                self.m2.pump_local_sync(Some(&sess)).await;
                 Ok(ResBody::Bubble(bubble_response(queued)))
             }
             ReqBody::FollowUp(r) => {
                 let c = self.current_client();
+                let sess = r.session.clone();
                 let queued = tokio::task::spawn_blocking(move || {
                     c.follow_up(FollowUpRequest {
                         command_id: r.command_id,
@@ -385,6 +448,7 @@ impl DaemonState {
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
+                self.m2.pump_local_sync(Some(&sess)).await;
                 Ok(ResBody::Bubble(bubble_response(queued)))
             }
             ReqBody::Cancel(r) => {
@@ -394,6 +458,7 @@ impl DaemonState {
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
+                self.m2.pump_local_sync(None).await;
                 Ok(ResBody::Cancel(CancelResponse {
                     outcome: match outcome {
                         CCancelOutcome::Withdrawn => CancelOutcome::Withdrawn as i32,
@@ -683,14 +748,24 @@ fn map_error(err: ClientError) -> ResBody {
         ClientError::NewerVersion { found, supported } => {
             (LocalErrorCode::NewerVersion, *found, *supported)
         }
-        ClientError::Locked => (LocalErrorCode::Locked, 0, 0),
+        ClientError::Locked
+        | ClientError::DeviceRevoked(_)
+        | ClientError::ReverifyRequired(_)
+        | ClientError::SessionLocked(_)
+        | ClientError::OfflineGrantExpired { .. } => (LocalErrorCode::Locked, 0, 0),
         ClientError::OnlineOnly => (LocalErrorCode::OnlineOnly, 0, 0),
         ClientError::IdReused => (LocalErrorCode::IdReused, 0, 0),
         ClientError::Invalid(_)
+        | ClientError::PermissionDenied(_)
+        | ClientError::TlsUntrusted(_)
         | ClientError::OwnershipMismatch(_)
         | ClientError::Unclaimed(_)
-        | ClientError::Superseded => (LocalErrorCode::Invalid, 0, 0),
-        ClientError::Storage(_) => (LocalErrorCode::Storage, 0, 0),
+        | ClientError::Superseded
+        | ClientError::PairingFailed(_)
+        | ClientError::Conflict { .. }
+        | ClientError::NotCachedOffline
+        | ClientError::Network(_) => (LocalErrorCode::Invalid, 0, 0),
+        ClientError::Storage(_) | ClientError::DiskFull(_) => (LocalErrorCode::Storage, 0, 0),
         ClientError::Closed => (LocalErrorCode::Closed, 0, 0),
     };
     ResBody::Error(ErrorResponse {

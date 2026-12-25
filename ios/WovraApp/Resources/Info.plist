@@ -22,6 +22,12 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>Wovra 需要使用相机扫描工作区主机（Wovra Home）的配对二维码以完成设备安全配对。</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Wovra 需要使用面容 ID 对高风险审批操作执行本机身份复核。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Wovra 需要访问本地网络以直连局域网内的工作区主机（Wovra Home）进行同步。</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

@@ -484,3 +484,200 @@ fn a_send_replaced_by_the_second_window_is_refused_when_it_arrives() {
     let Res::Bubble(sent) = one.request(Req::Send(send("d", "other", None))) else { panic!("not sent") };
     assert_eq!((sent.already_queued, sent.bubble.unwrap().command_id), (false, "d".into()));
 }
+
+#[test]
+fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
+    let env = Env::new();
+    let _daemon = env.start();
+    let mut desk = env.connect();
+
+    // 1. Stopped status before start.
+    let st0 = desk.ok("m2.home.status", json!({}));
+    assert_eq!(st0["running"], false);
+
+    // 2. Start Home mTLS + pairing server on ephemeral localhost ports.
+    let st1 = desk.ok("m2.home.start", json!({ "bind_host": "127.0.0.1", "pairing_port": 0, "sync_port": 0 }));
+    assert_eq!(st1["running"], true);
+    assert!(st1["pairing_addr"].as_str().unwrap().starts_with("127.0.0.1:"));
+    assert!(st1["sync_addr"].as_str().unwrap().starts_with("127.0.0.1:"));
+    assert_eq!(st1["home_cert_fp"].as_str().unwrap().len(), 64);
+
+    // 3. Create QR invite and run real TLS 1.3 pair_begin -> desktop m2.pairing.approve -> pair_finish.
+    // First verify ttl_secs > 120 is refused and home-local cannot be revoked.
+    assert!(desk.m1("m2.pairing.create_invite", json!({ "ttl_secs": 121 })).is_err());
+    assert!(desk.m1("m2.device.revoke", json!({ "device_id": "home-local" })).is_err());
+
+    let inv = desk.ok("m2.pairing.create_invite", json!({ "ttl_secs": 120 }));
+    let qr_payload = inv["qr_payload"].as_str().unwrap().to_owned();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pair_sess = rt.block_on(wovra_net::pair_begin(&qr_payload, "iPhone 18 Pro Max")).unwrap();
+
+    let approved = desk.ok(
+        "m2.pairing.approve",
+        json!({
+            "pairing_id": pair_sess.pairing_id,
+            "short_code": pair_sess.short_code,
+            "device_id": "iphone-m2",
+            "roles": ["read", "submit", "approve"],
+            "session_access": { "mode": "all" }
+        }),
+    );
+    assert_eq!(approved["device_id"], "iphone-m2");
+    assert_eq!(approved["session_access"]["mode"], "all");
+    let identity = rt.block_on(wovra_net::pair_finish(&pair_sess)).unwrap();
+    assert_eq!(identity.device_id, "iphone-m2");
+
+    // Verify empty legacy allowed_sessions: [] NEVER escalates to "all" (P0-2).
+    let inv_empty = desk.ok("m2.pairing.create_invite", json!({ "ttl_secs": 120 }));
+    let sess_empty = rt
+        .block_on(wovra_net::pair_begin(inv_empty["qr_payload"].as_str().unwrap(), "Empty Scope"))
+        .unwrap();
+    let approved_empty = desk.ok(
+        "m2.pairing.approve",
+        json!({
+            "pairing_id": sess_empty.pairing_id,
+            "short_code": sess_empty.short_code,
+            "device_id": "iphone-empty",
+            "roles": ["read"],
+            "allowed_sessions": []
+        }),
+    );
+    assert_eq!(approved_empty["session_access"]["mode"], "only");
+    assert_eq!(approved_empty["session_access"]["sessions"], json!([]));
+
+    // 4. Connect mobile SyncClient via mTLS 1.3 and verify production desktop <-> mobile timeline sync (P1-2)!
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_client = std::sync::Arc::new(
+        wovra_client::WovraClient::open_with(
+            phone_dir.path().join("phone.db"),
+            wovra_client::OpenConfig {
+                workspace: identity.workspace.clone(),
+                ..wovra_client::OpenConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let sync = rt
+        .block_on(wovra_net::SyncClient::connect(
+            std::sync::Arc::clone(&phone_client),
+            identity.clone(),
+            "main".into(),
+        ))
+        .unwrap();
+
+    // Ordinary desktop IPC Send (NOT submit_as_operator!) must reach Home & be visible on mobile!
+    let send_res = desk.request(Req::Send(SendRequest {
+        command_id: "desk-live-cmd-1".into(),
+        session: "main".into(),
+        task: "desk-live-task-1".into(),
+        text: "Hello from real desktop timeline".into(),
+        budget_units: 1,
+        pinned_runner: String::new(),
+        retry_safe: true,
+        expected_draft_version: None,
+        supersede_command_id: None,
+    }));
+    assert!(matches!(send_res, Res::Bubble(_)));
+    rt.block_on(sync.sync_once()).unwrap();
+    let phone_blocks = phone_client.page("main", None, 20).unwrap().blocks;
+    assert!(
+        phone_blocks.iter().any(|b| b.text == "Hello from real desktop timeline"),
+        "desktop IPC send must reach mobile mTLS client, got: {phone_blocks:?}"
+    );
+
+    // Mobile follow_up must sync back into Home and appear in desktop's replica Page!
+    phone_client
+        .follow_up(wovra_client::FollowUpRequest {
+            command_id: "mob-live-fu-1".into(),
+            session: "main".into(),
+            task: "desk-live-task-1".into(),
+            expected_rev: Some(1),
+            text: "Follow-up from iPhone".into(),
+            expected_draft_version: None,
+            supersede_command_id: None,
+        })
+        .unwrap();
+    rt.block_on(sync.sync_once()).unwrap();
+
+    let deadline_sync = Instant::now() + std::time::Duration::from_secs(5);
+    let mut desktop_saw_mobile = false;
+    while Instant::now() < deadline_sync {
+        if let Res::Page(p) = desk.request(Req::Page(wovrad::local_v1::PageRequest {
+            session: "main".into(),
+            has_before: false,
+            before_ord: 0,
+            limit: 20,
+        })) && p.blocks.iter().any(|b| b.text == "Follow-up from iPhone")
+        {
+            desktop_saw_mobile = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert!(desktop_saw_mobile, "mobile follow-up must project back into desktop replica");
+
+    // Check real `connected` status, `is_local_operator`, and `desktop_sync_connected` (P1-5 & P2-1).
+    let st_live = desk.ok("m2.home.status", json!({}));
+    assert_eq!(st_live["desktop_sync_connected"], true);
+    assert!(st_live["desktop_sync_error"].is_null());
+    let devs = st_live["devices"].as_array().unwrap();
+    let mob_dev = devs.iter().find(|d| d["device_id"] == "iphone-m2").unwrap();
+    assert_eq!(mob_dev["connected"], true);
+    let local_dev = devs.iter().find(|d| d["device_id"] == "home-local").unwrap();
+    assert_eq!(local_dev["is_local_operator"], true);
+
+    let ap = desk.ok(
+        "m2.approval.create_test",
+        json!({
+            "task_id": "task-m2-1",
+            "action_id": "act-m2-1",
+            "title": "Merge release branch",
+            "summary": "Apply verified candidate",
+            "diff_preview": "--- a/x\n+++ b/x\n",
+            "ttl_secs": 120
+        }),
+    );
+    let ap_id = ap["approval_id"].as_str().unwrap().to_owned();
+    let digest = ap["params_digest_hex"].as_str().unwrap().to_owned();
+    let pg = ap["policy_generation"].as_u64().unwrap();
+
+    // 5. Desktop approves via m2.approval.decide; mobile's subsequent Decide must get VersionConflict!
+    let d_res = desk.ok(
+        "m2.approval.decide",
+        json!({
+            "approval_id": ap_id,
+            "action_id": "act-m2-1",
+            "params_digest_hex": digest,
+            "policy_generation": pg,
+            "verdict": "approve"
+        }),
+    );
+    assert_eq!(d_res["status"], "approved");
+    let st_after_decide = desk.ok("m2.home.status", json!({}));
+    assert!(st_after_decide["pending_approvals"].as_array().unwrap().is_empty());
+    assert_eq!(st_after_decide["decided_approvals"].as_array().unwrap().len(), 1);
+    let mob_err = rt
+        .block_on(sync.decide_approval(&ap_id, "act-m2-1", &digest, pg, false))
+        .unwrap_err();
+    assert!(matches!(mob_err, wovra_net::NetError::VersionConflict { .. }));
+
+    // 6. Session scope tightening & live revocation via desktop RPCs.
+    let sess_res = desk.ok(
+        "m2.device.set_sessions",
+        json!({ "device_id": "iphone-m2", "session_access": { "mode": "only", "sessions": ["main"] } }),
+    );
+    assert_eq!(sess_res["session_access"]["mode"], "only");
+    assert_eq!(sess_res["session_access"]["sessions"], json!(["main"]));
+    let rev_res = desk.ok("m2.device.revoke", json!({ "device_id": "iphone-m2" }));
+    assert_eq!(rev_res["revoked"], true);
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !sync.status().revoked && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(sync.status().revoked, "desktop m2.device.revoke must disconnect active mobile WSS");
+
+    // 7. Stop Home cleanly.
+    let stopped = desk.ok("m2.home.stop", json!({}));
+    assert_eq!(stopped["running"], false);
+}

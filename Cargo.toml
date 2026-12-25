@@ -5,6 +5,7 @@ members = [
     "crates/wovra-core",
     "crates/wovra-store",
     "crates/wovra-client",
+    "crates/wovra-net",
     "crates/wovra-m1",
     "crates/wovra-ffi",
     "crates/wovrad",
@@ -22,6 +23,7 @@ wovra-protocol = { path = "crates/wovra-protocol" }
 wovra-core = { path = "crates/wovra-core" }
 wovra-store = { path = "crates/wovra-store" }
 wovra-client = { path = "crates/wovra-client" }
+wovra-net = { path = "crates/wovra-net" }
 wovra-m1 = { path = "crates/wovra-m1" }
 prost = "0.14.6"
 pbjson = "0.9.0"

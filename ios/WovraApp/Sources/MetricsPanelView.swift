@@ -1,6 +1,7 @@
 import UIKit
 
-/// Collapsible live telemetry panel for on-device verification (iPhone 18 Pro Max).
+/// Collapsible live telemetry panel for on-device verification (iPhone 18 Pro Max),
+/// reporting both M0 cold-start/scroll/outbox baselines and M2 sync/reconnect metrics.
 final class MetricsPanelView: UIView {
     private let headerButton = UIButton(type: .system)
     private let detailStack = UIStackView()
@@ -15,6 +16,8 @@ final class MetricsPanelView: UIView {
     var onJumpToGap: (() -> Void)?
     var onRunPageBench: (() -> Void)?
     var onToggleExpanded: (() -> Void)?
+
+    var detailsText: String { detailsLabel.text ?? "" }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -87,7 +90,7 @@ final class MetricsPanelView: UIView {
         let coldStr = m.coldStartToFirstRowMs > 0 ? String(format: "%.1fms", m.coldStartToFirstRowMs) : "…"
         let memStr = String(format: "%.1fMiB", m.residentMemoryMiB)
         headerButton.setTitle(
-            "\(arrow) 实测指标 · 首行 \(coldStr) · 内存 \(memStr) · 已载 \(m.loadedBlocksCount)/\(m.totalPresentBlocks)",
+            "\(arrow) \(m.syncStateLabel) · 首行 \(coldStr) · 待发 \(m.pendingOutboxCount) · 内存 \(memStr)",
             for: .normal
         )
 
@@ -104,12 +107,24 @@ final class MetricsPanelView: UIView {
             scrubStr = "未触发 (WAL \(Self.fmtBytes(m.walBytes)))"
         }
 
+        let lastSyncStr: String
+        if m.lastSyncMs > 0 {
+            let date = Date(timeIntervalSince1970: Double(m.lastSyncMs) / 1000.0)
+            let fmt = DateFormatter()
+            fmt.dateFormat = "HH:mm:ss"
+            lastSyncStr = fmt.string(from: date)
+        } else {
+            lastSyncStr = "从未"
+        }
+
         detailsLabel.text = """
         目标机型基线: iPhone 18 Pro Max | 当前: \(m.deviceLabel)
         冷启→首行可点: \(String(format: "%.1fms", m.coldStartToFirstRowMs)) (进程启动 \(String(format: "%.1fms", m.processToFirstRowMs)) / 预算 ≤800ms)
         分解: 拷贝 \(String(format: "%.1fms", m.dbCopyMs)) | 开库 \(String(format: "%.2fms", m.dbOpenMs)) | 首页60 FFI \(String(format: "%.2fms", m.firstPageFfiMs)) (总 \(String(format: "%.2fms", m.firstPageTotalMs)))
         向上翻页(\(m.pageUpDurationsMs.count)次): p50 \(pageP50) / 最近 \(pageLast) | 锚点偏移 max \(driftMax) / 最近 \(driftLast) (预算 ≤2pt)
         待发提交(\(m.outboxCommitDurationsMs.count)次, FULL+F_FULLFSYNC): p50 \(outboxP50) / 最近 \(outboxLast) (预算 ≤100ms)
+        M2 同步: 状态 \(m.syncStateLabel) | 连接 \(String(format: "%.1fms", m.syncConnectMs)) | 追平 \(String(format: "%.1fms", m.syncCatchupMs)) | 最近同步 \(lastSyncStr)
+        M2 网络: 待发箱 \(m.pendingOutboxCount) 条 | 切网重连 \(m.reconnectCount) 次 | RX \(Self.fmtBytes(m.syncBytesRx)) / TX \(Self.fmtBytes(m.syncBytesTx))
         库与缓存: max_ord \(m.maxOrd) | 缺页段 \(m.gapCount) | 高度缓存 \(m.heightCacheCount) | 内存 \(memStr) (预算 ≤250MiB)
         文件保护: \(m.fileProtectionSummary) | DB \(Self.fmtBytes(m.dbBytes)) · Scrub: \(scrubStr)
         """

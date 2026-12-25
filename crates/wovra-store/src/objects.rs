@@ -1,7 +1,7 @@
 use crate::{Result, StoreError};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use wovra_protocol::{hex, sha256};
@@ -37,6 +37,44 @@ impl ObjectStore {
             File::open(&dir)?.sync_all()?;
         }
         Ok(digest)
+    }
+
+    /// Commits a pre-staged, verified, fsynced temporary file atomically into the content-addressed store.
+    pub fn commit_staged_file(&self, digest: &str, staged_path: &Path) -> Result<u64> {
+        let meta = fs::metadata(staged_path)?;
+        let size = meta.len();
+        let dest = self.path(digest);
+        if !dest.exists() {
+            let dir = dest.parent().unwrap_or(&self.root).to_owned();
+            fs::create_dir_all(&dir)?;
+            fs::rename(staged_path, &dest)?;
+            File::open(&dir)?.sync_all()?;
+        } else {
+            let _ = fs::remove_file(staged_path);
+        }
+        Ok(size)
+    }
+
+    /// Returns the total byte length of an existing object without loading it into memory.
+    pub fn len(&self, digest: &str) -> Result<u64> {
+        Ok(fs::metadata(self.path(digest))?.len())
+    }
+
+    /// Streams a byte slice `[start, start + len)` directly from disk using `seek` + `take`.
+    pub fn read_range(&self, digest: &str, start: u64, len: usize) -> Result<Vec<u8>> {
+        let mut f = File::open(self.path(digest))?;
+        let total = f.metadata()?.len();
+        if start > total {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "range start past EOF",
+            )));
+        }
+        f.seek(SeekFrom::Start(start))?;
+        let to_read = (len as u64).min(total - start) as usize;
+        let mut buf = Vec::with_capacity(to_read);
+        f.take(to_read as u64).read_to_end(&mut buf)?;
+        Ok(buf)
     }
 
     /// Reads and re-verifies an object.

@@ -27,6 +27,25 @@ enum TimelineItem: Equatable {
     }
 }
 
+extension FfiBlock {
+    /// Detects whether a block embeds a unified diff or references a remote diff object (`diff_sha256:...`).
+    var hasInlineDiff: Bool {
+        text.contains("diff --git ") || (text.contains("@@ ") && (text.contains("\n+") || text.contains("\n-")))
+    }
+
+    /// Extracts an explicit remote diff object SHA-256 reference if present (e.g., `diff_sha256:abcd1234...`).
+    var referencedDiffSha256: String? {
+        guard let range = text.range(of: "diff_sha256:") else { return nil }
+        let suffix = text[range.upperBound...]
+        let token = suffix.prefix { $0.isHexDigit }
+        return token.isEmpty ? nil : String(token)
+    }
+
+    var supportsDiffViewer: Bool {
+        !deleted && (hasInlineDiff || referencedDiffSha256 != nil)
+    }
+}
+
 /// Height cache keyed by `(itemId, rev, widthBucket)` per ADR §4.1 so
 /// upward pagination calculates exact layout offsets with <= 2 pt drift.
 final class BlockHeightCache {
@@ -154,7 +173,8 @@ final class BlockCell: UICollectionViewCell {
             card.layer.borderColor = UIColor.separator.cgColor
         }
         let sealBadge = block.deleted ? "DELETED" : (block.sealed ? "SEALED" : "LIVE")
-        metaLabel.text = "#\(block.ord) · \(role) · r\(block.rev) · \(sealBadge) · \(block.blockId)"
+        let diffHint = block.supportsDiffViewer ? " · [Diff ▸]" : ""
+        metaLabel.text = "#\(block.ord) · \(role) · r\(block.rev) · \(sealBadge) · \(block.blockId)\(diffHint)"
         if block.deleted {
             bodyLabel.text = "（此块已删除 · 墓碑已保留）"
             bodyLabel.textColor = .tertiaryLabel

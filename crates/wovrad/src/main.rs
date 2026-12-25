@@ -127,7 +127,8 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         let _ = stop.send(());
     });
     let engine = Arc::clone(state.engine());
-    serve_listener(listener, state, stopped).await;
+    serve_listener(listener, Arc::clone(&state), stopped).await;
+    state.stop_m2_home().await;
     let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
     Ok(())
 }

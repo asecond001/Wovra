@@ -1,0 +1,711 @@
+//! `m2.*` JSON RPCs for the Home mTLS 1.3 server, QR pairing, device revocation,
+//! session scope control, online single-winner approvals, and the local desktop-to-Home
+//! production sync pump.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, watch};
+use wovra_client::WovraClient;
+use wovra_m1::{AuthenticatedSession, ErrorCode, M1Error};
+use wovra_net::{
+    HomeServer, HomeServerConfig, NetError, SessionAccessSpec, SyncClient, SyncClientOptions,
+    SyncOutcome, parse_role,
+};
+
+#[derive(Clone, Copy)]
+struct LocalSyncTestOverrides {
+    max_sync_passes: usize,
+    max_commands_per_pass: usize,
+    sync_pass_timeout: Duration,
+}
+
+struct LocalSyncSlot {
+    client: Option<Arc<SyncClient>>,
+    last_error: Option<String>,
+}
+
+struct RunningHome {
+    server: HomeServer,
+    sync_slot: Arc<Mutex<LocalSyncSlot>>,
+    attach_stop: watch::Sender<bool>,
+    attach_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+pub struct M2HomeManager {
+    home_dir: PathBuf,
+    workspace: String,
+    home_id: String,
+    desktop_client: Arc<WovraClient>,
+    running: Mutex<Option<RunningHome>>,
+    /// Test-only fault counter simulating transient initial attach failures (P1-3).
+    injected_attach_failures: Arc<AtomicU32>,
+    /// Test-only overrides for desktop local sync pass quota / timeout (R4 P1-3).
+    local_sync_overrides: std::sync::Mutex<Option<LocalSyncTestOverrides>>,
+}
+
+impl M2HomeManager {
+    pub fn new(
+        home_dir: PathBuf,
+        workspace: String,
+        home_id: String,
+        desktop_client: Arc<WovraClient>,
+    ) -> Self {
+        Self {
+            home_dir,
+            workspace,
+            home_id,
+            desktop_client,
+            running: Mutex::new(None),
+            injected_attach_failures: Arc::new(AtomicU32::new(0)),
+            local_sync_overrides: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn inject_attach_failures_for_test(&self, count: u32) {
+        self.injected_attach_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub fn set_local_sync_limits_for_test(
+        &self,
+        max_sync_passes: usize,
+        max_commands_per_pass: usize,
+        sync_pass_timeout: Duration,
+    ) {
+        if let Ok(mut g) = self.local_sync_overrides.lock() {
+            *g = Some(LocalSyncTestOverrides {
+                max_sync_passes,
+                max_commands_per_pass,
+                sync_pass_timeout,
+            });
+        }
+    }
+
+    pub async fn running_runtime_for_test(&self) -> Option<Arc<wovra_net::HomeRuntime>> {
+        let guard = self.running.lock().await;
+        guard.as_ref().map(|r| r.server.runtime())
+    }
+
+    async fn try_attach_local_sync(
+        rt: &Arc<wovra_net::HomeRuntime>,
+        desktop_client: &Arc<WovraClient>,
+        home_dir: &Path,
+        injected_failures: &AtomicU32,
+        overrides: Option<LocalSyncTestOverrides>,
+    ) -> Result<Arc<SyncClient>, String> {
+        loop {
+            let v = injected_failures.load(Ordering::SeqCst);
+            if v == 0 {
+                break;
+            }
+            if injected_failures
+                .compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Err("injected transient local sync attach failure".to_owned());
+            }
+        }
+        let id = rt
+            .issue_local_operator_identity()
+            .map_err(|e| e.to_string())?;
+        let staging = home_dir.join("local-sync-staging");
+        let mut opts = SyncClientOptions::local_operator(staging);
+        if let Some(ov) = overrides {
+            opts.max_sync_passes = ov.max_sync_passes;
+            opts.max_commands_per_pass = ov.max_commands_per_pass;
+            opts.sync_pass_timeout = ov.sync_pass_timeout;
+        }
+        SyncClient::connect_with_options(
+            Arc::clone(desktop_client),
+            id,
+            "main".to_owned(),
+            opts,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    async fn stop_running_home(mut r: RunningHome) {
+        let _ = r.attach_stop.send(true);
+        if let Some(task) = r.attach_task.take() {
+            let _ = task.await;
+        }
+        let sync_opt = {
+            let mut slot = r.sync_slot.lock().await;
+            slot.client.take()
+        };
+        if let Some(sync) = sync_opt {
+            sync.shutdown().await;
+        }
+        r.server.stop().await;
+    }
+
+    pub async fn stop_if_running(&self) {
+        let running = self.running.lock().await.take();
+        if let Some(r) = running {
+            Self::stop_running_home(r).await;
+        }
+    }
+
+    /// Pumps desktop's local replica outbox into the running local M2 Home and pulls Home
+    /// events back into desktop's replica (used after ordinary desktop `send`/`follow_up`/`cancel`).
+    pub async fn pump_local_sync(&self, session_opt: Option<&str>) {
+        let slot_arc = {
+            let guard = self.running.lock().await;
+            guard.as_ref().map(|r| Arc::clone(&r.sync_slot))
+        };
+        let Some(slot_arc) = slot_arc else { return };
+        let sync_opt = {
+            let slot = slot_arc.lock().await;
+            slot.client.clone()
+        };
+        let Some(sync) = sync_opt else { return };
+        if let Some(s) = session_opt.filter(|s| !s.is_empty()) {
+            let _ = sync.set_active_session(s.to_owned()).await;
+        }
+        match sync.sync_once().await {
+            Ok(_) => {
+                let mut slot = slot_arc.lock().await;
+                slot.last_error = None;
+            }
+            Err(e) => {
+                let mut slot = slot_arc.lock().await;
+                slot.last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    pub async fn call(
+        &self,
+        session: &AuthenticatedSession,
+        method: &str,
+        params: &str,
+    ) -> Result<Value, M1Error> {
+        session.require_user()?;
+        match method {
+            "m2.home.status" => {
+                let _: Nothing = parse_args(params)?;
+                let guard = self.running.lock().await;
+                self.status_json(guard.as_ref()).await
+            }
+            "m2.home.start" => {
+                let a: HomeStartArgs = parse_args(params)?;
+                let mut guard = self.running.lock().await;
+                if guard.is_none() {
+                    let mut cfg = HomeServerConfig::local(&self.home_dir, &self.workspace);
+                    cfg.home_id = self.home_id.clone();
+                    cfg.persist_ports = a.pairing_port.is_none() && a.sync_port.is_none();
+                    if let Some(host) = a.bind_host {
+                        cfg.bind_host = host;
+                    }
+                    if let Some(adv) = a.advertise_host {
+                        cfg.advertise_host = Some(adv);
+                    }
+                    if let Some(port) = a.pairing_port {
+                        cfg.pairing_port = port;
+                    }
+                    if let Some(port) = a.sync_port {
+                        cfg.sync_port = port;
+                    }
+                    let srv = HomeServer::start(cfg).await.map_err(map_net_err)?;
+                    let rt = srv.runtime();
+
+                    let overrides = self.local_sync_overrides.lock().ok().and_then(|g| *g);
+                    // Perform one immediate attach attempt so the happy path returns
+                    // `desktop_sync_connected: true` right away; if it fails OR returns
+                    // `Incomplete`, the single lifecycle-managed background task below
+                    // automatically continues with exponential backoff until `Complete` (P1-3).
+                    let initial = Self::try_attach_local_sync(
+                        &rt,
+                        &self.desktop_client,
+                        &self.home_dir,
+                        &self.injected_attach_failures,
+                        overrides,
+                    )
+                    .await;
+                    let sync_slot = Arc::new(Mutex::new(match initial {
+                        Ok(sync) => LocalSyncSlot {
+                            last_error: sync.status().last_error,
+                            client: Some(sync),
+                        },
+                        Err(e) => LocalSyncSlot {
+                            client: None,
+                            last_error: Some(e),
+                        },
+                    }));
+
+                    let (attach_stop, mut stop_rx) = watch::channel(false);
+                    let slot_bg = Arc::clone(&sync_slot);
+                    let rt_bg = Arc::clone(&rt);
+                    let client_bg = Arc::clone(&self.desktop_client);
+                    let home_dir_bg = self.home_dir.clone();
+                    let faults_bg = Arc::clone(&self.injected_attach_failures);
+                    let attach_task = tokio::spawn(async move {
+                        let mut backoff_ms = 100u64;
+                        loop {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                            let attached = {
+                                let slot = slot_bg.lock().await;
+                                slot.client.clone()
+                            };
+                            match attached {
+                                Some(sync) => {
+                                    // R4 P1-3: Continue automatically whenever disconnected,
+                                    // last outcome was `Incomplete`/`Failed`, outbox still has
+                                    // pending commands, or active session is not yet caught up!
+                                    let st = sync.status();
+                                    let needs_sync = !st.connected
+                                        || st.outcome != SyncOutcome::Complete
+                                        || st.pending_outbox_count > 0
+                                        || sync.active_session_needs_catchup();
+                                    if needs_sync {
+                                        let res = if !st.connected {
+                                            sync.reconnect_if_needed().await
+                                        } else {
+                                            sync.sync_once().await
+                                        };
+                                        match res {
+                                            Ok(next_st) if next_st.outcome == SyncOutcome::Complete => {
+                                                let mut slot = slot_bg.lock().await;
+                                                slot.last_error = None;
+                                                backoff_ms = 100;
+                                            }
+                                            Ok(next_st) => {
+                                                let mut slot = slot_bg.lock().await;
+                                                slot.last_error = next_st.last_error;
+                                                tokio::select! {
+                                                    _ = stop_rx.changed() => {
+                                                        if *stop_rx.borrow() { break; }
+                                                    }
+                                                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                                                }
+                                                backoff_ms = (backoff_ms * 2).min(1500);
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                let mut slot = slot_bg.lock().await;
+                                                slot.last_error = Some(e.to_string());
+                                                tokio::select! {
+                                                    _ = stop_rx.changed() => {
+                                                        if *stop_rx.borrow() { break; }
+                                                    }
+                                                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                                                }
+                                                backoff_ms = (backoff_ms * 2).min(1500);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    tokio::select! {
+                                        _ = stop_rx.changed() => {
+                                            if *stop_rx.borrow() { break; }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                    }
+                                }
+                                None => {
+                                    tokio::select! {
+                                        _ = stop_rx.changed() => {
+                                            if *stop_rx.borrow() { break; }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                                    }
+                                    if *stop_rx.borrow() {
+                                        break;
+                                    }
+                                    match Self::try_attach_local_sync(
+                                        &rt_bg,
+                                        &client_bg,
+                                        &home_dir_bg,
+                                        &faults_bg,
+                                        overrides,
+                                    )
+                                    .await
+                                    {
+                                        Ok(sync) => {
+                                            let mut slot = slot_bg.lock().await;
+                                            slot.last_error = sync.status().last_error;
+                                            slot.client = Some(sync);
+                                            backoff_ms = 100;
+                                        }
+                                        Err(e) => {
+                                            let mut slot = slot_bg.lock().await;
+                                            slot.last_error = Some(e);
+                                            backoff_ms = (backoff_ms * 2).min(1500);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    *guard = Some(RunningHome {
+                        server: srv,
+                        sync_slot,
+                        attach_stop,
+                        attach_task: Some(attach_task),
+                    });
+                }
+                self.status_json(guard.as_ref()).await
+            }
+            "m2.home.stop" => {
+                let _: Nothing = parse_args(params)?;
+                let running = self.running.lock().await.take();
+                if let Some(r) = running {
+                    Self::stop_running_home(r).await;
+                }
+                self.status_json(None).await
+            }
+            "m2.pairing.create_invite" => {
+                let a: CreateInviteArgs = parse_args(params)?;
+                let guard = self.running.lock().await;
+                let rt = running_runtime(&guard)?;
+                let inv = rt.create_invite(a.ttl_secs).map_err(map_net_err)?;
+                serde_json::to_value(inv).map_err(M1Error::from)
+            }
+            "m2.pairing.approve" => {
+                let a: ApprovePairingArgs = parse_args(params)?;
+                let roles = a
+                    .roles
+                    .iter()
+                    .map(|r| parse_role(r))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_net_err)?;
+                let session_access =
+                    resolve_session_access(a.session_access, a.allowed_sessions)?;
+                let guard = self.running.lock().await;
+                let rt = running_runtime(&guard)?;
+                let dev = rt
+                    .approve_pairing(
+                        &a.pairing_id,
+                        &a.short_code,
+                        a.device_id.as_deref(),
+                        roles,
+                        session_access,
+                    )
+                    .map_err(map_net_err)?;
+                let st = rt.status(true).map_err(map_net_err)?;
+                Ok(json!({
+                    "pairing_id": a.pairing_id,
+                    "device_id": dev.device_id,
+                    "roles": dev.roles.iter().map(|r| r.to_ascii_lowercase()).collect::<Vec<_>>(),
+                    "session_access": dev.session_access,
+                    "all_sessions": dev.all_sessions,
+                    "allowed_sessions": if dev.all_sessions { vec!["*".to_owned()] } else { dev.allowed_sessions },
+                    "policy_generation": st.policy_generation,
+                }))
+            }
+            "m2.pairing.reject" => {
+                let a: RejectPairingArgs = parse_args(params)?;
+                let guard = self.running.lock().await;
+                let rt = running_runtime(&guard)?;
+                rt.reject_pairing(&a.pairing_id).map_err(map_net_err)?;
+                Ok(json!({ "pairing_id": a.pairing_id, "rejected": true }))
+            }
+            "m2.device.revoke" => {
+                let a: RevokeDeviceArgs = parse_args(params)?;
+                let guard = self.running.lock().await;
+                let rt = running_runtime(&guard)?;
+                rt.revoke_device(&a.device_id).map_err(map_net_err)?;
+                let st = rt.status(true).map_err(map_net_err)?;
+                Ok(json!({
+                    "device_id": a.device_id,
+                    "revoked": true,
+                    "policy_generation": st.policy_generation,
+                }))
+            }
+            "m2.device.set_sessions" => {
+                let a: SetSessionsArgs = parse_args(params)?;
+                let session_access =
+                    resolve_session_access(a.session_access, a.allowed_sessions)?;
+                let guard = self.running.lock().await;
+                let rt = running_runtime(&guard)?;
+                rt.set_device_sessions(&a.device_id, session_access.clone())
+                    .map_err(map_net_err)?;
+                let st = rt.status(true).map_err(map_net_err)?;
+                let legacy_allowed = match &session_access {
+                    SessionAccessSpec::All => vec!["*".to_owned()],
+                    SessionAccessSpec::Only { sessions } => sessions.clone(),
+                };
+                Ok(json!({
+                    "device_id": a.device_id,
+                    "session_access": session_access,
+                    "allowed_sessions": legacy_allowed,
+                    "policy_generation": st.policy_generation,
+                }))
+            }
+            "m2.approval.create_test" => {
+                let a: CreateTestApprovalArgs = parse_args(params)?;
+                let guard = self.running.lock().await;
+                let rt = running_runtime(&guard)?;
+                let session_id = a.session.unwrap_or_else(|| "main".to_owned());
+                let ap = rt
+                    .create_approval(
+                        &a.task_id,
+                        &session_id,
+                        &a.action_id,
+                        &a.title,
+                        &a.summary,
+                        &a.diff_preview,
+                        a.ttl_secs,
+                    )
+                    .map_err(map_net_err)?;
+                serde_json::to_value(ap).map_err(M1Error::from)
+            }
+            "m2.approval.decide" => {
+                let a: DecideApprovalArgs = parse_args(params)?;
+                let approve = match a.verdict.trim().to_ascii_lowercase().as_str() {
+                    "approve" => true,
+                    "deny" => false,
+                    other => {
+                        return Err(M1Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!("verdict must be approve or deny, got {other:?}"),
+                        ));
+                    }
+                };
+                let guard = self.running.lock().await;
+                let rt = running_runtime(&guard)?;
+                let updated = rt
+                    .decide_approval_as_operator(
+                        &a.approval_id,
+                        &a.action_id,
+                        &a.params_digest_hex,
+                        a.policy_generation,
+                        approve,
+                    )
+                    .map_err(map_net_err)?;
+                let st = rt.status(true).map_err(map_net_err)?;
+                Ok(json!({
+                    "approval_id": updated.approval_id,
+                    "action_id": updated.action_id,
+                    "verdict": if approve { "approve" } else { "deny" },
+                    "status": updated.status,
+                    "policy_generation": st.policy_generation,
+                    "decided_by": updated.decided_by,
+                }))
+            }
+            _ => Err(M1Error::new(
+                ErrorCode::NotFound,
+                format!("unknown m2 method {method:?}"),
+            )),
+        }
+    }
+
+    async fn status_json(&self, running: Option<&RunningHome>) -> Result<Value, M1Error> {
+        if let Some(r) = running {
+            let st = r.server.runtime().status(true).map_err(map_net_err)?;
+            let (desktop_sync_connected, desktop_sync_error) = {
+                let slot = r.sync_slot.lock().await;
+                let conn = slot.client.as_ref().is_some_and(|sync| sync.status().connected);
+                let err = slot
+                    .client
+                    .as_ref()
+                    .and_then(|sync| sync.status().last_error)
+                    .or_else(|| slot.last_error.clone());
+                (conn, err)
+            };
+            let devices: Vec<Value> = st
+                .devices
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "device_id": d.device_id,
+                        "name": d.device_id,
+                        "roles": d.roles.iter().map(|r| r.to_ascii_lowercase()).collect::<Vec<_>>(),
+                        "session_access": d.session_access,
+                        "all_sessions": d.all_sessions,
+                        "allowed_sessions": if d.all_sessions { vec!["*".to_owned()] } else { d.allowed_sessions },
+                        "revoked": d.revoked,
+                        "connected": d.connected,
+                        "online": d.connected,
+                        "is_local_operator": d.is_local_operator,
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "running": true,
+                "desktop_sync_connected": desktop_sync_connected,
+                "desktop_sync_error": desktop_sync_error,
+                "workspace": st.workspace,
+                "home_id": st.home_id,
+                "home_epoch": st.home_epoch,
+                "policy_generation": st.policy_generation,
+                "pairing_addr": st.pairing_addr,
+                "sync_addr": st.sync_addr,
+                "home_cert_fp": st.home_cert_fp,
+                "devices": devices,
+                "pending_pairings": st.pending_pairings,
+                "pending_approvals": st.pending_approvals,
+                "decided_approvals": st.decided_approvals,
+            }));
+        }
+        Ok(json!({
+            "running": false,
+            "desktop_sync_connected": false,
+            "desktop_sync_error": Value::Null,
+            "workspace": self.workspace,
+            "home_id": self.home_id,
+            "home_epoch": 0,
+            "policy_generation": 0,
+            "pairing_addr": Value::Null,
+            "sync_addr": Value::Null,
+            "home_cert_fp": Value::Null,
+            "devices": [],
+            "pending_pairings": [],
+            "pending_approvals": [],
+            "decided_approvals": [],
+        }))
+    }
+}
+
+/// Resolves explicit `session_access` (preferred) or legacy `allowed_sessions`.
+/// Empty `allowed_sessions: []` STRICTLY resolves to `Only { sessions: [] }` (NEVER `All`!).
+fn resolve_session_access(
+    explicit: Option<SessionAccessSpec>,
+    legacy: Option<Vec<String>>,
+) -> Result<SessionAccessSpec, M1Error> {
+    if let Some(spec) = explicit {
+        if let SessionAccessSpec::Only { ref sessions } = spec
+            && sessions.iter().any(|s| s == "*")
+        {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "wildcard '*' is not allowed inside session_access.mode = 'only'; use mode = 'all'",
+            ));
+        }
+        return Ok(spec);
+    }
+    let Some(list) = legacy else {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            "session_access is required (empty allowed_sessions does not default to all)",
+        ));
+    };
+    if list.iter().any(|s| s == "*") {
+        Ok(SessionAccessSpec::All)
+    } else {
+        Ok(SessionAccessSpec::Only { sessions: list })
+    }
+}
+
+fn running_runtime(
+    guard: &Option<RunningHome>,
+) -> Result<Arc<wovra_net::HomeRuntime>, M1Error> {
+    guard
+        .as_ref()
+        .map(|r| r.server.runtime())
+        .ok_or_else(|| {
+            M1Error::new(
+                ErrorCode::InvalidArgument,
+                "M2 Home server is not running; call m2.home.start first",
+            )
+        })
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(params: &str) -> Result<T, M1Error> {
+    let text = if params.trim().is_empty() { "{}" } else { params };
+    serde_json::from_str(text)
+        .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))
+}
+
+fn map_net_err(e: NetError) -> M1Error {
+    match e {
+        NetError::VersionConflict { current_rev, message } => M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_VERSION_CONFLICT (rev {current_rev}): {message}"),
+        ),
+        NetError::PermissionDenied(m) => M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_PERMISSION_DENIED: {m}"),
+        ),
+        NetError::NotFound(m) => M1Error::new(ErrorCode::NotFound, m),
+        NetError::Storage(m) => M1Error::new(ErrorCode::Storage, m),
+        other => M1Error::new(ErrorCode::InvalidArgument, other.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeStartArgs {
+    bind_host: Option<String>,
+    advertise_host: Option<String>,
+    pairing_port: Option<u16>,
+    sync_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateInviteArgs {
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovePairingArgs {
+    pairing_id: String,
+    short_code: String,
+    device_id: Option<String>,
+    roles: Vec<String>,
+    #[serde(default)]
+    session_access: Option<SessionAccessSpec>,
+    #[serde(default)]
+    allowed_sessions: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectPairingArgs {
+    pairing_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeDeviceArgs {
+    device_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetSessionsArgs {
+    device_id: String,
+    #[serde(default)]
+    session_access: Option<SessionAccessSpec>,
+    #[serde(default)]
+    allowed_sessions: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTestApprovalArgs {
+    task_id: String,
+    action_id: String,
+    title: String,
+    summary: String,
+    diff_preview: String,
+    ttl_secs: Option<u64>,
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideApprovalArgs {
+    approval_id: String,
+    action_id: String,
+    params_digest_hex: String,
+    policy_generation: u64,
+    verdict: String,
+}

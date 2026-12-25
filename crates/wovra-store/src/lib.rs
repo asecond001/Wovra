@@ -10,10 +10,13 @@ mod replica;
 mod runner;
 mod serve;
 
-pub use home::HomeDb;
+pub use home::{ApprovalMeta, HomeDb, PairingInviteRecord};
 pub use objects::ObjectStore;
 pub use queue::WriteQueue;
-pub use replica::{Owner, Page, REPLICA_SCHEMA_VERSION, ReplicaDb, SessionStats, SqlTx};
+pub use replica::{
+    CachedApproval, CachedObject, DeviceState, OfflineGrant, Owner, Page, REPLICA_SCHEMA_VERSION,
+    ReplicaBinding, ReplicaDb, SessionPolicyRow, SessionStats, SqlTx, TaskProjection,
+};
 pub use runner::RunnerDb;
 pub use serve::{HomeReader, serve, window_digest};
 
@@ -39,6 +42,9 @@ pub enum StoreError {
     OtherOwner,
     #[error("this replica holds drafts or commands but does not say whose they are; it has to be claimed explicitly")]
     Unclaimed,
+    /// Another Home writer superseded this instance's generation.
+    #[error("stale Home writer generation (expected {expected}, actual {actual})")]
+    StaleWriter { expected: u64, actual: u64 },
     /// A test-injected crash. The handle is dead; reopen the database.
     #[error("injected crash {0:?}")]
     Crashed(Fault),
@@ -56,6 +62,20 @@ impl StoreError {
                 err.code,
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
             ),
+            _ => false,
+        }
+    }
+
+    /// True when the error indicates the local disk or quota is exhausted.
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => {
+                err.code == rusqlite::ErrorCode::DiskFull
+            }
+            StoreError::Io(e) => {
+                e.kind() == std::io::ErrorKind::StorageFull
+                    || matches!(e.raw_os_error(), Some(28 | 69 | 112))
+            }
             _ => false,
         }
     }

@@ -507,6 +507,144 @@ export interface LargeDiffSample {
   diff: string;
 }
 
+// ------------------------------------------------------------------ M2 Types
+
+export type M2DeviceRole = "read" | "submit" | "approve" | "execute" | "manage";
+
+export type M2ApprovalVerdict = "approve" | "deny";
+
+/** Explicit session scope: empty `only.sessions` grants zero sessions, never all sessions. */
+export type M2SessionAccess =
+  | { mode: "all" }
+  | { mode: "only"; sessions: string[] };
+
+export interface M2Device {
+  device_id: string;
+  name: string;
+  roles: M2DeviceRole[];
+  session_access: M2SessionAccess;
+  /** Convenience list derived from `session_access` (never `["*"]` unless `mode === "all"`). */
+  allowed_sessions: string[];
+  cert_fp: string | null;
+  /** Live mTLS connection state reported by Home (never inferred from `!revoked`). */
+  connected: boolean;
+  /** True for the local operator identity (`home-local`), which cannot be revoked as a remote device. */
+  is_local_operator: boolean;
+  revoked: boolean;
+  paired_at_ms: number | null;
+  last_seen_ms: number | null;
+}
+
+export interface M2PendingPairing {
+  pairing_id: string;
+  device_name: string;
+  short_code: string;
+  requested_roles: M2DeviceRole[];
+  device_cert_fp: string | null;
+  expires_at_ms: number | null;
+  created_at_ms: number | null;
+}
+
+export interface M2PendingApproval {
+  approval_id: string;
+  task_id: string;
+  action_id: string;
+  title: string;
+  summary: string;
+  diff_preview: string;
+  params_digest_hex: string;
+  policy_generation: number;
+  expires_at_ms: number | null;
+  status: string;
+  decided_by: string | null;
+}
+
+export interface M2HomeStatus {
+  running: boolean;
+  workspace: string;
+  home_id: string;
+  home_epoch: number;
+  policy_generation: number;
+  pairing_addr: string | null;
+  sync_addr: string | null;
+  home_cert_fp: string | null;
+  devices: M2Device[];
+  pending_pairings: M2PendingPairing[];
+  /** Strictly `status === "pending"` approvals awaiting a decision. */
+  pending_approvals: M2PendingApproval[];
+  /** Terminal approvals (`approved` / `denied` / `expired`) with winner `decided_by`. */
+  decided_approvals: M2PendingApproval[];
+}
+
+export interface M2HomeStartInput {
+  bind_host?: string;
+  pairing_port?: number;
+  sync_port?: number;
+}
+
+export interface M2PairingInvite {
+  invite_id: string;
+  qr_payload: string;
+  expires_at_ms: number;
+  home_cert_fp: string | null;
+  pairing_addr: string | null;
+  sync_addr: string | null;
+}
+
+export interface M2ApprovePairingInput {
+  pairing_id: string;
+  short_code: string;
+  device_id?: string;
+  roles: M2DeviceRole[];
+  session_access: M2SessionAccess;
+}
+
+export interface M2PairingApproveResult {
+  pairing_id: string;
+  device_id: string;
+  roles: M2DeviceRole[];
+  session_access: M2SessionAccess;
+  policy_generation: number | null;
+}
+
+export interface M2RevokeDeviceResult {
+  device_id: string;
+  revoked: boolean;
+  policy_generation: number | null;
+}
+
+export interface M2SetSessionsResult {
+  device_id: string;
+  session_access: M2SessionAccess;
+  policy_generation: number | null;
+}
+
+export interface M2CreateTestApprovalInput {
+  task_id: string;
+  action_id: string;
+  title: string;
+  summary: string;
+  diff_preview: string;
+  ttl_secs?: number;
+}
+
+export interface M2DecideApprovalInput {
+  approval_id: string;
+  action_id: string;
+  params_digest_hex: string;
+  policy_generation: number;
+  verdict: M2ApprovalVerdict;
+}
+
+export interface M2DecideApprovalResult {
+  approval_id: string;
+  action_id: string;
+  verdict: string;
+  status: string;
+  policy_generation: number | null;
+  decided_by: string | null;
+}
+
 /** Fixed bridge exposed via Electron contextBridge (preload). */
 export interface WovraBridge {
   ping(): Promise<PingInfo>;
@@ -573,6 +711,18 @@ export interface WovraBridge {
   ): Promise<IntegrationDetail>;
   m1SampleLargeDiff(lines?: number): Promise<LargeDiffSample>;
   m1ExecTerminal(command: string): Promise<TerminalOutput>;
+
+  // Fixed M2 mobile follow-up methods (Home pairing, device revocation, online approvals)
+  m2HomeStatus(): Promise<M2HomeStatus>;
+  m2HomeStart(input?: M2HomeStartInput): Promise<M2HomeStatus>;
+  m2HomeStop(): Promise<M2HomeStatus>;
+  m2CreateInvite(input?: { ttl_secs?: number }): Promise<M2PairingInvite>;
+  m2ApprovePairing(input: M2ApprovePairingInput): Promise<M2PairingApproveResult>;
+  m2RejectPairing(pairingId: string): Promise<void>;
+  m2RevokeDevice(deviceId: string): Promise<M2RevokeDeviceResult>;
+  m2SetDeviceSessions(deviceId: string, sessionAccess: M2SessionAccess): Promise<M2SetSessionsResult>;
+  m2CreateTestApproval(input: M2CreateTestApprovalInput): Promise<M2PendingApproval>;
+  m2DecideApproval(input: M2DecideApprovalInput): Promise<M2DecideApprovalResult>;
 
   /**
    * Registers the draft flush the main process awaits before closing the window.

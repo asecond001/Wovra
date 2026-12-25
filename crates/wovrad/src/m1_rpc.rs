@@ -14,17 +14,18 @@ use wovra_m1::{
 /// Methods that may run processes or wait for workers. Each gets its own task, so it never
 /// delays drafts, reads or other work on the same connection.
 pub fn is_slow(method: &str) -> bool {
-    matches!(
-        method,
-        "m1.graph.create"
-            | "m1.graph.start"
-            | "m1.graph.retry_node"
-            | "m1.graph.integrate"
-            | "m1.graph.diff"
-            | "m1.graph.discard_node"
-            | "m1.demo.setup_dual_worker"
-            | "m1.terminal.exec"
-    )
+    method.starts_with("m2.")
+        || matches!(
+            method,
+            "m1.graph.create"
+                | "m1.graph.start"
+                | "m1.graph.retry_node"
+                | "m1.graph.integrate"
+                | "m1.graph.diff"
+                | "m1.graph.discard_node"
+                | "m1.demo.setup_dual_worker"
+                | "m1.terminal.exec"
+        )
 }
 
 fn args<T: DeserializeOwned>(params: &str) -> Result<T> {

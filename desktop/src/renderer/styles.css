@@ -688,3 +688,97 @@ summary {
   font-weight: 600;
   cursor: pointer;
 }
+
+/* M2 left sidebar & devices/pairing/approvals panel */
+.left-sidebar {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.m2-advanced {
+  margin-top: 6px;
+}
+
+.m2-invite-box {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.m2-qr-frame {
+  display: flex;
+  justify-content: center;
+  padding: 6px;
+  background: #ffffff;
+  border-radius: 8px;
+  border: 1px solid #d0d7de;
+}
+
+.m2-qr-json {
+  max-height: 96px;
+  padding: 6px;
+  border-radius: 6px;
+  background: var(--bg-base);
+  border: 1px solid var(--border-color);
+  user-select: text;
+}
+
+.m2-inline-alert {
+  margin: 6px 0;
+  border: 1px solid;
+  border-radius: 6px;
+  max-height: none;
+}
+
+.host-short-code {
+  font: 700 18px/1.2 ui-monospace, Menlo, monospace;
+  letter-spacing: 0.16em;
+  color: #ffffff;
+  background: #102a43;
+  border: 1px solid #58a6ff;
+  border-radius: 6px;
+  padding: 4px 10px;
+  user-select: text;
+}
+
+.m2-role-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.m2-role-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.m2-scope-box {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-color);
+}
+
+.m2-approval-card {
+  border: 2px solid #58a6ff;
+  border-radius: 8px;
+  margin-bottom: 8px;
+  max-height: none;
+}
+
+.m2-binding {
+  flex-basis: 100%;
+}
+
+.m2-approval-summary {
+  flex-basis: 100%;
+  font-size: 12px;
+  line-height: 1.4;
+}

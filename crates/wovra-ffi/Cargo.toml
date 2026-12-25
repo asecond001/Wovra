@@ -20,8 +20,14 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 wovra-client.workspace = true
+wovra-net.workspace = true
 thiserror.workspace = true
+tokio = { version = "1.45", features = ["rt-multi-thread"] }
 uniffi = "0.29.4"
+
+[dev-dependencies]
+tempfile.workspace = true
+wovra-core.workspace = true
 
 # UniFFI proc-macro scaffolding emits FFI externs internally; keep explicit empty lints.
 [lints]

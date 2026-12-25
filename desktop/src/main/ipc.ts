@@ -44,6 +44,8 @@ export const testHooks: {
   afterList?: () => Promise<void>;
   diffChunk?: (c: DiffChunk) => DiffChunk;
   logChunk?: (c: TextChunk) => TextChunk;
+  /** Optional override for M2 RPC calls after IPC validation, for simulating phone-side pairing in E2E. */
+  m2Call?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
 } = {};
 
 /** Every channel checks its sender and argument count before the handler sees anything. */
@@ -304,5 +306,51 @@ export function registerIpcHandlers(): void {
   handle("wovra:m1:execTerminal", 1, (command) => {
     const params = { command: v.terminalCommand(command) };
     return withDaemon((s) => s.exec.m1Call("m1.terminal.exec", params, 2 * MINUTE));
+  });
+
+  // -------------------------------------------------------------- M2 mobile follow-up
+  const callM2 = (method: string, params: Record<string, unknown> = {}) =>
+    testHooks.m2Call
+      ? testHooks.m2Call(method, params)
+      : withDaemon((s) => s.m1.m1Call(method, params));
+
+  handle("wovra:m2:homeStatus", 0, async () =>
+    contract.m2HomeStatus(await callM2("m2.home.status"))
+  );
+  handle("wovra:m2:homeStart", 1, async (input) => {
+    const params = { ...v.m2HomeStart(input) };
+    return contract.m2HomeStatus(await callM2("m2.home.start", params));
+  });
+  handle("wovra:m2:homeStop", 0, async () => contract.m2HomeStatus(await callM2("m2.home.stop")));
+  handle("wovra:m2:createInvite", 1, async (input) => {
+    const params = { ...v.m2CreateInvite(input) };
+    return contract.m2PairingInvite(await callM2("m2.pairing.create_invite", params));
+  });
+  handle("wovra:m2:approvePairing", 1, async (input) => {
+    const params = { ...v.m2ApprovePairing(input) };
+    return contract.m2PairingApprove(await callM2("m2.pairing.approve", params));
+  });
+  handle("wovra:m2:rejectPairing", 1, async (pairingId) => {
+    const pairing_id = v.id(pairingId, "pairingId");
+    await callM2("m2.pairing.reject", { pairing_id });
+  });
+  handle("wovra:m2:revokeDevice", 1, async (deviceId) => {
+    const device_id = v.id(deviceId, "deviceId");
+    return contract.m2DeviceRevoke(await callM2("m2.device.revoke", { device_id }));
+  });
+  handle("wovra:m2:setDeviceSessions", 2, async (deviceId, sessionAccess) => {
+    const params = {
+      device_id: v.id(deviceId, "deviceId"),
+      session_access: v.m2SessionAccess(sessionAccess, "sessionAccess"),
+    };
+    return contract.m2SetSessions(await callM2("m2.device.set_sessions", params));
+  });
+  handle("wovra:m2:createTestApproval", 1, async (input) => {
+    const params = { ...v.m2CreateTestApproval(input) };
+    return contract.m2PendingApproval(await callM2("m2.approval.create_test", params));
+  });
+  handle("wovra:m2:decideApproval", 1, async (input) => {
+    const params = { ...v.m2DecideApproval(input) };
+    return contract.m2DecideApproval(await callM2("m2.approval.decide", params));
   });
 }

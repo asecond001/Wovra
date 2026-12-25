@@ -1,0 +1,2944 @@
+//! Home network server:
+//! - Pairing port: Server-Auth TLS 1.3 (0-RTT disabled), rate-limited, ZERO business routes.
+//! - Business port: Mandatory mTLS 1.3 (0-RTT disabled), serving:
+//!     * WSS `/v1/sync` (`wovra.v1.Envelope` frames driving `HomeDb`)
+//!     * HTTPS `/v1/objects/<sha256>` (1 MiB streaming `Range` reads & resumable chunked `PUT`, auth-first, session-scoped)
+//!     * HTTPS `/v1/approvals` (authenticated approval list with display metadata & true session)
+//!     * HTTPS `/v1/sessions` (authenticated directory of authorized sessions for this device)
+
+use crate::{
+    discovery::DiscoveryBeacon,
+    error::{NetError, Result},
+    http1::{
+        MAX_OBJECT_BYTES, MAX_PAIRING_BODY_BYTES, OBJECT_CHUNK_BYTES, PrefixedStream,
+        parse_content_range_span, read_body, read_request_head, write_head_response,
+        write_json_response, write_json_response_with_headers, write_response,
+    },
+    pairing::{
+        CreatedInvite, DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS,
+        PairBeginRequest, PairBeginResponse, PairFinishRequest, PairFinishResponse,
+        PairedIdentity, PendingPairingSummary, QrPairingPayload, RateLimitConfig, RateLimiter,
+        compute_short_code, generate_invite_token, hash_invite_token, now_wall_ms,
+        pop_begin_message, pop_finish_message,
+    },
+    pki::{
+        HomePki, constant_time_eq, csr_public_key_raw, detect_lan_ipv4, ed25519_verify,
+        extract_device_identity, random_bytes,
+    },
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::Digest;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc, watch},
+    task::JoinSet,
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use wovra_core::{
+    Now,
+    home::{
+        Access, Action, Change, Device, Identity, Input, Limits, Role, Workspace, can_read,
+    },
+};
+use wovra_protocol::{
+    DEFAULT_MAX_FRAME, Feed, decode, encode, envelope, freeze_command, hex, sha256,
+    v1::{self, ApprovalState, ErrorCode, HomeMode, Verdict, command::Kind, envelope::Body},
+};
+use wovra_store::{CachedApproval, Durability, HomeDb};
+
+pub const LOCAL_OPERATOR_DEVICE: &str = "home-local";
+
+/// Explicit session access scope (empty `Only` NEVER escalates to `All`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SessionAccessSpec {
+    All,
+    Only { sessions: Vec<String> },
+}
+
+impl SessionAccessSpec {
+    pub fn into_access(self) -> Access {
+        match self {
+            SessionAccessSpec::All => Access::All,
+            SessionAccessSpec::Only { sessions } => {
+                Access::Only(sessions.into_iter().filter(|s| !s.is_empty()).collect())
+            }
+        }
+    }
+
+    pub fn from_access(access: &Access) -> Self {
+        match access {
+            Access::All => SessionAccessSpec::All,
+            Access::Only(set) => SessionAccessSpec::Only {
+                sessions: set.iter().cloned().collect(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HomeServerConfig {
+    pub home_dir: PathBuf,
+    pub workspace: String,
+    pub home_id: String,
+    pub bind_host: String,
+    /// Optional host/IP advertised in QR codes (auto-detects LAN IP when `bind_host == "0.0.0.0"`).
+    pub advertise_host: Option<String>,
+    pub pairing_port: u16,
+    pub sync_port: u16,
+    /// When true and ports are 0, persists chosen ports in `<home_dir>/ports.json` across restarts.
+    pub persist_ports: bool,
+    pub extra_sans: Vec<String>,
+    pub rate_limit: RateLimitConfig,
+    pub discovery_enabled: bool,
+    pub budget_total: u64,
+}
+
+impl HomeServerConfig {
+    pub fn local(home_dir: impl Into<PathBuf>, workspace: impl Into<String>) -> Self {
+        Self {
+            home_dir: home_dir.into(),
+            workspace: workspace.into(),
+            home_id: "home-1".into(),
+            bind_host: "127.0.0.1".into(),
+            advertise_host: None,
+            pairing_port: 0,
+            sync_port: 0,
+            persist_ports: false,
+            extra_sans: vec![],
+            rate_limit: RateLimitConfig::default(),
+            discovery_enabled: false,
+            budget_total: 1_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSummary {
+    pub device_id: String,
+    pub user: String,
+    pub roles: Vec<String>,
+    pub all_sessions: bool,
+    pub allowed_sessions: Vec<String>,
+    pub session_access: SessionAccessSpec,
+    pub revoked: bool,
+    pub connected: bool,
+    pub is_local_operator: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeStatus {
+    pub running: bool,
+    pub workspace: String,
+    pub home_id: String,
+    pub home_epoch: u64,
+    pub policy_generation: u64,
+    pub pairing_addr: String,
+    pub sync_addr: String,
+    pub home_cert_fp: String,
+    pub discovery: DiscoveryBeacon,
+    pub devices: Vec<DeviceSummary>,
+    pub pending_pairings: Vec<PendingPairingSummary>,
+    /// Only approvals currently in `pending` state.
+    pub pending_approvals: Vec<CachedApproval>,
+    /// Approvals already decided, consumed, or invalidated.
+    pub decided_approvals: Vec<CachedApproval>,
+}
+
+/// Authoritative `Access::All -> Access::Only(kept)` narrowing record persisted on Home so
+/// even offline-only sessions unknown to Home are accurately detected as revoked at `policy_gen`
+/// without falsely wiping sessions that remained authorized in `kept_sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarrowedFromAllEvent {
+    pub policy_gen: u64,
+    pub kept_sessions: Vec<String>,
+}
+
+/// Maximum JSON byte budget per paginated `GET /v1/sessions` response (strictly `<= 64 KiB`
+/// and far below the 256 KiB HTTP body limit so large revocation histories never stall sync).
+const MAX_DIRECTORY_PAGE_BYTES: usize = 48 * 1024;
+
+/// Authoritative session directory page returned by [`HomeRuntime::authorized_sessions_for_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedSessionsReply {
+    pub session_access: SessionAccessSpec,
+    pub sessions: Vec<String>,
+    pub all_sessions: bool,
+    pub policy_generation: u64,
+    pub snapshot_policy_gen: u64,
+    pub session_heads: BTreeMap<String, FeedHead>,
+    pub session_revoked_gens: BTreeMap<String, u64>,
+    pub narrowed_from_all_events: Vec<NarrowedFromAllEvent>,
+    pub next_cursor: Option<usize>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedPorts {
+    pairing_port: u16,
+    sync_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum PairingOutcome {
+    Pending,
+    Approved {
+        device_id: String,
+        client_cert_pem: String,
+        home_cert_pem: String,
+        sync_addr: String,
+    },
+    Rejected(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PairingRecord {
+    pairing_id: String,
+    invite_id: String,
+    device_name: String,
+    client_pubkey_raw: Vec<u8>,
+    csr_pem: String,
+    short_code: String,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+    outcome: PairingOutcome,
+    pickup_count: u32,
+}
+
+/// High-priority control commands delivered on an unbounded control channel so
+/// full data queues can NEVER drop revocation, session-narrowing, or shutdown signals.
+enum ControlMsg {
+    RevokeDevice(Vec<u8>),
+    RevokeSession(Vec<u8>),
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedHead {
+    pub generation: u64,
+    pub seq: u64,
+}
+
+enum WsOut {
+    Binary(Vec<u8>),
+    Pong(Vec<u8>),
+}
+
+struct HomeDispatch {
+    replies: Vec<(String, Body)>,
+    events: Vec<v1::Event>,
+    disconnects: Vec<String>,
+    narrowed_sessions: Vec<(String, Vec<String>, u64)>,
+}
+
+struct ActiveConn {
+    conn_id: u64,
+    device_id: String,
+    tx: mpsc::Sender<WsOut>,
+    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+    feeds: Arc<RwLock<BTreeSet<String>>>,
+}
+
+/// Shared state backing both listeners and local operator RPCs.
+pub struct HomeRuntime {
+    home_dir: PathBuf,
+    workspace: String,
+    db: Mutex<HomeDb>,
+    pki: Arc<HomePki>,
+    pairing_addr: String,
+    sync_addr: String,
+    discovery: DiscoveryBeacon,
+    started_mono: Instant,
+    clock_offset_ms: AtomicI64,
+    ws_delay_ms_for_test: AtomicU64,
+    msg_seq: AtomicU64,
+    conn_seq: AtomicU64,
+    rate_limiter: Mutex<RateLimiter>,
+    pairings: Mutex<BTreeMap<String, PairingRecord>>,
+    conns: Mutex<Vec<ActiveConn>>,
+    upload_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// Test-only switch to hold outgoing session-revocation WSS frames for out-of-order tests (R5 P1-1).
+    hold_session_revokes_for_test: std::sync::atomic::AtomicBool,
+    held_session_revokes_for_test: Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl HomeRuntime {
+    fn wall_ms(&self) -> u64 {
+        let base = now_wall_ms() as i128;
+        let offset = self.clock_offset_ms.load(Ordering::SeqCst) as i128;
+        (base + offset).max(0) as u64
+    }
+
+    fn now(&self) -> Now {
+        Now {
+            mono_ms: self.started_mono.elapsed().as_millis() as u64,
+            wall_ms: self.wall_ms(),
+        }
+    }
+
+    /// Test-only helper to advance or rewind Home's server clock deterministically.
+    pub fn advance_clock_ms_for_test(&self, delta_ms: i64) {
+        self.clock_offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    /// Test-only helper to inject artificial processing delay (ms) on incoming WSS frames.
+    pub fn set_ws_delay_ms_for_test(&self, delay_ms: u64) {
+        self.ws_delay_ms_for_test.store(delay_ms, Ordering::SeqCst);
+    }
+
+    /// Returns the exact count of currently open business WSS connections.
+    pub fn active_connection_count(&self) -> usize {
+        self.conns.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// Test-only: hold outgoing session-revocation WSS frames instead of delivering them immediately.
+    pub fn hold_session_revoke_frames_for_test(&self, hold: bool) {
+        self.hold_session_revokes_for_test
+            .store(hold, Ordering::SeqCst);
+    }
+
+    /// Test-only: drain held `(device_id, raw_ws_frame)` pairs captured while holding was enabled.
+    pub fn take_held_session_revoke_frames_for_test(&self) -> Vec<(String, Vec<u8>)> {
+        self.held_session_revokes_for_test
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
+    /// Test-only: deliver a raw WSS frame to all live connections of `device_id` (e.g. delayed old frame).
+    pub fn deliver_raw_frame_to_device_for_test(&self, device_id: &str, frame: Vec<u8>) {
+        let Ok(conns) = self.conns.lock() else { return };
+        for c in conns.iter().filter(|c| c.device_id == device_id) {
+            let _ = c.ctrl_tx.send(ControlMsg::RevokeSession(frame.clone()));
+        }
+    }
+
+    fn next_msg_id(&self) -> String {
+        format!("h-{}", self.msg_seq.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn encode_body(&self, body: Body) -> Result<Vec<u8>> {
+        let env = envelope(&self.workspace, self.next_msg_id(), body);
+        encode(&env).map_err(|e| NetError::Invalid(format!("encode envelope: {e}")))
+    }
+
+    pub fn is_device_active(&self, device_id: &str) -> bool {
+        let Ok(db) = self.db.lock() else { return false };
+        db.state()
+            .active_device(&Identity {
+                workspace: self.workspace.clone(),
+                device: device_id.to_owned(),
+            })
+            .is_some()
+    }
+
+    pub fn home_cert_fp(&self) -> &str {
+        self.pki.home_cert_fp()
+    }
+
+    pub fn pairing_addr(&self) -> &str {
+        &self.pairing_addr
+    }
+
+    pub fn sync_addr(&self) -> &str {
+        &self.sync_addr
+    }
+
+    pub fn pki(&self) -> &HomePki {
+        &self.pki
+    }
+
+    pub fn writer_generation(&self) -> Option<u64> {
+        self.db.lock().ok().and_then(|db| db.writer_generation())
+    }
+
+    /// Issues an mTLS client identity for the built-in local desktop operator (`home-local`),
+    /// allowing `wovrad` to connect its replica to local Home over the real mTLS WSS sync pump.
+    pub fn issue_local_operator_identity(&self) -> Result<PairedIdentity> {
+        let (client_cert_pem, client_key_pem) =
+            self.pki.issue_local_client_identity(LOCAL_OPERATOR_DEVICE)?;
+        Ok(PairedIdentity {
+            workspace: self.workspace.clone(),
+            device_id: LOCAL_OPERATOR_DEVICE.to_owned(),
+            home_cert_pem: self.pki.home_cert_pem().to_owned(),
+            client_cert_pem,
+            client_key_pem,
+            sync_addr: self.sync_addr.clone(),
+            home_cert_fp: self.pki.home_cert_fp().to_owned(),
+        })
+    }
+
+    /// Directly stores a verified object into Home's ObjectStore bound to `session`.
+    pub fn put_object_for_session(&self, bytes: &[u8], session: &str) -> Result<(String, u64)> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        Ok(db.put_object_for_session(bytes, session)?)
+    }
+
+    /// Directly stores a verified object into Home's ObjectStore (bound to `"main"` by default).
+    pub fn put_object(&self, bytes: &[u8]) -> Result<String> {
+        let (digest, _) = self.put_object_for_session(bytes, "main")?;
+        Ok(digest)
+    }
+
+    /// Creates a new single-use pairing invite with strict TTL bounds `[10, 120]` seconds.
+    /// Rejects `ttl_secs > 120` or `< 10`. Only SHA-256(token) is stored in DB.
+    pub fn create_invite(&self, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
+        let ttl = ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
+        if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
+            return Err(NetError::Invalid(format!(
+                "pairing invite ttl_secs must be in {MIN_INVITE_TTL_SECS}..={MAX_INVITE_TTL_SECS}, got {ttl}"
+            )));
+        }
+        let invite_id = format!("inv-{}", hex(&random_bytes(8)?));
+        let (token, token_hash) = generate_invite_token()?;
+        let expires_at_ms = {
+            let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let now_ms = self.wall_ms();
+            let expires = now_ms + ttl * 1000;
+            db.create_pairing_invite(&invite_id, &token_hash, now_ms, expires)?;
+            expires
+        };
+        let qr = QrPairingPayload {
+            v: 1,
+            workspace: self.workspace.clone(),
+            pairing_addr: self.pairing_addr.clone(),
+            sync_addr: self.sync_addr.clone(),
+            home_cert_fp: self.pki.home_cert_fp().to_owned(),
+            token,
+            expires_at_ms,
+        };
+        Ok(CreatedInvite {
+            invite_id,
+            qr_payload: serde_json::to_string(&qr)?,
+            expires_at_ms,
+            home_cert_fp: self.pki.home_cert_fp().to_owned(),
+            pairing_addr: self.pairing_addr.clone(),
+            sync_addr: self.sync_addr.clone(),
+        })
+    }
+
+    /// Operator approves a pending pairing request after verifying the 6-digit SAS short code.
+    /// Runs target-pending verification, invite consumption, `AddDevice`, approved pickup record,
+    /// AND sibling-pending terminal rejection inside ONE `BEGIN IMMEDIATE` SQLite transaction.
+    /// Empty `SessionAccessSpec::Only { sessions: [] }` strictly grants NO sessions (never escalates to `All`).
+    pub fn approve_pairing(
+        &self,
+        pairing_id: &str,
+        short_code: &str,
+        device_id_opt: Option<&str>,
+        roles: Vec<Role>,
+        session_access: SessionAccessSpec,
+    ) -> Result<DeviceSummary> {
+        let device_id = match device_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => explicit.to_owned(),
+            None => format!("dev-{}", hex(&random_bytes(6)?)),
+        };
+        validate_device_id(&device_id)?;
+        if device_id == LOCAL_OPERATOR_DEVICE {
+            return Err(NetError::Invalid("device_id is reserved for local operator".into()));
+        }
+
+        let access = session_access.into_access();
+        let role_set: BTreeSet<Role> = roles.into_iter().collect();
+        if role_set.is_empty() {
+            return Err(NetError::Invalid("at least one role must be granted".into()));
+        }
+
+        // Pre-validate CSR and issue certificate before acquiring DB lock (re-verified inside tx!).
+        let csr_pem_preview = {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let rows = db.load_pairing_sessions()?;
+            let raw = rows
+                .into_iter()
+                .find(|(pid, _)| pid == pairing_id)
+                .map(|(_, b)| b)
+                .ok_or_else(|| NetError::NotFound(format!("pairing {pairing_id}")))?;
+            let rec: PairingRecord = serde_json::from_str(&raw)?;
+            if !matches!(rec.outcome, PairingOutcome::Pending) {
+                return Err(NetError::PairingFailed(
+                    "pairing request is no longer pending".into(),
+                ));
+            }
+            if !constant_time_eq(rec.short_code.as_bytes(), short_code.trim().as_bytes()) {
+                return Err(NetError::PairingFailed(
+                    "short code mismatch — possible MITM or mistyped code".into(),
+                ));
+            }
+            rec.csr_pem
+        };
+        let client_cert_pem = self.pki.issue_client_cert_from_csr(&csr_pem_preview, &device_id)?;
+        let home_cert_pem = self.pki.home_cert_pem().to_owned();
+        let sync_addr = self.sync_addr.clone();
+        let short_code_trimmed = short_code.trim().to_owned();
+        let device = Device {
+            id: device_id.clone(),
+            user: "owner".into(),
+            roles: role_set,
+            access,
+            revoked: false,
+        };
+
+        // Single atomic BEGIN IMMEDIATE SQLite transaction: re-check target is STILL Pending,
+        // re-check short code & expiry, consume invite conditionally, commit Input::AddDevice,
+        // and atomically write Approved target + Rejected siblings from live DB rows!
+        let updated_records = {
+            let mut db = self
+                .db
+                .lock()
+                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let now = self.now();
+            let now_ms = now.wall_ms;
+            let device_for_tx = device.clone();
+            let res = db.approve_pairing_tx(pairing_id, now, |target_raw, all_rows| {
+                let target: PairingRecord = serde_json::from_str(target_raw)?;
+                if !matches!(target.outcome, PairingOutcome::Pending) {
+                    return Err(wovra_store::StoreError::Corrupt(
+                        "pairing request is no longer pending".into(),
+                    ));
+                }
+                if now_ms >= target.expires_at_ms {
+                    return Err(wovra_store::StoreError::Corrupt(
+                        "pairing request expired".into(),
+                    ));
+                }
+                if !constant_time_eq(target.short_code.as_bytes(), short_code_trimmed.as_bytes()) {
+                    return Err(wovra_store::StoreError::Corrupt(
+                        "short code mismatch — possible MITM or mistyped code".into(),
+                    ));
+                }
+                if target.csr_pem != csr_pem_preview {
+                    return Err(wovra_store::StoreError::Corrupt(
+                        "pairing CSR changed concurrently".into(),
+                    ));
+                }
+                let invite_id = target.invite_id.clone();
+                let mut updates = Vec::new();
+                let mut records = Vec::new();
+                for (pid, raw) in all_rows {
+                    let Ok(mut rec) = serde_json::from_str::<PairingRecord>(raw) else {
+                        continue;
+                    };
+                    if pid == pairing_id {
+                        rec.outcome = PairingOutcome::Approved {
+                            device_id: device_for_tx.id.clone(),
+                            client_cert_pem: client_cert_pem.clone(),
+                            home_cert_pem: home_cert_pem.clone(),
+                            sync_addr: sync_addr.clone(),
+                        };
+                        let body = serde_json::to_string(&rec)?;
+                        updates.push((pid.clone(), body));
+                        records.push(rec);
+                    } else if rec.invite_id == invite_id
+                        && matches!(rec.outcome, PairingOutcome::Pending)
+                    {
+                        rec.outcome = PairingOutcome::Rejected("invite already consumed".into());
+                        let body = serde_json::to_string(&rec)?;
+                        updates.push((pid.clone(), body));
+                        records.push(rec);
+                    }
+                }
+                Ok((invite_id, device_for_tx, updates, records))
+            });
+            res.map_err(|e| match e {
+                wovra_store::StoreError::StaleWriter { .. } => NetError::Store(e),
+                other => NetError::PairingFailed(other.to_string()),
+            })?
+        };
+
+        // Only update in-memory mirror after the single SQLite transaction succeeded.
+        {
+            let mut pairings = self
+                .pairings
+                .lock()
+                .map_err(|_| NetError::Storage("pairings poisoned".into()))?;
+            for rec in updated_records {
+                pairings.insert(rec.pairing_id.clone(), rec);
+            }
+        }
+        Ok(device_summary(&device, false))
+    }
+
+    pub fn reject_pairing(&self, pairing_id: &str) -> Result<()> {
+        let updated = {
+            let mut db = self
+                .db
+                .lock()
+                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let now_ms = self.wall_ms();
+            db.reject_pairing_tx(pairing_id, now_ms, |raw| {
+                let mut rec: PairingRecord = serde_json::from_str(raw)?;
+                if !matches!(rec.outcome, PairingOutcome::Pending) {
+                    return Err(wovra_store::StoreError::Corrupt(
+                        "pairing request is no longer pending".into(),
+                    ));
+                }
+                if now_ms >= rec.expires_at_ms {
+                    return Err(wovra_store::StoreError::Corrupt(
+                        "pairing request expired".into(),
+                    ));
+                }
+                let invite_id = rec.invite_id.clone();
+                rec.outcome = PairingOutcome::Rejected("rejected by operator".into());
+                let body = serde_json::to_string(&rec)?;
+                Ok((invite_id, body, rec))
+            })
+            .map_err(|e| match e {
+                wovra_store::StoreError::StaleWriter { .. } => NetError::Store(e),
+                other => NetError::PairingFailed(other.to_string()),
+            })?
+        };
+        if let Ok(mut pairings) = self.pairings.lock() {
+            pairings.insert(updated.pairing_id.clone(), updated);
+        }
+        Ok(())
+    }
+
+    /// Revokes a device via Home state machine, bumps `policy_generation`, and immediately
+    /// sends high-priority `Error(REVOKED)` + closes all active WSS connections of that device.
+    /// Protects `home-local` from accidental self-lockout.
+    pub fn revoke_device(&self, device_id: &str) -> Result<()> {
+        if device_id == LOCAL_OPERATOR_DEVICE {
+            return Err(NetError::PermissionDenied(
+                "cannot revoke the built-in local operator device".into(),
+            ));
+        }
+        let cmd_id = format!("revoke-{}", hex(&random_bytes(8)?));
+        let frame = freeze_command(
+            &cmd_id,
+            Kind::RevokeDevice(v1::RevokeDevice { device: device_id.to_owned() }),
+        )
+        .map_err(|e| NetError::Invalid(e.to_string()))?;
+        let res = self.handle_operator_command(frame)?;
+        match res {
+            Body::Accepted(_) => Ok(()),
+            Body::Error(e) => Err(error_from_proto(&e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Updates a device's allowed sessions via Home state machine (bumping feed generations
+    /// and `policy_generation`) and immediately sends high-priority session-revocation frames
+    /// to live WSS connections for any removed sessions.
+    pub fn set_device_sessions(
+        &self,
+        device_id: &str,
+        session_access: SessionAccessSpec,
+    ) -> Result<()> {
+        let (all_sessions, sessions) = match session_access {
+            SessionAccessSpec::All => (true, vec![]),
+            SessionAccessSpec::Only { sessions } => (false, sessions),
+        };
+        let cmd_id = format!("sessions-{}", hex(&random_bytes(8)?));
+        let frame = freeze_command(
+            &cmd_id,
+            Kind::SetSessionAccess(v1::SetSessionAccess {
+                device: device_id.to_owned(),
+                all_sessions,
+                sessions,
+            }),
+        )
+        .map_err(|e| NetError::Invalid(e.to_string()))?;
+        let res = self.handle_operator_command(frame)?;
+        match res {
+            Body::Accepted(_) => Ok(()),
+            Body::Error(e) => Err(error_from_proto(&e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Seeds a real pending approval in `HomeDb` (atomically invalidating any earlier undecided
+    /// approval for the same `action_id` and broadcasting `ApprovalChanged` events).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_approval(
+        &self,
+        task_id: &str,
+        session: &str,
+        action_id: &str,
+        title: &str,
+        summary: &str,
+        diff_preview: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<CachedApproval> {
+        let ttl_ms = ttl_secs.unwrap_or(15 * 60).max(1) * 1000;
+        let (approval, events) = {
+            let mut db = self
+                .db
+                .lock()
+                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let now = self.now();
+            db.create_pending_approval(
+                task_id,
+                session,
+                action_id,
+                title,
+                summary,
+                diff_preview,
+                ttl_ms,
+                LOCAL_OPERATOR_DEVICE,
+                now,
+            )?
+        };
+        self.broadcast_events(&events);
+        Ok(CachedApproval {
+            approval_id: approval.id,
+            task_id: approval.task,
+            action_id: approval.action_id,
+            session: session.to_owned(),
+            title: title.to_owned(),
+            summary: summary.to_owned(),
+            diff_preview: diff_preview.to_owned(),
+            params_digest_hex: hex(&approval.params_digest),
+            policy_generation: approval.policy_generation,
+            expires_at_ms: approval.expires_at_wall_ms,
+            status: approval_state_str(approval.state).to_owned(),
+            decided_by: approval.decided_by,
+        })
+    }
+
+    /// Desktop / local operator online approval decision — executes the EXACT same `Command::Decide`
+    /// path through `HomeDb::handle` as remote mTLS devices (single-winner SQLite transaction!).
+    pub fn decide_approval_as_operator(
+        &self,
+        approval_id: &str,
+        action_id: &str,
+        params_digest_hex: &str,
+        policy_generation: u64,
+        approve: bool,
+    ) -> Result<CachedApproval> {
+        let digest_bytes = decode_hex_32(params_digest_hex)?;
+        let cmd_id = format!("op-decide-{}", hex(&random_bytes(8)?));
+        let frame = freeze_command(
+            &cmd_id,
+            Kind::Decide(v1::Decide {
+                approval: approval_id.to_owned(),
+                action_id: action_id.to_owned(),
+                params_digest: digest_bytes.to_vec(),
+                policy_generation,
+                verdict: if approve {
+                    Verdict::Approve as i32
+                } else {
+                    Verdict::Deny as i32
+                },
+            }),
+        )
+        .map_err(|e| NetError::Invalid(e.to_string()))?;
+        let res = self.handle_operator_command(frame)?;
+        match res {
+            Body::Accepted(_) => self
+                .get_approval_view(approval_id)?
+                .ok_or_else(|| NetError::NotFound(format!("approval {approval_id}"))),
+            Body::Error(e) => Err(error_from_proto(&e)),
+            other => Err(NetError::Invalid(format!("unexpected decide response: {other:?}"))),
+        }
+    }
+
+    /// Appends a user or agent block via Home's state machine (helper for tests and local tools).
+    pub fn submit_as_operator(&self, task_id: &str, session: &str, text: &str) -> Result<()> {
+        let cmd_id = format!("op-sub-{}", hex(&random_bytes(8)?));
+        let frame = freeze_command(
+            &cmd_id,
+            Kind::Submit(v1::Submit {
+                task: task_id.to_owned(),
+                session: session.to_owned(),
+                text: text.to_owned(),
+                budget_units: 1,
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| NetError::Invalid(e.to_string()))?;
+        match self.handle_operator_command(frame)? {
+            Body::Accepted(_) => Ok(()),
+            Body::Error(e) => Err(error_from_proto(&e)),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn list_approvals_for(&self, who: &Identity) -> Result<Vec<CachedApproval>> {
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let Some(dev) = db.state().active_device(who) else {
+            return Err(NetError::DeviceRevoked("device is not authorised".into()));
+        };
+        if !dev.roles.contains(&Role::Read) {
+            return Err(NetError::PermissionDenied("read role required".into()));
+        }
+        let mut out = Vec::new();
+        for a in db.state().approvals.values() {
+            let task_session = db
+                .state()
+                .tasks
+                .get(&a.task)
+                .map(|t| t.session.as_str())
+                .unwrap_or("main");
+            if !dev.access.covers(task_session) {
+                continue;
+            }
+            out.push(build_approval_view(&db, a)?);
+        }
+        out.sort_by(|a, b| b.approval_id.cmp(&a.approval_id));
+        Ok(out)
+    }
+
+    /// Lists the exact `SessionAccessSpec`, authorized session names, `policy_generation`,
+    /// authoritative per-session `(generation, seq)` watermarks, and paginated authoritative
+    /// revocation history (`last_revoked_gen > since_gen`) for `who` under a single consistent
+    /// snapshot (`snapshot_policy_gen`), strictly bounded by `MAX_DIRECTORY_PAGE_BYTES` across
+    /// BOTH `sessions` / `session_heads` AND individual `kept_sessions` chunks of `All -> Only`
+    /// narrowing events (so even maximum 4096 × 64-byte session lists never exceed 64 KiB/page).
+    pub fn authorized_sessions_for_page(
+        &self,
+        who: &Identity,
+        since_gen: u64,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<AuthorizedSessionsReply> {
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let Some(dev) = db.state().active_device(who) else {
+            return Err(NetError::DeviceRevoked("device is not authorised".into()));
+        };
+        if !dev.roles.contains(&Role::Read) {
+            return Err(NetError::PermissionDenied("read role required".into()));
+        }
+        let pg = db.state().ws().policy_generation;
+        let all_sessions_mode = matches!(dev.access, Access::All);
+        let all_authorized_sessions: Vec<String> = match &dev.access {
+            Access::All => {
+                let mut known = BTreeSet::new();
+                known.insert("main".to_owned());
+                for t in db.state().tasks.values() {
+                    if !t.session.is_empty() {
+                        known.insert(t.session.clone());
+                    }
+                }
+                for name in db.state().feeds.keys() {
+                    if let Ok(Feed::Session(s)) = name.parse::<Feed>() {
+                        known.insert(s);
+                    }
+                }
+                known.into_iter().collect()
+            }
+            Access::Only(allowed) => {
+                // Empty Only set strictly returns an empty vector (never falls back to "main"!).
+                let mut set = allowed.clone();
+                set.retain(|s| !s.is_empty());
+                set.into_iter().collect()
+            }
+        };
+
+        let rev_rows = db.device_session_revocations_since(&who.device, since_gen)?;
+        let narrow_rows = db.device_narrow_events_since(&who.device, since_gen)?;
+        let sess_count = all_authorized_sessions.len();
+        let rev_count = rev_rows.len();
+        let narrow_total: usize = narrow_rows.iter().map(|(_, k)| k.len().max(1)).sum();
+        let total = sess_count + rev_count + narrow_total;
+
+        let max_items = limit.clamp(1, 2048);
+        let mut used_bytes: usize = 320;
+        let mut idx = cursor.min(total);
+        let mut added = 0usize;
+
+        let mut page_sessions = Vec::new();
+        let mut page_heads = BTreeMap::new();
+        let mut page_rev_gens = BTreeMap::new();
+        let mut page_narrow_by_gen: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+
+        // Pre-position (ev_idx, kept_idx) if cursor starts inside Section 2 (narrow events).
+        let (mut ev_idx, mut kept_idx) = if idx >= sess_count + rev_count {
+            let mut rem = idx - sess_count - rev_count;
+            let mut ei = 0usize;
+            let mut ki = 0usize;
+            while ei < narrow_rows.len() {
+                let span = narrow_rows[ei].1.len().max(1);
+                if rem < span {
+                    ki = rem;
+                    break;
+                }
+                rem -= span;
+                ei += 1;
+            }
+            (ei, ki)
+        } else {
+            (0usize, 0usize)
+        };
+
+        let json_str_len = |s: &str| serde_json::to_string(s).map(|j| j.len()).unwrap_or(s.len() + 2);
+
+        while idx < total && added < max_items {
+            if idx < sess_count {
+                let s = &all_authorized_sessions[idx];
+                let feed_name = Feed::session(s).to_string();
+                let head = db
+                    .state()
+                    .feeds
+                    .get(&feed_name)
+                    .map(|f| FeedHead {
+                        generation: f.generation,
+                        seq: f.seq,
+                    })
+                    .unwrap_or(FeedHead {
+                        generation: 1,
+                        seq: 0,
+                    });
+                let slen = json_str_len(s);
+                // Cost in `sessions` array (`"<s_json>",`) + `session_heads` object (`"<s_json>":{"generation":...,"seq":...},`).
+                let item_bytes = (slen + 2) + (slen + 48);
+                if added > 0 && used_bytes + item_bytes > MAX_DIRECTORY_PAGE_BYTES {
+                    break;
+                }
+                page_sessions.push(s.clone());
+                page_heads.insert(s.clone(), head);
+                used_bytes += item_bytes;
+            } else if idx < sess_count + rev_count {
+                let (ref sess, gen_num) = rev_rows[idx - sess_count];
+                let item_bytes = json_str_len(sess) + 24;
+                if added > 0 && used_bytes + item_bytes > MAX_DIRECTORY_PAGE_BYTES {
+                    break;
+                }
+                page_rev_gens.insert(sess.clone(), gen_num);
+                used_bytes += item_bytes;
+            } else {
+                if ev_idx >= narrow_rows.len() {
+                    break;
+                }
+                let (policy_gen, ref kept) = narrow_rows[ev_idx];
+                if kept.is_empty() {
+                    let item_bytes = 56;
+                    if added > 0 && used_bytes + item_bytes > MAX_DIRECTORY_PAGE_BYTES {
+                        break;
+                    }
+                    page_narrow_by_gen.entry(policy_gen).or_default();
+                    used_bytes += item_bytes;
+                    ev_idx += 1;
+                    kept_idx = 0;
+                } else {
+                    let ks = &kept[kept_idx];
+                    let wrapper = if page_narrow_by_gen.contains_key(&policy_gen) {
+                        0
+                    } else {
+                        56
+                    };
+                    let item_bytes = wrapper + json_str_len(ks) + 2;
+                    if added > 0 && used_bytes + item_bytes > MAX_DIRECTORY_PAGE_BYTES {
+                        break;
+                    }
+                    page_narrow_by_gen
+                        .entry(policy_gen)
+                        .or_default()
+                        .push(ks.clone());
+                    used_bytes += item_bytes;
+                    kept_idx += 1;
+                    if kept_idx >= kept.len() {
+                        ev_idx += 1;
+                        kept_idx = 0;
+                    }
+                }
+            }
+            added += 1;
+            idx += 1;
+        }
+
+        let has_more = idx < total;
+        let next_cursor = has_more.then_some(idx);
+        let page_narrow_events = page_narrow_by_gen
+            .into_iter()
+            .map(|(policy_gen, kept_sessions)| NarrowedFromAllEvent {
+                policy_gen,
+                kept_sessions,
+            })
+            .collect();
+        let page_access = if all_sessions_mode {
+            SessionAccessSpec::All
+        } else {
+            SessionAccessSpec::Only {
+                sessions: page_sessions.clone(),
+            }
+        };
+
+        Ok(AuthorizedSessionsReply {
+            session_access: page_access,
+            sessions: page_sessions,
+            all_sessions: all_sessions_mode,
+            policy_generation: pg,
+            snapshot_policy_gen: pg,
+            session_heads: page_heads,
+            session_revoked_gens: page_rev_gens,
+            narrowed_from_all_events: page_narrow_events,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    /// Convenience wrapper returning the first directory page from `since_gen = 0`.
+    pub fn authorized_sessions_for(&self, who: &Identity) -> Result<AuthorizedSessionsReply> {
+        self.authorized_sessions_for_page(who, 0, 0, 1024)
+    }
+
+    pub fn get_approval_view(&self, approval_id: &str) -> Result<Option<CachedApproval>> {
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let Some(a) = db.state().approvals.get(approval_id) else {
+            return Ok(None);
+        };
+        Ok(Some(build_approval_view(&db, a)?))
+    }
+
+    pub fn connected_device_ids(&self) -> BTreeSet<String> {
+        self.conns
+            .lock()
+            .map(|c| c.iter().map(|x| x.device_id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn status(&self, running: bool) -> Result<HomeStatus> {
+        let now_ms = self.wall_ms();
+        let connected_ids = self.connected_device_ids();
+        let (ws, devices, pending_approvals, decided_approvals) = {
+            let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let ws = db.state().ws().clone();
+            let devices: Vec<DeviceSummary> = db
+                .state()
+                .devices
+                .values()
+                .map(|d| device_summary(d, connected_ids.contains(&d.id)))
+                .collect();
+            let mut pending = Vec::new();
+            let mut decided = Vec::new();
+            for a in db.state().approvals.values() {
+                let view = build_approval_view(&db, a)?;
+                if a.state == ApprovalState::Pending {
+                    pending.push(view);
+                } else {
+                    decided.push(view);
+                }
+            }
+            pending.sort_by(|a, b| b.approval_id.cmp(&a.approval_id));
+            decided.sort_by(|a, b| b.approval_id.cmp(&a.approval_id));
+            (ws, devices, pending, decided)
+        };
+        let pending_pairings = {
+            let pairings = self
+                .pairings
+                .lock()
+                .map_err(|_| NetError::Storage("pairings poisoned".into()))?;
+            pairings
+                .values()
+                .filter(|p| matches!(p.outcome, PairingOutcome::Pending) && now_ms < p.expires_at_ms)
+                .map(|p| PendingPairingSummary {
+                    pairing_id: p.pairing_id.clone(),
+                    invite_id: p.invite_id.clone(),
+                    device_name: p.device_name.clone(),
+                    short_code: p.short_code.clone(),
+                    created_at_ms: p.created_at_ms,
+                    expires_at_ms: p.expires_at_ms,
+                })
+                .collect()
+        };
+        Ok(HomeStatus {
+            running,
+            workspace: ws.id,
+            home_id: ws.home_id,
+            home_epoch: ws.epoch,
+            policy_generation: ws.policy_generation,
+            pairing_addr: self.pairing_addr.clone(),
+            sync_addr: self.sync_addr.clone(),
+            home_cert_fp: self.pki.home_cert_fp().to_owned(),
+            discovery: self.discovery.clone(),
+            devices,
+            pending_pairings,
+            pending_approvals,
+            decided_approvals,
+        })
+    }
+
+    fn handle_operator_command(&self, frame: v1::CommandFrame) -> Result<Body> {
+        let from = Identity {
+            workspace: self.workspace.clone(),
+            device: LOCAL_OPERATOR_DEVICE.to_owned(),
+        };
+        let HomeDispatch {
+            replies,
+            events,
+            disconnects,
+            narrowed_sessions,
+        } = self.process_home_message(&from, Body::Command(frame))?;
+        self.broadcast_events(&events);
+        self.notify_narrowed_sessions(&narrowed_sessions);
+        self.disconnect_devices(&disconnects);
+        for (target, body) in &replies {
+            if target != LOCAL_OPERATOR_DEVICE
+                && let Ok(bytes) = self.encode_body(body.clone())
+            {
+                self.send_data_to_device(target, bytes);
+            }
+        }
+        replies
+            .into_iter()
+            .find(|(to, _)| to == LOCAL_OPERATOR_DEVICE)
+            .map(|(_, b)| b)
+            .ok_or_else(|| NetError::Invalid("operator command produced no reply".into()))
+    }
+
+    fn process_home_message(&self, from: &Identity, body: Body) -> Result<HomeDispatch> {
+        // Acquire DB lock BEFORE reading clock so expiration/decision ordering is strictly serialized.
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let now = self.now();
+        let before_access: BTreeMap<String, Access> = db
+            .state()
+            .devices
+            .iter()
+            .map(|(id, d)| (id.clone(), d.access.clone()))
+            .collect();
+        let known_sessions: BTreeSet<String> = {
+            let mut s = BTreeSet::new();
+            s.insert("main".to_owned());
+            for t in db.state().tasks.values() {
+                if !t.session.is_empty() {
+                    s.insert(t.session.clone());
+                }
+            }
+            for f in db.state().feeds.keys() {
+                if let Ok(Feed::Session(sess)) = f.parse::<Feed>() {
+                    s.insert(sess);
+                }
+            }
+            s
+        };
+
+        let d = db.handle(&Input::Message { from: from.clone(), body }, now)?;
+        let events: Vec<v1::Event> = d
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Event(ev) => Some(ev.clone()),
+                _ => None,
+            })
+            .collect();
+        let disconnects: Vec<String> = d
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Disconnect { device } => Some(device.clone()),
+                _ => None,
+            })
+            .collect();
+
+        // Detect sessions removed by SetSessionAccess so live WSS connections immediately receive
+        // high-priority `Error(REVOKED, ref_id="session:<s>", current_rev=policy_generation)`.
+        let policy_gen_after = db.state().ws().policy_generation;
+        let mut narrowed_sessions: Vec<(String, Vec<String>, u64)> = Vec::new();
+        for c in &d.changes {
+            if let Change::Device(after) = c
+                && !after.revoked
+                && let Some(prev_access) = before_access.get(&after.id)
+                && prev_access != &after.access
+            {
+                let mut candidates = known_sessions.clone();
+                if let Access::Only(prev_set) = prev_access {
+                    candidates.extend(prev_set.iter().cloned());
+                }
+                // Also include any session currently subscribed by live connections of this device.
+                if let Ok(conns) = self.conns.lock() {
+                    for conn in conns.iter().filter(|x| x.device_id == after.id) {
+                        if let Ok(fset) = conn.feeds.read() {
+                            for f in fset.iter() {
+                                if let Ok(Feed::Session(sess)) = f.parse::<Feed>() {
+                                    candidates.insert(sess);
+                                }
+                            }
+                        }
+                    }
+                }
+                let removed: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|s| prev_access.covers(s) && !after.access.covers(s))
+                    .collect();
+                if !removed.is_empty() {
+                    narrowed_sessions.push((after.id.clone(), removed, policy_gen_after));
+                }
+            }
+        }
+
+        Ok(HomeDispatch {
+            replies: d.send,
+            events,
+            disconnects,
+            narrowed_sessions,
+        })
+    }
+
+    fn send_data_to_device(&self, device_id: &str, frame: Vec<u8>) {
+        let Ok(conns) = self.conns.lock() else { return };
+        for c in conns.iter().filter(|c| c.device_id == device_id) {
+            let _ = c.tx.try_send(WsOut::Binary(frame.clone()));
+        }
+    }
+
+    fn notify_narrowed_sessions(&self, narrowed: &[(String, Vec<String>, u64)]) {
+        if narrowed.is_empty() {
+            return;
+        }
+        let Ok(conns) = self.conns.lock() else { return };
+        for (dev_id, removed_sessions, policy_gen) in narrowed {
+            for sess in removed_sessions {
+                let feed_ref = Feed::session(sess).to_string();
+                let err_body = Body::Error(v1::Error {
+                    code: ErrorCode::Revoked as i32,
+                    ref_id: feed_ref.clone(),
+                    current_rev: *policy_gen,
+                    message: format!("access to session {sess} was withdrawn"),
+                    ..Default::default()
+                });
+                let Ok(bytes) = self.encode_body(err_body) else { continue };
+                if self.hold_session_revokes_for_test.load(Ordering::SeqCst) {
+                    if let Ok(mut held) = self.held_session_revokes_for_test.lock() {
+                        held.push((dev_id.clone(), bytes));
+                    }
+                    continue;
+                }
+                for c in conns.iter().filter(|c| c.device_id == *dev_id) {
+                    if let Ok(mut fset) = c.feeds.write() {
+                        fset.remove(&feed_ref);
+                    }
+                    let _ = c.ctrl_tx.send(ControlMsg::RevokeSession(bytes.clone()));
+                }
+            }
+        }
+    }
+
+    fn disconnect_devices(&self, devices: &[String]) {
+        if devices.is_empty() {
+            return;
+        }
+        let policy_gen = self
+            .db
+            .lock()
+            .map(|db| db.state().ws().policy_generation)
+            .unwrap_or(0);
+        let Ok(conns) = self.conns.lock() else { return };
+        for dev in devices {
+            let revoked_body = Body::Error(v1::Error {
+                code: ErrorCode::Revoked as i32,
+                ref_id: String::new(),
+                current_rev: policy_gen,
+                message: "device access revoked".into(),
+                ..Default::default()
+            });
+            if let Ok(bytes) = self.encode_body(revoked_body) {
+                for c in conns.iter().filter(|c| c.device_id == *dev) {
+                    // Unbounded control channel: guaranteed delivery even when data queue is full.
+                    let _ = c.ctrl_tx.send(ControlMsg::RevokeDevice(bytes.clone()));
+                }
+            }
+        }
+    }
+
+    fn shutdown_all_conns(&self) {
+        if let Ok(conns) = self.conns.lock() {
+            for c in conns.iter() {
+                let _ = c.ctrl_tx.send(ControlMsg::Shutdown);
+            }
+        }
+    }
+
+    fn broadcast_events(&self, events: &[v1::Event]) {
+        if events.is_empty() {
+            return;
+        }
+        let Ok(db) = self.db.lock() else { return };
+        let Ok(conns) = self.conns.lock() else { return };
+        for ev in events {
+            let Ok(feed) = ev.feed.parse::<Feed>() else { continue };
+            let Ok(bytes) = self.encode_body(Body::Event(ev.clone())) else { continue };
+            for c in conns.iter() {
+                let subscribed = c.feeds.read().ok().is_some_and(|s| s.contains(&ev.feed));
+                if !subscribed {
+                    continue;
+                }
+                let ok = db
+                    .state()
+                    .active_device(&Identity {
+                        workspace: self.workspace.clone(),
+                        device: c.device_id.clone(),
+                    })
+                    .is_some_and(|d| can_read(d, &feed));
+                if ok {
+                    let _ = c.tx.try_send(WsOut::Binary(bytes.clone()));
+                }
+            }
+        }
+    }
+
+    fn upload_lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.upload_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn handle_pair_begin(
+        &self,
+        req: PairBeginRequest,
+    ) -> std::result::Result<PairBeginResponse, (u16, String)> {
+        if req.workspace != self.workspace {
+            return Err((403, "workspace mismatch".into()));
+        }
+        if req.device_name.trim().is_empty() || req.device_name.len() > 120 {
+            return Err((400, "invalid device_name".into()));
+        }
+        let pubkey_raw = URL_SAFE_NO_PAD
+            .decode(&req.client_pubkey_b64)
+            .map_err(|_| (400, "invalid client_pubkey_b64".to_owned()))?;
+        let pop_sig = URL_SAFE_NO_PAD
+            .decode(&req.pop_sig_b64)
+            .map_err(|_| (400, "invalid pop_sig_b64".to_owned()))?;
+        if pubkey_raw.len() != 32 {
+            return Err((400, "client public key must be 32-byte Ed25519 key".into()));
+        }
+
+        // Verify Proof-of-Possession signature AND ensure CSR carries the exact same public key
+        // BEFORE entering the DB write transaction.
+        let pop_msg = pop_begin_message(
+            &self.workspace,
+            &req.token,
+            self.pki.home_cert_fp(),
+            &pubkey_raw,
+        );
+        ed25519_verify(&pubkey_raw, &pop_msg, &pop_sig)
+            .map_err(|_| (403, "invalid proof-of-possession signature".to_owned()))?;
+        let csr_pk = csr_public_key_raw(&req.csr_pem)
+            .map_err(|_| (400, "invalid client CSR".to_owned()))?;
+        if !constant_time_eq(&csr_pk, &pubkey_raw) {
+            return Err((403, "CSR public key does not match client_pubkey".into()));
+        }
+
+        let pairing_nonce = hex(&random_bytes(16).map_err(|_| (500, "rng failed".to_owned()))?);
+        let pairing_id = format!(
+            "pair-{}",
+            hex(&random_bytes(8).map_err(|_| (500, "rng failed".to_owned()))?)
+        );
+        let short_code = compute_short_code(
+            &self.workspace,
+            self.pki.home_cert_fp(),
+            &pubkey_raw,
+            &pairing_nonce,
+        );
+
+        // Single atomic BEGIN IMMEDIATE SQLite transaction: verify invite is STILL unconsumed
+        // and unexpired, then insert pairing_session in the same transaction (P1-4).
+        let token_hash = hash_invite_token(&req.token);
+        let (record, now_ms) = {
+            let mut db = self
+                .db
+                .lock()
+                .map_err(|_| (500, "home db unavailable".to_owned()))?;
+            let now_ms = self.wall_ms();
+            let dev_name = req.device_name.trim().to_owned();
+            let csr_pem = req.csr_pem;
+            let pid = pairing_id.clone();
+            let sc = short_code;
+            let pk = pubkey_raw;
+            let res = db
+                .insert_pairing_session_if_invite_valid(&token_hash, now_ms, |invite| {
+                    let record = PairingRecord {
+                        pairing_id: pid.clone(),
+                        invite_id: invite.invite_id,
+                        device_name: dev_name,
+                        client_pubkey_raw: pk,
+                        csr_pem,
+                        short_code: sc,
+                        created_at_ms: now_ms,
+                        expires_at_ms: invite.expires_at_ms,
+                        outcome: PairingOutcome::Pending,
+                        pickup_count: 0,
+                    };
+                    let body = serde_json::to_string(&record)?;
+                    Ok((pid, body, record))
+                })
+                .map_err(|e| (500, format!("failed to persist pairing session: {e}")))?;
+            match res {
+                Ok(rec) => (rec, now_ms),
+                Err(reason) => return Err((403, reason.to_owned())),
+            }
+        };
+        let expires_at_ms = record.expires_at_ms;
+        {
+            let mut pairings = self
+                .pairings
+                .lock()
+                .map_err(|_| (500, "pairings poisoned".to_owned()))?;
+            pairings.retain(|_, p| now_ms < p.expires_at_ms + 60_000);
+            pairings.insert(pairing_id.clone(), record);
+        }
+        Ok(PairBeginResponse {
+            pairing_id,
+            pairing_nonce,
+            expires_at_ms,
+        })
+    }
+
+    fn handle_pair_finish(
+        &self,
+        req: PairFinishRequest,
+    ) -> std::result::Result<PairFinishResponse, (u16, String)> {
+        let sig = URL_SAFE_NO_PAD
+            .decode(&req.finish_sig_b64)
+            .map_err(|_| (400, "invalid finish_sig_b64".to_owned()))?;
+
+        // Run validation, expiry check, and pickup_count increment inside ONE SQLite transaction
+        // so concurrent pickups and restarts are strictly consistent and persistence errors never swallow.
+        let tx_out: std::result::Result<(PairFinishResponse, Option<PairingRecord>), (u16, String)> = {
+            let mut db = self
+                .db
+                .lock()
+                .map_err(|_| (500, "home db unavailable".to_owned()))?;
+            let now_ms = self.wall_ms();
+            let workspace = self.workspace.clone();
+            let home_fp = self.pki.home_cert_fp().to_owned();
+            let mut outcome_err: Option<(u16, String)> = None;
+            let res = db.update_pairing_session_tx(&req.pairing_id, |existing| {
+                let Some(raw) = existing else {
+                    outcome_err = Some((404, "unknown pairing_id".into()));
+                    return Ok((None, None));
+                };
+                let mut rec: PairingRecord = serde_json::from_str(raw)?;
+                let msg = pop_finish_message(&rec.pairing_id, &workspace, &home_fp, &req.short_code);
+                if ed25519_verify(&rec.client_pubkey_raw, &msg, &sig).is_err() {
+                    outcome_err = Some((403, "invalid finish signature".into()));
+                    return Ok((None, None));
+                }
+                if !constant_time_eq(rec.short_code.as_bytes(), req.short_code.as_bytes()) {
+                    outcome_err = Some((403, "short code mismatch".into()));
+                    return Ok((None, None));
+                }
+                // Enforce expiration strictly for BOTH Pending AND Approved-awaiting-pickup!
+                if now_ms >= rec.expires_at_ms {
+                    return Ok((
+                        None,
+                        Some((
+                            PairFinishResponse {
+                                status: "expired".into(),
+                                device_id: None,
+                                home_cert_pem: None,
+                                client_cert_pem: None,
+                                sync_addr: None,
+                                home_cert_fp: None,
+                                workspace: None,
+                                error: Some("pairing expired".into()),
+                            },
+                            None,
+                        )),
+                    ));
+                }
+                match &rec.outcome {
+                    PairingOutcome::Pending => Ok((
+                        None,
+                        Some((
+                            PairFinishResponse {
+                                status: "pending".into(),
+                                device_id: None,
+                                home_cert_pem: None,
+                                client_cert_pem: None,
+                                sync_addr: None,
+                                home_cert_fp: None,
+                                workspace: None,
+                                error: None,
+                            },
+                            None,
+                        )),
+                    )),
+                    PairingOutcome::Rejected(reason) => Ok((
+                        None,
+                        Some((
+                            PairFinishResponse {
+                                status: "rejected".into(),
+                                device_id: None,
+                                home_cert_pem: None,
+                                client_cert_pem: None,
+                                sync_addr: None,
+                                home_cert_fp: None,
+                                workspace: None,
+                                error: Some(reason.clone()),
+                            },
+                            None,
+                        )),
+                    )),
+                    PairingOutcome::Approved {
+                        device_id,
+                        client_cert_pem,
+                        home_cert_pem,
+                        sync_addr,
+                    } => {
+                        if rec.pickup_count >= 2 {
+                            outcome_err = Some((403, "pairing credentials already collected".into()));
+                            return Ok((None, None));
+                        }
+                        let resp = PairFinishResponse {
+                            status: "approved".into(),
+                            device_id: Some(device_id.clone()),
+                            home_cert_pem: Some(home_cert_pem.clone()),
+                            client_cert_pem: Some(client_cert_pem.clone()),
+                            sync_addr: Some(sync_addr.clone()),
+                            home_cert_fp: Some(home_fp.clone()),
+                            workspace: Some(workspace.clone()),
+                            error: None,
+                        };
+                        rec.pickup_count += 1;
+                        let next_body = serde_json::to_string(&rec)?;
+                        Ok((Some(next_body), Some((resp, Some(rec)))))
+                    }
+                }
+            });
+            match (res, outcome_err) {
+                (Err(e), _) => Err((500, format!("pairing persistence error: {e}"))),
+                (_, Some(err)) => Err(err),
+                (Ok(Some(v)), None) => Ok(v),
+                (Ok(None), None) => Err((500, "unexpected empty pairing result".into())),
+            }
+        };
+        let (resp, updated_rec) = tx_out?;
+        if let Some(rec) = updated_rec
+            && let Ok(mut pairings) = self.pairings.lock()
+        {
+            pairings.insert(rec.pairing_id.clone(), rec);
+        }
+        Ok(resp)
+    }
+}
+
+/// Running Home network server owning both TLS 1.3 accept loops and tracking every active
+/// connection task so `stop()` terminates all connections and in-flight work before returning.
+pub struct HomeServer {
+    runtime: Arc<HomeRuntime>,
+    shutdown_tx: watch::Sender<bool>,
+    pairing_task: Option<tokio::task::JoinHandle<()>>,
+    sync_task: Option<tokio::task::JoinHandle<()>>,
+    conn_tasks: Arc<tokio::sync::Mutex<JoinSet<()>>>,
+}
+
+impl HomeServer {
+    pub async fn start(cfg: HomeServerConfig) -> Result<Self> {
+        fs::create_dir_all(&cfg.home_dir)?;
+
+        // P1-1: Perform ALL fallible setup (PKI, TLS config, TCP port binding) BEFORE acquiring
+        // HomeDb writer generation, so a failed bind/startup NEVER invalidates an active Home!
+        let advertise_host = cfg.advertise_host.clone().unwrap_or_else(|| {
+            if cfg.bind_host == "0.0.0.0" {
+                detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_owned())
+            } else {
+                cfg.bind_host.clone()
+            }
+        });
+
+        let mut sans = cfg.extra_sans.clone();
+        for candidate in [&cfg.bind_host, &advertise_host] {
+            if candidate != "0.0.0.0" && !sans.contains(candidate) {
+                sans.push(candidate.clone());
+            }
+        }
+        if let Some(lan_ip) = detect_lan_ipv4()
+            && !sans.contains(&lan_ip)
+        {
+            sans.push(lan_ip);
+        }
+        let pki = Arc::new(HomePki::load_or_create(
+            cfg.home_dir.join("pki"),
+            &cfg.workspace,
+            &sans,
+        )?);
+        let pairing_acceptor = TlsAcceptor::from(pki.pairing_server_config()?);
+
+        let ports_path = cfg.home_dir.join("ports.json");
+        let saved_ports: Option<PersistedPorts> = if cfg.persist_ports
+            && cfg.pairing_port == 0
+            && cfg.sync_port == 0
+        {
+            fs::read_to_string(&ports_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+        } else {
+            None
+        };
+
+        let pairing_listener = match saved_ports.as_ref() {
+            Some(sp) if sp.pairing_port > 0 => {
+                match TcpListener::bind((cfg.bind_host.as_str(), sp.pairing_port)).await {
+                    Ok(l) => l,
+                    Err(_) => TcpListener::bind((cfg.bind_host.as_str(), 0)).await?,
+                }
+            }
+            _ => TcpListener::bind((cfg.bind_host.as_str(), cfg.pairing_port)).await?,
+        };
+        let sync_listener = match saved_ports.as_ref() {
+            Some(sp) if sp.sync_port > 0 => {
+                match TcpListener::bind((cfg.bind_host.as_str(), sp.sync_port)).await {
+                    Ok(l) => l,
+                    Err(_) => TcpListener::bind((cfg.bind_host.as_str(), 0)).await?,
+                }
+            }
+            _ => TcpListener::bind((cfg.bind_host.as_str(), cfg.sync_port)).await?,
+        };
+
+        let p_local = pairing_listener.local_addr()?;
+        let s_local = sync_listener.local_addr()?;
+
+        // P1-1: Now atomically acquire monotonic `run_gen`, load consistent HomeState snapshot,
+        // and persist `Init`/`Restarted` inside ONE single `BEGIN IMMEDIATE` SQLite transaction!
+        let ws_id = cfg.workspace.clone();
+        let home_id = cfg.home_id.clone();
+        let budget_total = cfg.budget_total;
+        let now = Now { mono_ms: 0, wall_ms: now_wall_ms() };
+        let db = HomeDb::open_and_takeover(
+            &cfg.home_dir,
+            Durability::Full,
+            move || {
+                let ws = Workspace {
+                    id: ws_id,
+                    home_id,
+                    epoch: 1 << 32,
+                    mode: HomeMode::Active,
+                    policy_generation: 1,
+                    budget_total,
+                    budget_reserved: 0,
+                    budget_spent: 0,
+                    next_queue_no: 1,
+                    next_approval_no: 1,
+                    limits: Limits::default(),
+                };
+                let operator = Device {
+                    id: LOCAL_OPERATOR_DEVICE.to_owned(),
+                    user: "owner".into(),
+                    roles: [Role::Read, Role::Submit, Role::Execute, Role::Approve, Role::Manage]
+                        .into_iter()
+                        .collect(),
+                    access: Access::All,
+                    revoked: false,
+                };
+                (ws, vec![operator])
+            },
+            now,
+        )?;
+
+        if cfg.persist_ports {
+            let persisted = PersistedPorts {
+                pairing_port: p_local.port(),
+                sync_port: s_local.port(),
+            };
+            if let Ok(json_str) = serde_json::to_string(&persisted) {
+                let _ = fs::write(&ports_path, json_str);
+            }
+        }
+
+        // Reload any unexpired pairing sessions persisted before restart.
+        let mut restored_pairings = BTreeMap::new();
+        let cur_ms = now_wall_ms();
+        if let Ok(rows) = db.load_pairing_sessions() {
+            for (pid, body) in rows {
+                if let Ok(rec) = serde_json::from_str::<PairingRecord>(&body) {
+                    if cur_ms < rec.expires_at_ms + 60_000 {
+                        restored_pairings.insert(pid, rec);
+                    } else {
+                        let _ = db.delete_pairing_session(&pid);
+                    }
+                }
+            }
+        }
+
+        let pairing_addr = format!("{advertise_host}:{}", p_local.port());
+        let sync_addr = format!("{advertise_host}:{}", s_local.port());
+        let discovery = if cfg.discovery_enabled {
+            DiscoveryBeacon::enabled(p_local.port(), s_local.port())?
+        } else {
+            DiscoveryBeacon::disabled()
+        };
+
+        let max_pairing_conc = cfg.rate_limit.max_concurrent.max(1);
+        let runtime = Arc::new(HomeRuntime {
+            home_dir: cfg.home_dir.clone(),
+            workspace: cfg.workspace.clone(),
+            db: Mutex::new(db),
+            pki: Arc::clone(&pki),
+            pairing_addr,
+            sync_addr,
+            discovery,
+            started_mono: Instant::now(),
+            clock_offset_ms: AtomicI64::new(0),
+            ws_delay_ms_for_test: AtomicU64::new(0),
+            msg_seq: AtomicU64::new(1),
+            conn_seq: AtomicU64::new(1),
+            rate_limiter: Mutex::new(RateLimiter::new(cfg.rate_limit)),
+            pairings: Mutex::new(restored_pairings),
+            conns: Mutex::new(Vec::new()),
+            upload_locks: Mutex::new(BTreeMap::new()),
+            hold_session_revokes_for_test: std::sync::atomic::AtomicBool::new(false),
+            held_session_revokes_for_test: Mutex::new(Vec::new()),
+        });
+
+        let rt_check = Arc::clone(&runtime);
+        let business_acceptor = TlsAcceptor::from(pki.business_server_config(Arc::new(
+            move |dev| rt_check.is_device_active(dev),
+        ))?);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let conn_tasks = Arc::new(tokio::sync::Mutex::new(JoinSet::<()>::new()));
+
+        let rt_p = Arc::clone(&runtime);
+        let sem_p = Arc::new(Semaphore::new(max_pairing_conc));
+        let mut stop_p = shutdown_rx.clone();
+        let tasks_p = Arc::clone(&conn_tasks);
+        let pairing_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_p.changed() => {
+                        if *stop_p.borrow() { break; }
+                    }
+                    res = pairing_listener.accept() => match res {
+                        Ok((tcp, peer)) => {
+                            let Ok(permit) = Arc::clone(&sem_p).try_acquire_owned() else {
+                                drop(tcp);
+                                continue;
+                            };
+                            let acceptor = pairing_acceptor.clone();
+                            let rt = Arc::clone(&rt_p);
+                            let mut conn_stop = stop_p.clone();
+                            let mut set = tasks_p.lock().await;
+                            // Reap finished tasks so JoinSet stays bounded.
+                            while set.try_join_next().is_some() {}
+                            set.spawn(async move {
+                                let _permit = permit;
+                                tokio::select! {
+                                    _ = conn_stop.changed() => {}
+                                    _ = serve_pairing_conn(tcp, peer, acceptor, rt) => {}
+                                }
+                            });
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            }
+        });
+
+        let rt_s = Arc::clone(&runtime);
+        let mut stop_s = shutdown_rx;
+        let tasks_s = Arc::clone(&conn_tasks);
+        let sync_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_s.changed() => {
+                        if *stop_s.borrow() { break; }
+                    }
+                    res = sync_listener.accept() => match res {
+                        Ok((tcp, _peer)) => {
+                            let acceptor = business_acceptor.clone();
+                            let rt = Arc::clone(&rt_s);
+                            let conn_stop = stop_s.clone();
+                            let mut set = tasks_s.lock().await;
+                            while set.try_join_next().is_some() {}
+                            set.spawn(async move {
+                                let _ = serve_business_conn(tcp, acceptor, rt, conn_stop).await;
+                            });
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            runtime,
+            shutdown_tx,
+            pairing_task: Some(pairing_task),
+            sync_task: Some(sync_task),
+            conn_tasks,
+        })
+    }
+
+    pub fn runtime(&self) -> Arc<HomeRuntime> {
+        Arc::clone(&self.runtime)
+    }
+
+    pub fn pairing_addr(&self) -> &str {
+        self.runtime.pairing_addr()
+    }
+
+    pub fn sync_addr(&self) -> &str {
+        self.runtime.sync_addr()
+    }
+
+    pub fn home_cert_fp(&self) -> &str {
+        self.runtime.home_cert_fp()
+    }
+
+    /// Gracefully stops accept loops, sends immediate shutdown to every live WSS/HTTP connection,
+    /// and awaits ALL active connection tasks to exit completely before returning.
+    pub async fn stop(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.runtime.shutdown_all_conns();
+        if let Some(t) = self.pairing_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.sync_task.take() {
+            let _ = t.await;
+        }
+        let mut set = self.conn_tasks.lock().await;
+        let drain = tokio::time::timeout(Duration::from_secs(5), async {
+            while set.join_next().await.is_some() {}
+        })
+        .await;
+        if drain.is_err() {
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+        }
+        if let Ok(mut conns) = self.runtime.conns.lock() {
+            conns.clear();
+        }
+    }
+}
+
+impl Drop for HomeServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.runtime.shutdown_all_conns();
+    }
+}
+
+async fn serve_pairing_conn(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    rt: Arc<HomeRuntime>,
+) -> Result<()> {
+    let mut tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp))
+        .await
+        .map_err(|_| NetError::Network("pairing TLS timeout".into()))?
+        .map_err(|e| NetError::Network(format!("pairing TLS error: {e}")))?;
+
+    let allowed = rt
+        .rate_limiter
+        .lock()
+        .map(|mut rl| rl.allow(peer.ip()))
+        .unwrap_or(false);
+    let head = read_request_head(&mut tls).await?;
+
+    if !allowed {
+        write_json_response_with_headers(
+            &mut tls,
+            429,
+            "Too Many Requests",
+            &[("Retry-After", "1")],
+            &json!({ "error": "ERR_RATE_LIMITED: too many pairing requests" }),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let (path, _) = head.path_and_query();
+    if head.method != "POST" {
+        write_json_response(
+            &mut tls,
+            405,
+            "Method Not Allowed",
+            &json!({ "error": "pairing port accepts POST only" }),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let body = match read_body(&mut tls, &head, MAX_PAIRING_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            write_json_response(&mut tls, 413, "Payload Too Large", &json!({ "error": e.to_string() }))
+                .await?;
+            return Ok(());
+        }
+    };
+
+    match path {
+        "/v1/pair/begin" => match serde_json::from_slice::<PairBeginRequest>(&body) {
+            Ok(req) => match rt.handle_pair_begin(req) {
+                Ok(resp) => {
+                    write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?
+                }
+                Err((status, msg)) => {
+                    write_json_response(&mut tls, status, "Forbidden", &json!({ "error": msg }))
+                        .await?
+                }
+            },
+            Err(e) => {
+                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
+                    .await?
+            }
+        },
+        "/v1/pair/finish" => match serde_json::from_slice::<PairFinishRequest>(&body) {
+            Ok(req) => match rt.handle_pair_finish(req) {
+                Ok(resp) => {
+                    write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?
+                }
+                Err((status, msg)) => {
+                    write_json_response(&mut tls, status, "Forbidden", &json!({ "error": msg }))
+                        .await?
+                }
+            },
+            Err(e) => {
+                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
+                    .await?
+            }
+        },
+        // Pairing port exposes ZERO business routes.
+        _ => {
+            write_json_response(
+                &mut tls,
+                404,
+                "Not Found",
+                &json!({ "error": "not a pairing endpoint" }),
+            )
+            .await?
+        }
+    }
+    Ok(())
+}
+
+async fn serve_business_conn(
+    tcp: TcpStream,
+    acceptor: TlsAcceptor,
+    rt: Arc<HomeRuntime>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    if *stop_rx.borrow() {
+        return Ok(());
+    }
+    let mut tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp))
+        .await
+        .map_err(|_| NetError::Network("business mTLS timeout".into()))?
+        .map_err(|e| NetError::TlsUntrusted(format!("mTLS handshake failed: {e}")))?;
+
+    // Extract caller identity strictly from the mTLS-verified client certificate.
+    let identity = {
+        let (_, conn) = tls.get_ref();
+        let peer_certs = conn
+            .peer_certificates()
+            .ok_or_else(|| NetError::PermissionDenied("missing mTLS client certificate".into()))?;
+        let leaf = peer_certs
+            .first()
+            .ok_or_else(|| NetError::PermissionDenied("empty mTLS client certificate chain".into()))?;
+        extract_device_identity(leaf.as_ref())?
+    };
+
+    if identity.workspace != rt.workspace || !rt.is_device_active(&identity.device) {
+        return Err(NetError::DeviceRevoked(
+            "device revoked or wrong workspace".into(),
+        ));
+    }
+
+    let head = tokio::select! {
+        _ = stop_rx.changed() => return Ok(()),
+        res = read_request_head(&mut tls) => res?,
+    };
+    let (path, query) = head.path_and_query();
+
+    if path == "/v1/sync" && head.is_websocket_upgrade() {
+        let mut prefix = head.raw_head;
+        prefix.extend_from_slice(&head.leftover);
+        let stream = PrefixedStream::new(prefix, tls);
+        return serve_wss_sync(stream, identity, rt, stop_rx).await;
+    }
+
+    if path == "/v1/approvals" && head.method == "GET" {
+        match rt.list_approvals_for(&identity) {
+            Ok(list) => {
+                let policy_generation = rt
+                    .db
+                    .lock()
+                    .map(|db| db.state().ws().policy_generation)
+                    .unwrap_or(0);
+                write_json_response(
+                    &mut tls,
+                    200,
+                    "OK",
+                    &json!({ "approvals": list, "policy_generation": policy_generation }),
+                )
+                .await?;
+            }
+            Err(NetError::DeviceRevoked(m)) => {
+                write_json_response_with_headers(
+                    &mut tls,
+                    401,
+                    "Unauthorized",
+                    &[("X-Wovra-Error-Code", "REVOKED")],
+                    &json!({ "error": m, "code": "REVOKED" }),
+                )
+                .await?;
+            }
+            Err(e) => {
+                write_json_response(
+                    &mut tls,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": e.to_string(), "code": "PERMISSION_DENIED" }),
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    if path == "/v1/sessions" && head.method == "GET" {
+        let since_gen = query
+            .get("since_gen")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let cursor = query
+            .get("cursor")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let limit = query
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1024);
+        match rt.authorized_sessions_for_page(&identity, since_gen, cursor, limit) {
+            Ok(reply) => {
+                let mode = if reply.all_sessions { "all" } else { "only" };
+                write_json_response(
+                    &mut tls,
+                    200,
+                    "OK",
+                    &json!({
+                        "session_access_mode": mode,
+                        "sessions": reply.sessions,
+                        "all_sessions": reply.all_sessions,
+                        "policy_generation": reply.policy_generation,
+                        "snapshot_policy_gen": reply.snapshot_policy_gen,
+                        "session_heads": reply.session_heads,
+                        "session_revoked_gens": reply.session_revoked_gens,
+                        "narrowed_from_all_events": reply.narrowed_from_all_events,
+                        "next_cursor": reply.next_cursor,
+                        "has_more": reply.has_more,
+                    }),
+                )
+                .await?;
+            }
+            Err(NetError::DeviceRevoked(m)) => {
+                write_json_response_with_headers(
+                    &mut tls,
+                    401,
+                    "Unauthorized",
+                    &[("X-Wovra-Error-Code", "REVOKED")],
+                    &json!({ "error": m, "code": "REVOKED" }),
+                )
+                .await?;
+            }
+            Err(e) => {
+                write_json_response(
+                    &mut tls,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": e.to_string(), "code": "PERMISSION_DENIED" }),
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(digest) = path.strip_prefix("/v1/objects/") {
+        return serve_object_http(&mut tls, &head, digest, &query, &identity, &rt).await;
+    }
+
+    write_json_response(
+        &mut tls,
+        404,
+        "Not Found",
+        &json!({ "error": "unknown business route" }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn serve_wss_sync(
+    stream: PrefixedStream<TlsStream<TcpStream>>,
+    identity: Identity,
+    rt: Arc<HomeRuntime>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let ws = tokio_tungstenite::accept_async(stream)
+        .await
+        .map_err(|e| NetError::Network(format!("WebSocket upgrade failed: {e}")))?;
+    let (mut ws_sink, mut ws_stream) = ws.split();
+
+    let (tx, mut rx) = mpsc::channel::<WsOut>(256);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let feeds = Arc::new(RwLock::new(BTreeSet::<String>::new()));
+    let conn_id = rt.conn_seq.fetch_add(1, Ordering::Relaxed);
+    {
+        if let Ok(mut conns) = rt.conns.lock() {
+            conns.push(ActiveConn {
+                conn_id,
+                device_id: identity.device.clone(),
+                tx: tx.clone(),
+                ctrl_tx: ctrl_tx.clone(),
+                feeds: Arc::clone(&feeds),
+            });
+        }
+    }
+
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => match ctrl {
+                    Some(ControlMsg::RevokeDevice(bytes)) => {
+                        let _ = ws_sink.send(WsMessage::Binary(bytes.into())).await;
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        let _ = ws_sink.close().await;
+                        break;
+                    }
+                    Some(ControlMsg::RevokeSession(bytes)) => {
+                        if ws_sink.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(ControlMsg::Shutdown) | None => {
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        let _ = ws_sink.close().await;
+                        break;
+                    }
+                },
+                frame = rx.recv() => match frame {
+                    Some(WsOut::Binary(bytes)) => {
+                        if ws_sink.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(WsOut::Pong(payload)) => {
+                        if ws_sink.send(WsMessage::Pong(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    });
+
+    loop {
+        let msg_opt = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    let _ = ctrl_tx.send(ControlMsg::Shutdown);
+                    break;
+                }
+                continue;
+            }
+            item = ws_stream.next() => item,
+        };
+        let Some(msg_res) = msg_opt else { break };
+        let msg = match msg_res {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        let delay_ms = rt.ws_delay_ms_for_test.load(Ordering::SeqCst);
+        if delay_ms > 0 && matches!(msg, WsMessage::Binary(_) | WsMessage::Ping(_)) {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        let _ = ctrl_tx.send(ControlMsg::Shutdown);
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+        }
+        let bytes = match msg {
+            WsMessage::Binary(b) => b.to_vec(),
+            WsMessage::Close(_) => break,
+            WsMessage::Ping(p) => {
+                // FIFO sync barrier: enqueued on the exact same `tx` channel AFTER all preceding
+                // Subscribe / CommandFrame replies have been queued.
+                let _ = tx.send(WsOut::Pong(p.to_vec())).await;
+                continue;
+            }
+            WsMessage::Pong(_) => continue,
+            _ => continue,
+        };
+
+        // Re-check live revocation on every incoming frame.
+        if !rt.is_device_active(&identity.device) {
+            let err_body = Body::Error(v1::Error {
+                code: ErrorCode::Revoked as i32,
+                ref_id: String::new(),
+                message: "device is revoked".into(),
+                ..Default::default()
+            });
+            if let Ok(frame) = rt.encode_body(err_body) {
+                let _ = ctrl_tx.send(ControlMsg::RevokeDevice(frame));
+            }
+            break;
+        }
+
+        let env = match decode(&bytes, DEFAULT_MAX_FRAME) {
+            Ok(e) => e,
+            Err(e) => {
+                let err_body = Body::Error(v1::Error {
+                    code: ErrorCode::InvalidMessage as i32,
+                    ref_id: String::new(),
+                    message: e.to_string(),
+                    ..Default::default()
+                });
+                if let Ok(frame) = rt.encode_body(err_body) {
+                    let _ = tx.send(WsOut::Binary(frame)).await;
+                }
+                continue;
+            }
+        };
+        if env.workspace != rt.workspace {
+            let err_body = Body::Error(v1::Error {
+                code: ErrorCode::Revoked as i32,
+                ref_id: String::new(),
+                message: "workspace mismatch".into(),
+                ..Default::default()
+            });
+            if let Ok(frame) = rt.encode_body(err_body) {
+                let _ = ctrl_tx.send(ControlMsg::RevokeDevice(frame));
+            }
+            break;
+        }
+        let Some(body) = env.body else { continue };
+
+        match &body {
+            Body::Subscribe(_) | Body::SnapshotRequest(_) | Body::HistoryRequest(_) => {
+                let sub_feed = match &body {
+                    Body::Subscribe(s) => Some(s.feed.clone()),
+                    Body::SnapshotRequest(s) => Some(s.feed.clone()),
+                    _ => None,
+                };
+                let (mut replies, policy_gen) = {
+                    let db = rt
+                        .db
+                        .lock()
+                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    (db.serve(&identity, &body)?, db.state().ws().policy_generation)
+                };
+                // Stamp authoritative policy_generation on any REVOKED error returned by db.serve (R5 P1-1).
+                for r in &mut replies {
+                    if let Body::Error(e) = r
+                        && ErrorCode::try_from(e.code).ok() == Some(ErrorCode::Revoked)
+                        && e.current_rev == 0
+                    {
+                        e.current_rev = policy_gen;
+                    }
+                }
+                let ok_sub = !replies.iter().any(|r| matches!(r, Body::Error(_)));
+                if ok_sub
+                    && let Some(f) = sub_feed
+                    && let Ok(mut set) = feeds.write()
+                {
+                    set.insert(f);
+                }
+                for reply in replies {
+                    if let Ok(frame) = rt.encode_body(reply) {
+                        let _ = tx.send(WsOut::Binary(frame)).await;
+                    }
+                }
+            }
+            _ => {
+                let dispatch = match rt.process_home_message(&identity, body) {
+                    Ok(d) => d,
+                    Err(NetError::Store(wovra_store::StoreError::StaleWriter { .. })) => {
+                        let _ = ctrl_tx.send(ControlMsg::Shutdown);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let HomeDispatch {
+                    replies,
+                    events,
+                    disconnects,
+                    narrowed_sessions,
+                } = dispatch;
+                for (target, reply) in replies {
+                    if let Ok(frame) = rt.encode_body(reply) {
+                        if target == identity.device {
+                            let _ = tx.send(WsOut::Binary(frame)).await;
+                        } else {
+                            rt.send_data_to_device(&target, frame);
+                        }
+                    }
+                }
+                rt.broadcast_events(&events);
+                rt.notify_narrowed_sessions(&narrowed_sessions);
+                rt.disconnect_devices(&disconnects);
+                if disconnects.contains(&identity.device) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Ok(mut conns) = rt.conns.lock() {
+        conns.retain(|c| c.conn_id != conn_id);
+    }
+    let _ = ctrl_tx.send(ControlMsg::Shutdown);
+    drop(tx);
+    drop(ctrl_tx);
+    let _ = writer.await;
+    Ok(())
+}
+
+/// Auth-first, session-scoped HTTPS object endpoint supporting:
+/// - Streaming 1 MiB `Range` downloads via `File::seek` + `take` (`X-Wovra-Chunk-Sha256` + `X-Wovra-Session-Generation`)
+/// - Resumable 1 MiB `Content-Range` chunked uploads with per-chunk & full SHA-256 verification
+///   and pre-commit re-authorization inside `HomeDb`.
+///
+/// Authorization and session ownership are checked BEFORE touching the object store (zero existence oracle).
+async fn serve_object_http(
+    tls: &mut TlsStream<TcpStream>,
+    head: &crate::http1::HttpRequestHead,
+    digest: &str,
+    query: &BTreeMap<String, String>,
+    identity: &Identity,
+    rt: &Arc<HomeRuntime>,
+) -> Result<()> {
+    let session = head
+        .header("x-wovra-session")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .get("session")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+
+    // 1. Check device + role + session authorization BEFORE touching the object store or DB!
+    let auth_result: std::result::Result<String, (u16, &'static str, &'static str)> = {
+        let db = rt
+            .db
+            .lock()
+            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        match db.state().active_device(identity) {
+            None => Err((401, "REVOKED", "device revoked or unauthorized")),
+            Some(dev) => match session.clone() {
+                None => Err((403, "PERMISSION_DENIED", "session header or query parameter required")),
+                Some(sess) => match head.method.as_str() {
+                    "GET" | "HEAD" => {
+                        if dev.roles.contains(&Role::Read) && dev.access.covers(&sess) {
+                            Ok(sess)
+                        } else {
+                            Err((403, "PERMISSION_DENIED", "unauthorized for requested object scope"))
+                        }
+                    }
+                    "PUT" => {
+                        let has_role =
+                            dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute);
+                        if has_role && dev.access.covers(&sess) {
+                            Ok(sess)
+                        } else {
+                            Err((403, "PERMISSION_DENIED", "unauthorized to upload object"))
+                        }
+                    }
+                    _ => Err((405, "METHOD_NOT_ALLOWED", "method not allowed")),
+                },
+            },
+        }
+    };
+    let sess = match auth_result {
+        Ok(s) => s,
+        Err((status, code, msg)) => {
+            let reason = match status {
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                _ => "Method Not Allowed",
+            };
+            write_json_response_with_headers(
+                tls,
+                status,
+                reason,
+                &[("X-Wovra-Error-Code", code)],
+                &json!({ "error": msg, "code": code }),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    // 2. Validate digest syntax only after authorization.
+    if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        write_json_response(
+            tls,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid sha256 object digest" }),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    match head.method.as_str() {
+        "HEAD" => {
+            let lookup: std::result::Result<(usize, u64), (u16, &'static str, String)> = {
+                let db = rt
+                    .db
+                    .lock()
+                    .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                match db.object_session_generation(digest, &sess)? {
+                    None => Err((404, "Not Found", "object not found in session".into())),
+                    Some(obj_gen) => {
+                        let cur_gen = db.session_feed_generation(&sess).max(obj_gen).max(1);
+                        match db.objects.len(digest) {
+                            Ok(n) => Ok((n as usize, cur_gen)),
+                            Err(wovra_store::StoreError::Io(e))
+                                if e.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                Err((404, "Not Found", "object not found".into()))
+                            }
+                            Err(e) => Err((500, "Internal Server Error", e.to_string())),
+                        }
+                    }
+                }
+            };
+            match lookup {
+                Ok((total, session_gen)) => {
+                    let gen_str = session_gen.to_string();
+                    write_head_response(
+                        tls,
+                        200,
+                        "OK",
+                        total,
+                        &[
+                            ("Content-Type", "application/octet-stream"),
+                            ("Accept-Ranges", "bytes"),
+                            ("X-Wovra-Object-Sha256", digest),
+                            ("X-Wovra-Session-Generation", &gen_str),
+                        ],
+                    )
+                    .await?;
+                }
+                Err((status, reason, msg)) => {
+                    write_json_response(tls, status, reason, &json!({ "error": msg })).await?;
+                }
+            }
+        }
+        "GET" => {
+            // Check session ownership in `object_session_ref` AND get object length without loading file!
+            let lookup: std::result::Result<(usize, u64), (u16, &'static str, String)> = {
+                let db = rt
+                    .db
+                    .lock()
+                    .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                match db.object_session_generation(digest, &sess)? {
+                    None => Err((404, "Not Found", "object not found in session".into())),
+                    Some(obj_gen) => {
+                        let cur_gen = db.session_feed_generation(&sess).max(obj_gen);
+                        match db.objects.len(digest) {
+                            Ok(n) => Ok((n as usize, cur_gen)),
+                            Err(wovra_store::StoreError::Io(e))
+                                if e.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                Err((404, "Not Found", "object not found".into()))
+                            }
+                            Err(e) => Err((500, "Internal Server Error", e.to_string())),
+                        }
+                    }
+                }
+            };
+            let (total, session_gen) = match lookup {
+                Ok(v) => v,
+                Err((status, reason, msg)) => {
+                    write_json_response(tls, status, reason, &json!({ "error": msg })).await?;
+                    return Ok(());
+                }
+            };
+            let gen_str = session_gen.to_string();
+
+            if let Some(range_hdr) = head.header("range") {
+                let Some((start, end_incl)) = parse_byte_range(range_hdr, total) else {
+                    write_json_response(
+                        tls,
+                        416,
+                        "Range Not Satisfiable",
+                        &json!({ "error": "invalid byte range" }),
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let capped_end = end_incl.min(start.saturating_add(OBJECT_CHUNK_BYTES - 1));
+                let slice_len = capped_end - start + 1;
+                let slice = {
+                    let db = rt
+                        .db
+                        .lock()
+                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    db.objects.read_range(digest, start as u64, slice_len)?
+                };
+                let chunk_sha = hex(&sha256(&slice));
+                let content_range = format!("bytes {start}-{capped_end}/{total}");
+                write_response(
+                    tls,
+                    206,
+                    "Partial Content",
+                    &[
+                        ("Content-Type", "application/octet-stream"),
+                        ("Accept-Ranges", "bytes"),
+                        ("Content-Range", &content_range),
+                        ("X-Wovra-Chunk-Sha256", &chunk_sha),
+                        ("X-Wovra-Object-Sha256", digest),
+                        ("X-Wovra-Session-Generation", &gen_str),
+                    ],
+                    &slice,
+                )
+                .await?;
+            } else {
+                let bytes = {
+                    let db = rt
+                        .db
+                        .lock()
+                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    db.objects.get(digest)?
+                };
+                let chunk_sha = hex(&sha256(&bytes));
+                write_response(
+                    tls,
+                    200,
+                    "OK",
+                    &[
+                        ("Content-Type", "application/octet-stream"),
+                        ("Accept-Ranges", "bytes"),
+                        ("X-Wovra-Chunk-Sha256", &chunk_sha),
+                        ("X-Wovra-Object-Sha256", digest),
+                        ("X-Wovra-Session-Generation", &gen_str),
+                    ],
+                    &bytes,
+                )
+                .await?;
+            }
+        }
+        "PUT" => {
+            if let Some(cr_hdr) = head.header("content-range") {
+                // Resumable 1 MiB chunked upload.
+                let Some((start, end_incl, total)) = parse_content_range_span(cr_hdr) else {
+                    write_json_response(
+                        tls,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "malformed Content-Range header" }),
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let expected_chunk_len = end_incl - start + 1;
+                if total > MAX_OBJECT_BYTES || expected_chunk_len > OBJECT_CHUNK_BYTES {
+                    write_json_response(
+                        tls,
+                        413,
+                        "Payload Too Large",
+                        &json!({ "error": "chunk or total object exceeds maximum limit" }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let body = read_body(tls, head, OBJECT_CHUNK_BYTES).await?;
+                if body.len() != expected_chunk_len {
+                    write_json_response(
+                        tls,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "chunk length does not match Content-Range span" }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let Some(expected_chunk_sha) = head.header("x-wovra-chunk-sha256") else {
+                    write_json_response(
+                        tls,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "X-Wovra-Chunk-Sha256 required for chunked upload" }),
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let actual_chunk_sha = hex(&sha256(&body));
+                if !constant_time_eq(
+                    actual_chunk_sha.as_bytes(),
+                    expected_chunk_sha.trim().to_ascii_lowercase().as_bytes(),
+                ) {
+                    write_json_response(
+                        tls,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "ERR_INTEGRITY: chunk sha256 mismatch" }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+
+                let sess_tag = hex(&sha256(sess.as_bytes()));
+                let upload_key = format!("{}.{}.{}", identity.device, digest, &sess_tag[..16]);
+                let upload_dir = rt.home_dir.join("objects").join(".uploads");
+                let part_path = upload_dir.join(format!("{upload_key}.part"));
+
+                enum StageOutcome {
+                    NeedMore,
+                    Complete(PathBuf),
+                    NonContiguous(usize),
+                    IntegrityMismatch,
+                }
+
+                let lock = rt.upload_lock_for(&upload_key);
+                let stage_outcome = {
+                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    fs::create_dir_all(&upload_dir)?;
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(&part_path)?;
+                    let cur_len = f.metadata()?.len() as usize;
+                    if start > cur_len {
+                        StageOutcome::NonContiguous(cur_len)
+                    } else {
+                        f.seek(SeekFrom::Start(start as u64))?;
+                        f.write_all(&body)?;
+                        f.sync_all()?;
+                        if end_incl + 1 < total {
+                            StageOutcome::NeedMore
+                        } else {
+                            // Final chunk received: verify whole-file SHA-256 on disk before commit.
+                            f.set_len(total as u64)?;
+                            f.sync_all()?;
+                            f.seek(SeekFrom::Start(0))?;
+                            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+                            let mut buf = [0u8; 64 * 1024];
+                            loop {
+                                let n = f.read(&mut buf)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                sha2::Digest::update(&mut hasher, &buf[..n]);
+                            }
+                            let actual_full = hex(hasher.finalize().as_slice());
+                            drop(f);
+                            if !constant_time_eq(actual_full.as_bytes(), digest.as_bytes()) {
+                                let _ = fs::remove_file(&part_path);
+                                StageOutcome::IntegrityMismatch
+                            } else {
+                                StageOutcome::Complete(part_path.clone())
+                            }
+                        }
+                    }
+                };
+
+                let complete_commit = match stage_outcome {
+                    StageOutcome::NeedMore => None,
+                    StageOutcome::Complete(p) => Some(p),
+                    StageOutcome::NonContiguous(cur_len) => {
+                        write_json_response(
+                            tls,
+                            409,
+                            "Conflict",
+                            &json!({ "error": "non-contiguous chunk offset", "received_through": cur_len }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    StageOutcome::IntegrityMismatch => {
+                        write_json_response(
+                            tls,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": "ERR_INTEGRITY: assembled object sha256 mismatch" }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                };
+
+                if let Some(staged_path) = complete_commit {
+                    // Re-check device write authorization & session scope atomically right before commit!
+                    let commit_res = {
+                        let mut db = rt
+                            .db
+                            .lock()
+                            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                        let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
+                            (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
+                                && dev.access.covers(&sess)
+                        });
+                        if !auth_ok {
+                            let _ = fs::remove_file(&staged_path);
+                            Err((403u16, "write authorization revoked before upload commit"))
+                        } else {
+                            let sz = db.objects.commit_staged_file(digest, &staged_path)?;
+                            let session_gen = db.register_object_for_session(digest, sz, &sess)?;
+                            Ok((sz, session_gen))
+                        }
+                    };
+                    match commit_res {
+                        Ok((sz, session_gen)) => {
+                            write_json_response(
+                                tls,
+                                200,
+                                "OK",
+                                &json!({ "sha256": digest, "size": sz, "session": sess, "session_generation": session_gen }),
+                            )
+                            .await?;
+                        }
+                        Err((status, msg)) => {
+                            write_json_response(
+                                tls,
+                                status,
+                                "Forbidden",
+                                &json!({ "error": msg, "code": "PERMISSION_DENIED" }),
+                            )
+                            .await?;
+                        }
+                    }
+                } else {
+                    write_json_response(
+                        tls,
+                        202,
+                        "Accepted",
+                        &json!({ "received_through": end_incl + 1, "total": total }),
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+
+            // Single-shot PUT (<= MAX_OBJECT_BYTES).
+            let body = read_body(tls, head, MAX_OBJECT_BYTES).await?;
+            let actual = hex(&sha256(&body));
+            if !constant_time_eq(actual.as_bytes(), digest.as_bytes()) {
+                write_json_response(
+                    tls,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "ERR_INTEGRITY: uploaded object sha256 mismatch" }),
+                )
+                .await?;
+                return Ok(());
+            }
+            // Re-verify write permission before commit.
+            let commit_res = {
+                let mut db = rt
+                    .db
+                    .lock()
+                    .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
+                    (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
+                        && dev.access.covers(&sess)
+                });
+                if !auth_ok {
+                    Err("write authorization revoked before upload commit")
+                } else {
+                    let (stored, session_gen) = db.put_object_for_session(&body, &sess)?;
+                    Ok((stored, session_gen))
+                }
+            };
+            match commit_res {
+                Ok((stored, session_gen)) => {
+                    write_json_response(
+                        tls,
+                        200,
+                        "OK",
+                        &json!({ "sha256": stored, "size": body.len(), "session": sess, "session_generation": session_gen }),
+                    )
+                    .await?;
+                }
+                Err(msg) => {
+                    write_json_response(
+                        tls,
+                        403,
+                        "Forbidden",
+                        &json!({ "error": msg, "code": "PERMISSION_DENIED" }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let (s, e) = spec.split_once('-')?;
+    let start: usize = s.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e.trim().is_empty() {
+        total - 1
+    } else {
+        e.trim().parse::<usize>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn validate_device_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(NetError::Invalid(format!("invalid device_id {id:?}")));
+    }
+    Ok(())
+}
+
+fn decode_hex_32(hex_str: &str) -> Result<[u8; 32]> {
+    let s = hex_str.trim();
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(NetError::Invalid("params_digest_hex must be 64 hex chars".into()));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+            .map_err(|_| NetError::Invalid("invalid hex byte".into()))?;
+    }
+    Ok(out)
+}
+
+fn device_summary(d: &Device, connected: bool) -> DeviceSummary {
+    let (all_sessions, allowed_sessions) = match &d.access {
+        Access::All => (true, vec![]),
+        Access::Only(set) => (false, set.iter().cloned().collect()),
+    };
+    DeviceSummary {
+        device_id: d.id.clone(),
+        user: d.user.clone(),
+        roles: d.roles.iter().map(|r| role_to_str(*r).to_owned()).collect(),
+        all_sessions,
+        allowed_sessions,
+        session_access: SessionAccessSpec::from_access(&d.access),
+        revoked: d.revoked,
+        connected,
+        is_local_operator: d.id == LOCAL_OPERATOR_DEVICE,
+    }
+}
+
+pub fn role_to_str(r: Role) -> &'static str {
+    match r {
+        Role::Read => "Read",
+        Role::Submit => "Submit",
+        Role::Execute => "Execute",
+        Role::Approve => "Approve",
+        Role::Manage => "Manage",
+    }
+}
+
+pub fn parse_role(s: &str) -> Result<Role> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "read" => Ok(Role::Read),
+        "submit" => Ok(Role::Submit),
+        "execute" => Ok(Role::Execute),
+        "approve" => Ok(Role::Approve),
+        "manage" => Ok(Role::Manage),
+        other => Err(NetError::Invalid(format!("unknown role {other:?}"))),
+    }
+}
+
+fn approval_state_str(s: ApprovalState) -> &'static str {
+    match s {
+        ApprovalState::Pending => "pending",
+        ApprovalState::Approved => "approved",
+        ApprovalState::Refused => "denied",
+        ApprovalState::Consumed => "consumed",
+        ApprovalState::Invalidated => "invalidated",
+        ApprovalState::Unspecified => "unspecified",
+    }
+}
+
+fn build_approval_view(
+    db: &HomeDb,
+    a: &wovra_core::home::Approval,
+) -> Result<CachedApproval> {
+    let meta = db.get_approval_meta(&a.id)?;
+    let eff = db.state().effects.get(&a.action_id);
+    let session = db
+        .state()
+        .tasks
+        .get(&a.task)
+        .map(|t| t.session.clone())
+        .unwrap_or_else(|| "main".to_owned());
+    let title = meta
+        .as_ref()
+        .map(|m| m.title.clone())
+        .or_else(|| eff.map(|e| e.kind.clone()))
+        .unwrap_or_else(|| a.action_id.clone());
+    let summary = meta
+        .as_ref()
+        .map(|m| m.summary.clone())
+        .or_else(|| eff.map(|e| e.target.clone()))
+        .unwrap_or_default();
+    let diff_preview = meta
+        .as_ref()
+        .map(|m| m.diff_preview.clone())
+        .unwrap_or_default();
+    Ok(CachedApproval {
+        approval_id: a.id.clone(),
+        task_id: a.task.clone(),
+        action_id: a.action_id.clone(),
+        session,
+        title,
+        summary,
+        diff_preview,
+        params_digest_hex: hex(&a.params_digest),
+        policy_generation: a.policy_generation,
+        expires_at_ms: a.expires_at_wall_ms,
+        status: approval_state_str(a.state).to_owned(),
+        decided_by: a.decided_by.clone(),
+    })
+}
+
+fn error_from_proto(e: &v1::Error) -> NetError {
+    match ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified) {
+        ErrorCode::VersionConflict => NetError::VersionConflict {
+            current_rev: e.current_rev,
+            message: e.message.clone(),
+        },
+        ErrorCode::Revoked => {
+            if let Ok(Feed::Session(s)) = e.ref_id.parse::<Feed>() {
+                NetError::SessionLocked {
+                    session: s,
+                    message: e.message.clone(),
+                }
+            } else {
+                NetError::DeviceRevoked(e.message.clone())
+            }
+        }
+        ErrorCode::PermissionDenied => NetError::PermissionDenied(e.message.clone()),
+        ErrorCode::NotFound => NetError::NotFound(e.message.clone()),
+        _ => NetError::Invalid(format!("{}: {}", e.code, e.message)),
+    }
+}

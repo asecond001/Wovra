@@ -61,6 +61,18 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   m1SampleLargeDiff: (lines) => ipcRenderer.invoke("wovra:m1:sampleLargeDiff", lines),
   m1ExecTerminal: (command) => ipcRenderer.invoke("wovra:m1:execTerminal", command),
 
+  m2HomeStatus: () => ipcRenderer.invoke("wovra:m2:homeStatus"),
+  m2HomeStart: (input) => ipcRenderer.invoke("wovra:m2:homeStart", input),
+  m2HomeStop: () => ipcRenderer.invoke("wovra:m2:homeStop"),
+  m2CreateInvite: (input) => ipcRenderer.invoke("wovra:m2:createInvite", input),
+  m2ApprovePairing: (input) => ipcRenderer.invoke("wovra:m2:approvePairing", input),
+  m2RejectPairing: (pairingId) => ipcRenderer.invoke("wovra:m2:rejectPairing", pairingId),
+  m2RevokeDevice: (deviceId) => ipcRenderer.invoke("wovra:m2:revokeDevice", deviceId),
+  m2SetDeviceSessions: (deviceId, sessionAccess) =>
+    ipcRenderer.invoke("wovra:m2:setDeviceSessions", deviceId, sessionAccess),
+  m2CreateTestApproval: (input) => ipcRenderer.invoke("wovra:m2:createTestApproval", input),
+  m2DecideApproval: (input) => ipcRenderer.invoke("wovra:m2:decideApproval", input),
+
   onFlushRequest: (flush) => {
     flushDraft = flush;
     return () => {

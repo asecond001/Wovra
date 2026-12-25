@@ -1,30 +1,121 @@
 import UIKit
 
-/// Main iOS UIKit timeline screen backed by `WovraReplicaHandle` via UniFFI.
+/// Per-session composer state with a unified serial operation queue shared by BOTH
+/// draft saves AND send/followUp, plus `consumedEditRevision` & `sendingEditRevision`
+/// so already-sent text is NEVER written back as a draft (Gate 2 R3 P0-3, P0-5).
+struct SessionComposerState {
+    var draftText: String = ""
+    var draftVersion: UInt64 = 0
+    var localEditRevision: UInt64 = 0
+    var persistedEditRevision: UInt64 = 0
+    /// Highest `localEditRevision` already consumed by a committed send/followUp.
+    var consumedEditRevision: UInt64 = 0
+    /// Highest `localEditRevision` currently in-flight inside `submitComposerText()`.
+    var sendingEditRevision: UInt64 = 0
+    var debounceTask: Task<Void, Never>?
+    /// Unified per-session serial queue for draft saves AND sends (R3 P0-5).
+    var serialOperationTail: Task<Void, Never>?
+    var pendingIntentCommandId: String?
+    var pendingIntentTaskId: String?
+
+    var hasUnsavedEdits: Bool {
+        localEditRevision > max(persistedEditRevision, max(consumedEditRevision, sendingEditRevision))
+    }
+}
+
+/// Main iOS UIKit timeline screen backed by `WovraReplicaHandle` via UniFFI (M0)
+/// and `SyncCoordinator` for M2 / Gate 2 Round 2:
+/// - P0-1: Identity generation freeze & full reset before re-pairing
+/// - P0-2: Full-lifecycle real-time offline grant expiry lockout
+/// - P0-3: Authentic empty authorized sessions state & re-grant recovery
+/// - P0-4: Zero-writeback foreground clearing on session revocation
+/// - P0-6: Per-session serial draft flush on switch/background + real transactional draftVersion
+/// - P1-3: Confirmed task cancel via `cancelTask(taskId:expectedRev:...)` + task refresh on BlocksChanged
 final class TimelineViewController: UIViewController {
     let service: ReplicaService
+    let syncCoordinator: SyncCoordinator
+    let launchMode: ReplicaLaunchMode
     private let heightCache = BlockHeightCache()
 
     private let metricsPanel = MetricsPanelView()
+    private let syncBanner = UIView()
+    private let syncBannerLabel = UILabel()
     private let collectionView: UICollectionView
+    private let refreshControl = UIRefreshControl()
+
+    // Production auth gate / empty authorized sessions overlay (P0-1, R2 P0-2, R2 P0-3)
+    private let authGateView = UIView()
+    private let authGateTitleLabel = UILabel()
+    private let authGateDetailLabel = UILabel()
+    private let authGatePrimaryButton = UIButton(type: .system)
+
+    // Confirmed formal tasks bar (P1-5, R2 P1-3)
+    private let confirmedTasksBar = UIScrollView()
+    private let confirmedTasksStack = UIStackView()
+    private var confirmedTasksBarHeightConstraint: NSLayoutConstraint?
+
     private let composerBar = UIView()
     private let statusLabel = UILabel()
     private let modeBadge = UIButton(type: .system)
-    private let inputViewField = UITextView()
+    let inputViewField = UITextView()
     private let sendButton = UIButton(type: .system)
+
+    private var revokedOverlayView: RevokedLockoutView?
+    private var approvalBarButton: UIBarButtonItem?
+    private var sessionBarButton: UIBarButtonItem?
+
+    private(set) var currentSession: String = ReplicaService.defaultSession
+    private(set) var viewGeneration: UInt64 = 1
+    private(set) var startupAuthState: StartupAuthorizationState?
 
     private(set) var blocks: [FfiBlock] = []
     private(set) var gaps: [FfiOrdRange] = []
     private(set) var bubbles: [FfiPendingBubble] = []
+    private(set) var confirmedTasks: [SessionTaskRef] = []
     private(set) var items: [TimelineItem] = []
+
+    private var composerStates: [String: SessionComposerState] = [:]
+    private var revokedSessionsGuard: Set<String> = []
+    private var isFrozenForIdentityChange = false
+
+    /// Test hook: optional delay inserted before a CAS conflict retry so XCTest can
+    /// deterministically inject revocation mid-retry (R3 P0-3).
+    var simulatedCasConflictRetryDelayNs: UInt64 = 0
+    private(set) var abortedDraftCasRetriesOnRevocation: Int = 0
+
+    /// Exposed for automated XCTest verification of M2 / Gate 2 R2/R3 invariants.
+    private(set) var lastDiskFullAlertMessage: String?
+    private(set) var lastPermissionDeniedBanner: String?
+    private(set) var lastCancelStatusMessage: String?
+    private(set) var droppedStaleCallbackCount: Int = 0
+    var isRevokedLockoutVisible: Bool { revokedOverlayView != nil }
+    var isAuthGateVisible: Bool { !authGateView.isHidden }
+    var authGateTitleText: String { authGateTitleLabel.text ?? "" }
+    var syncBannerText: String { syncBannerLabel.text ?? "" }
+    var isConfirmedTasksBarVisible: Bool { !confirmedTasksBar.isHidden }
+    var activeFollowUpTargetTask: String? { followUpTargetTask }
 
     private var hasMoreAbove = true
     private var isLoadingPage = false
     private var followUpTargetTask: String?
-    private var draftDebounceTask: Task<Void, Never>?
+    private var followUpExpectedRev: UInt64?
 
-    init(service: ReplicaService = ReplicaService()) {
-        self.service = service
+    init(
+        service: ReplicaService? = nil,
+        syncCoordinator: SyncCoordinator? = nil,
+        launchMode: ReplicaLaunchMode? = nil
+    ) {
+        let resolvedService = service ?? ReplicaService()
+        self.service = resolvedService
+        self.syncCoordinator = syncCoordinator ?? SyncCoordinator(replicaService: resolvedService)
+        if let explicitMode = launchMode {
+            self.launchMode = explicitMode
+        } else if service != nil && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            self.launchMode = .benchmarkSample
+        } else {
+            self.launchMode = ReplicaLaunchMode.defaultForProcess
+        }
+
         let layout = UICollectionViewFlowLayout()
         layout.scrollDirection = .vertical
         layout.minimumLineSpacing = 2
@@ -37,14 +128,65 @@ final class TimelineViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Wovra · session:main"
+        title = "Wovra · session:\(currentSession)"
         view.backgroundColor = .systemGroupedBackground
 
+        setupNavigationBar()
         setupUI()
+        bindSyncCoordinator()
         MetricsTracker.shared.onUpdate = { [weak self] in
             self?.metricsPanel.refresh()
         }
         bootstrap()
+    }
+
+    func handleSceneDidBecomeActive() {
+        syncCoordinator.handleSceneDidBecomeActive()
+    }
+
+    func handleSceneDidEnterBackground() {
+        // R2 P0-6: Immediately flush any unsaved draft edits before backgrounding (never drop!).
+        flushUnsavedDraftImmediately(for: currentSession)
+        syncCoordinator.handleSceneDidEnterBackground()
+    }
+
+    private func setupNavigationBar() {
+        let sessionBtn = UIBarButtonItem(
+            title: "会话",
+            style: .plain,
+            target: self,
+            action: #selector(tappedSwitchSession)
+        )
+        sessionBtn.accessibilityIdentifier = "nav-session-button"
+        sessionBarButton = sessionBtn
+        navigationItem.leftBarButtonItem = sessionBtn
+
+        let pairBtn = UIBarButtonItem(
+            image: UIImage(systemName: "qrcode.viewfinder"),
+            style: .plain,
+            target: self,
+            action: #selector(tappedPairing)
+        )
+        pairBtn.accessibilityIdentifier = "nav-pairing-button"
+
+        let approvalBtn = UIBarButtonItem(
+            title: "审批",
+            style: .plain,
+            target: self,
+            action: #selector(tappedApprovals)
+        )
+        approvalBtn.accessibilityIdentifier = "nav-approvals-button"
+        approvalBarButton = approvalBtn
+
+        let diffBtn = UIBarButtonItem(
+            image: UIImage(systemName: "doc.text.magnifyingglass"),
+            style: .plain,
+            target: self,
+            action: #selector(tappedQuickDiff)
+        )
+        diffBtn.accessibilityIdentifier = "nav-diff-button"
+
+        navigationItem.rightBarButtonItems = [pairBtn, approvalBtn, diffBtn]
     }
 
     private func setupUI() {
@@ -53,6 +195,20 @@ final class TimelineViewController: UIViewController {
         metricsPanel.onJumpToGap = { [weak self] in self?.pageUntilGapVisible() }
         metricsPanel.onRunPageBench = { [weak self] in self?.runTenPageBenchmark() }
         view.addSubview(metricsPanel)
+
+        syncBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
+        syncBanner.layer.borderWidth = 0.5
+        syncBanner.layer.borderColor = UIColor.separator.cgColor
+        syncBanner.translatesAutoresizingMaskIntoConstraints = false
+        syncBanner.accessibilityIdentifier = "sync-status-banner"
+
+        syncBannerLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+        syncBannerLabel.textColor = .systemOrange
+        syncBannerLabel.text = "离线 · 上次同步 从未同步 · 待发 0 条"
+        syncBannerLabel.translatesAutoresizingMaskIntoConstraints = false
+        syncBannerLabel.accessibilityIdentifier = "sync-status-banner-label"
+        syncBanner.addSubview(syncBannerLabel)
+        view.addSubview(syncBanner)
 
         collectionView.backgroundColor = .systemGroupedBackground
         collectionView.alwaysBounceVertical = true
@@ -64,7 +220,53 @@ final class TimelineViewController: UIViewController {
         collectionView.register(BubbleCell.self, forCellWithReuseIdentifier: BubbleCell.reuseId)
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.accessibilityIdentifier = "timeline-collection-view"
+
+        refreshControl.addTarget(self, action: #selector(pulledToRefresh), for: .valueChanged)
+        collectionView.refreshControl = refreshControl
         view.addSubview(collectionView)
+
+        authGateView.backgroundColor = .systemGroupedBackground
+        authGateView.isHidden = true
+        authGateView.translatesAutoresizingMaskIntoConstraints = false
+        authGateView.accessibilityIdentifier = "auth-gate-view"
+
+        authGateTitleLabel.font = .systemFont(ofSize: 20, weight: .bold)
+        authGateTitleLabel.textAlignment = .center
+        authGateTitleLabel.numberOfLines = 0
+
+        authGateDetailLabel.font = .systemFont(ofSize: 14)
+        authGateDetailLabel.textColor = .secondaryLabel
+        authGateDetailLabel.textAlignment = .center
+        authGateDetailLabel.numberOfLines = 0
+
+        var gateBtnCfg = UIButton.Configuration.filled()
+        gateBtnCfg.title = "扫码配对工作区主机"
+        gateBtnCfg.cornerStyle = .large
+        authGatePrimaryButton.configuration = gateBtnCfg
+        authGatePrimaryButton.addTarget(self, action: #selector(tappedAuthGatePrimary), for: .touchUpInside)
+
+        let gateStack = UIStackView(arrangedSubviews: [authGateTitleLabel, authGateDetailLabel, authGatePrimaryButton])
+        gateStack.axis = .vertical
+        gateStack.spacing = 12
+        gateStack.alignment = .center
+        gateStack.translatesAutoresizingMaskIntoConstraints = false
+        authGateView.addSubview(gateStack)
+        view.addSubview(authGateView)
+
+        confirmedTasksBar.showsHorizontalScrollIndicator = false
+        confirmedTasksBar.backgroundColor = .tertiarySystemBackground
+        confirmedTasksBar.layer.borderWidth = 0.5
+        confirmedTasksBar.layer.borderColor = UIColor.separator.cgColor
+        confirmedTasksBar.isHidden = true
+        confirmedTasksBar.translatesAutoresizingMaskIntoConstraints = false
+        confirmedTasksBar.accessibilityIdentifier = "confirmed-tasks-bar"
+
+        confirmedTasksStack.axis = .horizontal
+        confirmedTasksStack.spacing = 8
+        confirmedTasksStack.alignment = .center
+        confirmedTasksStack.translatesAutoresizingMaskIntoConstraints = false
+        confirmedTasksBar.addSubview(confirmedTasksStack)
+        view.addSubview(confirmedTasksBar)
 
         composerBar.backgroundColor = .secondarySystemBackground
         composerBar.layer.borderWidth = 0.5
@@ -106,15 +308,47 @@ final class TimelineViewController: UIViewController {
         composerBar.addSubview(inputViewField)
         composerBar.addSubview(sendButton)
 
+        let tasksBarHeight = confirmedTasksBar.heightAnchor.constraint(equalToConstant: 0)
+        confirmedTasksBarHeightConstraint = tasksBarHeight
+
         NSLayoutConstraint.activate([
             metricsPanel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             metricsPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             metricsPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            collectionView.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
+            syncBanner.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
+            syncBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            syncBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            syncBannerLabel.topAnchor.constraint(equalTo: syncBanner.topAnchor, constant: 6),
+            syncBannerLabel.bottomAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: -6),
+            syncBannerLabel.leadingAnchor.constraint(equalTo: syncBanner.leadingAnchor, constant: 12),
+            syncBannerLabel.trailingAnchor.constraint(equalTo: syncBanner.trailingAnchor, constant: -12),
+
+            collectionView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: composerBar.topAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: confirmedTasksBar.topAnchor),
+
+            authGateView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor),
+            authGateView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            authGateView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            authGateView.bottomAnchor.constraint(equalTo: composerBar.topAnchor),
+
+            gateStack.centerYAnchor.constraint(equalTo: authGateView.centerYAnchor),
+            gateStack.leadingAnchor.constraint(equalTo: authGateView.leadingAnchor, constant: 24),
+            gateStack.trailingAnchor.constraint(equalTo: authGateView.trailingAnchor, constant: -24),
+
+            confirmedTasksBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            confirmedTasksBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            confirmedTasksBar.bottomAnchor.constraint(equalTo: composerBar.topAnchor),
+            tasksBarHeight,
+
+            confirmedTasksStack.topAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.topAnchor, constant: 4),
+            confirmedTasksStack.bottomAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.bottomAnchor, constant: -4),
+            confirmedTasksStack.leadingAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.leadingAnchor, constant: 10),
+            confirmedTasksStack.trailingAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.trailingAnchor, constant: -10),
+            confirmedTasksStack.heightAnchor.constraint(equalToConstant: 32),
 
             composerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             composerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -139,22 +373,352 @@ final class TimelineViewController: UIViewController {
         ])
     }
 
+    private func bindSyncCoordinator() {
+        // R2 P0-1: Freeze & completely reset composer/session/child state BEFORE identity changes!
+        syncCoordinator.onWillChangeIdentity = { [weak self] in
+            self?.freezeAndResetForIdentityChange()
+        }
+        syncCoordinator.onDidChangeIdentity = { [weak self] _, _ in
+            guard let self else { return }
+            self.isFrozenForIdentityChange = false
+            self.currentSession = ReplicaService.defaultSession
+            self.viewGeneration = self.syncCoordinator.viewGeneration
+            self.title = "Wovra · session:\(self.currentSession)"
+            self.hideAuthGate()
+        }
+
+        // R2 P0-2: Real-time offline grant expiry lockout & online renewal unlock!
+        syncCoordinator.onOfflineGrantExpired = { [weak self] _, _ in
+            guard let self else { return }
+            self.dismissTransientChildControllers()
+            self.showAuthGate(
+                title: "本机离线授权已过期",
+                detail: "离线授权已超过有效期，已立即隐藏本地缓存正文并锁定本地读取。请联网重连工作区主机完成在线鉴权与权限对账后恢复。",
+                buttonTitle: "联网重连并刷新授权"
+            )
+        }
+        syncCoordinator.onOfflineGrantUnlocked = { [weak self] in
+            guard let self else { return }
+            if !self.syncCoordinator.hasNoAuthorizedSessions && !self.syncCoordinator.isReverifyRequiredLocked {
+                self.hideAuthGate()
+            }
+        }
+
+        // Gate 2 R6 P0-1: Recoverable online-reverification lock (NEVER wipes Keychain or local replica!).
+        syncCoordinator.onReverifyRequired = { [weak self] reason in
+            guard let self else { return }
+            self.dismissTransientChildControllers()
+            self.showAuthGate(
+                title: "需要在线复核",
+                detail: reason,
+                buttonTitle: "联网同步并复核"
+            )
+        }
+        syncCoordinator.onReverifyUnlocked = { [weak self] in
+            guard let self else { return }
+            if !self.syncCoordinator.isRevoked
+                && !self.syncCoordinator.isOfflineGrantLocked
+                && !self.syncCoordinator.hasNoAuthorizedSessions
+                && !self.syncCoordinator.isSessionRevoked(self.currentSession) {
+                self.hideAuthGate()
+            }
+        }
+
+        // R2 P0-3: Explicit empty authorized sessions state (never fakes current session!).
+        syncCoordinator.onNoAuthorizedSessions = { [weak self] in
+            guard let self else { return }
+            self.dismissTransientChildControllers()
+            self.showAuthGate(
+                title: "暂无授权会话",
+                detail: "当前设备在此工作区暂无获准访问的会话。待管理员恢复会话授权后下拉刷新即可恢复展示。",
+                buttonTitle: "刷新授权状态"
+            )
+        }
+
+        // R3 P0-4: Authoritative re-authorization (same-name OR new session) syncs active session,
+        // viewGeneration, revokedSessionsGuard, and unlocks composer cleanly!
+        syncCoordinator.onActiveSessionSynchronized = { [weak self] syncedSession, newGen, reauthorized in
+            guard let self else { return }
+            for s in reauthorized {
+                self.revokedSessionsGuard.remove(s)
+            }
+            self.revokedSessionsGuard.remove(syncedSession)
+            let changedSession = (self.currentSession != syncedSession)
+            self.currentSession = syncedSession
+            self.viewGeneration = newGen
+            self.title = "Wovra · session:\(syncedSession)"
+
+            if changedSession || reauthorized.contains(syncedSession) {
+                self.heightCache.clear()
+                self.clearFollowUpTarget()
+                var state = self.composerStates[syncedSession] ?? SessionComposerState()
+                if !state.hasUnsavedEdits {
+                    self.inputViewField.text = state.draftText
+                }
+                self.composerStates[syncedSession] = state
+            }
+            if !self.syncCoordinator.isRevoked
+                && !self.syncCoordinator.isOfflineGrantLocked
+                && !self.syncCoordinator.isReverifyRequiredLocked
+                && !self.syncCoordinator.hasNoAuthorizedSessions {
+                self.hideAuthGate()
+            }
+        }
+
+        syncCoordinator.onStateChanged = { [weak self] state, status in
+            self?.renderSyncBanner(state: state, status: status)
+        }
+        syncCoordinator.onDataSynced = { [weak self] session, generation in
+            guard let self else { return }
+            guard !self.isFrozenForIdentityChange,
+                  !self.syncCoordinator.isOfflineGrantLocked,
+                  !self.syncCoordinator.isReverifyRequiredLocked,
+                  !self.syncCoordinator.hasNoAuthorizedSessions else {
+                return
+            }
+            guard generation == self.viewGeneration, session == self.currentSession else {
+                self.droppedStaleCallbackCount += 1
+                return
+            }
+            if !self.authGateView.isHidden && self.syncCoordinator.isOnline {
+                self.hideAuthGate()
+            }
+            Task { @MainActor [weak self] in
+                await self?.reloadCurrentSession(expectedGeneration: generation, scrollToBottom: false)
+            }
+        }
+        syncCoordinator.onApprovalsUpdated = { [weak self] approvals in
+            let pendingCount = approvals.filter { !$0.parsedStatus.isTerminal }.count
+            self?.approvalBarButton?.title = pendingCount > 0 ? "审批(\(pendingCount))" : "审批"
+        }
+        syncCoordinator.onSessionTasksUpdated = { [weak self] session, tasks in
+            guard let self, session == self.currentSession else { return }
+            self.confirmedTasks = tasks
+            self.renderConfirmedTasksBar()
+        }
+
+        // R2 P0-4: Synchronously clear foreground & input & block write-back BEFORE switching away!
+        syncCoordinator.onWillRevokeSession = { [weak self] revokedSession, reason in
+            self?.clearForegroundImmediatelyForRevokedSession(revokedSession, reason: reason)
+        }
+        // R7 P0-3: If Rust ignores a late lower-generation pending wipe (`staleIgnored = true`),
+        // clear the tentative local `revokedSessionsGuard` so the already-committed N+1 session stays unlocked!
+        syncCoordinator.onStalePendingWipeCleared = { [weak self] session in
+            self?.revokedSessionsGuard.remove(session)
+        }
+        syncCoordinator.onSessionRevoked = { [weak self] revokedSession, fallbackSession, reason in
+            guard let self else { return }
+            self.statusLabel.text = "会话 \(revokedSession) 授权已撤销（\(reason)）"
+            if self.currentSession == revokedSession {
+                if let fallback = fallbackSession {
+                    Task { @MainActor [weak self] in
+                        await self?.switchSession(to: fallback, skipPreservingOldSessionDraft: true)
+                    }
+                }
+            }
+        }
+        syncCoordinator.onPermissionDenied = { [weak self] message in
+            self?.lastPermissionDeniedBanner = message
+            self?.statusLabel.text = "权限不足：\(message)"
+        }
+        syncCoordinator.onTlsUntrusted = { [weak self] message in
+            self?.statusLabel.text = "TLS 证书不受信任：\(message)"
+        }
+        syncCoordinator.onRevoked = { [weak self] reason in
+            self?.presentRevokedLockout(reason: reason)
+        }
+    }
+
+    /// Gate 2 R2 P0-1: Synchronously freezes page, cancels ALL old draft save tasks, closes Diff/Approval sheets,
+    /// and wipes composerStates/input/follow-up/items so old identity state NEVER leaks into the new identity!
+    @MainActor
+    func freezeAndResetForIdentityChange() {
+        isFrozenForIdentityChange = true
+        dismissTransientChildControllers()
+
+        for key in composerStates.keys {
+            composerStates[key]?.debounceTask?.cancel()
+            composerStates[key]?.serialOperationTail?.cancel()
+        }
+        composerStates.removeAll()
+        revokedSessionsGuard.removeAll()
+
+        clearFollowUpTarget()
+        inputViewField.text = ""
+        inputViewField.isEditable = false
+        sendButton.isEnabled = false
+
+        blocks.removeAll()
+        gaps.removeAll()
+        bubbles.removeAll()
+        confirmedTasks.removeAll()
+        items.removeAll()
+        heightCache.clear()
+        renderConfirmedTasksBar()
+        collectionView.reloadData()
+    }
+
+    /// Gate 2 R2 P0-4: Clears revoked session foreground, input, follow-up target, and child views BEFORE switching
+    /// and marks the session in `revokedSessionsGuard` so switching away NEVER writes revoked input back!
+    @MainActor
+    private func clearForegroundImmediatelyForRevokedSession(_ revokedSession: String, reason: String) {
+        revokedSessionsGuard.insert(revokedSession)
+        composerStates[revokedSession]?.debounceTask?.cancel()
+        composerStates[revokedSession]?.serialOperationTail?.cancel()
+        composerStates.removeValue(forKey: revokedSession)
+
+        if currentSession == revokedSession {
+            viewGeneration = syncCoordinator.viewGeneration
+            dismissTransientChildControllers()
+            clearFollowUpTarget()
+            inputViewField.text = ""
+            blocks.removeAll()
+            gaps.removeAll()
+            bubbles.removeAll()
+            confirmedTasks.removeAll()
+            items.removeAll()
+            heightCache.clear()
+            renderConfirmedTasksBar()
+            collectionView.reloadData()
+            statusLabel.text = "会话 \(revokedSession) 授权已撤销（\(reason)）"
+        }
+    }
+
+    private func dismissTransientChildControllers() {
+        if let nav = navigationController, nav.topViewController !== self {
+            nav.popToViewController(self, animated: false)
+        }
+        if let presented = presentedViewController, !(presented is UINavigationController && (presented as? UINavigationController)?.topViewController is PairingViewController) {
+            presented.dismiss(animated: false)
+        }
+    }
+
+    private func renderSyncBanner(state: SyncConnectionState, status: SyncStatusSnapshot) {
+        let pending = max(status.pendingOutboxCount, UInt64(bubbles.count))
+        let lastSync = syncCoordinator.formattedLastSyncTime()
+        switch state {
+        case .online:
+            syncBanner.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.13)
+            syncBannerLabel.textColor = .systemGreen
+            syncBannerLabel.text = "在线 · 上次同步 \(lastSync) · 待发 \(pending) 条"
+        case .connecting:
+            syncBanner.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
+            syncBannerLabel.textColor = .systemBlue
+            syncBannerLabel.text = "连接中 · 上次同步 \(lastSync) · 待发 \(pending) 条"
+        case .offline(let reason):
+            syncBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.15)
+            syncBannerLabel.textColor = .systemOrange
+            let suffix = reason.map { " · \($0)" } ?? ""
+            syncBannerLabel.text = "离线 · 上次同步 \(lastSync) · 待发 \(pending) 条\(suffix)"
+        case .unpaired:
+            syncBanner.backgroundColor = UIColor.secondarySystemFill
+            syncBannerLabel.textColor = .secondaryLabel
+            syncBannerLabel.text = "离线 · 未配对主机 · 上次同步 \(lastSync) · 待发 \(pending) 条"
+        case .revoked(let reason):
+            syncBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.16)
+            syncBannerLabel.textColor = .systemRed
+            syncBannerLabel.text = "已撤权 · \(reason)"
+        }
+    }
+
+    // MARK: - Cold-Start Bootstrap (P0-1, R2 P0-2)
+
     func bootstrap(completion: (() -> Void)? = nil) {
+        let generation = viewGeneration
+        let idGen = syncCoordinator.identityGeneration
+        let targetSession = currentSession
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let stats = try await self.service.openAndPrepare()
-                let pageRes = try await self.service.fetchPage(before: nil, limit: 60, isInitial: true)
-                let aux = try await self.service.fetchBubblesAndDraft()
+                let stats: FfiReplicaStats
+                switch self.launchMode {
+                case .production:
+                    let auth = await self.syncCoordinator.prepareProductionStartup()
+                    self.startupAuthState = auth
+                    switch auth {
+                    case .deviceRevoked(let reason):
+                        self.presentRevokedLockout(reason: reason)
+                        completion?()
+                        return
+                    case .needsPairing:
+                        self.showAuthGate(
+                            title: "尚未配对工作区主机",
+                            detail: "生产模式不加载示例数据。请扫描受信桌面或无头主机生成的配对二维码以建立端到端 mTLS 连接。",
+                            buttonTitle: "扫码配对工作区主机"
+                        )
+                        MetricsTracker.shared.markFirstRowInteractive()
+                        completion?()
+                        self.syncCoordinator.startAfterFirstFrame()
+                        return
+                    case .offlineGrantExpired:
+                        self.showAuthGate(
+                            title: "本机离线授权已过期",
+                            detail: "为保护工作区数据，离线授权超时后已隐藏本地缓存正文。请联网重新连接工作区主机以刷新授权，或重新配对。",
+                            buttonTitle: "联网重连并刷新授权"
+                        )
+                        MetricsTracker.shared.markFirstRowInteractive()
+                        completion?()
+                        self.syncCoordinator.startAfterFirstFrame()
+                        return
+                    case .reverifyRequired(_, let reason):
+                        self.showAuthGate(
+                            title: "需要在线复核",
+                            detail: reason,
+                            buttonTitle: "联网同步并复核"
+                        )
+                        MetricsTracker.shared.markFirstRowInteractive()
+                        completion?()
+                        self.syncCoordinator.startAfterFirstFrame()
+                        return
+                    case .authorized:
+                        // Gate 2 R5 P0-1: Even when offline grant is valid, NEVER open or render a session
+                        // that has been revoked or still has a pending revocation wipe!
+                        if self.syncCoordinator.isSessionRevoked(targetSession) {
+                            self.revokedSessionsGuard.insert(targetSession)
+                            let reason = self.syncCoordinator.lastSessionRevokedNotice?.reason
+                                ?? "该会话授权已撤销并已锁定，本地数据已完成或正在等待清理，离线期间不可查看旧内容。"
+                            self.showSessionRevokedGate(session: targetSession, reason: reason)
+                            MetricsTracker.shared.markFirstRowInteractive()
+                            completion?()
+                            self.syncCoordinator.startAfterFirstFrame()
+                            return
+                        }
+                        stats = try await self.service.fetchStats(session: targetSession)
+                    }
+                case .benchmarkSample:
+                    stats = try await self.service.openAndPrepare()
+                }
 
+                let postStartupGeneration = self.viewGeneration
+                let ownerKey = self.syncCoordinator.currentOwnerStorageKey
+                let pageRes = try await self.service.fetchPage(session: targetSession, before: nil, limit: 60, isInitial: true)
+                let aux = try await self.service.fetchBubblesAndDraftSnapshot(session: targetSession)
+
+                guard idGen == self.syncCoordinator.identityGeneration,
+                      ownerKey == self.syncCoordinator.currentOwnerStorageKey,
+                      postStartupGeneration == self.viewGeneration,
+                      targetSession == self.currentSession else {
+                    self.droppedStaleCallbackCount += 1
+                    completion?()
+                    return
+                }
+
+                self.hideAuthGate()
                 self.blocks = pageRes.page.blocks
                 self.gaps = pageRes.page.gaps
                 self.bubbles = aux.bubbles
                 self.hasMoreAbove = pageRes.page.hasMore
-                if let savedDraft = aux.draft, !savedDraft.isEmpty {
-                    self.inputViewField.text = savedDraft
-                    self.statusLabel.text = "已恢复本机草稿（\(savedDraft.count) 字）"
+
+                var cState = self.composerStates[targetSession] ?? SessionComposerState()
+                cState.draftVersion = aux.draft.version
+                if !cState.hasUnsavedEdits && cState.localEditRevision == 0 {
+                    cState.draftText = aux.draft.text ?? ""
+                    self.inputViewField.text = cState.draftText
+                    if !cState.draftText.isEmpty {
+                        self.statusLabel.text = "已恢复本机草稿（\(cState.draftText.count) 字）"
+                    }
                 }
+                self.composerStates[targetSession] = cState
 
                 self.rebuildItems()
                 self.collectionView.reloadData()
@@ -162,38 +726,427 @@ final class TimelineViewController: UIViewController {
                 self.scrollToBottom(animated: false)
                 self.updateViewportAnchor()
                 self.syncMetrics(stats: stats)
+                self.syncCoordinator.updateLocalPendingOutboxCount(UInt64(aux.bubbles.count))
                 MetricsTracker.shared.markFirstRowInteractive()
                 completion?()
+
+                self.syncCoordinator.startAfterFirstFrame()
             } catch {
-                self.statusLabel.text = "打开副本失败: \(error.localizedDescription)"
+                let mapped = LiveFfiErrorMapper.map(error, defaultSession: targetSession)
+                if case .offlineGrantExpired(let exp, let gen, _) = mapped {
+                    self.syncCoordinator.triggerOfflineGrantLockout(expiresAtMs: exp, policyGeneration: gen)
+                } else if case .reverifyRequired(let msg) = mapped {
+                    self.syncCoordinator.triggerReverifyRequiredLockout(reason: msg)
+                    self.syncCoordinator.startAfterFirstFrame()
+                } else if case .sessionLocked(let lockedSession, let msg) = mapped {
+                    self.revokedSessionsGuard.insert(lockedSession)
+                    self.showSessionRevokedGate(session: lockedSession, reason: msg)
+                    self.syncCoordinator.startAfterFirstFrame()
+                } else {
+                    self.statusLabel.text = "打开副本失败: \(mapped.localizedDescription)"
+                }
                 completion?()
             }
         }
     }
 
-    /// Loads the previous 60 blocks above the earliest currently loaded block,
-    /// preserving the top-visible block's exact screen Y coordinate (`<= 2 pt`).
+    private func showAuthGate(title: String, detail: String, buttonTitle: String) {
+        blocks.removeAll()
+        gaps.removeAll()
+        bubbles.removeAll()
+        confirmedTasks.removeAll()
+        items.removeAll()
+        collectionView.reloadData()
+        renderConfirmedTasksBar()
+
+        authGateTitleLabel.text = title
+        authGateDetailLabel.text = detail
+        var cfg = authGatePrimaryButton.configuration ?? UIButton.Configuration.filled()
+        cfg.title = buttonTitle
+        authGatePrimaryButton.configuration = cfg
+        authGateView.isHidden = false
+        inputViewField.text = ""
+        inputViewField.isEditable = false
+        sendButton.isEnabled = false
+    }
+
+    private func hideAuthGate() {
+        authGateView.isHidden = true
+        if !syncCoordinator.isRevoked && !isFrozenForIdentityChange {
+            inputViewField.isEditable = true
+            sendButton.isEnabled = true
+        }
+    }
+
+    private func showSessionRevokedGate(session: String, reason: String) {
+        dismissTransientChildControllers()
+        clearFollowUpTarget()
+        showAuthGate(
+            title: "会话 \(session) 授权已撤销",
+            detail: reason.isEmpty
+                ? "该会话授权已撤销并已锁定，本地缓存已完成或正在等待清理，离线期间不可查看旧内容。请联网刷新授权或切换至其他授权会话。"
+                : reason,
+            buttonTitle: "联网刷新授权"
+        )
+    }
+
+    @objc private func tappedAuthGatePrimary() {
+        if syncCoordinator.hasNoAuthorizedSessions || syncCoordinator.isSessionRevoked(currentSession) {
+            Task { @MainActor [weak self] in
+                _ = await self?.syncCoordinator.manualRefresh()
+            }
+            return
+        }
+        if syncCoordinator.isReverifyRequiredLocked || syncCoordinator.isOfflineGrantLocked || {
+            if case .offlineGrantExpired = startupAuthState { return true }
+            if case .reverifyRequired = startupAuthState { return true }
+            return false
+        }() {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let status = await self.syncCoordinator.connectAndSync(reason: "refresh-reverify-or-grant")
+                if status.connected
+                    && !self.syncCoordinator.isOfflineGrantLocked
+                    && !self.syncCoordinator.isReverifyRequiredLocked
+                    && !self.syncCoordinator.hasNoAuthorizedSessions {
+                    self.hideAuthGate()
+                    await self.reloadCurrentSession(expectedGeneration: self.viewGeneration, scrollToBottom: true)
+                } else if !self.syncCoordinator.isReverifyRequiredLocked {
+                    self.tappedPairing()
+                }
+            }
+        } else {
+            tappedPairing()
+        }
+    }
+
+    // MARK: - Session Switching with Zero-Drop Serial Draft Flush & Zero Revoked Write-Back (R2 P0-4, P0-6)
+
+    @MainActor
+    func switchSession(
+        to newSession: String,
+        simulatedFetchDelayNs: UInt64 = 0,
+        skipPreservingOldSessionDraft: Bool = false
+    ) async {
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return }
+        let grantOk = await syncCoordinator.verifyOfflineGrantNow()
+        guard grantOk else { return }
+
+        let oldSession = currentSession
+        let oldWasRevoked = skipPreservingOldSessionDraft || revokedSessionsGuard.contains(oldSession)
+
+        // R2 P0-4, R2 P0-6, R3 P0-5 & R4 P0-2:
+        // - If oldSession was just revoked, NEVER write back its input to memory or disk!
+        // - Programmatic disk refills NEVER count as user edits; flush ONLY genuine unsaved user edits
+        //   (`hasUnsavedEdits` strictly excludes text already persisted, in-flight, or consumed by send!).
+        if oldSession != newSession && !oldWasRevoked {
+            if let oldState = composerStates[oldSession], oldState.hasUnsavedEdits {
+                flushUnsavedDraftImmediately(for: oldSession)
+            }
+        }
+
+        // Gate 2 R5 P0-1: Never clear `revokedSessionsGuard` or read SQLite for a session that is revoked / pending wipe!
+        if syncCoordinator.isSessionRevoked(newSession) {
+            revokedSessionsGuard.insert(newSession)
+            currentSession = newSession
+            viewGeneration = await syncCoordinator.switchSessionAndSubscribe(to: newSession)
+            title = "Wovra · session:\(newSession)"
+            heightCache.clear()
+            showSessionRevokedGate(
+                session: newSession,
+                reason: syncCoordinator.lastSessionRevokedNotice?.reason
+                    ?? "该会话授权已撤销并已锁定，离线期间不可查看旧内容。"
+            )
+            return
+        }
+
+        revokedSessionsGuard.remove(newSession)
+        currentSession = newSession
+        let targetState = composerStates[newSession] ?? SessionComposerState()
+        composerStates[newSession] = targetState
+        // Immediately replace input box with newSession's latest in-memory draft (prevents A->B leakage!).
+        inputViewField.text = targetState.draftText
+        let capturedEditRev = targetState.localEditRevision
+
+        viewGeneration = await syncCoordinator.switchSessionAndSubscribe(to: newSession)
+        let myGeneration = viewGeneration
+        title = "Wovra · session:\(newSession)"
+        heightCache.clear()
+        clearFollowUpTarget()
+
+        confirmedTasks = syncCoordinator.tasksForActiveSession()
+        renderConfirmedTasksBar()
+
+        if simulatedFetchDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: simulatedFetchDelayNs)
+        }
+        await reloadCurrentSession(
+            expectedGeneration: myGeneration,
+            scrollToBottom: true,
+            capturedEditRevision: capturedEditRev
+        )
+    }
+
+    @MainActor
+    func reloadCurrentSession(
+        expectedGeneration: UInt64,
+        scrollToBottom shouldScroll: Bool,
+        capturedEditRevision: UInt64? = nil
+    ) async {
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return }
+        let grantOk = await syncCoordinator.verifyOfflineGrantNow()
+        guard grantOk else { return }
+        guard expectedGeneration == viewGeneration else {
+            droppedStaleCallbackCount += 1
+            return
+        }
+        let targetSession = currentSession
+        if syncCoordinator.isSessionRevoked(targetSession) {
+            revokedSessionsGuard.insert(targetSession)
+            showSessionRevokedGate(
+                session: targetSession,
+                reason: syncCoordinator.lastSessionRevokedNotice?.reason
+                    ?? "该会话授权已撤销并已锁定，离线期间不可查看旧内容。"
+            )
+            return
+        }
+        let capturedIdGen = syncCoordinator.identityGeneration
+        let capturedOwnerKey = syncCoordinator.currentOwnerStorageKey
+        let expectedEditRev = capturedEditRevision ?? (composerStates[targetSession]?.localEditRevision ?? 0)
+        do {
+            let pageRes = try await service.fetchPage(session: targetSession, before: nil, limit: 60, isInitial: false)
+            let aux = try await service.fetchBubblesAndDraftSnapshot(session: targetSession)
+            guard capturedIdGen == syncCoordinator.identityGeneration,
+                  capturedOwnerKey == syncCoordinator.currentOwnerStorageKey,
+                  expectedGeneration == viewGeneration,
+                  targetSession == currentSession else {
+                droppedStaleCallbackCount += 1
+                return
+            }
+            blocks = pageRes.page.blocks
+            gaps = pageRes.page.gaps
+            bubbles = aux.bubbles
+            hasMoreAbove = pageRes.page.hasMore
+
+            // R2 P0-6 & R4 P0-2:
+            // - NEVER overwrite in-memory unsaved edits with older disk draft when switching back quickly!
+            // - While a send is in-flight (`sendingEditRevision > 0`), NEVER let a pre-commit disk read
+            //   overwrite the composer or count as a new user edit!
+            // - Programmatic refill from disk updates `draftText` & `inputViewField.text` WITHOUT bumping `localEditRevision`.
+            var state = composerStates[targetSession] ?? SessionComposerState()
+            if state.sendingEditRevision == 0 && !state.hasUnsavedEdits && state.localEditRevision == expectedEditRev {
+                state.draftVersion = aux.draft.version
+                let diskDraft = aux.draft.text ?? ""
+                state.draftText = diskDraft
+                inputViewField.text = diskDraft
+            } else {
+                state.draftVersion = max(state.draftVersion, aux.draft.version)
+            }
+            composerStates[targetSession] = state
+
+            confirmedTasks = syncCoordinator.tasksForActiveSession()
+            renderConfirmedTasksBar()
+
+            rebuildItems()
+            collectionView.reloadData()
+            collectionView.layoutIfNeeded()
+            if shouldScroll {
+                scrollToBottom(animated: false)
+            }
+            updateViewportAnchor()
+            syncCoordinator.updateLocalPendingOutboxCount(UInt64(aux.bubbles.count))
+            if let stats = try? await service.fetchStats(session: targetSession) {
+                syncMetrics(stats: stats)
+            }
+        } catch {
+            guard capturedIdGen == syncCoordinator.identityGeneration,
+                  expectedGeneration == viewGeneration else {
+                droppedStaleCallbackCount += 1
+                return
+            }
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: targetSession)
+            if case .offlineGrantExpired(let exp, let gen, _) = mapped {
+                syncCoordinator.triggerOfflineGrantLockout(expiresAtMs: exp, policyGeneration: gen)
+            } else if case .reverifyRequired(let msg) = mapped {
+                syncCoordinator.triggerReverifyRequiredLockout(reason: msg)
+            } else if case .sessionLocked(let lockedSession, let msg) = mapped {
+                revokedSessionsGuard.insert(lockedSession)
+                showSessionRevokedGate(session: lockedSession, reason: msg)
+            } else {
+                statusLabel.text = "刷新会话失败: \(mapped.localizedDescription)"
+            }
+        }
+    }
+
+    /// Waits for all queued per-session serial operations (draft saves & sends) to complete durably.
+    @MainActor
+    func waitForAllPendingDraftSaves() async {
+        let sessions = Array(composerStates.keys)
+        for s in sessions {
+            if let state = composerStates[s], state.hasUnsavedEdits {
+                flushUnsavedDraftImmediately(for: s)
+            }
+        }
+        let tails = composerStates.values.compactMap(\.serialOperationTail)
+        for tail in tails {
+            await tail.value
+        }
+    }
+
+    // MARK: - Confirmed Formal Task Bar (P1-5, R2 P1-3)
+
+    private func renderConfirmedTasksBar() {
+        confirmedTasksStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let activeTasks = confirmedTasks.filter { !$0.isTerminal }
+        guard !activeTasks.isEmpty else {
+            confirmedTasksBar.isHidden = true
+            confirmedTasksBarHeightConstraint?.constant = 0
+            return
+        }
+
+        confirmedTasksBar.isHidden = false
+        confirmedTasksBarHeightConstraint?.constant = 40
+
+        for (idx, task) in activeTasks.enumerated() {
+            let chip = UIStackView()
+            chip.axis = .horizontal
+            chip.spacing = 6
+            chip.alignment = .center
+            chip.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.10)
+            chip.layer.cornerRadius = 8
+            chip.isLayoutMarginsRelativeArrangement = true
+            chip.layoutMargins = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
+
+            let lbl = UILabel()
+            lbl.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+            lbl.textColor = .label
+            lbl.text = "\(task.taskId.prefix(12)) · \(task.state) · r\(task.rev)"
+
+            let fuBtn = UIButton(type: .system)
+            var fuCfg = UIButton.Configuration.tinted()
+            fuCfg.title = "追问"
+            fuCfg.buttonSize = .mini
+            fuBtn.configuration = fuCfg
+            fuBtn.tag = idx
+            fuBtn.addTarget(self, action: #selector(tappedConfirmedTaskFollowUp(_:)), for: .touchUpInside)
+
+            let cancelBtn = UIButton(type: .system)
+            var cCfg = UIButton.Configuration.tinted()
+            cCfg.title = "取消"
+            cCfg.baseForegroundColor = .systemRed
+            cCfg.baseBackgroundColor = .systemRed
+            cCfg.buttonSize = .mini
+            cancelBtn.configuration = cCfg
+            cancelBtn.tag = idx
+            cancelBtn.addTarget(self, action: #selector(tappedConfirmedTaskCancel(_:)), for: .touchUpInside)
+
+            chip.addArrangedSubview(lbl)
+            chip.addArrangedSubview(fuBtn)
+            chip.addArrangedSubview(cancelBtn)
+            confirmedTasksStack.addArrangedSubview(chip)
+        }
+    }
+
+    @objc private func tappedConfirmedTaskFollowUp(_ sender: UIButton) {
+        let activeTasks = confirmedTasks.filter { !$0.isTerminal }
+        guard sender.tag >= 0, sender.tag < activeTasks.count else { return }
+        startFollowUpOnConfirmedTask(activeTasks[sender.tag])
+    }
+
+    @objc private func tappedConfirmedTaskCancel(_ sender: UIButton) {
+        let activeTasks = confirmedTasks.filter { !$0.isTerminal }
+        guard sender.tag >= 0, sender.tag < activeTasks.count else { return }
+        let task = activeTasks[sender.tag]
+        Task { @MainActor [weak self] in
+            _ = await self?.cancelConfirmedTask(task)
+        }
+    }
+
+    func startFollowUpOnConfirmedTask(_ task: SessionTaskRef) {
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return }
+        followUpTargetTask = task.taskId
+        followUpExpectedRev = task.rev
+        modeBadge.setTitle("追问 \(task.taskId.prefix(12)) r\(task.rev) ✕", for: .normal)
+        modeBadge.isHidden = false
+        inputViewField.becomeFirstResponder()
+        statusLabel.text = "追问正式任务：\(task.taskId) (expected_rev=\(task.rev))"
+    }
+
+    /// Gate 2 R2 P1-3: Cancels confirmed formal task (including Desktop-created tasks!) via `cancelTask(taskId:expectedRev:)`
+    /// and reports authentic outcome (never fakes success on `.notFound`).
+    @MainActor
+    @discardableResult
+    func cancelConfirmedTask(_ task: SessionTaskRef) async -> FfiCancelOutcome? {
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return nil }
+        let targetSession = currentSession
+        let targetGen = viewGeneration
+        let idGen = syncCoordinator.identityGeneration
+        do {
+            let outcome = try await syncCoordinator.cancelConfirmedTask(task)
+            guard idGen == syncCoordinator.identityGeneration,
+                  targetGen == viewGeneration,
+                  targetSession == currentSession else {
+                droppedStaleCallbackCount += 1
+                return outcome
+            }
+            let msg: String
+            switch outcome {
+            case .withdrawn:
+                msg = "已撤回待发任务 (\(task.taskId.prefix(12)))"
+            case .queued:
+                msg = "已提交正式任务取消 (\(task.taskId.prefix(12)) r\(task.rev))"
+            case .notFound:
+                msg = "取消失败：未找到正式任务 \(task.taskId.prefix(12)) 或已终态"
+            }
+            lastCancelStatusMessage = msg
+            statusLabel.text = msg
+            confirmedTasks = syncCoordinator.tasksForActiveSession()
+            renderConfirmedTasksBar()
+            return outcome
+        } catch {
+            if idGen == syncCoordinator.identityGeneration && targetGen == viewGeneration {
+                let mapped = LiveFfiErrorMapper.map(error, defaultSession: targetSession)
+                let msg = "取消正式任务失败: \(mapped.localizedDescription)"
+                lastCancelStatusMessage = msg
+                statusLabel.text = msg
+            }
+            return nil
+        }
+    }
+
+    // MARK: - Pagination & Anchor Pinning (M0 Baseline + R2 P0-2 Offline Grant Guard)
+
     @discardableResult
     func loadOlderPage() async -> Double? {
-        guard !isLoadingPage, hasMoreAbove else { return nil }
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange, !isLoadingPage, hasMoreAbove else { return nil }
+        let grantOk = await syncCoordinator.verifyOfflineGrantNow()
+        guard grantOk else { return nil }
+
         let earliestOrd = blocks.first?.ord
+        let targetSession = currentSession
+        let targetGeneration = viewGeneration
+        let idGen = syncCoordinator.identityGeneration
+        let ownerKey = syncCoordinator.currentOwnerStorageKey
         isLoadingPage = true
         defer { isLoadingPage = false }
 
         let totalStart = CFAbsoluteTimeGetCurrent()
         do {
-            let res = try await service.fetchPage(before: earliestOrd, limit: 60, isInitial: false)
+            let res = try await service.fetchPage(session: targetSession, before: earliestOrd, limit: 60, isInitial: false)
+            guard idGen == syncCoordinator.identityGeneration,
+                  ownerKey == syncCoordinator.currentOwnerStorageKey,
+                  targetGeneration == viewGeneration,
+                  targetSession == currentSession else {
+                droppedStaleCallbackCount += 1
+                return nil
+            }
             hasMoreAbove = res.page.hasMore
             guard !res.page.blocks.isEmpty || !res.page.gaps.isEmpty else { return nil }
 
-            // 1. Capture exact visible anchor BEFORE inserting older items.
             let anchor = captureTopVisibleAnchor()
-
-            // 2. Merge older blocks & explicit gaps (deduplicated, sorted ascending).
             mergeOlder(blocks: res.page.blocks, gaps: res.page.gaps)
             rebuildItems()
 
-            // 3. Reload without animation and pin scroll offset to the anchor's new frame.
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             collectionView.reloadData()
@@ -215,12 +1168,17 @@ final class TimelineViewController: UIViewController {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
             MetricsTracker.shared.recordPageUp(durationMs: elapsedMs, anchorDriftPt: driftPt)
             updateViewportAnchor()
-            if let stats = try? await service.fetchStats() {
+            if let stats = try? await service.fetchStats(session: targetSession) {
                 syncMetrics(stats: stats)
             }
             return driftPt
         } catch {
-            statusLabel.text = "翻页失败: \(error.localizedDescription)"
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: targetSession)
+            if case .offlineGrantExpired(let exp, let gen, _) = mapped {
+                syncCoordinator.triggerOfflineGrantLockout(expiresAtMs: exp, policyGeneration: gen)
+            } else {
+                statusLabel.text = "翻页失败: \(mapped.localizedDescription)"
+            }
             return nil
         }
     }
@@ -258,7 +1216,6 @@ final class TimelineViewController: UIViewController {
         for block in blocks {
             while gapIdx < sortedGaps.count && sortedGaps[gapIdx].end < block.ord {
                 let g = sortedGaps[gapIdx]
-                // Show gaps that are inside or immediately adjacent to the loaded window.
                 if g.end + 1 >= minLoaded {
                     result.append(.gap(g))
                 }
@@ -293,7 +1250,7 @@ final class TimelineViewController: UIViewController {
                 return items[idx.item].blockOrd
             }
             .first
-        service.setViewport(firstVisibleOrd: firstOrd)
+        service.setViewport(session: currentSession, firstVisibleOrd: firstOrd)
     }
 
     private func syncMetrics(stats: FfiReplicaStats) {
@@ -309,48 +1266,425 @@ final class TimelineViewController: UIViewController {
         )
     }
 
-    // MARK: - Actions
+    // MARK: - Full-Window Device Revocation Lockout (P0-4)
 
-    @objc private func tappedSend() {
-        let text = inputViewField.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draftDebounceTask?.cancel()
+    @MainActor
+    func presentRevokedLockout(reason: String) {
+        presentedViewController?.dismiss(animated: false)
+        navigationController?.presentedViewController?.dismiss(animated: false)
 
-        let targetTask = followUpTargetTask
-        Task { @MainActor [weak self] in
+        blocks.removeAll()
+        gaps.removeAll()
+        bubbles.removeAll()
+        confirmedTasks.removeAll()
+        items.removeAll()
+        heightCache.clear()
+        for key in composerStates.keys {
+            composerStates[key]?.debounceTask?.cancel()
+            composerStates[key]?.serialOperationTail?.cancel()
+        }
+        composerStates.removeAll()
+        inputViewField.text = ""
+        inputViewField.isEditable = false
+        sendButton.isEnabled = false
+        navigationItem.leftBarButtonItem?.isEnabled = false
+        navigationItem.rightBarButtonItems?.forEach { $0.isEnabled = false }
+        renderConfirmedTasksBar()
+        collectionView.reloadData()
+
+        let cleanupErr = syncCoordinator.lastRevocationCleanupError
+        if let existing = revokedOverlayView {
+            existing.configure(reason: reason, cleanupPendingError: cleanupErr)
+            return
+        }
+
+        let overlay = RevokedLockoutView()
+        overlay.configure(reason: reason, cleanupPendingError: cleanupErr)
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        overlay.onRepairTapped = { [weak self] in
+            self?.beginRepairingAfterRevocation()
+        }
+        overlay.onRetryCleanupTapped = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let ok = await self.syncCoordinator.retryPendingRevocationCleanup()
+                self.revokedOverlayView?.configure(
+                    reason: reason,
+                    cleanupPendingError: ok ? nil : self.syncCoordinator.lastRevocationCleanupError
+                )
+            }
+        }
+
+        let hostView = view.window ?? navigationController?.view ?? view!
+        hostView.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: hostView.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: hostView.bottomAnchor),
+            overlay.leadingAnchor.constraint(equalTo: hostView.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: hostView.trailingAnchor),
+        ])
+        revokedOverlayView = overlay
+    }
+
+    private func beginRepairingAfterRevocation() {
+        syncCoordinator.resetAfterRevocationForRepairing()
+        guard !syncCoordinator.isRevoked else { return }
+        let pairingVC = PairingViewController(syncCoordinator: syncCoordinator)
+        pairingVC.onPairingCompleted = { [weak self] _ in
             guard let self else { return }
+            self.revokedOverlayView?.removeFromSuperview()
+            self.revokedOverlayView = nil
+            self.inputViewField.isEditable = true
+            self.sendButton.isEnabled = true
+            self.navigationItem.leftBarButtonItem?.isEnabled = true
+            self.navigationItem.rightBarButtonItems?.forEach { $0.isEnabled = true }
+            self.bootstrap()
+        }
+        let nav = UINavigationController(rootViewController: pairingVC)
+        present(nav, animated: true)
+    }
+
+    // MARK: - Submit Composer Text (R3 P0-5 Unified Serial Queue + consumedEditRevision Guard)
+
+    @MainActor
+    @discardableResult
+    func submitComposerText(simulatedSendDelayNs: UInt64 = 0) async -> Bool {
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else {
+            statusLabel.text = "当前状态禁止发送"
+            return false
+        }
+        let grantOk = await syncCoordinator.verifyOfflineGrantNow()
+        guard grantOk else { return false }
+
+        let rawText = inputViewField.text ?? ""
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+
+        let targetSession = currentSession
+        guard !revokedSessionsGuard.contains(targetSession), !syncCoordinator.isSessionRevoked(targetSession) else {
+            statusLabel.text = "当前会话授权已撤销，禁止发送"
+            return false
+        }
+        let targetGeneration = viewGeneration
+        let capturedIdGen = syncCoordinator.identityGeneration
+        let capturedOwnerKey = syncCoordinator.currentOwnerStorageKey
+        let targetTask = followUpTargetTask
+        let targetExpectedRev = followUpExpectedRev
+
+        var state = composerStates[targetSession] ?? SessionComposerState()
+        state.debounceTask?.cancel()
+        state.debounceTask = nil
+        let capturedEditRev = state.localEditRevision
+        // Mark this revision as currently in-flight for send so switching session / backgrounding
+        // while send is in-flight NEVER flushes the being-sent text back as a draft! (R3 P0-5)
+        state.sendingEditRevision = max(state.sendingEditRevision, capturedEditRev)
+
+        let commandId: String
+        if let existingCmd = state.pendingIntentCommandId {
+            commandId = existingCmd
+        } else {
+            commandId = ReplicaService.makeCommandId(prefix: targetTask == nil ? "ios-cmd" : "ios-fu")
+            state.pendingIntentCommandId = commandId
+        }
+        let taskId: String
+        if let existingFollowUp = targetTask {
+            taskId = existingFollowUp
+        } else if let existingTask = state.pendingIntentTaskId {
+            taskId = existingTask
+        } else {
+            taskId = ReplicaService.makeTaskId(prefix: "ios-task")
+            state.pendingIntentTaskId = taskId
+        }
+
+        let prevTail = state.serialOperationTail
+        var resultSuccess = false
+
+        // Chain send onto the SAME per-session serial operation queue as draft saves! (R3 P0-5)
+        let sendTask = Task { @MainActor [weak self] in
+            if let prevTail {
+                await prevTail.value
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard capturedIdGen == self.syncCoordinator.identityGeneration,
+                  capturedOwnerKey == self.syncCoordinator.currentOwnerStorageKey,
+                  !self.syncCoordinator.isRevoked,
+                  !self.revokedSessionsGuard.contains(targetSession),
+                  !self.syncCoordinator.isSessionRevoked(targetSession) else {
+                self.droppedStaleCallbackCount += 1
+                return
+            }
+
+            if simulatedSendDelayNs > 0 {
+                try? await Task.sleep(nanoseconds: simulatedSendDelayNs)
+                guard !Task.isCancelled,
+                      capturedIdGen == self.syncCoordinator.identityGeneration,
+                      capturedOwnerKey == self.syncCoordinator.currentOwnerStorageKey,
+                      !self.syncCoordinator.isRevoked,
+                      !self.revokedSessionsGuard.contains(targetSession),
+                      !self.syncCoordinator.isSessionRevoked(targetSession) else {
+                    self.droppedStaleCallbackCount += 1
+                    return
+                }
+            }
+
+            let capturedDraftVersion = self.composerStates[targetSession]?.draftVersion ?? 0
             do {
                 let commitMs: Double
+                let committedCommandId: String
+                let authoritativeDraftVersion: UInt64
+
                 if let task = targetTask {
-                    let res = try await self.service.followUp(task: task, text: text)
+                    let res = try await self.service.followUpWithDraftVersion(
+                        session: targetSession,
+                        task: task,
+                        text: text,
+                        expectedRev: targetExpectedRev,
+                        expectedDraftVersion: capturedDraftVersion,
+                        commandId: commandId
+                    )
                     commitMs = res.commitMs
-                    self.statusLabel.text = String(format: "追问已落盘 (%.2fms) · task:%@", commitMs, task)
+                    committedCommandId = res.bubble.commandId
+                    authoritativeDraftVersion = res.draftVersion
                 } else {
-                    let newTask = "ios-task-\(Int(Date().timeIntervalSince1970))"
-                    let res = try await self.service.send(task: newTask, text: text)
+                    let res = try await self.service.sendWithDraftVersion(
+                        session: targetSession,
+                        task: taskId,
+                        text: text,
+                        expectedDraftVersion: capturedDraftVersion,
+                        commandId: commandId
+                    )
                     commitMs = res.commitMs
-                    self.statusLabel.text = String(format: "待发气泡已落盘 (%.2fms) · %@", commitMs, res.bubble.commandId)
+                    committedCommandId = res.bubble.commandId
+                    authoritativeDraftVersion = res.draftVersion
                 }
-                self.inputViewField.text = ""
-                self.clearFollowUpTarget()
-                let aux = try await self.service.fetchBubblesAndDraft()
-                self.bubbles = aux.bubbles
-                self.rebuildItems()
-                self.collectionView.reloadData()
-                self.collectionView.layoutIfNeeded()
-                self.scrollToBottom(animated: true)
-                if let stats = try? await self.service.fetchStats() {
-                    self.syncMetrics(stats: stats)
+
+                resultSuccess = true
+
+                guard capturedIdGen == self.syncCoordinator.identityGeneration,
+                      capturedOwnerKey == self.syncCoordinator.currentOwnerStorageKey else {
+                    self.droppedStaleCallbackCount += 1
+                    return
+                }
+
+                var postState = self.composerStates[targetSession] ?? SessionComposerState()
+                postState.pendingIntentCommandId = nil
+                postState.pendingIntentTaskId = nil
+                postState.draftVersion = authoritativeDraftVersion
+                // Advance consumedEditRevision so NO stale save can EVER rewrite the sent text as draft! (R3 P0-5)
+                postState.consumedEditRevision = max(postState.consumedEditRevision, capturedEditRev)
+                if postState.sendingEditRevision == capturedEditRev {
+                    postState.sendingEditRevision = 0
+                }
+
+                let inputUnmodified = (postState.localEditRevision == capturedEditRev)
+                if inputUnmodified {
+                    postState.draftText = ""
+                    postState.persistedEditRevision = max(postState.persistedEditRevision, capturedEditRev)
+                }
+                self.composerStates[targetSession] = postState
+
+                // R4 P0-2: Clear visible input whenever `targetSession` is currently displayed — EVEN IF
+                // the user round-tripped A -> B -> A (which bumped `viewGeneration`) — provided NO newer
+                // user edit occurred since send began!
+                if targetSession == self.currentSession {
+                    if inputUnmodified {
+                        self.inputViewField.text = ""
+                    }
+                    if targetGeneration == self.viewGeneration {
+                        self.clearFollowUpTarget()
+                    }
+                    self.lastDiskFullAlertMessage = nil
+                    self.statusLabel.text = targetTask != nil
+                        ? String(format: "追问已落盘 (%.2fms) · task:%@", commitMs, taskId)
+                        : String(format: "待发气泡已落盘 (%.2fms) · %@", commitMs, committedCommandId)
+
+                    let liveViewGen = self.viewGeneration
+                    let aux = try await self.service.fetchBubblesAndDraftSnapshot(session: targetSession)
+                    if capturedIdGen == self.syncCoordinator.identityGeneration
+                        && liveViewGen == self.viewGeneration
+                        && targetSession == self.currentSession {
+                        self.bubbles = aux.bubbles
+                        self.rebuildItems()
+                        self.collectionView.reloadData()
+                        self.collectionView.layoutIfNeeded()
+                        self.scrollToBottom(animated: true)
+                        self.syncCoordinator.updateLocalPendingOutboxCount(UInt64(aux.bubbles.count))
+                        if let stats = try? await self.service.fetchStats(session: targetSession) {
+                            self.syncMetrics(stats: stats)
+                        }
+                    }
+                } else {
+                    self.droppedStaleCallbackCount += 1
+                }
+
+                if self.syncCoordinator.isOnline {
+                    Task { @MainActor [weak self] in
+                        _ = await self?.syncCoordinator.syncNow(reason: "after-send")
+                    }
                 }
             } catch {
-                self.statusLabel.text = "提交失败（输入已保留）: \(error.localizedDescription)"
+                if var failedState = self.composerStates[targetSession],
+                   failedState.sendingEditRevision == capturedEditRev {
+                    failedState.sendingEditRevision = 0
+                    self.composerStates[targetSession] = failedState
+                }
+                guard capturedIdGen == self.syncCoordinator.identityGeneration else {
+                    self.droppedStaleCallbackCount += 1
+                    return
+                }
+                let mapped = LiveFfiErrorMapper.map(error, defaultSession: targetSession)
+                switch mapped {
+                case .diskFull(let detail):
+                    let alertMsg = "本机存储空间不足，已保留输入框草稿内容不丢失。请清理存储空间后重试。\n(\(detail))"
+                    self.lastDiskFullAlertMessage = alertMsg
+                    if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
+                        self.statusLabel.text = "本机空间不足 · 草稿已保留未丢失"
+                        self.presentDiskFullAlert(message: alertMsg)
+                    }
+                case .offlineGrantExpired(let exp, let gen, _):
+                    self.syncCoordinator.triggerOfflineGrantLockout(expiresAtMs: exp, policyGeneration: gen)
+                case .reverifyRequired(let msg):
+                    self.syncCoordinator.triggerReverifyRequiredLockout(reason: msg)
+                case .deviceRevoked(let msg):
+                    await self.syncCoordinator.handleDeviceRevocation(reason: msg)
+                case .sessionLocked(let s, let msg):
+                    await self.syncCoordinator.handleSessionRevocation(session: s, reason: msg)
+                case .permissionDenied(let msg):
+                    self.lastPermissionDeniedBanner = msg
+                    if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
+                        self.statusLabel.text = "权限不足（草稿已保留）：\(msg)"
+                    }
+                case .versionConflict(let currentRev, _, _, _):
+                    if var liveState = self.composerStates[targetSession] {
+                        liveState.draftVersion = currentRev
+                        self.composerStates[targetSession] = liveState
+                    }
+                    if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
+                        self.statusLabel.text = "草稿版本已更新（输入已保留），请重试发送"
+                    }
+                default:
+                    if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
+                        self.statusLabel.text = "提交失败（输入已保留）: \(mapped.localizedDescription)"
+                    }
+                }
             }
+        }
+
+        state.serialOperationTail = sendTask
+        composerStates[targetSession] = state
+        await sendTask.value
+        return resultSuccess
+    }
+
+    private func presentDiskFullAlert(message: String) {
+        guard view.window != nil, presentedViewController == nil else { return }
+        let alert = UIAlertController(
+            title: "本机存储空间不足",
+            message: message,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        present(alert, animated: true)
+    }
+
+    @objc private func tappedSend() {
+        Task { @MainActor [weak self] in
+            _ = await self?.submitComposerText()
         }
     }
 
+    @objc private func pulledToRefresh() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.syncCoordinator.manualRefresh()
+            self.refreshControl.endRefreshing()
+        }
+    }
+
+    @objc private func tappedPairing() {
+        guard !syncCoordinator.isRevoked else { return }
+        let vc = PairingViewController(syncCoordinator: syncCoordinator)
+        vc.onPairingCompleted = { [weak self] _ in
+            self?.hideAuthGate()
+            self?.bootstrap()
+        }
+        let nav = UINavigationController(rootViewController: vc)
+        present(nav, animated: true)
+    }
+
+    @objc private func tappedApprovals() {
+        guard !syncCoordinator.isRevoked else { return }
+        let vc = ApprovalSheetViewController(syncCoordinator: syncCoordinator)
+        let nav = UINavigationController(rootViewController: vc)
+        present(nav, animated: true)
+    }
+
+    @objc private func tappedQuickDiff() {
+        guard !syncCoordinator.isRevoked else { return }
+        if let diffBlock = blocks.last(where: { $0.supportsDiffViewer }) {
+            openDiffViewer(for: diffBlock)
+            return
+        }
+        let viewer = DiffViewerViewController(
+            title: "代码 Diff",
+            objectSha256: "sample-diff-sha256",
+            initialDiffText: nil,
+            session: currentSession,
+            expectedGeneration: syncCoordinator.currentGeneration(for: currentSession),
+            syncCoordinator: syncCoordinator
+        )
+        navigationController?.pushViewController(viewer, animated: true)
+    }
+
+    /// Gate 2 R2 P0-3: Returns authentic authorized session list; NEVER fakes `[currentSession]` when catalog is empty!
+    func availableSessionsForSwitcher() -> [String] {
+        if syncCoordinator.hasReceivedAuthorizedCatalog {
+            return syncCoordinator.authorizedSessions
+        }
+        return syncCoordinator.authorizedSessions.isEmpty ? [currentSession] : syncCoordinator.authorizedSessions
+    }
+
+    @objc private func tappedSwitchSession() {
+        guard !syncCoordinator.isRevoked else { return }
+        let sessions = availableSessionsForSwitcher()
+        let sheet = UIAlertController(
+            title: sessions.isEmpty ? "暂无授权会话" : "切换授权会话",
+            message: sessions.isEmpty
+                ? "当前设备暂无任何获准访问的会话。"
+                : "会话列表由主机实时授权目录提供，切会话时同步切换订阅并串行落盘草稿",
+            preferredStyle: .actionSheet
+        )
+        for sessionName in sessions {
+            let label = sessionName == currentSession ? "\(sessionName)（当前）" : sessionName
+            sheet.addAction(UIAlertAction(title: label, style: .default) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.switchSession(to: sessionName)
+                }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    private func openDiffViewer(for block: FfiBlock) {
+        let sha = block.referencedDiffSha256 ?? block.blockId
+        let inlineDiff = block.hasInlineDiff ? block.text : nil
+        let viewer = DiffViewerViewController(
+            title: "Diff · #\(block.ord)",
+            objectSha256: sha,
+            initialDiffText: inlineDiff,
+            session: currentSession,
+            expectedGeneration: syncCoordinator.currentGeneration(for: currentSession),
+            syncCoordinator: syncCoordinator
+        )
+        navigationController?.pushViewController(viewer, animated: true)
+    }
+
     private func startFollowUp(on bubble: FfiPendingBubble) {
+        guard !syncCoordinator.isRevoked else { return }
         followUpTargetTask = bubble.task
-        modeBadge.setTitle("追问 \(bubble.task) ✕", for: .normal)
+        followUpExpectedRev = bubble.taskRev > 0 ? bubble.taskRev : nil
+        modeBadge.setTitle("追问 \(bubble.task.prefix(12)) ✕", for: .normal)
         modeBadge.isHidden = false
         inputViewField.becomeFirstResponder()
         statusLabel.text = "追问模式：绑定前置依赖 \(bubble.commandId)"
@@ -358,31 +1692,50 @@ final class TimelineViewController: UIViewController {
 
     @objc private func clearFollowUpTarget() {
         followUpTargetTask = nil
+        followUpExpectedRev = nil
         modeBadge.isHidden = true
     }
 
-    private func cancelBubble(_ bubble: FfiPendingBubble) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let res = try await self.service.cancel(submitCommandId: bubble.commandId)
-                let desc: String
-                switch res.outcome {
-                case .withdrawn: desc = "已本机撤回（从未发出）"
-                case .queued: desc = "已落盘取消指令（等待 Home 确认）"
-                case .notFound: desc = "未找到对应待发项"
-                }
-                self.statusLabel.text = String(format: "%@ · %.2fms", desc, res.commitMs)
-                let aux = try await self.service.fetchBubblesAndDraft()
-                self.bubbles = aux.bubbles
-                self.rebuildItems()
-                self.collectionView.reloadData()
-                if let stats = try? await self.service.fetchStats() {
-                    self.syncMetrics(stats: stats)
-                }
-            } catch {
-                self.statusLabel.text = "取消失败: \(error.localizedDescription)"
+    @MainActor
+    @discardableResult
+    func cancelBubble(_ bubble: FfiPendingBubble) async -> FfiCancelOutcome? {
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return nil }
+        let targetSession = currentSession
+        let targetGen = viewGeneration
+        let idGen = syncCoordinator.identityGeneration
+        do {
+            let res = try await service.cancel(
+                submitCommandId: bubble.commandId,
+                cancelCommandId: ReplicaService.makeCommandId(prefix: "ios-cancel")
+            )
+            let desc: String
+            switch res.outcome {
+            case .withdrawn: desc = "已本机撤回（从未发出）"
+            case .queued: desc = "已落盘取消指令（正在同步通知 Home）"
+            case .notFound: desc = "未找到对应待发项"
             }
+            if idGen == syncCoordinator.identityGeneration && targetGen == viewGeneration && targetSession == currentSession {
+                statusLabel.text = String(format: "%@ · %.2fms", desc, res.commitMs)
+                let aux = try await service.fetchBubblesAndDraftSnapshot(session: targetSession)
+                if idGen == syncCoordinator.identityGeneration && targetGen == viewGeneration && targetSession == currentSession {
+                    bubbles = aux.bubbles
+                    rebuildItems()
+                    collectionView.reloadData()
+                    syncCoordinator.updateLocalPendingOutboxCount(UInt64(aux.bubbles.count))
+                    if let stats = try? await service.fetchStats(session: targetSession) {
+                        syncMetrics(stats: stats)
+                    }
+                }
+            }
+            if res.outcome == .queued && syncCoordinator.isOnline {
+                _ = await syncCoordinator.syncNow(reason: "after-cancel-bubble")
+            }
+            return res.outcome
+        } catch {
+            if idGen == syncCoordinator.identityGeneration && targetGen == viewGeneration {
+                statusLabel.text = "取消失败: \(error.localizedDescription)"
+            }
+            return nil
         }
     }
 
@@ -398,7 +1751,7 @@ final class TimelineViewController: UIViewController {
                     res.walBefore,
                     res.walAfter
                 )
-                if let stats = try? await self.service.fetchStats() {
+                if let stats = try? await self.service.fetchStats(session: self.currentSession) {
                     self.syncMetrics(stats: stats)
                 }
             } catch {
@@ -462,8 +1815,19 @@ extension TimelineViewController: UICollectionViewDataSource, UICollectionViewDe
             let cell = collectionView.dequeueReusableCell(withReuseIdentifier: BubbleCell.reuseId, for: indexPath) as! BubbleCell
             cell.configure(with: p)
             cell.onFollowUp = { [weak self] in self?.startFollowUp(on: p) }
-            cell.onCancel = { [weak self] in self?.cancelBubble(p) }
+            cell.onCancel = { [weak self] in
+                Task { @MainActor [weak self] in
+                    _ = await self?.cancelBubble(p)
+                }
+            }
             return cell
+        }
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        guard indexPath.item < items.count else { return }
+        if case .block(let block) = items[indexPath.item], block.supportsDiffViewer {
+            openDiffViewer(for: block)
         }
     }
 
@@ -488,20 +1852,176 @@ extension TimelineViewController: UICollectionViewDataSource, UICollectionViewDe
 }
 
 extension TimelineViewController: UITextViewDelegate {
+    /// Programmatic / UI edit entry point updating per-session CAS state & debounced serial save (R2 P0-6).
+    func recordComposerEdit(_ newText: String) {
+        if inputViewField.text != newText {
+            inputViewField.text = newText
+        }
+        handleComposerTextChanged(newText)
+    }
+
     func textViewDidChange(_ textView: UITextView) {
-        let text = textView.text ?? ""
-        draftDebounceTask?.cancel()
-        draftDebounceTask = Task { @MainActor [weak self] in
+        handleComposerTextChanged(textView.text ?? "")
+    }
+
+    private func handleComposerTextChanged(_ text: String) {
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return }
+        let targetSession = currentSession
+        guard !revokedSessionsGuard.contains(targetSession) else { return }
+
+        var state = composerStates[targetSession] ?? SessionComposerState()
+        state.debounceTask?.cancel()
+        state.draftText = text
+        state.localEditRevision &+= 1
+        state.pendingIntentCommandId = nil
+        state.pendingIntentTaskId = nil
+        let capturedIdGen = syncCoordinator.identityGeneration
+
+        state.debounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, let self else { return }
-            do {
-                let ms = try await self.service.saveDraft(text: text.isEmpty ? nil : text)
-                self.statusLabel.text = text.isEmpty
-                    ? String(format: "草稿已清空 (%.2fms)", ms)
-                    : String(format: "草稿已落盘 (%.2fms)", ms)
-            } catch {
-                self.statusLabel.text = "草稿落盘失败: \(error.localizedDescription)"
+            guard capturedIdGen == self.syncCoordinator.identityGeneration else { return }
+            self.enqueueSerialDraftSave(for: targetSession)
+        }
+        composerStates[targetSession] = state
+    }
+
+    /// Gate 2 R2 P0-6: Cancels only the 250ms debounce timer and IMMEDIATELY enqueues the latest unsaved
+    /// text into the session's serial save chain so session switch / backgrounding NEVER loses edits!
+    private func flushUnsavedDraftImmediately(for session: String) {
+        guard !revokedSessionsGuard.contains(session),
+              !syncCoordinator.isRevoked,
+              !isFrozenForIdentityChange,
+              var state = composerStates[session],
+              state.hasUnsavedEdits else {
+            return
+        }
+        state.debounceTask?.cancel()
+        state.debounceTask = nil
+        composerStates[session] = state
+        enqueueSerialDraftSave(for: session)
+    }
+
+    /// Gate 2 R3 P0-3 & P0-5: Serialized draft save sharing the same per-session queue as `submitComposerText()`.
+    /// - Re-checks revocation/cancellation BEFORE every CAS attempt and retry (aborts immediately if revoked!).
+    /// - Skips any save whose `targetEditRev <= consumedEditRevision` so sent text is NEVER written back as a draft!
+    private func enqueueSerialDraftSave(for session: String) {
+        guard !revokedSessionsGuard.contains(session),
+              !syncCoordinator.isSessionRevoked(session),
+              !syncCoordinator.isRevoked,
+              !isFrozenForIdentityChange,
+              var state = composerStates[session],
+              state.hasUnsavedEdits else {
+            return
+        }
+
+        let capturedIdGen = syncCoordinator.identityGeneration
+        let capturedOwnerKey = syncCoordinator.currentOwnerStorageKey
+        let prevTail = state.serialOperationTail
+
+        let nextTask = Task { @MainActor [weak self] in
+            if let prevTail {
+                await prevTail.value
+            }
+            guard !Task.isCancelled, let self else { return }
+
+            @MainActor
+            func canStillPersist() -> (SessionComposerState, UInt64)? {
+                guard !Task.isCancelled,
+                      capturedIdGen == self.syncCoordinator.identityGeneration,
+                      capturedOwnerKey == self.syncCoordinator.currentOwnerStorageKey,
+                      !self.syncCoordinator.isRevoked,
+                      !self.revokedSessionsGuard.contains(session),
+                      !self.syncCoordinator.isSessionRevoked(session),
+                      let live = self.composerStates[session],
+                      live.hasUnsavedEdits else {
+                    return nil
+                }
+                let targetRev = live.localEditRevision
+                guard targetRev > live.consumedEditRevision,
+                      targetRev > live.sendingEditRevision else {
+                    return nil
+                }
+                return (live, targetRev)
+            }
+
+            guard let (initialLive, targetEditRev) = canStillPersist() else { return }
+            let textToSave = initialLive.draftText
+            var expectedVer = initialLive.draftVersion
+
+            // Retry once on CAS version conflict — re-checking revocation & consumedEditRevision BEFORE retry! (R3 P0-3, P0-5)
+            for attempt in 0..<2 {
+                guard canStillPersist() != nil else {
+                    if attempt > 0 && (self.syncCoordinator.isRevoked || self.revokedSessionsGuard.contains(session) || self.syncCoordinator.isSessionRevoked(session)) {
+                        self.abortedDraftCasRetriesOnRevocation += 1
+                    }
+                    return
+                }
+                do {
+                    let res = try await self.service.saveDraftCas(
+                        session: session,
+                        text: textToSave.isEmpty ? nil : textToSave,
+                        expectedVersion: expectedVer
+                    )
+                    guard capturedIdGen == self.syncCoordinator.identityGeneration,
+                          capturedOwnerKey == self.syncCoordinator.currentOwnerStorageKey,
+                          !self.syncCoordinator.isRevoked,
+                          !self.revokedSessionsGuard.contains(session),
+                          !self.syncCoordinator.isSessionRevoked(session),
+                          var updated = self.composerStates[session] else {
+                        return
+                    }
+                    updated.draftVersion = res.version
+                    updated.persistedEditRevision = max(updated.persistedEditRevision, targetEditRev)
+                    self.composerStates[session] = updated
+
+                    if session == self.currentSession && updated.localEditRevision == targetEditRev {
+                        self.statusLabel.text = textToSave.isEmpty
+                            ? String(format: "草稿已清空 (%.2fms)", res.commitMs)
+                            : String(format: "草稿已落盘 CAS v%llu (%.2fms)", res.version, res.commitMs)
+                    }
+                    return
+                } catch {
+                    let mapped = LiveFfiErrorMapper.map(error, defaultSession: session)
+                    if case .versionConflict(let currentRev, _, _, _) = mapped, attempt == 0 {
+                        if self.simulatedCasConflictRetryDelayNs > 0 {
+                            try? await Task.sleep(nanoseconds: self.simulatedCasConflictRetryDelayNs)
+                        }
+                        // R3 P0-3: Abort retry IMMEDIATELY if revoked during conflict window!
+                        guard canStillPersist() != nil else {
+                            if self.syncCoordinator.isRevoked || self.revokedSessionsGuard.contains(session) || self.syncCoordinator.isSessionRevoked(session) {
+                                self.abortedDraftCasRetriesOnRevocation += 1
+                            }
+                            return
+                        }
+                        expectedVer = currentRev
+                        if var updated = self.composerStates[session] {
+                            updated.draftVersion = currentRev
+                            self.composerStates[session] = updated
+                        }
+                        continue
+                    }
+                    guard capturedIdGen == self.syncCoordinator.identityGeneration,
+                          session == self.currentSession else {
+                        return
+                    }
+                    if case .diskFull(let detail) = mapped {
+                        self.lastDiskFullAlertMessage = "本机存储空间不足，草稿保留在当前输入框中（\(detail)）"
+                        self.statusLabel.text = "本机空间不足 · 输入草稿已保留"
+                    } else if case .offlineGrantExpired(let exp, let gen, _) = mapped {
+                        self.syncCoordinator.triggerOfflineGrantLockout(expiresAtMs: exp, policyGeneration: gen)
+                    } else if case .reverifyRequired(let msg) = mapped {
+                        self.syncCoordinator.triggerReverifyRequiredLockout(reason: msg)
+                    } else if case .sessionLocked(let s, let msg) = mapped {
+                        await self.syncCoordinator.handleSessionRevocation(session: s, reason: msg)
+                    } else {
+                        self.statusLabel.text = "草稿落盘失败: \(mapped.localizedDescription)"
+                    }
+                    return
+                }
             }
         }
+        state.serialOperationTail = nextTask
+        composerStates[session] = state
     }
 }

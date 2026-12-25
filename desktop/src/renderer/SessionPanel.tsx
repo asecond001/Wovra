@@ -30,7 +30,8 @@ export interface Timeline {
   loading: boolean;
   load(): Promise<void>;
   loadOlder(): Promise<void>;
-  refreshAux(): Promise<void>;
+  refreshAux(): Promise<ReplicaStats>;
+  refreshTail(): Promise<void>;
 }
 
 /** Timeline data lives above the layout tree, so switching tabs does not reload it. */
@@ -42,18 +43,55 @@ export function useTimeline(onStatus: (text: string) => void): Timeline {
   const [hasMore, setHasMore] = useState(true);
   const [loading, setLoading] = useState(false);
   const busy = useRef(false);
+  const lastGeneration = useRef<number | null>(null);
 
   const refreshAux = useCallback(async () => {
     const [b, s] = await Promise.all([window.wovra.bubbles(SESSION), window.wovra.stats(SESSION)]);
     setBubbles(b);
     setStats(s);
+    return s;
   }, []);
 
   const load = useCallback(async () => {
-    const [page] = await Promise.all([window.wovra.page(SESSION, null, 60), refreshAux()]);
+    const [page, s] = await Promise.all([window.wovra.page(SESSION, null, 60), refreshAux()]);
+    lastGeneration.current = s.generation;
     setBlocks(page.blocks);
     setGaps(page.gaps);
     setHasMore(page.hasMore);
+  }, [refreshAux]);
+
+  const tailInFlight = useRef(false);
+  /** Merges newly synced tail blocks (e.g. from Home / phone follow-up); resets if replica generation moved. */
+  const refreshTail = useCallback(async () => {
+    if (tailInFlight.current) return;
+    tailInFlight.current = true;
+    try {
+      const [page, s] = await Promise.all([window.wovra.page(SESSION, null, 60), refreshAux()]);
+      const reset = lastGeneration.current !== null && s.generation !== lastGeneration.current;
+      lastGeneration.current = s.generation;
+      if (reset) {
+        setBlocks(page.blocks);
+        setGaps(page.gaps);
+        setHasMore(page.hasMore);
+        return;
+      }
+      const tailMax = page.blocks[page.blocks.length - 1]?.ord ?? 0;
+      const tailMin = page.blocks[0]?.ord ?? 0;
+      setBlocks((prev) => {
+        const prevMax = prev[prev.length - 1]?.ord ?? 0;
+        if (prev.length > 0 && tailMax < prevMax) return page.blocks;
+        return mergeBy(prev, page.blocks, (b) => b.ord);
+      });
+      setGaps((prev) =>
+        mergeBy(
+          prev.filter((g) => g.end < tailMin),
+          page.gaps,
+          (g) => g.start
+        )
+      );
+    } finally {
+      tailInFlight.current = false;
+    }
   }, [refreshAux]);
 
   const loadOlder = useCallback(async () => {
@@ -75,7 +113,7 @@ export function useTimeline(onStatus: (text: string) => void): Timeline {
     }
   }, [blocks, hasMore, onStatus]);
 
-  return { blocks, gaps, bubbles, stats, hasMore, loading, load, loadOlder, refreshAux };
+  return { blocks, gaps, bubbles, stats, hasMore, loading, load, loadOlder, refreshAux, refreshTail };
 }
 
 function mergeBy<T>(first: T[], second: T[], key: (v: T) => number): T[] {

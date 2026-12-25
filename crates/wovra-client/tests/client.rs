@@ -43,7 +43,13 @@ fn open_distinguishes_corrupt_vs_newer_schema() {
         db.connection().execute_batch("PRAGMA user_version = 99;").unwrap();
     }
     let err = WovraClient::open(&newer_path).err().unwrap();
-    assert_eq!(err, ClientError::NewerVersion { found: 99, supported: 3 });
+    assert_eq!(
+        err,
+        ClientError::NewerVersion {
+            found: 99,
+            supported: wovra_store::REPLICA_SCHEMA_VERSION as u64,
+        }
+    );
 }
 
 #[test]
@@ -779,4 +785,584 @@ fn of_a_late_send_and_its_replacement_exactly_one_is_queued() {
         assert_eq!(second.bubble.command_id, if first.is_ok() { old } else { new });
         assert_eq!(client.bubbles("s1").unwrap().len(), before + 1);
     }
+}
+
+#[test]
+fn m2_disk_full_preserves_draft_online_only_approval_and_revocation_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.db");
+    let client = WovraClient::open(&path).unwrap();
+    client.save_draft("s1", Some("keep my draft safely")).unwrap();
+
+    // Approvals are strictly online-only and never enter the outbox.
+    assert_eq!(
+        client.decide_approval_online_only("ap/1.0", "act-1", "00", 1, true),
+        Err(ClientError::OnlineOnly)
+    );
+    assert!(client.bubbles("s1").unwrap().is_empty());
+
+    // Simulate ENOSPC: writes fail with DiskFull while the existing draft stays intact.
+    client.simulate_disk_full_for_test(true);
+    assert!(matches!(client.save_draft("s1", Some("overflow")), Err(ClientError::DiskFull(_))));
+    assert!(matches!(client.send(submit("c1", "overflow", None)), Err(ClientError::DiskFull(_))));
+    assert_eq!(client.draft("s1").unwrap().as_deref(), Some("keep my draft safely"));
+    client.simulate_disk_full_for_test(false);
+
+    // Cached diff object: miss returns NotCachedOffline; sha256 mismatch is rejected.
+    let diff = "--- a/lib.py\n+++ b/lib.py\n@@ -1 +1 @@\n-x\n+y\n";
+    let sha = wovra_protocol::hex(&wovra_protocol::sha256(diff.as_bytes()));
+    assert_eq!(client.get_cached_object_diff(&sha, "s1"), Err(ClientError::NotCachedOffline));
+    assert!(matches!(
+        client.put_cached_object_diff(&sha, "s1", "tampered"),
+        Err(ClientError::Invalid(_))
+    ));
+    client.put_cached_object_diff(&sha, "s1", diff).unwrap();
+    assert_eq!(client.get_cached_object_diff(&sha, "s1").unwrap(), diff);
+
+    // Revocation wipe locks session, removes cached diff/draft/intents, and scrubs WAL.
+    client.send(submit("c2", "queued msg", None)).unwrap();
+    assert!(client.apply_revocation_wipe(Some("s1")).unwrap());
+    assert_eq!(client.draft("s1").unwrap(), None);
+    assert!(client.bubbles("s1").unwrap().is_empty());
+    assert_eq!(
+        client.get_cached_object_diff(&sha, "s1"),
+        Err(ClientError::SessionLocked("s1".into()))
+    );
+    assert!(client.page("s1", None, 20).unwrap().locked);
+}
+
+#[test]
+fn gate2_replica_binding_offline_grant_and_cross_session_cache_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bound.db");
+    let binding = wovra_client::ClientReplicaBinding {
+        account_id: "acct-1".into(),
+        workspace_id: "ws-prod".into(),
+        home_id: "home-fp-a".into(),
+        device_id: "iphone-1".into(),
+    };
+    let c = WovraClient::open_bound(&path, binding.clone(), false).unwrap();
+    c.save_offline_grant(10_000, 3).unwrap();
+    assert_eq!(
+        c.check_offline_grant(9_999).unwrap(),
+        wovra_client::OfflineGrantStatus::Valid {
+            expires_at_ms: 10_000,
+            policy_generation: 3,
+        }
+    );
+    assert_eq!(
+        c.check_offline_grant(10_000).unwrap(),
+        wovra_client::OfflineGrantStatus::Expired {
+            expires_at_ms: 10_000,
+            policy_generation: 3,
+        }
+    );
+
+    // P0-2: Expired offline grant blocks ALL local reads & writes until renewed online!
+    assert!(matches!(
+        c.page("s1", None, 20),
+        Err(ClientError::OfflineGrantExpired { expires_at_ms: 10_000, policy_generation: 3 })
+    ));
+    assert!(matches!(
+        c.draft("s1"),
+        Err(ClientError::OfflineGrantExpired { .. })
+    ));
+    assert!(matches!(
+        c.save_draft("s1", Some("blocked while expired")),
+        Err(ClientError::OfflineGrantExpired { .. })
+    ));
+    assert!(matches!(
+        c.list_approvals(),
+        Err(ClientError::OfflineGrantExpired { .. })
+    ));
+
+    // Renew with a valid future grant.
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+        + 3_600_000;
+    c.save_offline_grant(future_ms, 3).unwrap();
+
+    // P0-4: Unknown generation == 0 must never be promoted into object cache!
+    let body = "diff content scoped to s1";
+    let sha = wovra_protocol::hex(&wovra_protocol::sha256(body.as_bytes()));
+    assert!(matches!(
+        c.put_cached_object_diff_with_gen(&sha, "s1", 0, body),
+        Err(ClientError::Invalid(_))
+    ));
+
+    // Same digest cached in s1 must NOT be readable from s2!
+    c.put_cached_object_diff_with_gen(&sha, "s1", 2, body).unwrap();
+    assert_eq!(c.get_cached_object_diff(&sha, "s1").unwrap(), body);
+    assert_eq!(c.get_cached_object_diff(&sha, "s2"), Err(ClientError::NotCachedOffline));
+
+    // Advancing clock past the renewed offline grant immediately blocks reads & writes again!
+    c.advance_clock_ms_for_test(3_600_001);
+    assert!(matches!(
+        c.get_cached_object_diff(&sha, "s1"),
+        Err(ClientError::OfflineGrantExpired { .. })
+    ));
+    assert!(matches!(
+        c.bubbles("s1"),
+        Err(ClientError::OfflineGrantExpired { .. })
+    ));
+    c.advance_clock_ms_for_test(-3_600_001);
+
+    // Unsubscribed session draft is also wiped on full device revocation.
+    c.save_draft("unsub-s", Some("secret unsub draft")).unwrap();
+    let res = c.apply_revocation_wipe_detailed(None).unwrap();
+    assert!(res.wiped && res.wal_scrubbed);
+    // P0-3: Bound replica rejects BOTH reads & writes with DeviceRevoked after full wipe!
+    assert!(matches!(c.draft("unsub-s"), Err(ClientError::DeviceRevoked(_))));
+    assert!(matches!(
+        c.save_draft_if("unsub-s", Some("post-revoke write"), Some(0), None),
+        Err(ClientError::DeviceRevoked(_))
+    ));
+    assert_eq!(c.residue_all().unwrap(), 0);
+    assert_eq!(
+        c.check_offline_grant(1).unwrap(),
+        wovra_client::OfflineGrantStatus::Revoked
+    );
+    c.close();
+
+    // Opening the same DB with a different home_id or device_id is refused.
+    let wrong_home = wovra_client::ClientReplicaBinding {
+        home_id: "home-fp-b".into(),
+        ..binding.clone()
+    };
+    assert!(matches!(
+        WovraClient::open_bound(&path, wrong_home, false),
+        Err(ClientError::OwnershipMismatch(_))
+    ));
+    let wrong_dev = wovra_client::ClientReplicaBinding {
+        device_id: "iphone-2".into(),
+        ..binding
+    };
+    assert!(matches!(
+        WovraClient::open_bound(&path, wrong_dev, false),
+        Err(ClientError::OwnershipMismatch(_))
+    ));
+}
+
+#[test]
+fn bound_replica_rejects_old_handle_writes_after_session_or_device_revoke_with_zero_residue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bound-p03.db");
+    let binding = wovra_client::ClientReplicaBinding {
+        account_id: "acct-p03".into(),
+        workspace_id: "w1".into(),
+        home_id: "home-fp-p03".into(),
+        device_id: "iphone-p03".into(),
+    };
+    let c = WovraClient::open_bound(&path, binding.clone(), false).unwrap();
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+        + 3_600_000;
+    c.save_offline_grant(future_ms, 1).unwrap();
+    let d1 = c.save_draft_if("s1", Some("draft s1"), Some(0), None).unwrap();
+    assert!(d1.applied);
+    let d2 = c.save_draft_if("s2", Some("draft s2"), Some(0), None).unwrap();
+    assert!(d2.applied);
+
+    // 1. Single-session revoke of "s1": old handle CAS draft write, send, page, bubbles, draft
+    //    on "s1" MUST all be rejected in-transaction with SessionLocked("s1"), while "s2" stays intact!
+    let wipe_s1 = c.apply_revocation_wipe_detailed(Some("s1")).unwrap();
+    assert!(wipe_s1.wiped && wipe_s1.wal_scrubbed);
+    assert!(matches!(
+        c.save_draft_if("s1", Some("zombie draft s1"), Some(d1.draft.version), None),
+        Err(ClientError::SessionLocked(ref s)) if s == "s1"
+    ));
+    assert!(matches!(
+        c.save_draft("s1", Some("zombie draft s1 direct")),
+        Err(ClientError::SessionLocked(ref s)) if s == "s1"
+    ));
+    assert!(matches!(
+        c.send(SendRequest {
+            command_id: "cmd-locked-s1".into(),
+            session: "s1".into(),
+            task: "task-locked-s1".into(),
+            text: "should be rejected".into(),
+            budget_units: 1,
+            pinned_runner: String::new(),
+            retry_safe: true,
+            expected_draft_version: None,
+            supersede_command_id: None,
+        }),
+        Err(ClientError::SessionLocked(ref s)) if s == "s1"
+    ));
+    assert!(matches!(c.page("s1", None, 20), Err(ClientError::SessionLocked(ref s)) if s == "s1"));
+    assert!(matches!(c.bubbles("s1"), Err(ClientError::SessionLocked(ref s)) if s == "s1"));
+    assert!(matches!(c.draft("s1"), Err(ClientError::SessionLocked(ref s)) if s == "s1"));
+    // "s2" remains completely readable and writable!
+    assert_eq!(c.draft("s2").unwrap().as_deref(), Some("draft s2"));
+
+    // 2. Full device revocation: device_revoked=1 persists even though offline_grant is cleared,
+    //    so EVERY write and read on the old handle is rejected with DeviceRevoked!
+    let wipe_all = c.apply_revocation_wipe_detailed(None).unwrap();
+    assert!(wipe_all.wiped && wipe_all.wal_scrubbed);
+    assert!(c.is_device_revoked().unwrap());
+    assert!(matches!(
+        c.save_draft_if("s2", Some("zombie draft s2"), Some(d2.draft.version), None),
+        Err(ClientError::DeviceRevoked(_))
+    ));
+    assert!(matches!(c.save_draft("s2", Some("zombie")), Err(ClientError::DeviceRevoked(_))));
+    assert!(matches!(
+        c.send(SendRequest {
+            command_id: "cmd-revoked".into(),
+            session: "s2".into(),
+            task: "task-revoked".into(),
+            text: "must fail".into(),
+            budget_units: 1,
+            pinned_runner: String::new(),
+            retry_safe: true,
+            expected_draft_version: None,
+            supersede_command_id: None,
+        }),
+        Err(ClientError::DeviceRevoked(_))
+    ));
+    assert!(matches!(c.page("s2", None, 20), Err(ClientError::DeviceRevoked(_))));
+    assert!(matches!(c.bubbles("s2"), Err(ClientError::DeviceRevoked(_))));
+    assert!(matches!(c.draft("s2"), Err(ClientError::DeviceRevoked(_))));
+    assert_eq!(c.residue_all().unwrap(), 0);
+    c.close();
+
+    // 3. Reopen from disk: device_revoked persists and zero residue remains on disk!
+    let reopened = WovraClient::open_bound(&path, binding, false).unwrap();
+    assert!(reopened.is_device_revoked().unwrap());
+    assert_eq!(reopened.residue_all().unwrap(), 0);
+    assert!(matches!(
+        reopened.save_draft("s2", Some("after reopen")),
+        Err(ClientError::DeviceRevoked(_))
+    ));
+    reopened.close();
+}
+
+#[test]
+fn r6_p01_sidecar_capacity_overflow_185_sessions_returns_reverify_required_never_device_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r6-p01-overflow.db");
+    let binding = wovra_client::ClientReplicaBinding {
+        account_id: "acct-r6-ovf".into(),
+        workspace_id: "w1".into(),
+        home_id: "home-r6-ovf".into(),
+        device_id: "iphone-r6-ovf".into(),
+    };
+    let c = WovraClient::open_bound(&path, binding.clone(), false).unwrap();
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+        + 3_600_000;
+    c.save_offline_grant(future_ms, 1).unwrap();
+    c.save_draft("main", Some("keep main draft")).unwrap();
+    c.send(SendRequest {
+        command_id: "cmd-main-legal-intent".into(),
+        session: "main".into(),
+        task: "task-main-legal-intent".into(),
+        text: "legal main intent survives other-session overflow".into(),
+        budget_units: 1,
+        pinned_runner: String::new(),
+        retry_safe: true,
+        expected_draft_version: Some(0), // keep "keep main draft" alongside legal intent!
+        supersede_command_id: None,
+    })
+    .unwrap();
+
+    // Create 185 sessions with 36-byte UUID-length names (> 8 KiB if all serialized into the slot!).
+    let sessions_185: Vec<String> = (0..185)
+        .map(|i| format!("sess-00000000-0000-0000-0000-{i:07}"))
+        .collect();
+    for s in &sessions_185 {
+        assert_eq!(s.len(), 36);
+        c.save_draft(s, Some("secret draft")).unwrap();
+    }
+
+    // Revoke all 185 sessions while DiskFull prevents SQLite wipe: compact sidecar overflows cleanly
+    // into `pending_wipe_overflow = true` + `require_online_reverify = true`, NEVER `DeviceRevoked`!
+    let empty_revoked_gens = std::collections::BTreeMap::new();
+    c.simulate_disk_full_for_test(true);
+    let outcome = c
+        .apply_directory_policy_tx(
+            2,
+            false,
+            &["main".to_owned()],
+            &sessions_185,
+            &empty_revoked_gens,
+        )
+        .unwrap();
+    assert_eq!(outcome.accepted_revokes.len(), 185);
+    assert!(matches!(outcome.first_error, Some(ClientError::DiskFull(_))));
+    assert!(c.is_reverify_required());
+    assert!(
+        !c.is_device_revoked().unwrap(),
+        "sidecar capacity overflow MUST NEVER escalate to DeviceRevoked"
+    );
+    assert!(matches!(
+        c.draft("main"),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+    assert!(matches!(
+        c.page("main", None, 20),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+    assert!(matches!(
+        c.save_draft("main", Some("blocked until reverify")),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+    assert!(matches!(
+        c.outgoing_default(Some("main"), &[]),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+
+    // Simulate abrupt crash & cold-start offline reopen: MUST still enforce ReverifyRequired,
+    // NOT DeviceRevoked, and preserve the DB/offline grant!
+    drop(c);
+    let reopened = WovraClient::open_bound(&path, binding, false).unwrap();
+    assert!(reopened.is_reverify_required());
+    assert!(
+        !reopened.is_device_revoked().unwrap(),
+        "cold-start after overflow MUST NOT report DeviceRevoked"
+    );
+    assert!(matches!(
+        reopened.draft("main"),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+    assert!(matches!(
+        reopened.page("main", None, 20),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+
+    // Online reconciliation with Home's authoritative `session_revoked_gens` (main was NEVER revoked!):
+    // wipes all 185 revoked sessions, clears ReverifyRequired, AND preserves `main`'s draft +
+    // legal pending outbox intent VERBATIM (R7 P0-1)!
+    let mut auth_revoked_gens = std::collections::BTreeMap::new();
+    for s in &sessions_185 {
+        auth_revoked_gens.insert(s.clone(), 2);
+    }
+    let recovered = reopened
+        .apply_directory_policy_tx(
+            2,
+            false,
+            &["main".to_owned()],
+            &sessions_185,
+            &auth_revoked_gens,
+        )
+        .unwrap();
+    assert!(recovered.first_error.is_none());
+    assert!(!reopened.is_reverify_required());
+    assert!(!reopened.is_device_revoked().unwrap());
+    assert_eq!(
+        reopened.draft("main").unwrap().as_deref(),
+        Some("keep main draft"),
+        "R7 P0-1: untouched authorized session `main` draft MUST be preserved verbatim after other-session overflow!"
+    );
+    assert!(
+        reopened
+            .bubbles("main")
+            .unwrap()
+            .iter()
+            .any(|b| b.command_id == "cmd-main-legal-intent"),
+        "R7 P0-1: untouched authorized session `main` legal outbox intent MUST be preserved!"
+    );
+    // Every one of the 185 revoked sessions is durably locked!
+    for s in [&sessions_185[0], &sessions_185[184]] {
+        assert!(matches!(
+            reopened.page(s, None, 20),
+            Err(ClientError::SessionLocked(ref name)) if name == s
+        ));
+    }
+    reopened.close();
+}
+
+#[test]
+fn r6_p01_sidecar_and_sqlite_simultaneous_write_failure_enforces_reverify_required_on_cold_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r6-p01-dual-fail.db");
+    let binding = wovra_client::ClientReplicaBinding {
+        account_id: "acct-r6-df".into(),
+        workspace_id: "w1".into(),
+        home_id: "home-r6-df".into(),
+        device_id: "iphone-r6-df".into(),
+    };
+    let c = WovraClient::open_bound(&path, binding.clone(), false).unwrap();
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+        + 3_600_000;
+    c.save_offline_grant(future_ms, 1).unwrap();
+    c.save_draft("sess-a", Some("sensitive draft")).unwrap();
+
+    // Simultaneously fail BOTH the main 8 KiB sidecar slot write AND SQLite write!
+    c.simulate_slot_write_failure_for_test(true);
+    c.simulate_disk_full_for_test(true);
+    let err = c
+        .apply_session_policy_tx("sess-a", 2, wovra_client::SessionPolicyAction::Revoke)
+        .unwrap_err();
+    assert!(matches!(err, ClientError::DiskFull(_)));
+    assert!(c.is_reverify_required());
+    assert!(
+        !c.is_device_revoked().unwrap(),
+        "simultaneous sidecar + SQLite failure MUST NOT emit DeviceRevoked"
+    );
+    assert!(matches!(
+        c.draft("sess-a"),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+    assert!(matches!(
+        c.page("sess-a", None, 20),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+    assert!(matches!(
+        c.save_draft("sess-a", Some("blocked")),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+
+    // Crash and cold-start offline: MUST STILL require online re-verification (never DeviceRevoked)!
+    drop(c);
+    let reopened = WovraClient::open_bound(&path, binding, false).unwrap();
+    assert!(
+        reopened.is_reverify_required(),
+        "cold-start after simultaneous sidecar + SQLite failure must keep ReverifyRequired"
+    );
+    assert!(!reopened.is_device_revoked().unwrap());
+    assert!(matches!(
+        reopened.draft("sess-a"),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+    assert!(matches!(
+        reopened.page("sess-a", None, 20),
+        Err(ClientError::ReverifyRequired(_))
+    ));
+
+    // Online reconciliation cleanly finishes revoking sess-a and clears ReverifyRequired!
+    let mut auth_rev = std::collections::BTreeMap::new();
+    auth_rev.insert("sess-a".to_owned(), 2);
+    let rec = reopened
+        .apply_directory_policy_tx(
+            2,
+            false,
+            &["main".to_owned()],
+            &["sess-a".to_owned()],
+            &auth_rev,
+        )
+        .unwrap();
+    assert!(rec.first_error.is_none());
+    assert!(!reopened.is_reverify_required());
+    assert!(!reopened.is_device_revoked().unwrap());
+    assert!(matches!(
+        reopened.page("sess-a", None, 20),
+        Err(ClientError::SessionLocked(ref s)) if s == "sess-a"
+    ));
+    reopened.save_draft("main", Some("main still works")).unwrap();
+    assert_eq!(reopened.draft("main").unwrap().as_deref(), Some("main still works"));
+    reopened.close();
+}
+
+#[test]
+fn r6_p03_deterministic_bidirectional_single_tx_interleaving_prevents_stale_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r6-p03-interleave.db");
+    let binding = wovra_client::ClientReplicaBinding {
+        account_id: "acct-r6-p03".into(),
+        workspace_id: "w1".into(),
+        home_id: "home-r6-p03".into(),
+        device_id: "iphone-r6-p03".into(),
+    };
+    let c = std::sync::Arc::new(WovraClient::open_bound(&path, binding, false).unwrap());
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+        + 3_600_000;
+    c.save_offline_grant(future_ms, 1).unwrap();
+    c.save_draft("sess-x", Some("gen1 draft")).unwrap();
+
+    // --- Direction 1: Gen-2 Authorize paused -> Gen-3 Revoke commits -> Gen-2 Authorize resumes ---
+    let b_ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b_resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let c1 = std::sync::Arc::clone(&c);
+    let r1 = std::sync::Arc::clone(&b_ready);
+    let res1 = std::sync::Arc::clone(&b_resume);
+    let stale_auth_handle = std::thread::spawn(move || {
+        // Paused after preparing gen-2 Authorize, before entering WriteQueue SQLite tx:
+        r1.wait();
+        res1.wait();
+        c1.apply_session_policy_tx("sess-x", 2, wovra_client::SessionPolicyAction::Authorize)
+            .unwrap()
+    });
+    b_ready.wait();
+    // Gen-3 Revoke runs and commits inside WriteQueue SQLite tx while Gen-2 Authorize is paused!
+    assert_eq!(
+        c.apply_session_policy_tx("sess-x", 3, wovra_client::SessionPolicyAction::Revoke)
+            .unwrap(),
+        wovra_client::SessionPolicyOutcome::Revoked
+    );
+    b_resume.wait();
+    let stale_auth_outcome = stale_auth_handle.join().unwrap();
+    assert_eq!(
+        stale_auth_outcome,
+        wovra_client::SessionPolicyOutcome::StaleIgnored,
+        "stale gen-2 Authorize MUST be rejected inside SQLite tx after gen-3 Revoke"
+    );
+    assert!(matches!(
+        c.page("sess-x", None, 20),
+        Err(ClientError::SessionLocked(ref s)) if s == "sess-x"
+    ));
+    let st3 = c.session_policy_state("sess-x").unwrap().unwrap();
+    assert_eq!((st3.applied_gen, st3.completed_gen, st3.locked), (3, 3, true));
+
+    // --- Direction 2: Gen-3 Revoke paused -> Gen-4 Authorize commits + new draft/intent -> Gen-3 Revoke resumes ---
+    let b2_ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b2_resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let c2 = std::sync::Arc::clone(&c);
+    let r2 = std::sync::Arc::clone(&b2_ready);
+    let res2 = std::sync::Arc::clone(&b2_resume);
+    let stale_rev_handle = std::thread::spawn(move || {
+        r2.wait();
+        res2.wait();
+        c2.apply_session_policy_tx("sess-x", 3, wovra_client::SessionPolicyAction::Revoke)
+            .unwrap()
+    });
+    b2_ready.wait();
+    assert_eq!(
+        c.apply_session_policy_tx("sess-x", 4, wovra_client::SessionPolicyAction::Authorize)
+            .unwrap(),
+        wovra_client::SessionPolicyOutcome::Authorized {
+            was_locked: true,
+            wiped_stale_before_unlock: false,
+        }
+    );
+    c.save_draft("sess-x", Some("gen4 fresh draft")).unwrap();
+    c.send(SendRequest {
+        command_id: "cmd-gen4-fresh".into(),
+        session: "sess-x".into(),
+        task: "task-gen4-fresh".into(),
+        text: "gen4 fresh intent".into(),
+        budget_units: 1,
+        pinned_runner: String::new(),
+        retry_safe: true,
+        expected_draft_version: Some(0), // keep draft intact too
+        supersede_command_id: None,
+    })
+    .unwrap();
+    b2_resume.wait();
+    let stale_rev_outcome = stale_rev_handle.join().unwrap();
+    assert_eq!(
+        stale_rev_outcome,
+        wovra_client::SessionPolicyOutcome::StaleIgnored,
+        "stale gen-3 Revoke MUST be rejected inside SQLite tx after gen-4 Authorize"
+    );
+    assert!(!c.page("sess-x", None, 20).unwrap().locked);
+    assert_eq!(c.draft("sess-x").unwrap().as_deref(), Some("gen4 fresh draft"));
+    assert!(c
+        .bubbles("sess-x")
+        .unwrap()
+        .iter()
+        .any(|b| b.command_id == "cmd-gen4-fresh"));
+    let st4 = c.session_policy_state("sess-x").unwrap().unwrap();
+    assert_eq!((st4.applied_gen, st4.completed_gen, st4.locked), (4, 4, false));
 }

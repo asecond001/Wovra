@@ -78,6 +78,9 @@ impl ReplicaTx for MemReplica {
     fn draft(&self, session: &str) -> Result<Option<String>, Infallible> {
         Ok(self.drafts.get(session).cloned())
     }
+    fn draft_sessions(&self) -> Result<Vec<String>, Infallible> {
+        Ok(self.drafts.keys().cloned().collect())
+    }
     fn set_draft(&mut self, session: &str, text: Option<&str>) -> Result<(), Infallible> {
         let old = match text {
             Some(t) => self.drafts.insert(session.to_owned(), t.to_owned()),

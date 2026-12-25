@@ -98,6 +98,8 @@ pub trait ReplicaTx {
     fn clear_projection(&mut self, feed: &str) -> Result<(), Self::Error>;
 
     fn draft(&self, session: &str) -> Result<Option<String>, Self::Error>;
+    /// All sessions that currently hold a stored draft, including unsubscribed sessions.
+    fn draft_sessions(&self) -> Result<Vec<String>, Self::Error>;
     /// Stores or clears the draft. Every save, and clearing one that exists, raises
     /// [`ReplicaTx::draft_version`].
     fn set_draft(&mut self, session: &str, text: Option<&str>) -> Result<(), Self::Error>;
@@ -419,6 +421,10 @@ pub fn unlock_feed<T: ReplicaTx>(tx: &mut T, feed: &str) -> Result<(), T::Error>
 pub fn revoke_all<T: ReplicaTx>(tx: &mut T) -> Result<(), T::Error> {
     for (feed, _) in tx.positions()? {
         revoke_feed(tx, &feed)?;
+    }
+    // Also wipe drafts belonging to unsubscribed sessions that had no row in `feed`.
+    for session in tx.draft_sessions()? {
+        tx.set_draft(&session, None)?;
     }
     for i in tx.intents(&IntentState::ALL)? {
         tx.delete_intent(&i.command_id)?;

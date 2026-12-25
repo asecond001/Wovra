@@ -17,6 +17,7 @@ import type {
   ThemeConfig,
 } from "../shared/types";
 import { DeclarativePluginPane } from "./DeclarativePluginPane";
+import { DevicesPairingPanel } from "./DevicesPairingPanel";
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
 import {
@@ -110,13 +111,14 @@ export function App() {
 
   const connected = overview !== null;
   const anyActive = overview?.graphs.some(isActive) ?? false;
+  const refreshTail = timeline.refreshTail;
   useEffect(() => {
     if (!connected) return;
     let stopped = false;
     let timer = 0;
     const tick = async () => {
       try {
-        await pollOverview();
+        await Promise.all([pollOverview(), refreshTail()]);
         if (!stopped) setConnectionError(null);
       } catch (err) {
         if (!stopped) setConnectionError(errorText(err));
@@ -128,7 +130,7 @@ export function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [connected, anyActive, pollOverview]);
+  }, [connected, anyActive, pollOverview, refreshTail]);
 
   // ------------------------------------------------------------ first connection
 
@@ -243,7 +245,7 @@ export function App() {
       draft.flush().catch((err: unknown) => setStatus(`草稿保存失败: ${errorText(err)}`));
       setFollowUpTask((cur) => (cur === followUp ? null : cur));
       scrollMemory.current = null;
-      await timeline.refreshAux();
+      await timeline.refreshTail();
       setStatus(
         `${followUp ? "追问" : "待发气泡"}已落盘 (${(performance.now() - t0).toFixed(2)} ms)`
       );
@@ -808,6 +810,8 @@ function BuddiesPanel({
   pendingProposals: number;
   onStatus: (text: string) => void;
 }) {
+  const [leftTab, setLeftTab] = useState<"buddies" | "devices">("buddies");
+  const [m2PendingCount, setM2PendingCount] = useState(0);
   const { codex } = overview;
   const scrub = async () => {
     try {
@@ -820,54 +824,84 @@ function BuddiesPanel({
   };
 
   return (
-    <div className="scroll-pane">
-      <div className="pane-title">伙伴与角色</div>
-      {overview.buddies.map((b) => {
-        const persona = overview.personas.find((p) => p.id === b.persona_id);
-        return (
-          <button
-            key={b.id}
-            className={`buddy-item ${buddyId === b.id ? "selected" : ""}`}
-            aria-pressed={buddyId === b.id}
-            onClick={() => onSelect(b.id)}
-          >
-            <span className="buddy-name">
-              <span className="dot" style={{ background: b.accent_hex }} />
-              {b.name}
-            </span>
-            <span className="meta">
-              {persona ? `${persona.name} v${persona.version} · ${persona.model_preference}` : b.title}
-            </span>
-          </button>
-        );
-      })}
-
-      <div className="pane-title">引擎适配器</div>
-      <div className="sub-card">
-        <div className="kv-row">
-          <span>引擎</span>
-          <strong>{codex.engine}</strong>
-        </div>
-        <div className="kv-row">
-          <span>沙箱模式</span>
-          <span className="meta">{codex.sandbox_mode}</span>
-        </div>
-        <div className="kv-row">
-          <span>状态</span>
-          <span className="meta">{codex.available ? (codex.version ?? "已就绪") : "未找到"}</span>
-        </div>
+    <div className="left-sidebar">
+      <div className="tabbar" role="tablist" aria-label="左侧栏切换">
+        <button
+          role="tab"
+          aria-selected={leftTab === "buddies"}
+          data-left-tab="buddies"
+          className={leftTab === "buddies" ? "active" : ""}
+          onClick={() => setLeftTab("buddies")}
+        >
+          伙伴
+        </button>
+        <button
+          role="tab"
+          aria-selected={leftTab === "devices"}
+          data-left-tab="devices"
+          className={leftTab === "devices" ? "active" : ""}
+          onClick={() => setLeftTab("devices")}
+        >
+          {m2PendingCount > 0 ? `设备与审批 (${m2PendingCount})` : "设备与审批"}
+        </button>
       </div>
+      {leftTab === "devices" ? (
+        <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />
+      ) : (
+        <div className="scroll-pane">
+          <div className="pane-title">伙伴与角色</div>
+          {overview.buddies.map((b) => {
+            const persona = overview.personas.find((p) => p.id === b.persona_id);
+            return (
+              <button
+                key={b.id}
+                className={`buddy-item ${buddyId === b.id ? "selected" : ""}`}
+                aria-pressed={buddyId === b.id}
+                onClick={() => onSelect(b.id)}
+              >
+                <span className="buddy-name">
+                  <span className="dot" style={{ background: b.accent_hex }} />
+                  {b.name}
+                </span>
+                <span className="meta">
+                  {persona
+                    ? `${persona.name} v${persona.version} · ${persona.model_preference}`
+                    : b.title}
+                </span>
+              </button>
+            );
+          })}
 
-      <div className="pane-title">副本与扩展</div>
-      <div className="sub-card">
-        <div className="meta">
-          本地块: {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} (缺页{" "}
-          {timeline.stats?.gapCount ?? 0})
+          <div className="pane-title">引擎适配器</div>
+          <div className="sub-card">
+            <div className="kv-row">
+              <span>引擎</span>
+              <strong>{codex.engine}</strong>
+            </div>
+            <div className="kv-row">
+              <span>沙箱模式</span>
+              <span className="meta">{codex.sandbox_mode}</span>
+            </div>
+            <div className="kv-row">
+              <span>状态</span>
+              <span className="meta">
+                {codex.available ? (codex.version ?? "已就绪") : "未找到"}
+              </span>
+            </div>
+          </div>
+
+          <div className="pane-title">副本与扩展</div>
+          <div className="sub-card">
+            <div className="meta">
+              本地块: {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} (缺页{" "}
+              {timeline.stats?.gapCount ?? 0})
+            </div>
+            <div className="meta">待审记忆提案: {pendingProposals}</div>
+            <div className="meta">声明式扩展: {overview.plugins.length}</div>
+            <button onClick={() => void scrub()}>清理副本 WAL</button>
+          </div>
         </div>
-        <div className="meta">待审记忆提案: {pendingProposals}</div>
-        <div className="meta">声明式扩展: {overview.plugins.length}</div>
-        <button onClick={() => void scrub()}>清理副本 WAL</button>
-      </div>
+      )}
     </div>
   );
 }

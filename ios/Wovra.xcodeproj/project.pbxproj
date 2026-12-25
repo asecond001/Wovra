@@ -20,6 +20,16 @@
 		AA0000000000000000000212 /* wovra-sample-100k.db in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000112 /* wovra-sample-100k.db */; };
 		AA0000000000000000000213 /* WovraFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000113 /* WovraFFI.xcframework */; };
 		AA0000000000000000000214 /* WovraTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000114 /* WovraTests.swift */; };
+		AA0000000000000000000215 /* SyncModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000115 /* SyncModels.swift */; };
+		AA0000000000000000000216 /* KeychainIdentityStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000116 /* KeychainIdentityStore.swift */; };
+		AA0000000000000000000217 /* LiveFfiSyncTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000117 /* LiveFfiSyncTransport.swift */; };
+		AA0000000000000000000218 /* SyncCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000118 /* SyncCoordinator.swift */; };
+		AA0000000000000000000219 /* RevokedLockoutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000119 /* RevokedLockoutView.swift */; };
+		AA000000000000000000021A /* PairingViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011A /* PairingViewController.swift */; };
+		AA000000000000000000021B /* DiffViewerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011B /* DiffViewerViewController.swift */; };
+		AA000000000000000000021C /* ApprovalSheetViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011C /* ApprovalSheetViewController.swift */; };
+		AA000000000000000000021D /* MockSyncTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011D /* MockSyncTransport.swift */; };
+		AA000000000000000000021E /* WovraM2Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011E /* WovraM2Tests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -49,6 +59,16 @@
 		AA0000000000000000000112 /* wovra-sample-100k.db */ = {isa = PBXFileReference; lastKnownFileType = file; path = "wovra-sample-100k.db"; sourceTree = "<group>"; };
 		AA0000000000000000000113 /* WovraFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = WovraFFI.xcframework; sourceTree = "<group>"; };
 		AA0000000000000000000114 /* WovraTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraTests.swift; sourceTree = "<group>"; };
+		AA0000000000000000000115 /* SyncModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncModels.swift; sourceTree = "<group>"; };
+		AA0000000000000000000116 /* KeychainIdentityStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainIdentityStore.swift; sourceTree = "<group>"; };
+		AA0000000000000000000117 /* LiveFfiSyncTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveFfiSyncTransport.swift; sourceTree = "<group>"; };
+		AA0000000000000000000118 /* SyncCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCoordinator.swift; sourceTree = "<group>"; };
+		AA0000000000000000000119 /* RevokedLockoutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RevokedLockoutView.swift; sourceTree = "<group>"; };
+		AA000000000000000000011A /* PairingViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingViewController.swift; sourceTree = "<group>"; };
+		AA000000000000000000011B /* DiffViewerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffViewerViewController.swift; sourceTree = "<group>"; };
+		AA000000000000000000011C /* ApprovalSheetViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalSheetViewController.swift; sourceTree = "<group>"; };
+		AA000000000000000000011D /* MockSyncTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockSyncTransport.swift; sourceTree = "<group>"; };
+		AA000000000000000000011E /* WovraM2Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraM2Tests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -109,6 +129,14 @@
 				AA0000000000000000000105 /* TimelineCells.swift */,
 				AA0000000000000000000106 /* MetricsPanelView.swift */,
 				AA0000000000000000000107 /* TimelineViewController.swift */,
+				AA0000000000000000000115 /* SyncModels.swift */,
+				AA0000000000000000000116 /* KeychainIdentityStore.swift */,
+				AA0000000000000000000117 /* LiveFfiSyncTransport.swift */,
+				AA0000000000000000000118 /* SyncCoordinator.swift */,
+				AA0000000000000000000119 /* RevokedLockoutView.swift */,
+				AA000000000000000000011A /* PairingViewController.swift */,
+				AA000000000000000000011B /* DiffViewerViewController.swift */,
+				AA000000000000000000011C /* ApprovalSheetViewController.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -144,6 +172,8 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000114 /* WovraTests.swift */,
+				AA000000000000000000011D /* MockSyncTransport.swift */,
+				AA000000000000000000011E /* WovraM2Tests.swift */,
 			);
 			path = WovraTests;
 			sourceTree = "<group>";
@@ -257,6 +287,14 @@
 				AA0000000000000000000206 /* MetricsPanelView.swift in Sources */,
 				AA0000000000000000000207 /* TimelineViewController.swift in Sources */,
 				AA0000000000000000000208 /* wovra_ffi.swift in Sources */,
+				AA0000000000000000000215 /* SyncModels.swift in Sources */,
+				AA0000000000000000000216 /* KeychainIdentityStore.swift in Sources */,
+				AA0000000000000000000217 /* LiveFfiSyncTransport.swift in Sources */,
+				AA0000000000000000000218 /* SyncCoordinator.swift in Sources */,
+				AA0000000000000000000219 /* RevokedLockoutView.swift in Sources */,
+				AA000000000000000000021A /* PairingViewController.swift in Sources */,
+				AA000000000000000000021B /* DiffViewerViewController.swift in Sources */,
+				AA000000000000000000021C /* ApprovalSheetViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -265,6 +303,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000000000000000000214 /* WovraTests.swift in Sources */,
+				AA000000000000000000021D /* MockSyncTransport.swift in Sources */,
+				AA000000000000000000021E /* WovraM2Tests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

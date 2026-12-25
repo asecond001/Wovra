@@ -7,6 +7,17 @@ import type {
   GraphSummary,
   IntegrationDetail,
   M1Overview,
+  M2DecideApprovalResult,
+  M2Device,
+  M2DeviceRole,
+  M2HomeStatus,
+  M2PairingApproveResult,
+  M2PairingInvite,
+  M2PendingApproval,
+  M2PendingPairing,
+  M2RevokeDeviceResult,
+  M2SessionAccess,
+  M2SetSessionsResult,
   MemoryDeleteResult,
   MemoryEntry,
   MemoryPage,
@@ -330,5 +341,177 @@ export function textChunk(
     total_bytes: total,
     // A chunk that makes no progress must end the paging loop.
     eof: l.eof === true || next >= total || next <= req.offset,
+  };
+}
+
+// ------------------------------------------------------------------ M2 decoders
+
+const ALLOWED_M2_ROLES: readonly M2DeviceRole[] = [
+  "read",
+  "submit",
+  "approve",
+  "execute",
+  "manage",
+];
+
+function m2RoleList(v: unknown): M2DeviceRole[] {
+  return strings(v)
+    .map((r) => r.toLowerCase())
+    .filter((r): r is M2DeviceRole => ALLOWED_M2_ROLES.includes(r as M2DeviceRole));
+}
+
+function decodeSessionAccess(raw: Obj): M2SessionAccess {
+  if (typeof raw.session_access === "object" && raw.session_access !== null) {
+    const sa = obj(raw.session_access);
+    if (sa.mode === "all") return { mode: "all" };
+    return {
+      mode: "only",
+      sessions: strings(sa.sessions).filter((s) => s !== "*"),
+    };
+  }
+  if (raw.all_sessions === true) return { mode: "all" };
+  // Never promote an empty `allowed_sessions` array to `{ mode: "all" }`.
+  return {
+    mode: "only",
+    sessions: strings(raw.allowed_sessions).filter((s) => s !== "*"),
+  };
+}
+
+function m2Device(raw: Obj): M2Device {
+  const device_id = required(raw.device_id ?? raw.id, "device_id");
+  const session_access = decodeSessionAccess(raw);
+  const connected = raw.connected === true;
+  const is_local_operator = raw.is_local_operator === true || device_id === "home-local";
+  return {
+    device_id,
+    name: str(raw.name ?? raw.device_name) || device_id,
+    roles: m2RoleList(raw.roles),
+    session_access,
+    allowed_sessions: session_access.mode === "all" ? ["*"] : session_access.sessions,
+    cert_fp: strOrNull(raw.cert_fp ?? raw.fingerprint),
+    connected,
+    is_local_operator,
+    revoked: raw.revoked === true,
+    paired_at_ms: numOrNull(raw.paired_at_ms),
+    last_seen_ms: numOrNull(raw.last_seen_ms),
+  };
+}
+
+function m2PendingPairing(raw: Obj): M2PendingPairing {
+  return {
+    pairing_id: required(raw.pairing_id ?? raw.id, "pairing_id"),
+    device_name: str(raw.device_name ?? raw.name) || "未命名设备",
+    short_code: required(raw.short_code, "short_code"),
+    requested_roles: m2RoleList(raw.requested_roles ?? raw.roles),
+    device_cert_fp: strOrNull(raw.device_cert_fp ?? raw.cert_fp),
+    expires_at_ms: numOrNull(raw.expires_at_ms),
+    created_at_ms: numOrNull(raw.created_at_ms),
+  };
+}
+
+export function m2PendingApproval(v: unknown): M2PendingApproval {
+  const raw = obj(v);
+  return {
+    approval_id: required(raw.approval_id ?? raw.id, "approval_id"),
+    task_id: str(raw.task_id),
+    action_id: required(raw.action_id, "action_id"),
+    title: str(raw.title) || str(raw.action_id),
+    summary: str(raw.summary),
+    diff_preview: str(raw.diff_preview),
+    params_digest_hex: str(raw.params_digest_hex),
+    policy_generation: num(raw.policy_generation),
+    expires_at_ms: numOrNull(raw.expires_at_ms),
+    status: snake(raw.status) || "pending",
+    decided_by: strOrNull(raw.decided_by),
+  };
+}
+
+export function m2HomeStatus(v: unknown): M2HomeStatus {
+  const o = obj(v);
+  const allApprovals = new Map<string, M2PendingApproval>();
+  for (const raw of [...list(o.pending_approvals), ...list(o.decided_approvals), ...list(o.approvals)]) {
+    const item = m2PendingApproval(raw);
+    allApprovals.set(item.approval_id, item);
+  }
+  const pending_approvals: M2PendingApproval[] = [];
+  const decided_approvals: M2PendingApproval[] = [];
+  for (const item of allApprovals.values()) {
+    if (item.status === "pending") pending_approvals.push(item);
+    else decided_approvals.push(item);
+  }
+  return {
+    running: o.running === true,
+    workspace: str(o.workspace),
+    home_id: str(o.home_id),
+    home_epoch: num(o.home_epoch),
+    policy_generation: num(o.policy_generation),
+    pairing_addr: strOrNull(o.pairing_addr),
+    sync_addr: strOrNull(o.sync_addr),
+    home_cert_fp: strOrNull(o.home_cert_fp),
+    devices: list(o.devices).map(m2Device),
+    pending_pairings: list(o.pending_pairings).map(m2PendingPairing),
+    pending_approvals,
+    decided_approvals,
+  };
+}
+
+export function m2PairingInvite(v: unknown): M2PairingInvite {
+  const o = obj(v);
+  const rawPayload = o.qr_payload;
+  const qr_payload =
+    typeof rawPayload === "string"
+      ? rawPayload
+      : rawPayload !== undefined && rawPayload !== null
+        ? JSON.stringify(rawPayload)
+        : "";
+  if (!qr_payload) throw new Error("ERR_CONTRACT: wovrad reply is missing qr_payload");
+  return {
+    invite_id: required(o.invite_id, "invite_id"),
+    qr_payload,
+    expires_at_ms: requiredCount(o.expires_at_ms, "expires_at_ms"),
+    home_cert_fp: strOrNull(o.home_cert_fp),
+    pairing_addr: strOrNull(o.pairing_addr),
+    sync_addr: strOrNull(o.sync_addr),
+  };
+}
+
+export function m2PairingApprove(v: unknown): M2PairingApproveResult {
+  const o = obj(v);
+  return {
+    pairing_id: str(o.pairing_id),
+    device_id: str(o.device_id),
+    roles: m2RoleList(o.roles),
+    session_access: decodeSessionAccess(o),
+    policy_generation: numOrNull(o.policy_generation),
+  };
+}
+
+export function m2DeviceRevoke(v: unknown): M2RevokeDeviceResult {
+  const o = obj(v);
+  return {
+    device_id: str(o.device_id),
+    revoked: o.revoked !== false,
+    policy_generation: numOrNull(o.policy_generation),
+  };
+}
+
+export function m2SetSessions(v: unknown): M2SetSessionsResult {
+  const o = obj(v);
+  return {
+    device_id: str(o.device_id),
+    session_access: decodeSessionAccess(o),
+    policy_generation: numOrNull(o.policy_generation),
+  };
+}
+
+export function m2DecideApproval(v: unknown): M2DecideApprovalResult {
+  const o = obj(v);
+  return {
+    approval_id: str(o.approval_id),
+    action_id: str(o.action_id),
+    verdict: snake(o.verdict),
+    status: snake(o.status) || snake(o.verdict),
+    policy_generation: numOrNull(o.policy_generation),
+    decided_by: strOrNull(o.decided_by),
   };
 }

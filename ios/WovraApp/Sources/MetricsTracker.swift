@@ -3,7 +3,7 @@ import os.signpost
 import Darwin
 import UIKit
 
-/// Captures process launch timing, `os_signpost` intervals and live telemetry
+/// Captures process launch timing, `os_signpost` intervals, and M0 + M2 live telemetry
 /// displayed in the collapsible on-device metrics panel (target: iPhone 18 Pro Max).
 final class MetricsTracker {
     static let shared = MetricsTracker()
@@ -47,6 +47,18 @@ final class MetricsTracker {
     private(set) var dbBytes: UInt64 = 0
     private(set) var walBytes: UInt64 = 0
     private(set) var shmBytes: UInt64 = 0
+
+    // M2 Sync telemetry
+    private(set) var syncStateLabel: String = "未配对"
+    private(set) var syncConnectMs: Double = 0
+    private(set) var syncCatchupMs: Double = 0
+    private(set) var lastEventLatencyMs: Double = 0
+    private(set) var lastSyncMs: UInt64 = 0
+    private(set) var pendingOutboxCount: UInt64 = 0
+    private(set) var reconnectCount: UInt64 = 0
+    private(set) var syncBytesRx: UInt64 = 0
+    private(set) var syncBytesTx: UInt64 = 0
+    private(set) var lastSyncError: String?
 
     private var didRecordFirstRow = false
     var onUpdate: (() -> Void)?
@@ -128,6 +140,44 @@ final class MetricsTracker {
 
     func updateFileProtection(_ summary: String) {
         fileProtectionSummary = summary
+        notify()
+    }
+
+    func recordSyncConnect(ms: Double) {
+        syncConnectMs = ms
+        notify()
+    }
+
+    func updateSyncStateLabel(_ label: String, lastError: String?) {
+        syncStateLabel = label
+        lastSyncError = lastError
+        notify()
+    }
+
+    func updatePendingOutboxCount(_ count: UInt64) {
+        pendingOutboxCount = count
+        notify()
+    }
+
+    func recordSyncMetrics(
+        status: SyncStatusSnapshot,
+        metrics: SyncMetricsSnapshot,
+        stateLabel: String,
+        observedReconnects: UInt64,
+        fallbackCatchupMs: Double
+    ) {
+        syncStateLabel = stateLabel
+        if metrics.connectMs > 0 {
+            syncConnectMs = metrics.connectMs
+        }
+        syncCatchupMs = metrics.catchupMs > 0 ? metrics.catchupMs : fallbackCatchupMs
+        lastEventLatencyMs = metrics.lastEventLatencyMs
+        lastSyncMs = status.lastSyncMs
+        pendingOutboxCount = status.pendingOutboxCount
+        reconnectCount = observedReconnects
+        syncBytesRx = metrics.bytesRx
+        syncBytesTx = metrics.bytesTx
+        lastSyncError = status.lastError
         notify()
     }
 
