@@ -768,6 +768,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wovra-client"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "wovra-core",
+ "wovra-protocol",
+ "wovra-sim",
+ "wovra-store",
+]
+
+[[package]]
 name = "wovra-core"
 version = "0.1.0"
 dependencies = [

@@ -1,4 +1,4 @@
-use crate::{Durability, Fault, Result, StoreError, open, serve::WindowSummary};
+use crate::{Durability, Fault, Result, StoreError, open, open_readonly, serve::WindowSummary};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::path::Path;
 use wovra_core::{
@@ -42,9 +42,29 @@ pub struct Page {
     pub gaps: Vec<(u64, u64)>,
 }
 
+/// Lightweight snapshot of a session's local projection state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionStats {
+    pub present_blocks: u64,
+    pub max_ord: u64,
+    pub gap_count: u64,
+    pub pending_intents: u64,
+    pub has_draft: bool,
+    pub locked: bool,
+    pub ready: bool,
+    pub generation: u64,
+    pub seq: u64,
+}
+
 impl ReplicaDb {
     pub fn open(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
         Ok(Self { conn: open(path.as_ref(), durability, SCHEMA)?, fault: None })
+    }
+
+    /// Opens an existing replica in read-only mode (`SQLITE_OPEN_READ_ONLY` +
+    /// `PRAGMA query_only = ON`) for concurrent UI pagination off the writer thread.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self { conn: open_readonly(path.as_ref())?, fault: None })
     }
 
     pub fn inject(&mut self, fault: Fault) {
@@ -156,6 +176,31 @@ impl ReplicaDb {
         crate::scrub(&self.conn)
     }
 
+    /// Summary statistics for a single session, computed on the read snapshot.
+    pub fn session_stats(&self, session: &str) -> Result<SessionStats> {
+        self.read(|t| {
+            let feed = Feed::session(session).to_string();
+            let pos = t.pos(&feed)?.unwrap_or_default();
+            let cov = t.coverage(session)?;
+            let present_blocks: i64 = t.tx.prepare_cached(
+                "SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1",
+            )?.query_row([session], |r| r.get(0))?;
+            let pending_intents = wovra_core::replica::pending_bubbles(t, session)?.len() as u64;
+            let has_draft = t.draft(session)?.is_some_and(|d| !d.is_empty());
+            Ok(SessionStats {
+                present_blocks: present_blocks as u64,
+                max_ord: cov.max_ord,
+                gap_count: cov.gaps().len() as u64,
+                pending_intents,
+                has_draft,
+                locked: pos.locked,
+                ready: pos.ready,
+                generation: pos.generation,
+                seq: pos.seq,
+            })
+        })
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -191,6 +236,17 @@ fn pos_row(r: &Row<'_>, at: usize) -> rusqlite::Result<FeedPos> {
 }
 
 impl SqlTx<'_> {
+    /// 0-based index of `ord` among currently present blocks in `session`.
+    pub fn present_rank_before(&self, session: &str, ord: u64) -> Result<u64> {
+        let count: i64 = self
+            .tx
+            .prepare_cached(
+                "SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1 AND ord < ?2",
+            )?
+            .query_row(params![session, ord as i64], |r| r.get(0))?;
+        Ok(count as u64)
+    }
+
     fn load_intents(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Intent>> {
         let mut st = self.tx.prepare_cached(sql)?;
         let mut q = st.query(p)?;

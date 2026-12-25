@@ -13,7 +13,7 @@ mod serve;
 pub use home::HomeDb;
 pub use objects::ObjectStore;
 pub use queue::WriteQueue;
-pub use replica::{Page, ReplicaDb, SqlTx};
+pub use replica::{Page, ReplicaDb, SessionStats, SqlTx};
 pub use runner::RunnerDb;
 pub use serve::{HomeReader, serve, window_digest};
 
@@ -32,9 +32,27 @@ pub enum StoreError {
     Protocol(#[from] wovra_protocol::ProtocolError),
     #[error("corrupt database: {0}")]
     Corrupt(String),
+    #[error("database schema version {found} is newer than supported version {supported}")]
+    NewerSchema { found: i64, supported: i64 },
     /// A test-injected crash. The handle is dead; reopen the database.
     #[error("injected crash {0:?}")]
     Crashed(Fault),
+}
+
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
+
+impl StoreError {
+    /// True when the error indicates a corrupt or non-SQLite database file.
+    pub fn is_corrupt(&self) -> bool {
+        match self {
+            StoreError::Corrupt(_) => true,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -85,11 +103,32 @@ fn open(path: &Path, durability: Durability, schema: &str) -> Result<Connection>
     conn.set_prepared_statement_cache_capacity(128);
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        0 => conn.execute_batch(&format!("BEGIN IMMEDIATE; {schema} PRAGMA user_version = 1; COMMIT;"))?,
-        1 => {}
-        v => return Err(StoreError::Corrupt(format!("schema version {v} is newer than this build"))),
+        0 => conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE; {schema} PRAGMA user_version = {SUPPORTED_SCHEMA_VERSION}; COMMIT;"
+        ))?,
+        v if v == SUPPORTED_SCHEMA_VERSION => {}
+        v if v > SUPPORTED_SCHEMA_VERSION => {
+            return Err(StoreError::NewerSchema { found: v, supported: SUPPORTED_SCHEMA_VERSION });
+        }
+        v => return Err(StoreError::Corrupt(format!("invalid negative schema version {v}"))),
     }
     Ok(conn)
+}
+
+pub(crate) fn open_readonly(path: &Path) -> Result<Connection> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -16000;")?;
+    conn.set_prepared_statement_cache_capacity(128);
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match version {
+        v if v == SUPPORTED_SCHEMA_VERSION => Ok(conn),
+        v if v > SUPPORTED_SCHEMA_VERSION => {
+            Err(StoreError::NewerSchema { found: v, supported: SUPPORTED_SCHEMA_VERSION })
+        }
+        v => Err(StoreError::Corrupt(format!("unexpected schema version {v} in read-only replica"))),
+    }
 }
 
 /// Moves the WAL into the database and truncates it. Erased rows are zeroed in the

@@ -1,0 +1,19 @@
+[package]
+name = "wovra-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wovra-protocol.workspace = true
+wovra-core.workspace = true
+wovra-store.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wovra-sim = { path = "../wovra-sim" }
