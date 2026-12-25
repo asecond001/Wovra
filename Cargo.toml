@@ -5,6 +5,7 @@ members = [
     "crates/wovra-core",
     "crates/wovra-store",
     "crates/wovra-client",
+    "crates/wovra-ffi",
     "crates/wovra-sim",
 ]
 

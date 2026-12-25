@@ -5,6 +5,10 @@ dist/
 DerivedData/
 *.xcuserstate
 xcuserdata/
+/ios/Frameworks/
+/ios/build/
+/desktop/out/
+/desktop/release/
 
 # Project-local toolchain links, dependency caches
 /.tools/

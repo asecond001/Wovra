@@ -1,0 +1,27 @@
+[package]
+name = "wovra-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "wovra_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+wovra-client.workspace = true
+thiserror.workspace = true
+uniffi = "0.29.4"
+
+# UniFFI proc-macro scaffolding emits FFI externs internally; keep explicit empty lints.
+[lints]
