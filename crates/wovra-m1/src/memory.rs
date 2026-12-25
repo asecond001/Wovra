@@ -379,7 +379,7 @@ impl MemoryStore {
         }
 
         let mut st = conn.prepare_cached(
-            "SELECT body FROM m1_memory WHERE scope_key = ?1 AND tombstoned = 0 ORDER BY rowid ASC",
+            "SELECT body FROM m1_memory WHERE scope_key = ?1 AND tombstoned = 0 ORDER BY id ASC",
         )?;
         let rows = st.query_map([scope.key()], |r| r.get::<_, String>(0))?;
         let needle = keyword.map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty());
@@ -403,7 +403,7 @@ impl MemoryStore {
     /// Lists all active memories visible to `caller` (pre-filtered by scope, model, expiry).
     pub fn list_visible(conn: &Connection, caller: &MemoryCaller) -> Result<Vec<MemoryEntry>> {
         let mut st = conn.prepare_cached(
-            "SELECT body FROM m1_memory WHERE tombstoned = 0 ORDER BY rowid DESC",
+            "SELECT body FROM m1_memory WHERE tombstoned = 0 ORDER BY id DESC",
         )?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -418,7 +418,7 @@ impl MemoryStore {
 
     pub fn list_proposals(conn: &Connection) -> Result<Vec<MemoryProposal>> {
         let mut st = conn.prepare_cached(
-            "SELECT body FROM m1_memory_proposal ORDER BY rowid DESC",
+            "SELECT body FROM m1_memory_proposal ORDER BY id DESC",
         )?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();

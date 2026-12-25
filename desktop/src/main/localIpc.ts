@@ -455,6 +455,17 @@ export class LocalIpcClient {
       shmBytes: toNum(s.shmBytes),
     };
   }
+
+  async m1Call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    const resp = await this.call({
+      m1Call: {
+        method,
+        paramsJson: JSON.stringify(params),
+      },
+    });
+    const m = resp.m1Call as Record<string, unknown>;
+    return JSON.parse(String(m.resultJson ?? "{}")) as T;
+  }
 }
 
 export interface DaemonLaunchOptions {

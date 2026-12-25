@@ -1,6 +1,6 @@
 # Wovra
 
-单人多设备的 Agent 工作台。架构见 [决策 001](docs/architecture-decision.md)，当前进度见 [M0 状态](docs/m0-status.md)，壳层边界见 [接口边界](docs/shell-interfaces.md)。
+单人多设备的 Agent 工作台。架构见 [决策 001](docs/architecture-decision.md)，进度见 [M0 状态](docs/m0-status.md) 与 [M1 状态](docs/m1-status.md)，壳层边界见 [接口边界](docs/shell-interfaces.md)。
 
 ## 工具链（项目独立）
 
