@@ -8,8 +8,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Instant,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,11 +50,19 @@ pub enum EngineSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamEvent {
+    pub elapsed_ms: u64,
+    pub event_type: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionOutput {
     pub summary: String,
     pub log: String,
     pub exit_code: i32,
     pub thread_id: Option<String>,
+    pub stream_events: Vec<StreamEvent>,
 }
 
 pub struct CodexAdapter {
@@ -68,14 +78,26 @@ impl CodexAdapter {
             candidates.push(PathBuf::from(custom));
         }
         if let Ok(home) = env::var("HOME") {
-            candidates.push(PathBuf::from(home).join(".local/bin/codex"));
+            candidates.push(PathBuf::from(&home).join(".local/bin/codex"));
         }
+        candidates.push(PathBuf::from(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        ));
+        candidates.push(PathBuf::from(
+            "/Applications/Codex.app/Contents/Resources/codex",
+        ));
         if let Ok(path_var) = env::var("PATH") {
             for dir in env::split_paths(&path_var) {
                 candidates.push(dir.join("codex"));
             }
         }
-        let binary = candidates.into_iter().find(|p| p.is_file());
+        let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.is_file()).collect();
+        // Prefer a codex installation that ships its companion `codex-code-mode-host` binary
+        // so code-mode capable models do not fail closed in headless worker runs.
+        let with_host = existing.iter().find(|p| {
+            p.parent().is_some_and(|dir| dir.join("codex-code-mode-host").is_file())
+        });
+        let binary = with_host.cloned().or_else(|| existing.into_iter().next());
         Self { binary }
     }
 
@@ -98,6 +120,8 @@ impl CodexAdapter {
     }
 
     /// Constructs the exact argv for `codex exec` so callers and tests can inspect it.
+    /// Uses `--ignore-user-config` (still reads `$CODEX_HOME` auth) so personal TUI
+    /// settings, MCPs or Computer Use hooks never leak into isolated Wovra workers.
     pub fn build_exec_args(
         worktree: &Path,
         last_message_file: &Path,
@@ -107,6 +131,9 @@ impl CodexAdapter {
         let mut args = vec![
             "exec".into(),
             "--json".into(),
+            "--ignore-user-config".into(),
+            "-c".into(),
+            "approval_policy=\"never\"".into(),
             "-C".into(),
             worktree.display().to_string(),
             "-s".into(),
@@ -131,9 +158,20 @@ impl CodexAdapter {
         spec: &EngineSpec,
         verify_cmd: Option<&str>,
     ) -> Result<ExecutionOutput> {
+        self.run_streaming(worktree, guard, spec, verify_cmd, &mut |_| {})
+    }
+
+    pub fn run_streaming(
+        &self,
+        worktree: &Path,
+        guard: &WorkspaceGuard,
+        spec: &EngineSpec,
+        verify_cmd: Option<&str>,
+        on_event: &mut dyn FnMut(&StreamEvent),
+    ) -> Result<ExecutionOutput> {
         let mut out = match spec {
             EngineSpec::Codex { prompt, model } => {
-                self.run_codex_cli(worktree, prompt, model.as_deref())?
+                self.run_codex_cli(worktree, prompt, model.as_deref(), on_event)?
             }
             EngineSpec::Scripted { edits, delay_ms } => {
                 if *delay_ms > 0 {
@@ -144,11 +182,18 @@ impl CodexAdapter {
                     guard.write_string(&edit.path, &edit.content)?;
                     written.push(edit.path.clone());
                 }
+                let ev = StreamEvent {
+                    elapsed_ms: 0,
+                    event_type: "scripted.done".into(),
+                    preview: format!("wrote {:?}", written),
+                };
+                on_event(&ev);
                 ExecutionOutput {
                     summary: format!("updated {} file(s): {}", written.len(), written.join(", ")),
                     log: format!("[scripted-worker] wrote {:?}", written),
                     exit_code: 0,
                     thread_id: None,
+                    stream_events: vec![ev],
                 }
             }
         };
@@ -174,11 +219,19 @@ impl CodexAdapter {
         worktree: &Path,
         prompt: &str,
         model: Option<&str>,
+        on_event: &mut dyn FnMut(&StreamEvent),
     ) -> Result<ExecutionOutput> {
         let bin = self.binary.as_ref().ok_or_else(|| {
             M1Error::Adapter("codex binary not found in PATH or ~/.local/bin/codex".into())
         })?;
-        let last_msg = worktree.join(".wovra-codex-last-message.txt");
+        let last_msg = worktree
+            .parent()
+            .unwrap_or(worktree)
+            .join(format!(
+                ".wovra-codex-last-{}.txt",
+                worktree.file_name().and_then(|n| n.to_str()).unwrap_or("node")
+            ));
+        let _ = fs::remove_file(&last_msg);
         let args = Self::build_exec_args(worktree, &last_msg, prompt, model);
 
         let mut cmd = Command::new(bin);
@@ -188,29 +241,66 @@ impl CodexAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
-        // Minimal scrubbed environment only; never pass unrelated secrets.
-        for key in ["PATH", "HOME", "CODEX_HOME", "TERM", "LANG", "TMPDIR", "USER"] {
+        // Scrubbed environment: preserve runtime, Codex auth & proxy settings only.
+        for key in [
+            "PATH",
+            "HOME",
+            "CODEX_HOME",
+            "TERM",
+            "LANG",
+            "TMPDIR",
+            "USER",
+            "OPENAI_API_KEY",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
             if let Ok(val) = env::var(key) {
                 cmd.env(key, val);
             }
         }
 
-        let output = cmd
-            .output()
+        let started = Instant::now();
+        let mut child = cmd
+            .spawn()
             .map_err(|e| M1Error::Adapter(format!("failed to spawn codex: {e}")))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let exit_code = output.status.code().unwrap_or(-1);
 
+        let mut stderr_pipe = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(ref mut p) = stderr_pipe {
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let mut stdout_buf = String::new();
         let mut thread_id = None;
-        for line in stdout.lines() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-                && v.get("type").and_then(|t| t.as_str()) == Some("thread.started")
-                && let Some(tid) = v.get("thread_id").and_then(|t| t.as_str())
-            {
-                thread_id = Some(tid.to_owned());
+        let mut stream_events = Vec::new();
+        if let Some(stdout_pipe) = child.stdout.take() {
+            let reader = BufReader::new(stdout_pipe);
+            for line in reader.lines() {
+                let line = line.map_err(|e| M1Error::Adapter(format!("codex stdout read: {e}")))?;
+                stdout_buf.push_str(&line);
+                stdout_buf.push('\n');
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let (event_type, preview) = summarize_codex_jsonl(&line, &mut thread_id);
+                let ev = StreamEvent { elapsed_ms, event_type, preview };
+                on_event(&ev);
+                stream_events.push(ev);
             }
         }
+
+        let status = child
+            .wait()
+            .map_err(|e| M1Error::Adapter(format!("failed waiting on codex: {e}")))?;
+        let stderr = stderr_thread.join().unwrap_or_default();
+        let exit_code = status.code().unwrap_or(-1);
 
         let summary = fs::read_to_string(&last_msg)
             .ok()
@@ -226,12 +316,43 @@ impl CodexAdapter {
         let _ = fs::remove_file(&last_msg);
 
         let log = if stderr.is_empty() {
-            stdout
+            stdout_buf
         } else {
-            format!("{stdout}\n[stderr]\n{stderr}")
+            format!("{stdout_buf}\n[stderr]\n{stderr}")
         };
-        Ok(ExecutionOutput { summary, log, exit_code, thread_id })
+        Ok(ExecutionOutput { summary, log, exit_code, thread_id, stream_events })
     }
+}
+
+fn summarize_codex_jsonl(line: &str, thread_id: &mut Option<String>) -> (String, String) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        let trimmed = line.trim();
+        let preview: String = trimmed.chars().take(120).collect();
+        return ("raw".into(), preview);
+    };
+    let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("event").to_owned();
+    if ev_type == "thread.started"
+        && let Some(tid) = v.get("thread_id").and_then(|t| t.as_str())
+    {
+        *thread_id = Some(tid.to_owned());
+        return (ev_type, format!("thread_id={tid}"));
+    }
+    if let Some(item) = v.get("item") {
+        let kind = item.get("type").and_then(|t| t.as_str()).unwrap_or("item");
+        let text = item
+            .get("text")
+            .or_else(|| item.get("command"))
+            .or_else(|| item.get("status"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        let short: String = text.replace('\n', " ").chars().take(100).collect();
+        return (format!("{ev_type}:{kind}"), short);
+    }
+    if let Some(usage) = v.get("usage") {
+        return (ev_type, usage.to_string());
+    }
+    let short: String = line.chars().take(100).collect();
+    (ev_type, short)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

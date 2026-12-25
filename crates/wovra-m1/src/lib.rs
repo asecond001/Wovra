@@ -17,7 +17,7 @@ pub mod memory;
 pub mod sandbox;
 
 pub use buddy::{Buddy, Persona};
-pub use codex::{AdapterCapabilities, CodexAdapter, CommandOutput, EngineSpec, FileEdit};
+pub use codex::{AdapterCapabilities, CodexAdapter, CommandOutput, EngineSpec, FileEdit, StreamEvent};
 pub use config::{LayoutConfig, PluginManifest, ThemeConfig, ThemeLoadResult};
 pub use error::{M1Error, Result};
 pub use git_iso::{IntegrationOutcome, WorkerCommit};
@@ -442,6 +442,19 @@ impl M1Engine {
     /// Executes one wave of ready nodes concurrently in isolated Git clones.
     /// Already-`Completed` or `Discarded` nodes are NEVER re-run.
     pub fn run_next_wave(&self, graph_id: &str) -> Result<(TaskGraph, Vec<String>)> {
+        self.run_next_wave_with_stream(graph_id, |_, _| {})
+    }
+
+    /// Same as [`Self::run_next_wave`], invoking `on_event(node_id, event)` in real time
+    /// as streaming JSONL events arrive from Codex / worker adapters.
+    pub fn run_next_wave_with_stream<F>(
+        &self,
+        graph_id: &str,
+        on_event: F,
+    ) -> Result<(TaskGraph, Vec<String>)>
+    where
+        F: Fn(&str, &codex::StreamEvent) + Sync,
+    {
         let mut g = self.get_graph(graph_id)?;
         let wave_ids = graph::select_next_wave(&g);
         if wave_ids.is_empty() {
@@ -474,6 +487,7 @@ impl M1Engine {
         // Run disjoint worker nodes concurrently on scoped OS threads.
         let results: Vec<NodeRunResult> =
             std::thread::scope(|s| {
+                let on_ev = &on_event;
                 let handles: Vec<_> = launch_specs
                     .into_iter()
                     .map(|(nid, repo, base, wt, allowed, engine, verify)| {
@@ -482,7 +496,9 @@ impl M1Engine {
                             let res = (|| {
                                 git_iso::create_isolated_clone(&repo, &base, &wt)?;
                                 let guard = WorkspaceGuard::new(&wt, allowed)?;
-                                let exec = codex.run(&wt, &guard, &engine, verify.as_deref())?;
+                                let mut cb = |ev: &codex::StreamEvent| on_ev(&nid, ev);
+                                let exec =
+                                    codex.run_streaming(&wt, &guard, &engine, verify.as_deref(), &mut cb)?;
                                 let commit = if exec.exit_code == 0 {
                                     git_iso::commit_worker_changes(&wt, &guard, &nid, &exec.summary)?
                                 } else {

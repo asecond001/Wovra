@@ -30,11 +30,18 @@
    - 10 万块副本库尾部 60 块 `1.0 ms`，缺页 `[99851..=99880]` 显式展示；
    - 低对比度主题自动回退、非法插件权限 `execShell` 拒绝、越权私密记忆拒绝、终端 `cat /etc/passwd` 拒绝、中文输出 `终端中文输出OK`、4,016 行长 Diff 加载全部通过；
    - 窗口 #1 关闭后 `wovrad` PID 持续存活，后台双 Worker 完成 → 窗口 #2 重连恢复 `code-review` 布局与中文草稿 → 组合测试捕获 `semantic_conflict` → 丢弃 `worker-lib` → 剩余 Worker 干净 `merged`。
+5. **真实 Codex 隔离 Worker 联网实测（`crates/wovra-m1/examples/codex_live.rs`）**：
+   - 实测中暴露并修复两项真实环境问题：
+     1. 自动优先发现自带 `codex-code-mode-host` 伴生程序的完整 Codex 安装（`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`，`codex-cli 0.179.0-alpha.5.1`），避免独立 `~/.local/bin/codex` 缺少 `codex-code-mode-host` 时工具调用 fail-closed；
+     2. 为无头 Worker 固定启用 `--ignore-user-config -c approval_policy="never" -s workspace-write --no-subagents --ephemeral`，隔离个人 `~/.codex/config.toml` 中的 Computer Use / MCP / 交互审批配置，防止泄漏到隔离 Worker。
+   - **流式输出与集成实测通过（`CODEX_LIVE_E2E=PASS`，总耗时 14.5 s）**：
+     - 实时逐行收到 JSONL 流事件：`+1.25s thread.started` → `+5.99s agent_message` → `+6.55s command_execution`（读 `calc.py`）→ `+10.08s command_execution`（新增中文 `greet()`）→ `+12.13s turn.completed`；
+     - `WorkspaceGuard` 校验改动严格限定在 `["calc.py"]`，原仓库在集成前 HEAD 保持未动（`a2b0a3b5`）；
+     - 单一集成节点跑通组合测试 `python3 test_calc.py`（`COMBO_TEST_PASS`）并完成 CAS 快进合并至 `main`（`69b047c2`）。
 
 ---
 
 ## 已知边界与下一步
 
 - **Windows 同阶段验证**：当前已在 macOS（Apple Silicon）完成全部实测；Windows 需补充 Named Pipe 传输层与受控文件隔离验证。
-- **Codex 真实在线演练**：桌面工作台已提供一键「启动 Codex 隔离 Worker」按钮（调用本机 `codex-cli 0.179.0` + `--sandbox workspace-write`），联网状态下可直接对隔离副本跑真实 Codex 任务；离线/自动化测试使用等价 `Scripted` 适配器确保确定性。
-- 后续可按需进入 **M2 手机跟进**（扫码配对、局域网直连同步、离线派单/追问/审批）或先在 Mac 上直接启动桌面工作台体验真实 Codex 双 Worker 编排。
+- M1 Mac 端全部放行条件（含真实 Codex 隔离 Worker 流式输出与集成）均已实测通过，可正式进入 **M2 手机跟进**（扫码配对、局域网直连同步、离线派单/追问/Diff/审批）。
