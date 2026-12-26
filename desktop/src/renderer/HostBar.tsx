@@ -1,5 +1,10 @@
 import { useState, type ReactNode } from "react";
-import type { ApprovalBinding, GraphDetail, GraphSummary } from "../shared/types";
+import type {
+  ApprovalBinding,
+  GraphDetail,
+  GraphSummary,
+  UpdaterState,
+} from "../shared/types";
 
 /**
  * Host-owned strip for approvals and safety states. It sits outside the layout tree and
@@ -244,6 +249,135 @@ export function HostApprovalBar({
           </button>
         </div>
       </HostAlert>
+    </>
+  );
+}
+
+/**
+ * Host-owned update strip: sits outside the layout tree and uses fixed `.host-*` colors
+ * so user themes cannot hide update status or the active-task restart safety guard.
+ */
+export function HostUpdateBar({
+  state,
+  busy,
+  onCheck,
+  onDownload,
+  onInstall,
+  onDefer,
+}: {
+  state: UpdaterState | null;
+  busy: boolean;
+  onCheck: () => void;
+  onDownload: () => void;
+  onInstall: (forceWithActiveTasks: boolean) => void;
+  onDefer: () => void;
+}) {
+  if (!state) return null;
+
+  const label = (() => {
+    if (!state.supported) return state.unsupportedReason ?? "未启用自动更新";
+    switch (state.phase) {
+      case "idle":
+        return "应用更新就绪";
+      case "checking":
+        return "正在检查更新…";
+      case "available":
+        return `发现新版本 v${state.availableVersion ?? ""}`;
+      case "not-available":
+        return "已是最新版本";
+      case "downloading":
+        return `正在下载 v${state.availableVersion ?? ""} (${state.progress?.percent ?? 0}%)`;
+      case "downloaded":
+        return `v${state.availableVersion ?? ""} 已下载就绪，重启后生效`;
+      case "error":
+        return `更新异常：${state.error ?? "未知错误"}`;
+    }
+  })();
+
+  const chipClass =
+    state.phase === "error"
+      ? "host-error"
+      : state.phase === "downloaded"
+        ? "host-ok"
+        : state.phase === "available" || state.phase === "downloading"
+          ? "host-pending"
+          : "host-warn";
+
+  return (
+    <>
+      <div className="host-update-bar" data-host="update-bar">
+        <span className="host-trust-badge" data-host="app-version">
+          v{state.currentVersion}
+        </span>
+        <span
+          className={`host-chip ${state.supported ? chipClass : "host-warn"}`}
+          data-host="update-status"
+          data-update-phase={state.phase}
+        >
+          {label}
+        </span>
+        {state.phase === "downloading" && state.progress && (
+          <span className="host-mono" data-host="update-progress">
+            {state.progress.percent}% ({state.progress.transferred}/{state.progress.total} B)
+          </span>
+        )}
+        <div className="host-actions">
+          <button
+            className="host-secondary"
+            data-action="update-check"
+            disabled={busy || !state.supported || state.phase === "checking" || state.phase === "downloading"}
+            onClick={onCheck}
+          >
+            检查更新
+          </button>
+          {state.phase === "available" && (
+            <button
+              className="host-approve"
+              data-action="update-download"
+              disabled={busy}
+              onClick={onDownload}
+            >
+              下载更新
+            </button>
+          )}
+          {state.phase === "downloaded" && (
+            <button
+              className="host-approve"
+              data-action="update-install"
+              disabled={busy}
+              onClick={() => onInstall(false)}
+            >
+              重启并安装
+            </button>
+          )}
+        </div>
+      </div>
+
+      {state.blockedByActiveTasks && state.activeTasks.length > 0 && (
+        <HostAlert tone="warn" name="update-active-tasks-guard">
+          <strong>存在 {state.activeTasks.length} 个活跃任务，已阻止自动重启安装</strong>
+          <span className="host-mono" data-host="update-active-task-list">
+            {state.activeTasks.map((t) => (
+              <span key={`${t.kind}:${t.id}`} data-active-task={t.id} style={{ marginRight: 8 }}>
+                [{t.kind}] {t.id} ({t.state})
+              </span>
+            ))}
+          </span>
+          <div className="host-actions">
+            <button className="host-secondary" data-action="update-defer-install" onClick={onDefer}>
+              暂缓安装
+            </button>
+            <button
+              className="host-approve"
+              data-action="update-force-install"
+              disabled={busy}
+              onClick={() => onInstall(true)}
+            >
+              确认强制重启并安装
+            </button>
+          </div>
+        </HostAlert>
+      )}
     </>
   );
 }

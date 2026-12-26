@@ -22,10 +22,13 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::AtomicBool,
+    },
     time::Duration,
 };
 
@@ -79,6 +82,39 @@ pub struct EngineConfig {
     pub limits: RunLimits,
 }
 
+pub(crate) struct InFlightM1Op {
+    graph_id: String,
+    status: &'static str,
+    detail: String,
+}
+
+#[derive(Default)]
+struct DrainGate {
+    draining: bool,
+    next_seq: u64,
+    in_flight: HashMap<u64, InFlightM1Op>,
+}
+
+/// RAII guard registering an in-flight M1 integration/merge operation atomically under the
+/// same `drain_gate` lock checked by `draining_for_update` (P0-2).
+pub(crate) struct InFlightM1Guard<'a> {
+    engine: &'a M1Engine,
+    seq: u64,
+}
+
+impl Drop for InFlightM1Guard<'_> {
+    fn drop(&mut self) {
+        self.engine
+            .drain_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight
+            .remove(&self.seq);
+    }
+}
+
+pub type StageHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct M1Engine {
     config: EngineConfig,
     store_dir: PathBuf,
@@ -98,8 +134,21 @@ pub struct M1Engine {
     pub(crate) repo_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) repo_setup: Mutex<()>,
     pub(crate) shutting_down: AtomicBool,
+    /// Single mutex serializing `draining_for_update` with in-flight M1 integration/merge RAII guards.
+    drain_gate: Mutex<DrainGate>,
+    /// Test-only deterministic pause hook inside `integrate_graph` stages (`compose`, `before_merge_intent`).
+    integrate_stage_hook: Mutex<Option<StageHook>>,
     /// Held until the engine is dropped; the operating system releases it after a crash.
     _lock: File,
+}
+
+/// Active M1 graph/operation that blocks an in-app update installation until settled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveUpdateBlocker {
+    pub kind: &'static str,
+    pub id: String,
+    pub status: String,
+    pub detail: String,
 }
 
 /// A task as entered by the user. Everything else is decided by the server.
@@ -171,6 +220,8 @@ impl M1Engine {
             repo_locks: Mutex::default(),
             repo_setup: Mutex::default(),
             shutting_down: AtomicBool::new(false),
+            drain_gate: Mutex::default(),
+            integrate_stage_hook: Mutex::default(),
             _lock: lock,
         };
         engine.seed_defaults()?;
@@ -226,6 +277,184 @@ impl M1Engine {
 
     pub fn workspace_dir(&self) -> Option<&Path> {
         self.workspace.as_ref().map(WorkspaceGuard::root)
+    }
+
+    pub fn set_draining_for_update(&self, draining: bool) {
+        self.drain_gate.lock().unwrap_or_else(PoisonError::into_inner).draining = draining;
+    }
+
+    pub fn is_draining_for_update(&self) -> bool {
+        self.drain_gate.lock().unwrap_or_else(PoisonError::into_inner).draining
+    }
+
+    /// Atomically checks `!draining_for_update` and registers an in-flight M1 integration/merge
+    /// operation under the SAME `drain_gate` mutex (P0-2). Dropped automatically when the
+    /// operation exits (success, error, or unwind).
+    pub(crate) fn begin_in_flight_integration(&self, graph_id: &str, approve: bool) -> Result<InFlightM1Guard<'_>> {
+        let mut gate = self.drain_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if gate.draining {
+            return fail(
+                ErrorCode::InvalidArgument,
+                "ERR_DAEMON_DRAINING_FOR_UPDATE: daemon is paused for pending update installation",
+            );
+        }
+        gate.next_seq = gate.next_seq.wrapping_add(1);
+        let seq = gate.next_seq;
+        gate.in_flight.insert(
+            seq,
+            InFlightM1Op {
+                graph_id: graph_id.to_owned(),
+                status: if approve { "merging" } else { "verifying" },
+                detail: format!("{graph_id} ({})", if approve { "merging" } else { "verifying" }),
+            },
+        );
+        Ok(InFlightM1Guard { engine: self, seq })
+    }
+
+    /// Test-only hook invoked at `compose` and `before_merge_intent` inside `integrate_graph`.
+    pub fn set_integrate_stage_hook_for_test(&self, hook: Option<StageHook>) {
+        *self.integrate_stage_hook.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    pub(crate) fn fire_integrate_stage_hook(&self, stage: &str) {
+        let hook = self.integrate_stage_hook.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(h) = hook {
+            h(stage);
+        }
+    }
+
+    /// Waits for any in-flight DB/coordinator/drain-gate critical section that started before
+    /// `draining_for_update` was set to finish before preflight/shutdown re-scans active work.
+    ///
+    /// Lock-order invariant: `drain_gate` is strictly a leaf lock (callers holding `db()` may
+    /// call `check_not_draining()` -> `drain_gate`). Therefore each mutex is acquired and
+    /// released in its own disjoint scope — NEVER hold `drain_gate` while waiting on
+    /// `coordinators` or `db()`, eliminating any ABBA deadlock.
+    pub fn sync_draining_critical_section(&self) {
+        {
+            let _gate = self.drain_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+        {
+            let _coord = self.coordinators.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+        {
+            let _db = self.db();
+        }
+    }
+
+    /// Test-only helper: holds the `m1.db` mutex while invoking `on_locked` (so callers can
+    /// deterministically reproduce concurrent `db()` + `check_not_draining()` vs
+    /// `daemon.update.preflight` / `sync_draining_critical_section` interleavings).
+    pub fn with_db_lock_for_test<F, R>(&self, on_locked: F) -> R
+    where
+        F: FnOnce(&M1Engine) -> R,
+    {
+        let _guard = self.db();
+        on_locked(self)
+    }
+
+    /// Test-only helper exposing `check_not_draining()` for concurrent lock-order tests.
+    pub fn check_not_draining_for_test(&self) -> Result<()> {
+        self.check_not_draining()
+    }
+
+    pub(crate) fn check_not_draining(&self) -> Result<()> {
+        if self.is_draining_for_update() {
+            return fail(
+                ErrorCode::InvalidArgument,
+                "ERR_DAEMON_DRAINING_FOR_UPDATE: daemon is paused for pending update installation",
+            );
+        }
+        Ok(())
+    }
+
+    /// Scans ALL task graphs in SQLite (never truncated by overview/list pagination) plus
+    /// live coordinator, merge-ledger, and in-flight RAII integration/merge state to report
+    /// every active M1 operation (`running`, `verifying`, `merging`) that must settle before
+    /// an in-app update restarts the daemon.
+    pub fn active_update_blockers(&self) -> Result<Vec<ActiveUpdateBlocker>> {
+        let in_flight_ops: HashMap<String, (&'static str, String)> = {
+            let gate = self.drain_gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut map: HashMap<String, (&'static str, String)> = HashMap::new();
+            for op in gate.in_flight.values() {
+                map.entry(op.graph_id.clone())
+                    .and_modify(|(st, det)| {
+                        if op.status == "merging" {
+                            *st = "merging";
+                            *det = op.detail.clone();
+                        }
+                    })
+                    .or_insert_with(|| (op.status, op.detail.clone()));
+            }
+            map
+        };
+        let active_coords: HashSet<String> = self
+            .coordinators
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let conn = self.db();
+        let mut pending_merge_stmt =
+            conn.prepare("SELECT DISTINCT graph_id FROM m1_merge_ledger WHERE status = 'pending'")?;
+        let pending_merges: HashSet<String> = pending_merge_stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut all_ids_stmt = conn.prepare("SELECT id FROM m1_graph ORDER BY created_at_ms DESC, id DESC")?;
+        let all_ids: Vec<String> = all_ids_stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let mut blockers = Vec::new();
+        let mut seen = HashSet::new();
+        for id in all_ids {
+            let g = store::load(&conn, &id)?;
+            let in_flight = in_flight_ops.get(&g.id);
+            let is_merging = g.status == GraphStatus::Merging
+                || pending_merges.contains(&g.id)
+                || in_flight.is_some_and(|(st, _)| *st == "merging");
+            let is_verifying = g
+                .integration
+                .as_ref()
+                .is_some_and(|r| r.running_in.as_deref() == Some(self.instance.as_str()))
+                || in_flight.is_some_and(|(st, _)| *st == "verifying");
+            let has_active_node = g
+                .nodes
+                .iter()
+                .any(|n| matches!(n.status, NodeStatus::Running | NodeStatus::Queued));
+            let is_running =
+                g.status == GraphStatus::Running || active_coords.contains(&g.id) || has_active_node;
+            let status = if is_merging {
+                "merging"
+            } else if is_verifying {
+                "verifying"
+            } else if is_running {
+                "running"
+            } else {
+                continue;
+            };
+            let detail = if g.title.trim().is_empty() { g.id.clone() } else { g.title.clone() };
+            seen.insert(g.id.clone());
+            blockers.push(ActiveUpdateBlocker {
+                kind: "m1_graph",
+                id: g.id,
+                status: status.to_owned(),
+                detail,
+            });
+        }
+        // Include any in-flight RAII entry whose graph row was not yet seen above.
+        for (gid, (st, detail)) in in_flight_ops {
+            if seen.insert(gid.clone()) {
+                blockers.push(ActiveUpdateBlocker {
+                    kind: "m1_graph",
+                    id: gid,
+                    status: st.to_owned(),
+                    detail,
+                });
+            }
+        }
+        Ok(blockers)
     }
 
     fn binding(&self) -> MutexGuard<'_, Binding> {
@@ -560,6 +789,7 @@ impl M1Engine {
     ///
     /// `repo_path` must be the repository the workspace is bound to.
     pub fn create_graph(&self, plan: TaskGraphPlan) -> Result<TaskGraph> {
+        self.check_not_draining()?;
         let workspace = self.require_workspace()?;
         workspace.verify_root()?;
         if fs::canonicalize(&plan.repo_path).ok().as_deref() != Some(workspace.root()) {
@@ -673,7 +903,10 @@ impl M1Engine {
             budget: Default::default(),
             nodes,
         };
-        store::insert(&mut self.db(), &g, plan.budget_total)?;
+        let mut conn = self.db();
+        self.check_not_draining()?;
+        store::insert(&mut conn, &g, plan.budget_total)?;
+        drop(conn);
         self.get_graph(&g.id)
     }
 
@@ -684,6 +917,7 @@ impl M1Engine {
 
     /// Like [`M1Engine::create_task`], for the agent of the user's choice.
     pub fn create_task_for(&self, agent: AgentEngineKind, task: NewTask) -> Result<TaskGraph> {
+        self.check_not_draining()?;
         let workspace = self.require_workspace()?;
         workspace.verify_root()?;
         let checks = project_checks(workspace)?;
@@ -894,4 +1128,81 @@ fn open_database(path: &Path) -> Result<Connection> {
     };
     conn.execute_batch(&format!("BEGIN IMMEDIATE; {change} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod drain_sync_tests {
+    use super::*;
+    use std::sync::{Barrier, mpsc};
+
+    #[test]
+    fn sync_draining_critical_section_never_deadlocks_while_db_holder_calls_check_not_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let replica_path = dir.path().join("replica.db");
+        fs::write(&replica_path, b"").unwrap();
+        let engine = Arc::new(
+            M1Engine::open(EngineConfig {
+                state_root,
+                account_id: "acct-1".into(),
+                workspace_id: "ws-1".into(),
+                replica_path,
+                workspace_dir: None,
+                rebind: false,
+                codex: CodexConfig::default(),
+                limits: RunLimits::default(),
+            })
+            .unwrap(),
+        );
+
+        let db_held = Arc::new(Barrier::new(2));
+        let drain_set = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let eng_a = Arc::clone(&engine);
+        let db_held_a = Arc::clone(&db_held);
+        let drain_set_a = Arc::clone(&drain_set);
+        let tx_a = done_tx.clone();
+        let t_a = std::thread::spawn(move || {
+            // Thread A holds `db()` BEFORE Thread B sets draining and enters `sync_draining_critical_section()`.
+            let _conn = eng_a.db();
+            db_held_a.wait();
+            // Wait until Thread B has set `draining = true` and is entering `sync_draining_critical_section()`.
+            drain_set_a.wait();
+            // Give Thread B a brief moment to block on `db()` inside `sync_draining_critical_section()`.
+            std::thread::sleep(Duration::from_millis(50));
+            // Under the old ABBA bug, Thread B held `drain_gate` while waiting for `db()`,
+            // so calling `check_not_draining()` here would permanently deadlock!
+            let res = eng_a.check_not_draining();
+            let err = res.expect_err("check_not_draining must reject once draining=true");
+            assert!(
+                err.message().contains("ERR_DAEMON_DRAINING_FOR_UPDATE"),
+                "unexpected error: {err}"
+            );
+            drop(_conn);
+            let _ = tx_a.send("A");
+        });
+
+        let eng_b = Arc::clone(&engine);
+        let db_held_b = Arc::clone(&db_held);
+        let drain_set_b = Arc::clone(&drain_set);
+        let t_b = std::thread::spawn(move || {
+            db_held_b.wait();
+            eng_b.set_draining_for_update(true);
+            drain_set_b.wait();
+            eng_b.sync_draining_critical_section();
+            let _ = done_tx.send("B");
+        });
+
+        // Bounded completion check (<= 2s): fails loudly if any deadlock ever returns!
+        let first = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ABBA deadlock detected: first thread did not finish within 2s");
+        let second = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ABBA deadlock detected: second thread did not finish within 2s");
+        assert_ne!(first, second);
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+    }
 }

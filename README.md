@@ -50,10 +50,14 @@ xcodebuild test -project ios/Wovra.xcodeproj -scheme Wovra -destination 'platfor
 scripts/upload-testflight.sh                                    # 归档并上传 TestFlight（支持 ASC API Key 或 Xcode Organizer）
 ```
 
-## 桌面最小壳（`wovrad` + Electron + React）
+## 桌面最小壳与双平台安装包（`wovrad` + Electron + React）
+
+详细打包、签名公证、自动更新（含 `daemon.update.preflight` / `daemon.shutdown` 优雅关停）与 Windows PC 端核心说明见 [桌面打包与 Windows PC 支持](docs/desktop-packaging-and-windows.md)，双平台 GitHub Actions 自动发版流水线见 [.github/workflows/release.yml](.github/workflows/release.yml)。
 
 ```sh
 scripts/cargo build --release -p wovrad
 scripts/npm --prefix desktop run build
 desktop/scripts/verify-desktop.sh                               # 10 万块库 + 关窗保活 + 重开持久化端到端验证
+sh scripts/package-mac.sh                                       # macOS arm64 (.dmg + .zip + latest-mac.yml)
+# Windows (PowerShell): .\scripts\package-win.ps1               # Windows x64 (NSIS Setup .exe + latest.yml)
 ```

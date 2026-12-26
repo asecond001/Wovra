@@ -1,4 +1,7 @@
 import type {
+  ActiveTaskRef,
+  DaemonShutdownResult,
+  DaemonUpdatePreflight,
   DiffChunk,
   DiffTarget,
   GraphDetail,
@@ -115,6 +118,7 @@ function graphSummary(g: Obj): GraphSummary {
     pending_approval_expected_target_sha: strOrNull(g.pending_approval_expected_target_sha),
     pending_approval_test_digest: strOrNull(g.pending_approval_test_digest),
     integration_status: g.integration_status ? snake(g.integration_status) : null,
+    verifying: g.verifying === true,
   };
 }
 
@@ -705,5 +709,39 @@ export function m3AdaptersList(v: unknown): { adapters: M3AdapterInfo[] } {
         },
       };
     }),
+  };
+}
+
+// ------------------------------------------------------------------ Daemon update & shutdown decoders
+
+export function daemonUpdatePreflight(v: unknown): DaemonUpdatePreflight {
+  const o = obj(v);
+  const active_tasks: ActiveTaskRef[] = requiredList(o.active_tasks, "active_tasks").map((t) => {
+    const rawKind = snake(t.kind);
+    const kind: ActiveTaskRef["kind"] = rawKind === "m3_task" ? "m3_task" : "m1_graph";
+    const id = required(t.id, "active_task.id");
+    const detail = str(t.detail);
+    return {
+      kind,
+      id,
+      title: detail || id,
+      state: snake(t.status ?? t.state) || "running",
+      detail,
+    };
+  });
+  return {
+    can_install: requiredBool(o.can_install, "can_install"),
+    active_tasks,
+    paused_new_tasks: o.paused_new_tasks === true,
+    daemon_instance_id: required(o.daemon_instance_id, "daemon_instance_id"),
+    daemon_pid: num(o.daemon_pid),
+  };
+}
+
+export function daemonShutdown(v: unknown): DaemonShutdownResult {
+  const o = obj(v);
+  return {
+    ok: o.ok === true,
+    shutting_down: o.shutting_down === true,
   };
 }

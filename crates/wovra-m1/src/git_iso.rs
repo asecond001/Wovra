@@ -24,7 +24,7 @@ use crate::{
     process::OWNER_CONFIG,
     sandbox::{RelPath, WorkspaceGuard},
     supervisor::{self, Hooks, Limits},
-    util::{clip, create_private_dir, dev_ino, sha256_hex, validate_id},
+    util::{clip, create_private_dir, path_dev_ino, sha256_hex, validate_id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -116,47 +116,83 @@ impl Git {
     }
 
     fn command(&self, args: &[&str]) -> Result<Command> {
+        let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut cmd = match &self.confined {
             Some((root, git_dir, common)) => isolation::git_query(root, git_dir, common)?,
             None => Command::new("git"),
         };
-        cmd.arg("-c").arg(format!("{OWNER_CONFIG}{}", self.cwd.display())).args([
-            "--no-pager", "--no-replace-objects",
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.fsmonitor=false",
-            "-c", "core.untrackedCache=false",
-            "-c", "core.attributesFile=/dev/null",
-            "-c", "core.excludesFile=/dev/null",
-            "-c", "core.autocrlf=false",
-            "-c", "core.quotePath=false",
-            "-c", "core.precomposeUnicode=false",
-            "-c", "protocol.allow=never",
-            "-c", "protocol.file.allow=always",
-            "-c", "submodule.recurse=false",
-            "-c", "log.showSignature=false",
-            "-c", "log.mailmap=false",
-            "-c", "commit.gpgSign=false",
-            "-c", "gc.auto=0",
-            "-c", "maintenance.auto=false",
-        ])
-        .args(args)
-        .current_dir(&self.cwd)
-        .env_clear()
-        .env("PATH", minimal_path())
-        .env("HOME", "/var/empty")
-        .env("LC_ALL", "C")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_ASKPASS", "/usr/bin/false")
-        .env("GIT_AUTHOR_NAME", "Wovra Worker")
-        .env("GIT_AUTHOR_EMAIL", "worker@wovra.local")
-        .env("GIT_COMMITTER_NAME", "Wovra")
-        .env("GIT_COMMITTER_EMAIL", "integrator@wovra.local");
+        cmd.arg("-c")
+            .arg(format!("{OWNER_CONFIG}{}", self.cwd.display()))
+            .args([
+                "--no-pager",
+                "--no-replace-objects",
+                "-c",
+                &format!("core.hooksPath={null_dev}"),
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                &format!("core.attributesFile={null_dev}"),
+                "-c",
+                &format!("core.excludesFile={null_dev}"),
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "core.precomposeUnicode=false",
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "submodule.recurse=false",
+                "-c",
+                "log.showSignature=false",
+                "-c",
+                "log.mailmap=false",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+            ])
+            .args(args)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .env("PATH", minimal_path())
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null_dev)
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_AUTHOR_NAME", "Wovra Worker")
+            .env("GIT_AUTHOR_EMAIL", "worker@wovra.local")
+            .env("GIT_COMMITTER_NAME", "Wovra")
+            .env("GIT_COMMITTER_EMAIL", "integrator@wovra.local");
+        #[cfg(windows)]
+        {
+            if let Some(sr) = std::env::var_os("SystemRoot") {
+                cmd.env("SystemRoot", sr);
+            }
+            if let Some(cs) = std::env::var_os("ComSpec") {
+                cmd.env("ComSpec", cs);
+            }
+            let tmp = std::env::temp_dir();
+            cmd.env("USERPROFILE", &self.cwd)
+                .env("TEMP", &tmp)
+                .env("TMP", &tmp);
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.env("HOME", "/var/empty")
+                .env("GIT_ASKPASS", "/usr/bin/false");
+        }
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
@@ -310,8 +346,8 @@ impl SourceRepo {
         let git_dir = fs::canonicalize(git_dir).map_err(unavailable)?;
         let common = fs::canonicalize(common).map_err(unavailable)?;
         let git = git.disarm_filters()?;
-        let (root_dev, root_ino) = dev_ino(&fs::symlink_metadata(&root).map_err(unavailable)?);
-        let (common_dev, common_ino) = dev_ino(&fs::symlink_metadata(&common).map_err(unavailable)?);
+        let (root_dev, root_ino) = path_dev_ino(&root).map_err(unavailable)?;
+        let (common_dev, common_ino) = path_dev_ino(&common).map_err(unavailable)?;
         let identity = RepoIdentity {
             root: root.display().to_string(),
             root_dev,
@@ -471,7 +507,7 @@ impl SourceRepo {
     /// Whether the path still leads to the bound repository and to the directory held.
     fn verify_pinned(&self, dir: &Dir) -> Result<()> {
         self.verify()?;
-        let (held, there) = (dir.stat()?.id(), dev_ino(&fs::symlink_metadata(&self.identity.common_dir)?));
+        let (held, there) = (dir.stat()?.id(), path_dev_ino(Path::new(&self.identity.common_dir))?);
         if held != there || held.1 != self.identity.common_ino {
             return fail(ErrorCode::RepoIdentityMismatch, "the repository was replaced while publishing to it");
         }
@@ -634,10 +670,15 @@ fn import_objects(staged: &Dir, git_dir: &Dir) -> Result<()> {
             }
             // Git removes files of this name if a crash leaves one behind.
             let temp = format!("tmp_obj_{}", tempname(Path::new("")).display());
-            let mut out = to.create_file_with(&temp, 0o444)?;
-            let done = std::io::copy(&mut from.open_file(name)?, &mut out)
-                .and_then(|_| dirfd::flush_file(&out))
-                .and_then(|()| to.rename_new(&temp, name));
+            let done = (|| -> std::io::Result<()> {
+                {
+                    let mut out = to.create_file_with(&temp, 0o444)?;
+                    std::io::copy(&mut from.open_file(name)?, &mut out)?;
+                    dirfd::flush_file(&out)?;
+                    // Close `out` BEFORE `rename_new` so Windows exclusive write handles succeed (P0-1)!
+                }
+                to.rename_new(&temp, name)
+            })();
             if let Err(e) = done {
                 let _ = to.unlink(&temp);
                 // Written by somebody else at the same moment.
@@ -674,8 +715,11 @@ fn create_branch(git_dir: &Dir, name: &str, commit: &str) -> Result<()> {
     let dir = heads.child(own).map_err(unusable)?;
 
     let lock = format!("{name}.lock");
-    let mut file = dir.create_file(&lock).map_err(|e| if e.kind() == ErrorKind::AlreadyExists { taken() } else { e.into() })?;
+    let file = dir
+        .create_file(&lock)
+        .map_err(|e| if e.kind() == ErrorKind::AlreadyExists { taken() } else { e.into() })?;
     let created = (|| {
+        let mut file = file;
         // While the lock is held, no Git process creates, packs or deletes this reference.
         match dir.lstat(name) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -687,6 +731,8 @@ fn create_branch(git_dir: &Dir, name: &str, commit: &str) -> Result<()> {
         }
         file.write_all(format!("{commit}\n").as_bytes())?;
         file.sync_all()?;
+        // Explicitly close our own lock file handle BEFORE `rename_new` on Windows (P0-1)!
+        drop(file);
         dir.rename_new(&lock, name).map_err(|e| if e.kind() == ErrorKind::AlreadyExists { taken() } else { e.into() })
     })();
     if created.is_err() {

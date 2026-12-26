@@ -1,16 +1,19 @@
+#[cfg(unix)]
 use std::{
     fs,
     io::{BufRead, BufReader},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
+use std::process::Command;
 use wovra_core::{
     Now,
     home::{Access, Device, Input, Limits, Role, Workspace},
 };
 use wovra_net::HomePki;
 use wovra_protocol::v1::HomeMode;
+#[cfg(unix)]
 use wovra_runner::handoff::git_safe;
 use wovra_store::{Durability, HomeDb};
 
@@ -18,8 +21,10 @@ fn wovra_bin() -> &'static str {
     env!("CARGO_BIN_EXE_wovra")
 }
 
+#[cfg(unix)]
 struct ChildGuard(Child);
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -27,6 +32,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[cfg(unix)]
 fn wait_for_file(path: &Path, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -40,6 +46,7 @@ fn wait_for_file(path: &Path, timeout: Duration) -> String {
     panic!("timed out waiting for ready file {}", path.display());
 }
 
+#[cfg(unix)]
 fn init_test_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).unwrap();
     let ok = |args: &[&str]| {
@@ -233,6 +240,7 @@ fn wovra_cli_backup_verify_restore_and_drills_smoke() {
 ///   5. `wovra task submit` -> `wovra task list` waits for real execution + independent verification
 ///   6. `wovra task merge` publishes atomically to `refs/heads/wovra/m3-<task>` while preserving
 ///      uncommitted user edits on checked-out `main`!
+#[cfg(unix)]
 #[test]
 fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
     let dir = tempfile::tempdir().unwrap();
@@ -588,6 +596,7 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
 /// `--engine-model claude=claude-only-model`) strictly prevents cross-engine model mismatch
 /// (`claude` + `model-alpha` stays queued!) AND forwards the exact selected `--model <id>` to the
 /// production adapter subprocess so identical prompts with different models produce distinct outputs!
+#[cfg(unix)]
 #[test]
 fn wovra_multiprocess_per_engine_model_binding_and_adapter_model_arg() {
     let dir = tempfile::tempdir().unwrap();
@@ -890,6 +899,7 @@ fn wovra_multiprocess_per_engine_model_binding_and_adapter_model_arg() {
 /// alive via `VerifyRenew`. With `WOVRA_VERIFY_LOG_UPLOAD_TIMEOUT_MS=800` and a 1.6s test:
 ///   (a) Slow PASS test (`sleep 1.6 && grep ...`) uploads log & converges to `succeeded`/`verified`;
 ///   (b) Slow FAIL test (`sleep 1.6 && exit 1`) uploads log & commits genuine `failed` (NO VerifyRelease loop!).
+#[cfg(unix)]
 #[test]
 fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -1191,6 +1201,7 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
 /// A hanging verification command (`sleep 30`) executed by the real `wovra runner start --verifier-only`
 /// process with `WOVRA_VERIFY_TIMEOUT_MS=1200` MUST kill its entire process group promptly, stop
 /// `VerifyRenew`, upload a timeout log, and converge the task to `failed` (well under 10s, NOT 30s)!
+#[cfg(unix)]
 #[test]
 fn wovra_multiprocess_hanging_verify_times_out_kills_process_group_and_fails_cleanly() {
     use std::sync::Arc;

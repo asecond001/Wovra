@@ -136,6 +136,10 @@ pub struct HomeServerConfig {
     pub tick_interval_ms: u64,
     /// Project-level defaults frozen onto ordinary client `Submit` BEFORE core dispatch (P0-4).
     pub project_defaults: ProjectTaskDefaults,
+    /// Shared update-draining flag (P0-2): when `true`, Home refuses new task submissions
+    /// (local RPC, `/v1/admin/tasks/submit`, WSS `/v1/sync` `Submit`) and pauses dispatching
+    /// new `Lease`s to queued tasks while keeping existing active attempts able to finish/stop.
+    pub draining_for_update: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HomeServerConfig {
@@ -160,6 +164,7 @@ impl HomeServerConfig {
             verification_timeout_ms: 30_000,
             tick_interval_ms: 250,
             project_defaults: ProjectTaskDefaults::default(),
+            draining_for_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -371,9 +376,29 @@ pub struct HomeRuntime {
     /// can deterministically interleave `Cancel`/`VerifyCancel` without blocking Tokio threads (R7 P1-3).
     hold_verify_leases_for_test: std::sync::atomic::AtomicBool,
     held_verify_leases_for_test: Mutex<Vec<(String, RunnerControlFrame)>>,
+    /// Shared update-draining flag blocking new submits & queued lease dispatch (P0-2).
+    draining_for_update: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HomeRuntime {
+    pub fn set_draining_for_update(&self, draining: bool) {
+        self.draining_for_update.store(draining, Ordering::SeqCst);
+    }
+
+    pub fn is_draining_for_update(&self) -> bool {
+        self.draining_for_update.load(Ordering::SeqCst)
+    }
+
+    /// Synchronizes with any in-flight DB / verification dispatch critical section after
+    /// toggling `draining_for_update` so no concurrent submit or lease dispatch can commit
+    /// unnoticed after preflight/shutdown starts scanning active tasks (P0-2).
+    pub fn sync_draining_critical_section(&self) {
+        let draining = self.is_draining_for_update();
+        if let Ok(mut db) = self.db.lock() {
+            db.set_dispatch_paused(draining);
+        }
+        let _v = self.verify_dispatch_lock.lock();
+    }
     fn wall_ms(&self) -> u64 {
         let base = now_wall_ms() as i128;
         let offset = self.clock_offset_ms.load(Ordering::SeqCst) as i128;
@@ -1228,10 +1253,11 @@ impl HomeRuntime {
     ///   `default_baseline_commit` as a full immutable hex OID.
     fn resolve_immutable_baseline(&self, explicit: Option<&str>) -> Result<Option<String>> {
         let rev_parse_in_repo = |repo: &Path, rev: &str| -> Result<String> {
+            let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
             let out = std::process::Command::new("git")
                 .current_dir(repo)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", null_dev)
                 .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
                 .output()
                 .map_err(|e| {
@@ -1675,6 +1701,7 @@ impl HomeRuntime {
                 .db
                 .lock()
                 .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            db.set_dispatch_paused(self.is_draining_for_update());
             let d = db.handle(&Input::Tick, now)?;
             // P0-5: Reset any pending verification whose assigned verifier disconnected or timed out!
             if let Ok(assignments) = db.list_verification_assignments() {
@@ -1953,6 +1980,12 @@ impl HomeRuntime {
     /// `route_task_decision(&effective_spec)`, generates `core_needs`, and freezes `M3TaskPayload`
     /// all from that exact same effective spec!
     pub fn submit_m3_task(&self, spec: M3TaskSubmitSpec) -> Result<M3TaskSubmitResult> {
+        if self.is_draining_for_update() {
+            return Err(NetError::Invalid(
+                "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation"
+                    .into(),
+            ));
+        }
         // 1. P0-3 & P1-4: Read and validate live `.wovra/verify.json` + `.wovra/m3-policy.json`
         //    fresh from disk on every new submit (single consistent snapshot, fail-closed)!
         let live_policy = self
@@ -2100,6 +2133,15 @@ impl HomeRuntime {
                 .db
                 .lock()
                 .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            // P0-2: Re-check draining flag INSIDE the DB lock so an in-flight submit can never
+            // commit after preflight/shutdown toggled draining + synchronized on the DB lock!
+            if self.is_draining_for_update() {
+                return Err(NetError::Invalid(
+                    "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation"
+                        .into(),
+                ));
+            }
+            db.set_dispatch_paused(false);
             let now = self.now();
             let d = db.handle_submit_tx(
                 &Input::Message {
@@ -2226,6 +2268,7 @@ impl HomeRuntime {
                 session: t.session.clone(),
                 rev: t.rev,
                 state: task_state_str(t.state).to_owned(),
+                has_active_attempt: t.active_attempt.is_some(),
                 engine: meta
                     .map(|m| m.engine.clone())
                     .unwrap_or_else(|| "codex".into()),
@@ -3091,6 +3134,23 @@ impl HomeRuntime {
                     .state()
                     .receipts
                     .contains_key(&(from.device.clone(), frame.command_id.clone()));
+                if !has_receipt && self.is_draining_for_update() {
+                    return Ok(HomeDispatch {
+                        replies: vec![(
+                            from.device.clone(),
+                            Body::Error(v1::Error {
+                                code: ErrorCode::InvalidMessage as i32,
+                                ref_id: frame.command_id.clone(),
+                                message: "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation".into(),
+                                ..Default::default()
+                            }),
+                        )],
+                        events: Vec::new(),
+                        actions: Vec::new(),
+                        disconnects: Vec::new(),
+                        narrowed_sessions: Vec::new(),
+                    });
+                }
                 is_active && authorized && !has_receipt
             };
             if should_enrich {
@@ -3152,6 +3212,35 @@ impl HomeRuntime {
                 .db
                 .lock()
                 .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let draining = self.is_draining_for_update();
+            db.set_dispatch_paused(draining);
+            // P0-2: Re-check draining flag INSIDE the DB lock for ANY new Submit command
+            // (plain WSS Submit OR pre-populated input Submit), while allowing idempotent replays
+            // of already-committed receipts AND allowing Cancel/Pause/Chunk/Complete/VerifyReport!
+            if draining
+                && let Body::Command(ref frame) = body
+                && let Ok(Kind::Submit(_)) = thaw_command(&frame.payload)
+                && !db
+                    .state()
+                    .receipts
+                    .contains_key(&(from.device.clone(), frame.command_id.clone()))
+            {
+                return Ok(HomeDispatch {
+                    replies: vec![(
+                        from.device.clone(),
+                        Body::Error(v1::Error {
+                            code: ErrorCode::InvalidMessage as i32,
+                            ref_id: frame.command_id.clone(),
+                            message: "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation".into(),
+                            ..Default::default()
+                        }),
+                    )],
+                    events: Vec::new(),
+                    actions: Vec::new(),
+                    disconnects: Vec::new(),
+                    narrowed_sessions: Vec::new(),
+                });
+            }
             let now = self.now();
             let before_access: BTreeMap<String, Access> = db
                 .state()
@@ -3951,6 +4040,7 @@ impl HomeServer {
             verify_dispatch_lock: Mutex::new(()),
             hold_verify_leases_for_test: std::sync::atomic::AtomicBool::new(false),
             held_verify_leases_for_test: Mutex::new(Vec::new()),
+            draining_for_update: Arc::clone(&cfg.draining_for_update),
         });
 
         // P0-5: Recover all pending `Verifying` tasks from `HomeDb` on startup.

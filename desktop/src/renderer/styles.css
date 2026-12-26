@@ -861,3 +861,20 @@ summary {
   padding: 3px 0;
   border-bottom: 1px dashed var(--border-color);
 }
+
+/* Host-owned auto-updater bar (fixed high-contrast colors, immune to theme.json) */
+.host-update-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: #0d1b2a;
+  color: #f0f6fc;
+  border-bottom: 1px solid #304966;
+  font-size: 12px;
+}
+
+.host-update-bar .host-actions {
+  margin-left: auto;
+}

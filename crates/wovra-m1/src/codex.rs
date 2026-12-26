@@ -133,7 +133,7 @@ impl CodexAdapter {
     /// An explicit binary always wins, even if it is missing: silently running a different
     /// Codex than the one requested would hide the mistake.
     pub fn new(config: CodexConfig) -> Self {
-        let home = env::var_os("HOME").map(PathBuf::from);
+        let home = crate::util::user_home_dir();
         let binary = config.binary.or_else(|| discover(home.as_deref()));
         let auth_home = config
             .auth_home
@@ -341,7 +341,14 @@ fn discover(home: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = home.map(|h| h.join(".local/bin/codex")).into_iter().collect();
     candidates.push("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex".into());
     candidates.push("/Applications/Codex.app/Contents/Resources/codex".into());
-    if let Some(path) = env::var_os("PATH") {
+    if cfg!(windows) {
+        candidates.extend(crate::adapter::windows_binary_candidates(
+            "codex",
+            env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+            env::var_os("APPDATA").as_deref().map(Path::new),
+            env::var_os("PATH").as_deref(),
+        ));
+    } else if let Some(path) = env::var_os("PATH") {
         candidates.extend(env::split_paths(&path).map(|d| d.join("codex")));
     }
     candidates.retain(|p| p.is_file());
@@ -561,8 +568,10 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
         let quoted = s.replace('/', "\\/");
         t.replace(s.as_str(), "[redacted]").replace(&quoted, "[redacted]")
     });
-    if let Some(home) = env::var("HOME").ok().filter(|h| h.len() > 1) {
-        text = text.replace(&home, "~");
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = env::var(var).ok().filter(|h| h.len() > 1) {
+            text = text.replace(&home, "~");
+        }
     }
     // PEM blocks; an unterminated one is removed to the end of the text.
     while let Some(start) = text.find("-----BEGIN ") {

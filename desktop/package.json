@@ -2,16 +2,21 @@
   "name": "wovra-desktop",
   "version": "0.1.0",
   "private": true,
-  "description": "Wovra minimal Electron + React desktop shell over wovrad Unix socket IPC",
+  "author": "Wovra Contributors",
+  "description": "Wovra Electron + React desktop workbench over wovrad local IPC",
   "main": "out/main/main/main.js",
   "scripts": {
     "build:main": "tsc -p tsconfig.main.json",
     "build:renderer": "vite build",
     "build": "npm run build:main && npm run build:renderer",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit",
+    "gen:icons": "node scripts/gen-icons.mjs",
+    "pack:mac": "electron-builder --mac dmg zip --arm64 --publish never -c.generateUpdatesFilesForAllChannels=true",
+    "pack:win": "electron-builder --win nsis --x64 --publish never -c.generateUpdatesFilesForAllChannels=true",
     "start": "electron ."
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "protobufjs": "^7.4.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
@@ -22,7 +27,96 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^35.0.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
+  },
+  "build": {
+    "appId": "com.asecond.wovra",
+    "productName": "Wovra",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../crates/wovrad/proto/wovra/local/v1/local.proto",
+        "to": "proto/wovra/local/v1/local.proto"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.icns",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extraResources": [
+        {
+          "from": "../target/release/wovrad",
+          "to": "bin/wovrad"
+        },
+        {
+          "from": "../target/release/wovra",
+          "to": "bin/wovra"
+        }
+      ]
+    },
+    "dmg": {
+      "artifactName": "Wovra-${version}-${arch}.dmg"
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "artifactName": "Wovra-Setup-${version}.exe",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "../target/release/wovrad.exe",
+          "to": "bin/wovrad.exe"
+        },
+        {
+          "from": "../target/release/wovra.exe",
+          "to": "bin/wovra.exe"
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "artifactName": "Wovra-Setup-${version}.exe"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "asecond001",
+        "repo": "Wovra"
+      }
+    ]
   }
 }

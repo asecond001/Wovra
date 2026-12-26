@@ -1,0 +1,283 @@
+name: Release Desktop (macOS arm64 & Windows x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos-arm64:
+    name: Build & Package macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run Rust clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Package macOS arm64 (.dmg, .zip, latest-mac.yml)
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          CSC_NAME: ${{ secrets.MAC_CSC_NAME }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: sh scripts/package-mac.sh
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wovra-macos-arm64
+          path: |
+            desktop/dist/Wovra-*-arm64.dmg
+            desktop/dist/Wovra-*-arm64-mac.zip
+            desktop/dist/latest-mac.yml
+            desktop/dist/*.blockmap
+          if-no-files-found: error
+
+  windows-x64:
+    name: Build & Package Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Run Rust workspace tests (cross-platform + Windows Named Pipe, SDDL ACL, real file ID & fail-closed isolation)
+        run: cargo test --workspace --exclude wovra-ffi
+
+      - name: Run Rust clippy (-D warnings)
+        run: cargo clippy --workspace --exclude wovra-ffi --all-targets -- -D warnings
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Package Windows x64 (NSIS Setup .exe, latest.yml)
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: ./scripts/package-win.ps1
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wovra-windows-x64
+          path: |
+            desktop/dist/Wovra-Setup-*.exe
+            desktop/dist/latest.yml
+            desktop/dist/*.blockmap
+          if-no-files-found: error
+
+  publish-release:
+    name: Verify Manifests & Publish GitHub Release
+    needs: [macos-arm64, windows-x64]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (for desktop/package.json version check)
+        uses: actions/checkout@v4
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: wovra-macos-arm64
+          path: release-assets
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: wovra-windows-x64
+          path: release-assets
+
+      - name: Verify tag matches desktop/package.json and latest manifests match artifact SHA-512 & byte sizes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, re, sys
+
+          tag = os.environ["TAG_NAME"].strip()
+          if not tag.startswith("v"):
+              sys.exit(f"Tag {tag!r} must start with 'v'")
+          tag_version = tag[1:]
+
+          with open("desktop/package.json", "r", encoding="utf-8") as f:
+              pkg_version = str(json.load(f).get("version", "")).strip()
+          if not pkg_version or pkg_version != tag_version:
+              sys.exit(f"Version mismatch: tag={tag!r} ({tag_version!r}) != desktop/package.json ({pkg_version!r})")
+
+          assets_dir = "release-assets"
+          if not os.path.isdir(assets_dir):
+              sys.exit("release-assets directory missing")
+
+          def strip_quotes(s: str) -> str:
+              s = s.strip()
+              if len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"')):
+                  return s[1:-1]
+              return s
+
+          def parse_manifest(path: str):
+              with open(path, "r", encoding="utf-8") as f:
+                  lines = f.read().splitlines()
+              top = {}
+              files = []
+              in_files = False
+              current = None
+              for raw in lines:
+                  if not raw.strip() or raw.lstrip().startswith("#"):
+                      continue
+                  if not raw.startswith(" "):
+                      in_files = False
+                      if current is not None:
+                          files.append(current)
+                          current = None
+                      m = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", raw)
+                      if m:
+                          k, v = m.group(1), strip_quotes(m.group(2))
+                          if k == "files":
+                              in_files = True
+                          else:
+                              top[k] = v
+                  elif in_files:
+                      s = raw.strip()
+                      if s.startswith("- "):
+                          if current is not None:
+                              files.append(current)
+                          current = {}
+                          s = s[2:].strip()
+                      if current is not None:
+                          m = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", s)
+                          if m:
+                              current[m.group(1)] = strip_quotes(m.group(2))
+              if current is not None:
+                  files.append(current)
+              return top, files
+
+          def verify_file(rel_name: str, expected_sha512: str, expected_size):
+              if not rel_name or ".." in rel_name or "/" in rel_name or "\\" in rel_name or any(c.isspace() for c in rel_name):
+                  sys.exit(f"Unsafe or whitespace artifact filename in manifest: {rel_name!r}")
+              full = os.path.join(assets_dir, rel_name)
+              if not os.path.isfile(full):
+                  sys.exit(f"Manifest references missing artifact: {rel_name!r}")
+              actual_size = os.path.getsize(full)
+              if expected_size is not None:
+                  try:
+                      exp_int = int(expected_size)
+                  except ValueError:
+                      sys.exit(f"Invalid size {expected_size!r} for {rel_name!r}")
+                  if actual_size != exp_int:
+                      sys.exit(f"Size mismatch for {rel_name!r}: actual={actual_size} != manifest={exp_int}")
+              h = hashlib.sha512()
+              with open(full, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              actual_sha512 = base64.b64encode(h.digest()).decode("ascii")
+              if actual_sha512 != expected_sha512:
+                  sys.exit(f"SHA-512 mismatch for {rel_name!r}: actual={actual_sha512} != manifest={expected_sha512}")
+              print(f"VERIFIED {rel_name}: size={actual_size} sha512={actual_sha512[:16]}...")
+
+          for manifest_name in ("latest-mac.yml", "latest.yml"):
+              mpath = os.path.join(assets_dir, manifest_name)
+              if not os.path.isfile(mpath):
+                  sys.exit(f"Required update manifest missing: {manifest_name}")
+              top, files = parse_manifest(mpath)
+              mver = top.get("version", "")
+              if mver != pkg_version:
+                  sys.exit(f"{manifest_name} version {mver!r} != package.json {pkg_version!r}")
+              top_path = top.get("path", "")
+              top_sha = top.get("sha512", "")
+              if not top_path or not top_sha:
+                  sys.exit(f"{manifest_name} missing top-level path or sha512")
+              if manifest_name == "latest.yml":
+                  expected_win_exe = f"Wovra-Setup-{pkg_version}.exe"
+                  if top_path != expected_win_exe:
+                      sys.exit(f"latest.yml path {top_path!r} != expected hyphenated installer {expected_win_exe!r}")
+              verify_file(top_path, top_sha, None)
+              if not files:
+                  sys.exit(f"{manifest_name} has empty files list")
+              for entry in files:
+                  url = entry.get("url", "")
+                  sha = entry.get("sha512", "")
+                  if not url or not sha:
+                      sys.exit(f"{manifest_name} file entry missing url or sha512: {entry}")
+                  verify_file(url, sha, entry.get("size"))
+
+          print(f"All release manifests and artifacts verified for {tag} (v{pkg_version}).")
+          PY
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      - name: Create or update GitHub Release with installers and auto-update manifests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          assets=(release-assets/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
+          if gh release view "$TAG_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${assets[@]}" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG_NAME" "${assets[@]}" \
+              --repo "${{ github.repository }}" \
+              --title "Wovra $TAG_NAME" \
+              --generate-notes
+          fi

@@ -138,7 +138,7 @@ impl Client {
     pub fn send(&mut self, body: Req) -> u64 {
         let id = self.next;
         self.next += 1;
-        self.stream.write_all(&wovrad::encode_frame(&LocalRequest { request_id: id, body: Some(body) }).unwrap()).unwrap();
+        self.stream.write_all(&wovrad::encode_frame(&LocalRequest { request_id: id, auth_token: String::new(), body: Some(body) }).unwrap()).unwrap();
         id
     }
 

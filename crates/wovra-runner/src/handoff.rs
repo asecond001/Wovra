@@ -100,14 +100,15 @@ pub struct BundleVerificationResult {
 /// Builds a `git` Command with system/global config, untrusted hooks, smudge/clean filters,
 /// fsmonitor, and gpgsign completely isolated/disabled (P1-11).
 pub fn git_safe(cwd: &Path) -> Command {
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
-            "core.hooksPath=/dev/null",
+            &format!("core.hooksPath={null_dev}"),
             "-c",
             "filter.lfs.smudge=",
             "-c",

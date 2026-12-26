@@ -13,6 +13,7 @@ import type {
 import * as contract from "./contract";
 import type { DaemonIdentity } from "./localIpc";
 import { withDaemon } from "./session";
+import { updater } from "./updater";
 import * as v from "./validate";
 import { assertTrustedSender, registerFlushHandler } from "./windows";
 
@@ -425,5 +426,13 @@ export function registerIpcHandlers(): void {
   });
   handle("wovra:m3:listAdapters", 0, async () =>
     contract.m3AdaptersList(await callM3("m3.adapters.list"))
+  );
+
+  // -------------------------------------------------------------- In-app auto-updater
+  handle("wovra:updater:getState", 0, async () => updater.getState());
+  handle("wovra:updater:check", 0, async () => updater.checkForUpdates());
+  handle("wovra:updater:download", 0, async () => updater.downloadUpdate());
+  handle("wovra:updater:install", 1, async (options) =>
+    updater.installUpdate(v.updaterInstallOptions(options))
   );
 }

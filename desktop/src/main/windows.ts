@@ -18,6 +18,12 @@ const FLUSH_TIMEOUT_MS = 5_000;
 const trustedWindows = new Map<number, BrowserWindow>();
 const pendingFlushes = new Map<string, (ok: boolean) => void>();
 let quitting = false;
+let quitCancelledListener: (() => void) | null = null;
+
+/** Registers a callback invoked if a user cancels an in-progress app quit (e.g. update restart). */
+export function onQuitCancelled(cb: (() => void) | null): void {
+  quitCancelledListener = cb;
+}
 
 /** True only for the packaged entry document: exact file, no query, no fragment. */
 function isEntryUrl(url: string): boolean {
@@ -106,6 +112,31 @@ function requestFlush(wc: WebContents): Promise<boolean> {
 }
 
 /**
+ * Flushes unsaved drafts across every open workbench window before an in-app update
+ * pauses daemon reconnection and shuts down `wovrad`. Any failed flush aborts the update.
+ */
+export async function flushAllOpenWindows(): Promise<{
+  ok: boolean;
+  flushedCount: number;
+  failedCount: number;
+}> {
+  const targets = [...trustedWindows.values()].filter(
+    (win) => !win.isDestroyed() && !win.webContents.isLoadingMainFrame()
+  );
+  if (targets.length === 0) {
+    return { ok: true, flushedCount: 0, failedCount: 0 };
+  }
+  const results = await Promise.all(
+    targets.map((win) =>
+      requestFlush(win.webContents).catch(() => false)
+    )
+  );
+  const flushedCount = results.filter(Boolean).length;
+  const failedCount = results.length - flushedCount;
+  return { ok: failedCount === 0, flushedCount, failedCount };
+}
+
+/**
  * Holds a close until the latest draft is on disk. If the page reports new input between
  * the flush and the unload (`will-prevent-unload`), the close simply goes round again.
  */
@@ -143,6 +174,7 @@ function coordinateClose(win: BrowserWindow): void {
       } else {
         phase = "open";
         quitting = false;
+        quitCancelledListener?.();
       }
     });
   });

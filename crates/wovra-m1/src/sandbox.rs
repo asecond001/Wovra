@@ -242,21 +242,26 @@ impl WorkspaceGuard {
     /// Fails if the root's path now names something else. Access through the handle would
     /// still reach the original directory, but the user would be shown the wrong place.
     pub fn verify_root(&self) -> Result<()> {
-        let same = fs::symlink_metadata(&self.root.path)
-            .is_ok_and(|m| m.is_dir() && crate::util::dev_ino(&m) == self.root.id);
+        let same = fs::symlink_metadata(&self.root.path).is_ok_and(|m| m.is_dir())
+            && crate::util::path_dev_ino(&self.root.path).is_ok_and(|id| id == self.root.id);
         if same {
             return Ok(());
         }
         fail(ErrorCode::WorkspaceBindingMismatch, "the workspace directory was moved or replaced since it was opened")
     }
 
-    /// Accepts a relative path, or an absolute one that lexically starts with the root.
+    /// Accepts a relative path, or an absolute one that lexically starts with the root
+    /// (supporting both Unix `/...` and Windows drive-letter `C:\...` / `\\?\C:\...` roots).
     pub fn parse(&self, requested: &str) -> Result<RelPath> {
         if requested.starts_with('/')
             && let Ok(rest) = Path::new(requested).strip_prefix(&self.root.path)
         {
             let rest = rest.to_str().unwrap_or_default();
             return RelPath::parse(if rest.is_empty() { "." } else { rest });
+        }
+        #[cfg(windows)]
+        if let Some(rel) = normalize_windows_subpath(&self.root.path.to_string_lossy(), requested) {
+            return RelPath::parse(&rel);
         }
         RelPath::parse(requested)
     }
@@ -367,14 +372,18 @@ impl WorkspaceGuard {
             Err(e) => return Err(e.into()),
         };
         let temp = format!(".{}-{}{TEMP_SUFFIX}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-        let mut file = dir.create_file(&temp)?;
         let result = (|| {
-            file.write_all(content.as_bytes())?;
-            if let Some(mode) = old_mode {
-                set_mode(&file, mode)?;
-            }
-            file.sync_all()?;
-            let written = stat_file(&file)?.id();
+            let written = {
+                let mut file = dir.create_file(&temp)?;
+                file.write_all(content.as_bytes())?;
+                if let Some(mode) = old_mode {
+                    set_mode(&file, mode)?;
+                }
+                file.sync_all()?;
+                stat_file(&file)?.id()
+                // `file` handle is explicitly closed BEFORE `dir.rename` so Windows `share_mode(0)`
+                // never blocks atomic replacement (P0-1)!
+            };
             // The handle already keeps the write in the approved directory. Looking the path up
             // again only tells whether that directory is still where the caller thinks it is.
             let in_place = || -> Result<bool> { Ok(self.parent(&path, false)?.0.stat()?.id() == id) };
@@ -550,6 +559,41 @@ fn set_mode(_: &File, _: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Normalizes a Windows absolute path that strictly resides inside `root` into a forward-slash
+/// relative path suitable for [`RelPath::parse`]. Returns `None` for UNC network shares, cross-drive
+/// paths, paths outside `root`, or paths containing `:` after the drive prefix (NTFS ADS!).
+pub fn normalize_windows_subpath(root: &str, requested: &str) -> Option<String> {
+    fn strip_verbatim(s: &str) -> &str {
+        s.strip_prefix(r"\\?\").unwrap_or(s)
+    }
+    let root_norm = strip_verbatim(root).replace('\\', "/");
+    let req_norm = strip_verbatim(requested).replace('\\', "/");
+    // Must be a drive-letter absolute path (`X:/...`), never a UNC share (`//server/share`).
+    let is_drive_abs = |s: &str| -> bool {
+        let b = s.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+    };
+    if !is_drive_abs(&root_norm) || !is_drive_abs(&req_norm) {
+        return None;
+    }
+    // Reject NTFS alternate data streams (any second `:` after the drive letter).
+    if req_norm[2..].contains(':') {
+        return None;
+    }
+    let root_trimmed = root_norm.trim_end_matches('/');
+    let root_fold = root_trimmed.to_ascii_lowercase();
+    let req_fold = req_norm.to_ascii_lowercase();
+    if req_fold == root_fold || req_fold == format!("{root_fold}/") {
+        return Some(".".into());
+    }
+    let prefix = format!("{root_fold}/");
+    if !req_fold.starts_with(&prefix) {
+        return None;
+    }
+    let rel = &req_norm[root_trimmed.len() + 1..];
+    Some(if rel.is_empty() { ".".into() } else { rel.to_owned() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +619,36 @@ mod tests {
             RelPath::parse(ok).unwrap();
         }
         assert_eq!(RelPath::parse("./a//b/").unwrap().display(), "a/b");
+    }
+
+    #[test]
+    fn windows_subpath_normalizer_accepts_root_children_and_blocks_escapes_unc_and_ads() {
+        let root = r"\\?\C:\Users\Dev\Repo";
+        // Case-insensitive match inside root (normalizes backslashes -> forward slashes for RelPath)
+        assert_eq!(
+            normalize_windows_subpath(root, r"c:\users\dev\repo\src\main.rs").as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            normalize_windows_subpath(root, r"\\?\C:\Users\Dev\Repo").as_deref(),
+            Some(".")
+        );
+        // Cross-drive, sibling prefix confusion, UNC shares, and NTFS ADS must all return None
+        for bad in [
+            r"D:\Users\Dev\Repo\src\main.rs",
+            r"C:\Users\Dev\Repo2\src\main.rs",
+            r"\\server\share\src\main.rs",
+            r"\\?\UNC\server\share\a.txt",
+            r"C:\Users\Dev\Repo\file.txt:hidden_stream",
+            r"C:\Users\Dev\Repo\file.txt::$DATA",
+        ] {
+            assert_eq!(normalize_windows_subpath(root, bad), None, "must reject {bad:?}");
+        }
+        // Traversal or Windows reserved device names inside the normalized path are still rejected by RelPath::parse
+        let traversed = normalize_windows_subpath(root, r"C:\Users\Dev\Repo\..\secret.txt").unwrap();
+        assert_eq!(denied(&traversed), ErrorCode::PathDenied);
+        let reserved = normalize_windows_subpath(root, r"C:\Users\Dev\Repo\sub\NUL.txt").unwrap();
+        assert_eq!(denied(&reserved), ErrorCode::PathDenied);
     }
 
     #[test]
@@ -786,5 +860,71 @@ mod tests {
             assert_eq!(names, ["marker"], "a write escaped the workspace");
             assert_eq!(fs::read_to_string(f.outside.join("marker")).unwrap(), "MARKER");
         }
+    }
+
+    #[test]
+    fn atomic_write_create_overwrite_and_failed_rename_preserves_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let guard = WorkspaceGuard::new(&ws, &["src".into()], &["src".into()]).unwrap();
+
+        // 1. Fresh creation
+        guard.write_string("src/doc.txt", "version-1").unwrap();
+        assert_eq!(guard.read_to_string("src/doc.txt").unwrap(), "version-1");
+
+        // 2. Atomic overwrite (closes temp handle before rename; never deletes dst first)
+        guard.write_string("src/doc.txt", "version-2").unwrap();
+        assert_eq!(guard.read_to_string("src/doc.txt").unwrap(), "version-2");
+
+        // 3. Failure right before rename leaves the original file 100% intact and cleans up temp
+        {
+            let _fault = fault::Fault::set("sandbox.before_rename", "src/doc.txt", || {
+                fail(ErrorCode::Io, "simulated rename failure")
+            });
+            let err = guard.write_string("src/doc.txt", "version-3-aborted").unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Io);
+        }
+        assert_eq!(guard.read_to_string("src/doc.txt").unwrap(), "version-2");
+        let left: Vec<_> = fs::read_dir(ws.join("src")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.iter().filter(|n| n.to_string_lossy().ends_with(TEMP_SUFFIX)).count(), 0);
+    }
+
+    #[test]
+    fn dir_rename_new_is_exclusive_and_file_identity_is_real() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let dir = Dir::open(&root).unwrap();
+
+        {
+            let mut f = dir.create_file("existing.txt").unwrap();
+            f.write_all(b"ORIGINAL").unwrap();
+            f.sync_all().unwrap();
+        }
+        {
+            let mut f = dir.create_file("candidate.tmp").unwrap();
+            f.write_all(b"NEW-CONTENT").unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Exclusive rename must refuse to clobber an existing file and preserve ORIGINAL intact.
+        let err = dir.rename_new("candidate.tmp", "existing.txt").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(root.join("existing.txt")).unwrap(), "ORIGINAL");
+
+        // Exclusive rename onto a fresh target succeeds.
+        dir.rename_new("candidate.tmp", "published.txt").unwrap();
+        assert_eq!(fs::read_to_string(root.join("published.txt")).unwrap(), "NEW-CONTENT");
+
+        // Real volume/file identity & link count (never fake `(0, 0)`).
+        let id_existing = crate::util::path_dev_ino(&root.join("existing.txt")).unwrap();
+        let id_published = crate::util::path_dev_ino(&root.join("published.txt")).unwrap();
+        assert_ne!(id_existing, (0, 0));
+        assert_ne!(id_published, (0, 0));
+        assert_ne!(id_existing, id_published);
+        assert_eq!(id_existing, crate::util::path_dev_ino(&root.join("existing.txt")).unwrap());
+        let st = dir.lstat("existing.txt").unwrap();
+        assert_eq!(st.id(), id_existing);
+        assert_eq!(st.links, 1);
     }
 }

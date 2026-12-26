@@ -1,6 +1,15 @@
-use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    env,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 use wovra_m1::CodexConfig;
-use wovrad::{DaemonConfig, DaemonState, LocalListener, default_replica_path, serve_listener};
+use wovrad::{
+    DaemonConfig, DaemonState, LocalListener, default_replica_path, serve_listener,
+    windows_default_pipe_name,
+};
 
 const USAGE: &str = "wovrad [--socket PATH] [--db PATH] [--workspace ID] [--workspace-dir DIR]
        [--state-dir DIR] [--account ID] [--rebind-workspace] [--claim-replica]
@@ -20,14 +29,28 @@ needs --claim-replica once, to confirm that it is this account's.";
 /// How often postponed erasure and directory removal are tried again.
 const MAINTENANCE: Duration = Duration::from_secs(30);
 
+fn default_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir).join("Wovra");
+        }
+    }
+    wovra_m1::util::user_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".wovra")
+}
+
 fn config(args: &[String]) -> Result<DaemonConfig, String> {
-    let base = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".wovra");
+    let base = default_base_dir();
     let path = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut db = path("WOVRA_DB");
+    let explicit_socket = path("WOVRA_SOCKET");
+    let mut socket_overridden = explicit_socket.is_some();
     let mut c = DaemonConfig::new(
         PathBuf::new(),
         env::var("WOVRA_WORKSPACE").unwrap_or_else(|_| "w1".into()),
-        path("WOVRA_SOCKET").unwrap_or_else(|| base.join("wovrad.sock")),
+        explicit_socket.unwrap_or_else(|| base.join("wovrad.sock")),
     );
     c.workspace_dir = path("WOVRA_WORKSPACE_DIR");
     c.codex = CodexConfig { binary: path("WOVRA_CODEX_BIN"), auth_home: None };
@@ -43,7 +66,10 @@ fn config(args: &[String]) -> Result<DaemonConfig, String> {
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
-            "--socket" => c.socket_path = value.into(),
+            "--socket" => {
+                c.socket_path = value.into();
+                socket_overridden = true;
+            }
             "--db" => db = Some(value.into()),
             "--workspace" => c.workspace = value.clone(),
             "--workspace-dir" => c.workspace_dir = Some(value.into()),
@@ -51,6 +77,9 @@ fn config(args: &[String]) -> Result<DaemonConfig, String> {
             "--account" => c.account = value.clone(),
             _ => return Err(format!("unknown option {flag}")),
         }
+    }
+    if cfg!(windows) && !socket_overridden {
+        c.socket_path = PathBuf::from(windows_default_pipe_name(&c.account, &c.workspace));
     }
     c.db_path = db.unwrap_or_else(|| {
         // The device identity stays shared by all accounts of this installation.
@@ -89,24 +118,28 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     let socket_path = config.socket_path.clone();
     let db_path = config.db_path.clone();
     let state = DaemonState::open(config).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
-    let listener =
-        LocalListener::bind(&socket_path).map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
+    // P1-7: Authoritative Windows IPC token always lives at `<state_dir>/ipc.token`
+    // and is echoed verbatim as `ipc_token_path` in the startup ready JSON.
+    let listener = LocalListener::bind_with_token_dir(&socket_path, state.state_root())
+        .map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
     // Only a daemon that clients can reach continues work accepted before a restart.
     let resumed = state.engine().resume_accepted_graphs().map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "status": "ready",
-            "pid": std::process::id(),
-            "socket": socket_path,
-            "db": db_path,
-            "account_id": state.engine().account_id(),
-            "workspace_id": state.engine().workspace_id(),
-            "workspace_dir": state.engine().workspace_dir(),
-            "repo_identity": state.engine().repo_identity(),
-            "resumed": resumed,
-        })
-    );
+    let mut ready = serde_json::json!({
+        "status": "ready",
+        "pid": std::process::id(),
+        "daemon_instance_id": state.daemon_instance_id(),
+        "socket": socket_path,
+        "db": db_path,
+        "account_id": state.engine().account_id(),
+        "workspace_id": state.engine().workspace_id(),
+        "workspace_dir": state.engine().workspace_dir(),
+        "repo_identity": state.engine().repo_identity(),
+        "resumed": resumed,
+    });
+    if let Some(tok_path) = listener.token_path() {
+        ready["ipc_token_path"] = serde_json::json!(tok_path);
+    }
+    println!("{ready}");
 
     let engine = Arc::clone(state.engine());
     tokio::spawn(async move {
@@ -122,8 +155,13 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     });
 
     let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (ipc_stop, ipc_stopped) = tokio::sync::oneshot::channel();
+    state.attach_shutdown_sender(ipc_stop);
     tokio::spawn(async move {
-        stop_requested().await;
+        tokio::select! {
+            _ = stop_requested() => {}
+            _ = ipc_stopped => {}
+        }
         let _ = stop.send(());
     });
     let engine = Arc::clone(state.engine());

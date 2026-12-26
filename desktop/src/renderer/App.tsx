@@ -16,6 +16,7 @@ import type {
   PendingBubble,
   PingInfo,
   ThemeConfig,
+  UpdaterState,
 } from "../shared/types";
 import { DeclarativePluginPane } from "./DeclarativePluginPane";
 import { DevicesPairingPanel } from "./DevicesPairingPanel";
@@ -26,6 +27,7 @@ import {
   describeOutcome,
   HostAlert,
   HostApprovalBar,
+  HostUpdateBar,
   pendingBinding,
   type DiffReview,
 } from "./HostBar";
@@ -65,6 +67,8 @@ export function App() {
   const [overview, setOverview] = useState<M1Overview | null>(null);
   const [fleet, setFleet] = useState<M3FleetStatus | null>(null);
   const [fleetError, setFleetError] = useState<string | null>(null);
+  const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
+  const [updaterBusy, setUpdaterBusy] = useState(false);
   const [leftTab, setLeftTab] = useState<"buddies" | "devices" | "fleet">("buddies");
   const [selectedGraphId, setSelectedGraphId] = useState<string | null>(null);
   const [buddyId, setBuddyId] = useState<string | null>(null);
@@ -132,6 +136,71 @@ export function App() {
       });
     return fleetInFlight.current;
   }, []);
+
+  const refreshUpdater = useCallback((): Promise<void> => {
+    return window.wovra
+      .updaterGetState()
+      .then((st) => setUpdaterState(st))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    void refreshUpdater();
+  }, [refreshUpdater]);
+
+  const checkForUpdates = async () => {
+    if (updaterBusy) return;
+    setUpdaterBusy(true);
+    try {
+      const next = await window.wovra.updaterCheck();
+      setUpdaterState(next);
+      if (next.phase === "available") {
+        setStatus(`发现新版本 v${next.availableVersion}，可点击下载更新`);
+      } else if (next.phase === "not-available") {
+        setStatus("当前已是最新版本");
+      } else if (next.phase === "error") {
+        setStatus(`检查更新失败: ${next.error}`);
+      }
+    } catch (err) {
+      setStatus(`检查更新失败: ${errorText(err)}`);
+    } finally {
+      setUpdaterBusy(false);
+    }
+  };
+
+  const downloadUpdate = async () => {
+    if (updaterBusy) return;
+    setUpdaterBusy(true);
+    try {
+      const next = await window.wovra.updaterDownload();
+      setUpdaterState(next);
+      if (next.phase === "downloaded") {
+        setStatus(`v${next.availableVersion} 下载完成，点击「重启并安装」生效`);
+      } else if (next.phase === "error") {
+        setStatus(`下载更新失败: ${next.error}`);
+      }
+    } catch (err) {
+      setStatus(`下载更新失败: ${errorText(err)}`);
+    } finally {
+      setUpdaterBusy(false);
+    }
+  };
+
+  const installUpdate = async (forceWithActiveTasks: boolean) => {
+    if (updaterBusy) return;
+    setUpdaterBusy(true);
+    try {
+      const res = await window.wovra.updaterInstall(
+        forceWithActiveTasks ? { forceWithActiveTasks: true } : undefined
+      );
+      await refreshUpdater();
+      setStatus(res.message);
+    } catch (err) {
+      setStatus(`安装更新失败: ${errorText(err)}`);
+    } finally {
+      setUpdaterBusy(false);
+    }
+  };
 
   const connected = overview !== null;
   const anyActive = overview?.graphs.some(isActive) ?? false;
@@ -658,6 +727,19 @@ export function App() {
       <div className="status-strip" role="status">
         {status}
       </div>
+
+      <HostUpdateBar
+        state={updaterState}
+        busy={updaterBusy}
+        onCheck={() => void checkForUpdates()}
+        onDownload={() => void downloadUpdate()}
+        onInstall={(force) => void installUpdate(force)}
+        onDefer={() =>
+          setUpdaterState((prev) =>
+            prev ? { ...prev, blockedByActiveTasks: false, activeTasks: [] } : prev
+          )
+        }
+      />
 
       {connectionError && (
         <HostAlert tone="error" name="connection">

@@ -22,6 +22,7 @@ use std::{
 use tokio::sync::watch;
 use wovra_net::IsolationLevel;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const SANDBOX_PATH_ALLOWLIST: &str =
     "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 
@@ -67,7 +68,9 @@ impl PlatformIsolation {
 
 struct SandboxScratch {
     _root: tempfile::TempDir,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     home_dir: PathBuf,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     tmp_dir: PathBuf,
 }
 
@@ -153,6 +156,7 @@ fn resolve_extra_exec_literal(program: &str) -> Option<PathBuf> {
     Some(canon)
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_variables))]
 fn build_sandbox_std_command(
     canon_work: &Path,
     scratch: &SandboxScratch,
@@ -318,6 +322,16 @@ pub fn probe_platform_isolation(
                 IsolationLevel::None
             }
         }
+        "windows" => {
+            // ADR §2 & §7 M3: Windows has no hardware-verified OS sandbox yet; honestly report
+            // at most `Worktree` when Git is present and keep arbitrary shell execution fail-closed!
+            notes.push("windows_os_sandbox_unverified=true".into());
+            if git_ok {
+                IsolationLevel::Worktree
+            } else {
+                IsolationLevel::None
+            }
+        }
         _ => {
             notes.push("unsupported_or_unverified_os".into());
             IsolationLevel::None
@@ -393,8 +407,18 @@ fn kill_process_group_hard(pgid: u32) {
         .status();
 }
 
+#[cfg(windows)]
+fn kill_process_group_hard(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 async fn terminate_and_reap(child: &mut tokio::process::Child, pid: Option<u32>) {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(pgid) = pid {
         kill_process_group_hard(pgid);
     }
@@ -439,6 +463,13 @@ pub async fn run_sandboxed_command_async(
         // Safe Rust API (std 1.64+): place child in its own process group (pgid == child.pid).
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        // Safe Rust std API: CREATE_NEW_PROCESS_GROUP (0x0000_0200) so `taskkill /F /T /PID`
+        // terminates the entire child process tree cleanly.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
 
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
@@ -465,7 +496,7 @@ pub async fn run_sandboxed_command_async(
         stdout_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
         stderr_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
     ) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(pgid) = pid {
             kill_process_group_hard(pgid);
         }
@@ -562,7 +593,7 @@ pub async fn run_sandboxed_command_async(
 
                 // P1-1: Even on normal exit after both pipes close, hard-kill any surviving
                 // detached grandchild still in the child's process group (e.g. closed stdout+stderr)!
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Some(pgid) = child_pid {
                     kill_process_group_hard(pgid);
                 }

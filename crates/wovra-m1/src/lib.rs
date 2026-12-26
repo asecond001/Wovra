@@ -50,7 +50,7 @@ pub use claude::{ClaudeAdapter, ClaudeConfig};
 pub use codex::{AdapterCapabilities, CodexAdapter, CodexConfig, EngineSpec, FileEdit, StreamEvent};
 pub use config::{LayoutConfig, PluginManifest, ThemeConfig, ThemeLoadResult};
 pub use demo::DemoMode;
-pub use engine::{EngineConfig, M1Engine, NewTask, PluginView, RunLimits};
+pub use engine::{ActiveUpdateBlocker, EngineConfig, M1Engine, NewTask, PluginView, RunLimits, StageHook};
 pub use error::{ErrorCode, M1Error, Result};
 pub use git_iso::{IntegrationOutcome, RepoIdentity};
 pub use graph::{

@@ -51,6 +51,7 @@ const DENIED_RULE: &str = "(deny file-read* file-write* (subpath (param \"DENIED
 /// Read-only profile for Git queries in the user's workspace: the repository, the system
 /// toolchain and nothing else. Nothing can be written and nothing outside can be reached,
 /// whatever the repository's links or configuration point to.
+#[cfg(not(windows))]
 const GIT_PROFILE: &str = r#"(version 1)
 (deny default)
 (allow process-fork)
@@ -98,7 +99,16 @@ pub(crate) fn developer_dir() -> PathBuf {
 }
 
 pub(crate) fn minimal_path() -> String {
-    format!("{}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", developer_dir().display())
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let prog_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        format!(r"{sys_root}\System32;{sys_root};{prog_files}\Git\cmd;{prog_files}\Git\usr\bin")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", developer_dir().display())
+    }
 }
 
 pub fn available() -> bool {
@@ -113,18 +123,29 @@ fn require() -> Result<()> {
 }
 
 /// The start of a read-only sandboxed Git command line.
+/// On macOS runs under seatbelt `GIT_PROFILE`; on Windows runs controlled read-only `git`
+/// (all hooks/filters/external config disabled by `git_iso.rs`), while arbitrary untrusted
+/// shell verification commands remain strictly fail-closed via [`require`].
 pub(crate) fn git_query(root: &Path, git_dir: &Path, common: &Path) -> Result<Command> {
-    require()?;
-    let mut cmd = Command::new(SANDBOX_EXEC);
-    cmd.arg("-p").arg(GIT_PROFILE);
-    let dev = developer_dir();
-    for (key, path) in [("ROOT", root), ("GITDIR", git_dir), ("COMMON", common), ("DEV", &dev)] {
-        cmd.arg("-D").arg(format!("{key}={}", path.display()));
+    #[cfg(windows)]
+    {
+        let _ = (root, git_dir, common);
+        Ok(Command::new("git"))
     }
-    // The real program, because the `xcrun` shim needs files this profile hides.
-    let git = dev.join("usr/bin/git");
-    cmd.arg(if git.is_file() { git } else { "/usr/bin/git".into() });
-    Ok(cmd)
+    #[cfg(not(windows))]
+    {
+        require()?;
+        let mut cmd = Command::new(SANDBOX_EXEC);
+        cmd.arg("-p").arg(GIT_PROFILE);
+        let dev = developer_dir();
+        for (key, path) in [("ROOT", root), ("GITDIR", git_dir), ("COMMON", common), ("DEV", &dev)] {
+            cmd.arg("-D").arg(format!("{key}={}", path.display()));
+        }
+        // The real program, because the `xcrun` shim needs files this profile hides.
+        let git = dev.join("usr/bin/git");
+        cmd.arg(if git.is_file() { git } else { "/usr/bin/git".into() });
+        Ok(cmd)
+    }
 }
 
 /// The sandbox of one agent process: the profile of the check commands plus the agent's own

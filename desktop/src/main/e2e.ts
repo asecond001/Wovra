@@ -1,17 +1,46 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { app, type BrowserWindow } from "electron";
+import protobuf from "protobufjs";
 import type { GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
 import { testHooks } from "./ipc";
 import {
   connectOrLaunchDaemon,
   type DaemonLaunchOptions,
+  isWindowsNamedPipe,
   LocalIpcClient,
+  parseDaemonReadyJson,
+  validateIpcAuthToken,
   verifyDaemon,
 } from "./localIpc";
-import { disconnect, resolveConfig, withDaemon } from "./session";
+import {
+  disconnect,
+  isDaemonReconnectPaused,
+  resolveBinaryPaths,
+  resolveConfig,
+  setDaemonReconnectPaused,
+  windowsAuthoritativeTokenPath,
+  windowsPipePath,
+  withDaemon,
+} from "./session";
+import {
+  assertSafeUpdateUrl,
+  createSanitizedUpdaterLogger,
+  fetchUpdateBuffer,
+  findActiveTasksFromSnapshots,
+  inspectMacBundleSignature,
+  parseMacCodesignOutput,
+  resolveUpdateFeedConfig,
+  sanitizeUpdateError,
+  updater,
+  updaterTestHooks,
+} from "./updater";
 import { createWindow, openUnregisteredWindow } from "./windows";
 
 /**
@@ -254,10 +283,14 @@ async function checkSecurity(page: Page): Promise<void> {
   const foreignM3Code = await foreign.webContents.executeJavaScript(
     `window.wovra.m3FleetStatus().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
   );
+  const foreignUpdaterCode = await foreign.webContents.executeJavaScript(
+    `window.wovra.updaterGetState().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
+  );
   foreign.destroy();
   equal("unregistered window with the same page is refused", foreignCode, "ERR_IPC_UNTRUSTED_SENDER");
   equal("unregistered window is refused on M2 IPC", foreignM2Code, "ERR_IPC_UNTRUSTED_SENDER");
   equal("unregistered window is refused on M3 IPC", foreignM3Code, "ERR_IPC_UNTRUSTED_SENDER");
+  equal("unregistered window is refused on Updater IPC", foreignUpdaterCode, "ERR_IPC_UNTRUSTED_SENDER");
 
   const sha = "a".repeat(40);
   const binding = `{candidate_sha:"${sha}",expected_target_sha:"${sha}",test_digest:"sha256:0123456789"}`;
@@ -439,6 +472,9 @@ async function checkSecurity(page: Page): Promise<void> {
       "m3 merge extra field",
       `m3MergeTask({task_id:"task-1",candidate_sha:"${sha}",expected_target_sha:"${sha}",bundle_sha256:"${"a".repeat(64)}",force:true})`,
     ],
+    ["updater install string forceWithActiveTasks", `updaterInstall({forceWithActiveTasks:"true"})`],
+    ["updater install numeric forceWithActiveTasks", `updaterInstall({forceWithActiveTasks:1})`],
+    ["updater install extra field", `updaterInstall({forceWithActiveTasks:true,extra:1})`],
   ];
   for (const [name, call] of invalid) {
     equal(`invalid argument: ${name}`, await page.code(call), "ERR_IPC_INVALID_ARG");
@@ -3352,6 +3388,772 @@ async function checkM3FleetAndBackup(): Promise<void> {
   }
 }
 
+/**
+ * Verifies cross-platform packaging & IPC paths:
+ * - Packaged macOS & Windows binary/proto resolution under `process.resourcesPath/bin/`
+ * - Windows Named Pipe deterministic path & `%LOCALAPPDATA%\Wovra\state\<account-ws>\ipc.token`
+ * - 64-hex IPC auth_token validation + wire transmission on `LocalRequest` field 99
+ */
+async function checkCrossPlatformIpcAndPaths(): Promise<void> {
+  const macPackaged = resolveBinaryPaths({
+    isPackaged: true,
+    resourcesPath: "/Applications/Wovra.app/Contents/Resources",
+    platform: "darwin",
+    env: {},
+  });
+  equal("packaged macOS resolves bundled wovrad, wovra, and local.proto", macPackaged, {
+    daemonBinary: "/Applications/Wovra.app/Contents/Resources/bin/wovrad",
+    cliBinary: "/Applications/Wovra.app/Contents/Resources/bin/wovra",
+    protoPath: "/Applications/Wovra.app/Contents/Resources/proto/wovra/local/v1/local.proto",
+  });
+
+  const winPackaged = resolveBinaryPaths({
+    isPackaged: true,
+    resourcesPath: "C:\\Program Files\\Wovra\\resources",
+    platform: "win32",
+    env: {},
+  });
+  equal("packaged Windows resolves bundled wovrad.exe, wovra.exe, and local.proto", winPackaged, {
+    daemonBinary: "C:\\Program Files\\Wovra\\resources\\bin\\wovrad.exe",
+    cliBinary: "C:\\Program Files\\Wovra\\resources\\bin\\wovra.exe",
+    protoPath: "C:\\Program Files\\Wovra\\resources\\proto\\wovra\\local\\v1\\local.proto",
+  });
+
+  const winCfg = resolveConfig({
+    platform: "win32",
+    isPackaged: true,
+    resourcesPath: "C:\\Users\\alice\\AppData\\Local\\Programs\\Wovra\\resources",
+    homedir: "C:\\Users\\alice",
+    env: {
+      LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+      WOVRA_ACCOUNT: "acct-win",
+      WOVRA_WORKSPACE: "ws-main",
+    },
+  });
+  const expectedDigest = createHash("sha256").update("acct-win:ws-main").digest("hex").slice(0, 16);
+  equal(
+    "windows named pipe path uses sha256(account:workspace) prefix 16",
+    [winCfg.socketPath, isWindowsNamedPipe(winCfg.socketPath)],
+    [`\\\\.\\pipe\\wovra-${expectedDigest}`, true]
+  );
+  equal("windows pipe helper matches config", windowsPipePath("acct-win", "ws-main"), winCfg.socketPath);
+  check(
+    "windows default DB token path matches Rust <state_root>\\ipc.token",
+    (winCfg.authTokenPaths ?? [])[0] ===
+      "C:\\Users\\alice\\AppData\\Local\\Wovra\\wovra-state\\ipc.token",
+    winCfg.authTokenPaths
+  );
+
+  // P1-3: Custom WOVRA_DB resolves authoritative `<db_parent>\wovra-state\ipc.token` and ignores ambient token overrides!
+  const overrideTok = "a1b2c3d4".repeat(8);
+  const winCustomDb = resolveConfig({
+    platform: "win32",
+    isPackaged: false,
+    resourcesPath: "",
+    homedir: "C:\\Users\\alice",
+    env: {
+      WOVRA_DB: "D:\\custom-data\\my-replica.db",
+      WOVRA_SOCKET_PATH: "\\\\.\\pipe\\wovra-custom-test",
+      WOVRA_IPC_TOKEN: overrideTok,
+      WOVRA_IPC_TOKEN_PATH: "C:\\evil\\spoof.token",
+    },
+  });
+  equal(
+    "windows custom WOVRA_DB uses <db_parent>\\wovra-state\\ipc.token and refuses ambient token overrides",
+    [
+      winCustomDb.socketPath,
+      winCustomDb.externalDaemon,
+      winCustomDb.authToken,
+      winCustomDb.authTokenPaths,
+      windowsAuthoritativeTokenPath("D:\\custom-data\\my-replica.db", null),
+    ],
+    [
+      "\\\\.\\pipe\\wovra-custom-test",
+      false,
+      null,
+      ["D:\\custom-data\\wovra-state\\ipc.token"],
+      "D:\\custom-data\\wovra-state\\ipc.token",
+    ]
+  );
+
+  const winExternal = resolveConfig({
+    platform: "win32",
+    isPackaged: false,
+    resourcesPath: "",
+    homedir: "C:\\Users\\alice",
+    env: {
+      WOVRA_EXTERNAL_DAEMON: "1",
+      WOVRA_SOCKET_PATH: "\\\\.\\pipe\\wovra-custom-test",
+      WOVRA_IPC_TOKEN: overrideTok,
+      WOVRA_IPC_TOKEN_PATH: "C:\\ext\\ipc.token",
+    },
+  });
+  equal(
+    "windows WOVRA_EXTERNAL_DAEMON=1 honours explicit WOVRA_IPC_TOKEN and WOVRA_IPC_TOKEN_PATH overrides",
+    [winExternal.socketPath, winExternal.externalDaemon, winExternal.authToken, winExternal.authTokenPaths],
+    ["\\\\.\\pipe\\wovra-custom-test", true, overrideTok, ["C:\\ext\\ipc.token"]]
+  );
+
+  equal(
+    "parseDaemonReadyJson extracts authoritative ipc_token_path, pid, and daemon_instance_id",
+    parseDaemonReadyJson(
+      '{"status":"ready","pid":4242,"daemon_instance_id":"inst-win-42","ipc_token_path":"C:\\\\Users\\\\alice\\\\AppData\\\\Local\\\\Wovra\\\\wovra-state\\\\ipc.token"}\n'
+    ),
+    {
+      ipcTokenPath: "C:\\Users\\alice\\AppData\\Local\\Wovra\\wovra-state\\ipc.token",
+      pid: 4242,
+      daemonInstanceId: "inst-win-42",
+    }
+  );
+
+  // Token validation never echoes bad secret
+  equal("valid 64-hex IPC token accepted", validateIpcAuthToken(overrideTok.toUpperCase()), overrideTok);
+  let badTokErr = "";
+  try {
+    validateIpcAuthToken("secret-bad-token-123");
+  } catch (e) {
+    badTokErr = String((e as Error)?.message ?? e);
+  }
+  check(
+    "malformed IPC token rejected with ERR_IPC_AUTH without leaking token",
+    badTokErr.includes("ERR_IPC_AUTH") && !badTokErr.includes("secret-bad-token-123"),
+    badTokErr
+  );
+
+  // Wire-level verification: LocalIpcClient encodes auth_token (field 99) when present and omits it when absent.
+  const cfg = resolveConfig();
+  const root = await protobuf.load(cfg.protoPath);
+  const LocalRequest = root.lookupType("wovra.local.v1.LocalRequest");
+  if (!LocalRequest.fields["authToken"] && !LocalRequest.fields["auth_token"]) {
+    LocalRequest.add(new protobuf.Field("authToken", 99, "string"));
+  }
+  const LocalResponse = root.lookupType("wovra.local.v1.LocalResponse");
+
+  const tmpSock = path.join(os.tmpdir(), `wovra-e2e-tok-${process.pid}-${Date.now()}.sock`);
+  const seenTokens: (string | undefined)[] = [];
+  const server = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    sock.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      let len = 0;
+      let shift = 0;
+      let used = 0;
+      for (let i = 0; i < Math.min(buf.length, 5); i++) {
+        len |= (buf[i] & 0x7f) << shift;
+        if ((buf[i] & 0x80) === 0) {
+          used = i + 1;
+          break;
+        }
+        shift += 7;
+      }
+      if (!used || buf.length < used + len) return;
+      const frame = buf.subarray(used, used + len);
+      buf = buf.subarray(used + len);
+      const req = LocalRequest.toObject(LocalRequest.decode(frame), { defaults: false }) as {
+        requestId?: number;
+        authToken?: string;
+      };
+      seenTokens.push(req.authToken);
+      const reply = Buffer.from(
+        LocalResponse.encode(
+          LocalResponse.create({
+            requestId: req.requestId ?? 1,
+            ping: { pid: 1234, workspace: "w1", dbPath: "/tmp/a", socketPath: tmpSock },
+          })
+        ).finish()
+      );
+      const varint: number[] = [];
+      let v = reply.length >>> 0;
+      while (v >= 0x80) {
+        varint.push((v & 0x7f) | 0x80);
+        v >>>= 7;
+      }
+      varint.push(v);
+      sock.write(Buffer.concat([Buffer.from(varint), reply]));
+    });
+  });
+  await new Promise<void>((r) => server.listen(tmpSock, r));
+  const customDbRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-e2e-customdb-"));
+  const customDbPath = path.join(customDbRoot, "replica.db");
+  const customStateDir = path.join(path.dirname(customDbPath), "wovra-state");
+  fs.mkdirSync(customStateDir, { recursive: true, mode: 0o700 });
+  const customTok = "f0e1d2c3".repeat(8);
+  const customTokFile = path.join(customStateDir, "ipc.token");
+  fs.writeFileSync(customTokFile, `${customTok}\n`, { mode: 0o600 });
+  try {
+    const withTok = new LocalIpcClient(tmpSock, cfg.protoPath, undefined, () => overrideTok);
+    await withTok.ping();
+    withTok.close();
+
+    const withoutTok = new LocalIpcClient(tmpSock, cfg.protoPath);
+    await withoutTok.ping();
+    withoutTok.close();
+
+    // P1-3 regression: custom WOVRA_DB window close & reopen reconnects to surviving daemon
+    // directly via `<db_parent>/wovra-state/ipc.token` without any ready JSON.
+    const authFromCustomFile = () => fs.readFileSync(customTokFile, "utf8").trim();
+    const firstWin = new LocalIpcClient(tmpSock, cfg.protoPath, undefined, authFromCustomFile);
+    await firstWin.ping();
+    firstWin.close();
+    const reopenedWin = new LocalIpcClient(tmpSock, cfg.protoPath, undefined, authFromCustomFile);
+    await reopenedWin.ping();
+    reopenedWin.close();
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    try {
+      fs.unlinkSync(tmpSock);
+    } catch {
+      // already gone
+    }
+    fs.rmSync(customDbRoot, { recursive: true, force: true });
+  }
+  equal(
+    "wire LocalRequest carries auth_token=99, omits on Unix socket, and reconnects via custom WOVRA_DB wovra-state/ipc.token",
+    seenTokens,
+    [overrideTok, undefined, customTok, customTok]
+  );
+}
+
+/**
+ * Verifies the in-app Auto-Updater end-to-end (P0-3, P1-4, P1-5, P1-6):
+ * - Production HTTPS-only enforcement (initial URL + HTTP redirect downgrade refusal)
+ * - Validation failure leaves `updater.isConfigured() === false` + sanitized `autoUpdater.logger`
+ * - macOS `codesign -dv` stderr parsing (`Signature=adhoc` / `TeamIdentifier=not set` rejected,
+ *   including direct inspection of local packaged `Wovra.app` when present)
+ * - Fail-closed `daemon.update.preflight` (RPC error MUST block install; live daemon preflight checked;
+ *   M1 `verifying`/`merging` & all M3 transitional states detected)
+ * - Strict 5-step install order: preflight -> flush drafts -> pause reconnect -> `daemon.shutdown`
+ *   + exit confirmation -> `quitAndInstall(false, true)`, aborting if flush or shutdown fails
+ * - Tampered SHA-512 artifact rejected cleanly
+ */
+async function checkAutoUpdater(): Promise<void> {
+  // 1. P1-6: Feed URL security, redirect downgrade refusal, sanitized logger & configured guard
+  let prodHttpErr = "";
+  try {
+    resolveUpdateFeedConfig({
+      isPackaged: true,
+      env: { WOVRA_UPDATE_FEED_URL: "http://127.0.0.1:9999" },
+    });
+  } catch (e) {
+    prodHttpErr = String((e as Error)?.message ?? e);
+  }
+  check(
+    "updater security: packaged build refuses http:// feed URL",
+    prodHttpErr.includes("ERR_UPDATE_INSECURE_FEED"),
+    prodHttpErr
+  );
+  equal(
+    "updater security: packaged build accepts https:// feed URL",
+    resolveUpdateFeedConfig({
+      isPackaged: true,
+      env: { WOVRA_UPDATE_FEED_URL: "https://updates.wovra.dev/releases/" },
+    }),
+    { provider: "generic", url: "https://updates.wovra.dev/releases" }
+  );
+  let nonLoopbackHttpErr = "";
+  try {
+    resolveUpdateFeedConfig({
+      isPackaged: false,
+      env: { WOVRA_UPDATE_FEED_URL: "http://updates.example.com/feed" },
+    });
+  } catch (e) {
+    nonLoopbackHttpErr = String((e as Error)?.message ?? e);
+  }
+  check(
+    "updater security: non-loopback http:// feed URL refused even in dev mode",
+    nonLoopbackHttpErr.includes("ERR_UPDATE_INSECURE_FEED"),
+    nonLoopbackHttpErr
+  );
+
+  // Configuration failure MUST NOT leave `updater.isConfigured() === true`
+  updater.resetForTest();
+  let cfgErr = "";
+  try {
+    updater.configureElectronUpdater({
+      isPackaged: true,
+      env: { WOVRA_UPDATE_FEED_URL: "http://127.0.0.1:9999" },
+    });
+  } catch (e) {
+    cfgErr = String((e as Error)?.message ?? e);
+  }
+  equal(
+    "updater security: failed config validation keeps isConfigured=false",
+    [cfgErr.includes("ERR_UPDATE_INSECURE_FEED"), updater.isConfigured()],
+    [true, false]
+  );
+
+  // Sanitized logger strips tokens, credentials, and filesystem paths
+  const logged: string[] = [];
+  const sanLogger = createSanitizedUpdaterLogger((_lvl, msg) => logged.push(msg));
+  sanLogger.error(
+    "GET https://alice:s3cr3t@api.github.com/r?token=abc123 failed Bearer tok_xyz ghp_1234567890 /Users/alice/secret.dmg"
+  );
+  const scrubbed = sanitizeUpdateError(
+    new Error(
+      "GET https://alice:s3cr3t@api.github.com/r?token=abc123 failed Bearer tok_xyz ghp_1234567890 /Users/alice/secret.dmg"
+    )
+  );
+  check(
+    "updater security: error & logger redact credentials, tokens, and local filesystem paths",
+    [scrubbed, logged[0] ?? ""].every(
+      (s) =>
+        !s.includes("s3cr3t") &&
+        !s.includes("abc123") &&
+        !s.includes("tok_xyz") &&
+        !s.includes("ghp_1234567890") &&
+        !s.includes("/Users/alice") &&
+        s.includes("[REDACTED]") &&
+        s.includes("[PATH]")
+    ),
+    { scrubbed, logged }
+  );
+
+  // 2. P1-5: macOS `codesign -dv` stderr parsing + real local `Wovra.app` ad-hoc detection
+  equal(
+    "updater codesign: ad-hoc stderr output is rejected",
+    parseMacCodesignOutput(
+      "Executable=/Applications/Wovra.app/Contents/MacOS/Wovra\nSignature=adhoc\nTeamIdentifier=not set\n",
+      0
+    ).signed,
+    false
+  );
+  equal(
+    "updater codesign: valid Developer ID Application + TeamIdentifier is accepted",
+    parseMacCodesignOutput(
+      "Authority=Developer ID Application: Example Corp (AB12CD34EF)\nTeamIdentifier=AB12CD34EF\n",
+      0
+    ).signed,
+    true
+  );
+  const localPackagedApp = path.resolve(__dirname, "../../../dist/mac-arm64/Wovra.app");
+  if (process.platform === "darwin" && fs.existsSync(localPackagedApp)) {
+    const sig = inspectMacBundleSignature(localPackagedApp);
+    equal(
+      "updater codesign: local unsigned packaged Wovra.app is detected as adhoc/disabled",
+      sig.signed,
+      false
+    );
+  }
+
+  // 3. P0-3: Active-task detector covers M1 `verifying`/`merging` & all M3 transitional states
+  const snapActive = findActiveTasksFromSnapshots(
+    {
+      graphs: [
+        { id: "g-run", title: "build", status: "running", verifying: false } as GraphSummary,
+        { id: "g-merge", title: "merge", status: "merging", verifying: false } as GraphSummary,
+        {
+          id: "g-combo",
+          title: "combo-test",
+          status: "ready_to_integrate",
+          verifying: true,
+        } as GraphSummary,
+      ],
+      pending_graphs: [],
+    } as unknown as M1Overview,
+    {
+      tasks: [
+        { task_id: "m3-leased", engine: "codex", state: "leased" },
+        { task_id: "m3-claimed", engine: "codex", state: "claimed" },
+        { task_id: "m3-run", engine: "codex", state: "running" },
+        { task_id: "m3-ver", engine: "codex", state: "verifying" },
+        { task_id: "m3-rec", engine: "codex", state: "reconciling" },
+        { task_id: "m3-canc", engine: "codex", state: "cancel_requested" },
+        { task_id: "m3-done", engine: "claude", state: "succeeded" },
+      ],
+    } as never
+  );
+  equal(
+    "updater active-task detector covers M1 verifying/merging and all M3 transitional states",
+    snapActive.map((t) => `${t.kind}:${t.id}:${t.state}`),
+    [
+      "m1_graph:g-run:running",
+      "m1_graph:g-merge:merging",
+      "m1_graph:g-combo:verifying",
+      "m3_task:m3-leased:leased",
+      "m3_task:m3-claimed:claimed",
+      "m3_task:m3-run:running",
+      "m3_task:m3-ver:verifying",
+      "m3_task:m3-rec:reconciling",
+      "m3_task:m3-canc:cancel_requested",
+    ]
+  );
+
+  // Live daemon read-only preflight (`{}`) + real graceful IPC `daemon.shutdown` + child exit check!
+  const livePreflight = await updater.runDaemonPreflight();
+  check(
+    "updater live: real wovrad daemon.update.preflight returns valid daemon_instance_id and pid",
+    livePreflight.daemon_instance_id.length > 0 && livePreflight.daemon_pid > 0,
+    livePreflight
+  );
+
+  // Spawn an isolated real wovrad to prove real `daemon.shutdown` + `waitForLaunchedExit` + `launchedPid` cleanup
+  const baseCfg = resolveConfig();
+  const shutDir = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-e2e-shutdown-"));
+  const shutSock = path.join(shutDir, "wovrad.sock");
+  const shutDb = path.join(shutDir, "replica.db");
+  const shutSess = await connectOrLaunchDaemon({
+    ...baseCfg,
+    socketPath: shutSock,
+    dbPath: shutDb,
+    stateDir: path.join(shutDir, "state"),
+    account: "e2e-shut-acct",
+    workspace: "e2e-shut-ws",
+  });
+  try {
+    const launchedPid = shutSess.launchedPid();
+    check("updater live: spawned ephemeral wovrad records launchedPid", launchedPid !== null && launchedPid > 0, launchedPid);
+    const epf = (await shutSess.m1.m1Call("daemon.update.preflight", { pause_new_tasks: true })) as {
+      can_install: boolean;
+      paused_new_tasks: boolean;
+      daemon_instance_id: string;
+    };
+    equal(
+      "updater live: ephemeral wovrad preflight pauses new tasks cleanly",
+      [epf.can_install, epf.paused_new_tasks, epf.daemon_instance_id.length > 0],
+      [true, true, true]
+    );
+    const mismatchErr = await shutSess.m1
+      .m1Call("daemon.shutdown", {
+        daemon_instance_id: "wrong-instance-id",
+        force_with_active_tasks: false,
+      })
+      .then(
+        () => "RESOLVED",
+        (e: unknown) => String((e as Error)?.message ?? e)
+      );
+    check(
+      "updater live: daemon.shutdown rejects mismatched daemon_instance_id",
+      mismatchErr.includes("ERR_DAEMON_INSTANCE_MISMATCH"),
+      mismatchErr
+    );
+    const shutReply = (await shutSess.m1.m1Call("daemon.shutdown", {
+      daemon_instance_id: epf.daemon_instance_id,
+      force_with_active_tasks: false,
+    })) as { ok: boolean; shutting_down: boolean };
+    shutSess.close();
+    const exited = await shutSess.waitForLaunchedExit(5_000);
+    equal(
+      "updater live: daemon.shutdown gracefully exits real wovrad and clears launchedPid",
+      [shutReply.ok, shutReply.shutting_down, exited, shutSess.launchedPid()],
+      [true, true, true, null]
+    );
+  } finally {
+    const leftover = shutSess.launchedPid();
+    shutSess.close();
+    if (leftover) {
+      try {
+        process.kill(leftover, "SIGTERM");
+      } catch {
+        // already exited
+      }
+    }
+    fs.rmSync(shutDir, { recursive: true, force: true });
+  }
+
+  // 4. Full live local HTTP update feed + redirect downgrade rejection + 5-step install order
+  const artifactBody = Buffer.from("wovra-e2e-update-zip-payload-0.2.0-" + "x".repeat(4096));
+  const goodSha512 = createHash("sha512").update(artifactBody).digest("base64");
+  let serveTampered = false;
+  const manifestFile = process.platform === "darwin" ? "/latest-mac.yml" : "/latest.yml";
+  const server = http.createServer((req, res) => {
+    if (req.url === "/redirect-downgrade") {
+      res.writeHead(302, { location: "http://evil.example.com/malicious.zip" });
+      res.end();
+      return;
+    }
+    if (req.url === manifestFile) {
+      const yml = [
+        "version: 0.2.0",
+        "path: Wovra-0.2.0-arm64-mac.zip",
+        `sha512: ${serveTampered ? "badsha512==" : goodSha512}`,
+        "releaseDate: '2026-12-27T00:00:00.000Z'",
+        "releaseNotes: 'Auto-updater E2E release'",
+      ].join("\n");
+      res.writeHead(200, { "content-type": "text/yaml" });
+      res.end(yml);
+      return;
+    }
+    if (req.url === "/Wovra-0.2.0-arm64-mac.zip") {
+      res.writeHead(200, {
+        "content-type": "application/zip",
+        "content-length": String(artifactBody.length),
+      });
+      res.end(artifactBody);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as net.AddressInfo).port;
+
+  // Redirect downgrade to non-loopback HTTP must be rejected by fetchUpdateBuffer & assertSafeUpdateUrl
+  let redirectErr = "";
+  try {
+    await fetchUpdateBuffer(`http://127.0.0.1:${port}/redirect-downgrade`, 64 * 1024, false);
+  } catch (e) {
+    redirectErr = String((e as Error)?.message ?? e);
+  }
+  check(
+    "updater security: HTTP redirect downgrade to insecure target is rejected",
+    redirectErr.includes("ERR_UPDATE_INSECURE_FEED"),
+    redirectErr
+  );
+  let fileUrlErr = "";
+  try {
+    assertSafeUpdateUrl("file:///etc/passwd", true);
+  } catch (e) {
+    fileUrlErr = String((e as Error)?.message ?? e);
+  }
+  check("updater security: file:// update URL is rejected", fileUrlErr.includes("ERR_UPDATE_INSECURE_FEED"), fileUrlErr);
+
+  const stepLog: string[] = [];
+  let preflightMode: "active" | "clear" | "error" = "active";
+  let flushOk = true;
+  let shutdownOk = true;
+  let quitThrows = false;
+  updaterTestHooks.feedUrl = `http://127.0.0.1:${port}`;
+  updaterTestHooks.currentVersion = "0.1.0";
+  updaterTestHooks.ownsDaemon = true;
+  updaterTestHooks.preflight = async (params) => {
+    const tag =
+      "pause_new_tasks" in params ? `preflight:pause=${params.pause_new_tasks}` : "preflight:readonly";
+    stepLog.push(tag);
+    if (preflightMode === "error") {
+      throw new Error("ERR_DAEMON_UNAVAILABLE: simulated preflight RPC failure");
+    }
+    const active_tasks =
+      preflightMode === "clear"
+        ? []
+        : [
+            { kind: "m1_graph" as const, id: "graph-live-1", title: "Live Graph", state: "verifying" },
+            { kind: "m3_task" as const, id: "task-m3-live-2", title: "Remote Verify", state: "reconciling" },
+          ];
+    return {
+      can_install: active_tasks.length === 0,
+      active_tasks,
+      paused_new_tasks: params.pause_new_tasks === true,
+      daemon_instance_id: "inst-e2e-4242",
+      daemon_pid: 4242,
+    };
+  };
+  updaterTestHooks.onFlushDrafts = async () => {
+    stepLog.push("flush_drafts");
+    return { ok: flushOk, flushedCount: flushOk ? 1 : 0, failedCount: flushOk ? 0 : 1 };
+  };
+  updaterTestHooks.onPauseReconnect = (paused) => {
+    setDaemonReconnectPaused(paused);
+    stepLog.push(`pause_reconnect:${paused}`);
+  };
+  updaterTestHooks.onShutdownDaemon = async (instanceId, force) => {
+    stepLog.push(`daemon_shutdown:${instanceId}:force=${force}`);
+    return shutdownOk
+      ? { stopped: true, pid: 4242, wasLaunchedByUs: true }
+      : { stopped: false, pid: 4242, wasLaunchedByUs: true, error: "ERR_DAEMON_SHUTDOWN_TIMEOUT" };
+  };
+  updaterTestHooks.onQuitAndInstall = (silent, forceRunAfter) => {
+    stepLog.push(`quit_and_install:${silent}:${forceRunAfter}`);
+    if (quitThrows) throw new Error("ERR_SQUIRREL_SYNC_FAIL: installer handoff threw");
+  };
+  updater.resetForTest();
+
+  const page = await Page.open();
+  try {
+    await page.until(`document.querySelector('[data-host="update-bar"]')`, "host update bar");
+    equal("updater ui: displays current app version badge", await page.text('[data-host="app-version"]'), "v0.1.0");
+
+    // Check for updates against real local HTTP server
+    await page.click('[data-action="update-check"]');
+    await page.until(
+      `document.querySelector('[data-host="update-status"][data-update-phase="available"]')`,
+      "update available"
+    );
+    check(
+      "updater ui: check finds v0.2.0 from local HTTP feed",
+      (await page.text('[data-host="update-status"]')).includes("0.2.0")
+    );
+
+    // Download update & verify SHA-512
+    await page.click('[data-action="update-download"]');
+    await page.until(
+      `document.querySelector('[data-host="update-status"][data-update-phase="downloaded"]')`,
+      "update downloaded"
+    );
+    check(
+      "updater ui: download verifies SHA-512 and unlocks install button",
+      (await page.count('[data-action="update-install"]')) === 1
+    );
+
+    // P0-3: Preflight RPC failure MUST block install (NEVER treat error as empty active list!)
+    preflightMode = "error";
+    stepLog.length = 0;
+    const failPreflight = await page.js<{ ok: boolean; message: string }>(`window.wovra.updaterInstall()`);
+    equal(
+      "updater guard: preflight RPC failure aborts install and never calls quitAndInstall",
+      [failPreflight.ok, stepLog],
+      [false, ["preflight:readonly"]]
+    );
+    // Re-download cleanly after preflight error moved phase to error
+    preflightMode = "active";
+    updater.resetForTest();
+    await page.click('[data-action="update-check"]');
+    await page.until(`document.querySelector('[data-action="update-download"]')`, "available again");
+    await page.click('[data-action="update-download"]');
+    await page.until(`document.querySelector('[data-action="update-install"]')`, "downloaded again");
+
+    // Click install -> MUST BE BLOCKED by active tasks guard (read-only preflight omitting pause_new_tasks!)
+    stepLog.length = 0;
+    await page.click('[data-action="update-install"]');
+    await page.until(`document.querySelector('[data-host="update-active-tasks-guard"]')`, "active tasks guard");
+    equal(
+      "updater guard: active tasks block restart with read-only preflight (no pause_new_tasks field)",
+      [
+        await page.count('[data-active-task="graph-live-1"]'),
+        await page.count('[data-active-task="task-m3-live-2"]'),
+        stepLog,
+      ],
+      [1, 1, ["preflight:readonly"]]
+    );
+
+    // P1-4(a): Draft flush failure MUST abort install before pausing/stopping/installing!
+    flushOk = false;
+    stepLog.length = 0;
+    const flushFail = await page.js<{ ok: boolean }>(`window.wovra.updaterInstall({ forceWithActiveTasks: true })`);
+    equal(
+      "updater order: draft flush failure aborts install before draining, shutdown or quitAndInstall",
+      [flushFail.ok, stepLog],
+      [false, ["preflight:readonly", "flush_drafts"]]
+    );
+
+    // P1-4(b): Daemon shutdown timeout MUST abort install & restore reconnect (NEVER quitAndInstall)!
+    flushOk = true;
+    shutdownOk = false;
+    updater.resetForTest();
+    await page.js(`window.wovra.updaterCheck().then(() => window.wovra.updaterDownload())`);
+    stepLog.length = 0;
+    const shutFail = await page.js<{ ok: boolean }>(`window.wovra.updaterInstall({ forceWithActiveTasks: true })`);
+    equal(
+      "updater order: daemon shutdown failure aborts install, restores reconnect, and unpauses daemon",
+      [shutFail.ok, isDaemonReconnectPaused(), stepLog],
+      [
+        false,
+        false,
+        [
+          "preflight:readonly",
+          "flush_drafts",
+          "preflight:pause=true",
+          "pause_reconnect:true",
+          "daemon_shutdown:inst-e2e-4242:force=true",
+          "pause_reconnect:false",
+          "preflight:pause=false",
+        ],
+      ]
+    );
+
+    // P1-1: External / reused daemon ONLY runs read-only preflight (`{}` omitting `pause_new_tasks`), NEVER drains or shuts down!
+    shutdownOk = true;
+    preflightMode = "clear";
+    updaterTestHooks.ownsDaemon = false;
+    updater.resetForTest();
+    await page.js(`window.wovra.updaterCheck().then(() => window.wovra.updaterDownload())`);
+    stepLog.length = 0;
+    const extRes = await page.js<{ ok: boolean; daemonStopped: boolean }>(`window.wovra.updaterInstall()`);
+    equal(
+      "updater P1-1: external/reused daemon receives read-only {} preflight (no pause_new_tasks) and no shutdown",
+      [extRes.ok, extRes.daemonStopped, stepLog],
+      [true, false, ["preflight:readonly", "flush_drafts", "pause_reconnect:true", "quit_and_install:false:true"]]
+    );
+    setDaemonReconnectPaused(false);
+
+    // P1-2(a): Sync throw from quitAndInstall immediately rolls back & restores reconnect!
+    updaterTestHooks.ownsDaemon = true;
+    quitThrows = true;
+    updater.resetForTest();
+    await page.js(`window.wovra.updaterCheck().then(() => window.wovra.updaterDownload())`);
+    stepLog.length = 0;
+    const syncThrowRes = await page.js<{ ok: boolean }>(`window.wovra.updaterInstall()`);
+    equal(
+      "updater P1-2: sync quitAndInstall throw rolls back and restores daemon reconnect",
+      [syncThrowRes.ok, isDaemonReconnectPaused(), stepLog],
+      [
+        false,
+        false,
+        [
+          "preflight:readonly",
+          "flush_drafts",
+          "preflight:pause=true",
+          "pause_reconnect:true",
+          "daemon_shutdown:inst-e2e-4242:force=false",
+          "quit_and_install:false:true",
+          "pause_reconnect:false",
+        ],
+      ]
+    );
+    quitThrows = false;
+
+    // P1-4(c) + P1-2(b): Full happy 5-step install order via UI button, followed by async autoUpdater error rollback!
+    preflightMode = "active";
+    updater.resetForTest();
+    await page.click('[data-action="update-check"]');
+    await page.until(`document.querySelector('[data-action="update-download"]')`, "available for install");
+    await page.click('[data-action="update-download"]');
+    await page.until(`document.querySelector('[data-action="update-install"]')`, "downloaded for install");
+    await page.click('[data-action="update-install"]');
+    await page.until(`document.querySelector('[data-host="update-active-tasks-guard"]')`, "guard visible");
+    stepLog.length = 0;
+    await page.click('[data-action="update-force-install"]');
+    await page.until(
+      `!document.querySelector('[data-host="update-active-tasks-guard"]')`,
+      "guard dismissed after force install"
+    );
+    equal(
+      "updater order: strictly executes preflight(readonly) -> flush -> preflight(true) -> pause -> daemon.shutdown -> quitAndInstall",
+      stepLog,
+      [
+        "preflight:readonly",
+        "flush_drafts",
+        "preflight:pause=true",
+        "pause_reconnect:true",
+        "daemon_shutdown:inst-e2e-4242:force=true",
+        "quit_and_install:false:true",
+      ]
+    );
+
+    // P1-2(b): Simulate async autoUpdater error after quitAndInstall while app stays alive -> reconnect restores and live ping succeeds!
+    await updater.handleAsyncInstallErrorForTest(new Error("Squirrel.Mac async extract error"));
+    const recoveredPing = await withDaemon((s) => s.data.ping());
+    equal(
+      "updater P1-2: async install error after shutdown rolls back pause and restores live daemon sessions",
+      [isDaemonReconnectPaused(), stepLog[stepLog.length - 1], recoveredPing.pid > 0],
+      [false, "pause_reconnect:false", true]
+    );
+
+    // Tampered SHA-512 artifact must fail with ERR_UPDATE_INTEGRITY
+    serveTampered = true;
+    updater.resetForTest();
+    await page.js(`window.wovra.updaterCheck()`);
+    const badDl = await page.js<{ phase: string; error: string | null }>(`window.wovra.updaterDownload()`);
+    check(
+      "updater integrity: tampered artifact sha512 transitions to error with ERR_UPDATE_INTEGRITY",
+      badDl.phase === "error" && Boolean(badDl.error?.includes("ERR_UPDATE_INTEGRITY")),
+      badDl
+    );
+  } finally {
+    setDaemonReconnectPaused(false);
+    await page.close();
+    updaterTestHooks.feedUrl = undefined;
+    updaterTestHooks.currentVersion = undefined;
+    updaterTestHooks.ownsDaemon = undefined;
+    updaterTestHooks.preflight = undefined;
+    updaterTestHooks.onFlushDrafts = undefined;
+    updaterTestHooks.onPauseReconnect = undefined;
+    updaterTestHooks.onShutdownDaemon = undefined;
+    updaterTestHooks.onQuitAndInstall = undefined;
+    updater.resetForTest();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+}
+
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
@@ -3416,6 +4218,8 @@ async function scenario(): Promise<number> {
   await checkLayoutTree();
   await checkM2DevicesAndApprovals();
   await checkM3FleetAndBackup();
+  await checkCrossPlatformIpcAndPaths();
+  await checkAutoUpdater();
   return pid;
 }
 

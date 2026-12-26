@@ -39,6 +39,7 @@ const POLL: Duration = Duration::from_millis(20);
 const DRAIN: Duration = Duration::from_secs(2);
 /// Unread chunks per run. A full queue makes the child wait instead of filling our memory.
 const QUEUE: usize = 32;
+#[cfg(unix)]
 const GATE: &str = r#"IFS= read -r go && [ "$go" = start ] && exec "$@"; exit 125"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +163,19 @@ pub(crate) fn kill_group(pgid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn kill_group(pid: u32) {
+    if pid > 0 {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn kill_group(_pgid: u32) {}
 
 enum Event {
@@ -193,6 +206,7 @@ fn pump(mut pipe: impl Read + Send + 'static, tx: mpsc::SyncSender<Event>, wrap:
 
 /// Puts the gate in front of `cmd`. The child's arguments and directory stay the same; its
 /// environment is exactly what the caller set, because registered commands never inherit ours.
+#[cfg(unix)]
 fn gated(cmd: &Command) -> Command {
     let mut gate = Command::new("/bin/sh");
     gate.args(["-c", GATE, "wovra-gate"]).arg(cmd.get_program()).args(cmd.get_args()).env_clear();
@@ -207,6 +221,7 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     let what = cmd.get_program().to_string_lossy().into_owned();
     let mut stdin = hooks.stdin.take();
     let input = hooks.input.take();
+    #[cfg(unix)]
     if hooks.on_spawn.is_some() {
         cmd = gated(&cmd);
         stdin = Some([b"start\n", stdin.unwrap_or_default().as_slice()].concat());
@@ -221,6 +236,14 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_PROCESS_GROUP (0x0000_0200): 100% safe std API so `taskkill /F /T /PID`
+        // terminates the spawned child and its entire descendant process tree cleanly.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
     let started = Instant::now();
     let spawned = {

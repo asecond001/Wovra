@@ -1,3 +1,4 @@
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -24,7 +25,7 @@ use wovra_runner::{
     RunnerConfig, RunnerError, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
     TaskVerificationContext, TaskVerificationOutput, TaskVerifier, create_git_bundle_from_worktree,
     create_git_bundle_from_worktree_scoped, create_restricted_snapshot,
-    create_restricted_snapshot_from_git_commit, create_restricted_snapshot_with_baseline,
+    create_restricted_snapshot_from_git_commit,
     download_artifact_bytes, download_artifact_with_retry, extract_restricted_snapshot,
     handoff::git_safe, probe_platform_isolation, run_sandboxed_command,
     run_sandboxed_command_async, safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot,
@@ -32,6 +33,8 @@ use wovra_runner::{
     verify_git_bundle_in_isolated_repo_async, verify_git_bundle_in_isolated_repo_checked,
     verify_restricted_snapshot_in_isolated_dir, verify_restricted_snapshot_in_isolated_dir_checked,
 };
+#[cfg(unix)]
+use wovra_runner::create_restricted_snapshot_with_baseline;
 use wovra_store::{
     Durability, HomeDb, ObjectKind, RestoreFaultForTest, restore_encrypted_backup,
     restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
@@ -548,16 +551,19 @@ async fn run_multimachine_scenario(vps_mode: bool) {
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_full_multimachine_handoff_lan_direct_mode() {
     run_multimachine_scenario(false).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_full_multimachine_handoff_vps_public_mtls_no_execute_mode() {
     run_multimachine_scenario(true).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_low_isolation_runner_never_receives_higher_isolation_task_and_honest_probe() {
     // P0-3: Requesting Container on a macOS host without container runtime MUST NOT inflate above WorkspaceSandbox!
@@ -664,6 +670,7 @@ async fn m3_low_isolation_runner_never_receives_higher_isolation_task_and_honest
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_pinned_runner_offline_waits_and_model_never_silently_swaps() {
     let dir = tempfile::tempdir().unwrap();
@@ -785,6 +792,7 @@ async fn m3_pinned_runner_offline_waits_and_model_never_silently_swaps() {
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate() {
     // P0-4: Delayed-cancel executor takes 350ms to exit after cancel_rx; Home MUST NOT receive
@@ -1033,6 +1041,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_verifier_disconnect_and_home_restart_reassigns_verifying_task() {
     // P0-5: Verifier #1 disconnects mid-verification -> Home persists assignment & reassigns
@@ -1701,6 +1710,7 @@ fn m3_runner_db_duplicate_attempt_id_is_strictly_idempotent() {
 // Gate 3 Round 2 Regression Tests (P0-1 .. P0-7, P1-9 .. P1-11)
 // =================================================================================================
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_execution() {
     // P0-1 part A: An ordinary non-admin mobile/desktop client submits a text-only `Submit`
@@ -2038,6 +2048,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_engine_routing_dispatches_exact_adapter_and_verifier_only_never_executes() {
     // P0-2: Pure verifier-only runner (`can_execute = false`) MUST NEVER receive untagged execution
@@ -2201,6 +2212,7 @@ async fn m3_engine_routing_dispatches_exact_adapter_and_verifier_only_never_exec
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_sandbox_boundary_blocks_sibling_dir_and_user_home_while_allowing_workdir() {
     // P0-3: Verify production OS sandbox:
@@ -2337,6 +2349,7 @@ impl TaskExecutor for RealBlockingSleepExecutor {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_real_long_running_child_process_killed_on_stopline_without_upload() {
     // P0-4: Spawn a real non-cooperative `/bin/sleep 30` child process -> sever link ->
@@ -2461,6 +2474,7 @@ async fn m3_real_long_running_child_process_killed_on_stopline_without_upload() 
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotently() {
     // P0-5:
@@ -3030,6 +3044,7 @@ async fn m3_mid_upload_network_drop_preserves_pending_and_resumes_from_server_of
     srv2.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_restricted_snapshot_e2e() {
     // P1-11 part 1: Executor pre-runs `git add outside.txt` into `.git/index` AND deletes an
@@ -3675,6 +3690,7 @@ impl TaskExecutor for SelfCheckHangingExecutor {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() {
     // P0-3:
@@ -3835,6 +3851,7 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
     // P0-4:
@@ -4188,6 +4205,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_restricted_snapshot_uses_frozen_baseline_and_verifier_rejects_out_of_scope_paths() {
     // P0-6:
@@ -4309,6 +4327,7 @@ fn m3_restricted_snapshot_uses_frozen_baseline_and_verifier_rejects_out_of_scope
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_duplicate_task_id_submit_never_overwrites_verified_metadata() {
     // P1-7: Re-submitting an existing `task_id` via `submit_m3_task` MUST fail without touching
@@ -4546,6 +4565,7 @@ impl TaskVerifier for RetryingOutageVerifier {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_verifier_object_transfer_outage_releases_without_failing_task_and_recovers() {
     // P1-8: When WSS stays healthy but `/v1/objects/*` suffers transient HTTP 503 outage during
@@ -5132,6 +5152,7 @@ fn m3_restricted_snapshot_preserves_omitted_dangling_symlink_while_applying_expl
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_git_diff_no_renames_rejects_cross_scope_rename_in_executor_and_verifier() {
     // P1-6: Moving/renaming an unauthorized file (`secret/outside.txt`) into `allowed/inside.txt`
@@ -5235,6 +5256,7 @@ fn m3_git_diff_no_renames_rejects_cross_scope_rename_in_executor_and_verifier() 
 // Gate 3 Round 5 Regression Tests (P0-1, P0-2, P0-3, P1-5)
 // =========================================================================
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_symbolic_baseline_resolved_to_oid_at_submit_and_publish_rejects_moved_branch_and_symbolic_refs() {
     // P0-1:
@@ -5761,6 +5783,7 @@ async fn m3_live_policy_reload_narrowing_update_deletion_and_corruption_without_
     srv.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected() {
     // P1-5:
@@ -6593,6 +6616,7 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
 /// Setup: Runner A supports only `Worktree` (with lower cost & repo baseline cache hit so it would
 /// win if policy isolation were ignored); Runner B supports `WorkspaceSandbox`; `.wovra/m3-policy.json`
 /// requires `default_isolation: "workspace_sandbox"`. Unpinned submit MUST route directly to Runner B!
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_auto_routing_applies_live_policy_isolation_and_routes_to_eligible_runner() {
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
@@ -6769,6 +6793,7 @@ async fn m3_auto_routing_applies_live_policy_isolation_and_routes_to_eligible_ru
 /// keeps stdout/stderr open (`sleep 30`), `run_sandboxed_command_async` MUST bound pipe draining
 /// by the same deadline, SIGKILL the entire process group, abort+await pipe readers, stop
 /// `VerifyRenew`, and converge the task promptly (well under 30s)!
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_on_deadline() {
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
@@ -7126,6 +7151,7 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
 ///   3. Reject any late `VerifyRenew` and late `VerifyReport` (even carrying the exact original
 ///      `task_id`, `attempt_id`, `rev`, `assignment_id`) — writing ZERO `m3_verify_receipt` and
 ///      NEVER marking the cancelled task as `verified` or `succeeded`!
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_report() {
     use futures_util::{SinkExt, StreamExt};
@@ -7542,6 +7568,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
 ///           Runner kills process group B -> BOTH real OS process groups A and B are verified DEAD!
 ///   Part B: Home rejects a stale/expired `VerifyRenew` AND actively pushes back `VerifyCancel`
 ///           to the verifier connection so any lingering process stops!
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_pushes_cancel() {
     use futures_util::{SinkExt, StreamExt};
@@ -7935,6 +7962,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
 ///   Part B: Even when a raw `VerifyCancel(asg)` arrives strictly BEFORE `VerifyLease(asg)` over
 ///           the real mTLS `/v1/runner` WebSocket, `RunnerAgent`'s `cancelled_verify_assignments`
 ///           tombstone set drops the late `VerifyLease` -> verifier launch count stays strictly ZERO!
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_launches() {
     use futures_util::{SinkExt, StreamExt};
@@ -8234,6 +8262,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
 ///   3. Sending `VerifyRenew` for genuinely stale `asg1` -> Home pushes targeted `VerifyCancel(asg1)`
 ///      without affecting `asg2`;
 ///   4. Releasing `asg2` lets the real verification process finish and commit `succeeded / verified`!
+#[cfg(unix)]
 #[tokio::test]
 async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_while_stale_cancels() {
     use futures_util::{SinkExt, StreamExt};
@@ -8602,4 +8631,24 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
     r_exec.stop().await;
     r_ver.stop().await;
     srv.stop().await;
+}
+
+/// P1-9: Explicit Windows CI assertion confirming production isolation stays strictly fail-closed
+/// on Windows (never relaxes arbitrary CLI sandbox execution).
+#[cfg(windows)]
+#[test]
+fn m3_windows_platform_isolation_fails_closed_for_arbitrary_cli() {
+    let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
+    assert!(!iso.verified_platform, "Windows must report verified_platform=false");
+    assert!(!iso.arbitrary_cli_allowed, "Windows must forbid arbitrary CLI execution");
+    assert!(
+        iso.max_verified_level <= IsolationLevel::Worktree,
+        "Windows max_verified_level must stay <= Worktree, got {:?}",
+        iso.max_verified_level
+    );
+    let err = iso.ensure_arbitrary_cli_allowed().unwrap_err();
+    assert!(
+        matches!(err, RunnerError::UnverifiedPlatform(_)),
+        "expected RunnerError::UnverifiedPlatform, got {err:?}"
+    );
 }

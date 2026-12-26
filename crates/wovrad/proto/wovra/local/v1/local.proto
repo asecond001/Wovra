@@ -7,6 +7,10 @@ package wovra.local.v1;
 
 message LocalRequest {
   uint64 request_id = 1;
+  // Optional per-daemon local IPC token required on Windows Named Pipe connections
+  // (read from the current-user-only private state directory). Ignored on Unix where
+  // kernel SO_PEERCRED proves the peer UID.
+  string auth_token = 99;
   oneof body {
     PingRequest ping = 2;
     OpenRequest open = 3;

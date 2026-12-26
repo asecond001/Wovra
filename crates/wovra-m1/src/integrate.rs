@@ -80,6 +80,10 @@ impl M1Engine {
         approve: bool,
         binding: Option<&ApprovalBinding>,
     ) -> Result<(TaskGraph, IntegrationOutcome)> {
+        // P0-2: Atomically check `!draining_for_update` and register this in-flight
+        // integration/merge under the SAME drain lock before clearing old records, composing
+        // candidates, running combo tests, writing merge intents, or publishing!
+        let _in_flight = self.begin_in_flight_integration(graph_id, approve)?;
         let g = self.get_graph(graph_id)?;
         binding::require(&self.db(), &g)?;
         if g.status != GraphStatus::Merging {
@@ -171,6 +175,7 @@ impl M1Engine {
         }
 
         let repo = self.graph_repo(g)?;
+        self.fire_integrate_stage_hook("compose");
         let candidate = match repo.compose(&g.base_commit, &nodes)? {
             Composition::Clean(c) => c,
             Composition::Conflict { node_id, files, message } => {
@@ -345,6 +350,7 @@ impl M1Engine {
             return set_outcome(moved, GraphStatus::Conflict);
         }
 
+        self.fire_integrate_stage_hook("before_merge_intent");
         let intent = MergeIntent {
             id: 0,
             graph_id: g.id.clone(),

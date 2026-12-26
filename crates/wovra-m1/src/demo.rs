@@ -60,6 +60,7 @@ impl Worker {
 
 impl M1Engine {
     pub fn create_demo_graph(&self, mode: DemoMode, delay_ms: u64) -> Result<TaskGraph> {
+        self.check_not_draining()?;
         let delay = delay_ms.min(MAX_DELAY_MS);
         let (title, nodes) = match mode {
             DemoMode::SemanticConflict => (

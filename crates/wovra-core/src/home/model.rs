@@ -377,6 +377,9 @@ pub struct HomeState {
     pub live_tasks: BTreeSet<String>,
     /// Derived: task -> its effects.
     pub task_effects: BTreeMap<String, BTreeSet<String>>,
+    /// Runtime-only gate set while Home is draining for an in-app update: blocks handing out
+    /// new `Lease`s to `Queued` tasks while allowing active attempts to finish/cancel/pause cleanly.
+    pub dispatch_paused: bool,
 }
 
 impl HomeState {

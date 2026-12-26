@@ -345,6 +345,8 @@ export interface GraphSummary {
   pending_approval_expected_target_sha: string | null;
   pending_approval_test_digest: string | null;
   integration_status: string | null;
+  /** True while wovrad is running a combo test on this graph's integration candidate. */
+  verifying: boolean;
 }
 
 export interface GraphNodeDetail {
@@ -794,6 +796,69 @@ export interface M3AdapterInfo {
   capabilities: M3AdapterCapabilities;
 }
 
+// ------------------------------------------------------------------ Auto-Updater Types
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "not-available"
+  | "downloading"
+  | "downloaded"
+  | "error";
+
+export interface ActiveTaskRef {
+  kind: "m1_graph" | "m3_task";
+  id: string;
+  title: string;
+  state: string;
+  detail?: string;
+}
+
+export interface DaemonUpdatePreflight {
+  can_install: boolean;
+  active_tasks: ActiveTaskRef[];
+  paused_new_tasks: boolean;
+  daemon_instance_id: string;
+  daemon_pid: number;
+}
+
+export interface DaemonShutdownResult {
+  ok: boolean;
+  shutting_down: boolean;
+}
+
+export interface UpdaterState {
+  currentVersion: string;
+  phase: UpdatePhase;
+  supported: boolean;
+  unsupportedReason: string | null;
+  availableVersion: string | null;
+  releaseDate: string | null;
+  releaseNotes: string | null;
+  progress: {
+    percent: number;
+    transferred: number;
+    total: number;
+  } | null;
+  error: string | null;
+  blockedByActiveTasks: boolean;
+  activeTasks: ActiveTaskRef[];
+  checkedAtMs: number | null;
+}
+
+export interface InstallUpdateOptions {
+  forceWithActiveTasks?: boolean;
+}
+
+export interface InstallUpdateResult {
+  ok: boolean;
+  blockedByActiveTasks: boolean;
+  activeTasks: ActiveTaskRef[];
+  daemonStopped: boolean;
+  message: string;
+}
+
 /** Fixed bridge exposed via Electron contextBridge (preload). */
 export interface WovraBridge {
   ping(): Promise<PingInfo>;
@@ -888,6 +953,12 @@ export interface WovraBridge {
   ): Promise<M3ConfirmIsolationResult>;
   m3RunDrills(iterationsPerDrill?: number): Promise<M3DrillsSummary>;
   m3ListAdapters(): Promise<{ adapters: M3AdapterInfo[] }>;
+
+  // Fixed in-app auto-updater methods (with active-task safety guard)
+  updaterGetState(): Promise<UpdaterState>;
+  updaterCheck(): Promise<UpdaterState>;
+  updaterDownload(): Promise<UpdaterState>;
+  updaterInstall(options?: InstallUpdateOptions): Promise<InstallUpdateResult>;
 
   /**
    * Registers the draft flush the main process awaits before closing the window.

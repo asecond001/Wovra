@@ -1744,6 +1744,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1922,6 +1931,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.24",
+ "winapi-util",
 ]
 
 [[package]]
@@ -2014,6 +2024,7 @@ dependencies = [
 name = "wovrad"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "prost",
  "prost-build",
  "protox",
@@ -2023,6 +2034,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "wovra-client",
  "wovra-core",
  "wovra-m1",

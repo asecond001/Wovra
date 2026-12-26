@@ -170,6 +170,7 @@ impl M1Engine {
     /// Records the request, then runs the graph on a background thread. Returns only after
     /// the request is stored, also for a caller that merely joined another one's request.
     pub fn start_graph(self: &Arc<Self>, graph_id: &str) -> Result<StartReceipt> {
+        self.check_not_draining()?;
         let receipt = |already_running| StartReceipt { graph_id: graph_id.into(), started: true, already_running };
         if matches!(self.enter_coordinator(graph_id)?, Entered::Joined) {
             return Ok(receipt(true));
@@ -192,6 +193,7 @@ impl M1Engine {
     where
         F: Fn(&str, &StreamEvent) + Sync,
     {
+        self.check_not_draining()?;
         if matches!(self.enter_coordinator(graph_id)?, Entered::Joined) {
             return fail(ErrorCode::GraphNotStartable, format!("graph {graph_id} is already being run"));
         }
@@ -233,6 +235,7 @@ impl M1Engine {
             self.source(&g)?;
         }
         store::mutate(&mut self.db(), graph_id, |tx, g| {
+            self.check_not_draining()?;
             binding::require(tx, g)?;
             g.refresh_status();
             match g.status {
@@ -740,8 +743,10 @@ impl M1Engine {
 
     /// Queues a failed or uncertain node again, reserving its budget anew.
     pub fn retry_node(&self, graph_id: &str, node_id: &str) -> Result<TaskGraph> {
+        self.check_not_draining()?;
         self.settle_uncertain(graph_id, node_id)?;
         let (graph, ()) = store::mutate(&mut self.db(), graph_id, |tx, g| {
+            self.check_not_draining()?;
             binding::require(tx, g)?;
             if g.is_final() || g.status == GraphStatus::Merging {
                 return fail(ErrorCode::GraphMerged, "a published graph cannot be changed");

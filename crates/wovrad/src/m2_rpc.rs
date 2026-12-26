@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -45,6 +45,7 @@ pub struct M2HomeManager {
     home_id: String,
     desktop_client: Arc<WovraClient>,
     workspace_dir: Option<PathBuf>,
+    draining_for_update: Arc<AtomicBool>,
     running: Mutex<Option<RunningHome>>,
     /// Test-only fault counter simulating transient initial attach failures (P1-3).
     injected_attach_failures: Arc<AtomicU32>,
@@ -59,6 +60,7 @@ impl M2HomeManager {
         home_id: String,
         desktop_client: Arc<WovraClient>,
         workspace_dir: Option<PathBuf>,
+        draining_for_update: Arc<AtomicBool>,
     ) -> Self {
         Self {
             home_dir,
@@ -66,6 +68,7 @@ impl M2HomeManager {
             home_id,
             desktop_client,
             workspace_dir,
+            draining_for_update,
             running: Mutex::new(None),
             injected_attach_failures: Arc::new(AtomicU32::new(0)),
             local_sync_overrides: std::sync::Mutex::new(None),
@@ -212,6 +215,7 @@ impl M2HomeManager {
                 if guard.is_none() {
                     let mut cfg = HomeServerConfig::local(&self.home_dir, &self.workspace);
                     cfg.home_id = self.home_id.clone();
+                    cfg.draining_for_update = Arc::clone(&self.draining_for_update);
                     cfg.persist_ports = a.pairing_port.is_none() && a.sync_port.is_none();
                     // P0-1: Wire desktop's bound workspace directory & trusted `.wovra/verify.json`
                     // into the local production Home so mobile plain `Submit` and desktop

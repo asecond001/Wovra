@@ -14,7 +14,10 @@ mod m2_rpc;
 mod m3_rpc;
 mod transport;
 
-pub use transport::{LocalConnection, LocalListener};
+pub use transport::{
+    LocalConnection, LocalListener, constant_time_token_eq, is_valid_windows_pipe_name,
+    windows_default_pipe_name, windows_token_state_dir,
+};
 
 use local_v1::{
     Block, BlockAuthor, BlockChange, BlockChangeKind, BubbleResponse, BubbleState, BubblesResponse,
@@ -25,15 +28,19 @@ use local_v1::{
     local_request::Body as ReqBody, local_response::Body as ResBody,
 };
 use prost::Message;
+use serde::Deserialize;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot},
 };
 use wovra_client::{
     BlockAuthor as CAuthor, BlockChangeKind as CChangeKind, BubbleState as CBubbleState,
@@ -171,6 +178,30 @@ const MAX_SLOW_CALLS: usize = 16;
 /// Requests a client may queue before the daemon stops reading from it.
 const QUEUE: usize = 64;
 
+/// Default safety lease duration for `draining_for_update` before automatic release if the
+/// caller does not renew or proceed to `daemon.shutdown` (P0-2).
+const DEFAULT_DRAIN_LEASE_TTL: Duration = Duration::from_secs(60);
+
+struct DrainState {
+    owner_conn_id: Option<u64>,
+    expires_at: Option<Instant>,
+    lease_seq: u64,
+    shutting_down: bool,
+    lease_ttl: Duration,
+}
+
+impl Default for DrainState {
+    fn default() -> Self {
+        Self {
+            owner_conn_id: None,
+            expires_at: None,
+            lease_seq: 0,
+            shutting_down: false,
+            lease_ttl: DEFAULT_DRAIN_LEASE_TTL,
+        }
+    }
+}
+
 /// The open replica and workbench engine of one workspace.
 pub struct DaemonState {
     client: Arc<WovraClient>,
@@ -178,7 +209,29 @@ pub struct DaemonState {
     m2: Arc<m2_rpc::M2HomeManager>,
     m3: Arc<m3_rpc::M3Manager>,
     socket_path: PathBuf,
+    state_root: PathBuf,
+    daemon_instance_id: String,
+    draining_for_update: Arc<AtomicBool>,
+    drain_state: StdMutex<DrainState>,
+    conn_seq: AtomicU64,
+    preflight_lock: AsyncMutex<()>,
+    shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     slow_calls: Arc<Semaphore>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdatePreflightParams {
+    #[serde(default)]
+    pause_new_tasks: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonShutdownParams {
+    daemon_instance_id: String,
+    #[serde(default)]
+    force_with_active_tasks: bool,
 }
 
 impl DaemonState {
@@ -208,6 +261,10 @@ impl DaemonState {
             },
         )?);
         let state_root = config.state_dir.unwrap_or_else(|| parent.join("wovra-state"));
+        let draining_for_update = Arc::new(AtomicBool::new(false));
+        let instance_bytes = wovra_net::pki::random_bytes(16)
+            .map_err(|e| M1Error::new(ErrorCode::Internal, format!("cannot generate daemon_instance_id: {e}")))?;
+        let daemon_instance_id = format!("daemon-{}", wovra_protocol::hex(&instance_bytes));
         let home_key = sha256_hex(
             serde_json::json!([&config.account, &config.workspace]).to_string().as_bytes(),
         );
@@ -219,14 +276,16 @@ impl DaemonState {
             home_id,
             Arc::clone(&client),
             config.workspace_dir.clone(),
+            Arc::clone(&draining_for_update),
         ));
         let m3 = Arc::new(m3_rpc::M3Manager::new(
             Arc::clone(&m2),
             &state_root,
             config.workspace_dir.clone(),
+            Arc::clone(&draining_for_update),
         ));
         let m1 = M1Engine::open(EngineConfig {
-            state_root,
+            state_root: state_root.clone(),
             account_id: config.account,
             workspace_id: config.workspace,
             replica_path: db_path.clone(),
@@ -241,12 +300,338 @@ impl DaemonState {
             m2,
             m3,
             socket_path: config.socket_path,
+            state_root,
+            daemon_instance_id,
+            draining_for_update,
+            drain_state: StdMutex::new(DrainState::default()),
+            conn_seq: AtomicU64::new(1),
+            preflight_lock: AsyncMutex::new(()),
+            shutdown_tx: StdMutex::new(None),
             slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
         }))
     }
 
     pub fn engine(&self) -> &Arc<M1Engine> {
         &self.m1
+    }
+
+    pub fn daemon_instance_id(&self) -> &str {
+        &self.daemon_instance_id
+    }
+
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    /// Test-only helper to shorten the automatic `draining_for_update` safety lease timeout.
+    pub fn set_drain_lease_ttl_for_test(&self, ttl: Duration) {
+        self.drain_state.lock().unwrap_or_else(|e| e.into_inner()).lease_ttl = ttl;
+    }
+
+    /// Test-only helper to inject a pause hook inside `m3.task.merge` (right after download, before CAS publish).
+    pub fn set_m3_merge_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
+        self.m3.set_merge_stage_hook_for_test(hook);
+    }
+
+    fn next_conn_id(&self) -> u64 {
+        self.conn_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Attaches a one-shot shutdown trigger fired by `daemon.shutdown` RPC so both macOS and
+    /// Windows exit gracefully over IPC instead of abrupt process termination.
+    pub fn attach_shutdown_sender(&self, tx: oneshot::Sender<()>) {
+        *self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    fn set_draining_flags(&self, draining: bool) {
+        self.draining_for_update.store(draining, Ordering::SeqCst);
+        self.m1.set_draining_for_update(draining);
+        self.m3.set_draining_for_update(draining);
+    }
+
+    fn is_draining(&self) -> bool {
+        self.draining_for_update.load(Ordering::SeqCst)
+    }
+
+    /// Waits for any in-flight M1/M3/Home submission or dispatch critical sections to settle after
+    /// toggling `draining_for_update` (P0-2 set-before-recheck barrier).
+    async fn sync_in_flight_submissions(&self) {
+        let m1 = Arc::clone(&self.m1);
+        let _ = tokio::task::spawn_blocking(move || m1.sync_draining_critical_section()).await;
+        self.m3.sync_draining_critical_section();
+        if let Some(rt) = self.m2.running_runtime().await {
+            let _ = tokio::task::spawn_blocking(move || rt.sync_draining_critical_section()).await;
+        }
+    }
+
+    /// Kicks local Home dispatch after releasing `draining_for_update` so previously queued
+    /// tasks immediately receive leases on online runners.
+    async fn resume_home_dispatch_if_running(&self) {
+        if let Some(rt) = self.m2.running_runtime().await {
+            let _ = tokio::task::spawn_blocking(move || {
+                rt.sync_draining_critical_section();
+                let _ = rt.tick();
+            })
+            .await;
+        }
+    }
+
+    /// Clears `draining_for_update` if an active pause lease has expired (never if shutting down).
+    /// Must be called while holding `self.preflight_lock`.
+    async fn expire_drain_if_due_locked(&self) {
+        let expired = {
+            let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !ds.shutting_down
+                && let Some(exp) = ds.expires_at
+                && Instant::now() >= exp
+            {
+                ds.owner_conn_id = None;
+                ds.expires_at = None;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            self.set_draining_flags(false);
+            self.resume_home_dispatch_if_running().await;
+        }
+    }
+
+    async fn expire_drain_for_seq(&self, expected_seq: u64) {
+        let _guard = self.preflight_lock.lock().await;
+        let expired = {
+            let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !ds.shutting_down
+                && ds.lease_seq == expected_seq
+                && ds.expires_at.is_some_and(|exp| Instant::now() >= exp)
+            {
+                ds.owner_conn_id = None;
+                ds.expires_at = None;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            self.set_draining_flags(false);
+            self.resume_home_dispatch_if_running().await;
+        }
+    }
+
+    /// Auto-releases `draining_for_update` when the IPC client connection that enabled the pause
+    /// disconnects without completing `daemon.shutdown` (P0-2).
+    async fn release_drain_for_connection(&self, conn_id: u64) {
+        let _guard = self.preflight_lock.lock().await;
+        let released = {
+            let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !ds.shutting_down && ds.owner_conn_id == Some(conn_id) {
+                ds.owner_conn_id = None;
+                ds.expires_at = None;
+                true
+            } else {
+                false
+            }
+        };
+        if released {
+            self.set_draining_flags(false);
+            self.resume_home_dispatch_if_running().await;
+        }
+    }
+
+    async fn collect_active_update_tasks(&self) -> Result<Vec<serde_json::Value>, M1Error> {
+        let m1 = Arc::clone(&self.m1);
+        let m1_blockers = tokio::task::spawn_blocking(move || m1.active_update_blockers())
+            .await
+            .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??;
+        let m3_blockers = self.m3.active_transitional_tasks().await?;
+        let mut active: Vec<serde_json::Value> = m1_blockers
+            .into_iter()
+            .map(|b| {
+                serde_json::json!({
+                    "kind": b.kind,
+                    "id": b.id,
+                    "status": b.status,
+                    "detail": b.detail,
+                })
+            })
+            .collect();
+        active.extend(m3_blockers);
+        Ok(active)
+    }
+
+    async fn daemon_update_preflight(
+        self: &Arc<Self>,
+        session: &AuthenticatedSession,
+        conn_id: u64,
+        params: &str,
+    ) -> Result<serde_json::Value, M1Error> {
+        session.require_user()?;
+        let raw = if params.trim().is_empty() { "{}" } else { params };
+        let req: UpdatePreflightParams = serde_json::from_str(raw)
+            .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))?;
+        let _guard = self.preflight_lock.lock().await;
+        self.expire_drain_if_due_locked().await;
+
+        let active_tasks = match req.pause_new_tasks {
+            Some(true) => {
+                // P1-1: Refuse to overwrite an active unexpired pause lease owned by another client!
+                {
+                    let ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if ds.shutting_down {
+                        return Err(M1Error::new(
+                            ErrorCode::InvalidArgument,
+                            "ERR_DAEMON_DRAINING_FOR_UPDATE: daemon is already shutting down",
+                        ));
+                    }
+                    if let Some(owner) = ds.owner_conn_id
+                        && owner != conn_id
+                    {
+                        return Err(M1Error::new(
+                            ErrorCode::InvalidArgument,
+                            "ERR_DRAIN_HELD_BY_OTHER_CLIENT: update pause lease is already held by another client connection",
+                        ));
+                    }
+                }
+                // P0-2: Set draining BEFORE syncing in-flight critical sections and re-scanning!
+                let prev_draining = self.is_draining();
+                self.set_draining_flags(true);
+                self.sync_in_flight_submissions().await;
+                let scan = self.collect_active_update_tasks().await;
+                match scan {
+                    Ok(tasks) if tasks.is_empty() => {
+                        let (seq, ttl) = {
+                            let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+                            ds.lease_seq = ds.lease_seq.wrapping_add(1);
+                            ds.owner_conn_id = Some(conn_id);
+                            ds.expires_at = Some(Instant::now() + ds.lease_ttl);
+                            (ds.lease_seq, ds.lease_ttl)
+                        };
+                        let state_timer = Arc::clone(self);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(ttl).await;
+                            state_timer.expire_drain_for_seq(seq).await;
+                        });
+                        tasks
+                    }
+                    Ok(tasks) => {
+                        if !prev_draining {
+                            self.set_draining_flags(false);
+                            self.resume_home_dispatch_if_running().await;
+                        }
+                        tasks
+                    }
+                    Err(e) => {
+                        if !prev_draining {
+                            self.set_draining_flags(false);
+                            self.resume_home_dispatch_if_running().await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Some(false) => {
+                // P1-1: Only the current lease owner may explicitly release an active pause lease!
+                let can_release = {
+                    let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if ds.shutting_down {
+                        false
+                    } else if let Some(owner) = ds.owner_conn_id {
+                        if owner != conn_id {
+                            return Err(M1Error::new(
+                                ErrorCode::InvalidArgument,
+                                "ERR_DRAIN_HELD_BY_OTHER_CLIENT: cannot release update pause lease owned by another client connection",
+                            ));
+                        }
+                        ds.owner_conn_id = None;
+                        ds.expires_at = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if can_release {
+                    self.set_draining_flags(false);
+                    self.resume_home_dispatch_if_running().await;
+                }
+                self.collect_active_update_tasks().await?
+            }
+            None => self.collect_active_update_tasks().await?,
+        };
+        let can_install = active_tasks.is_empty();
+        Ok(serde_json::json!({
+            "can_install": can_install,
+            "active_tasks": active_tasks,
+            "paused_new_tasks": self.is_draining(),
+            "daemon_instance_id": self.daemon_instance_id,
+            "daemon_pid": std::process::id(),
+        }))
+    }
+
+    async fn daemon_shutdown(
+        &self,
+        session: &AuthenticatedSession,
+        params: &str,
+    ) -> Result<serde_json::Value, M1Error> {
+        session.require_user()?;
+        let raw = if params.trim().is_empty() { "{}" } else { params };
+        let req: DaemonShutdownParams = serde_json::from_str(raw)
+            .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))?;
+        if req.daemon_instance_id != self.daemon_instance_id {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_DAEMON_INSTANCE_MISMATCH: daemon_instance_id does not match this wovrad instance",
+            ));
+        }
+        let _guard = self.preflight_lock.lock().await;
+        self.expire_drain_if_due_locked().await;
+
+        // P0-2: Set draining BEFORE syncing in-flight critical sections and re-scanning active tasks!
+        let prev_draining = self.is_draining();
+        self.set_draining_flags(true);
+        self.sync_in_flight_submissions().await;
+        let active_tasks = match self.collect_active_update_tasks().await {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                if !prev_draining {
+                    self.set_draining_flags(false);
+                    self.resume_home_dispatch_if_running().await;
+                }
+                return Err(e);
+            }
+        };
+        if !req.force_with_active_tasks && !active_tasks.is_empty() {
+            if !prev_draining {
+                self.set_draining_flags(false);
+                self.resume_home_dispatch_if_running().await;
+            }
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "ERR_ACTIVE_TASKS_RUNNING: cannot shut down while {} active task(s) are running",
+                    active_tasks.len()
+                ),
+            ));
+        }
+        {
+            let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+            ds.shutting_down = true;
+            ds.owner_conn_id = None;
+            ds.expires_at = None;
+        }
+        let tx = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            tokio::spawn(async move {
+                // Allow the IPC reply frame to flush cleanly before stopping the accept loop.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = tx.send(());
+            });
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "shutting_down": true,
+            "daemon_instance_id": self.daemon_instance_id,
+        }))
     }
 
     pub async fn stop_m2_home(&self) {
@@ -303,7 +688,31 @@ impl DaemonState {
         ))
     }
 
-    async fn m1_call(self: Arc<Self>, session: AuthenticatedSession, method: String, params: String) -> ResBody {
+    async fn m1_call(
+        self: Arc<Self>,
+        session: AuthenticatedSession,
+        conn_id: u64,
+        method: String,
+        params: String,
+    ) -> ResBody {
+        if method == "daemon.update.preflight" {
+            return match self.daemon_update_preflight(&session, conn_id, &params).await {
+                Ok(value) => match serde_json::to_string(&value) {
+                    Ok(result_json) => ResBody::M1Call(M1CallResponse { result_json }),
+                    Err(e) => m1_error(&M1Error::from(e)),
+                },
+                Err(e) => m1_error(&e),
+            };
+        }
+        if method == "daemon.shutdown" {
+            return match self.daemon_shutdown(&session, &params).await {
+                Ok(value) => match serde_json::to_string(&value) {
+                    Ok(result_json) => ResBody::M1Call(M1CallResponse { result_json }),
+                    Err(e) => m1_error(&M1Error::from(e)),
+                },
+                Err(e) => m1_error(&e),
+            };
+        }
         if method.starts_with("m2.") {
             return match self.m2.call(&session, &method, &params).await {
                 Ok(value) => match serde_json::to_string(&value) {
@@ -590,7 +999,8 @@ async fn send_reply<W: AsyncWrite + Unpin>(writer: &mut W, reply: LocalResponse)
 /// order, and so do quick `m1.*` calls; slow ones run beside both. A merge that takes minutes
 /// therefore never holds up a draft being saved.
 pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonState>) -> Result<(), IpcError> {
-    let LocalConnection { mut reader, mut writer, user } = connection;
+    let conn_id = state.next_conn_id();
+    let LocalConnection { mut reader, mut writer, user, expected_auth_token } = connection;
     let session = AuthenticatedSession::User(user);
     let (replies, mut outbox) = mpsc::channel::<LocalResponse>(QUEUE);
     let writing = tokio::spawn(async move {
@@ -600,30 +1010,42 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
         Ok::<_, IpcError>(())
     });
     let (quick, mut quick_queue) = mpsc::channel::<(u64, String, String)>(QUEUE);
-    {
+    let quick_task = {
         let (state, session, replies) = (Arc::clone(&state), session.clone(), replies.clone());
         tokio::spawn(async move {
             while let Some((request_id, method, params)) = quick_queue.recv().await {
-                let body = Arc::clone(&state).m1_call(session.clone(), method, params).await;
+                let body = Arc::clone(&state).m1_call(session.clone(), conn_id, method, params).await;
                 // The client left; what the call changed is stored regardless.
                 let _ = replies.send(LocalResponse { request_id, body: Some(body) }).await;
             }
-        });
-    }
+        })
+    };
 
     let read = loop {
-        let LocalRequest { request_id, body } = match read_frame::<_, LocalRequest>(&mut reader).await {
+        let LocalRequest { request_id, auth_token, body } = match read_frame::<_, LocalRequest>(&mut reader).await {
             Ok(Some(req)) => req,
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         };
+        if let Some(ref expected) = expected_auth_token
+            && !constant_time_token_eq(&auth_token, expected)
+        {
+            let body = error_body(
+                LocalErrorCode::Invalid,
+                "ERR_UNAUTHORIZED_IPC: missing or invalid local IPC auth_token".into(),
+            );
+            if replies.send(LocalResponse { request_id, body: Some(body) }).await.is_err() {
+                break Ok(());
+            }
+            continue;
+        }
         let body = match body {
             Some(ReqBody::M1Call(call)) if m1_rpc::is_slow(&call.method) => {
                 match Arc::clone(&state.slow_calls).try_acquire_owned() {
                     Ok(permit) => {
                         let (state, session, replies) = (Arc::clone(&state), session.clone(), replies.clone());
                         tokio::spawn(async move {
-                            let body = state.m1_call(session, call.method, call.params_json).await;
+                            let body = state.m1_call(session, conn_id, call.method, call.params_json).await;
                             drop(permit);
                             let _ = replies.send(LocalResponse { request_id, body: Some(body) }).await;
                         });
@@ -647,6 +1069,10 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
     };
     // Finish outstanding replies: the client may have closed only its sending side.
     drop((quick, replies));
+    let _ = quick_task.await;
+    // P0-2: Auto-release any update-pause lease held by this connection if it disconnected
+    // without completing `daemon.shutdown`.
+    state.release_drain_for_connection(conn_id).await;
     read.and(writing.await.unwrap_or(Ok(())))
 }
 

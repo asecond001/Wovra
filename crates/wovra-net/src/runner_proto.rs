@@ -501,6 +501,8 @@ pub struct M3TaskView {
     pub session: String,
     pub rev: u64,
     pub state: String,
+    #[serde(default)]
+    pub has_active_attempt: bool,
     pub engine: String,
     pub assigned_runner: Option<String>,
     pub verifier_runner: Option<String>,

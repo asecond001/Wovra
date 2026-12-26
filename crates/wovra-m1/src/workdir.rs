@@ -10,7 +10,7 @@
 
 use crate::{
     error::{ErrorCode, Result, fail},
-    util::{create_private_dir, dev_ino, ensure_private_dir, now_wall_ms, random_hex},
+    util::{create_private_dir, ensure_private_dir, now_wall_ms, path_dev_ino, random_hex},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -87,7 +87,13 @@ impl WorkRoot {
         let path = self.root.join(&id);
         // Fails for anything already there, including a dangling symlink.
         create_private_dir(&path)?;
-        let (dev, ino) = dev_ino(&fs::symlink_metadata(&path)?);
+        let (dev, ino) = match path_dev_ino(&path) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = fs::remove_dir(&path);
+                return Err(e.into());
+            }
+        };
         let registered = conn.execute(
             "INSERT INTO m1_workdir (id, kind, graph_id, dev, ino, state, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)",
@@ -137,7 +143,8 @@ impl WorkRoot {
         }
         let path = self.root.join(id);
         let meta = fs::symlink_metadata(&path)?;
-        if !meta.is_dir() || dev_ino(&meta) != (dev as u64, ino as u64) {
+        let current_id = path_dev_ino(&path)?;
+        if !meta.is_dir() || current_id != (dev as u64, ino as u64) {
             return fail(ErrorCode::PathDenied, format!("work directory {id} was replaced on disk"));
         }
         Ok(path)
@@ -228,7 +235,44 @@ fn unlock_dirs(root: &Path) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn unlock_dirs(root: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else { continue };
+        if crate::util::is_windows_reparse_point_attr(meta.file_attributes()) {
+            continue;
+        }
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&dir, perms);
+        }
+        if meta.is_dir()
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for e in entries.flatten() {
+                let p = e.path();
+                if let Ok(m) = fs::symlink_metadata(&p)
+                    && !crate::util::is_windows_reparse_point_attr(m.file_attributes())
+                {
+                    let mut fp = m.permissions();
+                    if fp.readonly() {
+                        fp.set_readonly(false);
+                        let _ = fs::set_permissions(&p, fp);
+                    }
+                    if m.is_dir() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn unlock_dirs(_: &Path) {}
 
 #[cfg(all(test, unix))]

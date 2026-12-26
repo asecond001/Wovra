@@ -106,7 +106,7 @@ impl ClaudeAdapter {
     /// An explicit binary always wins, even if it cannot be run: silently using another one
     /// would hide the mistake.
     pub fn new(mut config: ClaudeConfig) -> Self {
-        let home = env::var_os("HOME").map(PathBuf::from);
+        let home = crate::util::user_home_dir();
         let binary = config.binary.clone().or_else(|| discover(home.as_deref()));
         config.auth_home = config.auth_home.or_else(|| home.map(|h| h.join(".claude")));
         Self { binary, config, probe: OnceLock::new() }
@@ -312,7 +312,14 @@ fn discover(home: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = home.map(|h| h.join(".local/bin/claude")).into_iter().collect();
     candidates.extend(["/opt/homebrew/bin/claude", "/usr/local/bin/claude"].map(PathBuf::from));
     candidates.extend(home.map(|h| h.join(".claude/local/claude")));
-    if let Some(path) = env::var_os("PATH") {
+    if cfg!(windows) {
+        candidates.extend(crate::adapter::windows_binary_candidates(
+            "claude",
+            env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+            env::var_os("APPDATA").as_deref().map(Path::new),
+            env::var_os("PATH").as_deref(),
+        ));
+    } else if let Some(path) = env::var_os("PATH") {
         candidates.extend(env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join("claude")));
     }
     candidates.into_iter().find(|p| adapter::is_executable(p))

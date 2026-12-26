@@ -512,6 +512,11 @@ impl HomeDb {
         self.fault = Some(fault);
     }
 
+    /// Pauses or resumes dispatching new `Lease`s to queued tasks while draining for an update.
+    pub fn set_dispatch_paused(&mut self, paused: bool) {
+        self.state.dispatch_paused = paused;
+    }
+
     /// Decides, commits, then applies. The caller may send the messages and run
     /// the actions only once this returns. After any error, drop and reopen.
     pub fn handle(&mut self, input: &Input, now: Now) -> Result<Decision> {

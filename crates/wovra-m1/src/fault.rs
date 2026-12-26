@@ -10,6 +10,7 @@ pub(crate) fn hit(_point: &str, _scope: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use testing::{Fault, hit};
 
 #[cfg(test)]
@@ -24,8 +25,10 @@ mod testing {
     static HOOKS: Mutex<Option<HashMap<String, Hook>>> = Mutex::new(None);
 
     /// Installs a hook for one point and scope until dropped. Scopes keep parallel tests apart.
+    #[allow(dead_code)]
     pub(crate) struct Fault(String);
 
+    #[allow(dead_code)]
     impl Fault {
         pub(crate) fn set(point: &str, scope: &str, hook: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
             let key = format!("{point} {scope}");

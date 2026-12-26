@@ -355,6 +355,52 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     meta.is_file()
 }
 
+/// Candidate executable paths on Windows for a CLI tool (`codex`, `claude`, `acp`) checking
+/// `.exe`, `.cmd`, `.bat`, and bare names across `%LOCALAPPDATA%`, `%APPDATA%\npm`, and `PATH`.
+pub fn windows_binary_candidates(
+    name: &str,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let suffixes = [".exe", ".cmd", ".bat", ""];
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(lad) = local_app_data {
+        dirs.push(lad.join("Programs").join(name));
+        dirs.push(lad.join(name));
+    }
+    if let Some(ad) = app_data {
+        dirs.push(ad.join("npm"));
+    }
+    if let Some(p) = path_env {
+        dirs.extend(env::split_paths(p).filter(|d| !d.as_os_str().is_empty()));
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        for sfx in suffixes {
+            out.push(d.join(format!("{name}{sfx}")));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod windows_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn windows_binary_candidates_cover_localappdata_appdata_npm_and_path_extensions() {
+        let lad = Path::new("/tmp/LocalAppData");
+        let ad = Path::new("/tmp/AppData");
+        let path = std::ffi::OsStr::new("/tmp/custom-bin");
+        let cands = windows_binary_candidates("codex", Some(lad), Some(ad), Some(path));
+        assert!(cands.contains(&lad.join("Programs/codex/codex.exe")));
+        assert!(cands.contains(&ad.join("npm/codex.cmd")));
+        assert!(cands.contains(&PathBuf::from("/tmp/custom-bin/codex.exe")));
+        assert!(cands.contains(&PathBuf::from("/tmp/custom-bin/codex.cmd")));
+    }
+}
+
 /// Splits a byte stream into lines, however it was cut into reads.
 #[derive(Default)]
 pub(crate) struct Lines {

@@ -96,7 +96,7 @@ pub(super) fn expire(tx: &mut Tx<'_>) {
 }
 
 pub(super) fn dispatch(tx: &mut Tx<'_>) {
-    if !tx.active_mode() {
+    if !tx.active_mode() || tx.base.dispatch_paused {
         return;
     }
     let live = tx.live_tasks();

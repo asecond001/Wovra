@@ -29,6 +29,7 @@ export class LocalIpcError extends Error {
       | "ERR_IPC_CLOSED"
       | "ERR_IPC_TIMEOUT"
       | "ERR_IPC_FRAME"
+      | "ERR_IPC_AUTH"
       | "ERR_DAEMON_MISMATCH"
       | "ERR_DAEMON_UNAVAILABLE",
     message: string
@@ -36,6 +37,21 @@ export class LocalIpcError extends Error {
     super(`${code}: ${message}`);
     this.name = "LocalIpcError";
   }
+}
+
+const IPC_TOKEN_HEX = /^[0-9a-fA-F]{64}$/;
+
+/** Validates a 64-hex Windows Named Pipe IPC bearer token without echoing its value. */
+export function validateIpcAuthToken(raw: string): string {
+  const token = raw.trim();
+  if (!IPC_TOKEN_HEX.test(token)) {
+    throw new LocalIpcError("ERR_IPC_AUTH", "IPC auth token must be a 64-character hex string");
+  }
+  return token.toLowerCase();
+}
+
+export function isWindowsNamedPipe(socketPath: string): boolean {
+  return socketPath.startsWith("\\\\.\\pipe\\");
 }
 
 function encodeVarint(n: number): Buffer {
@@ -182,7 +198,8 @@ export class LocalIpcClient {
   constructor(
     private readonly socketPath: string,
     private readonly protoPath: string,
-    private readonly verifyPeer?: (call: HandshakeCall) => Promise<void>
+    private readonly verifyPeer?: (call: HandshakeCall) => Promise<void>,
+    private readonly resolveAuthToken?: () => string | null
   ) {}
 
   private async ensureProto(): Promise<void> {
@@ -190,6 +207,12 @@ export class LocalIpcClient {
     const root = await protobuf.load(this.protoPath);
     this.LocalRequest = root.lookupType("wovra.local.v1.LocalRequest");
     this.LocalResponse = root.lookupType("wovra.local.v1.LocalResponse");
+    // Cross-platform Windows Named Pipe auth_token (field 99 on LocalRequest).
+    // Dynamically ensured so desktop works both before and after local.proto declares it;
+    // omitted on macOS/Linux Unix sockets when no token is configured (zero wire change).
+    if (!this.LocalRequest.fields["authToken"] && !this.LocalRequest.fields["auth_token"]) {
+      this.LocalRequest.add(new protobuf.Field("authToken", 99, "string"));
+    }
     this.root = root;
   }
 
@@ -325,8 +348,26 @@ export class LocalIpcClient {
     timeoutMs: number
   ): Promise<Record<string, unknown>> {
     const requestId = this.nextId++;
+    let authTokenField: Record<string, string> = {};
+    if (this.resolveAuthToken) {
+      let token: string | null;
+      try {
+        token = this.resolveAuthToken();
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      if (token !== null) {
+        try {
+          authTokenField = { authToken: validateIpcAuthToken(token) };
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      }
+    }
     const encoded = Buffer.from(
-      this.LocalRequest.encode(this.LocalRequest.create({ requestId, ...payload })).finish()
+      this.LocalRequest.encode(
+        this.LocalRequest.create({ requestId, ...authTokenField, ...payload })
+      ).finish()
     );
     if (encoded.length > MAX_LOCAL_FRAME) {
       return Promise.reject(new LocalIpcError("ERR_IPC_FRAME", "request exceeds the 4 MiB limit"));
@@ -526,6 +567,12 @@ export interface DaemonLaunchOptions {
   /** Null: next to the replica. */
   stateDir: string | null;
   protoPath: string;
+  /** True only when explicitly connecting to an externally managed daemon (`WOVRA_EXTERNAL_DAEMON=1`). */
+  externalDaemon?: boolean;
+  /** Explicit 64-hex IPC token (only honoured when `externalDaemon === true`, never for self-spawned wovrad). */
+  authToken?: string | null;
+  /** Authoritative token file path(s) written by `wovrad` on Windows Named Pipe. */
+  authTokenPaths?: string[];
 }
 
 /** Identity the daemon proved during the handshake. */
@@ -552,6 +599,18 @@ export interface DaemonSession {
   /** Integration and terminal commands, which may run for minutes. */
   exec: LocalIpcClient;
   identity(): DaemonIdentity;
+  /**
+   * PID of `wovrad` if this Electron process spawned it AND it has not yet exited;
+   * cleared automatically on child `exit` event.
+   */
+  launchedPid(): number | null;
+  /**
+   * `daemon_instance_id` reported by the self-spawned `wovrad` in its startup ready JSON;
+   * null for external/reused daemons or once the spawned child has exited.
+   */
+  launchedInstanceId(): string | null;
+  /** Waits until the self-spawned `wovrad` child exits, returning true once confirmed gone. */
+  waitForLaunchedExit(timeoutMs?: number): Promise<boolean>;
   close(): void;
 }
 
@@ -632,6 +691,65 @@ function nobodyListening(err: unknown): boolean {
   return code === "ENOENT" || code === "ECONNREFUSED";
 }
 
+/** Parses the startup ready JSON line written to stdout by `wovrad`. */
+export function parseDaemonReadyJson(raw: string): {
+  ipcTokenPath: string | null;
+  pid: number | null;
+  daemonInstanceId: string | null;
+} {
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed.status !== "ready") continue;
+      const tok =
+        typeof parsed.ipc_token_path === "string" && parsed.ipc_token_path.trim().length > 0
+          ? parsed.ipc_token_path.trim()
+          : null;
+      const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) ? parsed.pid : null;
+      const daemonInstanceId =
+        typeof parsed.daemon_instance_id === "string" && parsed.daemon_instance_id.trim().length > 0
+          ? parsed.daemon_instance_id.trim()
+          : null;
+      return { ipcTokenPath: tok, pid, daemonInstanceId };
+    } catch {
+      // Partial line while daemon is still writing; retry on next poll.
+    }
+  }
+  return { ipcTokenPath: null, pid: null, daemonInstanceId: null };
+}
+
+function readAuthToken(
+  socketPath: string,
+  allowExplicitToken: boolean,
+  explicitToken: string | null | undefined,
+  tokenPaths: readonly string[]
+): string | null {
+  if (allowExplicitToken && explicitToken && explicitToken.trim() !== "") {
+    return validateIpcAuthToken(explicitToken);
+  }
+  for (const p of tokenPaths) {
+    try {
+      const raw = fs.readFileSync(p, "utf8");
+      if (raw.trim().length > 0) return validateIpcAuthToken(raw);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      throw new LocalIpcError(
+        "ERR_IPC_AUTH",
+        `failed to read IPC token: ${String((err as Error).message)}`
+      );
+    }
+  }
+  if (isWindowsNamedPipe(socketPath)) {
+    throw new LocalIpcError(
+      "ERR_IPC_AUTH",
+      "Windows Named Pipe IPC requires a 64-hex auth token from wovrad ipc.token (or WOVRA_IPC_TOKEN with WOVRA_EXTERNAL_DAEMON=1)"
+    );
+  }
+  return null;
+}
+
 /**
  * Connects to an existing `wovrad`, or launches it detached so it continues
  * running after the Electron UI window closes.
@@ -641,10 +759,75 @@ function nobodyListening(err: unknown): boolean {
  */
 export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<DaemonSession> {
   let identity: DaemonIdentity | null = null;
+  let spawnedPid: number | null = null;
+  let spawnedInstanceId: string | null = null;
+  let spawnedExited = false;
+  const exitWaiters: Array<() => void> = [];
+  // P1-7: Explicit WOVRA_IPC_TOKEN is only permitted when explicitly attaching to an external
+  // daemon (`WOVRA_EXTERNAL_DAEMON=1`). Self-spawned `wovrad` ALWAYS reads the daemon's own
+  // authoritative `ipc.token` file (preferring `ready.ipc_token_path`).
+  let useExternalToken = opts.externalDaemon === true;
+  const authoritativeTokenPaths: string[] = [...(opts.authTokenPaths ?? [])];
+
+  const resolveToken =
+    (useExternalToken && opts.authToken) ||
+    authoritativeTokenPaths.length > 0 ||
+    isWindowsNamedPipe(opts.socketPath)
+      ? () =>
+          readAuthToken(
+            opts.socketPath,
+            useExternalToken,
+            opts.authToken,
+            authoritativeTokenPaths
+          )
+      : undefined;
+
   const lane = () =>
-    new LocalIpcClient(opts.socketPath, opts.protoPath, async (call) => {
-      identity = await verifyDaemon(opts, call, identity);
+    new LocalIpcClient(
+      opts.socketPath,
+      opts.protoPath,
+      async (call) => {
+        identity = await verifyDaemon(opts, call, identity);
+      },
+      resolveToken
+    );
+
+  const waitForLaunchedExit = async (timeoutMs = 5_000): Promise<boolean> => {
+    const pid = spawnedPid;
+    if (spawnedExited || pid === null) return true;
+    const isGone = () => {
+      if (spawnedExited || spawnedPid === null) return true;
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ESRCH") {
+          spawnedExited = true;
+          spawnedPid = null;
+          spawnedInstanceId = null;
+          return true;
+        }
+        return false;
+      }
+    };
+    if (isGone()) return true;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (exited: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(timer);
+        resolve(exited);
+      };
+      exitWaiters.push(() => done(true));
+      const poll = setInterval(() => {
+        if (isGone()) done(true);
+      }, 60);
+      const timer = setTimeout(() => done(isGone()), timeoutMs);
     });
+  };
+
   const session: DaemonSession = {
     data: lane(),
     m1: lane(),
@@ -653,6 +836,9 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
       if (!identity) throw new LocalIpcError("ERR_DAEMON_UNAVAILABLE", "handshake not completed");
       return identity;
     },
+    launchedPid: () => (spawnedExited ? null : spawnedPid),
+    launchedInstanceId: () => (spawnedExited ? null : spawnedInstanceId),
+    waitForLaunchedExit,
     close: () => {
       session.data.close();
       session.m1.close();
@@ -667,19 +853,39 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
     if (!nobodyListening(err)) throw err;
   }
 
+  if (opts.externalDaemon) {
+    throw new LocalIpcError(
+      "ERR_DAEMON_UNAVAILABLE",
+      `WOVRA_EXTERNAL_DAEMON=1 is set, but no wovrad is listening on ${opts.socketPath}`
+    );
+  }
+
   if (!fs.existsSync(opts.daemonBinary)) {
     throw new LocalIpcError("ERR_DAEMON_UNAVAILABLE", `wovrad not found at ${opts.daemonBinary}`);
   }
-  fs.mkdirSync(path.dirname(opts.socketPath), { recursive: true, mode: 0o700 });
+  const namedPipe = isWindowsNamedPipe(opts.socketPath);
+  if (!namedPipe) {
+    fs.mkdirSync(path.dirname(opts.socketPath), { recursive: true, mode: 0o700 });
+  }
   if (!fs.statSync(opts.workspaceDir, { throwIfNoEntry: false })?.isDirectory()) {
     throw new LocalIpcError(
       "ERR_DAEMON_UNAVAILABLE",
       `workspace directory does not exist: ${opts.workspaceDir}`
     );
   }
-  // A file rather than a pipe: wovrad outlives this app and must be able to keep writing.
-  const logPath = `${opts.socketPath}.log`;
+  // Self-spawned wovrad MUST authenticate via its own generated ipc.token, never a stale env override.
+  useExternalToken = false;
+
+  // Files rather than pipes: wovrad outlives this app and must never hit SIGPIPE or block.
+  const logDir = namedPipe ? (opts.stateDir ?? path.dirname(opts.dbPath)) : path.dirname(opts.socketPath);
+  fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  const logPath = namedPipe ? path.join(logDir, "wovrad.log") : `${opts.socketPath}.log`;
+  const readyPath = namedPipe ? path.join(logDir, "wovrad.ready") : `${opts.socketPath}.ready`;
   const log = fs.openSync(logPath, "w", 0o600);
+  const readyFd = fs.openSync(readyPath, "w", 0o600);
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, WOVRA_WORKSPACE_DIR: opts.workspaceDir };
+  delete childEnv.WOVRA_IPC_TOKEN;
+  delete childEnv.WOVRA_IPC_TOKEN_PATH;
   const child = spawn(
     opts.daemonBinary,
     [
@@ -689,23 +895,31 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
     ],
     {
       detached: true,
-      stdio: ["ignore", "ignore", log],
+      stdio: ["ignore", readyFd, log],
       cwd: opts.workspaceDir,
-      env: { ...process.env, WOVRA_WORKSPACE_DIR: opts.workspaceDir },
+      env: childEnv,
     }
   );
   fs.closeSync(log);
+  fs.closeSync(readyFd);
+  spawnedPid = child.pid ?? null;
   let failure: string | null = null;
   child.once("error", (e) => {
     failure = String(e);
   });
-  // It refuses to start for reasons only the user can settle, such as a changed workspace.
+  // P1-4: Clear launched record immediately whenever the spawned daemon exits on its own or via shutdown.
   child.once("exit", (code) => {
-    failure = `exited with ${code}`;
-    try {
-      failure = fs.readFileSync(logPath, "utf8").trim().slice(-2_000) || failure;
-    } catch {
-      // The log only adds detail.
+    spawnedExited = true;
+    spawnedPid = null;
+    spawnedInstanceId = null;
+    for (const w of exitWaiters.splice(0)) w();
+    if (!identity) {
+      failure = `exited with ${code}`;
+      try {
+        failure = fs.readFileSync(logPath, "utf8").trim().slice(-2_000) || failure;
+      } catch {
+        // The log only adds detail.
+      }
     }
   });
   child.unref();
@@ -714,11 +928,34 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
   let lastErr: unknown;
   while (Date.now() < deadline && failure === null) {
     await new Promise((r) => setTimeout(r, 80));
+    // Pick up authoritative `ipc_token_path` and `daemon_instance_id` emitted in wovrad's ready JSON.
+    try {
+      const readyRaw = fs.readFileSync(readyPath, "utf8");
+      const info = parseDaemonReadyJson(readyRaw);
+      if (info.daemonInstanceId) spawnedInstanceId = info.daemonInstanceId;
+      if (info.ipcTokenPath && !authoritativeTokenPaths.includes(info.ipcTokenPath)) {
+        authoritativeTokenPaths.unshift(info.ipcTokenPath);
+      }
+    } catch {
+      // Ready line not written yet.
+    }
     try {
       await session.data.connect();
+      // Best-effort final read of ready JSON if connect succeeded before the loop read it.
+      if (!spawnedInstanceId) {
+        try {
+          const info = parseDaemonReadyJson(fs.readFileSync(readyPath, "utf8"));
+          if (info.daemonInstanceId) spawnedInstanceId = info.daemonInstanceId;
+        } catch {
+          // ignore
+        }
+      }
       return session;
     } catch (e) {
-      if (!nobodyListening(e)) throw e;
+      // On Windows, wovrad may create the pipe slightly before writing ipc.token.
+      const isTokenPending =
+        namedPipe && e instanceof LocalIpcError && e.code === "ERR_IPC_AUTH";
+      if (!nobodyListening(e) && !isTokenPending) throw e;
       lastErr = e;
     }
   }

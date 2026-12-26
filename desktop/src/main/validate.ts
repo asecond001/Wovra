@@ -4,6 +4,7 @@ import type {
   DemoMode,
   DiffTarget,
   FollowUpInput,
+  InstallUpdateOptions,
   M2ApprovePairingInput,
   M2CreateTestApprovalInput,
   M2DecideApprovalInput,
@@ -593,4 +594,14 @@ export function m3ConfirmIsolation(
 export function m3DrillsIterations(v: unknown): number | undefined {
   if (v === undefined) return undefined;
   return int(v, "iterations_per_drill", 1, 500);
+}
+
+// ------------------------------------------------------------------ Updater validators
+
+export function updaterInstallOptions(v: unknown): InstallUpdateOptions {
+  if (v === undefined) return {};
+  const o = record(v, "updaterInstallOptions", [], ["forceWithActiveTasks"]);
+  return o.forceWithActiveTasks === undefined
+    ? {}
+    : { forceWithActiveTasks: bool(o.forceWithActiveTasks, "forceWithActiveTasks") };
 }

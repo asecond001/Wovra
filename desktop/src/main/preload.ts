@@ -86,6 +86,11 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   m3RunDrills: (iterationsPerDrill) => ipcRenderer.invoke("wovra:m3:runDrills", iterationsPerDrill),
   m3ListAdapters: () => ipcRenderer.invoke("wovra:m3:listAdapters"),
 
+  updaterGetState: () => ipcRenderer.invoke("wovra:updater:getState"),
+  updaterCheck: () => ipcRenderer.invoke("wovra:updater:check"),
+  updaterDownload: () => ipcRenderer.invoke("wovra:updater:download"),
+  updaterInstall: (options) => ipcRenderer.invoke("wovra:updater:install", options),
+
   onFlushRequest: (flush) => {
     flushDraft = flush;
     return () => {

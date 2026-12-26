@@ -10,9 +10,13 @@ use crate::m2_rpc::M2HomeManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use wovra_m1::{
@@ -54,16 +58,56 @@ impl From<BackupCreateSummary> for BackupIndexEntry {
     }
 }
 
+struct InFlightM3Merge {
+    task_id: String,
+    status: &'static str,
+    detail: String,
+}
+
+#[derive(Default)]
+struct M3DrainGate {
+    draining: bool,
+    next_seq: u64,
+    in_flight_merges: HashMap<u64, InFlightM3Merge>,
+}
+
+/// RAII guard registering an in-flight M3 artifact download + CAS publish atomically under the
+/// same `drain_gate` lock checked by `draining_for_update` (P0-2).
+struct InFlightM3MergeGuard {
+    gate: Arc<Mutex<M3DrainGate>>,
+    seq: u64,
+}
+
+impl Drop for InFlightM3MergeGuard {
+    fn drop(&mut self) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_merges
+            .remove(&self.seq);
+    }
+}
+
+pub(crate) type MergeStageHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct M3Manager {
     m2: Arc<M2HomeManager>,
     workspace_dir: Option<PathBuf>,
     backups_dir: PathBuf,
     backups_index: Mutex<Vec<BackupIndexEntry>>,
     last_drills: Mutex<Option<DrillsReport>>,
+    draining_for_update: Arc<AtomicBool>,
+    drain_gate: Arc<Mutex<M3DrainGate>>,
+    merge_stage_hook: Mutex<Option<MergeStageHook>>,
 }
 
 impl M3Manager {
-    pub fn new(m2: Arc<M2HomeManager>, state_root: &Path, workspace_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        m2: Arc<M2HomeManager>,
+        state_root: &Path,
+        workspace_dir: Option<PathBuf>,
+        draining_for_update: Arc<AtomicBool>,
+    ) -> Self {
         let backups_dir = state_root.join("backups");
         let index = load_backups_index(&backups_dir);
         Self {
@@ -72,7 +116,71 @@ impl M3Manager {
             backups_dir,
             backups_index: Mutex::new(index),
             last_drills: Mutex::new(None),
+            draining_for_update,
+            drain_gate: Arc::new(Mutex::new(M3DrainGate::default())),
+            merge_stage_hook: Mutex::new(None),
         }
+    }
+
+    pub fn set_draining_for_update(&self, draining: bool) {
+        self.drain_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .draining = draining;
+    }
+
+    pub fn sync_draining_critical_section(&self) {
+        let _g = self.drain_gate.lock().unwrap_or_else(|e| e.into_inner());
+    }
+
+    pub fn set_merge_stage_hook_for_test(&self, hook: Option<MergeStageHook>) {
+        *self.merge_stage_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    async fn fire_merge_stage_hook(&self, stage: &'static str) {
+        let hook = self
+            .merge_stage_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(h) = hook {
+            let _ = tokio::task::spawn_blocking(move || h(stage)).await;
+        }
+    }
+
+    fn begin_in_flight_merge(&self, task_id: &str) -> Result<InFlightM3MergeGuard, M1Error> {
+        let mut gate = self.drain_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.draining || self.draining_for_update.load(Ordering::SeqCst) {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_DAEMON_DRAINING_FOR_UPDATE: daemon is paused for pending update installation",
+            ));
+        }
+        gate.next_seq = gate.next_seq.wrapping_add(1);
+        let seq = gate.next_seq;
+        gate.in_flight_merges.insert(
+            seq,
+            InFlightM3Merge {
+                task_id: task_id.to_owned(),
+                status: "merging",
+                detail: format!("{task_id} (m3.task.merge)"),
+            },
+        );
+        Ok(InFlightM3MergeGuard {
+            gate: Arc::clone(&self.drain_gate),
+            seq,
+        })
+    }
+
+    fn check_not_draining(&self) -> Result<(), M1Error> {
+        let gate = self.drain_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.draining || self.draining_for_update.load(Ordering::SeqCst) {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_DAEMON_DRAINING_FOR_UPDATE: daemon is paused for pending update installation",
+            ));
+        }
+        Ok(())
     }
 
     /// Loads an optional remote Home mTLS identity from `WOVRA_REMOTE_HOME_IDENTITY` so desktop
@@ -83,6 +191,85 @@ impl M3Manager {
             .filter(|s| !s.trim().is_empty())?;
         let raw = fs::read_to_string(path).ok()?;
         serde_json::from_str(&raw).ok()
+    }
+
+    /// Strict remote Home identity loader for update preflight: if `WOVRA_REMOTE_HOME_IDENTITY`
+    /// is configured, any read/parse failure is surfaced as an explicit error (fail-closed).
+    fn remote_home_identity_strict(&self) -> Result<Option<PairedIdentity>, M1Error> {
+        let Some(path) = env::var("WOVRA_REMOTE_HOME_IDENTITY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            M1Error::new(
+                ErrorCode::Io,
+                format!("ERR_REMOTE_HOME_IDENTITY: cannot read {path:?}: {e}"),
+            )
+        })?;
+        let id: PairedIdentity = serde_json::from_str(&raw).map_err(|e| {
+            M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!("ERR_REMOTE_HOME_IDENTITY: invalid identity JSON: {e}"),
+            )
+        })?;
+        Ok(Some(id))
+    }
+
+    /// Returns all active / transitional M3 multi-machine tasks: any task with an active attempt
+    /// OR in a non-terminal active/transitional state (`leased`, `claimed`, `running`, `verifying`,
+    /// `reconciling`, `cancel_requested`, `pause_requested`). Never swallows Home query errors (P0-1).
+    pub async fn active_transitional_tasks(&self) -> Result<Vec<Value>, M1Error> {
+        const ACTIVE_STATES: &[&str] = &[
+            "leased",
+            "claimed",
+            "running",
+            "verifying",
+            "reconciling",
+            "cancel_requested",
+            "pause_requested",
+        ];
+        let tasks = if let Some(rt) = self.m2.running_runtime().await {
+            rt.list_m3_tasks(None).map_err(net_err)?
+        } else if let Some(remote) = self.remote_home_identity_strict()? {
+            admin_list_m3_tasks(&remote, None).await.map_err(net_err)?
+        } else {
+            Vec::new()
+        };
+        let in_flight_merges: Vec<(String, &'static str, String)> = {
+            let gate = self.drain_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.in_flight_merges
+                .values()
+                .map(|m| (m.task_id.clone(), m.status, m.detail.clone()))
+                .collect()
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (tid, st, detail) in in_flight_merges {
+            if seen.insert(tid.clone()) {
+                out.push(json!({
+                    "kind": "m3_task",
+                    "id": tid,
+                    "status": st,
+                    "detail": detail,
+                }));
+            }
+        }
+        for t in tasks {
+            let st = t.state.trim().to_ascii_lowercase();
+            if (t.has_active_attempt || ACTIVE_STATES.contains(&st.as_str()))
+                && seen.insert(t.task_id.clone())
+            {
+                out.push(json!({
+                    "kind": "m3_task",
+                    "id": t.task_id,
+                    "status": st,
+                    "detail": format!("{} ({})", t.task_id, t.engine),
+                }));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn call(
@@ -215,6 +402,7 @@ impl M3Manager {
     }
 
     async fn task_submit(&self, p: TaskSubmitParams) -> Result<Value, M1Error> {
+        self.check_not_draining()?;
         let min_iso = p.min_isolation_level.as_deref().map(parse_isolation);
         let spec = M3TaskSubmitSpec {
             task_id: p.task_id,
@@ -268,6 +456,9 @@ impl M3Manager {
     /// Safe CAS publish of an independently verified M3 task artifact into the desktop workspace
     /// repository (`refs/heads/wovra/m3-<task_id>` by default — NEVER runs `git reset --hard`!) (P0-1, P0-6).
     async fn task_merge(&self, p: TaskMergeParams) -> Result<Value, M1Error> {
+        // P0-2: Atomically check `!draining_for_update` and register this in-flight M3 artifact
+        // download + CAS publish under the SAME drain lock until completion!
+        let _in_flight = self.begin_in_flight_merge(&p.task_id)?;
         let repo_dir = self.workspace_dir.clone().ok_or_else(|| {
             M1Error::new(
                 ErrorCode::InvalidArgument,
@@ -357,6 +548,7 @@ impl M3Manager {
                 "ERR_INTEGRITY: downloaded artifact sha256 mismatch",
             ));
         }
+        self.fire_merge_stage_hook("m3_merge").await;
 
         let (frozen_baseline, allowed_paths) = if handoff_kind == "restricted_snapshot" {
             let pl = frozen_payload.ok_or_else(|| {
