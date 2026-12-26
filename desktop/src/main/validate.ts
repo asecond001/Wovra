@@ -10,6 +10,10 @@ import type {
   M2DeviceRole,
   M2HomeStartInput,
   M2SessionAccess,
+  M3Engine,
+  M3SignedSealedReceipt,
+  M3TaskMergeInput,
+  M3TaskSubmitInput,
   MemoryScopeInput,
   SendInput,
 } from "../shared/types";
@@ -420,4 +424,173 @@ export function m2DecideApproval(v: unknown): M2DecideApprovalInput {
     policy_generation: int(o.policy_generation, "policy_generation", 1, Number.MAX_SAFE_INTEGER),
     verdict: o.verdict,
   };
+}
+
+// ------------------------------------------------------------------ M3 validators
+
+const M3_ENGINES: readonly M3Engine[] = ["codex", "claude", "acp"];
+const NEED_TAG = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+export function m3TaskMerge(v: unknown): M3TaskMergeInput {
+  const o = record(v, "m3TaskMerge", [
+    "task_id",
+    "candidate_sha",
+    "expected_target_sha",
+    "bundle_sha256",
+  ]);
+  return {
+    task_id: id(o.task_id, "task_id"),
+    candidate_sha: matching(o.candidate_sha, "candidate_sha", SHA),
+    expected_target_sha: matching(o.expected_target_sha, "expected_target_sha", SHA),
+    bundle_sha256: matching(o.bundle_sha256, "bundle_sha256", SHA256_HEX),
+  };
+}
+
+export function m3Engine(v: unknown, name = "engine"): M3Engine {
+  if (typeof v !== "string" || !M3_ENGINES.includes(v as M3Engine)) {
+    throw new InvalidArgError(`${name} must be "codex", "claude", or "acp"`);
+  }
+  return v as M3Engine;
+}
+
+export function m3Needs(v: unknown, name = "needs"): string[] {
+  if (!Array.isArray(v) || v.length > 32) {
+    throw new InvalidArgError(`${name} must be an array of at most 32 capability tags`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const tag = matching(v[i], `${name}[${i}]`, NEED_TAG);
+    if (tag.includes("..")) throw new InvalidArgError(`${name}[${i}] is malformed`);
+    if (!seen.has(tag)) {
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
+export function m3TaskSubmit(v: unknown): M3TaskSubmitInput {
+  const o = record(
+    v,
+    "m3TaskSubmit",
+    ["session", "prompt", "needs", "engine", "budget_units", "retry_safe"],
+    ["pinned_runner", "verifier_runner"]
+  );
+  return {
+    session: id(o.session, "session"),
+    prompt: text(o.prompt, "prompt", 64 * 1024),
+    needs: m3Needs(o.needs, "needs"),
+    engine: m3Engine(o.engine, "engine"),
+    budget_units: int(o.budget_units, "budget_units", 1, 1_000_000),
+    retry_safe: bool(o.retry_safe, "retry_safe"),
+    ...(o.pinned_runner === undefined ? {} : { pinned_runner: id(o.pinned_runner, "pinned_runner") }),
+    ...(o.verifier_runner === undefined
+      ? {}
+      : { verifier_runner: id(o.verifier_runner, "verifier_runner") }),
+  };
+}
+
+/**
+ * Validates backup passphrase without ever quoting or echoing its content in error messages.
+ */
+export function m3Passphrase(v: unknown): string {
+  if (typeof v !== "string" || v.length < 8) {
+    throw new InvalidArgError("passphrase must be a string of at least 8 characters");
+  }
+  if (Buffer.byteLength(v, "utf8") > 1024) {
+    throw new InvalidArgError("passphrase exceeds 1024 bytes");
+  }
+  if (v.includes("\0")) {
+    throw new InvalidArgError("passphrase contains invalid NUL byte");
+  }
+  return v;
+}
+
+/** Backup file path: non-empty single-line path without control characters or traversal segments. */
+export function m3BackupPath(v: unknown, name = "backup_path"): string {
+  const p = text(v, name, 1024);
+  if (p !== p.trim() || hasControlChar(p)) {
+    throw new InvalidArgError(`${name} is malformed`);
+  }
+  const parts = p.split(/[\\/]+/);
+  if (parts.some((seg) => seg === "..")) {
+    throw new InvalidArgError(`${name} must not contain traversal segments`);
+  }
+  return p;
+}
+
+function m3SealedReceipt(v: unknown): M3SignedSealedReceipt {
+  let raw: unknown = v;
+  if (typeof v === "string") {
+    const s = text(v, "sealed_receipt", 16 * 1024).trim();
+    if (s.includes("\0")) throw new InvalidArgError("sealed_receipt contains invalid NUL byte");
+    try {
+      raw = JSON.parse(s);
+    } catch {
+      throw new InvalidArgError("sealed_receipt must be valid JSON");
+    }
+  }
+  const r = record(raw, "sealed_receipt", [
+    "workspace",
+    "old_home_id",
+    "old_home_epoch",
+    "sealed_for_home_id",
+    "sealed_for_epoch",
+    "signature_hex",
+  ]);
+  return {
+    workspace: id(r.workspace, "sealed_receipt.workspace"),
+    old_home_id: id(r.old_home_id, "sealed_receipt.old_home_id"),
+    old_home_epoch: int(r.old_home_epoch, "sealed_receipt.old_home_epoch", 1, Number.MAX_SAFE_INTEGER),
+    sealed_for_home_id: id(r.sealed_for_home_id, "sealed_receipt.sealed_for_home_id"),
+    sealed_for_epoch: int(
+      r.sealed_for_epoch,
+      "sealed_receipt.sealed_for_epoch",
+      1,
+      Number.MAX_SAFE_INTEGER
+    ),
+    signature_hex: matching(r.signature_hex, "sealed_receipt.signature_hex", HEX_DIGEST),
+  };
+}
+
+export function m3ConfirmIsolation(
+  oldHomeId: unknown,
+  oldHomeEpoch: unknown,
+  proof: unknown
+): {
+  old_home_id: string;
+  old_home_epoch: number;
+  sealed_receipt?: M3SignedSealedReceipt;
+  external_attestation?: string;
+} {
+  const old_home_id = id(oldHomeId, "old_home_id");
+  const old_home_epoch = int(oldHomeEpoch, "old_home_epoch", 1, Number.MAX_SAFE_INTEGER);
+  const o = record(proof, "proof", [], ["sealed_receipt", "external_attestation"]);
+  const sealed_receipt =
+    o.sealed_receipt === undefined ? undefined : m3SealedReceipt(o.sealed_receipt);
+  const external_attestation =
+    o.external_attestation === undefined
+      ? undefined
+      : text(o.external_attestation, "external_attestation", 4096).trim();
+  if (external_attestation?.includes("\0")) {
+    throw new InvalidArgError("isolation proof contains invalid NUL byte");
+  }
+  if (!sealed_receipt && !external_attestation) {
+    throw new InvalidArgError(
+      "proof must include non-empty sealed_receipt or external_attestation"
+    );
+  }
+  return {
+    old_home_id,
+    old_home_epoch,
+    ...(sealed_receipt ? { sealed_receipt } : {}),
+    ...(external_attestation ? { external_attestation } : {}),
+  };
+}
+
+export function m3DrillsIterations(v: unknown): number | undefined {
+  if (v === undefined) return undefined;
+  return int(v, "iterations_per_drill", 1, 500);
 }

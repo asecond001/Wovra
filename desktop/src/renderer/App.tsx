@@ -10,6 +10,7 @@ import type {
   GraphSummary,
   LayoutConfig,
   M1Overview,
+  M3FleetStatus,
   PanelRef,
   PanelType,
   PendingBubble,
@@ -18,6 +19,7 @@ import type {
 } from "../shared/types";
 import { DeclarativePluginPane } from "./DeclarativePluginPane";
 import { DevicesPairingPanel } from "./DevicesPairingPanel";
+import { FleetPanel } from "./FleetPanel";
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
 import {
@@ -61,6 +63,9 @@ export function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [ping, setPing] = useState<PingInfo | null>(null);
   const [overview, setOverview] = useState<M1Overview | null>(null);
+  const [fleet, setFleet] = useState<M3FleetStatus | null>(null);
+  const [fleetError, setFleetError] = useState<string | null>(null);
+  const [leftTab, setLeftTab] = useState<"buddies" | "devices" | "fleet">("buddies");
   const [selectedGraphId, setSelectedGraphId] = useState<string | null>(null);
   const [buddyId, setBuddyId] = useState<string | null>(null);
 
@@ -109,6 +114,25 @@ export function App() {
     await pollOverview();
   }, [pollOverview]);
 
+  const fleetInFlight = useRef<Promise<M3FleetStatus | null> | null>(null);
+  const pollFleet = useCallback((): Promise<M3FleetStatus | null> => {
+    fleetInFlight.current ??= window.wovra
+      .m3FleetStatus()
+      .then((st) => {
+        setFleet(st);
+        setFleetError(null);
+        return st;
+      })
+      .catch((err: unknown) => {
+        setFleetError(errorText(err));
+        return null;
+      })
+      .finally(() => {
+        fleetInFlight.current = null;
+      });
+    return fleetInFlight.current;
+  }, []);
+
   const connected = overview !== null;
   const anyActive = overview?.graphs.some(isActive) ?? false;
   const refreshTail = timeline.refreshTail;
@@ -118,7 +142,7 @@ export function App() {
     let timer = 0;
     const tick = async () => {
       try {
-        await Promise.all([pollOverview(), refreshTail()]);
+        await Promise.all([pollOverview(), refreshTail(), pollFleet()]);
         if (!stopped) setConnectionError(null);
       } catch (err) {
         if (!stopped) setConnectionError(errorText(err));
@@ -130,7 +154,7 @@ export function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [connected, anyActive, pollOverview, refreshTail]);
+  }, [connected, anyActive, pollOverview, refreshTail, pollFleet]);
 
   // ------------------------------------------------------------ first connection
 
@@ -146,6 +170,7 @@ export function App() {
           window.wovra.draft(SESSION),
           pollOverview(),
           loadTimeline(),
+          pollFleet(),
         ]);
         // Asked only after the draft was read: a message queued in between is then found here.
         const doc = decodeDraft(saved.text);
@@ -179,7 +204,7 @@ export function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [draft, loadTimeline, pollOverview]);
+  }, [draft, loadTimeline, pollOverview, pollFleet]);
 
   // ------------------------------------------------------------ draft durability
 
@@ -474,6 +499,11 @@ export function App() {
             onSelect={setBuddyId}
             timeline={timeline}
             pendingProposals={pendingProposals}
+            leftTab={leftTab}
+            onLeftTab={setLeftTab}
+            fleet={fleet}
+            fleetError={fleetError}
+            onRefreshFleet={pollFleet}
             onStatus={setStatus}
           />
         );
@@ -633,6 +663,35 @@ export function App() {
         <HostAlert tone="error" name="connection">
           <strong>与 wovrad 的连接不可用</strong>
           <span>{connectionError}</span>
+        </HostAlert>
+      )}
+      {fleet && (fleet.home_mode === "restored_read_only" || fleet.home_mode === "sealed") && (
+        <HostAlert
+          tone={fleet.home_mode === "sealed" ? "error" : "warn"}
+          name="m3-global-home-mode"
+        >
+          <strong data-m3-global-mode={fleet.home_mode}>
+            {fleet.home_mode === "sealed"
+              ? "Home 已封存（Sealed）— 全局禁止派发新任务与写入状态"
+              : "Home 处于恢复只读模式（RestoredReadOnly）— 全局禁止派发新任务"}
+          </strong>
+          <span>
+            {fleet.home_mode === "sealed"
+              ? "当前 Home 已永久封存，仅可只读查看历史与备份。"
+              : fleet.old_home_id && fleet.old_home_epoch !== null
+                ? `恢复来源: ${fleet.old_home_id} (epoch ${fleet.old_home_epoch})。请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。`
+                : "请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。"}
+          </span>
+          <button
+            className="host-secondary"
+            data-action="m3-open-fleet"
+            onClick={() => {
+              setLeftTab("fleet");
+              showPanel("buddies");
+            }}
+          >
+            前往多机与备份
+          </button>
         </HostAlert>
       )}
       {layoutError && (
@@ -801,6 +860,11 @@ function BuddiesPanel({
   onSelect,
   timeline,
   pendingProposals,
+  leftTab,
+  onLeftTab,
+  fleet,
+  fleetError,
+  onRefreshFleet,
   onStatus,
 }: {
   overview: M1Overview;
@@ -808,10 +872,16 @@ function BuddiesPanel({
   onSelect: (id: string) => void;
   timeline: Timeline;
   pendingProposals: number;
+  leftTab: "buddies" | "devices" | "fleet";
+  onLeftTab: (tab: "buddies" | "devices" | "fleet") => void;
+  fleet: M3FleetStatus | null;
+  fleetError: string | null;
+  onRefreshFleet: () => Promise<M3FleetStatus | null>;
   onStatus: (text: string) => void;
 }) {
-  const [leftTab, setLeftTab] = useState<"buddies" | "devices">("buddies");
   const [m2PendingCount, setM2PendingCount] = useState(0);
+  const m3ModeAlert =
+    fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed";
   const { codex } = overview;
   const scrub = async () => {
     try {
@@ -831,7 +901,7 @@ function BuddiesPanel({
           aria-selected={leftTab === "buddies"}
           data-left-tab="buddies"
           className={leftTab === "buddies" ? "active" : ""}
-          onClick={() => setLeftTab("buddies")}
+          onClick={() => onLeftTab("buddies")}
         >
           伙伴
         </button>
@@ -840,13 +910,29 @@ function BuddiesPanel({
           aria-selected={leftTab === "devices"}
           data-left-tab="devices"
           className={leftTab === "devices" ? "active" : ""}
-          onClick={() => setLeftTab("devices")}
+          onClick={() => onLeftTab("devices")}
         >
           {m2PendingCount > 0 ? `设备与审批 (${m2PendingCount})` : "设备与审批"}
+        </button>
+        <button
+          role="tab"
+          aria-selected={leftTab === "fleet"}
+          data-left-tab="fleet"
+          className={leftTab === "fleet" ? "active" : ""}
+          onClick={() => onLeftTab("fleet")}
+        >
+          {m3ModeAlert ? "多机与备份 (!)" : "多机与备份"}
         </button>
       </div>
       {leftTab === "devices" ? (
         <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />
+      ) : leftTab === "fleet" ? (
+        <FleetPanel
+          fleet={fleet}
+          fleetError={fleetError}
+          onRefreshFleet={onRefreshFleet}
+          onStatus={onStatus}
+        />
       ) : (
         <div className="scroll-pane">
           <div className="pane-title">伙伴与角色</div>

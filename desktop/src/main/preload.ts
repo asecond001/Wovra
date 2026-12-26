@@ -73,6 +73,19 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   m2CreateTestApproval: (input) => ipcRenderer.invoke("wovra:m2:createTestApproval", input),
   m2DecideApproval: (input) => ipcRenderer.invoke("wovra:m2:decideApproval", input),
 
+  m3FleetStatus: () => ipcRenderer.invoke("wovra:m3:fleetStatus"),
+  m3ListRunners: () => ipcRenderer.invoke("wovra:m3:listRunners"),
+  m3SubmitTask: (input) => ipcRenderer.invoke("wovra:m3:submitTask", input),
+  m3ListTasks: (session) => ipcRenderer.invoke("wovra:m3:listTasks", session),
+  m3MergeTask: (input) => ipcRenderer.invoke("wovra:m3:mergeTask", input),
+  m3CreateBackup: (passphrase) => ipcRenderer.invoke("wovra:m3:createBackup", passphrase),
+  m3VerifyRestore: (backupPath, passphrase) =>
+    ipcRenderer.invoke("wovra:m3:verifyRestore", backupPath, passphrase),
+  m3ConfirmIsolation: (oldHomeId, oldHomeEpoch, proof) =>
+    ipcRenderer.invoke("wovra:m3:confirmIsolation", oldHomeId, oldHomeEpoch, proof),
+  m3RunDrills: (iterationsPerDrill) => ipcRenderer.invoke("wovra:m3:runDrills", iterationsPerDrill),
+  m3ListAdapters: () => ipcRenderer.invoke("wovra:m3:listAdapters"),
+
   onFlushRequest: (flush) => {
     flushDraft = flush;
     return () => {

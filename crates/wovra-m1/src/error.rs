@@ -88,6 +88,17 @@ codes! {
     CodexProtocol => "ERR_CODEX_PROTOCOL",
     CodexFailed => "ERR_CODEX_FAILED",
     CredentialCleanup => "ERR_CREDENTIAL_CLEANUP_FAILED",
+
+    ClaudeUnavailable => "ERR_CLAUDE_UNAVAILABLE",
+    ClaudeAuth => "ERR_CLAUDE_AUTH",
+    ClaudeProtocol => "ERR_CLAUDE_PROTOCOL",
+    ClaudeFailed => "ERR_CLAUDE_FAILED",
+    AcpUnavailable => "ERR_ACP_UNAVAILABLE",
+    AcpAuth => "ERR_ACP_AUTH",
+    AcpProtocol => "ERR_ACP_PROTOCOL",
+    AcpFailed => "ERR_ACP_FAILED",
+    CapabilityUnsupported => "ERR_CAPABILITY_UNSUPPORTED",
+    TurnNotActive => "ERR_TURN_NOT_ACTIVE",
 }
 
 impl fmt::Display for ErrorCode {
@@ -106,6 +117,12 @@ pub struct M1Error {
 impl M1Error {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self { code, message: message.into() }
+    }
+
+    /// The engine did not declare `capability`. Callers have to degrade visibly; nothing was
+    /// tried in its place.
+    pub fn capability_unsupported(capability: &str) -> Self {
+        Self::new(ErrorCode::CapabilityUnsupported, format!("the agent does not support {capability:?}"))
     }
 
     pub fn code(&self) -> ErrorCode {

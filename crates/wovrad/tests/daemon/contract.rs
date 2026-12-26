@@ -681,3 +681,874 @@ fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
     let stopped = desk.ok("m2.home.stop", json!({}));
     assert_eq!(stopped["running"], false);
 }
+
+#[test]
+fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
+    let env = Env::new();
+    env.fake_codex("");
+    let _daemon = env.start();
+    let mut c = env.connect();
+
+    // Start M2/M3 Home.
+    let started = c.ok("m2.home.start", json!({}));
+    assert_eq!(started["running"], true);
+
+    // 1. m3.fleet.status & m3.runner.list
+    let fleet = c.ok("m3.fleet.status", json!({}));
+    assert_eq!(fleet["home_mode"], "active");
+    assert_eq!(fleet["execute_enabled"], true);
+    assert!(fleet["runners"].is_array());
+    assert!(fleet["tasks"].is_array());
+    assert!(fleet["backups"].is_array());
+    let runners = c.ok("m3.runner.list", json!({}));
+    assert!(runners["runners"].is_array());
+
+    // 2. m3.adapters.list — wired directly to wovra_m1::discover_all_adapters()
+    let expected_adapters = wovra_m1::discover_all_adapters();
+    let adapters = c.ok("m3.adapters.list", json!({}));
+    let list = adapters["adapters"].as_array().unwrap();
+    let ids: Vec<&str> = list.iter().filter_map(|a| a["id"].as_str()).collect();
+    assert_eq!(ids, vec!["codex", "claude", "acp"]);
+    // In Env's isolated environment with fake_codex installed, codex is available while claude/acp are not.
+    assert_eq!(list[0]["available"], true);
+    assert_eq!(list[1]["available"], false);
+    assert_eq!(list[2]["available"], false);
+    assert!(list[1]["error_code"].as_str().is_some());
+    assert!(list[2]["error_code"].as_str().is_some());
+    for (got, exp) in list.iter().zip(expected_adapters.iter()) {
+        assert_eq!(got["id"].as_str(), Some(exp.engine.as_str()));
+        assert_eq!(got["capabilities"]["resume"].as_bool(), Some(exp.capabilities.resume));
+        assert_eq!(got["capabilities"]["cancel"].as_bool(), Some(exp.capabilities.cancel));
+        assert_eq!(got["capabilities"]["steer"].as_bool(), Some(exp.capabilities.steer));
+        assert_eq!(got["capabilities"]["streaming"].as_bool(), Some(exp.capabilities.streaming));
+    }
+
+    // 3. m3.task.submit & m3.task.list
+    // P0-1: Without `.wovra/verify.json` or explicit `verify_cmd`, production local Home MUST refuse!
+    let missing_v_err = c
+        .m1(
+            "m3.task.submit",
+            json!({
+                "session": "main",
+                "prompt": "verify m3 routing contract",
+                "needs": ["linux-isolated"],
+                "engine": "codex",
+                "budget_units": 1,
+                "retry_safe": false
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        missing_v_err.contains("ERR_MISSING_VERIFY_CMD"),
+        "production local Home must reject submit without frozen verify_cmd, got: {missing_v_err}"
+    );
+
+    // With explicit `verify_cmd`, `m3.task.submit` freezes workspace baseline & queues cleanly.
+    let sub = c.ok(
+        "m3.task.submit",
+        json!({
+            "session": "main",
+            "prompt": "verify m3 routing contract",
+            "needs": ["linux-isolated"],
+            "engine": "codex",
+            "verify_cmd": "true",
+            "budget_units": 1,
+            "retry_safe": false
+        }),
+    );
+    let task_id = sub["task_id"].as_str().unwrap().to_owned();
+    assert!(!task_id.is_empty());
+    assert!(!sub["command_id"].as_str().unwrap().is_empty());
+    assert!(sub["routing_reason"].as_str().unwrap().contains("waiting"));
+    let tasks = c.ok("m3.task.list", json!({ "session": "main" }));
+    assert!(
+        tasks["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["task_id"] == task_id && t["engine"] == "codex")
+    );
+
+    // 3b. m3.task.merge MUST refuse merging an unverified task!
+    let merge_err = c
+        .m1(
+            "m3.task.merge",
+            json!({
+                "task_id": task_id,
+                "candidate_sha": "0".repeat(40),
+                "expected_target_sha": "0".repeat(40),
+                "bundle_sha256": "0".repeat(64)
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        merge_err.contains("ERR_APPROVAL_BINDING_MISMATCH"),
+        "expected unverified merge rejection, got: {merge_err}"
+    );
+
+    // 4. m3.backup.create & m3.backup.verify_restore (passphrase MUST NEVER leak in JSON!)
+    let passphrase = "M3-Secret-Passphrase-Never-Echo!";
+    let bk = c.ok("m3.backup.create", json!({ "passphrase": passphrase }));
+    let bk_str = bk.to_string();
+    assert!(!bk_str.contains(passphrase), "passphrase leaked in m3.backup.create");
+    let bk_path = bk["path"].as_str().unwrap().to_owned();
+    assert!(!bk["backup_id"].as_str().unwrap().is_empty());
+    assert_eq!(bk["sha256"].as_str().unwrap().len(), 64);
+
+    let verified = c.ok(
+        "m3.backup.verify_restore",
+        json!({ "backup_path": bk_path, "passphrase": passphrase }),
+    );
+    assert!(!verified.to_string().contains(passphrase), "passphrase leaked in verify_restore");
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["home_mode"], "restored_read_only");
+    assert_eq!(verified["can_confirm_isolation"], true);
+    assert_eq!(verified["missing_objects"], 0);
+    assert_eq!(verified["tampered_objects"], 0);
+
+    // Wrong passphrase must be rejected.
+    let bad = c
+        .m1(
+            "m3.backup.verify_restore",
+            json!({ "backup_path": bk_path, "passphrase": "wrong-passphrase-123" }),
+        )
+        .unwrap_err();
+    assert!(!bad.contains(passphrase));
+
+    // 5. m3.home.confirm_isolation on an already-Active Home fails cleanly or returns Active
+    let iso_reply = c.m1(
+        "m3.home.confirm_isolation",
+        json!({ "old_home_id": "old-home-0", "old_home_epoch": 1 }),
+    );
+    // Home is already Active so either Accepted(active) or clean error (never crashes).
+    let _ = iso_reply;
+
+    // 6. m3.drills.run (smoke 5 iterations in contract test; full 6x100 is verified in wovra-sim & CLI)
+    let drills = c.ok("m3.drills.run", json!({ "iterations_per_drill": 5 }));
+    assert_eq!(drills["ok"], true);
+    assert_eq!(drills["total_iterations"], 30);
+    assert_eq!(drills["drills"].as_array().unwrap().len(), 6);
+
+    // Fleet status now surfaces both backups and drills_summary!
+    let fleet2 = c.ok("m3.fleet.status", json!({}));
+    assert!(!fleet2["backups"].as_array().unwrap().is_empty());
+    assert_eq!(fleet2["drills_summary"]["ok"], true);
+
+    let stopped = c.ok("m2.home.stop", json!({}));
+    assert_eq!(stopped["running"], false);
+}
+
+#[test]
+fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
+    // P1-8: When `wovrad` connects to a remote Home (`WOVRA_REMOTE_HOME_IDENTITY`) and no local
+    // Home is running, `m3.fleet.status` reports `home_scope: "remote"` + `backup_supported: false`,
+    // and `m3.backup.create` / `m3.backup.verify_restore` return `ERR_REMOTE_BACKUP_UNSUPPORTED`
+    // WITHOUT creating or touching any local `home.db`!
+    let remote_dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (srv, remote_id_path) = rt.block_on(async {
+        let cfg = wovra_net::HomeServerConfig::vps_home(
+            remote_dir.path().join("remote-home"),
+            "ws-remote-p18",
+            "127.0.0.1",
+            "127.0.0.1",
+        );
+        let srv = wovra_net::HomeServer::start(cfg).await.unwrap();
+        let id = srv.runtime().issue_local_operator_identity().unwrap();
+        let id_path = remote_dir.path().join("remote-admin.json");
+        std::fs::write(&id_path, serde_json::to_string_pretty(&id).unwrap()).unwrap();
+        (srv, id_path)
+    });
+
+    let env = Env::new();
+    let mut cmd = env.command();
+    cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
+    let _daemon = Daemon::spawn(cmd);
+    let mut c = env.connect();
+
+    let fleet = c.ok("m3.fleet.status", json!({}));
+    assert_eq!(fleet["home_scope"], "remote");
+    assert_eq!(fleet["backup_supported"], false);
+    assert_eq!(fleet["execute_enabled"], false);
+    assert_eq!(fleet["home_mode"], "active");
+
+    let create_err = c
+        .m1("m3.backup.create", json!({ "passphrase": "Valid-Passphrase-12345!" }))
+        .unwrap_err();
+    assert!(
+        create_err.contains("ERR_REMOTE_BACKUP_UNSUPPORTED"),
+        "expected ERR_REMOTE_BACKUP_UNSUPPORTED, got: {create_err}"
+    );
+    let verify_err = c
+        .m1(
+            "m3.backup.verify_restore",
+            json!({
+                "backup_path": "/nonexistent.wovrabk",
+                "passphrase": "Valid-Passphrase-12345!"
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        verify_err.contains("ERR_REMOTE_BACKUP_UNSUPPORTED"),
+        "expected ERR_REMOTE_BACKUP_UNSUPPORTED on verify_restore, got: {verify_err}"
+    );
+
+    // Crucial: local `data/m2-home/home.db` MUST NOT have been created!
+    let local_home_db = env.dir.join("data").join("m2-home").join("home.db");
+    assert!(
+        !local_home_db.exists(),
+        "remote Home backup refusal must NEVER create an empty local home.db at {}",
+        local_home_db.display()
+    );
+
+    drop(c);
+    drop(_daemon);
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
+    // P1-9: Full E2E `history_access: false` (RestrictedSnapshot) task executed by Runner #1,
+    // independently verified by Runner #2, and merged by desktop daemon `wovrad` via
+    // `m3.task.merge` using atomic `safe_cas_publish_restricted_snapshot` without disturbing
+    // uncommitted edits on checked-out `main`!
+    use std::{sync::Arc, time::Duration};
+    use wovra_core::home::Role;
+    use wovra_net::{
+        HomeServer, HomeServerConfig, IsolationLevel, M3TaskSubmitSpec, RunnerCapabilities,
+        SessionAccessSpec, pair_begin, pair_finish,
+    };
+    use wovra_runner::{
+        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent,
+        RunnerConfig, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
+        TaskVerificationContext, TaskVerificationOutput, TaskVerifier, create_restricted_snapshot,
+        download_artifact_bytes, probe_platform_isolation, upload_artifact_bytes,
+        verify_restricted_snapshot_in_isolated_dir_checked,
+    };
+
+    let env = Env::new();
+    let baseline = env.git(&["rev-parse", "HEAD"]);
+    let remote_dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    struct SnapExec;
+    impl TaskExecutor for SnapExec {
+        fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<RunnerResult<TaskExecutionOutput>> {
+            Box::pin(async move {
+                let stage = ctx.work_dir.join("snap-exec");
+                fs::create_dir_all(&stage)?;
+                fs::write(stage.join("a.txt"), "a\nrestricted-snapshot-desktop-merge-ok\n")?;
+                let snap = create_restricted_snapshot(&stage, &["a.txt".into()])?;
+                let snap_sha =
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &snap.bytes).await?;
+                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"snap-ok\n").await?;
+                Ok(TaskExecutionOutput {
+                    manifest: ArtifactManifest {
+                        task_id: ctx.task_id,
+                        attempt_id: ctx.attempt_id,
+                        baseline_commit: ctx
+                            .payload
+                            .and_then(|p| p.baseline_commit)
+                            .unwrap_or_default(),
+                        result_commit_or_patch: snap.sha256,
+                        toolchain: "restricted-snapshot".into(),
+                        test_cmd: "grep -q restricted-snapshot-desktop-merge-ok a.txt".into(),
+                        test_exit_code: 0,
+                        log_object: log_sha,
+                        bundle_or_patch_object: snap_sha,
+                        omitted_items: snap.omitted_items,
+                        handoff_kind: HandoffKind::RestrictedSnapshot,
+                    },
+                    cost_units: 1,
+                })
+            })
+        }
+    }
+
+    struct SnapVer;
+    impl TaskVerifier for SnapVer {
+        fn verify(
+            &self,
+            ctx: TaskVerificationContext,
+        ) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
+            Box::pin(async move {
+                let staging = ctx.work_dir.join("snap-ver");
+                let bytes = download_artifact_bytes(
+                    &ctx.identity,
+                    &ctx.session,
+                    &ctx.manifest.bundle_or_patch_object,
+                    &staging,
+                )
+                .await?;
+                let res = verify_restricted_snapshot_in_isolated_dir_checked(
+                    &bytes,
+                    &ctx.manifest.test_cmd,
+                    &ctx.expected_allowed_paths,
+                    &ctx.isolation,
+                )?;
+                let log_sha =
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+                Ok(TaskVerificationOutput {
+                    passed: res.passed,
+                    exit_code: res.exit_code,
+                    log_object: Some(log_sha),
+                    result_commit_or_patch: res.result_commit,
+                    summary: "restricted snapshot independently verified".into(),
+                })
+            })
+        }
+    }
+
+    let (srv, r_exec, r_ver, remote_id_path, task_id, candidate_sha, bundle_sha) =
+        rt.block_on(async {
+            let cfg = HomeServerConfig::vps_home(
+                remote_dir.path().join("home"),
+                "ws-p19",
+                "127.0.0.1",
+                "127.0.0.1",
+            );
+            let srv = HomeServer::start(cfg).await.unwrap();
+            let admin = srv.runtime().issue_local_operator_identity().unwrap();
+            let id_path = remote_dir.path().join("admin.json");
+            fs::write(&id_path, serde_json::to_string_pretty(&admin).unwrap()).unwrap();
+
+            let pair = |dev: &str| {
+                let rt_srv = srv.runtime();
+                let dev_s = dev.to_owned();
+                async move {
+                    let inv = rt_srv.create_invite(Some(120)).unwrap();
+                    let sess = pair_begin(&inv.qr_payload, &dev_s).await.unwrap();
+                    rt_srv
+                        .approve_pairing(
+                            &sess.pairing_id,
+                            &sess.short_code,
+                            Some(&dev_s),
+                            vec![Role::Read, Role::Execute],
+                            SessionAccessSpec::All,
+                        )
+                        .unwrap();
+                    pair_finish(&sess).await.unwrap()
+                }
+            };
+            let exec_id = pair("r-p19-exec").await;
+            let ver_id = pair("r-p19-ver").await;
+            let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
+
+            let r_exec = RunnerAgent::start(RunnerConfig::new(
+                "r-p19-exec",
+                exec_id,
+                remote_dir.path().join("re.db"),
+                remote_dir.path().join("re-w"),
+                RunnerCapabilities {
+                    os: iso.os.clone(),
+                    arch: iso.arch.clone(),
+                    toolchains: vec!["git".into()],
+                    isolation_level: iso.isolation_level,
+                    free_slots: 1,
+                    on_ac_power: true,
+                    verified_platform: iso.verified_platform,
+                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                    healthy: true,
+                    can_execute: true,
+                    can_verify: false,
+                    supported_engines: vec!["codex".into()],
+                    ..Default::default()
+                },
+                iso.clone(),
+                Arc::new(SnapExec),
+                Arc::new(wovra_runner::agent::DisabledVerifier),
+            ))
+            .await
+            .unwrap();
+            let r_ver = RunnerAgent::start(RunnerConfig::new(
+                "r-p19-ver",
+                ver_id,
+                remote_dir.path().join("rv.db"),
+                remote_dir.path().join("rv-w"),
+                RunnerCapabilities {
+                    os: iso.os.clone(),
+                    arch: iso.arch.clone(),
+                    toolchains: vec!["git".into()],
+                    isolation_level: iso.isolation_level,
+                    free_slots: 0,
+                    on_ac_power: true,
+                    verified_platform: iso.verified_platform,
+                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                    healthy: true,
+                    can_execute: false,
+                    can_verify: true,
+                    supported_engines: vec![],
+                    ..Default::default()
+                },
+                iso,
+                Arc::new(SnapExec),
+                Arc::new(SnapVer),
+            ))
+            .await
+            .unwrap();
+
+            for _ in 0..30 {
+                if srv.runtime().list_runners().unwrap().len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+
+            let sub = srv
+                .runtime()
+                .submit_m3_task(M3TaskSubmitSpec {
+                    task_id: None,
+                    session: "main".into(),
+                    prompt: "p19 restricted snapshot desktop merge".into(),
+                    needs: vec![],
+                    pinned_runner: None,
+                    verifier_runner: Some("r-p19-ver".into()),
+                    engine: "codex".into(),
+                    required_model: None,
+                    residency: None,
+                    min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
+                    repo_baseline: Some(baseline.clone()),
+                    allowed_paths: vec!["a.txt".into()],
+                    verify_cmd: Some("grep -q restricted-snapshot-desktop-merge-ok a.txt".into()),
+                    budget_units: 1,
+                    retry_safe: false,
+                    history_access: false,
+                })
+                .unwrap();
+
+            let mut verified = None;
+            for _ in 0..80 {
+                let tasks = srv.runtime().list_m3_tasks(Some("main")).unwrap();
+                if let Some(t) = tasks.into_iter().find(|x| x.task_id == sub.task_id)
+                    && t.state == "succeeded"
+                    && t.verification_status == "verified"
+                {
+                    verified = Some(t);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let view = verified.expect("restricted snapshot task must be independently verified");
+            let manifest = view.artifact_manifest.unwrap();
+            assert_eq!(manifest["handoff_kind"], "restricted_snapshot");
+            let cand = manifest["result_commit_or_patch"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let bsha = manifest["bundle_or_patch_object"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (srv, r_exec, r_ver, id_path, sub.task_id, cand, bsha)
+        });
+
+    // Leave uncommitted user work on checked-out `main` in `env.repo`!
+    fs::write(env.repo.join("wip.txt"), "do-not-clobber\n").unwrap();
+
+    let mut cmd = env.command();
+    cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
+    let _daemon = Daemon::spawn(cmd);
+    let mut c = env.connect();
+
+    let merged = c.ok(
+        "m3.task.merge",
+        json!({
+            "task_id": task_id,
+            "candidate_sha": candidate_sha,
+            "expected_target_sha": baseline,
+            "bundle_sha256": bundle_sha,
+            "target_branch": "main"
+        }),
+    );
+    assert_eq!(merged["merged"], true);
+    let publish_ref = merged["publish_ref"].as_str().unwrap();
+    assert_eq!(
+        fs::read_to_string(env.repo.join("wip.txt")).unwrap(),
+        "do-not-clobber\n",
+        "m3.task.merge must NEVER disturb uncommitted edits on checked-out main"
+    );
+    let published_text = env.git(&["show", &format!("{publish_ref}:a.txt")]);
+    assert!(
+        published_text.contains("restricted-snapshot-desktop-merge-ok"),
+        "published RestrictedSnapshot review branch must contain exact verified edit; got: {published_text:?}"
+    );
+
+    drop(c);
+    drop(_daemon);
+    rt.block_on(async {
+        r_exec.stop().await;
+        r_ver.stop().await;
+        srv.stop().await;
+    });
+}
+
+#[test]
+fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and_desktop() {
+    // P0-1: Real `wovrad` starts its local production Home bound to `env.repo` + trusted
+    // `<workspace>/.wovra/verify.json`. BOTH:
+    //   1. Plain mobile WSS `Submit` (empty `input`, empty `base`, empty `needs`); AND
+    //   2. Desktop `m3.task.submit` (omitting `repo_baseline` and `verify_cmd`)
+    // automatically freeze the workspace's exact Git HEAD `baseline_commit` and trusted
+    // `verify_cmd`, execute on Runner #1, and pass independent verification on Runner #2!
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use wovra_client::{OpenConfig, SendRequest, WovraClient};
+    use wovra_net::{
+        IsolationLevel, RunnerCapabilities, SyncClient, pair_begin, pair_finish,
+    };
+    use wovra_runner::{
+        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent,
+        RunnerConfig, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
+        TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
+        create_git_bundle_from_worktree_scoped, download_artifact_bytes, probe_platform_isolation,
+        upload_artifact_bytes, verify_git_bundle_in_isolated_repo_checked,
+    };
+
+    let env = Env::new();
+    env.fake_codex("echo 'm1-ok' >> a.txt");
+    // P1-4: `.wovra/verify.json` strictly follows M1's `ProjectChecks` (`#[serde(deny_unknown_fields)]`),
+    // while M3 extension fields (`allowed_paths`) live in `.wovra/m3-policy.json` (`deny_unknown_fields`)!
+    fs::create_dir_all(env.repo.join(".wovra")).unwrap();
+    fs::write(
+        env.repo.join(".wovra/verify.json"),
+        json!({
+            "verify_cmd": "sh check_ws.sh",
+            "combo_test_cmd": "sh check_ws.sh"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        env.repo.join(".wovra/m3-policy.json"),
+        json!({
+            "allowed_paths": ["a.txt"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        env.repo.join("check_ws.sh"),
+        "#!/bin/sh\ngrep -q 'workspace-frozen-ok' a.txt\n",
+    )
+    .unwrap();
+    env.git(&["add", "-A"]);
+    env.git(&["commit", "-q", "-m", "add .wovra/verify.json + .wovra/m3-policy.json"]);
+    let expected_baseline = env.git(&["rev-parse", "HEAD"]);
+
+    let _daemon = env.start();
+    let mut c = env.connect();
+
+    // P1-4: Verify M1 `m1.graph.create` parses `.wovra/verify.json` cleanly with ZERO VerifyConfigInvalid!
+    let m1_graph = c.ok(
+        "m1.graph.create",
+        json!({
+            "title": "m1-shared-verify-config",
+            "prompt": "m1 task on shared workspace",
+            "allowed_paths": ["a.txt"],
+            "engine": { "kind": "codex" }
+        }),
+    );
+    assert!(
+        m1_graph["id"].as_str().is_some_and(|s| !s.is_empty()),
+        "M1 graph creation must succeed alongside M3 .wovra/m3-policy.json: {m1_graph}"
+    );
+
+    let started = c.ok("m2.home.start", json!({}));
+    assert_eq!(started["running"], true);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pair_via_wovrad = |c: &mut Client, name: &str, roles: Value| {
+        let inv = c.ok("m2.pairing.create_invite", json!({ "ttl_secs": 120 }));
+        let qr = inv["qr_payload"].as_str().unwrap().to_owned();
+        let sess = rt.block_on(pair_begin(&qr, name)).unwrap();
+        let _ = c.ok(
+            "m2.pairing.approve",
+            json!({
+                "pairing_id": sess.pairing_id,
+                "short_code": sess.short_code,
+                "device_id": name,
+                "roles": roles,
+                "session_access": { "mode": "all" }
+            }),
+        );
+        rt.block_on(pair_finish(&sess)).unwrap()
+    };
+
+    let mobile_id = pair_via_wovrad(&mut c, "mobile-p01", json!(["Read", "Submit"]));
+    let exec_id = pair_via_wovrad(&mut c, "r-p01-exec", json!(["Read", "Execute"]));
+    let ver_id = pair_via_wovrad(&mut c, "r-p01-ver", json!(["Read", "Execute"]));
+
+    let seen_frozen = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    struct FrozenCheckingExec {
+        repo: std::path::PathBuf,
+        seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+    impl TaskExecutor for FrozenCheckingExec {
+        fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<RunnerResult<TaskExecutionOutput>> {
+            let repo = self.repo.clone();
+            let seen = Arc::clone(&self.seen);
+            Box::pin(async move {
+                let pl = ctx.payload.expect("wovrad local Home MUST freeze M3TaskPayload");
+                let base = pl
+                    .baseline_commit
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .expect("frozen baseline_commit required");
+                let vcmd = pl
+                    .verify_cmd
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .expect("frozen verify_cmd required");
+                seen.lock()
+                    .unwrap()
+                    .push((ctx.task_id.clone(), base.clone(), vcmd.clone()));
+                let handoff = create_git_bundle_from_worktree_scoped(
+                    &repo,
+                    &base,
+                    &ctx.attempt_id,
+                    "feat: workspace frozen exec",
+                    Some(&pl.allowed_paths),
+                    |iso| {
+                        fs::write(iso.join("a.txt"), "a\nworkspace-frozen-ok\n")?;
+                        Ok(())
+                    },
+                )?;
+                let bundle_sha =
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes)
+                        .await?;
+                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"ok\n").await?;
+                Ok(TaskExecutionOutput {
+                    manifest: ArtifactManifest {
+                        task_id: ctx.task_id,
+                        attempt_id: ctx.attempt_id,
+                        baseline_commit: base,
+                        result_commit_or_patch: handoff.result_commit,
+                        toolchain: "git+sandbox".into(),
+                        test_cmd: vcmd,
+                        test_exit_code: 0,
+                        log_object: log_sha,
+                        bundle_or_patch_object: bundle_sha,
+                        omitted_items: vec![],
+                        handoff_kind: HandoffKind::GitBundle,
+                    },
+                    cost_units: 1,
+                })
+            })
+        }
+    }
+
+    struct WsBundleVer {
+        repo: std::path::PathBuf,
+    }
+    impl TaskVerifier for WsBundleVer {
+        fn verify(
+            &self,
+            ctx: TaskVerificationContext,
+        ) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
+            let repo = self.repo.clone();
+            Box::pin(async move {
+                assert_eq!(ctx.expected_verify_cmd.as_deref(), Some("sh check_ws.sh"));
+                let staging = ctx.work_dir.join("ws-ver");
+                let bytes = download_artifact_bytes(
+                    &ctx.identity,
+                    &ctx.session,
+                    &ctx.manifest.bundle_or_patch_object,
+                    &staging,
+                )
+                .await?;
+                let res = verify_git_bundle_in_isolated_repo_checked(
+                    &repo,
+                    &ctx.manifest.baseline_commit,
+                    &bytes,
+                    &ctx.manifest.test_cmd,
+                    &ctx.expected_allowed_paths,
+                    &ctx.isolation,
+                )?;
+                let log_sha =
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+                Ok(TaskVerificationOutput {
+                    passed: res.passed,
+                    exit_code: res.exit_code,
+                    log_object: Some(log_sha),
+                    result_commit_or_patch: res.result_commit,
+                    summary: "workspace frozen verify ok".into(),
+                })
+            })
+        }
+    }
+
+    let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
+    let r_dir = tempfile::tempdir().unwrap();
+    let (r_exec, r_ver) = rt.block_on(async {
+        let re = RunnerAgent::start(RunnerConfig::new(
+            "r-p01-exec",
+            exec_id,
+            r_dir.path().join("re.db"),
+            r_dir.path().join("re-w"),
+            RunnerCapabilities {
+                os: iso.os.clone(),
+                arch: iso.arch.clone(),
+                toolchains: vec!["git".into()],
+                repo_baselines: vec![expected_baseline.clone()],
+                isolation_level: iso.isolation_level,
+                free_slots: 2,
+                on_ac_power: true,
+                verified_platform: iso.verified_platform,
+                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                healthy: true,
+                can_execute: true,
+                can_verify: false,
+                supported_engines: vec!["codex".into()],
+                ..Default::default()
+            },
+            iso.clone(),
+            Arc::new(FrozenCheckingExec {
+                repo: env.repo.clone(),
+                seen: Arc::clone(&seen_frozen),
+            }),
+            Arc::new(wovra_runner::agent::DisabledVerifier),
+        ))
+        .await
+        .unwrap();
+        let rv = RunnerAgent::start(RunnerConfig::new(
+            "r-p01-ver",
+            ver_id,
+            r_dir.path().join("rv.db"),
+            r_dir.path().join("rv-w"),
+            RunnerCapabilities {
+                os: iso.os.clone(),
+                arch: iso.arch.clone(),
+                toolchains: vec!["git".into()],
+                repo_baselines: vec![expected_baseline.clone()],
+                isolation_level: iso.isolation_level,
+                free_slots: 0,
+                on_ac_power: true,
+                verified_platform: iso.verified_platform,
+                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                healthy: true,
+                can_execute: false,
+                can_verify: true,
+                supported_engines: vec![],
+                ..Default::default()
+            },
+            iso,
+            Arc::new(FrozenCheckingExec {
+                repo: env.repo.clone(),
+                seen: Arc::clone(&seen_frozen),
+            }),
+            Arc::new(WsBundleVer {
+                repo: env.repo.clone(),
+            }),
+        ))
+        .await
+        .unwrap();
+        (re, rv)
+    });
+
+    // Wait for both runners to register with wovrad's local Home.
+    for _ in 0..40 {
+        let rl = c.ok("m3.runner.list", json!({}));
+        if rl["runners"].as_array().is_some_and(|a| a.len() >= 2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 1. Real mobile `WovraClient` + `SyncClient` submits a plain `Submit` (empty `base`, empty
+    //    `input`, empty `needs`) to `wovrad`'s live local Home!
+    let mob_dir = tempfile::tempdir().unwrap();
+    let mob_client = Arc::new(
+        WovraClient::open_with(
+            mob_dir.path().join("mobile.db"),
+            OpenConfig {
+                workspace: mobile_id.workspace.clone(),
+                ..OpenConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mob_task_id = "t-mobile-p01";
+    mob_client
+        .send(SendRequest {
+            session: "main".into(),
+            task: mob_task_id.into(),
+            text: "mobile plain submit".into(),
+            command_id: "mob-p01-cmd".into(),
+            expected_draft_version: None,
+            supersede_command_id: None,
+            pinned_runner: String::new(),
+            budget_units: 1,
+            retry_safe: false,
+        })
+        .unwrap();
+    rt.block_on(async {
+        let sync = SyncClient::connect(Arc::clone(&mob_client), mobile_id.clone(), "main".into())
+            .await
+            .unwrap();
+        let _ = sync.sync_once().await.unwrap();
+        sync.shutdown().await;
+    });
+
+    // 2. Desktop calls `m3.task.submit` WITHOUT `repo_baseline` and WITHOUT `verify_cmd`!
+    let desk_sub = c.ok(
+        "m3.task.submit",
+        json!({
+            "session": "main",
+            "prompt": "desktop workspace submit",
+            "engine": "codex",
+            "verifier_runner": "r-p01-ver",
+            "budget_units": 1,
+            "retry_safe": false
+        }),
+    );
+    let desk_tid = desk_sub["task_id"].as_str().unwrap().to_owned();
+
+    // Wait for BOTH mobile & desktop tasks to execute & pass independent verification!
+    let mut both_verified = false;
+    for _ in 0..100 {
+        let tl = c.ok("m3.task.list", json!({ "session": "main" }));
+        let arr = tl["tasks"].as_array().unwrap();
+        let mob_ok = arr.iter().any(|t| {
+            t["task_id"] == "t-mobile-p01"
+                && t["state"] == "succeeded"
+                && t["verification_status"] == "verified"
+        });
+        let desk_ok = arr.iter().any(|t| {
+            t["task_id"] == desk_tid
+                && t["state"] == "succeeded"
+                && t["verification_status"] == "verified"
+        });
+        if mob_ok && desk_ok {
+            both_verified = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        both_verified,
+        "both mobile plain Submit and desktop m3.task.submit must execute with frozen workspace baseline & verify_cmd and pass independent verification!"
+    );
+
+    let recorded = seen_frozen.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|(tid, base, vcmd)| tid == "t-mobile-p01"
+            && base == &expected_baseline
+            && vcmd == "sh check_ws.sh"),
+        "mobile task must freeze exact workspace baseline + verify_cmd; got: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|(tid, base, vcmd)| tid == &desk_tid
+            && base == &expected_baseline
+            && vcmd == "sh check_ws.sh"),
+        "desktop task must freeze exact workspace baseline + verify_cmd; got: {recorded:?}"
+    );
+
+    drop(c);
+    drop(_daemon);
+    rt.block_on(async {
+        r_exec.stop().await;
+        r_ver.stop().await;
+    });
+}

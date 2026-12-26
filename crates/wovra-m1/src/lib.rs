@@ -9,8 +9,11 @@
 #[cfg(test)]
 extern crate self as wovra_m1;
 
+pub mod acp;
+pub mod adapter;
 mod binding;
 pub mod buddy;
+pub mod claude;
 pub mod codex;
 pub mod config;
 mod demo;
@@ -37,7 +40,13 @@ pub mod util;
 pub mod views;
 pub mod workdir;
 
+pub use acp::{AcpAdapter, AcpConfig};
+pub use adapter::{
+    AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent, AgentTurnRequest,
+    AgentTurnResult, EngineCapabilities, TurnControl, discover_all_adapters,
+};
 pub use buddy::{Buddy, Persona};
+pub use claude::{ClaudeAdapter, ClaudeConfig};
 pub use codex::{AdapterCapabilities, CodexAdapter, CodexConfig, EngineSpec, FileEdit, StreamEvent};
 pub use config::{LayoutConfig, PluginManifest, ThemeConfig, ThemeLoadResult};
 pub use demo::DemoMode;

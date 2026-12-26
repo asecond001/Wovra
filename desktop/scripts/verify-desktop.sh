@@ -60,11 +60,15 @@ mkdir -p "$tmp_dir/data" "$tmp_dir/workspace"
 cp "$sample" "$tmp_dir/data/replica-100k.db"
 
 # Scratch workspace: the terminal and task checks never touch a real repository.
+# Includes trusted `.wovra/verify.json` (verify_cmd only, no combo_test_cmd) so local
+# production Home satisfies P0-1 while M1 untested-combo-test checks remain unverified.
 (
   cd "$tmp_dir/workspace"
   git init -q -b main
   printf 'def calc(x):\n    return x + 1\n' >lib.py
-  git add lib.py
+  mkdir -p .wovra
+  printf '{"verify_cmd":"true"}\n' >.wovra/verify.json
+  git add lib.py .wovra/verify.json
   git -c user.name=wovra-e2e -c user.email=e2e@wovra.invalid -c commit.gpgsign=false \
     commit -q -m "e2e workspace"
 )

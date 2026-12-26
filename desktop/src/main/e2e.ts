@@ -251,9 +251,13 @@ async function checkSecurity(page: Page): Promise<void> {
   const foreignM2Code = await foreign.webContents.executeJavaScript(
     `window.wovra.m2HomeStatus().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
   );
+  const foreignM3Code = await foreign.webContents.executeJavaScript(
+    `window.wovra.m3FleetStatus().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
+  );
   foreign.destroy();
   equal("unregistered window with the same page is refused", foreignCode, "ERR_IPC_UNTRUSTED_SENDER");
   equal("unregistered window is refused on M2 IPC", foreignM2Code, "ERR_IPC_UNTRUSTED_SENDER");
+  equal("unregistered window is refused on M3 IPC", foreignM3Code, "ERR_IPC_UNTRUSTED_SENDER");
 
   const sha = "a".repeat(40);
   const binding = `{candidate_sha:"${sha}",expected_target_sha:"${sha}",test_digest:"sha256:0123456789"}`;
@@ -360,10 +364,102 @@ async function checkSecurity(page: Page): Promise<void> {
       "m2 sessions wildcard in only",
       `m2SetDeviceSessions("dev-1", {mode:"only",sessions:["*"]})`,
     ],
+    [
+      "m3 task unknown engine",
+      `m3SubmitTask({session:"main",prompt:"p",needs:[],engine:"gpt4",budget_units:10,retry_safe:true})`,
+    ],
+    [
+      "m3 task zero budget",
+      `m3SubmitTask({session:"main",prompt:"p",needs:[],engine:"codex",budget_units:0,retry_safe:true})`,
+    ],
+    [
+      "m3 task huge budget",
+      `m3SubmitTask({session:"main",prompt:"p",needs:[],engine:"codex",budget_units:2000000,retry_safe:true})`,
+    ],
+    [
+      "m3 task string retry_safe",
+      `m3SubmitTask({session:"main",prompt:"p",needs:[],engine:"codex",budget_units:10,retry_safe:"true"})`,
+    ],
+    [
+      "m3 task bad need tag",
+      `m3SubmitTask({session:"main",prompt:"p",needs:["../bad"],engine:"codex",budget_units:10,retry_safe:true})`,
+    ],
+    ["m3 backup weak passphrase", `m3CreateBackup("short7!")`],
+    ["m3 restore path traversal", `m3VerifyRestore("../../etc/passwd", "valid-pass-1234")`],
+    ["m3 restore weak passphrase", `m3VerifyRestore("/tmp/b.wvbak", "1234567")`],
+    ["m3 drills zero iterations", `m3RunDrills(0)`],
+    ["m3 drills over 500 iterations", `m3RunDrills(501)`],
+    [
+      "m3 confirm isolation zero epoch",
+      `m3ConfirmIsolation("home-old", 0, {external_attestation:"powered off"})`,
+    ],
+    [
+      "m3 confirm isolation empty id",
+      `m3ConfirmIsolation("", 1, {external_attestation:"powered off"})`,
+    ],
+    [
+      "m3 confirm isolation string epoch",
+      `m3ConfirmIsolation("home-old", "1", {external_attestation:"powered off"})`,
+    ],
+    ["m3 confirm isolation missing proof", `m3ConfirmIsolation("home-old", 1)`],
+    ["m3 confirm isolation empty proof object", `m3ConfirmIsolation("home-old", 1, {})`],
+    [
+      "m3 confirm isolation blank attestation",
+      `m3ConfirmIsolation("home-old", 1, {external_attestation:"   "})`,
+    ],
+    [
+      "m3 confirm isolation blank sealed_receipt",
+      `m3ConfirmIsolation("home-old", 1, {sealed_receipt:"  "})`,
+    ],
+    [
+      "m3 confirm isolation unknown proof field",
+      `m3ConfirmIsolation("home-old", 1, {external_attestation:"ok", extra:1})`,
+    ],
+    [
+      "m3 merge bad task_id",
+      `m3MergeTask({task_id:"../bad",candidate_sha:"${sha}",expected_target_sha:"${sha}",bundle_sha256:"${"a".repeat(64)}"})`,
+    ],
+    [
+      "m3 merge short candidate_sha",
+      `m3MergeTask({task_id:"task-1",candidate_sha:"abc123",expected_target_sha:"${sha}",bundle_sha256:"${"a".repeat(64)}"})`,
+    ],
+    [
+      "m3 merge bad expected_target_sha",
+      `m3MergeTask({task_id:"task-1",candidate_sha:"${sha}",expected_target_sha:"not-a-sha",bundle_sha256:"${"a".repeat(64)}"})`,
+    ],
+    [
+      "m3 merge short bundle_sha256",
+      `m3MergeTask({task_id:"task-1",candidate_sha:"${sha}",expected_target_sha:"${sha}",bundle_sha256:"${"a".repeat(40)}"})`,
+    ],
+    [
+      "m3 merge missing bundle_sha256",
+      `m3MergeTask({task_id:"task-1",candidate_sha:"${sha}",expected_target_sha:"${sha}"})`,
+    ],
+    [
+      "m3 merge extra field",
+      `m3MergeTask({task_id:"task-1",candidate_sha:"${sha}",expected_target_sha:"${sha}",bundle_sha256:"${"a".repeat(64)}",force:true})`,
+    ],
   ];
   for (const [name, call] of invalid) {
     equal(`invalid argument: ${name}`, await page.code(call), "ERR_IPC_INVALID_ARG");
   }
+  // Passphrases must NEVER appear in validation or daemon error messages.
+  const weakErr = await page.js<string>(
+    `window.wovra.m3CreateBackup("short7!").then(() => "", (e) => String(e && e.message || e))`
+  );
+  check("m3 security: weak passphrase is never echoed in validation error", !weakErr.includes("short7!"), weakErr);
+  testHooks.m3Call = async () => {
+    throw new Error("ERR_BACKUP_FAILED: decrypt failed for SecretPass-9981!");
+  };
+  const redactedErr = await page.js<string>(
+    `window.wovra.m3CreateBackup("SecretPass-9981!").then(() => "", (e) => String(e && e.message || e))`
+  );
+  testHooks.m3Call = undefined;
+  check(
+    "m3 security: passphrase is scrubbed from daemon error messages",
+    !redactedErr.includes("SecretPass-9981!") && redactedErr.includes("[REDACTED]"),
+    redactedErr
+  );
 }
 
 async function checkDaemonBinding(pid: number): Promise<void> {
@@ -2644,6 +2740,618 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
   }
 }
 
+/**
+ * Verifies the M3 Fleet / Multi-Engine / Encrypted Backup / ConfirmIsolation / Failure Drills panel:
+ * 1) Live daemon M3 RPC reachability (`m3.fleet.status`, `m3.adapters.list`, `m3.task.submit`,
+ *    `m3.backup.create`, `m3.backup.verify_restore`, `m3.drills.run`).
+ * 2) Full deterministic UI workflow: Runner fleet (online/stale>30s/offline), multi-engine
+ *    adapter capabilities & degradations, offline pinned_runner warning, multi-machine dispatch
+ *    showing `routing_reason`, `restored_read_only` host safety banner + ConfirmIsolation,
+ *    password-only backup/restore with immediate clear & zero leak, and 6-drill summary.
+ */
+async function checkM3FleetAndBackup(): Promise<void> {
+  const daemonSupportsM3 = await withDaemon((s) => s.m1.m1Call("m3.fleet.status")).then(
+    () => true,
+    () => false
+  );
+  check("m3 live: wovrad implements m3.fleet.status", daemonSupportsM3);
+
+  const page = await Page.open();
+  await page.click('[data-left-tab="fleet"]');
+  await page.until(`document.querySelector('[data-panel="fleet"]')`, "M3 fleet panel open");
+
+  if (daemonSupportsM3) {
+    await page.until(`document.querySelector('[data-m3="home-mode"]')`, "M3 live home mode rendered");
+    const liveAdapters = await page.js<{ adapters: { id: string }[] }>(`window.wovra.m3ListAdapters()`);
+    check("m3 live: m3.adapters.list returns adapters", liveAdapters.adapters.length >= 1, liveAdapters);
+
+    const liveBackup = await page.js<{ backup_id: string; path: string; object_count: number }>(
+      `window.wovra.m3CreateBackup("LiveBackupPass#2026")`
+    );
+    check("m3 live: m3.backup.create succeeds", liveBackup.backup_id.length > 0 && liveBackup.path.length > 0, liveBackup);
+    const liveVerify = await page.js<{ ok: boolean; tampered_objects: number }>(
+      `window.wovra.m3VerifyRestore(${JSON.stringify(liveBackup.path)}, "LiveBackupPass#2026")`
+    );
+    equal("m3 live: m3.backup.verify_restore passes cleanly", [liveVerify.ok, liveVerify.tampered_objects], [true, 0]);
+
+    const liveDrills = await page.js<{ ok: boolean; total_iterations: number; drills: { name: string }[] }>(
+      `window.wovra.m3RunDrills(2)`
+    );
+    check(
+      "m3 live: m3.drills.run passes all drills",
+      liveDrills.ok && liveDrills.drills.length >= 6 && liveDrills.total_iterations >= 12,
+      liveDrills
+    );
+
+    const liveMergeMsg = await page.js<string>(
+      `window.wovra.m3MergeTask({task_id:"no-such-task",candidate_sha:"${"a".repeat(40)}",expected_target_sha:"${"b".repeat(40)}",bundle_sha256:"${"c".repeat(64)}"}).then(() => "RESOLVED", (e) => String(e && e.message || e))`
+    );
+    check(
+      "m3 live: wovrad implements m3.task.merge (rejects unknown/stopped task, not unknown method)",
+      liveMergeMsg !== "RESOLVED" && !liveMergeMsg.includes("unknown m3 method"),
+      liveMergeMsg
+    );
+  }
+
+  // Deterministic full UI workflow through real preload -> IPC validator -> contract decoder -> App/FleetPanel.
+  const now = Date.now();
+  const candSha1 = "1".repeat(40);
+  const targetSha1 = "2".repeat(40);
+  const bundleSha1 = "3".repeat(64);
+  const candSha2 = "4".repeat(40);
+  const targetSha2 = "5".repeat(40);
+  const bundleSha2 = "6".repeat(64);
+  const mergeCalls: Record<string, unknown>[] = [];
+  const isolationCalls: Record<string, unknown>[] = [];
+  const sim = {
+    home_mode: "restored_read_only" as "active" | "restored_read_only" | "sealed",
+    home_scope: "remote" as "local" | "remote",
+    backup_supported: false,
+    execute_enabled: false,
+    old_home_id: "home-old-mac",
+    old_home_epoch: 7,
+    runners: [
+      {
+        device_id: "runner-mac-studio",
+        os: "macos",
+        arch: "aarch64",
+        toolchains: ["rust", "node", "swift"],
+        models: ["codex", "claude"],
+        isolation_level: "worktree+sandbox",
+        free_slots: 3,
+        on_ac_power: true,
+        labels: ["mac", "fast"],
+        last_heartbeat_ms: now - 2_000,
+        healthy: true,
+        online: true,
+      },
+      {
+        device_id: "runner-linux-stale",
+        os: "linux",
+        arch: "x86_64",
+        toolchains: ["rust", "docker"],
+        models: ["codex"],
+        isolation_level: "container",
+        free_slots: 1,
+        on_ac_power: true,
+        labels: ["linux"],
+        last_heartbeat_ms: now - 45_000, // > 30s timeout
+        healthy: false,
+        online: true,
+      },
+      {
+        device_id: "runner-gpu-offline",
+        os: "linux",
+        arch: "x86_64",
+        toolchains: ["cuda", "python"],
+        models: ["acp"],
+        isolation_level: "vm",
+        free_slots: 0,
+        on_ac_power: false,
+        labels: ["gpu"],
+        last_heartbeat_ms: now - 120_000,
+        healthy: false,
+        online: false,
+      },
+    ],
+    tasks: [] as {
+      task_id: string;
+      session: string;
+      rev: number;
+      state: string;
+      engine: string;
+      assigned_runner: string | null;
+      verifier_runner: string | null;
+      routing_reason: string;
+      artifact_manifest: Record<string, unknown> | null;
+      verification_status: string | null;
+      created_at_ms: number;
+    }[],
+    backups: [] as {
+      backup_id: string;
+      path: string;
+      object_count: number;
+      total_bytes: number;
+      sha256: string;
+      created_at_ms: number;
+    }[],
+    drills_summary: null as {
+      ok: boolean;
+      total_iterations: number;
+      drills: {
+        name: string;
+        iterations: number;
+        passed: number;
+        failed: number;
+        sample_trace_ids: string[];
+      }[];
+    } | null,
+    adapters: [
+      {
+        id: "codex",
+        kind: "codex-cli",
+        available: true,
+        capabilities: { resume: true, cancel: true, steer: true, streaming: true },
+      },
+      {
+        id: "claude",
+        kind: "claude-code",
+        available: true,
+        capabilities: { resume: true, cancel: true, steer: false, streaming: true },
+      },
+      {
+        id: "acp",
+        kind: "acp-stdio",
+        available: true,
+        capabilities: { resume: false, cancel: true, steer: false, streaming: true },
+      },
+    ],
+  };
+
+  testHooks.m3Call = async (method, params) => {
+    switch (method) {
+      case "m3.fleet.status":
+        return { ...sim };
+      case "m3.runner.list":
+        return { runners: sim.runners };
+      case "m3.adapters.list":
+        return { adapters: sim.adapters };
+      case "m3.home.confirm_isolation":
+        isolationCalls.push({ ...params });
+        if (params.old_home_id !== sim.old_home_id || params.old_home_epoch !== sim.old_home_epoch) {
+          throw new Error("ERR_ISOLATION_MISMATCH: old home identity mismatch");
+        }
+        if (!params.sealed_receipt && !params.external_attestation) {
+          throw new Error("ERR_ISOLATION_PROOF_REQUIRED: missing sealed_receipt or external_attestation");
+        }
+        // Keep execute_enabled=false to verify P0-2 (pure VPS Home coordinator mode)!
+        sim.home_mode = "active";
+        sim.execute_enabled = false;
+        return { home_mode: "active", confirmed: true };
+      case "m3.task.submit": {
+        if (sim.home_mode !== "active") throw new Error("ERR_HOME_READ_ONLY: execution disabled");
+        const seq = sim.tasks.length + 1;
+        const assigned = params.pinned_runner ? String(params.pinned_runner) : "runner-mac-studio";
+        const reason = params.pinned_runner
+          ? `pinned to ${assigned} (strict pin)`
+          : `matched needs=[${(params.needs as string[]).join(",")}] + engine=${String(params.engine)} -> runner-mac-studio`;
+        const isFirst = seq === 1;
+        const task = {
+          task_id: `task-m3-${seq}`,
+          session: String(params.session),
+          rev: 2,
+          state: "succeeded",
+          engine: String(params.engine),
+          assigned_runner: assigned,
+          verifier_runner: params.verifier_runner ? String(params.verifier_runner) : "runner-linux-stale",
+          routing_reason: reason,
+          artifact_manifest: {
+            candidate_sha: isFirst ? candSha1 : candSha2,
+            expected_target_sha: isFirst ? targetSha1 : targetSha2,
+            bundle_sha256: isFirst ? bundleSha1 : bundleSha2,
+            toolchain: "rust+git",
+            test_cmd: "cargo test --workspace",
+            test_exit_code: 0,
+            files: ["src/lib.rs", "tests/m3.rs"],
+            summary: isFirst ? "2 files verified" : "conflict target test",
+          },
+          verification_status: "passed",
+          created_at_ms: Date.now(),
+        };
+        sim.tasks.unshift(task);
+        return {
+          task_id: task.task_id,
+          command_id: `cmd-m3-${seq}`,
+          state: task.state,
+          routing_reason: task.routing_reason,
+          assigned_runner: task.assigned_runner,
+        };
+      }
+      case "m3.task.merge": {
+        mergeCalls.push({ ...params });
+        if (params.task_id === "task-m3-2") {
+          throw new Error("ERR_CAS_CONFLICT: expected_target_sha moved on main");
+        }
+        return {
+          merged: true,
+          published_ref: `refs/heads/wovra/m3-${String(params.task_id)}`,
+          candidate_sha: String(params.candidate_sha),
+          status: "merged",
+        };
+      }
+      case "m3.task.list":
+        return { tasks: sim.tasks };
+      case "m3.backup.create": {
+        const b = {
+          backup_id: "bak-e2e-01",
+          path: "/tmp/wovra-e2e-backup.wvbak",
+          object_count: 42,
+          total_bytes: 128 * 1024,
+          sha256: "e".repeat(64),
+          created_at_ms: Date.now(),
+        };
+        sim.backups.unshift(b);
+        return b;
+      }
+      case "m3.backup.verify_restore":
+        return {
+          ok: true,
+          home_mode: "restored_read_only",
+          verified_objects: 42,
+          missing_objects: 0,
+          tampered_objects: 0,
+          can_confirm_isolation: true,
+        };
+      case "m3.drills.run": {
+        const it = Number(params.iterations_per_drill ?? 20);
+        const names = [
+          "runner_disconnect_lease_expiry",
+          "network_partition_outbox_replay",
+          "home_crash_recovery",
+          "backup_restore_read_only_gate",
+          "device_revoke_immediate_drop",
+          "approval_dual_client_conflict",
+        ];
+        sim.drills_summary = {
+          ok: true,
+          total_iterations: it * names.length,
+          drills: names.map((name, i) => ({
+            name,
+            iterations: it,
+            passed: it,
+            failed: 0,
+            sample_trace_ids: [`trace-${i + 1}-a`],
+          })),
+        };
+        return sim.drills_summary;
+      }
+      default:
+        throw new Error(`ERR_NOT_FOUND: ${method}`);
+    }
+  };
+
+  try {
+    // P2: Global top-level banner MUST be visible on non-fleet tabs for both restored_read_only & sealed!
+    const globalRo = await Page.open();
+    await globalRo.until(
+      `document.querySelector('[data-host="m3-global-home-mode"] [data-m3-global-mode="restored_read_only"]')`,
+      "global restored_read_only banner on default buddies tab"
+    );
+    equal(
+      "m3 global: restored_read_only banner visible on non-fleet buddies tab",
+      [
+        await globalRo.count('[data-panel="fleet"]'),
+        await globalRo.count('[data-host="m3-global-home-mode"].host-warn'),
+      ],
+      [0, 1]
+    );
+    await globalRo.click('[data-left-tab="devices"]');
+    await globalRo.until(`document.querySelector('[data-panel="devices-pairing"]')`, "devices tab open");
+    equal(
+      "m3 global: restored_read_only banner stays visible on devices tab",
+      await globalRo.count('[data-host="m3-global-home-mode"].host-warn'),
+      1
+    );
+    await globalRo.click('[data-action="m3-open-fleet"]');
+    await globalRo.until(`document.querySelector('[data-panel="fleet"]')`, "open-fleet button switches to fleet");
+    await globalRo.close();
+
+    sim.home_mode = "sealed";
+    const globalSealed = await Page.open();
+    await globalSealed.until(
+      `document.querySelector('[data-host="m3-global-home-mode"].host-error [data-m3-global-mode="sealed"]')`,
+      "global sealed banner on default buddies tab"
+    );
+    equal(
+      "m3 global: sealed error banner visible on non-fleet tab",
+      [
+        await globalSealed.count('[data-panel="fleet"]'),
+        await globalSealed.count('[data-host="m3-global-home-mode"].host-error'),
+      ],
+      [0, 1]
+    );
+    await globalSealed.close();
+    sim.home_mode = "restored_read_only";
+
+    await page.click('[data-action="m3-refresh"]');
+    await page.until(
+      `document.querySelector('[data-host="m3-home-mode-alert"][data-m3-home-mode="restored_read_only"]')`,
+      "M3 restored_read_only host alert"
+    );
+
+    // 1. P0-8: ConfirmIsolation displays server restore origin and refuses empty or mismatched input!
+    equal(
+      "m3 ui: displays real server restore origin old_home_id & old_home_epoch and starts inputs empty",
+      [
+        await page.text('[data-m3="origin-home-id"]'),
+        await page.text('[data-m3="origin-home-epoch"]'),
+        await page.value('[data-m3-input="old-home-id"]'),
+        await page.value('[data-m3-input="old-home-epoch"]'),
+        await page.js<boolean>(`document.querySelector('[data-action="m3-submit-task"]').disabled`),
+        await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
+      ],
+      ["home-old-mac", "7", "", "", true, true]
+    );
+    await page.click('[data-m3-confirm-isolation-check]');
+    equal(
+      "m3 ui: checkbox alone with empty origin inputs cannot enable ConfirmIsolation",
+      await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
+      true
+    );
+    await page.click('[data-m3-input="old-home-id"]');
+    await page.type("wrong-home");
+    await page.click('[data-m3-input="old-home-epoch"]');
+    await page.type("99");
+    await page.until(`document.querySelector('[data-m3="isolation-mismatch"]')`, "mismatch hint shown");
+    equal(
+      "m3 ui: mismatched old_home_id/old_home_epoch keeps ConfirmIsolation disabled",
+      await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
+      true
+    );
+    // Enter exact server restore origin -> STILL disabled until isolation proof is entered (P0-7)!
+    await page.click('[data-m3-input="old-home-id"]');
+    await page.js(`document.querySelector('[data-m3-input="old-home-id"]').select()`);
+    await page.type("home-old-mac");
+    await page.click('[data-m3-input="old-home-epoch"]');
+    await page.js(`document.querySelector('[data-m3-input="old-home-epoch"]').select()`);
+    await page.type("7");
+    await page.until(`document.querySelector('[data-m3="isolation-proof-missing"]')`, "isolation proof missing hint");
+    equal(
+      "m3 ui: exact origin without isolation proof keeps ConfirmIsolation disabled",
+      await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
+      true
+    );
+    await page.click('[data-m3-input="isolation-proof"]');
+    await page.type("ops-ticket-2026-09: old Mac Studio powered down & disconnected");
+    await page.until(
+      `!document.querySelector('[data-action="m3-confirm-isolation"]').disabled`,
+      "ConfirmIsolation unlocked with exact origin + isolation proof"
+    );
+    await page.click('[data-action="m3-confirm-isolation"]');
+    await page.until(
+      `!document.querySelector('[data-host="m3-home-mode-alert"]') && !document.querySelector('[data-host="m3-global-home-mode"]')`,
+      "Home active and global alert cleared after ConfirmIsolation"
+    );
+    equal(
+      "m3 ui: ConfirmIsolation sends external_attestation proof and clears global banner",
+      isolationCalls[0],
+      {
+        old_home_id: "home-old-mac",
+        old_home_epoch: 7,
+        external_attestation: "ops-ticket-2026-09: old Mac Studio powered down & disconnected",
+      }
+    );
+    // Also verify SignedSealedReceipt JSON passes strict IPC validation and forwards as structured object
+    const receiptObj = {
+      workspace: "e2e",
+      old_home_id: "home-old-mac",
+      old_home_epoch: 7,
+      sealed_for_home_id: "home-new-vps",
+      sealed_for_epoch: 8,
+      signature_hex: "a".repeat(128),
+    };
+    const receiptRes = await page.js<{ confirmed: boolean }>(
+      `window.wovra.m3ConfirmIsolation("home-old-mac", 7, { sealed_receipt: ${JSON.stringify(JSON.stringify(receiptObj))} })`
+    );
+    equal(
+      "m3 ipc: ConfirmIsolation parses and forwards SignedSealedReceipt proof cleanly",
+      [receiptRes.confirmed, isolationCalls[1]?.sealed_receipt],
+      [true, receiptObj]
+    );
+
+    // 2. P0-2: Pure Home coordinator mode (`home_mode="active"` & `execute_enabled=false`) MUST allow remote dispatch!
+    equal(
+      "m3 ui: execute_enabled=false shows pure-Home coordinator badge and allows remote dispatch",
+      [
+        await page.count('[data-m3="coordinator-only-badge"]'),
+        await page.text('[data-m3="dispatch-enabled"]'),
+      ],
+      [1, "允许派发"]
+    );
+
+    // 3. Runner fleet states (online / stale >30s / offline) & multi-engine adapter degradations
+    equal(
+      "m3 ui: runner fleet distinguishes online, >30s stale heartbeat, and offline",
+      [
+        await page.text('[data-m3-runner="runner-mac-studio"] [data-m3="runner-state"]'),
+        await page.text('[data-m3-runner="runner-linux-stale"] [data-m3="runner-state"]'),
+        await page.text('[data-m3-runner="runner-gpu-offline"] [data-m3="runner-state"]'),
+      ],
+      ["在线健康", "心跳超时 (>30s)", "离线"]
+    );
+    check(
+      "m3 ui: displays Codex, Claude Code, ACP adapters with degradation notice",
+      (await page.count('[data-m3-adapter="codex"]')) === 1 &&
+        (await page.count('[data-m3-adapter="claude"]')) === 1 &&
+        (await page.count('[data-m3-adapter="acp"]')) === 1 &&
+        (await page.count('[data-m3-adapter="claude"] [data-m3="adapter-degradation"]')) === 1
+    );
+
+    // 4. Offline pinned runner explicit wait warning + multi-machine task dispatch with execute_enabled=false
+    await page.js(`(() => {
+      const s = document.querySelector('[data-m3-input="pinned-runner"]');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(s, "runner-gpu-offline");
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await page.until(`document.querySelector('[data-m3="pinned-offline-warn"]')`, "offline pinned runner warning");
+    check("m3 ui: offline pinned runner shows explicit wait warning (never silent reroute)", true);
+
+    await page.js(`(() => {
+      const setSel = (sel, val) => {
+        const el = document.querySelector(sel);
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, val);
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      setSel('[data-m3-input="pinned-runner"]', "");
+      setSel('[data-m3-input="task-engine"]', "claude");
+      setSel('[data-m3-input="verifier-runner"]', "runner-linux-stale");
+    })()`);
+    await page.click('[data-m3-input="task-needs"]');
+    await page.type("mac, rust");
+    await page.click('[data-m3-input="task-prompt"]');
+    await page.type("在 Mac Studio 上运行多机验证任务");
+    equal(
+      "m3 ui: submit button is ENABLED when execute_enabled=false in active home mode",
+      await page.js<boolean>(`document.querySelector('[data-action="m3-submit-task"]').disabled`),
+      false
+    );
+    await page.click('[data-action="m3-submit-task"]');
+    await page.until(`document.querySelector('[data-m3-task="task-m3-1"]')`, "M3 task listed");
+    const routing = await page.text('[data-m3-task="task-m3-1"] [data-m3="routing-reason"]');
+    check(
+      "m3 ui: multi-machine dispatch renders routing_reason and assigned runner",
+      routing.includes("runner-mac-studio") && routing.includes("claude"),
+      routing
+    );
+
+    // 5. P0-1: Verified artifact review & safe CAS merge (`m3.task.merge`) with exact binding!
+    await page.until(
+      `document.querySelector('[data-host="m3-merge-review"][data-m3-merge-task="task-m3-1"]')`,
+      "M3 verified merge review box visible"
+    );
+    equal(
+      "m3 ui: verified task renders exact candidate/target/bundle binding",
+      [
+        await page.text('[data-m3-merge-task="task-m3-1"] [data-m3-binding="candidate_sha"]'),
+        await page.text('[data-m3-merge-task="task-m3-1"] [data-m3-binding="expected_target_sha"]'),
+        await page.text('[data-m3-merge-task="task-m3-1"] [data-m3-binding="bundle_sha256"]'),
+      ],
+      [candSha1, targetSha1, bundleSha1]
+    );
+    await page.click('[data-m3-merge-task="task-m3-1"] [data-action="m3-merge-task"]');
+    await page.until(
+      `document.querySelector('[data-m3-merge-task="task-m3-1"] [data-m3="merge-result"].host-ok')`,
+      "M3 CAS merge succeeded"
+    );
+    equal(
+      "m3 ui: m3.task.merge sends exact verified binding and shows published_ref",
+      [
+        mergeCalls[0],
+        (await page.text('[data-m3-merge-task="task-m3-1"] [data-m3="merge-result"]')).includes(
+          "refs/heads/wovra/m3-task-m3-1"
+        ),
+      ],
+      [
+        {
+          task_id: "task-m3-1",
+          candidate_sha: candSha1,
+          expected_target_sha: targetSha1,
+          bundle_sha256: bundleSha1,
+        },
+        true,
+      ]
+    );
+
+    // Second verified task hits CAS conflict -> host-error shown cleanly
+    await page.click('[data-m3-input="task-prompt"]');
+    await page.type("验证 CAS 冲突拒绝路径");
+    await page.click('[data-action="m3-submit-task"]');
+    await page.until(`document.querySelector('[data-m3-merge-task="task-m3-2"]')`, "M3 task #2 listed");
+    await page.click('[data-m3-merge-task="task-m3-2"] [data-action="m3-merge-task"]');
+    await page.until(
+      `document.querySelector('[data-m3-merge-task="task-m3-2"] [data-m3="merge-error"].host-error')`,
+      "M3 CAS conflict error rendered"
+    );
+    check(
+      "m3 ui: CAS merge conflict renders host-error with conflict code",
+      (await page.text('[data-m3-merge-task="task-m3-2"] [data-m3="merge-error"]')).includes(
+        "ERR_CAS_CONFLICT"
+      )
+    );
+
+    // 6. P1-8: Remote Home (`backup_supported: false`) disables desktop backup & shows CLI/VPS guidance
+    await page.until(`document.querySelector('[data-m3="backup-unsupported"]')`, "remote backup unsupported notice");
+    equal(
+      "m3 ui: remote Home disables desktop backup button and displays VPS/CLI guidance",
+      [
+        await page.js<boolean>(`document.querySelector('[data-action="m3-create-backup"]').disabled`),
+        await page.js<boolean>(`document.querySelector('[data-m3-input="backup-passphrase"]').disabled`),
+        (await page.text('[data-m3="backup-unsupported"]')).includes("wovra"),
+      ],
+      [true, true, true]
+    );
+
+    // Switch to local Home (`backup_supported: true`) -> encrypted backup & restore works cleanly
+    sim.home_scope = "local";
+    sim.backup_supported = true;
+    await page.click('[data-action="m3-refresh"]');
+    await page.until(
+      `!document.querySelector('[data-m3="backup-unsupported"]') && !document.querySelector('[data-m3-input="backup-passphrase"]').disabled`,
+      "local backup enabled"
+    );
+
+    // Encrypted backup & restore verification (password fields, immediate clear, zero leak)
+    equal(
+      "m3 ui: backup and restore passphrase inputs are type=password",
+      await page.js<string[]>(`[
+        document.querySelector('[data-m3-input="backup-passphrase"]').type,
+        document.querySelector('[data-m3-input="restore-passphrase"]').type
+      ]`),
+      ["password", "password"]
+    );
+    const uiSecret = "UiBackupPass#8842";
+    await page.click('[data-m3-input="backup-passphrase"]');
+    await page.type(uiSecret);
+    await page.click('[data-action="m3-create-backup"]');
+    await page.until(`document.querySelector('[data-m3-backup="bak-e2e-01"]')`, "backup listed");
+    equal(
+      "m3 ui: backup passphrase is cleared immediately and never leaked to DOM",
+      [
+        await page.value('[data-m3-input="backup-passphrase"]'),
+        await page.js<boolean>(`document.body.innerText.includes(${JSON.stringify(uiSecret)})`),
+      ],
+      ["", false]
+    );
+
+    await page.click('[data-m3-backup="bak-e2e-01"] [data-action="m3-use-backup-path"]');
+    await page.click('[data-m3-input="restore-passphrase"]');
+    await page.type(uiSecret);
+    await page.click('[data-action="m3-verify-restore"]');
+    await page.until(`document.querySelector('[data-m3="restore-verify-result"].host-ok')`, "restore verify result");
+    equal(
+      "m3 ui: restore passphrase cleared and integrity closure shown",
+      [
+        await page.value('[data-m3-input="restore-passphrase"]'),
+        (await page.text('[data-m3="restore-verify-result"]')).includes("已校验对象: 42"),
+        await page.js<boolean>(`document.body.innerText.includes(${JSON.stringify(uiSecret)})`),
+      ],
+      ["", true, false]
+    );
+
+    // 5. 6 failure drills summary
+    await page.click('[data-action="m3-run-drills"]');
+    await page.until(`document.querySelector('[data-m3="drills-summary"]')`, "drills summary shown");
+    equal(
+      "m3 ui: renders all 6 failure drills summary",
+      await page.count('[data-m3-drill]'),
+      6
+    );
+  } finally {
+    testHooks.m3Call = undefined;
+    await page.close();
+  }
+}
+
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
@@ -2707,6 +3415,7 @@ async function scenario(): Promise<number> {
   await checkMemoryExpiry();
   await checkLayoutTree();
   await checkM2DevicesAndApprovals();
+  await checkM3FleetAndBackup();
   return pid;
 }
 

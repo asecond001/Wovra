@@ -58,6 +58,15 @@ pub enum Input {
         from: Identity,
         body: Body,
     },
+    /// A `Command::Submit` whose frozen `input`, `base`, and `needs` were resolved by Home BEFORE
+    /// core dispatch while preserving the client's original `CommandFrame` payload digest for
+    /// exact receipt idempotency (P0-4).
+    SubmitEnriched {
+        from: Identity,
+        command_id: String,
+        original_digest: Digest32,
+        submit: Box<v1::Submit>,
+    },
     Tick,
     /// The Home process started again on its own database.
     Restarted,
@@ -138,6 +147,33 @@ impl HomeState {
                 }
             }
             Input::Message { from, body } => return self.on_message(tx, from, body),
+            Input::SubmitEnriched {
+                from,
+                command_id,
+                original_digest,
+                submit,
+            } => {
+                let Some(device) = self.active_device(from) else {
+                    return Decision {
+                        send: vec![(
+                            from.device.clone(),
+                            Body::Error(
+                                Reject::new(ErrorCode::Revoked, "device is not authorised")
+                                    .into_error(command_id),
+                            ),
+                        )],
+                        ..Decision::default()
+                    };
+                };
+                return client::command_enriched(
+                    self,
+                    tx,
+                    device,
+                    command_id,
+                    *original_digest,
+                    submit,
+                );
+            }
             Input::Tick => {
                 lifecycle::expire(&mut tx);
                 lifecycle::dispatch(&mut tx);

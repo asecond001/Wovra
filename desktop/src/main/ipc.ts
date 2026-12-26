@@ -46,6 +46,8 @@ export const testHooks: {
   logChunk?: (c: TextChunk) => TextChunk;
   /** Optional override for M2 RPC calls after IPC validation, for simulating phone-side pairing in E2E. */
   m2Call?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  /** Optional override for M3 RPC calls after IPC validation, for E2E verification. */
+  m3Call?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
 } = {};
 
 /** Every channel checks its sender and argument count before the handler sees anything. */
@@ -353,4 +355,75 @@ export function registerIpcHandlers(): void {
     const params = { ...v.m2DecideApproval(input) };
     return contract.m2DecideApproval(await callM2("m2.approval.decide", params));
   });
+
+  // -------------------------------------------------------------- M3 multi-machine fleet & backup
+  const callM3 = (
+    method: string,
+    params: Record<string, unknown> = {},
+    longRunning = false
+  ) =>
+    testHooks.m3Call
+      ? testHooks.m3Call(method, params)
+      : withDaemon((s) =>
+          longRunning ? s.exec.m1Call(method, params, 2 * MINUTE) : s.m1.m1Call(method, params)
+        );
+
+  /** Scrubs any occurrence of a backup passphrase before an error leaves the main process. */
+  const redactPassphrase = (err: unknown, secret: string): Error => {
+    const raw = String((err as Error)?.message ?? err);
+    const cleaned = secret.length > 0 ? raw.split(secret).join("[REDACTED]") : raw;
+    return new Error(cleaned);
+  };
+
+  handle("wovra:m3:fleetStatus", 0, async () =>
+    contract.m3FleetStatus(await callM3("m3.fleet.status"))
+  );
+  handle("wovra:m3:listRunners", 0, async () =>
+    contract.m3RunnerList(await callM3("m3.runner.list"))
+  );
+  handle("wovra:m3:submitTask", 1, async (input) => {
+    const params = { ...v.m3TaskSubmit(input) };
+    return contract.m3TaskSubmit(await callM3("m3.task.submit", params));
+  });
+  handle("wovra:m3:listTasks", 1, async (session) => {
+    const params = session === undefined ? {} : { session: v.id(session, "session") };
+    return contract.m3TaskList(await callM3("m3.task.list", params));
+  });
+  handle("wovra:m3:mergeTask", 1, async (input) => {
+    const params = { ...v.m3TaskMerge(input) };
+    return contract.m3TaskMerge(await callM3("m3.task.merge", params, true));
+  });
+  handle("wovra:m3:createBackup", 1, async (passphrase) => {
+    const secret = v.m3Passphrase(passphrase);
+    try {
+      return contract.m3BackupInfo(
+        await callM3("m3.backup.create", { passphrase: secret }, true)
+      );
+    } catch (err) {
+      throw redactPassphrase(err, secret);
+    }
+  });
+  handle("wovra:m3:verifyRestore", 2, async (backupPath, passphrase) => {
+    const backup_path = v.m3BackupPath(backupPath, "backupPath");
+    const secret = v.m3Passphrase(passphrase);
+    try {
+      return contract.m3RestoreVerify(
+        await callM3("m3.backup.verify_restore", { backup_path, passphrase: secret }, true)
+      );
+    } catch (err) {
+      throw redactPassphrase(err, secret);
+    }
+  });
+  handle("wovra:m3:confirmIsolation", 3, async (oldHomeId, oldHomeEpoch, proof) => {
+    const params = v.m3ConfirmIsolation(oldHomeId, oldHomeEpoch, proof);
+    return contract.m3ConfirmIsolation(await callM3("m3.home.confirm_isolation", params));
+  });
+  handle("wovra:m3:runDrills", 1, async (iterationsPerDrill) => {
+    const iter = v.m3DrillsIterations(iterationsPerDrill);
+    const params = iter === undefined ? {} : { iterations_per_drill: iter };
+    return contract.m3DrillsSummary(await callM3("m3.drills.run", params, true));
+  });
+  handle("wovra:m3:listAdapters", 0, async () =>
+    contract.m3AdaptersList(await callM3("m3.adapters.list"))
+  );
 }

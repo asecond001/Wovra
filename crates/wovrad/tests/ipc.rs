@@ -449,7 +449,18 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
         arrived,
         "background attach retry task must connect and deliver mobile message without a second start/send"
     );
-    let st_recovered = call_m2(&mut desk, &mut seq, "m2.home.status", serde_json::json!({})).await;
+    // `Page` may observe the synced block slightly before `connect_with_options` finishes returning
+    // and stores `slot.client = Some(sync)` in the background attach task.
+    let status_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut st_recovered =
+        call_m2(&mut desk, &mut seq, "m2.home.status", serde_json::json!({})).await;
+    while st_recovered["desktop_sync_connected"] != true
+        && std::time::Instant::now() < status_deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        st_recovered =
+            call_m2(&mut desk, &mut seq, "m2.home.status", serde_json::json!({})).await;
+    }
     assert_eq!(st_recovered["desktop_sync_connected"], true);
     assert!(st_recovered["desktop_sync_error"].is_null());
 

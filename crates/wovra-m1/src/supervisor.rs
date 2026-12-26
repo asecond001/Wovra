@@ -11,6 +11,9 @@
 //!
 //! With an `on_spawn` hook the child starts behind a gate: it waits until the hook has
 //! recorded it and runs nothing if the daemon dies first.
+//!
+//! A child that is talked to while it runs gets its input through a channel, and `on_poll` is
+//! asked in every round whether the conversation is over.
 
 use crate::{
     error::{ErrorCode, M1Error, Result, fail},
@@ -20,12 +23,17 @@ use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
     sync::{
+        Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
 
+/// Held while a child is started. macOS cannot create a pipe that is closed on `exec` from the
+/// beginning, so a child started at the same moment could inherit the pipes of another one and
+/// keep them open; that run would then seem to have left a process behind.
+static SPAWN: Mutex<()> = Mutex::new(());
 const POLL: Duration = Duration::from_millis(20);
 /// How long pipes may stay open after the child exited, whatever still arrives through them.
 const DRAIN: Duration = Duration::from_secs(2);
@@ -93,16 +101,22 @@ impl Supervised {
 
 pub type SpawnHook<'a> = &'a mut dyn FnMut(u32) -> Result<()>;
 pub type OutputHook<'a> = &'a mut dyn FnMut(&[u8]);
+/// `true` stops the run as [`Termination::Cancelled`].
+pub type PollHook<'a> = &'a mut dyn FnMut() -> bool;
 
 /// Optional hooks for a supervised run.
 #[derive(Default)]
 pub struct Hooks<'a> {
     pub stdin: Option<Vec<u8>>,
+    /// Further input, written as it arrives. Standard input ends when the sender is dropped.
+    pub input: Option<mpsc::Receiver<Vec<u8>>>,
     pub cancel: Option<&'a AtomicBool>,
     /// Called once with the child's PID, which is also its process-group ID, before the child
     /// runs anything. An error keeps it from ever starting.
     pub on_spawn: Option<SpawnHook<'a>>,
     pub on_stdout: Option<OutputHook<'a>>,
+    /// Called on the supervising thread at least every few ten milliseconds.
+    pub on_poll: Option<PollHook<'a>>,
     /// Standard output goes to `on_stdout` only. It is neither kept nor limited in size.
     pub stream_only: bool,
 }
@@ -192,9 +206,13 @@ fn gated(cmd: &Command) -> Command {
 pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Supervised> {
     let what = cmd.get_program().to_string_lossy().into_owned();
     let mut stdin = hooks.stdin.take();
+    let input = hooks.input.take();
     if hooks.on_spawn.is_some() {
         cmd = gated(&cmd);
         stdin = Some([b"start\n", stdin.unwrap_or_default().as_slice()].concat());
+    }
+    if input.is_some() {
+        stdin.get_or_insert_default();
     }
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -205,8 +223,12 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         cmd.process_group(0);
     }
     let started = Instant::now();
+    let spawned = {
+        let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+        cmd.spawn()
+    };
     let child =
-        cmd.spawn().map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
+        spawned.map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
     let mut guard = ChildGuard { child, reaped: false, tree: hooks.on_spawn.is_some() };
     if let Some(on_spawn) = hooks.on_spawn.as_mut() {
         on_spawn(guard.child.id())?;
@@ -215,7 +237,13 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     if let (Some(bytes), Some(mut pipe)) = (stdin, guard.child.stdin.take()) {
         // A child that exits early closes the pipe; that is reported through its exit status.
         std::thread::spawn(move || {
-            let _ = pipe.write_all(&bytes);
+            if pipe.write_all(&bytes).is_ok() {
+                for more in input.into_iter().flatten() {
+                    if pipe.write_all(&more).is_err() {
+                        break;
+                    }
+                }
+            }
         });
     }
     let (tx, rx) = mpsc::sync_channel(QUEUE);
@@ -269,7 +297,8 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         if exit.is_some() && open == 0 {
             break if clean { Termination::Exited } else { Termination::ReadError };
         }
-        if hooks.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        let over = hooks.on_poll.as_mut().is_some_and(|poll| poll());
+        if over || hooks.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             break Termination::Cancelled;
         }
         if exit.is_none() {
@@ -430,6 +459,32 @@ mod tests {
             pump(source, tx, Event::Out);
             assert!(matches!(rx.recv(), Ok(Event::End(c)) if c == clean));
         }
+    }
+
+    #[test]
+    fn a_conversation_goes_on_until_its_sender_or_the_poll_ends_it() {
+        // Every line is answered only after the previous answer arrived.
+        let (tx, rx) = mpsc::channel();
+        tx.send(b"1\n".to_vec()).unwrap();
+        let mut tx = Some(tx);
+        let mut seen = String::new();
+        let mut talk = |b: &[u8]| {
+            seen.push_str(std::str::from_utf8(b).unwrap());
+            if seen.lines().count() < 3 {
+                tx.as_ref().unwrap().send(b"next\n".to_vec()).unwrap();
+            } else {
+                tx = None;
+            }
+        };
+        let hooks = Hooks { input: Some(rx), on_stdout: Some(&mut talk), ..Hooks::default() };
+        let out = run(sh("while read -r l; do echo \"got $l\"; done; echo end"), SMALL, hooks).unwrap();
+        assert_eq!((out.termination, out.exit_code), (Termination::Exited, Some(0)));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "got 1\ngot next\ngot next\nend\n");
+
+        let begun = Instant::now();
+        let mut poll = || begun.elapsed() > Duration::from_millis(200);
+        let out = run(sh("sleep 30"), SMALL, Hooks { on_poll: Some(&mut poll), ..Hooks::default() }).unwrap();
+        assert_eq!(out.termination, Termination::Cancelled);
     }
 
     /// The last output of a child arrives completely even when it is larger than the queue.

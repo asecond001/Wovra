@@ -1,12 +1,14 @@
 //! Graph execution: durable acceptance, fenced attempts, cancellation and crash recovery.
 //!
 //! One attempt owns one directory whose parts are kept apart: `work` for the engine, `codex`
-//! for the engine's login and temporary files, `index` and `git` for the host's Git, and
-//! `verify` for the check command. `codex` is gone before a check command starts.
+//! or `agent` for the engine's login and temporary files, `index` and `git` for the host's
+//! Git, and `verify` for the check command. The engine's own part is gone before a check
+//! command starts.
 
 use crate::{
+    adapter::{AgentEngineKind, TurnControl},
     binding,
-    codex::{self, EngineSpec, RunContext, StreamEvent},
+    codex::{self, RunContext, StreamEvent},
     engine::M1Engine,
     error::{ErrorCode, M1Error, Result, fail},
     fault,
@@ -54,6 +56,8 @@ pub struct StartReceipt {
 #[derive(Default)]
 pub(crate) struct AttemptControl {
     cancel: AtomicBool,
+    /// Reaches the agent while it works on its prompt.
+    turn: TurnControl,
     done: Mutex<bool>,
     signal: Condvar,
 }
@@ -370,10 +374,7 @@ impl M1Engine {
                 node.run_count += 1;
                 node.attempt_token += 1;
                 node.attempt_id = Some(attempt_id.clone());
-                let engine = match node.engine {
-                    EngineSpec::Codex { .. } => "codex",
-                    EngineSpec::Scripted { .. } => "scripted",
-                };
+                let engine = node.engine.kind().as_str();
                 store::insert_attempt(tx, &attempt_id, graph_id, &id, node.attempt_token, engine)?;
                 claims.push(Claim {
                     attempt_id,
@@ -469,7 +470,11 @@ impl M1Engine {
         let node = &claim.node;
         let g = self.get_graph(graph_id)?;
         let dir = self.work.create_named(&self.db(), WorkdirKind::Attempt, graph_id, claim.attempt_id.clone())?.path;
-        let (work, private, index) = (dir.join("work"), dir.join("codex"), dir.join("index"));
+        let own = match node.engine.kind() {
+            AgentEngineKind::Codex | AgentEngineKind::Scripted => "codex",
+            AgentEngineKind::ClaudeCode | AgentEngineKind::AcpStdio => "agent",
+        };
+        let (work, private, index) = (dir.join("work"), dir.join(own), dir.join("index"));
         for d in [&work, &private, &index] {
             crate::util::create_private_dir(d)?;
         }
@@ -487,8 +492,9 @@ impl M1Engine {
         read.extend(parse_patterns(&node.allowed_paths)?);
         let (tree, snapshot) = repo.materialize(&baseline, &work, &dir.join("git"), &read)?;
 
-        let ran = self.codex.run(
+        let ran = self.adapters.run(
             &node.engine,
+            &claim.control.turn,
             &mut RunContext {
                 work: &work,
                 private: &private,
@@ -640,6 +646,19 @@ impl M1Engine {
             self.reclaim(&dir.id)?;
         }
         created
+    }
+
+    /// Puts a message into the running turn of a node. An agent that did not declare this
+    /// ability refuses with [`ErrorCode::CapabilityUnsupported`].
+    pub fn steer_node(&self, graph_id: &str, node_id: &str, text: &str) -> Result<()> {
+        let g = self.get_graph(graph_id)?;
+        binding::require(&self.db(), &g)?;
+        let attempt = g.node(node_id)?.attempt_id.clone().unwrap_or_default();
+        let control = self.controls.lock().unwrap_or_else(PoisonError::into_inner).get(&attempt).cloned();
+        match control {
+            Some(c) => c.turn.steer(text),
+            None => fail(ErrorCode::TurnNotActive, format!("node {node_id} is not running")),
+        }
     }
 
     // -------------------------------------------------------- discard and retry

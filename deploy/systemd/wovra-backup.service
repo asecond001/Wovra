@@ -1,0 +1,19 @@
+[Unit]
+Description=Wovra Home Daily Encrypted Backup & Restore Verification
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=wovra
+Group=wovra
+UMask=0077
+# Store WOVRA_BACKUP_PASSPHRASE in a root/wovra 0600 file; never pass secrets on CLI argv.
+EnvironmentFile=/etc/wovra/backup.env
+Environment=WOVRA_HOME_DIR=/var/lib/wovra/home
+Environment=WOVRA_BACKUP_DIR=/var/backups/wovra
+ExecStart=/bin/sh -eu -c 'mkdir -p "$WOVRA_BACKUP_DIR"; OUT="$WOVRA_BACKUP_DIR/home-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).wovrabk"; /usr/local/bin/wovra backup create --home-dir "$WOVRA_HOME_DIR" --out "$OUT" --passphrase-env WOVRA_BACKUP_PASSPHRASE && /usr/local/bin/wovra backup verify --backup "$OUT" --passphrase-env WOVRA_BACKUP_PASSPHRASE'
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/wovra
+ReadOnlyPaths=/var/lib/wovra/home
+NoNewPrivileges=true

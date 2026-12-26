@@ -1,0 +1,1483 @@
+//! `wovra` CLI: standalone always-on Home, outbound Runner (with real isolated Git execution &
+//! sandboxed independent verification), live-Home mTLS pairing/management, encrypted backup/restore,
+//! safe CAS merge, and ADR §7.2 fault drills.
+
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use wovra_net::{
+    HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskSubmitSpec, PairedIdentity,
+    ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec, admin_approve_pairing,
+    admin_confirm_isolation, admin_create_invite, admin_get_task_payload, admin_home_status,
+    admin_list_m3_tasks, admin_list_pending_pairings, admin_precheck_isolation,
+    admin_submit_m3_task, fetch_signed_home_declaration, observe_signed_home_over_mtls, pair_begin,
+    pair_finish_with_timeout,
+};
+use wovra_runner::{
+    ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
+    RunnerError, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
+    TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
+    create_git_bundle_from_worktree_scoped_async, create_restricted_snapshot_from_git_commit,
+    create_restricted_snapshot_with_baseline, download_artifact_bytes,
+    download_artifact_with_retry, extract_restricted_snapshot, handoff::git_safe,
+    is_immutable_git_oid, probe_platform_isolation, run_sandboxed_command_async,
+    safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot,
+    upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo_async,
+    verify_restricted_snapshot_in_isolated_dir_async,
+};
+use wovra_sim::drills::run_all_drills;
+use wovra_store::{
+    Durability, HomeDb, create_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup,
+};
+
+fn usage() -> &'static str {
+    "wovra — Wovra M3 CLI (always-on Home, outbound Runner, live mTLS pairing, encrypted backups, drills)
+
+USAGE:
+  wovra home start [--home-dir DIR] [--workspace WS] [--bind HOST] [--advertise HOST]
+                   [--pairing-port PORT] [--sync-port PORT] [--vps-mode | --no-execute]
+                   [--repo DIR] [--verify-cmd CMD] [--default-engine ENGINE]
+                   [--default-isolation LEVEL] [--persist-ports] [--ready-file FILE]
+  wovra home status --home-dir DIR [--admin-identity FILE]
+  wovra home confirm-isolation --home-dir DIR --old-home-id ID --old-home-epoch EPOCH
+                               [--admin-identity FILE] [--old-home-admin-identity FILE]
+                               [--external-attestation REASON]
+  wovra pair invite --home-dir DIR [--admin-identity FILE] [--ttl SECS]
+  wovra pair pending --home-dir DIR [--admin-identity FILE]
+  wovra pair approve --home-dir DIR --pairing-id ID --short-code CODE
+                     [--device-id ID] --role ROLE... [--session S... | --all-sessions]
+                     [--admin-identity FILE]
+  wovra runner pair --qr JSON --name NAME --out IDENTITY_FILE [--timeout-secs N]
+  wovra runner start --identity FILE --db PATH --work-dir DIR --repo DIR
+                     [--exec-program PROG] [--exec-arg ARG]... [--engine ENGINE]
+                     [--engine-exec ENGINE=PROG[|ARG...]]... [--engine-model ENGINE=MODEL]...
+                     [--verifier-only] [--verify-cmd CMD] [--label LABEL]... [--model MODEL]...
+                     [--isolation LEVEL] [--ready-file FILE]
+  wovra task submit --home-dir DIR --prompt TEXT [--session main] [--baseline SHA]
+                    [--need TAG]... [--pinned-runner ID] [--verifier-runner ID]
+                    [--min-isolation LEVEL] [--verify-cmd CMD] [--allowed-path P]...
+                    [--no-history-access] [--engine codex|claude|acp] [--admin-identity FILE]
+  wovra task list --home-dir DIR [--session S] [--admin-identity FILE]
+  wovra task merge --home-dir DIR --repo DIR --task-id ID --target-branch BRANCH
+                   --expected-head SHA [--publish-branch BRANCH] [--admin-identity FILE]
+  wovra backup create --home-dir DIR --out FILE --passphrase-env VAR
+  wovra backup verify --backup FILE --passphrase-env VAR
+  wovra backup restore --backup FILE --target DIR --new-home-id ID --passphrase-env VAR
+  wovra drills run [--iterations N]
+  wovra version
+"
+}
+
+fn flag_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].clone())
+}
+
+fn flag_all(args: &[String], flag: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == flag)
+        .map(|w| w[1].clone())
+        .collect()
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn read_passphrase(args: &[String]) -> Result<String, String> {
+    let var = flag_val(args, "--passphrase-env").ok_or_else(|| {
+        "missing --passphrase-env <ENV_VAR> (passphrases are read from env, never logged)".to_owned()
+    })?;
+    let val = env::var(&var).map_err(|_| format!("environment variable {var} is not set"))?;
+    if val.is_empty() {
+        return Err(format!("environment variable {var} is empty"));
+    }
+    Ok(val)
+}
+
+fn parse_isolation(s: &str) -> IsolationLevel {
+    match s.to_ascii_lowercase().as_str() {
+        "none" => IsolationLevel::None,
+        "workspace_sandbox" | "sandbox" => IsolationLevel::WorkspaceSandbox,
+        "container" => IsolationLevel::Container,
+        "micro_vm" | "microvm" => IsolationLevel::MicroVm,
+        _ => IsolationLevel::Worktree,
+    }
+}
+
+fn load_admin_identity(args: &[String]) -> Result<PairedIdentity, String> {
+    let path = if let Some(explicit) = flag_val(args, "--admin-identity") {
+        PathBuf::from(explicit)
+    } else if let Some(home_dir) = flag_val(args, "--home-dir") {
+        PathBuf::from(home_dir).join("local-admin-identity.json")
+    } else {
+        return Err(
+            "missing --home-dir or --admin-identity to contact the running Home over mTLS 1.3"
+                .to_owned(),
+        );
+    };
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "failed to read live Home admin identity at {} (is `wovra home start` running?): {e}",
+            path.display()
+        )
+    })?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid admin identity JSON: {e}"))
+}
+
+fn read_repo_head(repo: &Path) -> Result<String, String> {
+    let out = git_safe(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Real production isolated executor (P0-1, P0-2, P0-3, P0-4, P1-10, P1-11):
+/// - Dispatches STRICTLY by `payload.engine` (`codex` / `claude` / `acp`), refusing unconfigured engines!
+/// - Runs inside the verified production OS sandbox with async Unix process-group supervision
+///   (`run_sandboxed_command_async`) killing the entire process group on `cancel_rx` or `stop_deadline_rx`!
+/// - Supports BOTH incremental Git bundles (private `GIT_INDEX_FILE`) AND `history_access == false`
+///   `RestrictedSnapshot` handoff!
+/// - Persists pending uploads and resumes via Home's `/upload-status` offset on transient drops!
+struct ProductionGitExecutor {
+    repo_dir: PathBuf,
+    engine_adapters: BTreeMap<String, (String, Vec<String>)>,
+    engine_models: BTreeMap<String, Vec<String>>,
+}
+
+fn render_adapter_args(
+    args_template: &[String],
+    prompt: &str,
+    prompt_file: &Path,
+    engine: &str,
+    required_model: Option<&str>,
+) -> Vec<String> {
+    let mut saw_model_placeholder = false;
+    let mut out: Vec<String> = args_template
+        .iter()
+        .map(|a| {
+            if a.contains("{model}") {
+                saw_model_placeholder = true;
+            }
+            a.replace("{prompt}", prompt)
+                .replace("{prompt_file}", &prompt_file.display().to_string())
+                .replace("{engine}", engine)
+                .replace("{model}", required_model.unwrap_or(""))
+        })
+        .collect();
+    if out.is_empty() {
+        out.push(prompt.to_owned());
+    }
+    // P0-5: Always pass explicit `--model <required_model>` when the task specified a model
+    // and the adapter template did not already expand `{model}`!
+    if let Some(m) = required_model
+        && !m.trim().is_empty()
+        && !saw_model_placeholder
+    {
+        out.push("--model".to_owned());
+        out.push(m.to_owned());
+    }
+    out
+}
+
+impl TaskExecutor for ProductionGitExecutor {
+    fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<RunnerResult<TaskExecutionOutput>> {
+        let repo_dir = self.repo_dir.clone();
+        let engine_adapters = self.engine_adapters.clone();
+        let engine_models = self.engine_models.clone();
+        Box::pin(async move {
+            ctx.isolation.ensure_arbitrary_cli_allowed()?;
+            let payload = ctx.payload.clone();
+            let requested_engine = payload
+                .as_ref()
+                .map(|p| p.engine.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "codex".to_owned());
+            let Some((prog, args_template)) = engine_adapters.get(&requested_engine).cloned() else {
+                return Err(RunnerError::Invalid(format!(
+                    "requested engine '{requested_engine}' is not configured on runner '{}' (configured: {:?})",
+                    ctx.identity.device_id,
+                    engine_adapters.keys().collect::<Vec<_>>()
+                )));
+            };
+            // P0-5: Strictly validate `required_model` against THIS engine's configured model list!
+            let required_model = payload
+                .as_ref()
+                .and_then(|p| p.required_model.clone())
+                .filter(|s| !s.trim().is_empty());
+            if let Some(ref req_model) = required_model {
+                let allowed_for_engine = engine_models
+                    .get(&requested_engine)
+                    .is_some_and(|list| list.iter().any(|m| m == req_model));
+                if !allowed_for_engine {
+                    return Err(RunnerError::Invalid(format!(
+                        "requested model '{req_model}' is not bound to engine '{requested_engine}' on runner '{}'",
+                        ctx.identity.device_id
+                    )));
+                }
+            }
+
+            // P0-1, P0-4 & P0-6: Require frozen full immutable commit OID `baseline_commit` from
+            // payload or Lease.base — NEVER accept symbolic refs (`main`, `HEAD`) or runner HEAD!
+            let baseline = payload
+                .as_ref()
+                .and_then(|p| p.baseline_commit.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!ctx.base_commit.trim().is_empty()).then_some(ctx.base_commit.clone()))
+                .ok_or_else(|| {
+                    RunnerError::Invalid(
+                        "frozen task payload missing baseline_commit; refusing to fall back to mutable runner HEAD".into(),
+                    )
+                })?;
+            if !is_immutable_git_oid(&baseline) {
+                return Err(RunnerError::Invalid(format!(
+                    "frozen baseline_commit '{baseline}' must be a full immutable 40/64-char hex commit OID (symbolic refs forbidden)"
+                )));
+            }
+
+            let history_access = payload.as_ref().map(|p| p.history_access).unwrap_or(true);
+            let allowed_paths = payload
+                .as_ref()
+                .map(|p| p.allowed_paths.clone())
+                .unwrap_or_default();
+            // P0-1: Require frozen `verify_cmd` from Home's immutable task payload — NEVER fall
+            // back to runner-local default verify command!
+            let verify_cmd = payload
+                .as_ref()
+                .and_then(|p| p.verify_cmd.clone())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    RunnerError::Invalid(
+                        "frozen task payload missing verify_cmd; refusing to fall back to runner-local default verify command".into(),
+                    )
+                })?;
+            let prompt = ctx.prompt.clone();
+            let isolation = ctx.isolation.clone();
+            let cancel_rx = ctx.cancel_rx.clone();
+            let stop_deadline_rx = ctx.stop_deadline_rx.clone();
+            let pending_dir = ctx.work_dir.join("pending-uploads").join(
+                ctx.attempt_id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect::<String>(),
+            );
+
+            let check_not_cancelled = || -> RunnerResult<()> {
+                if *cancel_rx.borrow() {
+                    return Err(RunnerError::Cancelled("attempt cancelled".into()));
+                }
+                if let Some(dl) = *stop_deadline_rx.borrow()
+                    && Instant::now() >= dl
+                {
+                    return Err(RunnerError::Cancelled("stop-line expired".into()));
+                }
+                Ok(())
+            };
+            check_not_cancelled()?;
+
+            let exec_log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+
+            if !history_access {
+                // P0-6 & P1-11: Production `history_access == false` RestrictedSnapshot handoff!
+                // Construct initial workspace STRICTLY from frozen `baseline_commit` (NEVER mutable worktree!).
+                if allowed_paths.is_empty() {
+                    return Err(RunnerError::Snapshot(
+                        "history_access=false requires explicit non-empty allowed_paths".into(),
+                    ));
+                }
+                let _ = ctx.chunk_tx.send(format!(
+                    "runner '{}': starting restricted snapshot execution engine='{}' baseline={} task='{}'\n",
+                    ctx.identity.device_id, requested_engine, baseline, ctx.task_id
+                ));
+                let init_snap =
+                    create_restricted_snapshot_from_git_commit(&repo_dir, &baseline, &allowed_paths)?;
+                let tmp = tempfile::tempdir()?;
+                let iso_dir = tmp.path().join("restricted-work");
+                let _ = extract_restricted_snapshot(&init_snap.bytes, &iso_dir)?;
+
+                let prompt_file = iso_dir.join(".wovra-prompt.tmp");
+                fs::write(&prompt_file, &prompt)?;
+                let arg_strs = render_adapter_args(
+                    &args_template,
+                    &prompt,
+                    &prompt_file,
+                    &requested_engine,
+                    required_model.as_deref(),
+                );
+                let arg_refs: Vec<&str> = arg_strs.iter().map(String::as_str).collect();
+                let out = run_sandboxed_command_async(
+                    &iso_dir,
+                    &prog,
+                    &arg_refs,
+                    &isolation,
+                    cancel_rx.clone(),
+                    stop_deadline_rx.clone(),
+                )
+                .await?;
+                let _ = fs::remove_file(&prompt_file);
+                if let Ok(mut buf) = exec_log.lock() {
+                    buf.extend_from_slice(&out.stdout);
+                    buf.extend_from_slice(&out.stderr);
+                }
+                if !out.status.success() {
+                    return Err(RunnerError::Invalid(format!(
+                        "sandboxed executor '{prog}' exited with {:?}",
+                        out.status.code()
+                    )));
+                }
+                check_not_cancelled()?;
+
+                // P0-4: Track genuine task deletions ONLY against paths actually delivered in `init_snap`
+                // so omitted baseline items (e.g., dangling symlinks) are NEVER recorded as deletions!
+                let baseline_delivered: BTreeSet<String> =
+                    init_snap.included_paths.iter().cloned().collect();
+                let out_snap = create_restricted_snapshot_with_baseline(
+                    &iso_dir,
+                    &allowed_paths,
+                    Some(&baseline_delivered),
+                )?;
+                // P0-3: Async process-group supervised self-check!
+                let self_check = verify_restricted_snapshot_in_isolated_dir_async(
+                    &out_snap.bytes,
+                    &verify_cmd,
+                    &allowed_paths,
+                    &isolation,
+                    cancel_rx.clone(),
+                    stop_deadline_rx.clone(),
+                )
+                .await?;
+                check_not_cancelled()?;
+
+                let mut full_log = exec_log.lock().map(|g| g.clone()).unwrap_or_default();
+                full_log.extend_from_slice(b"\n--- self-check ---\n");
+                full_log.extend_from_slice(&self_check.log_bytes);
+
+                let snap_sha = upload_artifact_with_resume_retry(
+                    &ctx.identity,
+                    &ctx.session,
+                    &out_snap.bytes,
+                    &pending_dir,
+                    "snapshot",
+                    &cancel_rx,
+                    &stop_deadline_rx,
+                )
+                .await?;
+                let log_sha = upload_artifact_with_resume_retry(
+                    &ctx.identity,
+                    &ctx.session,
+                    &full_log,
+                    &pending_dir,
+                    "log",
+                    &cancel_rx,
+                    &stop_deadline_rx,
+                )
+                .await?;
+
+                return Ok(TaskExecutionOutput {
+                    manifest: ArtifactManifest {
+                        task_id: ctx.task_id,
+                        attempt_id: ctx.attempt_id,
+                        baseline_commit: baseline,
+                        result_commit_or_patch: out_snap.sha256,
+                        toolchain: format!("{requested_engine}:{prog}"),
+                        test_cmd: verify_cmd,
+                        test_exit_code: self_check.exit_code,
+                        log_object: log_sha,
+                        bundle_or_patch_object: snap_sha,
+                        omitted_items: out_snap.omitted_items,
+                        handoff_kind: HandoffKind::RestrictedSnapshot,
+                    },
+                    cost_units: 1,
+                });
+            }
+
+            let _ = ctx.chunk_tx.send(format!(
+                "runner '{}': starting isolated execution engine='{}' task='{}' baseline={}\n",
+                ctx.identity.device_id, requested_engine, ctx.task_id, baseline
+            ));
+
+            let exec_log_cb = Arc::clone(&exec_log);
+            let prompt_cb = prompt.clone();
+            let iso_cb = isolation.clone();
+            let prog_cb = prog.clone();
+            let args_cb = args_template.clone();
+            let engine_cb = requested_engine.clone();
+            let model_cb = required_model.clone();
+            let cancel_cb = cancel_rx.clone();
+            let deadline_cb = stop_deadline_rx.clone();
+            let allowed_ref = (!allowed_paths.is_empty()).then_some(allowed_paths.as_slice());
+
+            let handoff = create_git_bundle_from_worktree_scoped_async(
+                &repo_dir,
+                &baseline,
+                &ctx.attempt_id,
+                &format!("wovra(m3): {}", ctx.task_id),
+                allowed_ref,
+                move |iso_dir| async move {
+                    let prompt_file = iso_dir.join(".wovra-prompt.tmp");
+                    fs::write(&prompt_file, &prompt_cb)?;
+                    let arg_strs = render_adapter_args(
+                        &args_cb,
+                        &prompt_cb,
+                        &prompt_file,
+                        &engine_cb,
+                        model_cb.as_deref(),
+                    );
+                    let arg_refs: Vec<&str> = arg_strs.iter().map(String::as_str).collect();
+                    let out = run_sandboxed_command_async(
+                        &iso_dir,
+                        &prog_cb,
+                        &arg_refs,
+                        &iso_cb,
+                        cancel_cb,
+                        deadline_cb,
+                    )
+                    .await?;
+                    let _ = fs::remove_file(&prompt_file);
+                    if let Ok(mut buf) = exec_log_cb.lock() {
+                        buf.extend_from_slice(&out.stdout);
+                        buf.extend_from_slice(&out.stderr);
+                    }
+                    if !out.status.success() {
+                        return Err(RunnerError::Invalid(format!(
+                            "sandboxed executor '{prog_cb}' exited with {:?}",
+                            out.status.code()
+                        )));
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+
+            // P0-4: Never proceed to self-check or upload if cancelled/expired!
+            check_not_cancelled()?;
+
+            // P0-3: Async process-group supervised self-check inside the isolated bundle!
+            let self_check = verify_git_bundle_in_isolated_repo_async(
+                &repo_dir,
+                &baseline,
+                &handoff.bundle_bytes,
+                &verify_cmd,
+                &allowed_paths,
+                &isolation,
+                cancel_rx.clone(),
+                stop_deadline_rx.clone(),
+            )
+            .await?;
+            check_not_cancelled()?;
+
+            let mut full_log = exec_log
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            full_log.extend_from_slice(b"\n--- self-check ---\n");
+            full_log.extend_from_slice(&self_check.log_bytes);
+
+            let bundle_sha = upload_artifact_with_resume_retry(
+                &ctx.identity,
+                &ctx.session,
+                &handoff.bundle_bytes,
+                &pending_dir,
+                "bundle",
+                &cancel_rx,
+                &stop_deadline_rx,
+            )
+            .await?;
+            let log_sha = upload_artifact_with_resume_retry(
+                &ctx.identity,
+                &ctx.session,
+                &full_log,
+                &pending_dir,
+                "log",
+                &cancel_rx,
+                &stop_deadline_rx,
+            )
+            .await?;
+
+            let _ = ctx.chunk_tx.send(format!(
+                "runner '{}': uploaded bundle={} commit={} self_check_exit={}\n",
+                ctx.identity.device_id, bundle_sha, handoff.result_commit, self_check.exit_code
+            ));
+
+            Ok(TaskExecutionOutput {
+                manifest: ArtifactManifest {
+                    task_id: ctx.task_id,
+                    attempt_id: ctx.attempt_id,
+                    baseline_commit: baseline,
+                    result_commit_or_patch: handoff.result_commit,
+                    toolchain: format!("{requested_engine}:{prog}"),
+                    test_cmd: verify_cmd,
+                    test_exit_code: self_check.exit_code,
+                    log_object: log_sha,
+                    bundle_or_patch_object: bundle_sha,
+                    omitted_items: vec![],
+                    handoff_kind: HandoffKind::GitBundle,
+                },
+                cost_units: 1,
+            })
+        })
+    }
+}
+
+struct CliGitVerifier {
+    baseline_repo: Option<PathBuf>,
+    log_upload_timeout: Duration,
+    verify_exec_timeout: Duration,
+}
+
+impl TaskVerifier for CliGitVerifier {
+    fn verify(&self, ctx: TaskVerificationContext) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
+        let baseline_repo = self.baseline_repo.clone();
+        let log_upload_timeout = self.log_upload_timeout;
+        let verify_exec_timeout = self.verify_exec_timeout;
+        Box::pin(async move {
+            // P0-5: Strictly validate executor's manifest against Home's frozen task constraints!
+            if ctx.manifest.task_id != ctx.task_id || ctx.manifest.attempt_id != ctx.attempt_id {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: "manifest task_id/attempt_id mismatch against frozen VerifyLease"
+                        .into(),
+                });
+            }
+            if !is_immutable_git_oid(&ctx.manifest.baseline_commit) {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: format!(
+                        "manifest baseline_commit '{}' is not a full immutable 40/64-char hex commit OID (symbolic refs forbidden)",
+                        ctx.manifest.baseline_commit
+                    ),
+                });
+            }
+            if let Some(ref exp_base) = ctx.expected_baseline_commit
+                && !exp_base.is_empty()
+                && (!is_immutable_git_oid(exp_base)
+                    || !ctx.manifest.baseline_commit.eq_ignore_ascii_case(exp_base))
+            {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: format!(
+                        "manifest baseline_commit '{}' does not match frozen immutable task baseline '{}'",
+                        ctx.manifest.baseline_commit, exp_base
+                    ),
+                });
+            }
+            if let Some(ref exp_cmd) = ctx.expected_verify_cmd
+                && !exp_cmd.is_empty()
+                && ctx.manifest.test_cmd != *exp_cmd
+            {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: format!(
+                        "manifest test_cmd '{}' does not match frozen task verify_cmd '{}'",
+                        ctx.manifest.test_cmd, exp_cmd
+                    ),
+                });
+            }
+            let expected_kind = if ctx.expected_history_access {
+                HandoffKind::GitBundle
+            } else {
+                HandoffKind::RestrictedSnapshot
+            };
+            if ctx.manifest.handoff_kind != expected_kind {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: format!(
+                        "manifest handoff_kind {:?} does not match frozen history_access={}",
+                        ctx.manifest.handoff_kind, ctx.expected_history_access
+                    ),
+                });
+            }
+
+            // P1-8: Retry transient download & log-upload errors; if still failing, return `Err(RunnerError::Net)`
+            // so RunnerAgent emits `VerifyRelease` instead of marking the task `Failed` (`passed = false`)!
+            let staging = ctx.work_dir.join("verify-staging");
+            let artifact_bytes = download_artifact_with_retry(
+                &ctx.identity,
+                &ctx.session,
+                &ctx.manifest.bundle_or_patch_object,
+                &staging,
+                3,
+            )
+            .await?;
+
+            let pending_dir = ctx.work_dir.join("verify-pending-uploads");
+            // P1-3: Wire Home's `VerifyCancel` signal (`ctx.cancel_rx`) directly into the
+            // sandboxed verification process group & upload supervision!
+            let cancel_rx = ctx.cancel_rx.clone();
+            let (_exec_dl_tx, exec_dl_rx) = tokio::sync::watch::channel(Some(
+                Instant::now() + verify_exec_timeout,
+            ));
+
+            if ctx.manifest.handoff_kind == HandoffKind::RestrictedSnapshot {
+                // P0-6 & P1-5: Async process-group supervised verification with bounded
+                // `verify_exec_timeout` (`SIGKILL` process group on timeout!), followed by an
+                // independent `log_upload_timeout` window starting STRICTLY AFTER test exit!
+                let run_res = verify_restricted_snapshot_in_isolated_dir_async(
+                    &artifact_bytes,
+                    &ctx.manifest.test_cmd,
+                    &ctx.expected_allowed_paths,
+                    &ctx.isolation,
+                    cancel_rx.clone(),
+                    exec_dl_rx,
+                )
+                .await;
+                let (passed, exit_code, result_commit, log_bytes, summary) = match run_res {
+                    Ok(res) => {
+                        let digest_ok = res.result_commit == ctx.manifest.result_commit_or_patch;
+                        (
+                            res.passed && digest_ok,
+                            if digest_ok { res.exit_code } else { 1 },
+                            res.result_commit.clone(),
+                            res.log_bytes,
+                            format!(
+                                "sandboxed independent restricted-snapshot verification exit_code={} digest={} digest_ok={digest_ok}",
+                                res.exit_code, res.result_commit
+                            ),
+                        )
+                    }
+                    Err(RunnerError::Cancelled(why)) => {
+                        if *cancel_rx.borrow() {
+                            return Err(RunnerError::Cancelled(format!(
+                                "verification cancelled by Home VerifyCancel: {why}"
+                            )));
+                        }
+                        let msg = format!(
+                            "verification command timed out after {}ms (process group killed): {why}",
+                            verify_exec_timeout.as_millis()
+                        );
+                        (
+                            false,
+                            124,
+                            ctx.manifest.result_commit_or_patch.clone(),
+                            format!("{msg}\n").into_bytes(),
+                            msg,
+                        )
+                    }
+                    Err(e) => return Err(e),
+                };
+                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
+                    Instant::now() + log_upload_timeout,
+                ));
+                let log_sha = upload_artifact_with_resume_retry(
+                    &ctx.identity,
+                    &ctx.session,
+                    &log_bytes,
+                    &pending_dir,
+                    "verify-log",
+                    &cancel_rx,
+                    &dl_rx,
+                )
+                .await?;
+                return Ok(TaskVerificationOutput {
+                    passed,
+                    exit_code,
+                    log_object: Some(log_sha),
+                    result_commit_or_patch: result_commit,
+                    summary,
+                });
+            }
+
+            let Some(repo) = baseline_repo else {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: "runner started without --repo baseline for git bundle verification"
+                        .into(),
+                });
+            };
+            // P0-6 & P1-5: Async process-group supervised verification with bounded
+            // `verify_exec_timeout` (`SIGKILL` process group on timeout!) + post-test upload window!
+            let run_res = verify_git_bundle_in_isolated_repo_async(
+                &repo,
+                &ctx.manifest.baseline_commit,
+                &artifact_bytes,
+                &ctx.manifest.test_cmd,
+                &ctx.expected_allowed_paths,
+                &ctx.isolation,
+                cancel_rx.clone(),
+                exec_dl_rx,
+            )
+            .await;
+            let (passed, exit_code, result_commit, log_bytes, summary) = match run_res {
+                Ok(res) => {
+                    let commit_ok = res.result_commit == ctx.manifest.result_commit_or_patch;
+                    (
+                        res.passed && commit_ok,
+                        if commit_ok { res.exit_code } else { 1 },
+                        res.result_commit.clone(),
+                        res.log_bytes,
+                        format!(
+                            "sandboxed independent verification exit_code={} commit={} commit_ok={commit_ok}",
+                            res.exit_code, res.result_commit
+                        ),
+                    )
+                }
+                Err(RunnerError::Cancelled(why)) => {
+                    if *cancel_rx.borrow() {
+                        return Err(RunnerError::Cancelled(format!(
+                            "verification cancelled by Home VerifyCancel: {why}"
+                        )));
+                    }
+                    let msg = format!(
+                        "verification command timed out after {}ms (process group killed): {why}",
+                        verify_exec_timeout.as_millis()
+                    );
+                    (
+                        false,
+                        124,
+                        ctx.manifest.result_commit_or_patch.clone(),
+                        format!("{msg}\n").into_bytes(),
+                        msg,
+                    )
+                }
+                Err(e) => return Err(e),
+            };
+            let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
+                Instant::now() + log_upload_timeout,
+            ));
+            let log_sha = upload_artifact_with_resume_retry(
+                &ctx.identity,
+                &ctx.session,
+                &log_bytes,
+                &pending_dir,
+                "verify-log",
+                &cancel_rx,
+                &dl_rx,
+            )
+            .await?;
+            Ok(TaskVerificationOutput {
+                passed,
+                exit_code,
+                log_object: Some(log_sha),
+                result_commit_or_patch: result_commit,
+                summary,
+            })
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || has_flag(&args, "--help") || has_flag(&args, "-h") {
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+
+    let res = match (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
+        (Some("version"), _) | (Some("--version"), _) => {
+            println!(
+                "{}",
+                json!({ "name": "wovra", "version": env!("CARGO_PKG_VERSION") })
+            );
+            Ok(())
+        }
+        (Some("home"), Some("start")) => cmd_home_start(&args[2..]).await,
+        (Some("home"), Some("status")) => cmd_home_status(&args[2..]).await,
+        (Some("home"), Some("confirm-isolation")) => cmd_home_confirm_isolation(&args[2..]).await,
+        (Some("pair"), Some("invite")) => cmd_pair_invite(&args[2..]).await,
+        (Some("pair"), Some("pending")) => cmd_pair_pending(&args[2..]).await,
+        (Some("pair"), Some("approve")) => cmd_pair_approve(&args[2..]).await,
+        (Some("runner"), Some("pair")) => cmd_runner_pair(&args[2..]).await,
+        (Some("runner"), Some("start")) => cmd_runner_start(&args[2..]).await,
+        (Some("task"), Some("submit")) => cmd_task_submit(&args[2..]).await,
+        (Some("task"), Some("list")) => cmd_task_list(&args[2..]).await,
+        (Some("task"), Some("merge")) => cmd_task_merge(&args[2..]).await,
+        (Some("backup"), Some("create")) => cmd_backup_create(&args[2..]),
+        (Some("backup"), Some("verify")) => cmd_backup_verify(&args[2..]),
+        (Some("backup"), Some("restore")) => cmd_backup_restore(&args[2..]),
+        (Some("drills"), Some("run")) => cmd_drills_run(&args[2..]),
+        _ => {
+            eprintln!("unknown command: {:?}\n\n{}", args, usage());
+            return ExitCode::from(2);
+        }
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("{}", json!({ "ok": false, "error": msg }));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_home_start(args: &[String]) -> Result<(), String> {
+    let home_dir =
+        PathBuf::from(flag_val(args, "--home-dir").unwrap_or_else(|| ".wovra-home".into()));
+    let workspace = flag_val(args, "--workspace").unwrap_or_else(|| "w1".into());
+    let bind = flag_val(args, "--bind").unwrap_or_else(|| "127.0.0.1".into());
+    let advertise = flag_val(args, "--advertise");
+    let vps_mode = has_flag(args, "--vps-mode") || has_flag(args, "--no-execute");
+
+    let mut cfg = if vps_mode {
+        HomeServerConfig::vps_home(
+            &home_dir,
+            &workspace,
+            &bind,
+            advertise.clone().unwrap_or_else(|| bind.clone()),
+        )
+    } else {
+        let mut c = HomeServerConfig::local(&home_dir, &workspace);
+        c.bind_host = bind;
+        c.advertise_host = advertise;
+        c
+    };
+    if let Some(p) = flag_val(args, "--pairing-port").and_then(|s| s.parse::<u16>().ok()) {
+        cfg.pairing_port = p;
+    }
+    if let Some(p) = flag_val(args, "--sync-port").and_then(|s| s.parse::<u16>().ok()) {
+        cfg.sync_port = p;
+    }
+    cfg.persist_ports = has_flag(args, "--persist-ports");
+    // P0-1: Load trusted project defaults from `--repo` (including `.wovra/verify.json`) and
+    // enforce frozen `baseline_commit` + `verify_cmd` on production Home!
+    if let Some(repo) = flag_val(args, "--repo") {
+        cfg.project_defaults = ProjectTaskDefaults::from_workspace_dir(PathBuf::from(repo));
+    } else {
+        cfg.project_defaults.enforce_frozen_baseline_and_verify = true;
+    }
+    if let Some(cmd) = flag_val(args, "--verify-cmd") {
+        cfg.project_defaults.default_verify_cmd = Some(cmd);
+    }
+    if let Some(eng) = flag_val(args, "--default-engine") {
+        cfg.project_defaults.cli_engine_override = Some(eng.clone());
+        cfg.project_defaults.default_engine = eng;
+    }
+    if let Some(iso) = flag_val(args, "--default-isolation") {
+        let parsed = parse_isolation(&iso);
+        cfg.project_defaults.cli_isolation_override = Some(parsed);
+        cfg.project_defaults.default_min_isolation = parsed;
+    }
+
+    let srv = HomeServer::start(cfg).await.map_err(|e| e.to_string())?;
+    let status = srv.runtime().status(true).map_err(|e| e.to_string())?;
+    let status_json = serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?;
+    if let Some(ready_file) = flag_val(args, "--ready-file") {
+        let tmp = format!("{ready_file}.tmp");
+        fs::write(&tmp, &status_json).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &ready_file).map_err(|e| e.to_string())?;
+    }
+    println!("{status_json}");
+    let _ = std::io::stdout().flush();
+
+    tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+    srv.stop().await;
+    Ok(())
+}
+
+async fn cmd_home_status(args: &[String]) -> Result<(), String> {
+    // P0-2: Contact the already-running Home over mTLS 1.3 when available!
+    if let Ok(admin_id) = load_admin_identity(args)
+        && let Ok(st) = admin_home_status(&admin_id).await
+    {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let home_dir = PathBuf::from(
+        flag_val(args, "--home-dir").ok_or_else(|| "missing --home-dir".to_owned())?,
+    );
+    let db = HomeDb::open(&home_dir, Durability::Full).map_err(|e| e.to_string())?;
+    let ws = db.state().ws();
+    let origin = db.get_restore_origin().ok().flatten();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "running": false,
+            "workspace": ws.id,
+            "home_id": ws.home_id,
+            "home_epoch": ws.epoch,
+            "home_mode": format!("{:?}", ws.mode),
+            "old_home_id": origin.as_ref().map(|o| o.old_home_id.clone()),
+            "old_home_epoch": origin.as_ref().map(|o| o.old_home_epoch),
+            "policy_generation": ws.policy_generation,
+            "devices": db.state().devices.len(),
+            "tasks": db.state().tasks.len(),
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_home_confirm_isolation(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let old_home_id =
+        flag_val(args, "--old-home-id").ok_or_else(|| "missing --old-home-id".to_owned())?;
+    let old_home_epoch: u64 = flag_val(args, "--old-home-epoch")
+        .ok_or_else(|| "missing --old-home-epoch".to_owned())?
+        .parse()
+        .map_err(|_| "invalid --old-home-epoch".to_owned())?;
+
+    // P0-2 & P0-7: Precheck origin & recursive object closure on the restored Home BEFORE sealing
+    // the old Home, so a mistyped origin or missing backup object NEVER prematurely seals old Home!
+    let proof = if let Some(old_id_path) = flag_val(args, "--old-home-admin-identity") {
+        admin_precheck_isolation(&admin_id, &old_home_id, old_home_epoch)
+            .await
+            .map_err(|e| format!("precheck on restored Home failed (old Home NOT sealed): {e}"))?;
+        let old_raw = fs::read_to_string(&old_id_path).map_err(|e| e.to_string())?;
+        let old_admin: PairedIdentity =
+            serde_json::from_str(&old_raw).map_err(|e| e.to_string())?;
+        let decl = fetch_signed_home_declaration(&admin_id)
+            .await
+            .map_err(|e| format!("failed to fetch signed declaration from new Home: {e}"))?;
+        let (sealed_mode, receipt_opt) = observe_signed_home_over_mtls(&old_admin, &decl)
+            .await
+            .map_err(|e| format!("failed to seal old Home over mTLS: {e}"))?;
+        if sealed_mode != "sealed" {
+            return Err(format!(
+                "old Home did not transition to sealed: {sealed_mode}"
+            ));
+        }
+        let receipt = receipt_opt.ok_or_else(|| {
+            "old Home transitioned to sealed without returning a SignedSealedReceipt".to_owned()
+        })?;
+        Some(IsolationProof::SealedReceipt { receipt })
+    } else {
+        flag_val(args, "--external-attestation").map(|operator_reason| {
+            IsolationProof::ExternalAttestation { operator_reason }
+        })
+    };
+
+    // P0-2 & P0-7: Confirm isolation on the ALREADY RUNNING restored Home over mTLS 1.3!
+    let mode = admin_confirm_isolation(&admin_id, &old_home_id, old_home_epoch, proof.as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "confirmed": mode == "active",
+            "home_mode": mode,
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_pair_invite(args: &[String]) -> Result<(), String> {
+    // P0-2: Talk directly to the RUNNING Home over mTLS 1.3 (never open home.db!).
+    let admin_id = load_admin_identity(args)?;
+    let ttl = flag_val(args, "--ttl").and_then(|s| s.parse::<u64>().ok());
+    let inv = admin_create_invite(&admin_id, ttl)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_pair_pending(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let pending = admin_list_pending_pairings(&admin_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({ "pending_pairings": pending }))
+            .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_pair_approve(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let pairing_id =
+        flag_val(args, "--pairing-id").ok_or_else(|| "missing --pairing-id".to_owned())?;
+    let short_code =
+        flag_val(args, "--short-code").ok_or_else(|| "missing --short-code".to_owned())?;
+    let device_id = flag_val(args, "--device-id");
+    let roles = flag_all(args, "--role");
+    if roles.is_empty() {
+        return Err("at least one --role <Read|Submit|Execute|Approve|Manage> is required".into());
+    }
+    let session_access = if has_flag(args, "--all-sessions") {
+        SessionAccessSpec::All
+    } else {
+        SessionAccessSpec::Only {
+            sessions: flag_all(args, "--session"),
+        }
+    };
+    let dev = admin_approve_pairing(
+        &admin_id,
+        &pairing_id,
+        &short_code,
+        device_id.as_deref(),
+        &roles,
+        session_access,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&dev).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
+    let qr = flag_val(args, "--qr").ok_or_else(|| "missing --qr <payload-json>".to_owned())?;
+    let name = flag_val(args, "--name").unwrap_or_else(|| "wovra-runner".into());
+    let out_path = PathBuf::from(
+        flag_val(args, "--out").ok_or_else(|| "missing --out <identity.json>".to_owned())?,
+    );
+    let timeout_secs: u64 = flag_val(args, "--timeout-secs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
+
+    let sess = pair_begin(&qr, &name).await.map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        json!({
+            "status": "pending_approval",
+            "pairing_id": sess.pairing_id,
+            "short_code": sess.short_code,
+            "workspace": sess.workspace,
+        })
+    );
+    let _ = std::io::stdout().flush();
+
+    let identity = pair_finish_with_timeout(&sess, Duration::from_secs(timeout_secs))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = out_path.with_extension("json.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&identity).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, &out_path).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        json!({
+            "status": "paired",
+            "device_id": identity.device_id,
+            "workspace": identity.workspace,
+            "identity_path": out_path.display().to_string(),
+        })
+    );
+    Ok(())
+}
+
+async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
+    let id_path = PathBuf::from(
+        flag_val(args, "--identity").ok_or_else(|| "missing --identity <json>".to_owned())?,
+    );
+    let db_path = PathBuf::from(
+        flag_val(args, "--db").ok_or_else(|| "missing --db <sqlite-path>".to_owned())?,
+    );
+    let work_dir = PathBuf::from(
+        flag_val(args, "--work-dir").ok_or_else(|| "missing --work-dir <dir>".to_owned())?,
+    );
+    let repo_dir = PathBuf::from(
+        flag_val(args, "--repo").ok_or_else(|| "missing --repo <git-repo-dir>".to_owned())?,
+    );
+    let exec_program = flag_val(args, "--exec-program");
+    let exec_args = flag_all(args, "--exec-arg");
+    let default_engine = flag_val(args, "--engine").unwrap_or_else(|| "codex".into());
+    let verifier_only = has_flag(args, "--verifier-only");
+    let mut engine_adapters: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    if !verifier_only {
+        if let Some(prog) = exec_program {
+            engine_adapters.insert(default_engine.to_ascii_lowercase(), (prog, exec_args));
+        }
+        // P0-2: Explicit per-engine adapter mapping (`--engine-exec claude=/bin/sh|apply_claude.sh`).
+        for spec in flag_all(args, "--engine-exec") {
+            let (eng, cmd_spec) = spec.split_once('=').ok_or_else(|| {
+                format!("invalid --engine-exec {spec:?}; expected ENGINE=PROGRAM[|ARG...]")
+            })?;
+            let mut parts = cmd_spec.split('|');
+            let prog = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("missing program in --engine-exec {spec:?}"))?
+                .to_owned();
+            let eargs: Vec<String> = parts.map(str::to_owned).collect();
+            engine_adapters.insert(eng.trim().to_ascii_lowercase(), (prog, eargs));
+        }
+    }
+    let can_execute = !verifier_only && !engine_adapters.is_empty();
+    let supported_engines: Vec<String> = engine_adapters.keys().cloned().collect();
+    let labels = flag_all(args, "--label");
+    let models = flag_all(args, "--model");
+    // P0-5: Per-engine model bindings (`--engine-model codex=gpt-5.4`).
+    let mut engine_models: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for spec in flag_all(args, "--engine-model") {
+        let (eng, model) = spec.split_once('=').ok_or_else(|| {
+            format!("invalid --engine-model {spec:?}; expected ENGINE=MODEL")
+        })?;
+        let eng_norm = eng.trim().to_ascii_lowercase();
+        let m = model.trim().to_owned();
+        if !eng_norm.is_empty() && !m.is_empty() {
+            engine_models.entry(eng_norm).or_default().push(m);
+        }
+    }
+    if engine_models.is_empty() && !models.is_empty() {
+        for eng in &supported_engines {
+            engine_models.insert(eng.clone(), models.clone());
+        }
+    }
+    let requested_iso = flag_val(args, "--isolation")
+        .map(|s| parse_isolation(&s))
+        .unwrap_or(IsolationLevel::WorkspaceSandbox);
+
+    let id_raw = fs::read_to_string(&id_path).map_err(|e| e.to_string())?;
+    let identity: PairedIdentity = serde_json::from_str(&id_raw).map_err(|e| e.to_string())?;
+    // P0-3: Honest host isolation probe — never inflates beyond real probed host capability!
+    let isolation = probe_platform_isolation(requested_iso, None);
+    let baseline_commit = read_repo_head(&repo_dir).ok();
+
+    let caps = RunnerCapabilities {
+        os: isolation.os.clone(),
+        arch: isolation.arch.clone(),
+        toolchains: vec!["git".into()],
+        repo_baselines: baseline_commit.into_iter().collect(),
+        models,
+        isolation_level: isolation.isolation_level,
+        free_slots: if can_execute { 2 } else { 0 },
+        on_ac_power: true,
+        labels,
+        residency: None,
+        cost_tier: 1,
+        verified_platform: isolation.verified_platform,
+        arbitrary_cli_allowed: isolation.arbitrary_cli_allowed,
+        healthy: true,
+        can_execute,
+        can_verify: true,
+        supported_engines,
+        engine_models: engine_models.clone(),
+    };
+
+    let device_id = identity.device_id.clone();
+    let log_upload_timeout = env::var("WOVRA_VERIFY_LOG_UPLOAD_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(15));
+    let verify_exec_timeout = env::var("WOVRA_VERIFY_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(300));
+    let mut cfg = RunnerConfig::new(
+        device_id.clone(),
+        identity,
+        db_path,
+        work_dir,
+        caps,
+        isolation.clone(),
+        Arc::new(ProductionGitExecutor {
+            repo_dir: repo_dir.clone(),
+            engine_adapters,
+            engine_models,
+        }),
+        Arc::new(CliGitVerifier {
+            baseline_repo: Some(repo_dir),
+            log_upload_timeout,
+            verify_exec_timeout,
+        }),
+    );
+    cfg.heartbeat_interval = Duration::from_secs(10);
+
+    let handle = RunnerAgent::start(cfg)
+        .await
+        .map_err(|e: RunnerError| e.to_string())?;
+    let ready_json = serde_json::to_string_pretty(&json!({
+        "running": true,
+        "device_id": device_id,
+        "isolation_level": isolation.isolation_level.as_str(),
+        "verified_platform": isolation.verified_platform,
+        "arbitrary_cli_allowed": isolation.arbitrary_cli_allowed,
+    }))
+    .map_err(|e| e.to_string())?;
+    if let Some(ready_file) = flag_val(args, "--ready-file") {
+        let tmp = format!("{ready_file}.tmp");
+        fs::write(&tmp, &ready_json).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &ready_file).map_err(|e| e.to_string())?;
+    }
+    println!("{ready_json}");
+    let _ = std::io::stdout().flush();
+
+    tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+    handle.stop().await;
+    Ok(())
+}
+
+async fn cmd_task_submit(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let prompt = flag_val(args, "--prompt").ok_or_else(|| "missing --prompt".to_owned())?;
+    let session = flag_val(args, "--session").unwrap_or_else(|| "main".into());
+    let needs = flag_all(args, "--need");
+    let pinned_runner = flag_val(args, "--pinned-runner");
+    let verifier_runner = flag_val(args, "--verifier-runner");
+    let engine = flag_val(args, "--engine").unwrap_or_else(|| "codex".into());
+    let required_model = flag_val(args, "--model");
+    let min_isolation_level = flag_val(args, "--min-isolation").map(|s| parse_isolation(&s));
+    let repo_baseline = flag_val(args, "--baseline");
+    let allowed_paths = flag_all(args, "--allowed-path");
+    let verify_cmd = flag_val(args, "--verify-cmd");
+    let spec = M3TaskSubmitSpec {
+        task_id: flag_val(args, "--task-id"),
+        session,
+        prompt,
+        needs,
+        pinned_runner,
+        verifier_runner,
+        engine,
+        required_model,
+        residency: flag_val(args, "--residency"),
+        min_isolation_level,
+        repo_baseline,
+        allowed_paths,
+        verify_cmd,
+        budget_units: 1,
+        retry_safe: false,
+        history_access: !has_flag(args, "--no-history-access"),
+    };
+    let res = admin_submit_m3_task(&admin_id, &spec)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_task_list(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let session = flag_val(args, "--session");
+    let tasks = admin_list_m3_tasks(&admin_id, session.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({ "tasks": tasks })).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let repo = PathBuf::from(flag_val(args, "--repo").ok_or_else(|| "missing --repo".to_owned())?);
+    let task_id = flag_val(args, "--task-id").ok_or_else(|| "missing --task-id".to_owned())?;
+    let target_branch = flag_val(args, "--target-branch").unwrap_or_else(|| "main".into());
+    let expected_head =
+        flag_val(args, "--expected-head").ok_or_else(|| "missing --expected-head".to_owned())?;
+    if !is_immutable_git_oid(&expected_head) {
+        return Err(format!(
+            "--expected-head '{expected_head}' must be a full immutable 40/64-char hex commit OID"
+        ));
+    }
+    let publish_branch =
+        flag_val(args, "--publish-branch").unwrap_or_else(|| format!("wovra/m3-{task_id}"));
+
+    let tasks = admin_list_m3_tasks(&admin_id, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let task = tasks
+        .into_iter()
+        .find(|t| t.task_id == task_id)
+        .ok_or_else(|| format!("task {task_id} not found on Home"))?;
+    if task.state != "succeeded" || task.verification_status != "verified" {
+        return Err(format!(
+            "task {task_id} is not independently verified (state={}, verification_status={})",
+            task.state, task.verification_status
+        ));
+    }
+    let manifest = task
+        .artifact_manifest
+        .ok_or_else(|| format!("task {task_id} has no artifact_manifest"))?;
+    let bundle_sha = manifest
+        .get("bundle_or_patch_object")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "artifact_manifest missing bundle_or_patch_object".to_owned())?;
+    let candidate_sha = manifest
+        .get("result_commit_or_patch")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "artifact_manifest missing result_commit_or_patch".to_owned())?;
+    let handoff_kind = manifest
+        .get("handoff_kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("git_bundle");
+    let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let artifact_bytes =
+        download_artifact_bytes(&admin_id, &task.session, bundle_sha, staging.path())
+            .await
+            .map_err(|e| e.to_string())?;
+    let commit = if handoff_kind == "restricted_snapshot" {
+        let pl = admin_get_task_payload(&admin_id, &task_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!("missing frozen task payload for restricted_snapshot task {task_id}")
+            })?;
+        let frozen_baseline = pl
+            .baseline_commit
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                format!("frozen task payload missing baseline_commit for task {task_id}")
+            })?;
+        let manifest_baseline = manifest
+            .get("baseline_commit")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "artifact_manifest missing baseline_commit".to_owned())?;
+        safe_cas_publish_restricted_snapshot(
+            &repo,
+            &target_branch,
+            &publish_branch,
+            &expected_head,
+            &frozen_baseline,
+            manifest_baseline,
+            candidate_sha,
+            &pl.allowed_paths,
+            &format!("wovra(m3-restricted): {task_id}"),
+            &artifact_bytes,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        safe_cas_publish_bundle(
+            &repo,
+            &target_branch,
+            &publish_branch,
+            &expected_head,
+            candidate_sha,
+            &artifact_bytes,
+        )
+        .map_err(|e| e.to_string())?
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "merged": true,
+            "task_id": task_id,
+            "publish_ref": format!("refs/heads/{publish_branch}"),
+            "commit": commit,
+            "bundle_sha256": bundle_sha,
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_backup_create(args: &[String]) -> Result<(), String> {
+    let home_dir = PathBuf::from(
+        flag_val(args, "--home-dir").ok_or_else(|| "missing --home-dir".to_owned())?,
+    );
+    let out_path =
+        PathBuf::from(flag_val(args, "--out").ok_or_else(|| "missing --out".to_owned())?);
+    let passphrase = read_passphrase(args)?;
+    let db = HomeDb::open(&home_dir, Durability::Full).map_err(|e| e.to_string())?;
+    let summary = create_encrypted_backup(&db, &out_path, &passphrase).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_backup_verify(args: &[String]) -> Result<(), String> {
+    let backup =
+        PathBuf::from(flag_val(args, "--backup").ok_or_else(|| "missing --backup".to_owned())?);
+    let passphrase = read_passphrase(args)?;
+    let summary = verify_encrypted_backup(&backup, &passphrase).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_backup_restore(args: &[String]) -> Result<(), String> {
+    let backup =
+        PathBuf::from(flag_val(args, "--backup").ok_or_else(|| "missing --backup".to_owned())?);
+    let target =
+        PathBuf::from(flag_val(args, "--target").ok_or_else(|| "missing --target".to_owned())?);
+    let new_home_id =
+        flag_val(args, "--new-home-id").ok_or_else(|| "missing --new-home-id".to_owned())?;
+    let passphrase = read_passphrase(args)?;
+    let wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let now = wovra_core::Now {
+        mono_ms: 0,
+        wall_ms,
+    };
+    let (_db, _dec, summary) =
+        restore_encrypted_backup(&backup, &passphrase, &target, &new_home_id, now)
+            .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_drills_run(args: &[String]) -> Result<(), String> {
+    let iterations: usize = flag_val(args, "--iterations")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let report = run_all_drills(iterations);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    if report.ok {
+        Ok(())
+    } else {
+        Err("one or more fault drills failed".into())
+    }
+}

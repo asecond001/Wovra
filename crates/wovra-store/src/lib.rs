@@ -3,6 +3,7 @@
 //! Each database has one writer. Changes from one decision commit in one
 //! transaction, and nothing is acknowledged before that commit returns.
 
+mod backup;
 mod home;
 mod objects;
 mod queue;
@@ -10,7 +11,16 @@ mod replica;
 mod runner;
 mod serve;
 
-pub use home::{ApprovalMeta, HomeDb, PairingInviteRecord};
+pub use backup::{
+    BackupCreateSummary, BackupVerifySummary, RecursiveClosureCheck, RestoreFaultForTest,
+    collect_recursive_object_closure, create_encrypted_backup, restore_encrypted_backup,
+    restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
+};
+pub use home::{
+    ApprovalMeta, CommitVerificationOutcome, CommitVerificationParams, HomeDb,
+    IsolationProofRecord, M3TaskMeta, ObjectKind, PairingInviteRecord, RestoreOrigin,
+    SealSuccessorOutcome, VerificationAssignment, VerifyRenewOutcome,
+};
 pub use objects::ObjectStore;
 pub use queue::WriteQueue;
 pub use replica::{

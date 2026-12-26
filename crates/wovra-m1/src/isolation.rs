@@ -1,4 +1,5 @@
-//! Isolated runner for node verification and combo-test commands.
+//! Isolated runner for node verification and combo-test commands, and the sandbox of agents
+//! that do not bring one of their own.
 //!
 //! These commands execute repository code, so they run under a deny-by-default macOS seatbelt
 //! profile: only the attempt's work and scratch directories are writable, only system
@@ -44,8 +45,8 @@ const PROFILE: &str = r#"(version 1)
   (subpath (param "DEV")))
 (allow file-write-data (literal "/dev/null") (literal "/dev/zero"))
 (allow file-read* file-write* (subpath (param "WORK")) (subpath (param "SCRATCH")))
-(deny file-read* file-write* (subpath (param "DENIED")))
 "#;
+const DENIED_RULE: &str = "(deny file-read* file-write* (subpath (param \"DENIED\")))\n";
 
 /// Read-only profile for Git queries in the user's workspace: the repository, the system
 /// toolchain and nothing else. Nothing can be written and nothing outside can be reached,
@@ -67,6 +68,16 @@ const GIT_PROFILE: &str = r#"(version 1)
   (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")
   (subpath (param "DEV")) (subpath (param "ROOT")) (subpath (param "GITDIR")) (subpath (param "COMMON")))
 (allow file-write-data (literal "/dev/null"))
+"#;
+
+/// Outbound TCP, name lookup and public certificates. Services on this machine stay out of
+/// reach, apart from the ports added afterwards; so does every socket file but the resolver's.
+const NETWORK_RULES: &str = r#"(allow system-socket)
+(allow file-read*
+  (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf") (literal "/private/var/run/resolv.conf")
+  (subpath "/private/etc/ssl"))
+(allow network-outbound (remote tcp) (literal "/private/var/run/mDNSResponder"))
+(deny network-outbound (remote ip "localhost:*"))
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +127,82 @@ pub(crate) fn git_query(root: &Path, git_dir: &Path, common: &Path) -> Result<Co
     Ok(cmd)
 }
 
+/// The sandbox of one agent process: the profile of the check commands plus the agent's own
+/// program and, if it has to reach its model, the network. The user's home, other attempts and
+/// local services stay invisible. Which files in `work` may change is decided afterwards, when
+/// the whole tree is compared with the baseline.
+pub(crate) struct AgentBox<'a> {
+    pub work: &'a Path,
+    /// Holds the agent's `home` and `tmp`, both created here.
+    pub private: &'a Path,
+    pub program: &'a Path,
+    /// Further directories the program is loaded from.
+    pub runtime: &'a [PathBuf],
+    pub network: bool,
+    /// Ports on this machine the agent may use, for a local proxy or gateway.
+    pub local_ports: &'a [u16],
+}
+
+impl AgentBox<'_> {
+    /// The command line, with an environment that holds nothing of ours.
+    pub fn command<S: AsRef<std::ffi::OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Result<Command> {
+        require()?;
+        let (work, private) = (fs::canonicalize(self.work)?, fs::canonicalize(self.private)?);
+        // Links are resolved here, because the profile compares real paths.
+        let program = fs::canonicalize(self.program)?;
+        let (home, tmp) = (private.join("home"), private.join("tmp"));
+        for dir in [&home, &tmp] {
+            crate::util::create_private_dir(dir)?;
+        }
+        let mut runtime = Vec::new();
+        for dir in self.runtime {
+            runtime.push(fs::canonicalize(dir)?);
+        }
+        // An npm installation loads its packages from the directories next to it.
+        runtime.extend(program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned));
+
+        let mut profile = PROFILE.to_owned();
+        let mut params = vec![
+            ("WORK".to_owned(), work.clone()),
+            ("SCRATCH".into(), private),
+            ("DEV".into(), developer_dir()),
+            ("PROGRAM".into(), program.clone()),
+        ];
+        profile.push_str("(allow file-read* (literal (param \"PROGRAM\")))\n");
+        profile.push_str("(allow file-read-metadata (path-ancestors (param \"PROGRAM\")))\n");
+        for (i, dir) in runtime.into_iter().enumerate() {
+            profile.push_str(&format!(
+                "(allow file-read* (subpath (param \"RUNTIME{i}\")))\n\
+                 (allow file-read-metadata (path-ancestors (param \"RUNTIME{i}\")))\n"
+            ));
+            params.push((format!("RUNTIME{i}"), dir));
+        }
+        if self.network {
+            profile.push_str(NETWORK_RULES);
+            for port in self.local_ports {
+                profile.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+            }
+        }
+
+        let mut cmd = Command::new(SANDBOX_EXEC);
+        cmd.arg("-p").arg(profile);
+        for (key, path) in params {
+            cmd.arg("-D").arg(format!("{key}={}", path.display()));
+        }
+        // The shell stays alive as the leader of the group. Its arguments name the attempt's
+        // directory, by which an orphan is recognised after a daemon crash.
+        cmd.args(["/bin/sh", "-c", "\"$@\"; exit $?"]).arg(&work).arg(program).args(args);
+        cmd.current_dir(&work)
+            .env_clear()
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("PATH", minimal_path())
+            .env("LANG", "en_US.UTF-8")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        Ok(cmd)
+    }
+}
+
 /// Where and how one check command runs.
 pub struct Isolated<'a> {
     pub work: &'a Path,
@@ -144,7 +231,7 @@ impl<'a> Isolated<'a> {
         fs::create_dir_all(&tmp)?;
 
         let mut cmd = Command::new(SANDBOX_EXEC);
-        cmd.arg("-p").arg(PROFILE);
+        cmd.arg("-p").arg([PROFILE, DENIED_RULE].concat());
         for (key, path) in [("WORK", &work), ("SCRATCH", &scratch), ("DENIED", &denied), ("DEV", &developer_dir())] {
             cmd.arg("-D").arg(format!("{key}={}", path.display()));
         }

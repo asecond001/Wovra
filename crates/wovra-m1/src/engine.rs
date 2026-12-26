@@ -1,9 +1,10 @@
 //! The engine: one workspace's durable state, opened under an exclusive lock.
 
 use crate::{
+    adapter::{AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind},
     binding::{self, Binding},
     buddy::{self, Buddy, Persona, WORKER_PERSONA},
-    codex::{AdapterCapabilities, CodexAdapter, CodexConfig, EngineSpec},
+    codex::{AdapterCapabilities, CodexConfig, EngineSpec},
     config::{LayoutConfig, PluginManifest, ThemeConfig, ThemeLoadResult},
     error::{ErrorCode, M1Error, Result, fail},
     git_iso::{BranchState, MANAGED_PREFIX, MAX_DIFF_BYTES, RepoIdentity, SourceRepo},
@@ -89,7 +90,7 @@ pub struct M1Engine {
     workspace: Option<WorkspaceGuard>,
     binding: Mutex<Binding>,
     pub(crate) work: WorkRoot,
-    pub(crate) codex: CodexAdapter,
+    pub(crate) adapters: AdapterSet,
     pub(crate) limits: RunLimits,
     /// Graphs being accepted or coordinated.
     pub(crate) coordinators: Mutex<HashMap<String, Coordinator>>,
@@ -125,7 +126,13 @@ pub struct PluginView {
 
 impl M1Engine {
     /// Locks the workspace, opens its store, then settles whatever a crash left behind.
+    /// Agents other than Codex are configured by the environment.
     pub fn open(config: EngineConfig) -> Result<Self> {
+        Self::open_with(config, AdapterSettings::from_env())
+    }
+
+    /// Like [`M1Engine::open`], with the other agents configured by the caller.
+    pub fn open_with(config: EngineConfig, settings: AdapterSettings) -> Result<Self> {
         validate_id("workspace", &config.workspace_id)?;
         validate_id("account", &config.account_id)?;
         let root = ensure_private_dir(&config.state_root)?;
@@ -150,7 +157,7 @@ impl M1Engine {
             binding::open(&mut conn, &config.account_id, &config.workspace_id, workspace.as_ref(), config.rebind)?;
         let engine = Self {
             work: WorkRoot::open(&store_dir)?,
-            codex: CodexAdapter::new(config.codex.clone()),
+            adapters: AdapterSet::new(config.codex.clone(), settings),
             limits: config.limits,
             config,
             workspace,
@@ -284,7 +291,12 @@ impl M1Engine {
     }
 
     pub fn codex_capabilities(&self) -> AdapterCapabilities {
-        self.codex.capabilities()
+        self.adapters.codex.capabilities()
+    }
+
+    /// All agents this engine can hand a node to, available or not.
+    pub fn adapters(&self) -> Vec<AdapterInfo> {
+        self.adapters.infos()
     }
 
     fn seed_defaults(&self) -> Result<()> {
@@ -667,6 +679,11 @@ impl M1Engine {
 
     /// Turns a user's request into a one-node graph on the configured workspace.
     pub fn create_task(&self, task: NewTask) -> Result<TaskGraph> {
+        self.create_task_for(AgentEngineKind::Codex, task)
+    }
+
+    /// Like [`M1Engine::create_task`], for the agent of the user's choice.
+    pub fn create_task_for(&self, agent: AgentEngineKind, task: NewTask) -> Result<TaskGraph> {
         let workspace = self.require_workspace()?;
         workspace.verify_root()?;
         let checks = project_checks(workspace)?;
@@ -679,13 +696,17 @@ impl M1Engine {
             );
         }
         let worker = self.persona(WORKER_PERSONA)?;
-        let engine = EngineSpec::Codex {
-            prompt: format!(
-                "{prompt}\n\nYou may change only these paths: {}. Everything else is read-only. \
-                 There is no Git repository and no network. Finish with a short summary.",
-                task.allowed_paths.join(", ")
-            ),
-            model: task.model,
+        let instructions = format!(
+            "{prompt}\n\nYou may change only these paths: {}. Everything else is read-only. \
+             There is no Git repository and no network. Finish with a short summary.",
+            task.allowed_paths.join(", ")
+        );
+        let engine = match (agent, task.model) {
+            (AgentEngineKind::Codex, model) => EngineSpec::Codex { prompt: instructions, model },
+            (AgentEngineKind::ClaudeCode, model) => EngineSpec::ClaudeCode { prompt: instructions, model },
+            (AgentEngineKind::AcpStdio, None) => EngineSpec::AcpStdio { prompt: instructions, resume_session: None },
+            (AgentEngineKind::AcpStdio, Some(_)) => return Err(M1Error::capability_unsupported("model")),
+            (AgentEngineKind::Scripted, _) => return fail(ErrorCode::InvalidArgument, "a task needs an agent"),
         };
         let id = self.new_graph_id()?;
         self.create_graph(TaskGraphPlan {
@@ -793,14 +814,13 @@ fn effective_policy(persona: &Persona, node: &TaskNodeSpec) -> Result<EffectiveP
         );
     }
     let model = match &node.engine {
-        EngineSpec::Codex { model: Some(m), .. } => {
+        EngineSpec::Codex { model: Some(m), .. } | EngineSpec::ClaudeCode { model: Some(m), .. } => {
             if !persona.allowed_models.contains(m) {
                 return fail(ErrorCode::PolicyDenied, format!("{} may not use model {m:?}", persona.id));
             }
             m.clone()
         }
-        EngineSpec::Codex { model: None, .. } => "codex".into(),
-        EngineSpec::Scripted { .. } => "scripted".into(),
+        other => other.kind().as_str().into(),
     };
     Ok(EffectivePolicy {
         persona_id: persona.id.clone(),

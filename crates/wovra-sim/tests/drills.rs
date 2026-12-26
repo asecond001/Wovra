@@ -48,3 +48,29 @@ fn drill_5_cancel_races_completion_and_power_loss() {
 fn drill_6_restore_and_return_of_the_old_home() {
     drill(scenarios::restore_old_home);
 }
+
+#[test]
+fn structured_redacted_6x100_drills_report_contains_no_prompt_code_or_credentials() {
+    let report = wovra_sim::drills::run_all_drills(100);
+    assert!(report.ok, "all 6x100 drills must pass");
+    assert_eq!(report.total_iterations, 600);
+    assert_eq!(report.drills.len(), 6);
+    let serialized = serde_json::to_string(&report).unwrap();
+    // Redacted structured telemetry must never include prompt text, code bodies, or secrets.
+    for forbidden in ["BEGIN PRIVATE KEY", "passphrase", "AKIA", "sk-", "run tests"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "redacted drill report leaked forbidden token {forbidden}"
+        );
+    }
+    for d in &report.drills {
+        assert_eq!(d.iterations, 100);
+        assert_eq!(d.passed, 100);
+        assert_eq!(d.failed, 0);
+        assert!(!d.sample_trace_ids.is_empty());
+        assert!(
+            d.sample_runs.iter().all(|r| !r.epochs.is_empty()),
+            "every sample run must capture epoch metadata"
+        );
+    }
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Wovra Home daily encrypted backup and integrity verification
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+Unit=wovra-backup.service
+
+[Install]
+WantedBy=timers.target

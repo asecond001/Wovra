@@ -16,8 +16,8 @@ use tokio::sync::{Mutex, watch};
 use wovra_client::WovraClient;
 use wovra_m1::{AuthenticatedSession, ErrorCode, M1Error};
 use wovra_net::{
-    HomeServer, HomeServerConfig, NetError, SessionAccessSpec, SyncClient, SyncClientOptions,
-    SyncOutcome, parse_role,
+    HomeServer, HomeServerConfig, NetError, ProjectTaskDefaults, SessionAccessSpec, SyncClient,
+    SyncClientOptions, SyncOutcome, parse_role,
 };
 
 #[derive(Clone, Copy)]
@@ -44,6 +44,7 @@ pub struct M2HomeManager {
     workspace: String,
     home_id: String,
     desktop_client: Arc<WovraClient>,
+    workspace_dir: Option<PathBuf>,
     running: Mutex<Option<RunningHome>>,
     /// Test-only fault counter simulating transient initial attach failures (P1-3).
     injected_attach_failures: Arc<AtomicU32>,
@@ -57,12 +58,14 @@ impl M2HomeManager {
         workspace: String,
         home_id: String,
         desktop_client: Arc<WovraClient>,
+        workspace_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             home_dir,
             workspace,
             home_id,
             desktop_client,
+            workspace_dir,
             running: Mutex::new(None),
             injected_attach_failures: Arc::new(AtomicU32::new(0)),
             local_sync_overrides: std::sync::Mutex::new(None),
@@ -88,9 +91,17 @@ impl M2HomeManager {
         }
     }
 
-    pub async fn running_runtime_for_test(&self) -> Option<Arc<wovra_net::HomeRuntime>> {
+    pub async fn running_runtime(&self) -> Option<Arc<wovra_net::HomeRuntime>> {
         let guard = self.running.lock().await;
         guard.as_ref().map(|r| r.server.runtime())
+    }
+
+    pub async fn running_runtime_for_test(&self) -> Option<Arc<wovra_net::HomeRuntime>> {
+        self.running_runtime().await
+    }
+
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
     }
 
     async fn try_attach_local_sync(
@@ -202,6 +213,14 @@ impl M2HomeManager {
                     let mut cfg = HomeServerConfig::local(&self.home_dir, &self.workspace);
                     cfg.home_id = self.home_id.clone();
                     cfg.persist_ports = a.pairing_port.is_none() && a.sync_port.is_none();
+                    // P0-1: Wire desktop's bound workspace directory & trusted `.wovra/verify.json`
+                    // into the local production Home so mobile plain `Submit` and desktop
+                    // `m3.task.submit` always freeze a real `baseline_commit` and `verify_cmd`!
+                    if let Some(ref ws_dir) = self.workspace_dir {
+                        cfg.project_defaults = ProjectTaskDefaults::from_workspace_dir(ws_dir.clone());
+                    } else {
+                        cfg.project_defaults.enforce_frozen_baseline_and_verify = true;
+                    }
                     if let Some(host) = a.bind_host {
                         cfg.bind_host = host;
                     }

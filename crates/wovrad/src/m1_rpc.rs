@@ -15,6 +15,7 @@ use wovra_m1::{
 /// delays drafts, reads or other work on the same connection.
 pub fn is_slow(method: &str) -> bool {
     method.starts_with("m2.")
+        || method.starts_with("m3.")
         || matches!(
             method,
             "m1.graph.create"

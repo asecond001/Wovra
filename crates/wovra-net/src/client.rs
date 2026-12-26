@@ -2207,6 +2207,69 @@ pub async fn upload_object_chunked_from(
     session: Option<&str>,
     start_offset: usize,
 ) -> Result<String> {
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (_dl_tx, dl_rx) = tokio::sync::watch::channel(None);
+    upload_object_chunked_from_cancellable(identity, bytes, session, start_offset, &cancel_rx, &dl_rx)
+        .await
+}
+
+async fn run_with_cancel_and_deadline<T, Fut>(
+    fut: Fut,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    stop_deadline_rx: &tokio::sync::watch::Receiver<Option<Instant>>,
+) -> Result<T>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    if *cancel_rx.borrow() {
+        return Err(NetError::Invalid("upload cancelled".into()));
+    }
+    if let Some(dl) = *stop_deadline_rx.borrow()
+        && Instant::now() >= dl
+    {
+        return Err(NetError::Invalid("upload stop-line expired".into()));
+    }
+    let mut c_rx = cancel_rx.clone();
+    let mut d_rx = stop_deadline_rx.clone();
+    tokio::pin!(fut);
+    loop {
+        let maybe_dl = *d_rx.borrow();
+        let sleep_dl = async move {
+            match maybe_dl {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            res = &mut fut => return res,
+            changed = c_rx.changed() => {
+                if changed.is_err() || *c_rx.borrow() {
+                    return Err(NetError::Invalid("upload cancelled mid-chunk".into()));
+                }
+            }
+            _ = sleep_dl => {
+                return Err(NetError::Invalid("upload stop-line expired mid-chunk".into()));
+            }
+            dl_changed = d_rx.changed() => {
+                if dl_changed.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
+/// Same as [`upload_object_chunked_from`], supervising `cancel_rx` AND `stop_deadline_rx` across
+/// EVERY individual 1 MiB chunk `PUT` so cancellation/stop-line immediately aborts transfer (P0-3).
+pub async fn upload_object_chunked_from_cancellable(
+    identity: &PairedIdentity,
+    bytes: &[u8],
+    session: Option<&str>,
+    start_offset: usize,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    stop_deadline_rx: &tokio::sync::watch::Receiver<Option<Instant>>,
+) -> Result<String> {
     let sess = session
         .filter(|s| !s.is_empty())
         .ok_or_else(|| NetError::Invalid("session is required for object upload".into()))?;
@@ -2214,21 +2277,28 @@ pub async fn upload_object_chunked_from(
     let path = format!("/v1/objects/{digest}");
 
     if bytes.len() <= OBJECT_CHUNK_BYTES && start_offset == 0 {
-        let mut tls = connect_mtls_http(identity).await?;
         let chunk_sha = hex(&sha256(bytes));
-        let headers = vec![
-            ("Content-Type", "application/octet-stream"),
-            ("X-Wovra-Session", sess),
-            ("X-Wovra-Chunk-Sha256", chunk_sha.as_str()),
-        ];
-        let resp = send_http_request(
-            &mut tls,
-            "PUT",
-            &path,
-            &identity.sync_addr,
-            &headers,
-            bytes,
-            64 * 1024,
+        let resp = run_with_cancel_and_deadline(
+            async {
+                let mut tls = connect_mtls_http(identity).await?;
+                let headers = vec![
+                    ("Content-Type", "application/octet-stream"),
+                    ("X-Wovra-Session", sess),
+                    ("X-Wovra-Chunk-Sha256", chunk_sha.as_str()),
+                ];
+                send_http_request(
+                    &mut tls,
+                    "PUT",
+                    &path,
+                    &identity.sync_addr,
+                    &headers,
+                    bytes,
+                    64 * 1024,
+                )
+                .await
+            },
+            cancel_rx,
+            stop_deadline_rx,
         )
         .await?;
         return check_upload_resp(&resp, &digest);
@@ -2241,21 +2311,28 @@ pub async fn upload_object_chunked_from(
         let chunk = &bytes[offset..end_excl];
         let chunk_sha = hex(&sha256(chunk));
         let content_range = format!("bytes {offset}-{}/{total}", end_excl - 1);
-        let mut tls = connect_mtls_http(identity).await?;
-        let headers = vec![
-            ("Content-Type", "application/octet-stream"),
-            ("X-Wovra-Session", sess),
-            ("Content-Range", content_range.as_str()),
-            ("X-Wovra-Chunk-Sha256", chunk_sha.as_str()),
-        ];
-        let resp = send_http_request(
-            &mut tls,
-            "PUT",
-            &path,
-            &identity.sync_addr,
-            &headers,
-            chunk,
-            64 * 1024,
+        let resp = run_with_cancel_and_deadline(
+            async {
+                let mut tls = connect_mtls_http(identity).await?;
+                let headers = vec![
+                    ("Content-Type", "application/octet-stream"),
+                    ("X-Wovra-Session", sess),
+                    ("Content-Range", content_range.as_str()),
+                    ("X-Wovra-Chunk-Sha256", chunk_sha.as_str()),
+                ];
+                send_http_request(
+                    &mut tls,
+                    "PUT",
+                    &path,
+                    &identity.sync_addr,
+                    &headers,
+                    chunk,
+                    64 * 1024,
+                )
+                .await
+            },
+            cancel_rx,
+            stop_deadline_rx,
         )
         .await?;
         if end_excl < total {
@@ -2280,6 +2357,12 @@ fn check_upload_resp(resp: &crate::http1::HttpResponse, digest: &str) -> Result<
     }
     if resp.status == 403 {
         return Err(NetError::PermissionDenied("object upload unauthorized".into()));
+    }
+    if matches!(resp.status, 502..=504) {
+        return Err(NetError::Network(format!(
+            "PUT /v1/objects transiently unavailable (HTTP {})",
+            resp.status
+        )));
     }
     if resp.status != 200 {
         return Err(NetError::Invalid(format!(

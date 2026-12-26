@@ -645,6 +645,155 @@ export interface M2DecideApprovalResult {
   decided_by: string | null;
 }
 
+// ------------------------------------------------------------------ M3 Types
+
+export type M3HomeMode = "active" | "restored_read_only" | "sealed" | "stopped";
+
+export type M3HomeScope = "local" | "remote";
+
+export type M3Engine = "codex" | "claude" | "acp";
+
+export interface M3RunnerInfo {
+  device_id: string;
+  os: string;
+  arch: string;
+  toolchains: string[];
+  models: string[];
+  isolation_level: string;
+  free_slots: number;
+  on_ac_power: boolean;
+  labels: string[];
+  last_heartbeat_ms: number | null;
+  healthy: boolean;
+  online: boolean;
+}
+
+export interface M3MultiMachineTask {
+  task_id: string;
+  session: string;
+  rev: number;
+  state: string;
+  engine: string;
+  assigned_runner: string | null;
+  verifier_runner: string | null;
+  routing_reason: string;
+  artifact_manifest: unknown | null;
+  verification_status: string | null;
+  created_at_ms: number;
+}
+
+export interface M3BackupInfo {
+  backup_id: string;
+  path: string;
+  object_count: number;
+  total_bytes: number;
+  sha256: string;
+  created_at_ms: number;
+}
+
+export interface M3DrillResult {
+  name: string;
+  iterations: number;
+  passed: number;
+  failed: number;
+  sample_trace_ids: string[];
+}
+
+export interface M3DrillsSummary {
+  ok: boolean;
+  total_iterations: number;
+  drills: M3DrillResult[];
+}
+
+export interface M3FleetStatus {
+  home_mode: M3HomeMode;
+  home_scope: M3HomeScope;
+  backup_supported: boolean;
+  execute_enabled: boolean;
+  old_home_id: string | null;
+  old_home_epoch: number | null;
+  runners: M3RunnerInfo[];
+  tasks: M3MultiMachineTask[];
+  backups: M3BackupInfo[];
+  drills_summary: M3DrillsSummary | null;
+}
+
+export interface M3SignedSealedReceipt {
+  workspace: string;
+  old_home_id: string;
+  old_home_epoch: number;
+  sealed_for_home_id: string;
+  sealed_for_epoch: number;
+  signature_hex: string;
+}
+
+export interface M3ConfirmIsolationProof {
+  /** SignedSealedReceipt object or its JSON text (parsed & validated in main process). */
+  sealed_receipt?: string | M3SignedSealedReceipt;
+  external_attestation?: string;
+}
+
+export interface M3TaskSubmitInput {
+  session: string;
+  prompt: string;
+  needs: string[];
+  pinned_runner?: string;
+  verifier_runner?: string;
+  engine: M3Engine;
+  budget_units: number;
+  retry_safe: boolean;
+}
+
+export interface M3TaskSubmitResult {
+  task_id: string;
+  command_id: string;
+  state: string;
+  routing_reason: string;
+  assigned_runner: string | null;
+}
+
+export interface M3TaskMergeInput {
+  task_id: string;
+  candidate_sha: string;
+  expected_target_sha: string;
+  bundle_sha256: string;
+}
+
+export interface M3TaskMergeResult {
+  merged: boolean;
+  published_ref: string;
+  candidate_sha: string;
+  status: string;
+}
+
+export interface M3RestoreVerifyResult {
+  ok: boolean;
+  home_mode: M3HomeMode;
+  verified_objects: number;
+  missing_objects: number;
+  tampered_objects: number;
+  can_confirm_isolation: boolean;
+}
+
+export interface M3ConfirmIsolationResult {
+  home_mode: M3HomeMode;
+  confirmed: boolean;
+}
+
+export interface M3AdapterCapabilities {
+  resume: boolean;
+  cancel: boolean;
+  steer: boolean;
+  streaming: boolean;
+}
+
+export interface M3AdapterInfo {
+  id: string;
+  kind: string;
+  available: boolean;
+  capabilities: M3AdapterCapabilities;
+}
+
 /** Fixed bridge exposed via Electron contextBridge (preload). */
 export interface WovraBridge {
   ping(): Promise<PingInfo>;
@@ -723,6 +872,22 @@ export interface WovraBridge {
   m2SetDeviceSessions(deviceId: string, sessionAccess: M2SessionAccess): Promise<M2SetSessionsResult>;
   m2CreateTestApproval(input: M2CreateTestApprovalInput): Promise<M2PendingApproval>;
   m2DecideApproval(input: M2DecideApprovalInput): Promise<M2DecideApprovalResult>;
+
+  // Fixed M3 multi-machine fleet, multi-engine dispatch, encrypted backup & drills methods
+  m3FleetStatus(): Promise<M3FleetStatus>;
+  m3ListRunners(): Promise<{ runners: M3RunnerInfo[] }>;
+  m3SubmitTask(input: M3TaskSubmitInput): Promise<M3TaskSubmitResult>;
+  m3ListTasks(session?: string): Promise<{ tasks: M3MultiMachineTask[] }>;
+  m3MergeTask(input: M3TaskMergeInput): Promise<M3TaskMergeResult>;
+  m3CreateBackup(passphrase: string): Promise<M3BackupInfo>;
+  m3VerifyRestore(backupPath: string, passphrase: string): Promise<M3RestoreVerifyResult>;
+  m3ConfirmIsolation(
+    oldHomeId: string,
+    oldHomeEpoch: number,
+    proof: M3ConfirmIsolationProof
+  ): Promise<M3ConfirmIsolationResult>;
+  m3RunDrills(iterationsPerDrill?: number): Promise<M3DrillsSummary>;
+  m3ListAdapters(): Promise<{ adapters: M3AdapterInfo[] }>;
 
   /**
    * Registers the draft flush the main process awaits before closing the window.

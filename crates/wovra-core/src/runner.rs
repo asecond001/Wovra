@@ -81,6 +81,11 @@ struct Volatile {
 }
 
 impl Run {
+    /// Conservative local monotonic stop-line in milliseconds, if active.
+    pub fn stop_line_ms(&self) -> Option<u64> {
+        self.volatile.stop_line
+    }
+
     fn lease(&self) -> Option<v1::LeaseRef> {
         Some(v1::LeaseRef {
             task: self.task.clone(),

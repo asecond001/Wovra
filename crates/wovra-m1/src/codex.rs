@@ -11,6 +11,7 @@
 //! logged, previewed, stored or put into an error, whatever shape it has.
 
 use crate::{
+    adapter::TurnControl,
     error::{ErrorCode, M1Error, Result, fail},
     isolation::minimal_path,
     sandbox::WorkspaceGuard,
@@ -62,6 +63,21 @@ pub enum EngineSpec {
         prompt: String,
         #[serde(default)]
         model: Option<String>,
+    },
+    #[serde(rename = "claude", alias = "claude_code")]
+    ClaudeCode {
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// The configured agent that speaks the Agent Client Protocol over stdio.
+    #[serde(rename = "acp", alias = "acp_stdio")]
+    AcpStdio {
+        prompt: String,
+        /// Continues this session of the agent. An agent that cannot do that refuses; a new
+        /// session never takes its place.
+        #[serde(default)]
+        resume_session: Option<String>,
     },
     /// Fixed edits applied through [`WorkspaceGuard`]; free of external effects and cost.
     Scripted {
@@ -198,11 +214,33 @@ impl CodexAdapter {
     pub fn run(&self, spec: &EngineSpec, ctx: &mut RunContext<'_>) -> Result<String> {
         match spec {
             EngineSpec::Scripted { edits, delay_ms } => run_scripted(edits, *delay_ms, ctx),
-            EngineSpec::Codex { prompt, model } => self.run_codex(prompt, model.as_deref(), ctx),
+            EngineSpec::Codex { prompt, model } => {
+                self.run_codex(prompt, model.as_deref(), &TurnControl::default(), ctx)
+            }
+            EngineSpec::ClaudeCode { .. } | EngineSpec::AcpStdio { .. } => {
+                fail(ErrorCode::InvalidArgument, "this adapter runs Codex only")
+            }
         }
     }
 
-    fn run_codex(&self, prompt: &str, model: Option<&str>, ctx: &mut RunContext<'_>) -> Result<String> {
+    /// Whether a run could start now: a program that can be executed and a login.
+    pub(crate) fn ready(&self) -> Result<()> {
+        if self.binary.as_deref().is_none_or(|b| !crate::adapter::is_executable(b)) {
+            return fail(ErrorCode::CodexUnavailable, "codex binary not found; set WOVRA_CODEX_BIN or install Codex");
+        }
+        if !self.auth_home.as_ref().is_some_and(|h| h.join("auth.json").is_file()) {
+            return fail(ErrorCode::CodexAuth, "no Codex login found; run `codex login` first");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_codex(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        control: &TurnControl,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<String> {
         let Some(bin) = self.usable_binary() else {
             return fail(ErrorCode::CodexUnavailable, "codex binary not found; set WOVRA_CODEX_BIN or install Codex");
         };
@@ -242,12 +280,14 @@ impl CodexAdapter {
             ran.set(true);
             Ok(())
         };
+        let mut on_poll = || control.cancel_requested();
         let hooks = Hooks {
             stdin: Some(prompt.as_bytes().to_vec()),
             cancel: Some(ctx.cancel),
             on_spawn: Some(&mut on_spawn),
             on_stdout: Some(&mut on_stdout),
-            stream_only: false,
+            on_poll: Some(&mut on_poll),
+            ..Hooks::default()
         };
         let out = supervisor::run(cmd, Limits::new(ctx.timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
         events.finish(started, &mut *ctx.on_event);
@@ -279,9 +319,11 @@ impl CodexAdapter {
 
 /// Removes the engine's directory, login copy first, and checks that it is gone. Until this
 /// succeeded no other command of the attempt may run.
-pub(crate) fn remove_private(private: &Path) -> Result<()> {
+pub fn remove_private(private: &Path) -> Result<()> {
     // Tried on its own so that nothing else in the directory can keep the login alive.
-    let _ = fs::remove_file(private.join("home/auth.json"));
+    for login in ["home/auth.json", "home/.claude/.credentials.json"] {
+        let _ = fs::remove_file(private.join(login));
+    }
     let removed = crate::workdir::remove_tree(private);
     match fs::symlink_metadata(private) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -421,7 +463,7 @@ impl<'a> EventReader<'a> {
     }
 }
 
-fn redact_values(value: &mut Value, secrets: &[String]) {
+pub(crate) fn redact_values(value: &mut Value, secrets: &[String]) {
     match value {
         Value::String(s) => *s = redact(s, secrets),
         Value::Array(items) => items.iter_mut().for_each(|v| redact_values(v, secrets)),
@@ -536,10 +578,19 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     for token in text.split_inclusive(separator) {
         let word = token.trim_end_matches(separator);
         let tail = &token[word.len()..];
+        // A credential may follow punctuation, as in `(sk-…)` or `?key=x&t=ghp_…`.
         let shaped = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "eyJ"]
             .iter()
-            .any(|p| word.starts_with(p) && word.len() >= p.len() + 12);
-        if shaped || (expects_secret && word.len() >= 6) {
+            .flat_map(|p| word.match_indices(p).map(|(at, _)| (at, p.len())))
+            .filter(|(at, len)| {
+                let joined = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+                word.len() >= at + len + 12 && !word[..*at].ends_with(joined)
+            })
+            .map(|(at, _)| at)
+            .min();
+        let shaped = if expects_secret && word.len() >= 6 { Some(0) } else { shaped };
+        if let Some(at) = shaped {
+            out.push_str(&word[..at]);
             out.push_str("[redacted]");
             out.push_str(tail);
         } else {
@@ -668,6 +719,10 @@ mod tests {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
         assert!(out.starts_with("run ok ") && out.ends_with("tail input_tokens: 1234567"), "{out}");
+        assert_eq!(
+            redact("see (sk-ant-api03-abcdefgh) or /p?t=ghp_abcdefghijkl; task-abcdefghijklmnop stays", &[]),
+            "see ([redacted] or /p?t=[redacted] task-abcdefghijklmnop stays"
+        );
         assert_eq!(redact("x KNOWN-SECRET y", &["KNOWN-SECRET".into()]), "x [redacted] y");
     }
 

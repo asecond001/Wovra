@@ -118,6 +118,61 @@ pub(super) fn command<'a>(
     tx.finish()
 }
 
+/// Processes a `Submit` whose frozen `input`, `base`, and `needs` were materialized by Home
+/// BEFORE core dispatch while recording the client's exact `original_digest` on the receipt (P0-4).
+pub(super) fn command_enriched<'a>(
+    s: &'a HomeState,
+    mut tx: Tx<'a>,
+    d: &Device,
+    id: &str,
+    digest: Digest32,
+    submit: &v1::Submit,
+) -> Decision {
+    if let Some(r) = s.receipts.get(&(d.id.clone(), id.to_owned())) {
+        let body = if r.digest != digest {
+            Body::Error(
+                Reject::new(ErrorCode::IdReused, "command id was used for different content")
+                    .into_error(id),
+            )
+        } else if !may_see(d, r) {
+            Body::Error(Reject::new(ErrorCode::Revoked, "session is not authorised").into_error(id))
+        } else {
+            outcome_body(id, &r.outcome, true)
+        };
+        tx.reply(&d.id, body);
+        return tx.finish();
+    }
+    let refuse = |code, msg: String| {
+        let mut tx = Tx::new(s, Now::default());
+        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
+        tx.finish()
+    };
+    if !tx.active_mode() {
+        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
+    }
+    let kind = Kind::Submit(submit.clone());
+    let session = Some(submit.session.clone());
+    if !d.roles.contains(&Role::Submit) || !d.access.covers(&submit.session) {
+        return refuse(ErrorCode::PermissionDenied, "not permitted for this device".into());
+    }
+    let outcome = match execute(&mut tx, d, id, &kind) {
+        Ok(o) => o,
+        Err(r) => {
+            tx = Tx::new(s, tx.now);
+            Outcome::Rejected(r)
+        }
+    };
+    tx.log(Change::Receipt(Receipt {
+        device: d.id.clone(),
+        command_id: id.to_owned(),
+        digest,
+        session,
+        outcome: outcome.clone(),
+    }));
+    tx.reply(&d.id, outcome_body(id, &outcome, false));
+    tx.finish()
+}
+
 fn session_of(tx: &Tx<'_>, kind: &Kind) -> Option<String> {
     let of_task = |t: &str| tx.task(t).map(|t| t.session);
     match kind {

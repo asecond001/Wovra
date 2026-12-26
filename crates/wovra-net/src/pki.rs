@@ -303,6 +303,136 @@ impl HomePki {
         Ok((cert_pem, key_pem))
     }
 
+    /// Issues a cryptographically signed declaration of `(workspace, home_id, epoch, restore_instance_id)`
+    /// using the Workspace CA's Ed25519 private key. A superseded old Home ONLY seals itself when
+    /// presented with a validly signed declaration carrying a strictly newer incarnation! (P0-2)
+    pub fn sign_home_declaration(
+        &self,
+        home_id: &str,
+        epoch: u64,
+        restore_instance_id: &str,
+    ) -> Result<SignedHomeDeclaration> {
+        let (_, ca_kp) = self.load_ca()?;
+        let pkcs8 = ca_kp.serialize_der();
+        let signing_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8)
+            .map_err(|_| NetError::Invalid("Workspace CA key is not Ed25519 PKCS#8".into()))?;
+        let msg =
+            home_declaration_signing_bytes(&self.workspace, home_id, epoch, restore_instance_id);
+        let sig = signing_key.sign(&msg);
+        Ok(SignedHomeDeclaration {
+            workspace: self.workspace.clone(),
+            home_id: home_id.to_owned(),
+            epoch,
+            restore_instance_id: restore_instance_id.to_owned(),
+            signature_hex: hex(sig.as_ref()),
+        })
+    }
+
+    /// Verifies a [`SignedHomeDeclaration`] against this workspace's CA public key.
+    /// Rejects unsigned, forged, tampered, or cross-workspace declarations.
+    pub fn verify_home_declaration(&self, decl: &SignedHomeDeclaration) -> Result<()> {
+        if decl.workspace != self.workspace {
+            return Err(NetError::PermissionDenied(format!(
+                "home declaration workspace mismatch: expected {}, got {}",
+                self.workspace, decl.workspace
+            )));
+        }
+        if decl.home_id.is_empty() || decl.signature_hex.len() != 128 {
+            return Err(NetError::PermissionDenied(
+                "missing or malformed home declaration signature".into(),
+            ));
+        }
+        let sig_bytes = decode_hex_bytes(&decl.signature_hex)?;
+        let (_, cert) = X509Certificate::from_der(&self.ca_cert_der)
+            .map_err(|e| NetError::Invalid(format!("ca cert der parse: {e}")))?;
+        let pub_bytes = cert.public_key().subject_public_key.data.as_ref();
+        let msg = home_declaration_signing_bytes(
+            &decl.workspace,
+            &decl.home_id,
+            decl.epoch,
+            &decl.restore_instance_id,
+        );
+        UnparsedPublicKey::new(&ED25519, pub_bytes)
+            .verify(&msg, &sig_bytes)
+            .map_err(|_| {
+                NetError::PermissionDenied(
+                    "invalid cryptographic signature on home declaration".into(),
+                )
+            })
+    }
+
+    /// Issues a Workspace-CA-signed receipt proving that `(old_home_id, sealed_at_epoch)` has
+    /// permanently transitioned to `HOME_MODE_SEALED` in favor of one unique successor restore
+    /// `(sealed_for_home_id, sealed_for_epoch, sealed_for_restore_instance_id)` (P0-2, P0-7).
+    pub fn sign_sealed_receipt(
+        &self,
+        old_home_id: &str,
+        sealed_at_epoch: u64,
+        sealed_for_home_id: &str,
+        sealed_for_epoch: u64,
+        sealed_for_restore_instance_id: &str,
+    ) -> Result<SignedSealedReceipt> {
+        let (_, ca_kp) = self.load_ca()?;
+        let pkcs8 = ca_kp.serialize_der();
+        let signing_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8)
+            .map_err(|_| NetError::Invalid("Workspace CA key is not Ed25519 PKCS#8".into()))?;
+        let msg = sealed_receipt_signing_bytes(
+            &self.workspace,
+            old_home_id,
+            sealed_at_epoch,
+            sealed_for_home_id,
+            sealed_for_epoch,
+            sealed_for_restore_instance_id,
+        );
+        let sig = signing_key.sign(&msg);
+        Ok(SignedSealedReceipt {
+            workspace: self.workspace.clone(),
+            old_home_id: old_home_id.to_owned(),
+            sealed_at_epoch,
+            sealed_for_home_id: sealed_for_home_id.to_owned(),
+            sealed_for_epoch,
+            sealed_for_restore_instance_id: sealed_for_restore_instance_id.to_owned(),
+            signature_hex: hex(sig.as_ref()),
+        })
+    }
+
+    /// Verifies a [`SignedSealedReceipt`] against this workspace's CA public key (P0-2, P0-7).
+    pub fn verify_sealed_receipt(&self, receipt: &SignedSealedReceipt) -> Result<()> {
+        if receipt.workspace != self.workspace {
+            return Err(NetError::PermissionDenied(format!(
+                "sealed receipt workspace mismatch: expected {}, got {}",
+                self.workspace, receipt.workspace
+            )));
+        }
+        if receipt.old_home_id.is_empty()
+            || receipt.sealed_for_home_id.is_empty()
+            || receipt.signature_hex.len() != 128
+        {
+            return Err(NetError::PermissionDenied(
+                "missing or malformed sealed receipt signature".into(),
+            ));
+        }
+        let sig_bytes = decode_hex_bytes(&receipt.signature_hex)?;
+        let (_, cert) = X509Certificate::from_der(&self.ca_cert_der)
+            .map_err(|e| NetError::Invalid(format!("ca cert der parse: {e}")))?;
+        let pub_bytes = cert.public_key().subject_public_key.data.as_ref();
+        let msg = sealed_receipt_signing_bytes(
+            &receipt.workspace,
+            &receipt.old_home_id,
+            receipt.sealed_at_epoch,
+            &receipt.sealed_for_home_id,
+            receipt.sealed_for_epoch,
+            &receipt.sealed_for_restore_instance_id,
+        );
+        UnparsedPublicKey::new(&ED25519, pub_bytes)
+            .verify(&msg, &sig_bytes)
+            .map_err(|_| {
+                NetError::PermissionDenied(
+                    "invalid cryptographic signature on sealed receipt".into(),
+                )
+            })
+    }
+
     /// Server-Auth TLS 1.3 config for the **pairing port** (no client cert required, 0-RTT off).
     pub fn pairing_server_config(&self) -> Result<Arc<ServerConfig>> {
         let chain = vec![
@@ -634,4 +764,110 @@ impl ServerCertVerifier for PinnedServerVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
     }
+}
+
+/// Cryptographically signed declaration of a Home's `(workspace, home_id, epoch, restore_instance_id)`
+/// issued by the Workspace CA. Prevents spoofing `ObservedHome` and binds each backup restore to a
+/// unique per-restore instance ID (P0-2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignedHomeDeclaration {
+    pub workspace: String,
+    pub home_id: String,
+    pub epoch: u64,
+    #[serde(default)]
+    pub restore_instance_id: String,
+    pub signature_hex: String,
+}
+
+/// Cryptographically signed receipt issued by an old Home AFTER it has durably transitioned to
+/// `HOME_MODE_SEALED` and permanently bound ONE unique successor restore instance
+/// `(sealed_for_home_id, sealed_for_restore_instance_id)` (P0-2, P0-7).
+/// `sealed_at_epoch` is the old Home's running epoch at sealing time (`>= backup_epoch`), and
+/// `sealed_for_restore_instance_id` survives restarts of the successor Home before `ConfirmIsolation`!
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignedSealedReceipt {
+    pub workspace: String,
+    pub old_home_id: String,
+    #[serde(alias = "old_home_epoch")]
+    pub sealed_at_epoch: u64,
+    pub sealed_for_home_id: String,
+    pub sealed_for_epoch: u64,
+    #[serde(default)]
+    pub sealed_for_restore_instance_id: String,
+    pub signature_hex: String,
+}
+
+/// Authoritative isolation proof required before activating a `RestoredReadOnly` Home (P0-7).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IsolationProof {
+    SealedReceipt { receipt: SignedSealedReceipt },
+    ExternalAttestation { operator_reason: String },
+}
+
+fn home_declaration_signing_bytes(
+    workspace: &str,
+    home_id: &str,
+    epoch: u64,
+    restore_instance_id: &str,
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(80 + workspace.len() + home_id.len() + restore_instance_id.len());
+    out.extend_from_slice(b"wovra-home-decl-v2\0");
+    out.extend_from_slice(workspace.as_bytes());
+    out.push(0);
+    out.extend_from_slice(home_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(restore_instance_id.as_bytes());
+    out
+}
+
+fn sealed_receipt_signing_bytes(
+    workspace: &str,
+    old_home_id: &str,
+    sealed_at_epoch: u64,
+    sealed_for_home_id: &str,
+    sealed_for_epoch: u64,
+    sealed_for_restore_instance_id: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        112 + workspace.len()
+            + old_home_id.len()
+            + sealed_for_home_id.len()
+            + sealed_for_restore_instance_id.len(),
+    );
+    out.extend_from_slice(b"wovra-sealed-receipt-v3\0");
+    out.extend_from_slice(workspace.as_bytes());
+    out.push(0);
+    out.extend_from_slice(old_home_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&sealed_at_epoch.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(sealed_for_home_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&sealed_for_epoch.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(sealed_for_restore_instance_id.as_bytes());
+    out
+}
+
+fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>> {
+    if !hex_str.len().is_multiple_of(2) {
+        return Err(NetError::PermissionDenied("odd hex length".into()));
+    }
+    let bytes = hex_str.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| NetError::PermissionDenied("invalid hex char".into()))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| NetError::PermissionDenied("invalid hex char".into()))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
 }

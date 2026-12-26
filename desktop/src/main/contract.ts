@@ -18,6 +18,19 @@ import type {
   M2RevokeDeviceResult,
   M2SessionAccess,
   M2SetSessionsResult,
+  M3AdapterInfo,
+  M3BackupInfo,
+  M3ConfirmIsolationResult,
+  M3DrillResult,
+  M3DrillsSummary,
+  M3FleetStatus,
+  M3HomeMode,
+  M3HomeScope,
+  M3MultiMachineTask,
+  M3RestoreVerifyResult,
+  M3RunnerInfo,
+  M3TaskMergeResult,
+  M3TaskSubmitResult,
   MemoryDeleteResult,
   MemoryEntry,
   MemoryPage,
@@ -513,5 +526,184 @@ export function m2DecideApproval(v: unknown): M2DecideApprovalResult {
     status: snake(o.status) || snake(o.verdict),
     policy_generation: numOrNull(o.policy_generation),
     decided_by: strOrNull(o.decided_by),
+  };
+}
+
+// ------------------------------------------------------------------ M3 decoders
+
+function m3HomeMode(v: unknown): M3HomeMode {
+  const s = snake(v);
+  if (s === "active") return "active";
+  if (s === "sealed") return "sealed";
+  if (s === "stopped") return "stopped";
+  // Unknown or missing home mode fails closed to read-only, never silently allowing execution.
+  return "restored_read_only";
+}
+
+export function m3Runner(raw: Obj): M3RunnerInfo {
+  const device_id = required(raw.device_id ?? raw.id, "runner device_id");
+  return {
+    device_id,
+    os: str(raw.os) || "unknown",
+    arch: str(raw.arch) || "unknown",
+    toolchains: strings(raw.toolchains),
+    models: strings(raw.models),
+    isolation_level: str(raw.isolation_level) || "unknown",
+    free_slots: num(raw.free_slots),
+    on_ac_power: raw.on_ac_power === true,
+    labels: strings(raw.labels),
+    last_heartbeat_ms: numOrNull(raw.last_heartbeat_ms),
+    healthy: raw.healthy === true,
+    online: raw.online === true,
+  };
+}
+
+export function m3RunnerList(v: unknown): { runners: M3RunnerInfo[] } {
+  const o = obj(v);
+  return { runners: list(o.runners).map(m3Runner) };
+}
+
+export function m3Task(raw: Obj): M3MultiMachineTask {
+  return {
+    task_id: required(raw.task_id ?? raw.id, "task_id"),
+    session: str(raw.session) || "main",
+    rev: num(raw.rev),
+    state: snake(raw.state) || "queued",
+    engine: snake(raw.engine) || "codex",
+    assigned_runner: strOrNull(raw.assigned_runner),
+    verifier_runner: strOrNull(raw.verifier_runner),
+    routing_reason: str(raw.routing_reason),
+    artifact_manifest: raw.artifact_manifest ?? null,
+    verification_status: strOrNull(raw.verification_status),
+    created_at_ms: num(raw.created_at_ms),
+  };
+}
+
+export function m3TaskList(v: unknown): { tasks: M3MultiMachineTask[] } {
+  const o = obj(v);
+  return { tasks: list(o.tasks).map(m3Task) };
+}
+
+export function m3TaskSubmit(v: unknown): M3TaskSubmitResult {
+  const o = obj(v);
+  return {
+    task_id: required(o.task_id, "task_id"),
+    command_id: str(o.command_id),
+    state: snake(o.state) || "queued",
+    routing_reason: str(o.routing_reason),
+    assigned_runner: strOrNull(o.assigned_runner),
+  };
+}
+
+export function m3TaskMerge(v: unknown): M3TaskMergeResult {
+  const o = obj(v);
+  return {
+    merged: o.merged === true,
+    published_ref: str(o.published_ref ?? o.publish_ref),
+    candidate_sha: str(o.candidate_sha),
+    status: snake(o.status) || (o.merged === true ? "merged" : "failed"),
+  };
+}
+
+export function m3BackupInfo(v: unknown): M3BackupInfo {
+  const o = obj(v);
+  return {
+    backup_id: required(o.backup_id ?? o.id, "backup_id"),
+    path: required(o.path, "backup path"),
+    object_count: num(o.object_count),
+    total_bytes: num(o.total_bytes),
+    sha256: str(o.sha256),
+    created_at_ms: num(o.created_at_ms),
+  };
+}
+
+export function m3RestoreVerify(v: unknown): M3RestoreVerifyResult {
+  const o = obj(v);
+  return {
+    ok: o.ok === true,
+    home_mode: m3HomeMode(o.home_mode),
+    verified_objects: num(o.verified_objects),
+    missing_objects: num(o.missing_objects),
+    tampered_objects: num(o.tampered_objects),
+    can_confirm_isolation: o.can_confirm_isolation === true,
+  };
+}
+
+export function m3ConfirmIsolation(v: unknown): M3ConfirmIsolationResult {
+  const o = obj(v);
+  return {
+    home_mode: m3HomeMode(o.home_mode),
+    confirmed: o.confirmed === true,
+  };
+}
+
+function m3Drill(raw: Obj): M3DrillResult {
+  return {
+    name: required(raw.name, "drill name"),
+    iterations: num(raw.iterations),
+    passed: num(raw.passed),
+    failed: num(raw.failed),
+    sample_trace_ids: strings(raw.sample_trace_ids),
+  };
+}
+
+export function m3DrillsSummary(v: unknown): M3DrillsSummary {
+  const o = obj(v);
+  const drills = list(o.drills).map(m3Drill);
+  return {
+    ok: o.ok === true,
+    total_iterations: num(o.total_iterations),
+    drills,
+  };
+}
+
+export function m3FleetStatus(v: unknown): M3FleetStatus {
+  const o = obj(v);
+  const home_mode = m3HomeMode(o.home_mode);
+  const rawScope = snake(o.home_scope);
+  const home_scope: M3HomeScope = rawScope === "remote" ? "remote" : "local";
+  const backup_supported =
+    o.backup_supported === false
+      ? false
+      : home_scope === "remote"
+        ? o.backup_supported === true
+        : true;
+  const rawEpoch = numOrNull(o.old_home_epoch);
+  const old_home_epoch =
+    rawEpoch !== null && Number.isSafeInteger(rawEpoch) && rawEpoch >= 1 ? rawEpoch : null;
+  return {
+    home_mode,
+    home_scope,
+    backup_supported,
+    execute_enabled: home_mode === "active" && o.execute_enabled === true,
+    old_home_id: strOrNull(o.old_home_id),
+    old_home_epoch,
+    runners: list(o.runners).map(m3Runner),
+    tasks: list(o.tasks).map(m3Task),
+    backups: list(o.backups).map(m3BackupInfo),
+    drills_summary:
+      typeof o.drills_summary === "object" && o.drills_summary !== null
+        ? m3DrillsSummary(o.drills_summary)
+        : null,
+  };
+}
+
+export function m3AdaptersList(v: unknown): { adapters: M3AdapterInfo[] } {
+  const o = obj(v);
+  return {
+    adapters: list(o.adapters).map((a) => {
+      const caps = obj(a.capabilities);
+      return {
+        id: required(a.id, "adapter id"),
+        kind: str(a.kind) || str(a.id),
+        available: a.available === true,
+        capabilities: {
+          resume: caps.resume === true,
+          cancel: caps.cancel === true,
+          steer: caps.steer === true,
+          streaming: caps.streaming === true,
+        },
+      };
+    }),
   };
 }

@@ -11,6 +11,7 @@ pub mod local_v1 {
 
 mod m1_rpc;
 mod m2_rpc;
+mod m3_rpc;
 mod transport;
 
 pub use transport::{LocalConnection, LocalListener};
@@ -175,6 +176,7 @@ pub struct DaemonState {
     client: Arc<WovraClient>,
     m1: Arc<M1Engine>,
     m2: Arc<m2_rpc::M2HomeManager>,
+    m3: Arc<m3_rpc::M3Manager>,
     socket_path: PathBuf,
     slow_calls: Arc<Semaphore>,
 }
@@ -216,6 +218,12 @@ impl DaemonState {
             config.workspace.clone(),
             home_id,
             Arc::clone(&client),
+            config.workspace_dir.clone(),
+        ));
+        let m3 = Arc::new(m3_rpc::M3Manager::new(
+            Arc::clone(&m2),
+            &state_root,
+            config.workspace_dir.clone(),
         ));
         let m1 = M1Engine::open(EngineConfig {
             state_root,
@@ -231,6 +239,7 @@ impl DaemonState {
             client,
             m1: Arc::new(m1),
             m2,
+            m3,
             socket_path: config.socket_path,
             slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
         }))
@@ -297,6 +306,15 @@ impl DaemonState {
     async fn m1_call(self: Arc<Self>, session: AuthenticatedSession, method: String, params: String) -> ResBody {
         if method.starts_with("m2.") {
             return match self.m2.call(&session, &method, &params).await {
+                Ok(value) => match serde_json::to_string(&value) {
+                    Ok(result_json) => ResBody::M1Call(M1CallResponse { result_json }),
+                    Err(e) => m1_error(&M1Error::from(e)),
+                },
+                Err(e) => m1_error(&e),
+            };
+        }
+        if method.starts_with("m3.") {
+            return match self.m3.call(&session, &method, &params).await {
                 Ok(value) => match serde_json::to_string(&value) {
                     Ok(result_json) => ResBody::M1Call(M1CallResponse { result_json }),
                     Err(e) => m1_error(&M1Error::from(e)),

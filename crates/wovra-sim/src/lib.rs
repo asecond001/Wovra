@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod dataset;
+pub mod drills;
 pub mod rng;
 pub mod samples;
 pub mod scenarios;
