@@ -2275,8 +2275,19 @@ pub async fn upload_object_chunked_from_cancellable(
         .ok_or_else(|| NetError::Invalid("session is required for object upload".into()))?;
     let digest = hex(&sha256(bytes));
     let path = format!("/v1/objects/{digest}");
+    let total = bytes.len();
+    // P1-2: Never skip all PUTs and silently return `Ok` when `start_offset >= total` for an
+    // incomplete upload (e.g., server wrote `.part`/`.stage` through EOF but commit/publish failed).
+    // Always rewind to the final chunk boundary so the server explicitly re-runs commit + register!
+    let effective_offset = if total == 0 {
+        0
+    } else if start_offset >= total {
+        ((total - 1) / OBJECT_CHUNK_BYTES) * OBJECT_CHUNK_BYTES
+    } else {
+        start_offset
+    };
 
-    if bytes.len() <= OBJECT_CHUNK_BYTES && start_offset == 0 {
+    if total <= OBJECT_CHUNK_BYTES && effective_offset == 0 {
         let chunk_sha = hex(&sha256(bytes));
         let resp = run_with_cancel_and_deadline(
             async {
@@ -2304,8 +2315,7 @@ pub async fn upload_object_chunked_from_cancellable(
         return check_upload_resp(&resp, &digest);
     }
 
-    let total = bytes.len();
-    let mut offset = start_offset;
+    let mut offset = effective_offset;
     while offset < total {
         let end_excl = (offset + OBJECT_CHUNK_BYTES).min(total);
         let chunk = &bytes[offset..end_excl];
@@ -2340,12 +2350,14 @@ pub async fn upload_object_chunked_from_cancellable(
                 offset = end_excl;
                 continue;
             }
-            check_upload_resp(&resp, &digest)?;
+            // Server already confirmed full object committed & registered (idempotent 200 OK)
+            // or returned an error (never loop indefinitely on non-202!).
+            return check_upload_resp(&resp, &digest);
         } else {
             return check_upload_resp(&resp, &digest);
         }
     }
-    Ok(digest)
+    unreachable!("effective_offset < total whenever total > 0")
 }
 
 fn check_upload_resp(resp: &crate::http1::HttpResponse, digest: &str) -> Result<String> {
@@ -2571,7 +2583,8 @@ pub async fn fetch_object_chunked_with_meta(
                     actual_chunk_sha.as_bytes(),
                     expected_chunk_sha.trim().to_ascii_lowercase().as_bytes(),
                 ) {
-                    if let Some((part_path, _, _)) = part_file.take() {
+                    if let Some((part_path, _, f)) = part_file.take() {
+                        drop(f);
                         let _ = fs::remove_file(part_path);
                     }
                     return Err(NetError::Integrity(

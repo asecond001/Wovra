@@ -45,7 +45,24 @@ fn hundred_thousand_blocks_have_equal_digests() {
 fn golden_files_are_current() {
     for (name, bytes) in samples::files().unwrap() {
         let disk = std::fs::read(samples::dir().join(&name)).unwrap();
-        assert!(disk == bytes, "{name} is out of date; run `wovra-sim samples`");
+        let matches = if name.ends_with(".jsonl") {
+            let normalized: Vec<u8> = disk
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| {
+                    if w == b"\r\n" {
+                        None
+                    } else {
+                        Some(disk[i])
+                    }
+                })
+                .chain(disk.last().copied())
+                .collect();
+            normalized == bytes
+        } else {
+            disk == bytes
+        };
+        assert!(matches, "{name} is out of date; run `wovra-sim samples`");
     }
 }
 

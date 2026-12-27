@@ -1,0 +1,4 @@
+# Keep protocol golden fixtures byte-exact across Unix and Windows checkouts.
+crates/wovra-protocol/samples/*.jsonl text eol=lf
+crates/wovra-protocol/samples/*.pb binary
+crates/wovra-sim/tests/dataset.digest text eol=lf

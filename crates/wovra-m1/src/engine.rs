@@ -1094,9 +1094,11 @@ fn device_id(root: &Path) -> Result<String> {
             use std::io::Write;
             let id = format!("dev-{}", random_hex(&Connection::open_in_memory()?)?);
             let temp = root.join("device_id.new");
-            let mut file = File::create(&temp)?;
-            file.write_all(id.as_bytes())?;
-            file.sync_all()?;
+            {
+                let mut file = File::create(&temp)?;
+                file.write_all(id.as_bytes())?;
+                file.sync_all()?;
+            }
             fs::rename(&temp, &path)?;
             Ok(id)
         }

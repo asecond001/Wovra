@@ -394,10 +394,10 @@ mod windows_discovery_tests {
         let ad = Path::new("/tmp/AppData");
         let path = std::ffi::OsStr::new("/tmp/custom-bin");
         let cands = windows_binary_candidates("codex", Some(lad), Some(ad), Some(path));
-        assert!(cands.contains(&lad.join("Programs/codex/codex.exe")));
-        assert!(cands.contains(&ad.join("npm/codex.cmd")));
-        assert!(cands.contains(&PathBuf::from("/tmp/custom-bin/codex.exe")));
-        assert!(cands.contains(&PathBuf::from("/tmp/custom-bin/codex.cmd")));
+        assert!(cands.contains(&lad.join("Programs").join("codex").join("codex.exe")));
+        assert!(cands.contains(&ad.join("npm").join("codex.cmd")));
+        assert!(cands.contains(&Path::new("/tmp/custom-bin").join("codex.exe")));
+        assert!(cands.contains(&Path::new("/tmp/custom-bin").join("codex.cmd")));
     }
 }
 

@@ -363,12 +363,14 @@ pub struct HomeRuntime {
     conns: Mutex<Vec<ActiveConn>>,
     runner_conns: Mutex<Vec<ActiveRunnerConn>>,
     runner_caps: Mutex<BTreeMap<String, RunnerRegistration>>,
-    upload_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    upload_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Test-only switch to hold outgoing session-revocation WSS frames for out-of-order tests (R5 P1-1).
     hold_session_revokes_for_test: std::sync::atomic::AtomicBool,
     held_session_revokes_for_test: Mutex<Vec<(String, Vec<u8>)>>,
     /// Test-only switch to simulate transient HTTP 503 on `/v1/objects/*` while WSS stays alive (P1-8).
     object_http_unavailable_for_test: std::sync::atomic::AtomicBool,
+    /// Test-only switch to simulate a transient I/O error reading/verifying recoverable `.stage` (P1-2).
+    fail_stage_read_for_test: std::sync::atomic::AtomicBool,
     /// P1-3: Serializes `VerifyLease` (with DB re-check) and `VerifyCancel` enqueueing on Runner
     /// connections so a cancelled assignment can NEVER race a stale `VerifyLease` after `VerifyCancel`.
     verify_dispatch_lock: Mutex<()>,
@@ -1225,6 +1227,11 @@ impl HomeRuntime {
     pub fn set_object_http_unavailable_for_test(&self, unavailable: bool) {
         self.object_http_unavailable_for_test
             .store(unavailable, Ordering::SeqCst);
+    }
+
+    /// Test-only switch to simulate a transient I/O error when verifying a recoverable `.stage` file (P1-2).
+    pub fn set_fail_stage_read_for_test(&self, fail: bool) {
+        self.fail_stage_read_for_test.store(fail, Ordering::SeqCst);
     }
 
     /// Reads the persisted verification assignment row for a task (used in audit/tests, P1-5).
@@ -3616,11 +3623,11 @@ impl HomeRuntime {
         }
     }
 
-    fn upload_lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+    fn upload_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.upload_locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(key.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
 
@@ -4037,6 +4044,7 @@ impl HomeServer {
             hold_session_revokes_for_test: std::sync::atomic::AtomicBool::new(false),
             held_session_revokes_for_test: Mutex::new(Vec::new()),
             object_http_unavailable_for_test: std::sync::atomic::AtomicBool::new(false),
+            fail_stage_read_for_test: std::sync::atomic::AtomicBool::new(false),
             verify_dispatch_lock: Mutex::new(()),
             hold_verify_leases_for_test: std::sync::atomic::AtomicBool::new(false),
             held_verify_leases_for_test: Mutex::new(Vec::new()),
@@ -5361,21 +5369,25 @@ async fn serve_object_upload_status(
         write_json_response(tls, 400, "Bad Request", &json!({ "error": "invalid sha256" })).await?;
         return Ok(());
     }
-    let complete = {
+    let (upload_key, _, part_path, stage_path) =
+        upload_staging_paths(&rt.home_dir, &identity.device, digest, &sess);
+    let lock = rt.upload_lock_for(&upload_key);
+    let _upload_guard = lock.lock().await;
+
+    let complete_len = {
         let db = rt
             .db
             .lock()
             .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        db.object_session_generation(digest, &sess)?.is_some()
+        if db.object_session_generation(digest, &sess)?.is_some() {
+            db.objects.verify_existing(digest).ok().map(|n| n as usize)
+        } else {
+            None
+        }
     };
-    if complete {
-        let total = {
-            let db = rt
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-            db.objects.len(digest).unwrap_or(0) as usize
-        };
+    if let Some(total) = complete_len {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&stage_path);
         write_json_response(
             tls,
             200,
@@ -5385,14 +5397,8 @@ async fn serve_object_upload_status(
         .await?;
         return Ok(());
     }
-    let sess_tag = hex(&sha256(sess.as_bytes()));
-    let upload_key = format!("{}.{}.{}", identity.device, digest, &sess_tag[..16]);
-    let part_path = rt
-        .home_dir
-        .join("objects")
-        .join(".uploads")
-        .join(format!("{upload_key}.part"));
-    let received_through = fs::metadata(&part_path)
+    let received_through = fs::metadata(&stage_path)
+        .or_else(|_| fs::metadata(&part_path))
         .map(|m| m.len() as usize)
         .unwrap_or(0);
     write_json_response(
@@ -5403,6 +5409,49 @@ async fn serve_object_upload_status(
     )
     .await?;
     Ok(())
+}
+
+fn upload_staging_paths(
+    home_dir: &Path,
+    device: &str,
+    digest: &str,
+    sess: &str,
+) -> (String, PathBuf, PathBuf, PathBuf) {
+    let sess_tag = hex(&sha256(sess.as_bytes()));
+    let upload_key = format!("{}.{}.{}", device, digest, &sess_tag[..16]);
+    let upload_dir = home_dir.join("objects").join(".uploads");
+    let part_path = upload_dir.join(format!("{upload_key}.part"));
+    let stage_path = upload_dir.join(format!("{upload_key}.stage"));
+    (upload_key, upload_dir, part_path, stage_path)
+}
+
+/// Verifies a recoverable `<key>.stage` file against `(expected_digest, expected_len)`,
+/// strictly distinguishing:
+/// - `Ok(true)`: regular file with exact length and SHA-256 digest;
+/// - `Ok(false)`: file opened and inspected cleanly, genuinely mismatched/corrupt/non-regular;
+/// - `Err(e)`: transient I/O error (open/metadata/read failure) — caller MUST preserve `.stage`
+///   and return retryable HTTP 503!
+fn verify_file_sha256_and_len(
+    path: &Path,
+    expected_digest: &str,
+    expected_len: usize,
+) -> std::io::Result<bool> {
+    let mut f = fs::File::open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() != expected_len as u64 {
+        return Ok(false);
+    }
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha2::Digest::update(&mut hasher, &buf[..n]);
+    }
+    let actual = hex(hasher.finalize().as_slice());
+    Ok(constant_time_eq(actual.as_bytes(), expected_digest.as_bytes()))
 }
 
 /// Auth-first, session-scoped HTTPS object endpoint supporting:
@@ -5705,66 +5754,201 @@ async fn serve_object_http(
                     return Ok(());
                 }
 
-                let sess_tag = hex(&sha256(sess.as_bytes()));
-                let upload_key = format!("{}.{}.{}", identity.device, digest, &sess_tag[..16]);
-                let upload_dir = rt.home_dir.join("objects").join(".uploads");
-                let part_path = upload_dir.join(format!("{upload_key}.part"));
+                let (upload_key, upload_dir, part_path, stage_path) =
+                    upload_staging_paths(&rt.home_dir, &identity.device, digest, &sess);
+                let lock = rt.upload_lock_for(&upload_key);
+                let _upload_guard = lock.lock().await;
+
+                // P1-2: Check authorization and whether this `(digest, session)` is ALREADY
+                // verified in ObjectStore + registered in HomeDb BEFORE checking `.part` offset!
+                // This makes concurrent multi-chunk commits for the same key idempotent (200 OK, never 409).
+                enum PreCheck {
+                    AlreadyCommitted(u64, u64),
+                    Unauthorized(&'static str),
+                    Proceed,
+                }
+                let pre_check = {
+                    let db = rt
+                        .db
+                        .lock()
+                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
+                        (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
+                            && dev.access.covers(&sess)
+                    });
+                    if !auth_ok {
+                        PreCheck::Unauthorized("write authorization revoked before upload commit")
+                    } else if let Some(session_gen) = db.object_session_generation(digest, &sess)?
+                        && let Ok(existing_len) = db.objects.verify_existing(digest)
+                        && existing_len == total as u64
+                    {
+                        PreCheck::AlreadyCommitted(existing_len, session_gen)
+                    } else {
+                        PreCheck::Proceed
+                    }
+                };
+                match pre_check {
+                    PreCheck::Unauthorized(msg) => {
+                        let _ = fs::remove_file(&part_path);
+                        let _ = fs::remove_file(&stage_path);
+                        write_json_response(
+                            tls,
+                            403,
+                            "Forbidden",
+                            &json!({ "error": msg, "code": "PERMISSION_DENIED" }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    PreCheck::AlreadyCommitted(sz, session_gen) => {
+                        let _ = fs::remove_file(&part_path);
+                        let _ = fs::remove_file(&stage_path);
+                        write_json_response(
+                            tls,
+                            200,
+                            "OK",
+                            &json!({ "sha256": digest, "size": sz, "session": sess, "session_generation": session_gen }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    PreCheck::Proceed => {}
+                }
 
                 enum StageOutcome {
                     NeedMore,
-                    Complete(PathBuf),
+                    ReadyToCommit,
                     NonContiguous(usize),
                     IntegrityMismatch,
+                    TransientIo(String),
                 }
 
-                let lock = rt.upload_lock_for(&upload_key);
-                let stage_outcome = {
-                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    fs::create_dir_all(&upload_dir)?;
-                    let mut f = OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .read(true)
-                        .write(true)
-                        .open(&part_path)?;
-                    let cur_len = f.metadata()?.len() as usize;
-                    if start > cur_len {
-                        StageOutcome::NonContiguous(cur_len)
-                    } else {
-                        f.seek(SeekFrom::Start(start as u64))?;
-                        f.write_all(&body)?;
-                        f.sync_all()?;
-                        if end_incl + 1 < total {
-                            StageOutcome::NeedMore
+                // Recoverable `<key>.stage` from a previously failed publish:
+                // - Strictly distinguish transient I/O errors (`Err(e)`) from genuine content/length
+                //   mismatch (`Ok(false)`).
+                // - On ANY `.stage` stat/open/read I/O error or `.stage -> .part` restore rename
+                //   failure, preserve `<key>.stage` untouched, NEVER create/open an empty `.part`,
+                //   NEVER delete `<key>.stage` merely because `.part` exists, and return HTTP 503!
+                let stage_pre = match fs::symlink_metadata(&stage_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => StageOutcome::NeedMore,
+                    Err(e) => StageOutcome::TransientIo(format!(
+                        "recoverable stage stat failed transiently: {e}"
+                    )),
+                    Ok(_) => {
+                        let verify_res = if rt.fail_stage_read_for_test.load(Ordering::SeqCst) {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "injected transient .stage read I/O error",
+                            ))
                         } else {
-                            // Final chunk received: verify whole-file SHA-256 on disk before commit.
-                            f.set_len(total as u64)?;
-                            f.sync_all()?;
-                            f.seek(SeekFrom::Start(0))?;
-                            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-                            let mut buf = [0u8; 64 * 1024];
-                            loop {
-                                let n = f.read(&mut buf)?;
-                                if n == 0 {
-                                    break;
+                            verify_file_sha256_and_len(&stage_path, digest, total)
+                        };
+                        match verify_res {
+                            Err(e) => StageOutcome::TransientIo(format!(
+                                "recoverable stage read/verify failed transiently: {e}"
+                            )),
+                            Ok(true) => {
+                                if end_incl + 1 == total {
+                                    let _ = fs::remove_file(&part_path);
+                                    StageOutcome::ReadyToCommit
+                                } else {
+                                    // Verified full `.stage` already exists; restore to `.part`
+                                    // without ever deleting `.stage` on failure!
+                                    if part_path.exists()
+                                        && let Err(e) = fs::remove_file(&part_path)
+                                        && e.kind() != std::io::ErrorKind::NotFound
+                                    {
+                                        StageOutcome::TransientIo(format!(
+                                            "stale part cleanup before stage restore failed: {e}"
+                                        ))
+                                    } else if let Err(e) = fs::rename(&stage_path, &part_path) {
+                                        StageOutcome::TransientIo(format!(
+                                            "stage restore rename failed transiently: {e}"
+                                        ))
+                                    } else {
+                                        StageOutcome::NeedMore
+                                    }
                                 }
-                                sha2::Digest::update(&mut hasher, &buf[..n]);
                             }
-                            let actual_full = hex(hasher.finalize().as_slice());
-                            drop(f);
-                            if !constant_time_eq(actual_full.as_bytes(), digest.as_bytes()) {
-                                let _ = fs::remove_file(&part_path);
-                                StageOutcome::IntegrityMismatch
-                            } else {
-                                StageOutcome::Complete(part_path.clone())
+                            Ok(false) => {
+                                // Only delete `.stage` when cleanly confirmed corrupt/mismatched!
+                                if let Err(e) = fs::remove_file(&stage_path)
+                                    && e.kind() != std::io::ErrorKind::NotFound
+                                {
+                                    StageOutcome::TransientIo(format!(
+                                        "corrupt stage removal failed transiently: {e}"
+                                    ))
+                                } else {
+                                    StageOutcome::NeedMore
+                                }
                             }
                         }
                     }
                 };
 
-                let complete_commit = match stage_outcome {
-                    StageOutcome::NeedMore => None,
-                    StageOutcome::Complete(p) => Some(p),
+                let stage_outcome = match stage_pre {
+                    StageOutcome::ReadyToCommit => StageOutcome::ReadyToCommit,
+                    StageOutcome::TransientIo(msg) => StageOutcome::TransientIo(msg),
+                    _ => {
+                        fs::create_dir_all(&upload_dir)?;
+                        let mut f = OpenOptions::new()
+                            .create(true)
+                            .truncate(false)
+                            .read(true)
+                            .write(true)
+                            .open(&part_path)?;
+                        let cur_len = f.metadata()?.len() as usize;
+                        if start > cur_len {
+                            StageOutcome::NonContiguous(cur_len)
+                        } else {
+                            f.seek(SeekFrom::Start(start as u64))?;
+                            f.write_all(&body)?;
+                            f.sync_all()?;
+                            if end_incl + 1 < total {
+                                StageOutcome::NeedMore
+                            } else {
+                                // Final chunk received: verify whole-file SHA-256 on disk before commit.
+                                f.set_len(total as u64)?;
+                                f.sync_all()?;
+                                f.seek(SeekFrom::Start(0))?;
+                                let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+                                let mut buf = [0u8; 64 * 1024];
+                                loop {
+                                    let n = f.read(&mut buf)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    sha2::Digest::update(&mut hasher, &buf[..n]);
+                                }
+                                let actual_full = hex(hasher.finalize().as_slice());
+                                drop(f);
+                                if !constant_time_eq(actual_full.as_bytes(), digest.as_bytes()) {
+                                    let _ = fs::remove_file(&part_path);
+                                    StageOutcome::IntegrityMismatch
+                                } else {
+                                    // Move `.part` to deterministic recoverable `<key>.stage` under `_upload_guard`.
+                                    match fs::rename(&part_path, &stage_path) {
+                                        Ok(()) => StageOutcome::ReadyToCommit,
+                                        Err(e) => StageOutcome::TransientIo(format!(
+                                            "staging rename failed transiently: {e}"
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                match stage_outcome {
+                    StageOutcome::NeedMore => {
+                        write_json_response(
+                            tls,
+                            202,
+                            "Accepted",
+                            &json!({ "received_through": end_incl + 1, "total": total }),
+                        )
+                        .await?;
+                    }
                     StageOutcome::NonContiguous(cur_len) => {
                         write_json_response(
                             tls,
@@ -5773,7 +5957,6 @@ async fn serve_object_http(
                             &json!({ "error": "non-contiguous chunk offset", "received_through": cur_len }),
                         )
                         .await?;
-                        return Ok(());
                     }
                     StageOutcome::IntegrityMismatch => {
                         write_json_response(
@@ -5783,58 +5966,99 @@ async fn serve_object_http(
                             &json!({ "error": "ERR_INTEGRITY: assembled object sha256 mismatch" }),
                         )
                         .await?;
-                        return Ok(());
                     }
-                };
-
-                if let Some(staged_path) = complete_commit {
-                    // Re-check device write authorization & session scope atomically right before commit!
-                    let commit_res = {
-                        let mut db = rt
-                            .db
-                            .lock()
-                            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-                        let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
-                            (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
-                                && dev.access.covers(&sess)
-                        });
-                        if !auth_ok {
-                            let _ = fs::remove_file(&staged_path);
-                            Err((403u16, "write authorization revoked before upload commit"))
-                        } else {
-                            let sz = db.objects.commit_staged_file(digest, &staged_path)?;
-                            let session_gen = db.register_object_for_session(digest, sz, &sess)?;
-                            Ok((sz, session_gen))
+                    StageOutcome::TransientIo(msg) => {
+                        write_json_response(
+                            tls,
+                            503,
+                            "Service Unavailable",
+                            &json!({ "error": msg }),
+                        )
+                        .await?;
+                    }
+                    StageOutcome::ReadyToCommit => {
+                        enum CommitReply {
+                            Ok(u64, u64),
+                            Forbidden(&'static str),
+                            TransientIo(String),
+                            Corrupt(String),
                         }
-                    };
-                    match commit_res {
-                        Ok((sz, session_gen)) => {
-                            write_json_response(
-                                tls,
-                                200,
-                                "OK",
-                                &json!({ "sha256": digest, "size": sz, "session": sess, "session_generation": session_gen }),
-                            )
-                            .await?;
-                        }
-                        Err((status, msg)) => {
-                            write_json_response(
-                                tls,
-                                status,
-                                "Forbidden",
-                                &json!({ "error": msg, "code": "PERMISSION_DENIED" }),
-                            )
-                            .await?;
+                        let commit_res = {
+                            let mut db = rt
+                                .db
+                                .lock()
+                                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                            let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
+                                (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
+                                    && dev.access.covers(&sess)
+                            });
+                            if !auth_ok {
+                                let _ = fs::remove_file(&stage_path);
+                                let _ = fs::remove_file(&part_path);
+                                CommitReply::Forbidden("write authorization revoked before upload commit")
+                            } else {
+                                match db.objects.commit_staged_file(digest, &stage_path) {
+                                    Ok(sz) => match db.register_object_for_session(digest, sz, &sess) {
+                                        Ok(session_gen) => {
+                                            let _ = fs::remove_file(&part_path);
+                                            let _ = fs::remove_file(&stage_path);
+                                            CommitReply::Ok(sz, session_gen)
+                                        }
+                                        Err(wovra_store::StoreError::Io(e)) => {
+                                            CommitReply::TransientIo(e.to_string())
+                                        }
+                                        Err(e) => CommitReply::Corrupt(e.to_string()),
+                                    },
+                                    Err(wovra_store::StoreError::Io(e)) => {
+                                        // Preserve recoverable `<key>.stage` on publish I/O failure!
+                                        CommitReply::TransientIo(e.to_string())
+                                    }
+                                    Err(e) => {
+                                        // Preserve `<key>.stage` when target is invalid/corrupt!
+                                        CommitReply::Corrupt(e.to_string())
+                                    }
+                                }
+                            }
+                        };
+                        match commit_res {
+                            CommitReply::Ok(sz, session_gen) => {
+                                write_json_response(
+                                    tls,
+                                    200,
+                                    "OK",
+                                    &json!({ "sha256": digest, "size": sz, "session": sess, "session_generation": session_gen }),
+                                )
+                                .await?;
+                            }
+                            CommitReply::Forbidden(msg) => {
+                                write_json_response(
+                                    tls,
+                                    403,
+                                    "Forbidden",
+                                    &json!({ "error": msg, "code": "PERMISSION_DENIED" }),
+                                )
+                                .await?;
+                            }
+                            CommitReply::TransientIo(msg) => {
+                                write_json_response(
+                                    tls,
+                                    503,
+                                    "Service Unavailable",
+                                    &json!({ "error": format!("object publish transiently failed: {msg}") }),
+                                )
+                                .await?;
+                            }
+                            CommitReply::Corrupt(msg) => {
+                                write_json_response(
+                                    tls,
+                                    500,
+                                    "Internal Server Error",
+                                    &json!({ "error": format!("object publish failed: {msg}") }),
+                                )
+                                .await?;
+                            }
                         }
                     }
-                } else {
-                    write_json_response(
-                        tls,
-                        202,
-                        "Accepted",
-                        &json!({ "received_through": end_incl + 1, "total": total }),
-                    )
-                    .await?;
                 }
                 return Ok(());
             }
@@ -5852,7 +6076,17 @@ async fn serve_object_http(
                 .await?;
                 return Ok(());
             }
+            let (upload_key, _, part_path, stage_path) =
+                upload_staging_paths(&rt.home_dir, &identity.device, digest, &sess);
+            let lock = rt.upload_lock_for(&upload_key);
+            let _upload_guard = lock.lock().await;
             // Re-verify write permission before commit.
+            enum SingleCommitReply {
+                Ok(String, u64),
+                Forbidden(&'static str),
+                TransientIo(String),
+                Corrupt(String),
+            }
             let commit_res = {
                 let mut db = rt
                     .db
@@ -5863,14 +6097,25 @@ async fn serve_object_http(
                         && dev.access.covers(&sess)
                 });
                 if !auth_ok {
-                    Err("write authorization revoked before upload commit")
+                    let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_file(&stage_path);
+                    SingleCommitReply::Forbidden("write authorization revoked before upload commit")
                 } else {
-                    let (stored, session_gen) = db.put_object_for_session(&body, &sess)?;
-                    Ok((stored, session_gen))
+                    match db.put_object_for_session(&body, &sess) {
+                        Ok((stored, session_gen)) => {
+                            let _ = fs::remove_file(&part_path);
+                            let _ = fs::remove_file(&stage_path);
+                            SingleCommitReply::Ok(stored, session_gen)
+                        }
+                        Err(wovra_store::StoreError::Io(e)) => {
+                            SingleCommitReply::TransientIo(e.to_string())
+                        }
+                        Err(e) => SingleCommitReply::Corrupt(e.to_string()),
+                    }
                 }
             };
             match commit_res {
-                Ok((stored, session_gen)) => {
+                SingleCommitReply::Ok(stored, session_gen) => {
                     write_json_response(
                         tls,
                         200,
@@ -5879,12 +6124,30 @@ async fn serve_object_http(
                     )
                     .await?;
                 }
-                Err(msg) => {
+                SingleCommitReply::Forbidden(msg) => {
                     write_json_response(
                         tls,
                         403,
                         "Forbidden",
                         &json!({ "error": msg, "code": "PERMISSION_DENIED" }),
+                    )
+                    .await?;
+                }
+                SingleCommitReply::TransientIo(msg) => {
+                    write_json_response(
+                        tls,
+                        503,
+                        "Service Unavailable",
+                        &json!({ "error": format!("object publish transiently failed: {msg}") }),
+                    )
+                    .await?;
+                }
+                SingleCommitReply::Corrupt(msg) => {
+                    write_json_response(
+                        tls,
+                        500,
+                        "Internal Server Error",
+                        &json!({ "error": format!("object publish failed: {msg}") }),
                     )
                     .await?;
                 }

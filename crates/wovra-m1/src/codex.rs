@@ -689,7 +689,11 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("danger")));
 
         let cfg = CodexAdapter::exec_config(Path::new("/w"), Path::new("/s/t"), &["src/a b.rs".into()]).unwrap();
-        assert!(cfg.contains("\"/w\" = \"read\"\n") && cfg.contains("\"/w/src/a b.rs\" = \"write\"\n"), "{cfg}");
+        let expected_write = serde_json::to_string(&Path::new("/w").join("src/a b.rs").display().to_string()).unwrap();
+        assert!(
+            cfg.contains("\"/w\" = \"read\"\n") && cfg.contains(&format!("{expected_write} = \"write\"\n")),
+            "{cfg}"
+        );
         assert!(cfg.contains("\":slash_tmp\" = \"deny\"") && cfg.contains("enabled = false"));
         let err = CodexAdapter::exec_config(Path::new("/w"), Path::new("/t"), &["../x".into()]).unwrap_err();
         assert_eq!(err.code(), ErrorCode::PatternInvalid);

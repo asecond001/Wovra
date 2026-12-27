@@ -825,11 +825,16 @@ mod tests {
 
     #[test]
     fn a_broken_setting_is_reported_instead_of_ignored() {
-        let vars = |list: &'static [(&str, &str)]| {
-            move |name: &str| list.iter().find(|(n, _)| *n == name).map(|(_, v)| OsString::from(v))
+        let existing_bin = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let vars = |list: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> =
+                list.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
+            move |name: &str| {
+                owned.iter().find(|(n, _)| n == name).map(|(_, v)| OsString::from(v))
+            }
         };
         let c = AcpConfig::from_vars(vars(&[
-            ("WOVRA_ACP_BIN", "/bin/sh"),
+            ("WOVRA_ACP_BIN", existing_bin.as_str()),
             ("WOVRA_ACP_ARGS", r#"["--stdio","a b"]"#),
             ("WOVRA_ACP_ENV", "AGENT_KEY, MISSING"),
             ("AGENT_KEY", "KEY-VALUE"),
@@ -838,7 +843,10 @@ mod tests {
         assert_eq!((c.args.len(), c.network, c.env.len()), (2, true, 1));
         assert!(!format!("{c:?}").contains("KEY-VALUE"));
         assert!(AcpAdapter::new(c).usable_binary().is_ok());
-        let c = AcpConfig::from_vars(vars(&[("WOVRA_ACP_BIN", "/bin/sh"), ("WOVRA_ACP_ARGS", "--stdio")]));
+        let c = AcpConfig::from_vars(vars(&[
+            ("WOVRA_ACP_BIN", existing_bin.as_str()),
+            ("WOVRA_ACP_ARGS", "--stdio"),
+        ]));
         assert_eq!(AcpAdapter::new(c).info().error_code.as_deref(), Some("ERR_ACP_UNAVAILABLE"));
         assert!(!AcpAdapter::new(AcpConfig::default()).info().available);
     }

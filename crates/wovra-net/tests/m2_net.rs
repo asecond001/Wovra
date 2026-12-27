@@ -3867,3 +3867,170 @@ async fn r9_item3_max_4096_sessions_64b_all_only_all_chunks_sessions_and_kept_se
     sync.shutdown().await;
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn p1_concurrent_same_key_chunked_uploads_commit_cleanly_without_part_race() {
+    use wovra_net::pki::{mtls_client_config, server_name_for_addr};
+
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path(), "w-conc-up"))
+        .await
+        .unwrap();
+    let id = pair_device(
+        &srv,
+        "dev-conc-up",
+        "dev-conc-up",
+        vec![Role::Read, Role::Submit],
+        SessionAccessSpec::All,
+    )
+    .await;
+
+    // 1. True multi-chunk (> 1 MiB = 1.5 MiB) barrier-synchronized concurrent final-chunk commit:
+    //    Both uploaders A and B receive Chunk 0 (0..1 MiB) ACK, wait at the barrier, and then
+    //    concurrently submit the final chunk (1 MiB..1.5 MiB) for the exact same `(device, digest, session)`.
+    //    Both MUST succeed with HTTP 200 (ZERO 409 Conflict!) and leave zero `.part`/`.stage` files!
+    let total = OBJECT_CHUNK_BYTES + 512 * 1024;
+    let payload: Arc<Vec<u8>> = Arc::new(
+        (0..total)
+            .map(|i| ((i.wrapping_mul(37) + 11) % 251) as u8)
+            .collect(),
+    );
+    let expected_sha = hex(&sha256(&payload));
+    let chunk0_sha = hex(&sha256(&payload[..OBJECT_CHUNK_BYTES]));
+    let chunk1_sha = hex(&sha256(&payload[OBJECT_CHUNK_BYTES..]));
+
+    async fn put_chunk_raw(
+        identity: &wovra_net::PairedIdentity,
+        digest: &str,
+        start: usize,
+        chunk: &[u8],
+        total: usize,
+        chunk_sha: &str,
+    ) -> wovra_net::http1::HttpResponse {
+        let cfg = mtls_client_config(
+            &identity.home_cert_fp,
+            &identity.client_cert_pem,
+            &identity.client_key_pem,
+        )
+        .unwrap();
+        let tcp = tokio::net::TcpStream::connect(&identity.sync_addr).await.unwrap();
+        let sni = server_name_for_addr(&identity.sync_addr).unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(cfg)
+            .connect(sni, tcp)
+            .await
+            .unwrap();
+        let cr = format!("bytes {start}-{}/{total}", start + chunk.len() - 1);
+        let path = format!("/v1/objects/{digest}");
+        let headers = vec![
+            ("Content-Type", "application/octet-stream"),
+            ("X-Wovra-Session", "main"),
+            ("Content-Range", cr.as_str()),
+            ("X-Wovra-Chunk-Sha256", chunk_sha),
+        ];
+        wovra_net::http1::send_http_request(
+            &mut tls,
+            "PUT",
+            &path,
+            &identity.sync_addr,
+            &headers,
+            chunk,
+            64 * 1024,
+        )
+        .await
+        .unwrap()
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut race_joins = Vec::new();
+    for _ in 0..2 {
+        let id_c = id.clone();
+        let bytes = Arc::clone(&payload);
+        let sha_c = expected_sha.clone();
+        let c0_sha = chunk0_sha.clone();
+        let c1_sha = chunk1_sha.clone();
+        let bar = Arc::clone(&barrier);
+        race_joins.push(tokio::spawn(async move {
+            let r0 = put_chunk_raw(&id_c, &sha_c, 0, &bytes[..OBJECT_CHUNK_BYTES], total, &c0_sha).await;
+            assert_eq!(r0.status, 202, "chunk 0 must be accepted, got {}: {}", r0.status, String::from_utf8_lossy(&r0.body));
+            // Wait until BOTH uploaders have chunk 0 ACK before racing on the final chunk!
+            bar.wait().await;
+            let r1 = put_chunk_raw(
+                &id_c,
+                &sha_c,
+                OBJECT_CHUNK_BYTES,
+                &bytes[OBJECT_CHUNK_BYTES..],
+                total,
+                &c1_sha,
+            )
+            .await;
+            assert_eq!(
+                r1.status,
+                200,
+                "concurrent multi-chunk final commit MUST return idempotent 200 OK (never 409), got {}: {}",
+                r1.status,
+                String::from_utf8_lossy(&r1.body)
+            );
+            let v: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+            assert_eq!(v["sha256"].as_str(), Some(sha_c.as_str()));
+            assert_eq!(v["size"].as_u64(), Some(total as u64));
+        }));
+    }
+    for j in race_joins {
+        j.await.unwrap();
+    }
+
+    let got = fetch_object_chunked(&id, &expected_sha, Some("main"), None)
+        .await
+        .unwrap();
+    assert_eq!(got, *payload);
+    let st = wovra_net::query_upload_status_mtls(&id, &expected_sha, "main")
+        .await
+        .unwrap();
+    assert!(st.complete);
+    assert_eq!(st.received_through, total);
+
+    // 2. Also verify 4-way full multi-chunk `upload_object_chunked_from` concurrency on a second 1.5 MiB object.
+    let payload2: Arc<Vec<u8>> = Arc::new(
+        (0..total)
+            .map(|i| ((i.wrapping_mul(19) + 5) % 251) as u8)
+            .collect(),
+    );
+    let expected_sha2 = hex(&sha256(&payload2));
+    let barrier2 = Arc::new(tokio::sync::Barrier::new(4));
+    let mut joins2 = Vec::new();
+    for _ in 0..4 {
+        let id_c = id.clone();
+        let bytes = Arc::clone(&payload2);
+        let bar = Arc::clone(&barrier2);
+        joins2.push(tokio::spawn(async move {
+            bar.wait().await;
+            upload_object_chunked_from(&id_c, &bytes, Some("main"), 0).await
+        }));
+    }
+    for j in joins2 {
+        assert_eq!(j.await.unwrap().unwrap(), expected_sha2);
+    }
+    assert_eq!(
+        fetch_object_chunked(&id, &expected_sha2, Some("main"), None)
+            .await
+            .unwrap(),
+        *payload2
+    );
+
+    // Ensure ZERO `.part` or `.stage` leftovers remain in `.uploads/`.
+    let upload_dir = dir.path().join("objects").join(".uploads");
+    if upload_dir.is_dir() {
+        let leftover: Vec<_> = std::fs::read_dir(&upload_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                s.ends_with(".part") || s.ends_with(".stage")
+            })
+            .collect();
+        assert!(leftover.is_empty(), "leftover upload staging files: {leftover:?}");
+    }
+
+    srv.stop().await;
+}

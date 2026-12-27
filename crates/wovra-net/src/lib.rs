@@ -32,6 +32,7 @@ pub use client::{
 };
 pub use discovery::{BONJOUR_SERVICE_TYPE, DiscoveryBeacon};
 pub use error::{NetError, Result};
+pub use http1::OBJECT_CHUNK_BYTES;
 pub use pairing::{
     CreatedInvite, PairedIdentity, PairingSession, PendingPairingSummary, QrPairingPayload,
     RateLimitConfig, compute_short_code, pair_begin, pair_finish, pair_finish_with_timeout,

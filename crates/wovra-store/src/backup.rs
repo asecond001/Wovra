@@ -742,6 +742,7 @@ pub fn create_encrypted_backup(
         f.sync_all()?;
     }
     fs::rename(&tmp_out, out_path)?;
+    #[cfg(unix)]
     if let Some(parent) = out_path.parent()
         && let Ok(dir_f) = File::open(parent)
     {
@@ -966,6 +967,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
     // 6. Atomically publish staged `RestoredReadOnly` directory to `target` + fsync parent dir.
     fs::rename(&staging_path, &target)?;
     guard.disarm();
+    #[cfg(unix)]
     if let Ok(dir_f) = File::open(parent) {
         let _ = dir_f.sync_all();
     }

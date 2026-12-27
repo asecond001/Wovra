@@ -227,3 +227,118 @@ fn sqlite_matches_the_reference_model() {
         }
     }
 }
+
+#[test]
+fn object_store_refuses_corrupt_or_dir_target_preserves_staged_and_handles_concurrent_puts() {
+    use wovra_protocol::{hex, sha256};
+    use wovra_store::ObjectStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStore::open(dir.path().join("objects")).unwrap();
+
+    // 1. Target occupied by a directory -> `commit_staged_file` & `put` MUST fail and PRESERVE staged file!
+    let payload_dir = b"payload-whose-dest-is-a-directory";
+    let digest_dir = hex(&sha256(payload_dir));
+    let dest_as_dir = store.path(&digest_dir);
+    std::fs::create_dir_all(&dest_as_dir).unwrap();
+    let staged_dir = dir.path().join("staged-for-dir.bin");
+    std::fs::write(&staged_dir, payload_dir).unwrap();
+    assert!(
+        matches!(store.commit_staged_file(&digest_dir, &staged_dir), Err(StoreError::Corrupt(_))),
+        "commit_staged_file must fail when destination is a directory"
+    );
+    assert!(
+        staged_dir.is_file(),
+        "commit_staged_file must preserve valid staged_path when destination is invalid"
+    );
+    assert!(
+        matches!(store.put(payload_dir), Err(StoreError::Corrupt(_))),
+        "put must fail when destination is a directory"
+    );
+
+    // 2. Target occupied by a corrupted file -> `commit_staged_file` & `put` MUST fail and PRESERVE staged file!
+    let payload_corrupt = b"valid-payload-whose-dest-is-corrupt";
+    let digest_corrupt = hex(&sha256(payload_corrupt));
+    let dest_corrupt = store.path(&digest_corrupt);
+    std::fs::create_dir_all(dest_corrupt.parent().unwrap()).unwrap();
+    std::fs::write(&dest_corrupt, b"corrupted-bytes-on-disk").unwrap();
+    let staged_corrupt = dir.path().join("staged-for-corrupt.bin");
+    std::fs::write(&staged_corrupt, payload_corrupt).unwrap();
+    assert!(
+        matches!(store.commit_staged_file(&digest_corrupt, &staged_corrupt), Err(StoreError::Corrupt(_))),
+        "commit_staged_file must refuse to reuse a corrupted existing target"
+    );
+    assert!(
+        staged_corrupt.is_file(),
+        "commit_staged_file must preserve valid staged_path when destination is corrupt"
+    );
+    assert!(
+        matches!(store.put(payload_corrupt), Err(StoreError::Corrupt(_))),
+        "put must refuse to reuse a corrupted existing target"
+    );
+
+    // 3a. Publish failure when shard dir creation is blocked -> MUST fail & preserve staged_path!
+    let payload_blocked = b"payload-with-blocked-shard-dir";
+    let digest_blocked = hex(&sha256(payload_blocked));
+    let shard_file = store.root().join(&digest_blocked[..2]);
+    std::fs::write(&shard_file, b"blocks-shard-directory-creation").unwrap();
+    let staged_blocked = dir.path().join("staged-blocked.bin");
+    std::fs::write(&staged_blocked, payload_blocked).unwrap();
+    assert!(
+        store.commit_staged_file(&digest_blocked, &staged_blocked).is_err(),
+        "commit_staged_file must return error when publish cannot complete"
+    );
+    assert!(
+        staged_blocked.is_file(),
+        "commit_staged_file must preserve staged_path when publish fails without valid destination"
+    );
+    std::fs::remove_file(&shard_file).unwrap();
+
+    // 3b. Direct `fs::rename` failure (non-writable destination shard dir on Unix) -> MUST fail & preserve staged_path!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shard_dir = store.root().join(&digest_blocked[..2]);
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::set_permissions(&shard_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let rename_res = store.commit_staged_file(&digest_blocked, &staged_blocked);
+        std::fs::set_permissions(&shard_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            rename_res.is_err(),
+            "commit_staged_file must fail when fs::rename into destination shard fails"
+        );
+        assert!(
+            staged_blocked.is_file(),
+            "commit_staged_file must preserve staged_path when fs::rename fails and no valid target exists"
+        );
+    }
+
+    // Once unblocked, the preserved staged file commits cleanly!
+    assert_eq!(
+        store.commit_staged_file(&digest_blocked, &staged_blocked).unwrap(),
+        payload_blocked.len() as u64
+    );
+    assert!(!staged_blocked.exists());
+    assert_eq!(store.get(&digest_blocked).unwrap(), payload_blocked);
+
+    // 4. Multi-threaded concurrent `put` of identical bytes succeeds deterministically with unique temp paths.
+    let shared_store = Arc::new(ObjectStore::open(dir.path().join("objects-conc")).unwrap());
+    let shared_payload = Arc::new(b"concurrent-identical-object-payload-bytes".to_vec());
+    let expected_digest = hex(&sha256(&shared_payload));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let st = Arc::clone(&shared_store);
+            let pl = Arc::clone(&shared_payload);
+            let bar = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                bar.wait();
+                st.put(&pl).unwrap()
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), expected_digest);
+    }
+    assert_eq!(shared_store.get(&expected_digest).unwrap(), *shared_payload);
+}

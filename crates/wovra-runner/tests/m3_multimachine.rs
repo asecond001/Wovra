@@ -8633,6 +8633,207 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
     srv.stop().await;
 }
 
+/// P1-2: Final-chunk write succeeds but publish/commit fails -> server preserves recoverable `<key>.stage`,
+/// status probe reports `complete == false` (never false-positive!), client/runner NEVER skip PUTs or
+/// delete `.pending`, and after unblocking + restart recovery the object commits, registers, and cleans
+/// all `.part`/`.stage`/`.pending` files!
+#[tokio::test]
+async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_succeeds_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().join("home");
+    let srv = HomeServer::start(HomeServerConfig::local(&home_dir, "ws-p12"))
+        .await
+        .unwrap();
+    let id = pair_device(
+        &srv,
+        "runner-p12",
+        vec![Role::Read, Role::Submit, Role::Execute],
+        SessionAccessSpec::All,
+    )
+    .await;
+
+    // 1.5 MiB payload (> 1 MiB chunk size).
+    let total = wovra_net::OBJECT_CHUNK_BYTES + 512 * 1024;
+    let payload: Vec<u8> = (0..total).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+    let digest = hex(&sha256(&payload));
+
+    // Block destination shard prefix with a regular file so `commit_staged_file` fails with I/O error
+    // right after the final chunk is written and verified into `<key>.stage`!
+    let shard_blocker = home_dir.join("objects").join(&digest[..2]);
+    fs::write(&shard_blocker, b"block-shard-dir-publish").unwrap();
+
+    // 1. First upload attempt MUST fail (HTTP 503) — never report success!
+    let first_err = upload_object_chunked_from(&id, &payload, Some("main"), 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(first_err, wovra_net::NetError::Network(_)),
+        "publish I/O failure must surface as retryable Network/503 error, got {first_err:?}"
+    );
+
+    // Verify `<key>.stage` is preserved on disk and status reports `complete == false, received_through == total`.
+    let sess_tag = hex(&sha256(b"main"));
+    let upload_key = format!("runner-p12.{digest}.{}", &sess_tag[..16]);
+    let upload_dir = home_dir.join("objects").join(".uploads");
+    let part_path = upload_dir.join(format!("{upload_key}.part"));
+    let stage_path = upload_dir.join(format!("{upload_key}.stage"));
+    assert!(
+        stage_path.is_file() && fs::metadata(&stage_path).unwrap().len() == total as u64,
+        "recoverable <key>.stage must be preserved after publish failure"
+    );
+    let st_blocked = query_upload_status_mtls(&id, &digest, "main").await.unwrap();
+    assert!(
+        !st_blocked.complete && st_blocked.received_through == total,
+        "upload status must report complete=false with staged byte count, got {st_blocked:?}"
+    );
+
+    // 2. While still blocked: direct `upload_object_chunked_from(..., start_offset = total)` AND
+    //    `upload_artifact_bytes` AND `upload_artifact_with_resume_retry` (with short stop-line)
+    //    MUST ALL refuse false success and preserve `.pending`!
+    assert!(
+        upload_object_chunked_from(&id, &payload, Some("main"), total)
+            .await
+            .is_err(),
+        "start_offset == total MUST NOT skip PUTs and return Ok!"
+    );
+    assert!(
+        upload_artifact_bytes(&id, "main", &payload).await.is_err(),
+        "upload_artifact_bytes MUST NOT falsely succeed when complete==false and received_through==total!"
+    );
+
+    let pending_dir = dir.path().join("pending");
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(Some(
+        std::time::Instant::now() + Duration::from_millis(220),
+    ));
+    let retry_blocked = upload_artifact_with_resume_retry(
+        &id,
+        "main",
+        &payload,
+        &pending_dir,
+        "bundle",
+        &cancel_rx,
+        &stop_rx,
+    )
+    .await;
+    assert!(
+        retry_blocked.is_err(),
+        "upload_artifact_with_resume_retry must fail while publish stays blocked"
+    );
+    let pending_file = pending_dir.join(format!("bundle-{digest}.pending"));
+    assert!(
+        pending_file.is_file(),
+        ".pending artifact MUST remain preserved on disk when publish fails"
+    );
+    assert!(
+        stage_path.is_file(),
+        "recoverable <key>.stage MUST remain preserved across failed retries"
+    );
+
+    // 3. REAL Home server stop + restart on the same `home_dir`!
+    srv.stop().await;
+    fs::remove_file(&shard_blocker).unwrap();
+
+    let srv_restarted = HomeServer::start(HomeServerConfig::local(&home_dir, "ws-p12"))
+        .await
+        .unwrap();
+    let mut id_restarted = id.clone();
+    id_restarted.sync_addr = srv_restarted.sync_addr().to_string();
+
+    // 4. After real restart, inject a transient `.stage` read I/O failure ->
+    //    server MUST return retryable HTTP 503 (NEVER 409!), MUST preserve `<key>.stage` and `.pending`,
+    //    and MUST NOT create a zero-byte `.part`!
+    srv_restarted.runtime().set_fail_stage_read_for_test(true);
+    let stage_io_err = upload_object_chunked_from(&id_restarted, &payload, Some("main"), total)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stage_io_err, wovra_net::NetError::Network(ref m) if m.contains("503")),
+        "transient .stage read I/O error MUST return retryable HTTP 503 (never 409!), got {stage_io_err:?}"
+    );
+    assert!(
+        stage_path.is_file() && fs::metadata(&stage_path).unwrap().len() == total as u64,
+        "transient .stage read I/O error MUST preserve <key>.stage intact"
+    );
+    assert!(
+        !part_path.exists(),
+        "transient .stage read I/O error MUST NOT create a zero-byte .part"
+    );
+
+    // Also verify `upload_artifact_with_resume_retry` keeps `.pending` and `<key>.stage` intact under transient 503!
+    let _ = stop_tx.send(Some(
+        std::time::Instant::now() + Duration::from_millis(220),
+    ));
+    let retry_stage_io = upload_artifact_with_resume_retry(
+        &id_restarted,
+        "main",
+        &payload,
+        &pending_dir,
+        "bundle",
+        &cancel_rx,
+        &stop_rx,
+    )
+    .await;
+    assert!(
+        retry_stage_io.is_err(),
+        "upload_artifact_with_resume_retry must not falsely succeed under transient .stage read 503"
+    );
+    assert!(
+        pending_file.is_file(),
+        ".pending MUST remain preserved under transient .stage read 503"
+    );
+    assert!(
+        stage_path.is_file() && !part_path.exists(),
+        "<key>.stage MUST remain preserved without creating empty .part"
+    );
+
+    // 5. Clear transient `.stage` read I/O fault -> recovers cleanly from `<key>.stage` on restarted Home,
+    //    commits & registers object, deletes `.pending`, and leaves ZERO `.part`/`.stage` files!
+    srv_restarted.runtime().set_fail_stage_read_for_test(false);
+    let _ = stop_tx.send(None);
+    let committed_sha = upload_artifact_with_resume_retry(
+        &id_restarted,
+        "main",
+        &payload,
+        &pending_dir,
+        "bundle",
+        &cancel_rx,
+        &stop_rx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(committed_sha, digest);
+    assert!(
+        !pending_file.exists(),
+        ".pending file must be cleaned up once restarted Home confirms commit & registration"
+    );
+    let st_done = query_upload_status_mtls(&id_restarted, &digest, "main")
+        .await
+        .unwrap();
+    assert!(st_done.complete && st_done.received_through == total);
+    let downloaded =
+        download_artifact_bytes(&id_restarted, "main", &digest, &dir.path().join("dl-cache"))
+            .await
+            .unwrap();
+    assert_eq!(downloaded, payload);
+
+    let leftovers: Vec<_> = fs::read_dir(&upload_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.ends_with(".part") || s.ends_with(".stage")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "all .part/.stage files must be cleaned after recovery commit, found {leftovers:?}"
+    );
+
+    srv_restarted.stop().await;
+}
+
 /// P1-9: Explicit Windows CI assertion confirming production isolation stays strictly fail-closed
 /// on Windows (never relaxes arbitrary CLI sandbox execution).
 #[cfg(windows)]

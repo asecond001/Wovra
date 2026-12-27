@@ -1615,6 +1615,19 @@ pub fn extract_restricted_snapshot_full(
     })
 }
 
+fn resume_offset_for_incomplete(received_through: usize, total_len: usize) -> usize {
+    if total_len == 0 {
+        0
+    } else if received_through >= total_len {
+        // P1-2: Home reported `complete == false` even though staged bytes reached EOF
+        // (e.g., previous commit/publish failed). Never skip PUTs — rewind to the final
+        // chunk start so Home explicitly re-runs commit + registration!
+        ((total_len - 1) / wovra_net::OBJECT_CHUNK_BYTES) * wovra_net::OBJECT_CHUNK_BYTES
+    } else {
+        received_through
+    }
+}
+
 /// Uploads artifact bytes (Git bundle, restricted snapshot, or verification log) to Home's
 /// 1 MiB resumable chunked mTLS HTTPS object store, querying Home's exact server-confirmed
 /// offset before resuming so interrupted transfers never restart from byte 0 (P1-10).
@@ -1626,7 +1639,7 @@ pub async fn upload_artifact_bytes(
     let digest = hex(&sha256(bytes));
     let start_offset = match query_upload_status_mtls(identity, &digest, session).await {
         Ok(st) if st.complete => return Ok(digest),
-        Ok(st) if st.received_through <= bytes.len() => st.received_through,
+        Ok(st) => resume_offset_for_incomplete(st.received_through, bytes.len()),
         _ => 0,
     };
     let uploaded = upload_object_chunked_from(identity, bytes, Some(session), start_offset).await?;
@@ -1717,8 +1730,7 @@ pub async fn upload_artifact_with_resume_retry(
                 let _ = fs::remove_file(&pending_path);
                 return Ok(digest);
             }
-            Ok(st) if st.received_through <= bytes.len() => st.received_through,
-            Ok(_) => 0,
+            Ok(st) => resume_offset_for_incomplete(st.received_through, bytes.len()),
             Err(NetError::Network(_) | NetError::Io(_)) => {
                 wait_or_cancel(
                     tokio::time::sleep(Duration::from_millis(backoff_ms)),

@@ -37,93 +37,151 @@ pub fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Canonical Windows SID for `BUILTIN\Administrators` (`BA`).
+pub const WINDOWS_BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+
+/// Returns `true` when `sid` is a valid canonical numeric Windows SID (`S-1-...`).
+/// Short SDDL aliases such as `LA`, `BA`, `BU`, `WD`, or `AU` are NEVER accepted.
+pub fn is_valid_canonical_windows_sid(sid: &str) -> bool {
+    sid.starts_with("S-1-")
+        && sid.len() >= 7
+        && sid.bytes().all(|b| b.is_ascii_digit() || b == b'S' || b == b'-')
+}
+
 /// Parses the current user's SID from `whoami /user /fo csv /nh` output (e.g. `"HOST\\user","S-1-5-21-..."`).
 pub fn parse_whoami_user_sid(csv: &str) -> Option<String> {
     let line = csv.lines().find(|l| !l.trim().is_empty())?.trim();
     let sid = line.rsplit(',').next()?.trim().trim_matches('"').trim();
-    if sid.starts_with("S-1-")
-        && sid.len() >= 8
-        && sid.bytes().all(|b| b.is_ascii_digit() || b == b'S' || b == b'-')
-    {
+    if is_valid_canonical_windows_sid(sid) {
         Some(sid.to_owned())
     } else {
         None
     }
 }
 
-/// Parses and strictly validates a Windows SDDL string returned by
-/// `(Get-Acl -LiteralPath ...).GetSecurityDescriptorSddlForm('Owner,Access')` (P1-8):
-/// - Owner `O:<sid>` MUST equal `expected_sid`.
-/// - DACL `D:<flags>(...)` MUST have protected inheritance (`P` flag) and ZERO inherited (`ID`) ACEs.
-/// - EVERY explicit ACE in the DACL MUST belong exclusively to `expected_sid` — any leftover
-///   explicit grant to `Users` (`BU`), `Everyone` (`WD`), `Authenticated Users` (`AU`),
-///   `Administrators` (`BA`), or another user SID fails closed with `ERR_UNSAFE_DIR_ACL`!
-pub fn verify_windows_sddl_owner_and_acl(sddl: &str, expected_sid: &str) -> std::result::Result<(), String> {
-    let trimmed = sddl.trim();
+/// Extracts the full canonical Owner SID (`OWNER=S-1-...`) from a structured Windows ACL report
+/// emitted by PowerShell `Get-Acl`.
+pub fn parse_windows_acl_owner_sid(report: &str) -> Option<&str> {
+    for line in report.lines() {
+        let trimmed = line.trim();
+        if let Some(sid) = trimmed.strip_prefix("OWNER=") {
+            let sid = sid.trim();
+            if is_valid_canonical_windows_sid(sid) {
+                return Some(sid);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Strictly validates a structured Windows ACL report emitted by PowerShell `Get-Acl -LiteralPath`
+/// (with `Owner` and every access rule translated to `[System.Security.Principal.SecurityIdentifier]`):
+/// - `OWNER=<sid>` MUST be a full canonical SID string equal to `expected_sid` (exact full-SID equality;
+///   NO `-500` / `LA` suffix shortcut, so distinct domain/machine SIDs sharing RID `-500` never match).
+/// - `PROTECTED=true` (`AreAccessRulesProtected`) MUST hold.
+/// - EVERY `ACE=<sid>|<AccessControlType>|<IsInherited>` MUST have:
+///   - full canonical `sid == expected_sid` (no `BUILTIN\Users`, `Everyone`, `Authenticated Users`,
+///     `BUILTIN\Administrators`, or other user/domain SIDs);
+///   - `AccessControlType == "Allow"`;
+///   - `IsInherited == "false"`.
+/// - At least one matching explicit Allow ACE for `expected_sid` MUST be present.
+///
+/// Any malformed/unrecognized/missing line fails closed with `ERR_UNSAFE_DIR_ACL`!
+pub fn verify_windows_owner_only_acl(report: &str, expected_sid: &str) -> std::result::Result<(), String> {
+    if !is_valid_canonical_windows_sid(expected_sid) {
+        return Err(format!(
+            "ERR_UNSAFE_DIR_ACL: expected SID {expected_sid:?} is not a canonical Windows SID"
+        ));
+    }
+    let trimmed = report.trim();
     if trimmed.is_empty() {
-        return Err("ERR_UNSAFE_DIR_ACL: empty Windows security descriptor".into());
-    }
-    let Some(after_o) = trimmed.strip_prefix("O:") else {
-        return Err(format!("ERR_UNSAFE_DIR_ACL: security descriptor missing Owner (O:): {trimmed}"));
-    };
-    let d_pos = after_o
-        .find("D:")
-        .ok_or_else(|| format!("ERR_UNSAFE_DIR_ACL: security descriptor missing DACL (D:): {trimmed}"))?;
-    let owner_part = &after_o[..d_pos];
-    // Owner stops at optional Group (`G:`) or directly at `D:`.
-    let owner_sid = owner_part.split("G:").next().unwrap_or("").trim();
-    if owner_sid != expected_sid {
-        return Err(format!(
-            "ERR_UNSAFE_DIR_ACL: directory owner SID {owner_sid:?} does not match current user SID {expected_sid:?}"
-        ));
+        return Err("ERR_UNSAFE_DIR_ACL: empty Windows ACL report".into());
     }
 
-    let after_d = &after_o[d_pos + 2..];
-    // Trim optional SACL (`S:...`) if present after the DACL.
-    let dacl_section = after_d.split("S:").next().unwrap_or(after_d).trim();
-    let Some(first_ace) = dacl_section.find('(') else {
-        return Err("ERR_UNSAFE_DIR_ACL: DACL contains no explicit ACEs".into());
-    };
-    let dacl_flags = &dacl_section[..first_ace];
-    if !dacl_flags.contains('P') {
-        return Err(format!(
-            "ERR_UNSAFE_DIR_ACL: DACL inheritance is not protected (missing P flag in {dacl_flags:?})"
-        ));
-    }
-
-    let aces_str = &dacl_section[first_ace..];
-    let mut rest = aces_str;
+    let mut owner_sid: Option<&str> = None;
+    let mut protected: Option<bool> = None;
     let mut own_allow_aces = 0usize;
-    while !rest.is_empty() {
-        let Some(after_open) = rest.strip_prefix('(') else {
-            return Err(format!("ERR_UNSAFE_DIR_ACL: malformed ACE sequence {rest:?}"));
-        };
-        let Some(close) = after_open.find(')') else {
-            return Err(format!("ERR_UNSAFE_DIR_ACL: unterminated ACE {rest:?}"));
-        };
-        let ace = &after_open[..close];
-        rest = &after_open[close + 1..];
-        let fields: Vec<&str> = ace.split(';').collect();
-        if fields.len() != 6 {
-            return Err(format!("ERR_UNSAFE_DIR_ACL: unexpected ACE field count in ({ace})"));
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
         }
-        let (ace_type, ace_flags, _rights, trustee) = (fields[0], fields[1], fields[2], fields[5]);
-        if ace_flags.contains("ID") {
+        if let Some(val) = line.strip_prefix("OWNER=") {
+            if owner_sid.is_some() {
+                return Err("ERR_UNSAFE_DIR_ACL: duplicate OWNER line in Windows ACL report".into());
+            }
+            let val = val.trim();
+            if !is_valid_canonical_windows_sid(val) {
+                return Err(format!(
+                    "ERR_UNSAFE_DIR_ACL: owner principal {val:?} is not a canonical Windows SID"
+                ));
+            }
+            owner_sid = Some(val);
+        } else if let Some(val) = line.strip_prefix("PROTECTED=") {
+            if protected.is_some() {
+                return Err("ERR_UNSAFE_DIR_ACL: duplicate PROTECTED line in Windows ACL report".into());
+            }
+            match val.trim() {
+                "true" | "True" => protected = Some(true),
+                "false" | "False" => protected = Some(false),
+                other => {
+                    return Err(format!(
+                        "ERR_UNSAFE_DIR_ACL: invalid PROTECTED flag {other:?} in Windows ACL report"
+                    ));
+                }
+            }
+        } else if let Some(val) = line.strip_prefix("ACE=") {
+            let parts: Vec<&str> = val.split('|').collect();
+            if parts.len() != 3 {
+                return Err(format!("ERR_UNSAFE_DIR_ACL: malformed ACE entry {line:?}"));
+            }
+            let (trustee_sid, ace_type, inherited) = (parts[0].trim(), parts[1].trim(), parts[2].trim());
+            if !is_valid_canonical_windows_sid(trustee_sid) {
+                return Err(format!(
+                    "ERR_UNSAFE_DIR_ACL: ACE principal {trustee_sid:?} is not a canonical Windows SID"
+                ));
+            }
+            match inherited {
+                "false" | "False" => {}
+                "true" | "True" => {
+                    return Err(format!(
+                        "ERR_UNSAFE_DIR_ACL: inherited ACE still present in DACL: {line}"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "ERR_UNSAFE_DIR_ACL: invalid ACE IsInherited value {other:?} in {line}"
+                    ));
+                }
+            }
+            if ace_type != "Allow" {
+                return Err(format!(
+                    "ERR_UNSAFE_DIR_ACL: non-Allow ACE ({ace_type:?}) present in private DACL: {line}"
+                ));
+            }
+            if trustee_sid != expected_sid {
+                return Err(format!(
+                    "ERR_UNSAFE_DIR_ACL: unexpected explicit principal {trustee_sid:?} in private DACL (expected only {expected_sid:?})"
+                ));
+            }
+            own_allow_aces += 1;
+        } else {
             return Err(format!(
-                "ERR_UNSAFE_DIR_ACL: inherited ACE still present in DACL: ({ace})"
+                "ERR_UNSAFE_DIR_ACL: unrecognized line in Windows ACL report: {line:?}"
             ));
         }
-        if ace_type != "A" {
-            return Err(format!(
-                "ERR_UNSAFE_DIR_ACL: non-Allow ACE present in private DACL: ({ace})"
-            ));
-        }
-        if trustee != expected_sid {
-            return Err(format!(
-                "ERR_UNSAFE_DIR_ACL: unexpected explicit principal {trustee:?} in private DACL (expected only {expected_sid:?})"
-            ));
-        }
-        own_allow_aces += 1;
+    }
+
+    let owner = owner_sid.ok_or_else(|| "ERR_UNSAFE_DIR_ACL: Windows ACL report missing OWNER".to_owned())?;
+    if owner != expected_sid {
+        return Err(format!(
+            "ERR_UNSAFE_DIR_ACL: owner SID {owner:?} does not match current user SID {expected_sid:?}"
+        ));
+    }
+    if protected != Some(true) {
+        return Err("ERR_UNSAFE_DIR_ACL: DACL inheritance is not protected (AreAccessRulesProtected != true)".into());
     }
     if own_allow_aces == 0 {
         return Err("ERR_UNSAFE_DIR_ACL: current user SID has no Allow ACE in DACL".into());
@@ -131,10 +189,47 @@ pub fn verify_windows_sddl_owner_and_acl(sddl: &str, expected_sid: &str) -> std:
     Ok(())
 }
 
+#[cfg(windows)]
+fn read_windows_acl_report(path: &Path) -> io::Result<String> {
+    use std::process::{Command, Stdio};
+    let ps_script = concat!(
+        "$ErrorActionPreference = 'Stop'; ",
+        "$acl = Get-Acl -LiteralPath $env:WOVRA_ACL_PATH; ",
+        "$sidType = [System.Security.Principal.SecurityIdentifier]; ",
+        "$owner = $acl.GetOwner($sidType).Value; ",
+        "$prot = if ($acl.AreAccessRulesProtected) { 'true' } else { 'false' }; ",
+        "Write-Output (\"OWNER=$owner\"); ",
+        "Write-Output (\"PROTECTED=$prot\"); ",
+        "foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) { ",
+        "  $rsid = $rule.IdentityReference.Translate($sidType).Value; ",
+        "  $rtype = $rule.AccessControlType.ToString(); ",
+        "  $rinh = if ($rule.IsInherited) { 'true' } else { 'false' }; ",
+        "  Write-Output (\"ACE=$rsid|$rtype|$rinh\"); ",
+        "}"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        .env("WOVRA_ACL_PATH", path)
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "ERR_UNSAFE_DIR_ACL: failed to inspect ACL for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Restricts a Windows file or directory ACL via `icacls` by disabling inheritance (`/inheritance:r`)
 /// and granting full control exclusively to the current user's SID, THEN reads back and verifies
-/// the final Owner SID and complete DACL via SDDL (`Get-Acl`) so no pre-existing explicit ACE
-/// for another principal can ever survive! Fail-closed on any error (P1-8).
+/// the final Owner SID and complete DACL via PowerShell `Get-Acl` translated to canonical
+/// `SecurityIdentifier` values so no pre-existing explicit ACE for another principal can ever
+/// survive! Fail-closed on any error (P1-8, P1-1).
 #[cfg(windows)]
 pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     use std::process::{Command, Stdio};
@@ -154,6 +249,29 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
             "cannot parse current Windows user SID from whoami output",
         )
     })?;
+    // When an elevated administrator creates a directory/file on Windows (e.g., GitHub Actions
+    // `windows-latest` `runneradmin`), NTFS defaults its Owner to `BUILTIN\Administrators`
+    // (`S-1-5-32-544`). Normalize ownership to the exact current user SID ONLY when current Owner
+    // is `S-1-5-32-544` (never taking over a path owned by another user's SID!).
+    let initial_report = read_windows_acl_report(path)?;
+    if parse_windows_acl_owner_sid(&initial_report) == Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID) {
+        let owner_arg = format!("*{sid}");
+        let set_owner = Command::new("icacls")
+            .arg(path)
+            .args(["/setowner", &owner_arg])
+            .stdin(Stdio::null())
+            .output()?;
+        if !set_owner.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "icacls /setowner failed for {}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&set_owner.stderr).trim()
+                ),
+            ));
+        }
+    }
     let grant = if is_dir {
         format!("*{sid}:(OI)(CI)F")
     } else {
@@ -174,30 +292,9 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
             ),
         ));
     }
-    // P1-8: Independently read back final Owner + complete DACL as locale-independent SDDL and
-    // verify zero extraneous explicit ACEs and exact current-user ownership!
-    let sddl_out = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-Acl -LiteralPath $env:WOVRA_ACL_PATH).GetSecurityDescriptorSddlForm('Owner,Access')",
-        ])
-        .env("WOVRA_ACL_PATH", path)
-        .stdin(Stdio::null())
-        .output()?;
-    if !sddl_out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "ERR_UNSAFE_DIR_ACL: failed to inspect final ACL for {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&sddl_out.stderr).trim()
-            ),
-        ));
-    }
-    let sddl = String::from_utf8_lossy(&sddl_out.stdout);
-    verify_windows_sddl_owner_and_acl(&sddl, &sid).map_err(|msg| {
+    // Independently read back final canonical Owner SID + complete DACL and require exact full-SID equality!
+    let report = read_windows_acl_report(path)?;
+    verify_windows_owner_only_acl(&report, &sid).map_err(|msg| {
         io::Error::new(io::ErrorKind::PermissionDenied, format!("{msg} ({})", path.display()))
     })
 }
@@ -462,31 +559,65 @@ mod windows_helper_tests {
     }
 
     #[test]
-    fn windows_sddl_acl_verifier_allows_exclusive_owner_and_rejects_extra_aces_and_wrong_owner() {
+    fn windows_owner_only_acl_verifier_requires_exact_full_sid_and_rejects_domain_rid500_collision_and_extra_aces() {
         let me = "S-1-5-21-3623811015-3361044348-30300820-1013";
-        // Exclusive protected DACL owned by current user -> PASS
-        let ok_dir = format!("O:{me}G:S-1-5-21-3623811015-3361044348-30300820-513D:P(A;OICI;FA;;;{me})");
-        assert!(verify_windows_sddl_owner_and_acl(&ok_dir, me).is_ok());
-        let ok_file = format!("O:{me}D:P(A;;FA;;;{me})");
-        assert!(verify_windows_sddl_owner_and_acl(&ok_file, me).is_ok());
+        // Exclusive protected DACL owned by exact full current user SID -> PASS
+        let ok_report = format!("OWNER={me}\r\nPROTECTED=true\r\nACE={me}|Allow|false\r\n");
+        assert!(verify_windows_owner_only_acl(&ok_report, me).is_ok());
+        assert_eq!(parse_windows_acl_owner_sid(&ok_report), Some(me));
 
-        // Pre-existing extra explicit ACE for BUILTIN\Users (BU), Everyone (WD), Authenticated Users (AU),
-        // or another user SID -> MUST FAIL with ERR_UNSAFE_DIR_ACL!
+        // Distinct domain/machine prefixes sharing RID -500 MUST NEVER match!
+        let local_admin = "S-1-5-21-111-222-333-500";
+        let domain_admin = "S-1-5-21-999-888-777-500";
+        let local_admin_report =
+            format!("OWNER={local_admin}\nPROTECTED=true\nACE={local_admin}|Allow|false\n");
+        assert!(verify_windows_owner_only_acl(&local_admin_report, local_admin).is_ok());
+        let err_diff_domain = verify_windows_owner_only_acl(&local_admin_report, domain_admin).unwrap_err();
+        assert!(err_diff_domain.contains("ERR_UNSAFE_DIR_ACL"), "got {err_diff_domain}");
+        let err_diff_domain_ace = verify_windows_owner_only_acl(
+            &format!("OWNER={domain_admin}\nPROTECTED=true\nACE={local_admin}|Allow|false\n"),
+            domain_admin,
+        )
+        .unwrap_err();
+        assert!(err_diff_domain_ace.contains("ERR_UNSAFE_DIR_ACL"), "got {err_diff_domain_ace}");
+
+        // Owner extraction identifies `BUILTIN\Administrators` (`S-1-5-32-544`) for `/setowner` normalization,
+        // while `verify_windows_owner_only_acl` strictly rejects `S-1-5-32-544` as final owner!
+        let ba_report = format!(
+            "OWNER={WINDOWS_BUILTIN_ADMINISTRATORS_SID}\nPROTECTED=true\nACE={me}|Allow|false\n"
+        );
+        assert_eq!(
+            parse_windows_acl_owner_sid(&ba_report),
+            Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID)
+        );
+        assert!(verify_windows_owner_only_acl(&ba_report, me).is_err());
+
+        // Short aliases (`LA`, `BA`), extra explicit ACEs (`Users` S-1-5-32-545, `Everyone` S-1-1-0,
+        // `Authenticated Users` S-1-5-11, `Administrators` S-1-5-32-544, other user SID), Deny ACE,
+        // inherited ACE, unprotected DACL, or malformed lines -> MUST FAIL with ERR_UNSAFE_DIR_ACL!
         for bad in [
-            format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;BU)"),
-            format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;WD)"),
-            format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;AU)"),
-            format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;S-1-5-21-3623811015-3361044348-30300820-1099)"),
+            "OWNER=LA\nPROTECTED=true\nACE=LA|Allow|false\n".to_string(),
+            format!("OWNER={me}\nPROTECTED=true\nACE=LA|Allow|false\n"),
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-5-32-545|Allow|false\n"),
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-1-0|Allow|false\n"),
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-5-11|Allow|false\n"),
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE={WINDOWS_BUILTIN_ADMINISTRATORS_SID}|Allow|false\n"),
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-5-21-3623811015-3361044348-30300820-1099|Allow|false\n"),
             // Wrong owner SID
-            format!("O:S-1-5-21-3623811015-3361044348-30300820-9999D:P(A;OICI;FA;;;{me})"),
-            // Unprotected inheritance (missing P flag)
-            format!("O:{me}D:AI(A;OICI;FA;;;{me})"),
-            // Inherited ACE (ID flag)
-            format!("O:{me}D:P(A;OICIID;FA;;;{me})"),
-            // Empty / malformed
+            format!("OWNER=S-1-5-21-3623811015-3361044348-30300820-9999\nPROTECTED=true\nACE={me}|Allow|false\n"),
+            // Deny ACE
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Deny|false\n"),
+            // Unprotected inheritance
+            format!("OWNER={me}\nPROTECTED=false\nACE={me}|Allow|false\n"),
+            // Inherited ACE
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|true\n"),
+            // Missing ACE
+            format!("OWNER={me}\nPROTECTED=true\n"),
+            // Garbage / unparseable line
+            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nEXTRA=1\n"),
             String::new(),
         ] {
-            let err = verify_windows_sddl_owner_and_acl(&bad, me).unwrap_err();
+            let err = verify_windows_owner_only_acl(&bad, me).unwrap_err();
             assert!(err.contains("ERR_UNSAFE_DIR_ACL"), "expected ERR_UNSAFE_DIR_ACL for {bad:?}, got {err}");
         }
     }
