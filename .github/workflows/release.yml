@@ -46,17 +46,192 @@ jobs:
         run: npm --prefix desktop ci
 
       - name: Package macOS arm64 (.dmg, .zip, latest-mac.yml)
+        id: package_mac
+        shell: bash
         env:
-          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-          CSC_NAME: ${{ secrets.MAC_CSC_NAME }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: sh scripts/package-mac.sh
+          INPUT_MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          INPUT_MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          INPUT_MAC_CSC_NAME: ${{ secrets.MAC_CSC_NAME }}
+          INPUT_APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          INPUT_APPLE_API_KEY_LEGACY: ${{ secrets.APPLE_API_KEY }}
+          INPUT_APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          INPUT_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          INPUT_APPLE_ID: ${{ secrets.APPLE_ID }}
+          INPUT_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          INPUT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          # Credentials stay scoped to this step only (never exported to GITHUB_ENV).
+          unset CSC_LINK CSC_KEY_PASSWORD CSC_NAME \
+            APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER \
+            APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+
+          p8_path=""
+          cleanup_p8() {
+            if [ -n "${p8_path}" ]; then
+              rm -f "${p8_path}"
+            fi
+          }
+          trap cleanup_p8 EXIT
+
+          expect_signed="false"
+          expect_notarized="false"
+
+          if [ -n "${INPUT_MAC_CSC_LINK}" ] || [ -n "${INPUT_MAC_CSC_KEY_PASSWORD}" ]; then
+            if [ -z "${INPUT_MAC_CSC_LINK}" ] || [ -z "${INPUT_MAC_CSC_KEY_PASSWORD}" ]; then
+              echo "ERROR: Both MAC_CSC_LINK and MAC_CSC_KEY_PASSWORD must be set together." >&2
+              exit 1
+            fi
+            cleaned_csc_link="$(printf '%s' "${INPUT_MAC_CSC_LINK}" | tr -d '[:space:]')"
+            if [ -z "${cleaned_csc_link}" ]; then
+              echo "ERROR: MAC_CSC_LINK is empty after stripping whitespace." >&2
+              exit 1
+            fi
+            printf '::add-mask::%s\n' "${cleaned_csc_link}"
+            export CSC_LINK="${cleaned_csc_link}"
+            export CSC_KEY_PASSWORD="${INPUT_MAC_CSC_KEY_PASSWORD}"
+            expect_signed="true"
+          fi
+
+          if [ -n "${INPUT_MAC_CSC_NAME}" ]; then
+            export CSC_NAME="${INPUT_MAC_CSC_NAME}"
+            expect_signed="true"
+          fi
+
+          has_api_key_cfg=0
+          if [ -n "${INPUT_APPLE_API_KEY_P8}" ] || [ -n "${INPUT_APPLE_API_KEY_LEGACY}" ] || [ -n "${INPUT_APPLE_API_KEY_ID}" ] || [ -n "${INPUT_APPLE_API_ISSUER}" ]; then
+            has_api_key_cfg=1
+          fi
+
+          has_apple_id_cfg=0
+          if [ -n "${INPUT_APPLE_ID}" ] || [ -n "${INPUT_APPLE_APP_SPECIFIC_PASSWORD}" ] || [ -n "${INPUT_APPLE_TEAM_ID}" ]; then
+            has_apple_id_cfg=1
+          fi
+
+          if [ "${has_api_key_cfg}" -eq 1 ] || [ "${has_apple_id_cfg}" -eq 1 ]; then
+            if [ "${expect_signed}" != "true" ]; then
+              echo "ERROR: Apple notarization secrets are configured, but no macOS signing identity (MAC_CSC_LINK/MAC_CSC_NAME) is set." >&2
+              exit 1
+            fi
+          fi
+
+          if [ "${has_api_key_cfg}" -eq 1 ]; then
+            p8_content=""
+            if [ -n "${INPUT_APPLE_API_KEY_P8}" ]; then
+              p8_content="${INPUT_APPLE_API_KEY_P8}"
+            elif printf '%s' "${INPUT_APPLE_API_KEY_LEGACY}" | grep -q "BEGIN PRIVATE KEY"; then
+              p8_content="${INPUT_APPLE_API_KEY_LEGACY}"
+            fi
+
+            if [ -z "${p8_content}" ] || [ -z "${INPUT_APPLE_API_KEY_ID}" ] || [ -z "${INPUT_APPLE_API_ISSUER}" ]; then
+              echo "ERROR: App Store Connect API Key notarization requires APPLE_API_KEY_P8 (PEM .p8 content), APPLE_API_KEY_ID, and APPLE_API_ISSUER." >&2
+              exit 1
+            fi
+            if ! printf '%s' "${INPUT_APPLE_API_KEY_ID}" | grep -Eq '^[A-Za-z0-9_-]+$'; then
+              echo "ERROR: APPLE_API_KEY_ID contains invalid characters." >&2
+              exit 1
+            fi
+
+            p8_path="${RUNNER_TEMP}/AuthKey_${INPUT_APPLE_API_KEY_ID}.p8"
+            (
+              umask 077
+              printf '%s\n' "${p8_content}" > "${p8_path}"
+            )
+            if [ ! -s "${p8_path}" ] || ! grep -q "BEGIN PRIVATE KEY" "${p8_path}"; then
+              rm -f "${p8_path}"
+              echo "ERROR: Written .p8 file is empty or missing 'BEGIN PRIVATE KEY' header." >&2
+              exit 1
+            fi
+
+            export APPLE_API_KEY="${p8_path}"
+            export APPLE_API_KEY_ID="${INPUT_APPLE_API_KEY_ID}"
+            export APPLE_API_ISSUER="${INPUT_APPLE_API_ISSUER}"
+            expect_notarized="true"
+            echo "Configured macOS notarization via App Store Connect API Key (.p8 written to RUNNER_TEMP)."
+          fi
+
+          if [ "${has_apple_id_cfg}" -eq 1 ]; then
+            if [ -z "${INPUT_APPLE_ID}" ] || [ -z "${INPUT_APPLE_APP_SPECIFIC_PASSWORD}" ] || [ -z "${INPUT_APPLE_TEAM_ID}" ]; then
+              echo "ERROR: Apple ID notarization requires APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID." >&2
+              exit 1
+            fi
+            export APPLE_ID="${INPUT_APPLE_ID}"
+            export APPLE_APP_SPECIFIC_PASSWORD="${INPUT_APPLE_APP_SPECIFIC_PASSWORD}"
+            export APPLE_TEAM_ID="${INPUT_APPLE_TEAM_ID}"
+            expect_notarized="true"
+            echo "Configured macOS notarization via Apple ID."
+          fi
+
+          # Export only non-sensitive booleans for downstream verification.
+          printf 'expect_signed=%s\n' "${expect_signed}" >> "${GITHUB_OUTPUT}"
+          printf 'expect_notarized=%s\n' "${expect_notarized}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${expect_signed}" = "true" ]; then
+            echo "Packaging signed macOS arm64 bundle..."
+          else
+            echo "No macOS signing secrets configured; proceeding with unsigned build."
+          fi
+
+          sh scripts/package-mac.sh
+
+      - name: Verify macOS signature & notarization (when signed)
+        shell: bash
+        env:
+          EXPECT_SIGNED: ${{ steps.package_mac.outputs.expect_signed }}
+          EXPECT_NOTARIZED: ${{ steps.package_mac.outputs.expect_notarized }}
+        run: |
+          set -euo pipefail
+          APP_PATH="desktop/dist/mac-arm64/Wovra.app"
+
+          if [ "${EXPECT_SIGNED}" = "true" ]; then
+            echo "Verifying Developer ID signature, Team ID consistency, and Hardened Runtime..."
+            codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+
+            expected_team_id=""
+            for target in \
+              "${APP_PATH}" \
+              "${APP_PATH}/Contents/Resources/bin/wovrad" \
+              "${APP_PATH}/Contents/Resources/bin/wovra"; do
+              if [ "${target}" != "${APP_PATH}" ]; then
+                codesign --verify --strict --verbose=2 "${target}"
+              fi
+              info="$(codesign -dvv "${target}" 2>&1)"
+              if ! printf '%s\n' "${info}" | grep -Eq '^Authority=Developer ID Application:'; then
+                echo "ERROR: Developer ID Application authority missing on ${target}:" >&2
+                printf '%s\n' "${info}" >&2
+                exit 1
+              fi
+              if ! printf '%s\n' "${info}" | grep -Eq 'flags=.*runtime'; then
+                echo "ERROR: Hardened Runtime flag missing on ${target}:" >&2
+                printf '%s\n' "${info}" >&2
+                exit 1
+              fi
+              team_id="$(printf '%s\n' "${info}" | sed -n 's/^TeamIdentifier=//p' | head -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              team_id_lower="$(printf '%s' "${team_id}" | tr '[:upper:]' '[:lower:]')"
+              if [ -z "${team_id}" ] || [ "${team_id_lower}" = "not set" ]; then
+                echo "ERROR: Valid TeamIdentifier missing on ${target} (got '${team_id}'):" >&2
+                printf '%s\n' "${info}" >&2
+                exit 1
+              fi
+              if [ -z "${expected_team_id}" ]; then
+                expected_team_id="${team_id}"
+              elif [ "${team_id}" != "${expected_team_id}" ]; then
+                echo "ERROR: TeamIdentifier mismatch on ${target}: got '${team_id}', expected '${expected_team_id}'" >&2
+                exit 1
+              fi
+            done
+            echo "Verified Developer ID signature, Hardened Runtime, and matching TeamIdentifier (${expected_team_id}) on Wovra.app, wovrad, and wovra."
+          else
+            echo "Unsigned build; skipping codesign & notarization verification."
+          fi
+
+          if [ "${EXPECT_NOTARIZED}" = "true" ]; then
+            echo "Verifying Apple notarization staple and Gatekeeper assessment..."
+            xcrun stapler validate "${APP_PATH}"
+            spctl --assess --type execute --verbose=2 "${APP_PATH}"
+            echo "Verified notarization staple and Gatekeeper assessment."
+          fi
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
@@ -68,6 +243,11 @@ jobs:
             desktop/dist/latest-mac.yml
             desktop/dist/*.blockmap
           if-no-files-found: error
+
+      - name: Clean up temporary Apple API key
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/AuthKey_"*.p8
 
   windows-x64:
     name: Build & Package Windows (x64)

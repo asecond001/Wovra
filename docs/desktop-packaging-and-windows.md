@@ -19,7 +19,7 @@ sh scripts/package-mac.sh
 - 在本地或 GitHub Actions（`macos-15`）注入以下环境变量 / Secrets 即可启用正式签名与 Apple 公证：
   - 代码签名：`MAC_CSC_LINK`（Base64 编码的 `.p12` Developer ID Application 证书）、`MAC_CSC_KEY_PASSWORD`（或本机钥匙串 `CSC_NAME`）；
   - Apple 公证（二选一）：
-    - App Store Connect API Key：`APPLE_API_KEY`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER`；
+    - App Store Connect API Key：GitHub Actions Secrets 使用 `APPLE_API_KEY_P8`（`.p8` 私钥原文，工作流以 `umask 077` 写入临时 `AuthKey_<ID>.p8` 并向 `electron-builder` 导出文件路径 `APPLE_API_KEY`）、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER`（本地直跑 `scripts/package-mac.sh` 时 `APPLE_API_KEY` 直接设为本地 `.p8` 文件路径）；
     - 或 Apple ID：`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`。
 
 ## 二、Windows PC 端 Rust 核心实现（100% safe Rust，全工作区保持 `unsafe_code = "forbid"`）
@@ -91,5 +91,5 @@ npm --prefix desktop ci
   git push origin v0.1.0
   ```
 - 可选签名 Secrets：
-  - macOS：`MAC_CSC_LINK`、`MAC_CSC_KEY_PASSWORD`、`MAC_CSC_NAME`、`APPLE_API_KEY`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER`（或 `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` / `APPLE_TEAM_ID`）
+  - macOS：`MAC_CSC_LINK`、`MAC_CSC_KEY_PASSWORD`、`MAC_CSC_NAME`、`APPLE_API_KEY_P8`（`.p8` 私钥原文）、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER`（或 `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` / `APPLE_TEAM_ID`）
   - Windows：`WIN_CSC_LINK`、`WIN_CSC_KEY_PASSWORD`
