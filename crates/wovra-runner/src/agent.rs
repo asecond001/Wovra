@@ -435,10 +435,11 @@ fn live_attempts_for_reverify(db: &Mutex<RunnerDb>) -> BTreeMap<String, PendingL
         .collect()
 }
 
-/// Applies a `LeaseAck` to `RunnerDb`, forces a real durable SQLite checkpoint commit when a
-/// running renew left `out.dirty` empty (so `Fault::BeforeCommit` or disk failure cleanly blocks
-/// thaw!), resamples the monotonic clock AFTER commit succeeds, and clears the pending clock-jump
-/// freeze entry ONLY when THIS renewal ACK's own `echo + ttl > now_after_commit` (Round-3 P1 #5).
+/// Validates a frozen renewal `LeaseAck` (`phase == Renewed`, full `(task, attempt, epoch, fence)`
+/// identity, `echo >= since_ms`, and `echo + ttl > now`) **BEFORE** mutating live `stop_line`,
+/// commits a real durable SQLite checkpoint transaction FIRST (so `Fault::BeforeCommit` leaves
+/// live `stop_line` untouched and fails thaw cleanly!), resamples monotonic time AFTER commit,
+/// and ONLY THEN publishes the accepted live `stop_line` and clears pending freeze (Round-4 P1 #5).
 ///
 /// Monotonic `stop_line` remains `#[serde(skip)]` in `wovra-core` and is never persisted across
 /// restarts.
@@ -450,62 +451,69 @@ fn persist_lease_ack_and_reverify(
     ack_ref: &v1::LeaseRef,
     ack_echo: u64,
     ack_ttl_ms: u64,
+    ack_phase: i32,
     now_before_ms: u64,
     sample_now_ms: impl FnOnce() -> u64,
     cancelled: bool,
 ) -> std::result::Result<(RunnerOut, bool), wovra_store::StoreError> {
-    let out = db.step(RunnerInput::Message(body), now_before_ms)?;
-    if cancelled || ack_echo < reverify.since_ms || ack_ttl_ms == 0 {
-        return Ok((out, false));
+    // 1. Validate phase, freshness, and full lease identity strictly BEFORE touching RunnerState
+    //    or live `stop_line`! A wrong-fence ACK or a `Started` ACK MUST NEVER mutate `stop_line`.
+    if cancelled
+        || ack_phase != v1::LeasePhase::Renewed as i32
+        || ack_echo < reverify.since_ms
+        || ack_ttl_ms == 0
+        || ack_echo.saturating_add(ack_ttl_ms) <= now_before_ms
+    {
+        return Ok((RunnerOut::default(), false));
     }
     let Some(expected) = reverify.attempts.get(&ack_ref.attempt) else {
-        return Ok((out, false));
+        return Ok((RunnerOut::default(), false));
     };
     if ack_ref.task != expected.task
         || ack_ref.attempt != expected.attempt
         || ack_ref.epoch != expected.epoch
         || ack_ref.fence != expected.fence
     {
-        return Ok((out, false));
+        return Ok((RunnerOut::default(), false));
     }
     let Some(run) = db.state().runs.get(&ack_ref.attempt) else {
-        return Ok((out, false));
+        return Ok((RunnerOut::default(), false));
     };
-    if !matches!(run.stage, Stage::Launching | Stage::Running)
+    if run.stage != Stage::Running
         || run.evidence.is_some()
         || run.task != expected.task
         || run.epoch != expected.epoch
         || run.fence != expected.fence
     {
-        return Ok((out, false));
+        return Ok((RunnerOut::default(), false));
     }
-    // On a running renew, `wovra-core/runner.rs` updates only volatile `stop_line` and leaves
-    // `out.dirty` empty so `RunnerDb::step` skips opening a SQLite transaction. Force a real
-    // durable SQLite checkpoint transaction via `RunnerInput::InputConsumed` with the existing
-    // `inputs_read` watermark (zero semantic mutation, forces `TransactionBehavior::Immediate`
-    // + `Fault::BeforeCommit` check + `tx.commit()`!).
-    if out.dirty.is_empty() {
-        if run.stage != Stage::Running {
-            return Ok((out, false));
-        }
-        let inputs_read = run.inputs_read;
-        let barrier = db.step(
-            RunnerInput::InputConsumed { attempt: ack_ref.attempt.clone(), through: inputs_read },
-            now_before_ms,
-        )?;
-        if barrier.dirty.is_empty() {
-            return Ok((out, false));
-        }
+
+    // 2. Commit a real durable SQLite checkpoint transaction FIRST (before extending `stop_line`!)
+    //    via no-op `RunnerInput::InputConsumed` with the existing `inputs_read` watermark.
+    //    If `Fault::BeforeCommit` or disk error fires here, `stop_line` is completely untouched!
+    let inputs_read = run.inputs_read;
+    let barrier = db.step(
+        RunnerInput::InputConsumed { attempt: ack_ref.attempt.clone(), through: inputs_read },
+        now_before_ms,
+    )?;
+    if barrier.dirty.is_empty() {
+        return Ok((RunnerOut::default(), false));
     }
-    // Resample monotonic time strictly AFTER durable SQLite commit succeeds!
+
+    // 3. Resample monotonic time strictly AFTER durable SQLite commit succeeds!
+    //    If the ACK expired during persistence, do NOT publish `stop_line` or clear pending freeze.
     let now_after_commit = sample_now_ms();
     if ack_echo.saturating_add(ack_ttl_ms) <= now_after_commit {
-        return Ok((out, false));
+        return Ok((RunnerOut::default(), false));
     }
+
+    // 4. Commit and post-commit freshness succeeded: now apply `LeaseAck` to publish the accepted
+    //    live `stop_line` and remove the pending freeze entry.
+    let out = db.step(RunnerInput::Message(body), now_after_commit)?;
     let Some(run_after) = db.state().runs.get(&ack_ref.attempt) else {
         return Ok((out, false));
     };
-    let still_valid = matches!(run_after.stage, Stage::Launching | Stage::Running)
+    let still_valid = run_after.stage == Stage::Running
         && run_after.evidence.is_none()
         && run_after.task == expected.task
         && run_after.epoch == expected.epoch
@@ -516,6 +524,15 @@ fn persist_lease_ack_and_reverify(
     }
     reverify.attempts.remove(&ack_ref.attempt);
     Ok((out, true))
+}
+
+/// Checks whether an incoming `LeaseAck`'s `(task, epoch, fence)` matches the live run in `db`
+/// so a wrong-fence or wrong-epoch `LeaseAck` can never speculatively extend `stop_line`.
+fn lease_ack_matches_live_run(db: &RunnerDb, ack_ref: &v1::LeaseRef) -> bool {
+    let Some(run) = db.state().runs.get(&ack_ref.attempt) else {
+        return false;
+    };
+    run.task == ack_ref.task && run.epoch == ack_ref.epoch && run.fence == ack_ref.fence
 }
 
 /// Whether this is the Home this runner works for, and not an older state of it.
@@ -1986,10 +2003,10 @@ async fn run_runner_loop(
                             }
                             continue;
                         }
-                        // Capture LeaseAck fields BEFORE moving `body` into `db.step` so P1 #7
-                        // validates the full lease identity ONLY AFTER durable persistence succeeds.
+                        // Capture LeaseAck fields BEFORE moving `body` into `db.step` so Round-4 P1 #5
+                        // validates phase, full identity, freshness, and durable commit BEFORE mutating `stop_line`.
                         let lease_ack_info = if let Body::LeaseAck(ref a) = body {
-                            a.r#ref.clone().map(|r| (r, a.echo, a.ttl_ms))
+                            a.r#ref.clone().map(|r| (r, a.echo, a.ttl_ms, a.phase))
                         } else {
                             None
                         };
@@ -2035,11 +2052,12 @@ async fn run_runner_loop(
                             }
                         } else {
                             let out_opt = db.lock().ok().and_then(|mut g| {
-                                // Round-3 P1 #5: When frozen and handling a LeaseAck, persist a
-                                // real durable SQLite revalidation checkpoint, resample monotonic
-                                // time AFTER commit, and only then clear the pending freeze entry!
+                                // Round-4 P1 #5: When frozen and handling a LeaseAck, validate
+                                // `phase == Renewed`, full identity, freshness, and durable commit
+                                // BEFORE mutating live `stop_line` or syncing deadlines!
                                 if clock.is_frozen()
-                                    && let Some((ref ack_ref, ack_echo, ack_ttl_ms)) = lease_ack_info
+                                    && let Some((ref ack_ref, ack_echo, ack_ttl_ms, ack_phase)) =
+                                        lease_ack_info
                                 {
                                     let is_cancelled = cancel_map
                                         .get(&ack_ref.attempt)
@@ -2051,18 +2069,27 @@ async fn run_runner_loop(
                                         ack_ref,
                                         ack_echo,
                                         ack_ttl_ms,
+                                        ack_phase,
                                         now_ms,
                                         || started_mono.elapsed().as_millis() as u64,
                                         is_cancelled,
                                     )
                                     .ok()
                                     .map(|(out, _)| out)
+                                } else if let Some((ref ack_ref, _, _, _)) = lease_ack_info {
+                                    if !lease_ack_matches_live_run(&g, ack_ref) {
+                                        None
+                                    } else {
+                                        g.step(RunnerInput::Message(body), now_ms).ok()
+                                    }
                                 } else {
                                     g.step(RunnerInput::Message(body), now_ms).ok()
                                 }
                             });
-                            sync_attempt_deadlines(&db, started_mono, &deadline_map);
                             if let Some(out) = out_opt {
+                                // Only sync deadlines AFTER a commit/step succeeded (NEVER sync
+                                // speculative state on commit failure!).
+                                sync_attempt_deadlines(&db, started_mono, &deadline_map);
                                 let was_connected = ws_opt.is_some();
                                 handle_runner_out(
                                     out,
@@ -3006,26 +3033,23 @@ mod tests {
                 PendingLeaseReverify { task: "t-1".into(), attempt: "t-1/a1".into(), epoch: 2, fence: 5 },
             )]),
         };
-        let ack_body = |r: &v1::LeaseRef, echo: u64, ttl_ms: u64| {
-            Body::LeaseAck(v1::LeaseAck {
-                r#ref: Some(r.clone()),
-                echo,
-                ttl_ms,
-                phase: v1::LeasePhase::Renewed as i32,
-            })
+        let ack_body = |r: &v1::LeaseRef, echo: u64, ttl_ms: u64, phase: v1::LeasePhase| {
+            Body::LeaseAck(v1::LeaseAck { r#ref: Some(r.clone()), echo, ttl_ms, phase: phase as i32 })
         };
 
         let mut reverify = make_reverify();
+        assert_eq!(db.state().runs["t-1/a1"].stop_line_ms(), Some(5_100));
 
-        // 1. Stale echo (< since_ms) MUST NOT thaw.
+        // 1. Stale echo (< since_ms) MUST NOT thaw or mutate `stop_line`.
         assert!(
             !persist_lease_ack_and_reverify(
                 &mut db,
                 &mut reverify,
-                ack_body(&lease_ref, 499, 5_000),
+                ack_body(&lease_ref, 499, 5_000, v1::LeasePhase::Renewed),
                 &lease_ref,
                 499,
                 5_000,
+                v1::LeasePhase::Renewed as i32,
                 600,
                 || 600,
                 false,
@@ -3033,37 +3057,68 @@ mod tests {
             .unwrap()
             .1
         );
-        // 2. Wrong task / epoch / fence MUST NOT thaw.
-        for bad_ref in [
-            v1::LeaseRef { task: "t-other".into(), ..lease_ref.clone() },
-            v1::LeaseRef { epoch: 1, ..lease_ref.clone() },
-            v1::LeaseRef { fence: 4, ..lease_ref.clone() },
+        assert_eq!(db.state().runs["t-1/a1"].stop_line_ms(), Some(5_100));
+
+        // 2. Round-4 P1 #5(c): `Started` ACK alone MUST NOT thaw or extend `stop_line`!
+        assert!(
+            !persist_lease_ack_and_reverify(
+                &mut db,
+                &mut reverify,
+                ack_body(&lease_ref, 620, 5_000, v1::LeasePhase::Started),
+                &lease_ref,
+                620,
+                5_000,
+                v1::LeasePhase::Started as i32,
+                625,
+                || 625,
+                false,
+            )
+            .unwrap()
+            .1,
+            "LeasePhase::Started ACK must NOT thaw clock-jump freeze"
+        );
+        assert_eq!(reverify.attempts.len(), 1);
+        assert_eq!(db.state().runs["t-1/a1"].stop_line_ms(), Some(5_100));
+
+        // 3. Wrong task / epoch / fence — including Round-4 P1 #5(a) wrong-fence ACK (600, 45000) —
+        //    MUST NOT thaw AND MUST NOT mutate live `stop_line` (stays 5100, NEVER 45600)!
+        for (bad_ref, echo, ttl) in [
+            (v1::LeaseRef { task: "t-other".into(), ..lease_ref.clone() }, 600, 5_000),
+            (v1::LeaseRef { epoch: 1, ..lease_ref.clone() }, 600, 5_000),
+            (v1::LeaseRef { fence: 4, ..lease_ref.clone() }, 600, 45_000),
         ] {
             assert!(
                 !persist_lease_ack_and_reverify(
                     &mut db,
                     &mut reverify,
-                    ack_body(&bad_ref, 600, 5_000),
+                    ack_body(&bad_ref, echo, ttl, v1::LeasePhase::Renewed),
                     &bad_ref,
-                    600,
-                    5_000,
-                    600,
-                    || 600,
+                    echo,
+                    ttl,
+                    v1::LeasePhase::Renewed as i32,
+                    610,
+                    || 610,
                     false,
                 )
                 .unwrap()
                 .1
             );
+            assert_eq!(
+                db.state().runs["t-1/a1"].stop_line_ms(),
+                Some(5_100),
+                "wrong-identity/wrong-fence ACK must NEVER extend live stop_line"
+            );
         }
-        // 3. Zero TTL or cancelled MUST NOT thaw.
+        // 4. Zero TTL, cancelled, or expired stop-line MUST NOT thaw or extend `stop_line`.
         assert!(
             !persist_lease_ack_and_reverify(
                 &mut db,
                 &mut reverify,
-                ack_body(&lease_ref, 600, 0),
+                ack_body(&lease_ref, 600, 0, v1::LeasePhase::Renewed),
                 &lease_ref,
                 600,
                 0,
+                v1::LeasePhase::Renewed as i32,
                 600,
                 || 600,
                 false,
@@ -3075,10 +3130,11 @@ mod tests {
             !persist_lease_ack_and_reverify(
                 &mut db,
                 &mut reverify,
-                ack_body(&lease_ref, 600, 5_000),
+                ack_body(&lease_ref, 600, 5_000, v1::LeasePhase::Renewed),
                 &lease_ref,
                 600,
                 5_000,
+                v1::LeasePhase::Renewed as i32,
                 600,
                 || 600,
                 true,
@@ -3086,15 +3142,15 @@ mod tests {
             .unwrap()
             .1
         );
-        // 4. Expired stop-line (now_ms >= stop_line) MUST NOT thaw.
         assert!(
             !persist_lease_ack_and_reverify(
                 &mut db,
                 &mut reverify,
-                ack_body(&lease_ref, 600, 5_000),
+                ack_body(&lease_ref, 600, 5_000, v1::LeasePhase::Renewed),
                 &lease_ref,
                 600,
                 5_000,
+                v1::LeasePhase::Renewed as i32,
                 20_000,
                 || 20_000,
                 false,
@@ -3102,21 +3158,22 @@ mod tests {
             .unwrap()
             .1
         );
-        // 4b. Round-2 P1 #5: Even while the older accumulated stop_line is ~5100, a renewal ACK
+        // 4b. Round-2 P1 #5: Even while the older accumulated stop_line is 5100, a renewal ACK
         //     whose OWN `echo + ttl <= now` (echo=600, ttl=1, now=610) MUST NOT clear pending freeze!
         let (_, thawed_short) = persist_lease_ack_and_reverify(
             &mut db,
             &mut reverify,
-            ack_body(&lease_ref, 600, 1),
+            ack_body(&lease_ref, 600, 1, v1::LeasePhase::Renewed),
             &lease_ref,
             600,
             1,
+            v1::LeasePhase::Renewed as i32,
             610,
             || 610,
             false,
         )
         .unwrap();
-        assert!(db.state().runs["t-1/a1"].stop_line_ms().unwrap() > 610);
+        assert_eq!(db.state().runs["t-1/a1"].stop_line_ms(), Some(5_100));
         assert!(
             !thawed_short,
             "renewal ACK with echo=600, ttl=1, now=610 must NOT thaw even under an older 5100 stop line"
@@ -3128,10 +3185,11 @@ mod tests {
         let (_, thawed_expired_during_commit) = persist_lease_ack_and_reverify(
             &mut db,
             &mut reverify,
-            ack_body(&lease_ref, 600, 10),
+            ack_body(&lease_ref, 600, 10, v1::LeasePhase::Renewed),
             &lease_ref,
             600,
             10,
+            v1::LeasePhase::Renewed as i32,
             605,
             || 610,
             false,
@@ -3142,19 +3200,21 @@ mod tests {
             "renewal ACK that expires while SQLite commit is in flight must NOT thaw"
         );
         assert_eq!(reverify.attempts.len(), 1);
+        assert_eq!(db.state().runs["t-1/a1"].stop_line_ms(), Some(5_100));
 
-        // 4d. Round-3 P1 #5(a): `Fault::BeforeCommit` on a running renew MUST fail the durable
-        //     SQLite transaction and leave pending freeze uncleared!
+        // 4d. Round-4 P1 #5(b): `Fault::BeforeCommit` on a running renew MUST fail the durable
+        //     SQLite transaction, leave live `stop_line == 5100` UNCHANGED, and leave pending freeze!
         db.inject(wovra_store::Fault::BeforeCommit);
         let err = persist_lease_ack_and_reverify(
             &mut db,
             &mut reverify,
-            ack_body(&lease_ref, 600, 5_000),
+            ack_body(&lease_ref, 620, 5_000, v1::LeasePhase::Renewed),
             &lease_ref,
-            600,
+            620,
             5_000,
-            610,
-            || 612,
+            v1::LeasePhase::Renewed as i32,
+            625,
+            || 626,
             false,
         )
         .unwrap_err();
@@ -3163,6 +3223,11 @@ mod tests {
             "expected Fault::BeforeCommit on running renew checkpoint, got: {err:?}"
         );
         assert_eq!(reverify.attempts.len(), 1, "failed durable commit must NOT clear pending freeze");
+        assert_eq!(
+            db.state().runs["t-1/a1"].stop_line_ms(),
+            Some(5_100),
+            "Fault::BeforeCommit must leave live stop_line == 5100 unchanged"
+        );
 
         // Reopen clean DB (without injected fault): monotonic stop_line MUST stay `None` across restart!
         drop(db);
@@ -3172,21 +3237,28 @@ mod tests {
             "monotonic stop_line must remain invalid (None) across RunnerDb restart"
         );
 
-        // 5. After durable SQLite commit succeeds with valid full identity & post-commit unexpired TTL -> thaws!
+        // 5. Round-4 P1 #5(a): Now apply valid `Renewed(620, 5000)` after durable SQLite commit ->
+        //    thaws with `stop_line == 5620` (NOT `45600` from the earlier wrong-fence ACK)!
         let (_, thawed_ok) = persist_lease_ack_and_reverify(
             &mut db,
             &mut reverify,
-            ack_body(&lease_ref, 600, 5_000),
+            ack_body(&lease_ref, 620, 5_000, v1::LeasePhase::Renewed),
             &lease_ref,
-            600,
+            620,
             5_000,
-            610,
-            || 615,
+            v1::LeasePhase::Renewed as i32,
+            625,
+            || 628,
             false,
         )
         .unwrap();
         assert!(thawed_ok);
         assert!(reverify.attempts.is_empty());
+        assert_eq!(
+            db.state().runs["t-1/a1"].stop_line_ms(),
+            Some(5_620),
+            "accepted Renewed(620, 5000) must publish stop_line == 5620, never 45600"
+        );
 
         // Confirm once more on reopen that volatile monotonic stop_line was never persisted to disk.
         drop(db);

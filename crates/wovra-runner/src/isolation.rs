@@ -784,6 +784,7 @@ pub async fn run_sandboxed_command_async_in_mode(
 
     #[cfg(unix)]
     let mut stopped = false;
+    let mut deadline_watch_open = true;
     loop {
         let frozen = *freeze_rx.borrow_and_update();
         #[cfg(unix)]
@@ -929,10 +930,11 @@ pub async fn run_sandboxed_command_async_in_mode(
                 }
             }
             _ = freeze_rx.changed() => {}
-            dl_changed = stop_deadline_rx.changed() => {
+            dl_changed = stop_deadline_rx.changed(), if deadline_watch_open => {
                 if dl_changed.is_err() {
-                    // Sender dropped; keep waiting on cancel_rx or child exit.
-                    std::future::pending::<()>().await;
+                    // Sender dropped; disable only this arm so the last known `stop_deadline`,
+                    // `cancel_rx`, and `child.wait()` continue operating without hanging!
+                    deadline_watch_open = false;
                 }
                 // Re-arm sleep_until with the renewed stop-line on the next loop iteration!
             }

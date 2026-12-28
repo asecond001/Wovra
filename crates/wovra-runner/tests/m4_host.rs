@@ -1410,3 +1410,49 @@ async fn delayed_poll_past_deadline_never_returns_passed_true() {
         "delayed poll past deadline on run_sandboxed_command_async must return Indeterminate, got: {cmd_res:?}"
     );
 }
+
+/// Round-4 P0 (R2 #4): Dropping `stop_deadline_tx` while retaining `cancel_tx` MUST NOT hang the
+/// `tokio::select!` loop — the last known `stop_deadline` MUST still terminate the command promptly!
+#[tokio::test]
+async fn dropped_deadline_sender_completes_promptly_instead_of_hanging() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let Some(iso) = isolation() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let (deadline_tx, deadline_rx) = watch::channel(Some(Instant::now() + Duration::from_millis(500)));
+
+    let mut cmd_fut = Box::pin(run_sandboxed_command_async(
+        work.path(),
+        "/bin/sh",
+        &["-c", "sleep 0.55; echo ok; exit 0"],
+        &iso,
+        cancel_rx,
+        deadline_rx,
+    ));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(
+        matches!(cmd_fut.as_mut().poll(&mut cx), Poll::Pending),
+        "550ms command must be pending on first poll"
+    );
+
+    // Drop ONLY the deadline sender while retaining `_cancel_tx`: previously `std::future::pending().await`
+    // inside the selected branch hung forever!
+    let t0 = Instant::now();
+    drop(deadline_tx);
+
+    let res = tokio::time::timeout(Duration::from_secs(2), cmd_fut)
+        .await
+        .expect("dropping stop_deadline_tx must NEVER hang run_sandboxed_command_async");
+    assert!(
+        matches!(res, Err(RunnerError::Cancelled(_) | RunnerError::Indeterminate(_))),
+        "550ms command under 500ms deadline must terminate on deadline, got: {res:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(900),
+        "deadline termination must complete promptly after sender drop, elapsed {:?}",
+        t0.elapsed()
+    );
+}
