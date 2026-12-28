@@ -322,11 +322,20 @@ enum VerificationTrust: String, Equatable, Sendable {
 /// and strictly re-verified AFTER biometric authentication returns (ADR-002 §2.5 #3).
 struct ApprovalBindingSnapshot: Equatable, Sendable {
     let approvalId: String
+    let actionId: String
     let sessionId: String
     let policyGeneration: UInt64
+    let effectKind: ApprovalEffectKind
+    let externalRequestJSON: String?
     let diffObjectSha256: String?
     let paramsDigestHex: String
     let expiresAtMs: UInt64
+}
+
+enum ApprovalEffectKind: String, Equatable, Sendable {
+    case externalRemote = "external_remote"
+    case gitPublish = "git_publish"
+    case unknown
 }
 
 /// Immutable inspection key binding U4 Diff & Test Log inspection credit strictly to the exact
@@ -351,6 +360,8 @@ struct ApprovalItem: Equatable, Sendable {
     let diffPreview: String
     let paramsDigestHex: String
     let policyGeneration: UInt64
+    let effectKind: ApprovalEffectKind
+    let externalRequestJSON: String?
     let diffObjectSha256: String?
     let diffComplete: Bool
     let verificationTrust: String
@@ -370,6 +381,8 @@ struct ApprovalItem: Equatable, Sendable {
         diffPreview: String,
         paramsDigestHex: String,
         policyGeneration: UInt64,
+        effectKind: ApprovalEffectKind = .unknown,
+        externalRequestJSON: String? = nil,
         diffObjectSha256: String? = nil,
         diffComplete: Bool = false,
         verificationTrust: String = VerificationTrust.selfVerifiedSingleHost.rawValue,
@@ -388,6 +401,8 @@ struct ApprovalItem: Equatable, Sendable {
         self.diffPreview = diffPreview
         self.paramsDigestHex = paramsDigestHex
         self.policyGeneration = policyGeneration
+        self.effectKind = effectKind
+        self.externalRequestJSON = externalRequestJSON
         self.diffObjectSha256 = diffObjectSha256
         self.diffComplete = diffComplete
         self.verificationTrust = verificationTrust
@@ -403,11 +418,11 @@ struct ApprovalItem: Equatable, Sendable {
     }
 
     var parsedVerificationTrust: VerificationTrust {
-        VerificationTrust(rawTrust: verificationTrust)
+        effectKind == .unknown ? .selfVerifiedSingleHost : VerificationTrust(rawTrust: verificationTrust)
     }
 
     var requiresSelfVerifiedInspectionGate: Bool {
-        parsedVerificationTrust.isSelfVerifiedSingleHost
+        effectKind != .externalRemote && parsedVerificationTrust.isSelfVerifiedSingleHost
     }
 
     /// Non-blank bound `session_id` required for all inspection, auth, and `Decide` paths (Astra P0 #1).
@@ -418,22 +433,34 @@ struct ApprovalItem: Equatable, Sendable {
     }
 
     var hasRequiredPublishEvidence: Bool {
-        guard boundSessionId != nil else {
+        guard effectKind != .externalRemote, boundSessionId != nil else {
             return false
         }
         guard diffComplete, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
             return false
         }
-        if requiresSelfVerifiedInspectionGate {
-            guard let logSha = testLogObject, !logSha.isEmpty else {
-                return false
-            }
+        return testLogObject?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    var hasRequiredApprovalEvidence: Bool {
+        guard effectKind == .externalRemote else { return hasRequiredPublishEvidence }
+        guard boundSessionId != nil, policyGeneration > 0,
+              let request = externalRequestJSON,
+              let review = (try? JSONSerialization.jsonObject(with: Data(request.utf8))) as? [String: Any],
+              let method = review["method"] as? String, ["POST", "PUT", "PATCH", "DELETE"].contains(method),
+              let target = review["target"] as? String,
+              let url = URLComponents(string: target), ["http", "https"].contains(url.scheme ?? ""),
+              let host = url.host, !host.isEmpty,
+              review["body"] is String || review["body"] is [UInt8]
+        else {
+            return false
         }
-        return true
+        let bytes = paramsDigestHex.utf8
+        return bytes.count == 64 && bytes.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
     }
 
     var inspectionKey: ApprovalInspectionKey? {
-        guard let sid = boundSessionId, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
+        guard effectKind != .externalRemote, let sid = boundSessionId, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
             return nil
         }
         return ApprovalInspectionKey(
@@ -449,8 +476,11 @@ struct ApprovalItem: Equatable, Sendable {
     var bindingSnapshot: ApprovalBindingSnapshot {
         ApprovalBindingSnapshot(
             approvalId: approvalId,
+            actionId: actionId,
             sessionId: boundSessionId ?? "",
             policyGeneration: policyGeneration,
+            effectKind: effectKind,
+            externalRequestJSON: externalRequestJSON,
             diffObjectSha256: diffObjectSha256,
             paramsDigestHex: paramsDigestHex,
             expiresAtMs: expiresAtMs

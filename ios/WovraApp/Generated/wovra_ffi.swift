@@ -1366,6 +1366,8 @@ public struct FfiApproval {
     public var diffPreview: String
     public var paramsDigestHex: String
     public var policyGeneration: UInt64
+    public var effectKind: String
+    public var externalRequestJson: String?
     public var diffObjectSha256: String?
     public var diffComplete: Bool
     public var verificationTrust: String
@@ -1377,7 +1379,7 @@ public struct FfiApproval {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(approvalId: String, taskId: String, actionId: String, sessionId: String, title: String, summary: String, diffPreview: String, paramsDigestHex: String, policyGeneration: UInt64, diffObjectSha256: String?, diffComplete: Bool, verificationTrust: String, testLogObject: String?, sendGen: UInt64?, expiresAtMs: UInt64, status: String, decidedBy: String?) {
+    public init(approvalId: String, taskId: String, actionId: String, sessionId: String, title: String, summary: String, diffPreview: String, paramsDigestHex: String, policyGeneration: UInt64, effectKind: String, externalRequestJson: String?, diffObjectSha256: String?, diffComplete: Bool, verificationTrust: String, testLogObject: String?, sendGen: UInt64?, expiresAtMs: UInt64, status: String, decidedBy: String?) {
         self.approvalId = approvalId
         self.taskId = taskId
         self.actionId = actionId
@@ -1387,6 +1389,8 @@ public struct FfiApproval {
         self.diffPreview = diffPreview
         self.paramsDigestHex = paramsDigestHex
         self.policyGeneration = policyGeneration
+        self.effectKind = effectKind
+        self.externalRequestJson = externalRequestJson
         self.diffObjectSha256 = diffObjectSha256
         self.diffComplete = diffComplete
         self.verificationTrust = verificationTrust
@@ -1432,6 +1436,12 @@ extension FfiApproval: Equatable, Hashable {
         if lhs.policyGeneration != rhs.policyGeneration {
             return false
         }
+        if lhs.effectKind != rhs.effectKind {
+            return false
+        }
+        if lhs.externalRequestJson != rhs.externalRequestJson {
+            return false
+        }
         if lhs.diffObjectSha256 != rhs.diffObjectSha256 {
             return false
         }
@@ -1469,6 +1479,8 @@ extension FfiApproval: Equatable, Hashable {
         hasher.combine(diffPreview)
         hasher.combine(paramsDigestHex)
         hasher.combine(policyGeneration)
+        hasher.combine(effectKind)
+        hasher.combine(externalRequestJson)
         hasher.combine(diffObjectSha256)
         hasher.combine(diffComplete)
         hasher.combine(verificationTrust)
@@ -1498,6 +1510,8 @@ public struct FfiConverterTypeFfiApproval: FfiConverterRustBuffer {
                 diffPreview: FfiConverterString.read(from: &buf), 
                 paramsDigestHex: FfiConverterString.read(from: &buf), 
                 policyGeneration: FfiConverterUInt64.read(from: &buf), 
+                effectKind: FfiConverterString.read(from: &buf),
+                externalRequestJson: FfiConverterOptionString.read(from: &buf),
                 diffObjectSha256: FfiConverterOptionString.read(from: &buf), 
                 diffComplete: FfiConverterBool.read(from: &buf), 
                 verificationTrust: FfiConverterString.read(from: &buf), 
@@ -1519,6 +1533,8 @@ public struct FfiConverterTypeFfiApproval: FfiConverterRustBuffer {
         FfiConverterString.write(value.diffPreview, into: &buf)
         FfiConverterString.write(value.paramsDigestHex, into: &buf)
         FfiConverterUInt64.write(value.policyGeneration, into: &buf)
+        FfiConverterString.write(value.effectKind, into: &buf)
+        FfiConverterOptionString.write(value.externalRequestJson, into: &buf)
         FfiConverterOptionString.write(value.diffObjectSha256, into: &buf)
         FfiConverterBool.write(value.diffComplete, into: &buf)
         FfiConverterString.write(value.verificationTrust, into: &buf)

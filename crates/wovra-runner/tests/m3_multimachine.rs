@@ -120,6 +120,150 @@ async fn pair_device(
     pair_finish(&sess).await.unwrap()
 }
 
+#[tokio::test]
+async fn stock_runner_and_sync_client_authorize_one_canonical_external_request() {
+    use wovra_core::home::{CanonicalEffectRequest, EffectKind};
+    use wovra_net::{HttpEffectMethod, HttpEffectPayload, SyncClient};
+    use wovra_protocol::v1::EffectState;
+
+    struct RequestingExecutor {
+        request: CanonicalEffectRequest,
+        results: tokio::sync::mpsc::UnboundedSender<(i32, i32)>,
+    }
+
+    impl TaskExecutor for RequestingExecutor {
+        fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<Result<TaskExecutionOutput>> {
+            let request = self.request.clone();
+            let results = self.results.clone();
+            Box::pin(async move {
+                let effects = ctx.external_effects.as_ref().expect("Runner and Home negotiated effect_v2");
+                let first = effects.request(request.clone()).await?;
+                let replay = effects.request(request).await?;
+                assert_eq!(first.action_id, replay.action_id);
+                assert_eq!(first.receipt, replay.receipt);
+                results.send((first.state, replay.state)).unwrap();
+                Err(RunnerError::Cancelled("fixture finished after the external response".into()))
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("http://{}/status", remote.local_addr().unwrap());
+    let canonical_body = "review this exact body";
+    let request = CanonicalEffectRequest {
+        kind: EffectKind::ExternalRemote,
+        target: target.clone(),
+        expected_old: "fixture-etag".into(),
+        canonical_payload: serde_json::to_vec(&HttpEffectPayload {
+            method: HttpEffectMethod::Post,
+            body: canonical_body.as_bytes().to_vec(),
+        })
+        .unwrap(),
+        origin_call_id: "live-effect-call".into(),
+        durable_call_seq: 1,
+    };
+    let home = HomeServer::start(local_home(dir.path().join("home"), "ws-stock-effect")).await.unwrap();
+    let runner_id =
+        pair_device(&home, "stock-runner", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let reviewer_id =
+        pair_device(&home, "effect-reviewer", vec![Role::Read, Role::Approve], SessionAccessSpec::All).await;
+    let replica = Arc::new(
+        wovra_client::WovraClient::open_with(
+            dir.path().join("reviewer.db"),
+            wovra_client::OpenConfig { workspace: "ws-stock-effect".into(), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    let reviewer = SyncClient::connect(replica, reviewer_id, "main".into()).await.unwrap();
+    let isolation = probe_platform_isolation(IsolationLevel::Worktree, None);
+    let (results_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+    let mut config = RunnerConfig::new(
+        "stock-runner",
+        runner_id,
+        dir.path().join("runner.db"),
+        dir.path().join("work"),
+        RunnerCapabilities {
+            can_verify: false,
+            can_execute: true,
+            healthy: true,
+            free_slots: 1,
+            isolation_level: isolation.isolation_level,
+            supported_engines: vec!["codex".into()],
+            ..Default::default()
+        },
+        isolation,
+        Arc::new(RequestingExecutor { request: request.clone(), results: results_tx }),
+        Arc::new(wovra_runner::agent::DisabledVerifier),
+    );
+    config.heartbeat_interval = Duration::from_millis(100);
+    let runner = RunnerAgent::start(config).await.unwrap();
+    home.runtime()
+        .submit_m3_task(
+            serde_json::from_value(serde_json::json!({
+                "session": "main", "prompt": "Call a reviewed endpoint", "task_id": "live-effect-task",
+                "allowed_paths": ["hello.txt"], "repo_baseline": "1".repeat(40), "verify_cmd": "true",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let approval = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(approval) =
+                reviewer.list_approvals().await.unwrap().into_iter().find(|a| a.status == "pending")
+            {
+                break approval;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let metadata = approval.metadata_v2.as_ref().unwrap();
+    assert_eq!(metadata.kind, wovra_protocol::v1::EffectKindV2::ExternalRemote);
+    assert!(!metadata.diff_complete);
+    assert!(metadata.test_log_object.is_none());
+    assert_eq!(approval.params_digest_hex, hex(&request.canonical_params_digest()));
+    let review: serde_json::Value =
+        serde_json::from_str(metadata.external_request_json.as_deref().unwrap()).unwrap();
+    assert_eq!(review["method"], "POST");
+    assert_eq!(review["target"], target);
+    assert_eq!(review["expected_old"], "fixture-etag");
+    assert_eq!(review["body"], canonical_body);
+    assert!(tokio::time::timeout(Duration::from_millis(75), remote.accept()).await.is_err());
+    let responder = tokio::spawn(async move {
+        let (mut socket, _) = remote.accept().await.unwrap();
+        let head = wovra_net::http1::read_request_head(&mut socket).await.unwrap();
+        assert_eq!(head.path, "/status");
+        assert_eq!(head.header("x-wovra-send-generation"), Some("1"));
+        assert_eq!(
+            wovra_net::http1::read_body(&mut socket, &head, 1024).await.unwrap(),
+            canonical_body.as_bytes()
+        );
+        wovra_net::http1::write_response(&mut socket, 200, "OK", &[], b"recorded").await.unwrap();
+        remote
+    });
+    reviewer
+        .decide_approval(
+            &approval.approval_id,
+            &approval.action_id,
+            &approval.params_digest_hex,
+            approval.policy_generation,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), results.recv()).await.unwrap().unwrap(),
+        (EffectState::Done as i32, EffectState::Done as i32),
+    );
+    let remote = responder.await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), remote.accept()).await.is_err());
+    runner.stop().await;
+    reviewer.shutdown().await;
+    home.stop().await;
+}
+
 /// Home listens to a runner connection only after its own handshake.
 async fn say_hello(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>,

@@ -22,3 +22,6 @@ thiserror.workspace = true
 tokio = { version = "1.45", features = ["rt-multi-thread", "net", "io-util", "macros", "process", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+wovra-client.workspace = true

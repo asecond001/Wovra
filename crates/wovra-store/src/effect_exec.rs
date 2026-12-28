@@ -339,10 +339,19 @@ impl HomeDb {
             let diff_object_sha256: Option<String> = row.get(9)?;
             let diff_complete = row.get::<_, Option<bool>>(14)?.unwrap_or(review.diff_complete)
                 && diff_object_sha256.is_some();
-            let summary = if kind == EffectKindV2::ExternalRemote {
-                read_request(&self.objects, &row.get::<_, String>(16)?)?.target
+            let params_digest: Vec<u8> = row.get(5)?;
+            let (summary, external_request_json) = if kind == EffectKindV2::ExternalRemote {
+                let request = read_request(&self.objects, &row.get::<_, String>(16)?)?;
+                let details = if request.kind == EffectKind::ExternalRemote
+                    && params_digest == request.canonical_params_digest()
+                {
+                    external_review_json(&request)?
+                } else {
+                    None
+                };
+                (request.target, details)
             } else {
-                String::new()
+                (String::new(), None)
             };
             let status = match ApprovalState::try_from(row.get::<_, i32>(8)?) {
                 Ok(ApprovalState::Pending) => "pending",
@@ -360,7 +369,7 @@ impl HomeDb {
                 title: title.to_owned(),
                 summary,
                 diff_preview: String::new(),
-                params_digest_hex: hex(&row.get::<_, Vec<u8>>(5)?),
+                params_digest_hex: hex(&params_digest),
                 policy_generation: row
                     .get::<_, i64>(6)?
                     .try_into()
@@ -373,6 +382,7 @@ impl HomeDb {
                 decided_by: row.get(13)?,
                 metadata_v2: Some(CachedApprovalV2 {
                     kind,
+                    external_request_json,
                     diff_object_sha256,
                     diff_complete,
                     verification_trust,
@@ -421,6 +431,28 @@ impl HomeDb {
             )
             .optional()?;
         request.map(|digest| read_request(&self.objects, &digest)).transpose()
+    }
+
+    /// Only the attempt that asked for the effect receives its unsolicited outcome.
+    pub fn external_effect_recipient(&self, action_id: &str) -> Result<Option<String>> {
+        let binding: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT task_id, attempt_id FROM external_effect_origin WHERE effect_id = ?1",
+                [action_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(binding.and_then(|(task_id, attempt_id)| {
+            let task = self.state.tasks.get(&task_id)?;
+            let attempt = self.state.attempts.get(&attempt_id)?;
+            let runner = self.state.devices.get(&attempt.runner)?;
+            (task.active_attempt.as_deref() == Some(&attempt_id)
+                && !runner.revoked
+                && runner.roles.contains(&Role::Execute)
+                && runner.access.covers(&task.session))
+            .then(|| attempt.runner.clone())
+        }))
     }
 
     /// Consumes only the authorized, still-current operation that the executor prepared.
@@ -596,6 +628,30 @@ impl HomeDb {
         }
         Ok(updated)
     }
+}
+
+fn external_review_json(request: &CanonicalEffectRequest) -> Result<Option<String>> {
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&request.canonical_payload) else {
+        return Ok(None);
+    };
+    let (Some(method), Some(body)) = (payload["method"].as_str(), payload["body"].as_array()) else {
+        return Ok(None);
+    };
+    let body_bytes = body
+        .iter()
+        .map(|byte| byte.as_u64().and_then(|value| u8::try_from(value).ok()))
+        .collect::<Option<Vec<_>>>();
+    let Some(body_bytes) = body_bytes else { return Ok(None) };
+    let body = String::from_utf8(body_bytes)
+        .map_or_else(|error| serde_json::json!(error.into_bytes()), |text| serde_json::json!(text));
+    Ok(Some(serde_json::to_string_pretty(&serde_json::json!({
+        "method": method,
+        "target": request.target,
+        "expected_old": request.expected_old,
+        "body": body,
+        "origin_call_id": request.origin_call_id,
+        "durable_call_seq": request.durable_call_seq,
+    }))?))
 }
 
 fn read_request(objects: &ObjectStore, digest: &str) -> Result<CanonicalEffectRequest> {

@@ -189,6 +189,8 @@ pub const REPLICA_SCHEMA_VERSION: i64 = 10;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedApprovalV2 {
     pub kind: v1::EffectKindV2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_request_json: Option<String>,
     pub diff_object_sha256: Option<String>,
     pub diff_complete: bool,
     pub verification_trust: v1::VerificationTrust,

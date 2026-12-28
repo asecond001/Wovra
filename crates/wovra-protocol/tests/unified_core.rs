@@ -197,11 +197,11 @@ fn nothing_is_announced_before_it_can_be_done() {
     for enabled in [HOME_ENABLED_FEATURES, RUNNER_ENABLED_FEATURES, CLIENT_ENABLED_FEATURES] {
         assert!(!enabled.contains(&FEATURE_LEAD_OUTCOME_V1));
     }
+    assert!(!HOME_ENABLED_FEATURES.contains(&FEATURE_EFFECT_V2));
+    assert!(RUNNER_ENABLED_FEATURES.contains(&FEATURE_EFFECT_V2));
     for enabled in [HOME_ENABLED_FEATURES, RUNNER_ENABLED_FEATURES] {
         assert!(enabled.iter().all(|f| KNOWN_FEATURES.contains(f)));
-        for later in
-            [FEATURE_UNIFIED_GRAPH_V1, FEATURE_VERIFICATION_JOB_V2, FEATURE_MEMORY_SYNC_V1, FEATURE_EFFECT_V2]
-        {
+        for later in [FEATURE_UNIFIED_GRAPH_V1, FEATURE_VERIFICATION_JOB_V2, FEATURE_MEMORY_SYNC_V1] {
             assert!(!enabled.contains(&later), "{later}");
         }
     }

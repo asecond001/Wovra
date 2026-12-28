@@ -58,6 +58,7 @@ IDS = {
     "ref_sample_db": "AA0000000000000000000112",
     "ref_xcfw": "AA0000000000000000000113",
     "ref_tests_swift": "AA0000000000000000000114",
+    "ref_relay_ca": "AA0000000000000000000199",
 
     "bf_app_delegate": "AA0000000000000000000201",
     "bf_scene_delegate": "AA0000000000000000000202",
@@ -72,6 +73,7 @@ IDS = {
     "bf_sample_db": "AA0000000000000000000212",
     "bf_xcfw": "AA0000000000000000000213",
     "bf_tests_swift": "AA0000000000000000000214",
+    "bf_relay_ca": "AA0000000000000000000299",
 }
 
 PBXPROJ = f"""// !$*UTF8*$!
@@ -93,6 +95,7 @@ PBXPROJ = f"""// !$*UTF8*$!
 		{IDS['bf_ffi_swift']} /* wovra_ffi.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_ffi_swift']} /* wovra_ffi.swift */; }};
 		{IDS['bf_launch']} /* LaunchScreen.storyboard in Resources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_launch']} /* LaunchScreen.storyboard */; }};
 		{IDS['bf_assets']} /* Assets.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_assets']} /* Assets.xcassets */; }};
+		{IDS['bf_relay_ca']} /* WovraRelayCA.pem in Resources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_relay_ca']} /* WovraRelayCA.pem */; }};
 		{IDS['bf_sample_db']} /* wovra-sample-100k.db in Resources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_sample_db']} /* wovra-sample-100k.db */; }};
 		{IDS['bf_xcfw']} /* WovraFFI.xcframework in Frameworks */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_xcfw']} /* WovraFFI.xcframework */; }};
 		{IDS['bf_tests_swift']} /* WovraTests.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_tests_swift']} /* WovraTests.swift */; }};
@@ -122,6 +125,7 @@ PBXPROJ = f"""// !$*UTF8*$!
 		{IDS['ref_info_plist']} /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
 		{IDS['ref_launch']} /* LaunchScreen.storyboard */ = {{isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; }};
 		{IDS['ref_assets']} /* Assets.xcassets */ = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; }};
+		{IDS['ref_relay_ca']} /* WovraRelayCA.pem */ = {{isa = PBXFileReference; lastKnownFileType = text; path = WovraRelayCA.pem; sourceTree = "<group>"; }};
 		{IDS['ref_sample_db']} /* wovra-sample-100k.db */ = {{isa = PBXFileReference; lastKnownFileType = file; path = "wovra-sample-100k.db"; sourceTree = "<group>"; }};
 		{IDS['ref_xcfw']} /* WovraFFI.xcframework */ = {{isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = WovraFFI.xcframework; sourceTree = "<group>"; }};
 		{IDS['ref_tests_swift']} /* WovraTests.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraTests.swift; sourceTree = "<group>"; }};
@@ -203,6 +207,7 @@ PBXPROJ = f"""// !$*UTF8*$!
 				{IDS['ref_info_plist']} /* Info.plist */,
 				{IDS['ref_launch']} /* LaunchScreen.storyboard */,
 				{IDS['ref_assets']} /* Assets.xcassets */,
+				{IDS['ref_relay_ca']} /* WovraRelayCA.pem */,
 				{IDS['ref_sample_db']} /* wovra-sample-100k.db */,
 			);
 			path = Resources;
@@ -307,6 +312,7 @@ PBXPROJ = f"""// !$*UTF8*$!
 			files = (
 				{IDS['bf_launch']} /* LaunchScreen.storyboard in Resources */,
 				{IDS['bf_assets']} /* Assets.xcassets in Resources */,
+				{IDS['bf_relay_ca']} /* WovraRelayCA.pem in Resources */,
 				{IDS['bf_sample_db']} /* wovra-sample-100k.db in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -25,8 +25,14 @@ use wovra_relay::{
 
 pub enum Transport {
     Tcp(TcpStream),
-    Relay(Box<RelayByteStream>),
+    Relay {
+        stream: Box<RelayByteStream>,
+        // Dropping the last RelayClient closes its multiplexed connection.
+        _owner: Option<Arc<RelayClient>>,
+    },
 }
+
+const RELAY_ROOTS: &str = include_str!("../../../ios/WovraApp/Resources/WovraRelayCA.pem");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,14 +97,13 @@ impl RelayRoute {
             return Ok((endpoint, Outer::Loopback(tcp)));
         }
         let installed_roots;
-        let roots = match relay_ca_pem {
-            Some(pem) => pem,
-            None => {
-                let path = std::env::var_os("WOVRA_RELAY_CA_FILE")
-                    .ok_or_else(|| NetError::TlsUntrusted("outer relay trust roots are required".into()))?;
-                installed_roots = std::fs::read_to_string(path)?;
-                &installed_roots
-            }
+        let roots = if let Some(pem) = relay_ca_pem {
+            pem
+        } else if let Some(path) = std::env::var_os("WOVRA_RELAY_CA_FILE") {
+            installed_roots = std::fs::read_to_string(path)?;
+            &installed_roots
+        } else {
+            RELAY_ROOTS
         };
         let mut store = rustls::RootCertStore::empty();
         for cert in rustls_pemfile::certs(&mut roots.as_bytes()) {
@@ -168,16 +173,16 @@ struct ConfiguredRelay {
     credential: RelayCredential,
     relay_ca_pem: Option<String>,
     purpose: TicketPurpose,
-    client: tokio::sync::Mutex<Option<RelayClient>>,
+    client: tokio::sync::Mutex<Option<Arc<RelayClient>>>,
 }
 
 impl ConfiguredRelay {
-    async fn open(&self) -> Result<RelayByteStream> {
+    async fn open(&self) -> Result<Transport> {
         let mut state = self.client.lock().await;
         if let Some(client) = state.as_ref()
             && let Ok(stream) = client.open_stream(self.purpose).await
         {
-            return Ok(stream);
+            return Ok(Transport::Relay { stream: Box::new(stream), _owner: Some(Arc::clone(client)) });
         }
         *state = None;
         let route = &self.credential.route;
@@ -210,18 +215,18 @@ impl ConfiguredRelay {
             }
         };
         let client =
-            result.map_err(|error| NetError::Network(format!("relay connection failed: {error}")))?;
+            Arc::new(result.map_err(|error| NetError::Network(format!("relay connection failed: {error}")))?);
         let stream = client
             .open_stream(self.purpose)
             .await
             .map_err(|error| NetError::Network(format!("relay open failed: {error}")))?;
-        *state = Some(client);
-        Ok(stream)
+        *state = Some(Arc::clone(&client));
+        Ok(Transport::Relay { stream: Box::new(stream), _owner: Some(client) })
     }
 }
 
 enum RelayBackend {
-    Connected(RelayClient),
+    Connected(Arc<RelayClient>),
     Configured(Box<ConfiguredRelay>),
 }
 
@@ -229,21 +234,21 @@ impl Transport {
     pub(crate) fn peer_addr(&self) -> Option<SocketAddr> {
         match self {
             Self::Tcp(stream) => stream.peer_addr().ok(),
-            Self::Relay(_) => None,
+            Self::Relay { .. } => None,
         }
     }
 
     fn read(&mut self) -> Pin<&mut (dyn AsyncRead + Unpin)> {
         match self {
             Self::Tcp(stream) => Pin::new(stream),
-            Self::Relay(stream) => Pin::new(stream.as_mut()),
+            Self::Relay { stream, .. } => Pin::new(stream.as_mut()),
         }
     }
 
     fn write(&mut self) -> Pin<&mut (dyn AsyncWrite + Unpin)> {
         match self {
             Self::Tcp(stream) => Pin::new(stream),
-            Self::Relay(stream) => Pin::new(stream.as_mut()),
+            Self::Relay { stream, .. } => Pin::new(stream.as_mut()),
         }
     }
 }
@@ -288,7 +293,7 @@ impl fmt::Debug for RouteSelector {
 impl RouteSelector {
     pub fn new(relay: RelayClient, lan_timeout: Duration, lan_hysteresis: Duration) -> Self {
         Self {
-            relay: RelayBackend::Connected(relay),
+            relay: RelayBackend::Connected(Arc::new(relay)),
             lan_timeout,
             lan_hysteresis,
             next_lan_attempt: Mutex::new(None),
@@ -363,16 +368,21 @@ impl RouteSelector {
 
         let relay = async {
             let stream = match &self.relay {
-                RelayBackend::Connected(relay) => relay
-                    .open_stream(purpose)
-                    .await
-                    .map_err(|error| NetError::Network(format!("relay open failed: {error}")))?,
+                RelayBackend::Connected(relay) => Transport::Relay {
+                    stream: Box::new(
+                        relay
+                            .open_stream(purpose)
+                            .await
+                            .map_err(|error| NetError::Network(format!("relay open failed: {error}")))?,
+                    ),
+                    _owner: Some(Arc::clone(relay)),
+                },
                 RelayBackend::Configured(relay) if relay.purpose == purpose => relay.open().await?,
                 RelayBackend::Configured(_) => {
                     return Err(NetError::PermissionDenied("relay ticket purpose differs".into()));
                 }
             };
-            establish(Transport::Relay(Box::new(stream))).await
+            establish(stream).await
         };
         let relay_result = relay.await;
         if relay_result.is_err() && !probe_lan {

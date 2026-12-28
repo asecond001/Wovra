@@ -37,9 +37,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
-use wovra_core::runner::{Finish, Probe, RunnerInput, RunnerOut, Stage};
+use wovra_core::{
+    home::{CanonicalEffectRequest, EffectKind, EffectSubject},
+    runner::{Finish, Probe, RunnerInput, RunnerOut, Stage},
+};
 use wovra_net::{
     M3TaskPayload, NetError, PairedIdentity, RUNNER_PROTO_SCHEMA_VERSION_V2, RunnerCapabilities,
     RunnerControlFrame, RunnerControlFrameV2, RunnerControlMessage, VerificationJobIdentity,
@@ -48,8 +51,8 @@ use wovra_net::{
     decode_runner_control, validate_edit_paths,
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, FEATURE_VERIFICATION_JOB_V2, PROTOCOL_VERSION, RUNNER_ENABLED_FEATURES,
-    check_negotiated, decode, encode, envelope,
+    DEFAULT_MAX_FRAME, FEATURE_EFFECT_V2, FEATURE_VERIFICATION_JOB_V2, PROTOCOL_VERSION,
+    RUNNER_ENABLED_FEATURES, check_negotiated, decode, encode, envelope,
     v1::{self, envelope::Body},
 };
 use wovra_store::{Durability, RunnerDb};
@@ -74,6 +77,47 @@ pub struct TaskExecutionContext {
     pub stop_deadline_rx: watch::Receiver<Option<Instant>>,
     /// Streaming UTF-8 text chunks (aggregated at 50ms / 4 KiB boundaries before sending to Home).
     pub chunk_tx: mpsc::UnboundedSender<String>,
+    /// Available when Home negotiates effect_v2. The executor supplies parameters and receives
+    /// Home's terminal result without making the outbound request itself.
+    pub external_effects: Option<TaskExternalEffects>,
+}
+
+pub struct TaskExternalEffects {
+    attempt: String,
+    events: mpsc::UnboundedSender<RunnerInternalEvent>,
+    cancel: watch::Receiver<bool>,
+    deadline: watch::Receiver<Option<Instant>>,
+}
+
+impl TaskExternalEffects {
+    /// The caller assigns a durable origin and sequence so a repeated call keeps the same intent.
+    pub async fn request(&self, request: CanonicalEffectRequest) -> Result<v1::EffectStatus> {
+        let response = async {
+            let (reply, outcome) = oneshot::channel();
+            self.events
+                .send(RunnerInternalEvent::ExternalEffect { attempt: self.attempt.clone(), request, reply })
+                .map_err(|_| {
+                    RunnerError::Net(NetError::Network("runner stopped before requesting the effect".into()))
+                })?;
+            outcome.await.map_err(|_| {
+                RunnerError::Indeterminate(
+                    "Home disconnected before the external effect outcome was received".into(),
+                )
+            })?
+        };
+        wait_or_cancel(
+            response,
+            &self.cancel,
+            &self.deadline,
+            "stopped while waiting for the external effect",
+        )
+        .await?
+    }
+}
+
+struct EffectWaiter {
+    attempt: String,
+    reply: oneshot::Sender<Result<v1::EffectStatus>>,
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +287,11 @@ enum ExecutionCompletion {
 
 #[derive(Debug)]
 enum RunnerInternalEvent {
+    ExternalEffect {
+        attempt: String,
+        request: CanonicalEffectRequest,
+        reply: oneshot::Sender<Result<v1::EffectStatus>>,
+    },
     OutputChunk {
         attempt: String,
         text: String,
@@ -1022,6 +1071,7 @@ async fn run_runner_loop(
     let mut indeterminate_attempts: HashSet<String> = HashSet::new();
     let mut pending_indeterminate_reports: BTreeMap<String, Body> = BTreeMap::new();
     let mut chunk_seq_by_attempt: BTreeMap<String, u64> = BTreeMap::new();
+    let mut effect_waiters = BTreeMap::<String, EffectWaiter>::new();
     // P1-4: Key pending reports AND active verification cancel channels by `(task_id, attempt_id, assignment_id)`!
     let mut native_jobs = BTreeMap::<String, VerificationJobIdentity>::new();
     let mut cancelled_native_jobs = BTreeSet::<(String, u64)>::new();
@@ -1047,6 +1097,9 @@ async fn run_runner_loop(
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        if ws_opt.is_none() {
+            effect_waiters.clear();
+        }
         let generation = clock.check();
         if generation != reverify.generation {
             // The connection and all that was agreed on it are from before the anomaly. Without
@@ -1293,6 +1346,39 @@ async fn run_runner_loop(
             Some(ev) = ev_rx.recv() => {
                 let now_ms = started_mono.elapsed().as_millis() as u64;
                 match ev {
+                    RunnerInternalEvent::ExternalEffect { attempt, request, reply } => {
+                        let prepared = prepare_external_effect(
+                            &db, &attempt, request, now_ms, ws_opt.is_some(),
+                            !clock.is_frozen() && negotiated.contains(FEATURE_EFFECT_V2),
+                            &cancel_map,
+                        );
+                        let (action, body) = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(error) => { let _ = reply.send(Err(error)); continue; }
+                        };
+                        effect_waiters.retain(|_, waiter| !waiter.reply.is_closed());
+                        if effect_waiters.contains_key(&action) {
+                            let _ = reply.send(Err(RunnerError::Invalid("external call is already outstanding".into())));
+                            continue;
+                        }
+                        msg_seq += 1;
+                        let env = envelope(&cfg.identity.workspace, format!("r-{msg_seq}"), body);
+                        let bytes = match encode(&env) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                let _ = reply.send(Err(RunnerError::Invalid(error.to_string())));
+                                continue;
+                            }
+                        };
+                        if let Some(ws) = ws_opt.as_mut()
+                            && ws.send(WsMessage::Binary(bytes.into())).await.is_ok()
+                        {
+                            effect_waiters.insert(action, EffectWaiter { attempt, reply });
+                        } else {
+                            let _ = reply.send(Err(RunnerError::Indeterminate("connection lost while sending the external request".into())));
+                            on_ws_disconnected(&mut ws_opt, &connected, &mut next_reconnect_at, reconnect_backoff_ms, &mut verify_cancel_map);
+                        }
+                    }
                     RunnerInternalEvent::OutputChunk { attempt, text } => {
                         let cseq = chunk_seq_by_attempt.entry(attempt.clone()).or_insert(0);
                         *cseq += 1;
@@ -1332,6 +1418,7 @@ async fn run_runner_loop(
                         }
                     }
                     RunnerInternalEvent::ExecutionFinished { attempt, completion } => {
+                        effect_waiters.retain(|_, waiter| waiter.attempt != attempt);
                         // P0-4 & P0 #5: `RunnerInput::Exited` (which records `Stopped`) is ONLY
                         // fed when termination & stream cutoff are proven; unproven exits emit
                         // `ProcessEvidence::Indeterminate` directly and NEVER record `Stopped`!
@@ -2137,6 +2224,22 @@ async fn run_runner_loop(
                             continue;
                         }
                         let Some(body) = env.body else { continue };
+                        match &body {
+                            Body::EffectStatus(status) if effect_waiters.contains_key(&status.action_id) => {
+                                if matches!(v1::EffectState::try_from(status.state),
+                                    Ok(v1::EffectState::Done | v1::EffectState::Unknown | v1::EffectState::Denied | v1::EffectState::RejectedByRemote))
+                                    && let Some(waiter) = effect_waiters.remove(&status.action_id)
+                                {
+                                    let _ = waiter.reply.send(Ok(status.clone()));
+                                }
+                                continue;
+                            }
+                            Body::Error(error) if let Some(waiter) = effect_waiters.remove(&error.ref_id) => {
+                                let _ = waiter.reply.send(Err(RunnerError::Invalid(error.message.clone())));
+                                continue;
+                            }
+                            _ => {}
+                        }
                         // Clear any pending Indeterminate AttemptReport once Home acks it.
                         match &body {
                             Body::ReportAck(a) => {
@@ -2281,6 +2384,65 @@ async fn run_runner_loop(
             }
         }
     }
+}
+
+fn prepare_external_effect(
+    db: &Mutex<RunnerDb>,
+    attempt: &str,
+    request: CanonicalEffectRequest,
+    now_ms: u64,
+    connected: bool,
+    enabled: bool,
+    cancel: &BTreeMap<String, watch::Sender<bool>>,
+) -> Result<(String, Body)> {
+    if !connected {
+        return Err(NetError::Network("Home is disconnected".into()).into());
+    }
+    if !enabled {
+        return Err(RunnerError::Invalid("external effects require an active effect_v2 session".into()));
+    }
+    if request.kind != EffectKind::ExternalRemote
+        || request.origin_call_id.is_empty()
+        || request.durable_call_seq == 0
+        || request.canonical_payload.is_empty()
+    {
+        return Err(RunnerError::Invalid(
+            "external effects require a canonical request and durable call identity".into(),
+        ));
+    }
+    let db = db.lock().map_err(|_| RunnerError::Invalid("runner db poisoned".into()))?;
+    let run = db
+        .state()
+        .runs
+        .get(attempt)
+        .filter(|run| {
+            run.stage == Stage::Running
+                && run.stop_line_ms().is_some_and(|deadline| now_ms < deadline)
+                && cancel.get(attempt).is_some_and(|stop| !*stop.borrow())
+        })
+        .ok_or_else(|| RunnerError::Cancelled("the attempt cannot request an external effect".into()))?;
+    let action_id = request.intent_key(&EffectSubject::Task(run.task.clone()));
+    let digest = request.canonical_params_digest();
+    let body = Body::EffectRequestV2(v1::EffectRequestV2 {
+        r#ref: Some(v1::LeaseRef {
+            task: run.task.clone(),
+            attempt: run.attempt.clone(),
+            epoch: run.epoch,
+            fence: run.fence,
+        }),
+        action_id: action_id.clone(),
+        kind: v1::EffectKindV2::ExternalRemote as i32,
+        target: request.target,
+        expected_old: request.expected_old,
+        params_digest: digest.to_vec(),
+        verification_trust: v1::VerificationTrust::SelfVerifiedSingleHost as i32,
+        checkpoint: run.checkpoint.clone(),
+        last_chunk: run.last_chunk,
+        canonical_payload: request.canonical_payload,
+        origin_call_id: request.origin_call_id,
+        durable_call_seq: request.durable_call_seq,
+    });
+    Ok((action_id, body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3027,6 +3189,14 @@ async fn handle_runner_out(
                         cancel_rx: cancel_rx.clone(),
                         stop_deadline_rx: stop_deadline_rx.clone(),
                         chunk_tx,
+                        external_effects: negotiated.contains(FEATURE_EFFECT_V2).then(|| {
+                            TaskExternalEffects {
+                                attempt: att.clone(),
+                                events: ev_tx_done.clone(),
+                                cancel: cancel_rx.clone(),
+                                deadline: stop_deadline_rx.clone(),
+                            }
+                        }),
                     };
                     (true, executor.execute(ctx).await)
                 }

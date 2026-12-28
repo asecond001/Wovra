@@ -66,10 +66,11 @@ final class WovraM2Tests: XCTestCase {
             """,
             paramsDigestHex: "9f86d081884c7d659a2feaa0c55ad015",
             policyGeneration: 4,
+            effectKind: .gitPublish,
             diffObjectSha256: String(repeating: "c", count: 64),
             diffComplete: true,
             verificationTrust: VerificationTrust.independentVerified.rawValue,
-            testLogObject: nil,
+            testLogObject: String(repeating: "d", count: 64),
             sendGen: 1,
             expiresAtMs: expiresMs,
             status: status,
@@ -266,6 +267,94 @@ final class WovraM2Tests: XCTestCase {
     }
 
     // MARK: - 4. Online Approval: OnlineOnly + Auth Failure Guard (P0-9) + Concurrent VersionConflict
+
+    @MainActor
+    func testExternalApprovalReviewsCanonicalRequestAndRechecksItAfterAuthentication() async throws {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        let keychain = makeIsolatedKeychainStore()
+        defer { try? keychain.delete() }
+        let identity = sampleIdentity()
+        try keychain.save(identity)
+
+        let service = ReplicaService(baseDirectoryURL: baseDir)
+        _ = try await service.openForOwner(ReplicaOwner(identity: identity))
+        let transport = MockSyncTransport()
+        let coordinator = SyncCoordinator(
+            replicaService: service,
+            identityStore: keychain,
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: MockNetworkPathObserver(initialState: .satisfiedWifi)
+        )
+        _ = await coordinator.connectAndSync(reason: "external-approval-evidence")
+
+        let expires = UInt64(Date().addingTimeInterval(60).timeIntervalSince1970 * 1000)
+        let digest = String(repeating: "a", count: 64)
+        let request = #"{"method":"POST","target":"https://example.net/hooks","body":"first"}"#
+        func approval(
+            kind: ApprovalEffectKind = .externalRemote, details: String? = request,
+            hash: String = digest, policy: UInt64 = 7, session: String = "main"
+        ) -> ApprovalItem {
+            ApprovalItem(
+                approvalId: "apr-external", taskId: "external-task", actionId: "effect-one",
+                sessionId: session, title: "Send external request", summary: "Review the request",
+                diffPreview: "", paramsDigestHex: hash, policyGeneration: policy, effectKind: kind,
+                externalRequestJSON: details, expiresAtMs: expires, status: "pending", decidedBy: nil
+            )
+        }
+
+        for item in [
+            approval(kind: .gitPublish), approval(kind: .unknown), approval(details: nil),
+            approval(details: "  "), approval(details: "{}"), approval(hash: ""),
+            approval(policy: 0), approval(session: " "),
+        ] {
+            XCTAssertFalse(item.hasRequiredApprovalEvidence)
+        }
+        for kind in [ApprovalEffectKind.unknown, .gitPublish] {
+            let missingLog = ApprovalItem(
+                approvalId: "legacy", taskId: "task-legacy", actionId: "legacy-action", sessionId: "main",
+                title: "Publish approval", summary: "", diffPreview: "", paramsDigestHex: digest,
+                policyGeneration: 7, effectKind: kind, diffObjectSha256: digest, diffComplete: true,
+                verificationTrust: VerificationTrust.independentVerified.rawValue,
+                expiresAtMs: expires, status: "pending", decidedBy: nil
+            )
+            XCTAssertFalse(missingLog.hasRequiredApprovalEvidence, "Publish evidence requires a U4 test log")
+        }
+        let eligible = approval()
+        XCTAssertTrue(eligible.hasRequiredApprovalEvidence)
+        XCTAssertFalse(eligible.requiresSelfVerifiedInspectionGate)
+
+        transport.approvals = [eligible]
+        let auth = MockLocalAuthenticator()
+        let sheet = ApprovalSheetViewController(syncCoordinator: coordinator, approvals: [eligible], authenticator: auth)
+        sheet.loadViewIfNeeded()
+        auth.onAuthenticate = {
+            transport.approvals = [approval(details: request.replacingOccurrences(of: "first", with: "changed"))]
+        }
+        guard case .failure = await sheet.performDecision(.approve) else {
+            return XCTFail("Changed canonical request must invalidate biometric approval")
+        }
+        XCTAssertEqual(transport.decideCallCount, 0)
+
+        auth.onAuthenticate = nil
+        transport.approvals = [eligible]
+        _ = try await coordinator.refreshApprovals()
+        sheet.refreshFromCoordinatorState()
+        guard case .success(let decided) = await sheet.performDecision(.approve) else {
+            return XCTFail("A canonical ExternalRemote request is reviewable without Git evidence")
+        }
+        XCTAssertEqual(decided.effectKind, .externalRemote)
+        XCTAssertEqual(decided.externalRequestJSON, request)
+        XCTAssertEqual(transport.decideCallCount, 1)
+    }
+
+    func testRelayCABundleIsPackagedWithTheApplication() throws {
+        let resource = try XCTUnwrap(Bundle(for: AppDelegate.self).url(forResource: "WovraRelayCA", withExtension: "pem"))
+        let caBundle = try String(contentsOf: resource, encoding: .utf8)
+        XCTAssertTrue(caBundle.contains("Bundle of CA Root Certificates"))
+        XCTAssertGreaterThan(caBundle.components(separatedBy: "-----BEGIN CERTIFICATE-----").count, 100)
+    }
 
     @MainActor
     func testOnlineApprovalEnforcesOnlineOnlyAuthGuardAndHandlesConcurrentVersionConflict() async throws {
@@ -2739,10 +2828,11 @@ final class WovraM2Tests: XCTestCase {
             diffPreview: "+let release = true\n",
             paramsDigestHex: paramsDigestV1,
             policyGeneration: 12,
+            effectKind: .gitPublish,
             diffObjectSha256: diffShaV1,
             diffComplete: true,
             verificationTrust: VerificationTrust.independentVerified.rawValue,
-            testLogObject: nil,
+            testLogObject: String(repeating: "c", count: 64),
             sendGen: 1,
             expiresAtMs: baseNowMs + 60_000,
             status: "pending",
@@ -2786,10 +2876,11 @@ final class WovraM2Tests: XCTestCase {
                     diffPreview: baseApproval.diffPreview,
                     paramsDigestHex: baseApproval.paramsDigestHex,
                     policyGeneration: baseApproval.policyGeneration,
+                    effectKind: .gitPublish,
                     diffObjectSha256: diffShaV2,
                     diffComplete: true,
                     verificationTrust: baseApproval.verificationTrust,
-                    testLogObject: nil,
+                    testLogObject: baseApproval.testLogObject,
                     sendGen: 1,
                     expiresAtMs: baseApproval.expiresAtMs,
                     status: "pending",
@@ -2822,10 +2913,11 @@ final class WovraM2Tests: XCTestCase {
                     diffPreview: baseApproval.diffPreview,
                     paramsDigestHex: baseApproval.paramsDigestHex,
                     policyGeneration: baseApproval.policyGeneration + 1,
+                    effectKind: .gitPublish,
                     diffObjectSha256: baseApproval.diffObjectSha256,
                     diffComplete: true,
                     verificationTrust: baseApproval.verificationTrust,
-                    testLogObject: nil,
+                    testLogObject: baseApproval.testLogObject,
                     sendGen: 1,
                     expiresAtMs: baseApproval.expiresAtMs,
                     status: "pending",
@@ -2856,10 +2948,11 @@ final class WovraM2Tests: XCTestCase {
                     diffPreview: baseApproval.diffPreview,
                     paramsDigestHex: paramsDigestV2,
                     policyGeneration: baseApproval.policyGeneration,
+                    effectKind: .gitPublish,
                     diffObjectSha256: baseApproval.diffObjectSha256,
                     diffComplete: true,
                     verificationTrust: baseApproval.verificationTrust,
-                    testLogObject: nil,
+                    testLogObject: baseApproval.testLogObject,
                     sendGen: 1,
                     expiresAtMs: baseApproval.expiresAtMs,
                     status: "pending",
@@ -2932,6 +3025,7 @@ final class WovraM2Tests: XCTestCase {
             diffPreview: "+func verified() {}\n",
             paramsDigestHex: paramsDigest,
             policyGeneration: 8,
+            effectKind: .gitPublish,
             diffObjectSha256: realDiffSha,
             diffComplete: true,
             verificationTrust: VerificationTrust.selfVerifiedSingleHost.rawValue,
@@ -3050,6 +3144,7 @@ final class WovraM2Tests: XCTestCase {
             diffPreview: "+preview snippet must NOT satisfy full diff requirement",
             paramsDigestHex: paramsDigest,
             policyGeneration: 3,
+            effectKind: .gitPublish,
             expiresAtMs: nowMs + 300_000,
             status: "pending",
             decidedBy: nil
@@ -3069,6 +3164,7 @@ final class WovraM2Tests: XCTestCase {
             diffPreview: "+truncated preview snippet\n",
             paramsDigestHex: paramsDigest,
             policyGeneration: 5,
+            effectKind: .gitPublish,
             diffObjectSha256: realDiffSha,
             diffComplete: true,
             verificationTrust: VerificationTrust.selfVerifiedSingleHost.rawValue,
@@ -3165,6 +3261,7 @@ final class WovraM2Tests: XCTestCase {
             diffPreview: u4Item.diffPreview,
             paramsDigestHex: u4Item.paramsDigestHex,
             policyGeneration: u4Item.policyGeneration + 1,
+            effectKind: .gitPublish,
             diffObjectSha256: u4Item.diffObjectSha256,
             diffComplete: true,
             verificationTrust: u4Item.verificationTrust,
@@ -3398,10 +3495,11 @@ final class WovraM2Tests: XCTestCase {
             diffPreview: "+valid diff preview\n",
             paramsDigestHex: String(repeating: "8", count: 64),
             policyGeneration: 6,
+            effectKind: .gitPublish,
             diffObjectSha256: validDiffSha,
             diffComplete: true,
             verificationTrust: VerificationTrust.independentVerified.rawValue,
-            testLogObject: nil,
+            testLogObject: String(repeating: "9", count: 64),
             sendGen: 1,
             expiresAtMs: nowMs + 300_000,
             status: "pending",
@@ -3512,6 +3610,7 @@ final class WovraM2Tests: XCTestCase {
             diffPreview: "+preview\n",
             paramsDigestHex: String(repeating: "9", count: 64),
             policyGeneration: 8,
+            effectKind: .gitPublish,
             diffObjectSha256: diffSha,
             diffComplete: true,
             verificationTrust: VerificationTrust.selfVerifiedSingleHost.rawValue,

@@ -1724,19 +1724,13 @@ impl HomeRuntime {
                     message: "external effect no longer has this send generation".into(),
                 });
             }
-            db.state().unified.effects.get(action_id).and_then(|effect| {
-                let wovra_core::home::EffectSubject::Task(task) = &effect.subject else { return None };
-                let id = db.state().tasks.get(task)?.active_attempt.as_ref()?;
-                let attempt = db.state().attempts.get(id)?;
-                Some((
-                    attempt.runner.clone(),
-                    v1::EffectStatus {
-                        action_id: action_id.to_owned(),
-                        state: effect.state as i32,
-                        receipt: effect.receipt.clone(),
-                    },
-                ))
-            })
+            db.external_effect_recipient(action_id)?.zip(db.state().unified.effects.get(action_id).map(
+                |effect| v1::EffectStatus {
+                    action_id: action_id.to_owned(),
+                    state: effect.state as i32,
+                    receipt: effect.receipt.clone(),
+                },
+            ))
         };
         if let Some((runner, result)) = result {
             self.deliver(&runner, Body::EffectStatus(result));
@@ -3863,7 +3857,22 @@ impl HomeRuntime {
                 && let Ok(Kind::DecideV2(decision)) = thaw_command(&frame.payload)
             {
                 let reply = db.decide_external_effect_tx(from, frame, &decision, self.now())?;
-                return Ok(HomeDispatch::with_replies(vec![(from.device.clone(), reply)]));
+                let mut replies = Vec::new();
+                if matches!(&reply, Body::Accepted(accepted) if !accepted.replayed)
+                    && decision.verdict == Verdict::Deny as i32
+                    && let Some(runner) = db.external_effect_recipient(&decision.action_id)?
+                {
+                    replies.push((
+                        runner,
+                        Body::EffectStatus(v1::EffectStatus {
+                            action_id: decision.action_id,
+                            state: v1::EffectState::Denied as i32,
+                            receipt: String::new(),
+                        }),
+                    ));
+                }
+                replies.push((from.device.clone(), reply));
+                return Ok(HomeDispatch::with_replies(replies));
             }
             if let Body::EffectRequestV2(message) = &body {
                 let reply = self.request_external_effect(&mut db, from, message)?;

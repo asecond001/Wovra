@@ -717,6 +717,8 @@ pub struct FfiApproval {
     pub diff_preview: String,
     pub params_digest_hex: String,
     pub policy_generation: u64,
+    pub effect_kind: String,
+    pub external_request_json: Option<String>,
     pub diff_object_sha256: Option<String>,
     pub diff_complete: bool,
     pub verification_trust: String,
@@ -733,6 +735,11 @@ pub type FfiApprovalView = FfiApproval;
 impl From<ApprovalView> for FfiApproval {
     fn from(a: ApprovalView) -> Self {
         let metadata = a.metadata_v2.as_ref();
+        let effect_kind = match metadata.map(|meta| meta.kind) {
+            Some(wovra_protocol::v1::EffectKindV2::ExternalRemote) => "external_remote",
+            Some(wovra_protocol::v1::EffectKindV2::GitPublish) => "git_publish",
+            _ => "unknown",
+        };
         let verification_trust = if metadata.is_some_and(|meta| {
             meta.verification_trust == wovra_protocol::v1::VerificationTrust::IndependentVerified
         }) {
@@ -752,6 +759,10 @@ impl From<ApprovalView> for FfiApproval {
             diff_preview: a.diff_preview,
             params_digest_hex: a.params_digest_hex,
             policy_generation: a.policy_generation,
+            effect_kind: effect_kind.to_owned(),
+            external_request_json: metadata
+                .filter(|meta| meta.kind == wovra_protocol::v1::EffectKindV2::ExternalRemote)
+                .and_then(|meta| meta.external_request_json.clone()),
             diff_complete: diff_object_sha256.is_some() && metadata.is_some_and(|meta| meta.diff_complete),
             diff_object_sha256,
             verification_trust: verification_trust.to_owned(),

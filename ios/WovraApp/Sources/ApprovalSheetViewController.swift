@@ -344,7 +344,7 @@ final class ApprovalSheetViewController: UIViewController {
     }
 
     func hasCompletedSelfVerifiedInspection(for item: ApprovalItem) -> Bool {
-        guard item.hasRequiredPublishEvidence else { return false }
+        guard item.hasRequiredApprovalEvidence else { return false }
         guard item.requiresSelfVerifiedInspectionGate else { return true }
         return hasInspectedFullDiff(for: item) && hasInspectedFullTestLog(for: item)
     }
@@ -411,30 +411,42 @@ final class ApprovalSheetViewController: UIViewController {
         let testLogDisplay = item.testLogObject ?? "（无）"
         let sendGenDisplay = item.sendGen.map(String.init) ?? "-"
         let sessionDisplay = item.boundSessionId ?? "（缺失绑定会话）"
-        metaLabel.text = """
+        let binding = """
         approval_id: \(item.approvalId)
         session_id: \(sessionDisplay) | action_id: \(item.actionId) | task_id: \(item.taskId)
+        effect_kind: \(item.effectKind.rawValue) | params_digest: \(item.paramsDigestHex)
         policy_generation: \(item.policyGeneration) | send_gen: \(sendGenDisplay)
+        """
+        let publishEvidence = """
         verification_trust: \(item.parsedVerificationTrust.displayLabel)
         diff_object_sha256: \(diffObjDisplay) (complete=\(item.diffComplete))
         test_log_object: \(testLogDisplay)
-        params_digest: \(item.paramsDigestHex)
         """
+        let isExternal = item.effectKind == .externalRemote
+        metaLabel.text = isExternal ? binding : binding + "\n" + publishEvidence
         summaryLabel.text = item.summary
 
-        let (formattedDiff, _) = DiffViewerViewController.formatUnifiedDiff(
-            item.diffPreview.isEmpty ? "（无差异预览）" : item.diffPreview
-        )
-        diffPreviewTextView.attributedText = formattedDiff
+        if isExternal {
+            diffPreviewTextView.attributedText = NSAttributedString(
+                string: item.externalRequestJSON ?? "（缺失外部请求参数）",
+                attributes: [.font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular), .foregroundColor: UIColor.label]
+            )
+        } else {
+            let (formattedDiff, _) = DiffViewerViewController.formatUnifiedDiff(
+                item.diffPreview.isEmpty ? "（无差异预览）" : item.diffPreview
+            )
+            diffPreviewTextView.attributedText = formattedDiff
+        }
+        inspectionBar.isHidden = isExternal
         let hasBoundSession = item.boundSessionId != nil
-        openFullDiffButton.isEnabled = hasBoundSession && item.diffComplete && (item.diffObjectSha256?.isEmpty == false)
-        openTestLogButton.isHidden = (item.testLogObject == nil || item.testLogObject?.isEmpty == true)
+        openFullDiffButton.isEnabled = !isExternal && hasBoundSession && item.diffComplete && (item.diffObjectSha256?.isEmpty == false)
+        openTestLogButton.isHidden = isExternal || (item.testLogObject?.isEmpty != false)
         openTestLogButton.isEnabled = hasBoundSession && !openTestLogButton.isHidden
         updateExpiryCountdown()
 
         let nowMs = nowMsProvider()
         let baseCanDecide = online && !isSubmitting && hasBoundSession && !item.parsedStatus.isTerminal && item.remainingSeconds(nowMs: nowMs) > 0
-        let canApprove = baseCanDecide && item.hasRequiredPublishEvidence && hasCompletedSelfVerifiedInspection(for: item)
+        let canApprove = baseCanDecide && hasCompletedSelfVerifiedInspection(for: item)
         approveButton.isEnabled = canApprove
         denyButton.isEnabled = baseCanDecide
     }
@@ -505,7 +517,15 @@ final class ApprovalSheetViewController: UIViewController {
         }
 
         // 2b. Fail-closed publish evidence & U4 SelfVerifiedSingleHost inspection gate before approving (Astra P0 #1, P0 #2)
-        if verdict == .approve {
+        if verdict == .approve && item.effectKind == .externalRemote {
+            guard item.hasRequiredApprovalEvidence else {
+                let err = SyncTransportError.invalid(message: "缺失外部请求参数、参数摘要或策略代次，禁止批准。")
+                lastErrorMessage = err.localizedDescription
+                showBannerMessage(err.localizedDescription)
+                renderCurrentState()
+                return .failure(err)
+            }
+        } else if verdict == .approve {
             if !item.diffComplete {
                 let err = SyncTransportError.invalid(message: "候选差异 Diff 不完整（diff_complete=false），禁止批准。")
                 lastErrorMessage = err.localizedDescription
@@ -520,25 +540,21 @@ final class ApprovalSheetViewController: UIViewController {
                 renderCurrentState()
                 return .failure(err)
             }
-            if item.requiresSelfVerifiedInspectionGate {
-                guard let logSha = item.testLogObject, !logSha.isEmpty else {
-                    let err = SyncTransportError.invalid(
-                        message: "单机自验降级（SelfVerifiedSingleHost）审批缺失必填的 test_log_object 证据对象，禁止批准。"
-                    )
-                    lastErrorMessage = err.localizedDescription
-                    showBannerMessage(err.localizedDescription)
-                    renderCurrentState()
-                    return .failure(err)
-                }
-                if !hasCompletedSelfVerifiedInspection(for: item) {
-                    let err = SyncTransportError.invalid(
-                        message: "单机自验降级（SelfVerifiedSingleHost）审批须先加载并展示完整的验证 Diff 与测试日志后才可批准。"
-                    )
-                    lastErrorMessage = err.localizedDescription
-                    showBannerMessage(err.localizedDescription)
-                    renderCurrentState()
-                    return .failure(err)
-                }
+            guard item.hasRequiredPublishEvidence else {
+                let err = SyncTransportError.invalid(message: "缺失必填的 test_log_object 证据对象，禁止批准。")
+                lastErrorMessage = err.localizedDescription
+                showBannerMessage(err.localizedDescription)
+                renderCurrentState()
+                return .failure(err)
+            }
+            if !hasCompletedSelfVerifiedInspection(for: item) {
+                let err = SyncTransportError.invalid(
+                    message: "单机自验降级（SelfVerifiedSingleHost）审批须先加载并展示完整的验证 Diff 与测试日志后才可批准。"
+                )
+                lastErrorMessage = err.localizedDescription
+                showBannerMessage(err.localizedDescription)
+                renderCurrentState()
+                return .failure(err)
             }
         }
 
@@ -642,8 +658,8 @@ final class ApprovalSheetViewController: UIViewController {
             return .failure(.invalid(message: msg))
         }
 
-        if verdict == .approve && (!liveItem.hasRequiredPublishEvidence || !hasCompletedSelfVerifiedInspection(for: liveItem)) {
-            let msg = "鉴权后复核发现必要发布证据缺失或复核状态已失效，已中止提交。"
+        if verdict == .approve && !hasCompletedSelfVerifiedInspection(for: liveItem) {
+            let msg = "鉴权后复核发现必要审批证据缺失或复核状态已失效，已中止提交。"
             lastErrorMessage = msg
             lastReverificationFailureMessage = msg
             showBannerMessage(msg)

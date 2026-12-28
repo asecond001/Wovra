@@ -2,6 +2,9 @@ import Foundation
 
 private enum RelayTrust {
     static func bundledCA() throws -> String? {
+        if let override = ProcessInfo.processInfo.environment["WOVRA_RELAY_CA_FILE"] {
+            return try String(contentsOfFile: override, encoding: .utf8)
+        }
         guard let resource = Bundle.main.url(forResource: "WovraRelayCA", withExtension: "pem") else {
             return nil
         }
@@ -19,7 +22,7 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
             queue.async {
                 assert(!Thread.isMainThread, "LiveFfiPairingProvider.beginPairing must never run on main thread")
                 do {
-                    let qr = try JSONSerialization.jsonObject(with: Data(qrPayload.utf8)) as? [String: Any]
+                    let qr = (try? JSONSerialization.jsonObject(with: Data(qrPayload.utf8))) as? [String: Any]
                     let version2 = (qr?["v"] as? Int) == 2
                     let s = try version2
                         ? ffiPairBeginV2(qrPayload: qrPayload, deviceName: deviceName, relayCaPem: RelayTrust.bundledCA())
@@ -577,6 +580,8 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
             diffPreview: a.diffPreview,
             paramsDigestHex: a.paramsDigestHex,
             policyGeneration: a.policyGeneration,
+            effectKind: ApprovalEffectKind(rawValue: a.effectKind) ?? .unknown,
+            externalRequestJSON: a.externalRequestJson,
             diffObjectSha256: a.diffObjectSha256,
             diffComplete: a.diffComplete,
             verificationTrust: a.verificationTrust,

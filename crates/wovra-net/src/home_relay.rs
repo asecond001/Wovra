@@ -148,7 +148,7 @@ impl RelayIncoming {
     }
 
     async fn accept(&self, incoming: IncomingRelayStream, mut stop: watch::Receiver<bool>) {
-        let stream = Transport::Relay(Box::new(incoming.stream));
+        let stream = Transport::Relay { stream: Box::new(incoming.stream), _owner: None };
         let runtime = Arc::clone(&self.runtime);
         let acceptor = match incoming.purpose {
             TicketPurpose::Pairing => self.pairing.clone(),

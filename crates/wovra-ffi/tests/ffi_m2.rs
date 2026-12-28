@@ -887,6 +887,8 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
 
     let remote_list = sync.fetch_approvals_online_only().unwrap();
     let ffi_self = remote_list.iter().find(|a| a.approval_id == ap_self.approval_id).expect("U4 approval");
+    assert_eq!(ffi_self.effect_kind, "git_publish");
+    assert!(ffi_self.external_request_json.is_none());
     assert_eq!(ffi_self.session_id, "release-mac");
     assert_eq!(ffi_self.policy_generation, ap_self.policy_generation);
     assert_eq!(ffi_self.diff_object_sha256.as_deref(), Some(diff_sha.as_str()));
@@ -931,6 +933,8 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
     );
 
     let ffi_spoofed = remote_list.iter().find(|a| a.approval_id == ap_spoofed.approval_id).unwrap();
+    assert_eq!(ffi_spoofed.effect_kind, "unknown");
+    assert!(ffi_spoofed.external_request_json.is_none());
     assert_eq!(ffi_spoofed.summary, spoofed_json);
     assert_eq!(ffi_spoofed.session_id, "release-mac");
     assert_eq!(ffi_spoofed.verification_trust, VERIFICATION_TRUST_SELF_SINGLE_HOST);

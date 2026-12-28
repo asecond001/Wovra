@@ -17,6 +17,7 @@
 		AA0000000000000000000208 /* wovra_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000108 /* wovra_ffi.swift */; };
 		AA0000000000000000000210 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000110 /* LaunchScreen.storyboard */; };
 		AA0000000000000000000211 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000111 /* Assets.xcassets */; };
+		AA0000000000000000000299 /* WovraRelayCA.pem in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000199 /* WovraRelayCA.pem */; };
 		AA0000000000000000000212 /* wovra-sample-100k.db in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000112 /* wovra-sample-100k.db */; };
 		AA0000000000000000000213 /* WovraFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000113 /* WovraFFI.xcframework */; };
 		AA0000000000000000000214 /* WovraTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000114 /* WovraTests.swift */; };
@@ -56,6 +57,7 @@
 		AA0000000000000000000109 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000000000000000000110 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		AA0000000000000000000111 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AA0000000000000000000199 /* WovraRelayCA.pem */ = {isa = PBXFileReference; lastKnownFileType = text; path = WovraRelayCA.pem; sourceTree = "<group>"; };
 		AA0000000000000000000112 /* wovra-sample-100k.db */ = {isa = PBXFileReference; lastKnownFileType = file; path = "wovra-sample-100k.db"; sourceTree = "<group>"; };
 		AA0000000000000000000113 /* WovraFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = WovraFFI.xcframework; sourceTree = "<group>"; };
 		AA0000000000000000000114 /* WovraTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraTests.swift; sourceTree = "<group>"; };
@@ -155,6 +157,7 @@
 				AA0000000000000000000109 /* Info.plist */,
 				AA0000000000000000000110 /* LaunchScreen.storyboard */,
 				AA0000000000000000000111 /* Assets.xcassets */,
+				AA0000000000000000000199 /* WovraRelayCA.pem */,
 				AA0000000000000000000112 /* wovra-sample-100k.db */,
 			);
 			path = Resources;
@@ -261,6 +264,7 @@
 			files = (
 				AA0000000000000000000210 /* LaunchScreen.storyboard in Resources */,
 				AA0000000000000000000211 /* Assets.xcassets in Resources */,
+				AA0000000000000000000299 /* WovraRelayCA.pem in Resources */,
 				AA0000000000000000000212 /* wovra-sample-100k.db in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

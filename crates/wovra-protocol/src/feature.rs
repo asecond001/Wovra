@@ -41,7 +41,7 @@ pub const HOME_ENABLED_FEATURES: &[&str] = &[FEATURE_COMPACTED_BATCH, FEATURE_EF
 
 /// What a runner carries out today.
 pub const RUNNER_ENABLED_FEATURES: &[&str] =
-    &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1];
+    &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1, FEATURE_EFFECT_V2];
 
 /// What a client's replica can show and queue. Commands wait on the device until Home offers
 /// their feature, so naming more than Home can do is harmless here.

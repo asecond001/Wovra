@@ -1666,6 +1666,7 @@ mod tests {
                     cancel_rx,
                     stop_deadline_rx,
                     chunk_tx,
+                    external_effects: None,
                 })
                 .await;
             let error = result.map(|_| ()).unwrap_err().to_string();
