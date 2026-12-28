@@ -203,6 +203,8 @@ pub struct PushService<T> {
     config: PushConfig,
     gate: Mutex<Gate>,
     last_seq: Mutex<u64>,
+    #[cfg(test)]
+    admission_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 
 fn lock<V>(mutex: &Mutex<V>) -> MutexGuard<'_, V> {
@@ -226,6 +228,8 @@ impl<T: ApnsTransport> PushService<T> {
             config,
             gate: Mutex::new(gate),
             last_seq: Mutex::new(0),
+            #[cfg(test)]
+            admission_barrier: None,
         }
     }
 
@@ -319,7 +323,14 @@ impl<T: ApnsTransport> PushService<T> {
                 ApnsRequest::background_wake(reg.app_env, reg.device_token.clone(), jwt, &self.topic, payload)
             })
             .map_err(|_| DeliveryFailure::Signing)?;
-        let mut sending = pin!(self.transport.send(request));
+        #[cfg(test)]
+        if let Some(barrier) = &self.admission_barrier {
+            barrier.wait().await; // The test may now change the binding.
+            barrier.wait().await;
+        }
+        // Lazy on purpose: a transport may enqueue inside `send()` itself, so even that call has
+        // to wait for the check below.
+        let mut sending = pin!(async { self.transport.send(request).await });
         let mut admitted = false;
         // Check the binding and hand over the request under one store lock: once an opt-out,
         // rotation or revocation has returned, no send for the old binding can start.
@@ -425,4 +436,84 @@ fn wall_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ApnsCredentials, ApnsResponse, RedactedToken, TransportError};
+    use ring::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair},
+    };
+    use tokio::sync::Barrier;
+    use zeroize::Zeroizing;
+
+    /// Enqueues inside `send()` itself, before its future is ever polled.
+    #[derive(Default)]
+    struct SyncEnqueueTransport(Mutex<Vec<&'static str>>);
+
+    impl ApnsTransport for SyncEnqueueTransport {
+        fn send(
+            &self,
+            request: ApnsRequest,
+        ) -> impl Future<Output = std::result::Result<ApnsResponse, TransportError>> + Send {
+            lock(&self.0).push(request.host());
+            std::future::ready(Ok(ApnsResponse::ok()))
+        }
+    }
+
+    /// Delivers one Production wake and opts out, or not, right before admission.
+    async fn deliver(opt_out: bool) -> (WakeOutcome, Vec<&'static str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let key =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new()).unwrap();
+        let key = Zeroizing::new(key.as_ref().to_vec());
+        let mut svc = PushService::new(
+            PushStore::open(dir.path().join("push.db")).unwrap(),
+            ProviderTokenSigner::new(
+                ApnsCredentials::from_pkcs8_der("TEAM123456", "KEY1234567", key).unwrap(),
+            ),
+            ApnsTopic::new("dev.wovra.app").unwrap(),
+            SyncEnqueueTransport::default(),
+            PushConfig::default(),
+        );
+        let barrier = Arc::new(Barrier::new(2));
+        svc.admission_barrier = Some(Arc::clone(&barrier));
+
+        let device = AuthenticatedDevice::from_authenticated_peer("a").unwrap();
+        let on = PushRegistration {
+            authenticated_device_id: "a".into(),
+            app_env: AppEnvironment::Production,
+            workspace_id: "w".into(),
+            device_token: Some(RedactedToken::new("ab".repeat(32)).unwrap()),
+            aps_entitlement_present: true,
+            push_enabled: true,
+            registered_at_ms: 1_000,
+        };
+        svc.register(&device, &on).unwrap();
+
+        let (outcome, ()) =
+            tokio::join!(svc.deliver_wake("a", "w", PushNow { mono_ms: 0, wall_ms: 1_000 }), async {
+                barrier.wait().await;
+                if opt_out {
+                    let off = PushRegistration {
+                        push_enabled: false,
+                        device_token: None,
+                        registered_at_ms: 2_000,
+                        ..on
+                    };
+                    assert_eq!(svc.register(&device, &off).unwrap(), RegisterOutcome::OptedOut);
+                }
+                barrier.wait().await;
+            });
+        let enqueued = std::mem::take(&mut *lock(&svc.transport.0));
+        (outcome, enqueued)
+    }
+
+    #[tokio::test]
+    async fn transport_is_never_invoked_once_opt_out_completes_before_admission() {
+        assert_eq!(deliver(true).await, (WakeOutcome::NotRegistered, vec![]));
+        assert_eq!(deliver(false).await, (WakeOutcome::Delivered, vec!["api.push.apple.com"]));
+    }
 }
