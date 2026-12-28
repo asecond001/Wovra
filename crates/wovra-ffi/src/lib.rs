@@ -793,8 +793,19 @@ pub type FfiApprovalView = FfiApproval;
 impl From<ApprovalView> for FfiApproval {
     fn from(a: ApprovalView) -> Self {
         let (clean_summary, meta) = parse_approval_v2_metadata(&a.summary);
-        let session_id =
-            if !a.session.trim().is_empty() { a.session } else { meta.session_id.unwrap_or_default() };
+        let session_id = {
+            let trimmed = a.session.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_owned()
+            } else {
+                meta.session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .to_owned()
+            }
+        };
         // Fail-closed defaults (Astra P0 #1): missing evidence NEVER defaults to independent_verified or diff_complete=true.
         let verification_trust = normalize_verification_trust(meta.verification_trust.as_deref());
         let diff_complete = meta.diff_complete.unwrap_or(false);
@@ -945,21 +956,199 @@ impl ReplicaOpenParams {
     }
 }
 
+struct PendingDbDrainState {
+    done: bool,
+    wal_truncated: bool,
+    reason: Option<String>,
+    completed_at: Option<Instant>,
+}
+
+/// Retained background worker executing SQLite close + bounded `PRAGMA wal_checkpoint(TRUNCATE)`
+/// so `quiesce(deadline_ms)` NEVER blocks the caller past `deadline` and NEVER detaches an
+/// unfinished DB close/checkpoint (Astra P1 #4).
+struct PendingDbDrainSlot {
+    state: Mutex<PendingDbDrainState>,
+    cv: Condvar,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl PendingDbDrainSlot {
+    fn spawn(
+        old_client: Option<Arc<WovraClient>>,
+        db_path: PathBuf,
+        deadline: Instant,
+    ) -> Result<Arc<Self>, FfiError> {
+        let slot = Arc::new(Self {
+            state: Mutex::new(PendingDbDrainState {
+                done: false,
+                wal_truncated: false,
+                reason: None,
+                completed_at: None,
+            }),
+            cv: Condvar::new(),
+            join: Mutex::new(None),
+        });
+        let slot_bg = Arc::clone(&slot);
+        let handle = std::thread::Builder::new()
+            .name("wovra-ffi-db-drain".into())
+            .spawn(move || {
+                drop(old_client);
+                let res = run_bounded_wal_truncate(&db_path, deadline);
+                let finished_at = Instant::now();
+                if let Ok(mut s) = slot_bg.state.lock() {
+                    s.done = true;
+                    s.completed_at = Some(finished_at);
+                    match res {
+                        Ok(()) => {
+                            s.wal_truncated = true;
+                            s.reason = None;
+                        }
+                        Err(err) => {
+                            s.wal_truncated = false;
+                            s.reason = Some(err);
+                        }
+                    }
+                    slot_bg.cv.notify_all();
+                }
+            })
+            .map_err(|e| FfiError::Storage {
+                message: format!("failed to spawn retained DB drain worker: {e}"),
+            })?;
+        if let Ok(mut j) = slot.join.lock() {
+            *j = Some(handle);
+        }
+        Ok(slot)
+    }
+
+    fn is_done(&self) -> bool {
+        self.state.lock().map(|s| s.done).unwrap_or(false)
+    }
+
+    fn wait_until(&self, deadline: Instant) -> Option<(bool, Option<String>, Instant)> {
+        let Ok(mut s) = self.state.lock() else {
+            return None;
+        };
+        while !s.done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match self.cv.wait_timeout(s, remaining) {
+                Ok((guard, timeout)) => {
+                    s = guard;
+                    if timeout.timed_out() && !s.done {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        Some((s.wal_truncated, s.reason.clone(), s.completed_at.unwrap_or_else(Instant::now)))
+    }
+
+    fn join_if_done(&self) {
+        if !self.is_done() {
+            return;
+        }
+        let handle = self.join.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Retained `SyncClient::shutdown()` task handle owned by `WovraReplicaHandle` so timed-out
+/// `quiesce()` calls NEVER drop a `SyncClient` or its `shutdown()` future; both `drained_cleanly`
+/// and `resume_from_quiesce()` stay blocked until every retained shutdown has joined (Astra P1 #5).
+struct PendingSyncShutdown {
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl PendingSyncShutdown {
+    fn spawn(sync: Arc<SyncClient>, test_delay_ms: u64) -> Arc<Self> {
+        let handle = match ffi_runtime() {
+            Ok(rt) => Some(rt.spawn(async move {
+                sync.shutdown().await;
+                if test_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(test_delay_ms)).await;
+                }
+            })),
+            Err(_) => {
+                sync.disconnect();
+                None
+            }
+        };
+        Arc::new(Self { handle: Mutex::new(handle) })
+    }
+
+    fn try_join_nonblocking(&self) -> bool {
+        let finished_handle = {
+            let Ok(mut g) = self.handle.lock() else {
+                return false;
+            };
+            match g.as_ref() {
+                None => return true,
+                Some(h) if h.is_finished() => g.take(),
+                Some(_) => return false,
+            }
+        };
+        if let Some(h) = finished_handle
+            && let Ok(rt) = ffi_runtime()
+        {
+            let _ = rt.block_on(h);
+        }
+        true
+    }
+
+    fn wait_join_until(&self, deadline: Instant) -> bool {
+        let Some(mut h) = self.handle.lock().ok().and_then(|mut g| g.take()) else {
+            return true;
+        };
+        let Ok(rt) = ffi_runtime() else {
+            if let Ok(mut g) = self.handle.lock() {
+                *g = Some(h);
+            }
+            return false;
+        };
+        if h.is_finished() {
+            let _ = rt.block_on(h);
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if let Ok(mut g) = self.handle.lock() {
+                *g = Some(h);
+            }
+            return false;
+        }
+        match rt.block_on(async { tokio::time::timeout(remaining, &mut h).await }) {
+            Ok(_) => true,
+            Err(_) => {
+                if let Ok(mut g) = self.handle.lock() {
+                    *g = Some(h);
+                }
+                false
+            }
+        }
+    }
+}
+
 /// Bounded condition-variable-backed lifecycle coordinator (Astra P1 #4, P1 #5):
 /// - Bounds acquisition of the lifecycle transition lock strictly against the caller's `deadline`.
-/// - Persistently tracks whether a previous drain/WAL checkpoint completed cleanly so a second
-///   `quiesce()` never falsely reports `drained_cleanly = true, wal_truncated = true` and
-///   `resume_from_quiesce()` never re-opens while a drain/checkpoint/guard is still pending.
+/// - Persistently retains any in-flight DB close/WAL checkpoint worker AND any in-flight
+///   `SyncClient::shutdown()` JoinHandles across timed-out `quiesce()` calls so a subsequent
+///   `quiesce()` never falsely reports `drained_cleanly = true` and `resume_from_quiesce()`
+///   never re-opens while any drain/shutdown/guard is still active.
 struct LifecycleState {
     busy: bool,
-    pending_drain_active: bool,
     wal_truncated_cleanly: bool,
+    pending_db_drain: Option<Arc<PendingDbDrainSlot>>,
 }
 
 struct LifecycleCoordinator {
     state: Mutex<LifecycleState>,
     cv: Condvar,
-    generation: AtomicU64,
+    pending_sync_shutdowns: Mutex<Vec<Arc<PendingSyncShutdown>>>,
 }
 
 impl LifecycleCoordinator {
@@ -967,20 +1156,12 @@ impl LifecycleCoordinator {
         Self {
             state: Mutex::new(LifecycleState {
                 busy: false,
-                pending_drain_active: false,
                 wal_truncated_cleanly: false,
+                pending_db_drain: None,
             }),
             cv: Condvar::new(),
-            generation: AtomicU64::new(1),
+            pending_sync_shutdowns: Mutex::new(Vec::new()),
         }
-    }
-
-    fn current_gen(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    fn bump_gen(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     fn try_acquire_until(&self, deadline: Instant) -> Result<Option<LifecycleGuard<'_>>, FfiError> {
@@ -1017,10 +1198,6 @@ impl LifecycleCoordinator {
         Ok(LifecycleGuard { coord: self })
     }
 
-    fn is_pending_drain(&self) -> bool {
-        self.state.lock().map(|s| s.pending_drain_active).unwrap_or(true)
-    }
-
     fn is_wal_truncated(&self) -> bool {
         self.state.lock().map(|s| s.wal_truncated_cleanly).unwrap_or(false)
     }
@@ -1031,36 +1208,74 @@ impl LifecycleCoordinator {
         }
     }
 
-    fn set_pending_drain(&self, active: bool) {
+    fn peek_pending_db_drain(&self) -> Option<Arc<PendingDbDrainSlot>> {
+        self.state.lock().ok().and_then(|s| s.pending_db_drain.clone())
+    }
+
+    fn set_pending_db_drain(&self, slot: Option<Arc<PendingDbDrainSlot>>) {
         if let Ok(mut s) = self.state.lock() {
-            s.pending_drain_active = active;
-            if !active {
-                self.cv.notify_all();
-            }
+            s.pending_db_drain = slot;
         }
     }
 
-    fn wait_pending_drain_until(&self, deadline: Instant) -> bool {
-        let Ok(mut s) = self.state.lock() else {
-            return false;
+    fn push_pending_sync_shutdown(&self, slot: Arc<PendingSyncShutdown>) {
+        if let Ok(mut list) = self.pending_sync_shutdowns.lock() {
+            list.push(slot);
+        }
+    }
+
+    fn drain_pending_sync_shutdowns_until(&self, deadline: Instant) -> bool {
+        let pending: Vec<Arc<PendingSyncShutdown>> = match self.pending_sync_shutdowns.lock() {
+            Ok(mut list) => std::mem::take(&mut *list),
+            Err(_) => return false,
         };
-        while s.pending_drain_active {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            match self.cv.wait_timeout(s, remaining) {
-                Ok((guard, timeout)) => {
-                    s = guard;
-                    if timeout.timed_out() && s.pending_drain_active {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
+        if pending.is_empty() {
+            return true;
+        }
+        let mut still_running = Vec::new();
+        for slot in pending {
+            if !slot.wait_join_until(deadline) {
+                still_running.push(slot);
             }
         }
-        true
+        let all_done = still_running.is_empty();
+        if !still_running.is_empty()
+            && let Ok(mut list) = self.pending_sync_shutdowns.lock()
+        {
+            still_running.extend(list.drain(..));
+            *list = still_running;
+        }
+        all_done
     }
+
+    fn reap_finished_sync_shutdowns_nonblocking(&self) -> usize {
+        let pending: Vec<Arc<PendingSyncShutdown>> = match self.pending_sync_shutdowns.lock() {
+            Ok(mut list) => std::mem::take(&mut *list),
+            Err(_) => return 1,
+        };
+        let mut still_running = Vec::new();
+        for slot in pending {
+            if !slot.try_join_nonblocking() {
+                still_running.push(slot);
+            }
+        }
+        let count = still_running.len();
+        if !still_running.is_empty()
+            && let Ok(mut list) = self.pending_sync_shutdowns.lock()
+        {
+            still_running.extend(list.drain(..));
+            *list = still_running;
+        }
+        count
+    }
+}
+
+/// Atomically serializes `lifecycle_gen` checks + `quiesced` state + `attached` sync registry
+/// between `connect`/`reconnect` publication and `quiesce()` snapshot (Astra P1 #6).
+struct SyncRegistryState {
+    lifecycle_gen: u64,
+    quiesced: bool,
+    attached: Vec<Weak<SyncQuiesceControl>>,
 }
 
 struct LifecycleGuard<'a> {
@@ -1319,9 +1534,11 @@ impl SyncQuiesceControl {
         true
     }
 
-    /// Cancels all active sync/reconnect/read tasks, awaits their exit, and shuts down `SyncClient`
-    /// strictly within `deadline` (Astra P1 #6). Returns `(drained_cleanly, cancelled_tasks)`.
-    fn cancel_and_shutdown(&self, deadline: Instant) -> (bool, u32) {
+    /// Cancels all active sync/reconnect/read tasks, awaits their exit bounded by `deadline`,
+    /// and detaches `SyncClient` for retained shutdown ownership (Astra P1 #5, P1 #6).
+    /// NEVER drops `SyncClient` here — caller MUST pass the returned `Arc<SyncClient>` into
+    /// `WovraReplicaHandle::retain_sync_shutdown`.
+    fn cancel_and_take_sync_for_shutdown(&self, deadline: Instant) -> (bool, u32, Option<Arc<SyncClient>>) {
         self.quiesced.store(true, Ordering::SeqCst);
         let in_flight = self.active_ops.load(Ordering::SeqCst);
         let _ = self.cancel_tx.send_replace(true);
@@ -1330,7 +1547,7 @@ impl SyncQuiesceControl {
 
         let sync_opt = self.sync.write().ok().and_then(|mut g| g.take());
         let Some(sync) = sync_opt else {
-            return (ops_drained, in_flight);
+            return (ops_drained, in_flight, None);
         };
 
         self.snapshot_from_live(&sync);
@@ -1339,30 +1556,7 @@ impl SyncQuiesceControl {
         }
         // Count the active WSS background link / reconnect manager being cancelled.
         let cancelled = in_flight.saturating_add(1);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            sync.disconnect();
-            drop(sync);
-            return (false, cancelled);
-        }
-
-        let shutdown_drained = match ffi_runtime() {
-            Ok(rt) => {
-                let res = rt.block_on(async { tokio::time::timeout(remaining, sync.shutdown()).await });
-                if res.is_err() {
-                    sync.disconnect();
-                    false
-                } else {
-                    true
-                }
-            }
-            Err(_) => {
-                sync.disconnect();
-                false
-            }
-        };
-        drop(sync);
-        (ops_drained && shutdown_drained, cancelled)
+        (ops_drained, cancelled, Some(sync))
     }
 }
 
@@ -1411,7 +1605,9 @@ pub struct WovraReplicaHandle {
     lifecycle: LifecycleCoordinator,
     disk_full_sim: AtomicBool,
     viewports: Mutex<BTreeMap<String, Option<u64>>>,
-    attached_syncs: Mutex<Vec<Weak<SyncQuiesceControl>>>,
+    sync_registry: Mutex<SyncRegistryState>,
+    sync_shutdown_delay_ms_for_test: AtomicU64,
+    connect_publish_barrier_for_test: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
 }
 
 impl WovraReplicaHandle {
@@ -1424,12 +1620,56 @@ impl WovraReplicaHandle {
             lifecycle: LifecycleCoordinator::new(),
             disk_full_sim: AtomicBool::new(false),
             viewports: Mutex::new(BTreeMap::new()),
-            attached_syncs: Mutex::new(Vec::new()),
+            sync_registry: Mutex::new(SyncRegistryState {
+                lifecycle_gen: 1,
+                quiesced: false,
+                attached: Vec::new(),
+            }),
+            sync_shutdown_delay_ms_for_test: AtomicU64::new(0),
+            connect_publish_barrier_for_test: Mutex::new(None),
         }))
     }
 
     fn lifecycle_gen(&self) -> u64 {
-        self.lifecycle.current_gen()
+        self.sync_registry.lock().map(|r| r.lifecycle_gen).unwrap_or(0)
+    }
+
+    fn mark_quiescing_and_bump_gen(&self) {
+        if let Ok(mut reg) = self.sync_registry.lock() {
+            reg.lifecycle_gen = reg.lifecycle_gen.wrapping_add(1);
+            reg.quiesced = true;
+        }
+    }
+
+    /// Atomically bumps `lifecycle_gen`, sets `quiesced = true`, snapshots all attached
+    /// `SyncQuiesceControl` handles, and signals `begin_quiesce()` on each under the SAME
+    /// `sync_registry` mutex that `try_register_sync_at_gen` / `try_install_reconnected_sync_at_gen`
+    /// hold during publication (Astra P1 #6).
+    fn bump_gen_and_snapshot_syncs(&self) -> Vec<Arc<SyncQuiesceControl>> {
+        let Ok(mut reg) = self.sync_registry.lock() else {
+            return Vec::new();
+        };
+        reg.lifecycle_gen = reg.lifecycle_gen.wrapping_add(1);
+        reg.quiesced = true;
+        reg.attached.retain(|w| w.strong_count() > 0);
+        let live: Vec<Arc<SyncQuiesceControl>> = reg.attached.iter().filter_map(Weak::upgrade).collect();
+        for ctrl in &live {
+            ctrl.begin_quiesce();
+        }
+        live
+    }
+
+    fn clear_quiesced_and_bump_gen(&self) {
+        if let Ok(mut reg) = self.sync_registry.lock() {
+            reg.lifecycle_gen = reg.lifecycle_gen.wrapping_add(1);
+            reg.quiesced = false;
+        }
+    }
+
+    fn retain_sync_shutdown(&self, sync: Arc<SyncClient>) {
+        let delay = self.sync_shutdown_delay_ms_for_test.load(Ordering::SeqCst);
+        let slot = PendingSyncShutdown::spawn(sync, delay);
+        self.lifecycle.push_pending_sync_shutdown(slot);
     }
 
     fn enter_op(&self) -> Result<(InFlightOpGuard, Arc<WovraClient>), FfiError> {
@@ -1446,10 +1686,25 @@ impl WovraReplicaHandle {
     /// Acquires a tracked operation guard + live `Arc<WovraClient>` + current `lifecycle_gen`
     /// for fenced connect/reconnect paths (Astra P1 #6).
     fn enter_connect_op(&self) -> Result<(InFlightOpGuard, u64, Arc<WovraClient>), FfiError> {
-        let gen_before = self.lifecycle.current_gen();
+        let gen_before = {
+            let reg = self
+                .sync_registry
+                .lock()
+                .map_err(|_| FfiError::Storage { message: "sync registry lock poisoned".into() })?;
+            if reg.quiesced {
+                return Err(FfiError::Quiesced);
+            }
+            reg.lifecycle_gen
+        };
         let guard = self.gate.enter_op()?;
-        if self.lifecycle.current_gen() != gen_before {
-            return Err(FfiError::Quiesced);
+        {
+            let reg = self
+                .sync_registry
+                .lock()
+                .map_err(|_| FfiError::Storage { message: "sync registry lock poisoned".into() })?;
+            if reg.quiesced || reg.lifecycle_gen != gen_before {
+                return Err(FfiError::Quiesced);
+            }
         }
         let client = self
             .client
@@ -1460,10 +1715,64 @@ impl WovraReplicaHandle {
         Ok((guard, gen_before, client))
     }
 
-    fn register_sync(&self, ctrl: &Arc<SyncQuiesceControl>) {
-        if let Ok(mut list) = self.attached_syncs.lock() {
-            list.retain(|w| w.strong_count() > 0);
-            list.push(Arc::downgrade(ctrl));
+    /// Atomically verifies `lifecycle_gen == gen_before && !quiesced` AND inserts `ctrl` into
+    /// `sync_registry.attached` under the SAME mutex held by `quiesce_until` (Astra P1 #6).
+    fn try_register_sync_at_gen(&self, gen_before: u64, ctrl: &Arc<SyncQuiesceControl>) -> bool {
+        let Ok(mut reg) = self.sync_registry.lock() else {
+            return false;
+        };
+        if reg.quiesced || reg.lifecycle_gen != gen_before {
+            return false;
+        }
+        reg.attached.retain(|w| w.strong_count() > 0);
+        reg.attached.push(Arc::downgrade(ctrl));
+        true
+    }
+
+    /// Atomically verifies `lifecycle_gen == gen_before && !quiesced && !ctrl.is_quiesced()`
+    /// AND publishes `new_sync` into `ctrl.sync` under `sync_registry` (Astra P1 #6).
+    /// If fenced out, spawns & retains shutdown of `new_sync` without publishing it.
+    fn try_install_reconnected_sync_at_gen(
+        &self,
+        gen_before: u64,
+        ctrl: &Arc<SyncQuiesceControl>,
+        new_sync: Arc<SyncClient>,
+    ) -> bool {
+        let installed = {
+            let Ok(mut reg) = self.sync_registry.lock() else {
+                self.retain_sync_shutdown(new_sync);
+                return false;
+            };
+            if reg.quiesced || reg.lifecycle_gen != gen_before || ctrl.is_quiesced() {
+                false
+            } else {
+                if let Ok(mut g) = ctrl.sync.write() {
+                    *g = Some(Arc::clone(&new_sync));
+                } else {
+                    return false;
+                }
+                reg.attached.retain(|w| w.strong_count() > 0);
+                let already_present = reg
+                    .attached
+                    .iter()
+                    .any(|w| w.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, ctrl)));
+                if !already_present {
+                    reg.attached.push(Arc::downgrade(ctrl));
+                }
+                true
+            }
+        };
+        if !installed {
+            self.retain_sync_shutdown(new_sync);
+        }
+        installed
+    }
+
+    fn wait_connect_publish_barrier_for_test(&self) {
+        let barriers = self.connect_publish_barrier_for_test.lock().ok().and_then(|g| g.clone());
+        if let Some((enter_b, release_b)) = barriers {
+            enter_b.wait();
+            release_b.wait();
         }
     }
 
@@ -1491,7 +1800,8 @@ impl WovraReplicaHandle {
         }
     }
 
-    /// Internal quiesce entry sharing the exact `started` & `deadline` captured at entry (Astra P1 #4, P1 #5, P1 #6).
+    /// Internal quiesce entry sharing the exact `started` & `deadline` captured at entry
+    /// (Astra P1 #4, P1 #5, P1 #6).
     fn quiesce_until(
         &self,
         started: Instant,
@@ -1500,7 +1810,7 @@ impl WovraReplicaHandle {
     ) -> Result<QuiesceReport, FfiError> {
         // Flip quiesce gate & advance lifecycle generation IMMEDIATELY before contending on lifecycle lock
         // so new ops/dials are rejected right away even under contention.
-        self.lifecycle.bump_gen();
+        self.mark_quiescing_and_bump_gen();
         self.gate.flip_quiesced();
 
         let Some(_lifecycle) = self.lifecycle.try_acquire_until(deadline)? else {
@@ -1513,45 +1823,72 @@ impl WovraReplicaHandle {
             });
         };
 
-        // Re-assert quiesced gate & generation under exclusive lifecycle ownership.
-        self.lifecycle.bump_gen();
+        // Re-assert quiesced gate, bump `lifecycle_gen`, and atomically snapshot attached syncs
+        // under `sync_registry` mutex (Astra P1 #6).
+        let live_syncs = self.bump_gen_and_snapshot_syncs();
         self.gate.flip_quiesced();
 
-        // Step 1: Wait for any pending drain worker from a prior timed-out quiesce within deadline.
-        if !self.lifecycle.wait_pending_drain_until(deadline) {
-            return Ok(QuiesceReport {
-                drained_cleanly: false,
-                wal_truncated: false,
-                cancelled_tasks: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                reason: Some("previous background drain still active at quiesce deadline".into()),
-            });
-        }
-
-        // Step 2: Cancel and shut down all attached sync handles strictly bounded by `deadline`.
-        let mut cancelled_tasks: u32 = 0;
-        let mut sync_drained = true;
-        let mut reasons: Vec<String> = Vec::new();
-        let live_syncs: Vec<Arc<SyncQuiesceControl>> = if let Ok(mut list) = self.attached_syncs.lock() {
-            list.retain(|w| w.strong_count() > 0);
-            list.iter().filter_map(Weak::upgrade).collect()
-        } else {
-            Vec::new()
-        };
-        for sync_ctrl in live_syncs {
-            let (s_drained, s_cancelled) = sync_ctrl.cancel_and_shutdown(deadline);
-            cancelled_tasks = cancelled_tasks.saturating_add(s_cancelled);
-            if !s_drained {
-                sync_drained = false;
+        // Step 1: Wait (strictly bounded by `deadline`) for any retained DB close/checkpoint worker
+        // from a prior timed-out quiesce (Astra P1 #4).
+        if let Some(prev_db_drain) = self.lifecycle.peek_pending_db_drain() {
+            match prev_db_drain.wait_until(deadline) {
+                None => {
+                    return Ok(QuiesceReport {
+                        drained_cleanly: false,
+                        wal_truncated: false,
+                        cancelled_tasks: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        reason: Some(
+                            "previous background DB close/WAL checkpoint still active at quiesce deadline"
+                                .into(),
+                        ),
+                    });
+                }
+                Some((prev_wal_ok, _prev_reason, _completed_at)) => {
+                    prev_db_drain.join_if_done();
+                    self.lifecycle.set_pending_db_drain(None);
+                    // Only carry forward `wal_truncated_cleanly = true` if the retained worker truncated cleanly.
+                    self.lifecycle.set_wal_truncated(prev_wal_ok);
+                }
             }
         }
-        if !sync_drained {
-            reasons.push("sync shutdown exceeded quiesce deadline".into());
+
+        // Step 2: Cancel active sync ops and move EVERY attached `SyncClient` into retained
+        // `PendingSyncShutdown` ownership (NEVER drop on timeout/zero remaining time, Astra P1 #5).
+        let mut cancelled_tasks: u32 = 0;
+        let mut sync_ops_drained = true;
+        let mut reasons: Vec<String> = Vec::new();
+        for sync_ctrl in live_syncs {
+            let (s_ops_drained, s_cancelled, sync_opt) =
+                sync_ctrl.cancel_and_take_sync_for_shutdown(deadline);
+            cancelled_tasks = cancelled_tasks.saturating_add(s_cancelled);
+            if !s_ops_drained {
+                sync_ops_drained = false;
+            }
+            if let Some(sync) = sync_opt {
+                self.retain_sync_shutdown(sync);
+            }
         }
 
-        // Step 3: Wait bounded by `deadline` for ALL in-flight write-queue ops and staging/object locks.
+        // Await ALL retained sync shutdowns (both newly spawned and carried over from prior timeouts).
+        let mut sync_shutdowns_drained = self.lifecycle.drain_pending_sync_shutdowns_until(deadline);
+
+        // Step 3: Wait bounded by `deadline` for ALL in-flight write-queue ops, dials, and staging locks.
         // CRITICAL (Astra P1 #5): NEVER detach `self.client` or report clean drain while ANY guard remains held!
         let (ops_drained, rem_ops, rem_locks) = self.gate.wait_drained(deadline);
+
+        // Re-drain `pending_sync_shutdowns` AFTER `gate.wait_drained` so any racing `connect()` /
+        // `reconnect()` that failed atomic publication and retained a stale `SyncClient` shutdown
+        // before dropping its op guard is ALSO awaited & joined within `deadline` (Astra P1 #5, P1 #6).
+        if !self.lifecycle.drain_pending_sync_shutdowns_until(deadline) {
+            sync_shutdowns_drained = false;
+        }
+
+        let sync_drained = sync_ops_drained && sync_shutdowns_drained;
+        if !sync_drained {
+            reasons.push("sync shutdown exceeded quiesce deadline (retained)".into());
+        }
+
         if !ops_drained {
             self.lifecycle.set_wal_truncated(false);
             reasons.push(format!(
@@ -1566,8 +1903,19 @@ impl WovraReplicaHandle {
             });
         }
 
+        if !sync_drained {
+            self.lifecycle.set_wal_truncated(false);
+            return Ok(QuiesceReport {
+                drained_cleanly: false,
+                wal_truncated: false,
+                cancelled_tasks,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reason: Some(reasons.join("; ")),
+            });
+        }
+
         let already_closed = self.client.read().map(|g| g.is_none()).unwrap_or(false);
-        if already_closed && self.lifecycle.is_wal_truncated() && sync_drained && cancelled_tasks == 0 {
+        if already_closed && self.lifecycle.is_wal_truncated() && cancelled_tasks == 0 {
             return Ok(QuiesceReport {
                 drained_cleanly: true,
                 wal_truncated: true,
@@ -1577,7 +1925,7 @@ impl WovraReplicaHandle {
             });
         }
 
-        // Step 4: Check deadline BEFORE closing DB & running bounded WAL TRUNCATE.
+        // Step 4: Check deadline BEFORE spawning DB close & bounded WAL TRUNCATE worker.
         let remaining = deadline.saturating_duration_since(Instant::now());
         if deadline_ms == 0 || remaining.is_zero() {
             self.lifecycle.set_wal_truncated(false);
@@ -1591,32 +1939,56 @@ impl WovraReplicaHandle {
             });
         }
 
-        // Step 5: Close `WovraClient` (releasing BOTH internal writer & reader SQLite connections)
-        // under persistent `pending_drain_active` tracking, then run bounded `PRAGMA wal_checkpoint(TRUNCATE)`
-        // with SQLite `busy_timeout` dynamically capped to remaining deadline!
-        self.lifecycle.set_pending_drain(true);
+        // Step 5 (Astra P1 #4): Run `WovraClient` close + bounded `PRAGMA wal_checkpoint(TRUNCATE)`
+        // on a retained background worker thread with caller wait strictly bounded by `deadline`!
         let old_client = self.client.write().ok().and_then(|mut g| g.take());
-        drop(old_client);
+        let db_drain =
+            PendingDbDrainSlot::spawn(old_client, self.open_params.path().to_path_buf(), deadline)?;
+        self.lifecycle.set_pending_db_drain(Some(Arc::clone(&db_drain)));
 
-        let wal_res = run_bounded_wal_truncate(self.open_params.path(), deadline);
-        let wal_truncated = match wal_res {
-            Ok(()) => true,
-            Err(err) => {
-                reasons.push(err);
-                false
+        match db_drain.wait_until(deadline) {
+            None => {
+                // Worker still running past deadline: keep `db_drain` retained on `LifecycleState`!
+                self.lifecycle.set_wal_truncated(false);
+                reasons.push("DB close/WAL checkpoint exceeded quiesce deadline (drain retained)".into());
+                Ok(QuiesceReport {
+                    drained_cleanly: false,
+                    wal_truncated: false,
+                    cancelled_tasks,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    reason: Some(reasons.join("; ")),
+                })
             }
-        };
-        self.lifecycle.set_wal_truncated(wal_truncated);
-        self.lifecycle.set_pending_drain(false);
-
-        let drained_cleanly = sync_drained && ops_drained && wal_truncated;
-        Ok(QuiesceReport {
-            drained_cleanly,
-            wal_truncated,
-            cancelled_tasks,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            reason: if drained_cleanly { None } else { Some(reasons.join("; ")) },
-        })
+            Some((worker_wal_ok, worker_reason, completed_at)) => {
+                db_drain.join_if_done();
+                self.lifecycle.set_pending_db_drain(None);
+                let exceeded_deadline = completed_at > deadline || Instant::now() > deadline;
+                if exceeded_deadline {
+                    // Never report `drained_cleanly: true` if completion crossed `deadline` (Astra P1 #4).
+                    self.lifecycle.set_wal_truncated(false);
+                    reasons.push("DB close/WAL checkpoint completed after quiesce deadline expired".into());
+                    return Ok(QuiesceReport {
+                        drained_cleanly: false,
+                        wal_truncated: false,
+                        cancelled_tasks,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        reason: Some(reasons.join("; ")),
+                    });
+                }
+                if !worker_wal_ok && let Some(err) = worker_reason {
+                    reasons.push(err);
+                }
+                self.lifecycle.set_wal_truncated(worker_wal_ok);
+                let drained_cleanly = sync_drained && ops_drained && worker_wal_ok;
+                Ok(QuiesceReport {
+                    drained_cleanly,
+                    wal_truncated: worker_wal_ok,
+                    cancelled_tasks,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    reason: if drained_cleanly { None } else { Some(reasons.join("; ")) },
+                })
+            }
+        }
     }
 
     /// Rust test helper: holds an in-flight replica op guard so integration tests can verify
@@ -1634,6 +2006,34 @@ impl WovraReplicaHandle {
     /// Rust test helper: returns `true` when the underlying SQLite connections are closed.
     pub fn is_db_handle_closed_for_test(&self) -> bool {
         self.client.read().map(|g| g.is_none()).unwrap_or(false)
+    }
+
+    /// Rust test helper: injects an artificial delay into retained `SyncClient::shutdown()` tasks
+    /// so tests can deterministically verify P1 #5 shutdown retention across timed-out quiesces.
+    pub fn set_sync_shutdown_delay_for_test(&self, delay_ms: u64) {
+        self.sync_shutdown_delay_ms_for_test.store(delay_ms, Ordering::SeqCst);
+    }
+
+    /// Rust test helper: installs a two-phase `(enter, release)` publication barrier right before
+    /// atomic `try_register_sync_at_gen` inside `FfiSyncHandle::connect` so tests can
+    /// deterministically reproduce the P1 #6 publication race.
+    pub fn set_connect_publish_barrier_for_test(
+        &self,
+        barriers: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+    ) {
+        if let Ok(mut b) = self.connect_publish_barrier_for_test.lock() {
+            *b = barriers;
+        }
+    }
+
+    /// Rust test helper: returns the number of retained `SyncClient::shutdown()` tasks still active.
+    pub fn pending_sync_shutdown_count_for_test(&self) -> usize {
+        self.lifecycle.reap_finished_sync_shutdowns_nonblocking()
+    }
+
+    /// Rust test helper: returns `true` when a retained background DB drain worker is still active.
+    pub fn has_pending_db_drain_for_test(&self) -> bool {
+        self.lifecycle.peek_pending_db_drain().is_some_and(|slot| !slot.is_done())
     }
 }
 
@@ -1697,7 +2097,31 @@ impl WovraReplicaHandle {
     /// reads/writes remain fail-closed until renewed.
     pub fn resume_from_quiesce(&self) -> Result<(), FfiError> {
         let _lifecycle = self.lifecycle.acquire_blocking()?;
-        if self.lifecycle.is_pending_drain() || self.gate.has_active_work() {
+
+        // Refuse reopening if a retained background DB close/checkpoint worker is still running (Astra P1 #4).
+        if let Some(prev_db_drain) = self.lifecycle.peek_pending_db_drain() {
+            if !prev_db_drain.is_done() {
+                return Err(FfiError::Invalid {
+                    message:
+                        "cannot resume from quiesce while background DB close/WAL checkpoint is still active"
+                            .into(),
+                });
+            }
+            prev_db_drain.join_if_done();
+            self.lifecycle.set_pending_db_drain(None);
+        }
+
+        // Refuse reopening until ALL retained SyncClient shutdown handles have finished & joined (Astra P1 #5).
+        let active_sync_shutdowns = self.lifecycle.reap_finished_sync_shutdowns_nonblocking();
+        if active_sync_shutdowns > 0 {
+            return Err(FfiError::Invalid {
+                message: format!(
+                    "cannot resume from quiesce while {active_sync_shutdowns} sync shutdown task(s) are still active"
+                ),
+            });
+        }
+
+        if self.gate.has_active_work() {
             let (ops, locks) = self.gate.active_counts();
             return Err(FfiError::Invalid {
                 message: format!(
@@ -1706,7 +2130,6 @@ impl WovraReplicaHandle {
             });
         }
 
-        self.lifecycle.bump_gen();
         self.lifecycle.set_wal_truncated(false);
 
         let client = {
@@ -1731,6 +2154,7 @@ impl WovraReplicaHandle {
             }
         };
 
+        self.clear_quiesced_and_bump_gen();
         self.gate.clear_quiesced();
         self.verify_post_resume_authorization(&client)
     }
@@ -2030,9 +2454,9 @@ impl FfiSyncHandle {
         })
     }
 
-    /// Fenced reconnect (Astra P1 #6): tracks the dial with both sync + replica op guards and
-    /// checks `lifecycle_gen` before publishing the newly dialed `SyncClient`. If `quiesce()`
-    /// bumped `lifecycle_gen` mid-dial, shuts down and drops the new handle immediately.
+    /// Fenced reconnect (Astra P1 #5, P1 #6): tracks the dial with both sync + replica op guards and
+    /// atomically verifies `lifecycle_gen` + publishes `new_sync` under `sync_registry`. If `quiesce()`
+    /// bumped `lifecycle_gen` mid-dial, retains shutdown of the stale handle without publishing it.
     fn reconnect_fresh_sync_client(&self) -> Result<Arc<SyncClient>, FfiError> {
         let _op_guard = ActiveSyncOpGuard::enter(&self.ctrl)?;
         let (_rep_guard, gen_before, client_arc) = self.client.enter_connect_op()?;
@@ -2046,41 +2470,16 @@ impl FfiSyncHandle {
             Ok(SyncClient::connect_with_options(client_arc, identity, active_session, opts).await?)
         })?;
 
-        if self.client.lifecycle_gen() != gen_before || self.ctrl.is_quiesced() || self.client.is_quiesced() {
-            if let Ok(rt) = ffi_runtime() {
-                rt.block_on(new_sync.shutdown());
-            } else {
-                new_sync.disconnect();
-            }
-            return Err(FfiError::Quiesced);
-        }
-
         let st = new_sync.status();
         self.ctrl.snapshot_from_live(&new_sync);
         if st.revoked {
-            if let Ok(rt) = ffi_runtime() {
-                rt.block_on(new_sync.shutdown());
-            } else {
-                new_sync.disconnect();
-            }
+            self.client.retain_sync_shutdown(new_sync);
             return Err(FfiError::DeviceRevoked {
                 message: st.last_error.unwrap_or_else(|| "device has been revoked".into()),
             });
         }
-        if let Ok(mut guard) = self.ctrl.sync.write() {
-            if self.client.lifecycle_gen() != gen_before
-                || self.ctrl.is_quiesced()
-                || self.client.is_quiesced()
-            {
-                drop(guard);
-                if let Ok(rt) = ffi_runtime() {
-                    rt.block_on(new_sync.shutdown());
-                } else {
-                    new_sync.disconnect();
-                }
-                return Err(FfiError::Quiesced);
-            }
-            *guard = Some(Arc::clone(&new_sync));
+        if !self.client.try_install_reconnected_sync_at_gen(gen_before, &self.ctrl, Arc::clone(&new_sync)) {
+            return Err(FfiError::Quiesced);
         }
         Ok(new_sync)
     }
@@ -2188,13 +2587,19 @@ impl FfiSyncHandle {
             }
         })?;
 
-        if client.lifecycle_gen() != gen_before || client.is_quiesced() {
-            rt.block_on(sync.shutdown());
+        // Test hook allowing deterministic synchronization right before atomic publication (Astra P1 #6).
+        client.wait_connect_publish_barrier_for_test();
+
+        let ctrl = Arc::new(SyncQuiesceControl::new(Arc::clone(&sync)));
+        if !client.try_register_sync_at_gen(gen_before, &ctrl) {
+            // Quiesce advanced `lifecycle_gen` before registration: detach and retain shutdown ownership
+            // without ever publishing this stale handle (Astra P1 #5, P1 #6).
+            if let Ok(mut g) = ctrl.sync.write() {
+                *g = None;
+            }
+            client.retain_sync_shutdown(sync);
             return Err(FfiError::Quiesced);
         }
-
-        let ctrl = Arc::new(SyncQuiesceControl::new(sync));
-        client.register_sync(&ctrl);
         Ok(Arc::new(Self {
             client,
             identity,

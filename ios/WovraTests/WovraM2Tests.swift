@@ -2962,6 +2962,11 @@ final class WovraM2Tests: XCTestCase {
             approvals: [selfVerifiedApproval],
             authenticator: auth
         )
+        let nav = UINavigationController(rootViewController: sheet)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        nav.view.layoutIfNeeded()
         sheet.loadViewIfNeeded()
 
         // 1. U4 warning badge visible; Approve disabled until Diff + test log inspected; Deny stays enabled!
@@ -2977,17 +2982,20 @@ final class WovraM2Tests: XCTestCase {
             XCTFail("Approve must be blocked before inspecting Diff & test log")
         }
 
-        // 2. Load & display verified full diff -> verifies real diff_object_sha256 & item.sessionId (NEVER paramsDigestHex or activeSession!)
+        // 2. Load & display verified full diff -> verifies single verified load, real diff_object_sha256 & item.sessionId!
         let diffState = await sheet.inspectFullDiff()
         if case .loaded(let content, _) = diffState {
             XCTAssertTrue(content.contains("func verified"))
         } else {
             XCTFail("Expected verified full diff to load, got \(diffState)")
         }
+        XCTAssertEqual(transport.diffFetchCount, 1, "inspectFullDiff must perform a single deduplicated load")
         XCTAssertEqual(sheet.lastOpenedDiffObjectSha256, realDiffSha)
         XCTAssertNotEqual(sheet.lastOpenedDiffObjectSha256, paramsDigest)
         XCTAssertEqual(sheet.lastOpenedDiffSessionId, "mac-xcode-session")
         XCTAssertFalse(sheet.isApproveButtonEnabled, "Approve must still require full test log inspection")
+        nav.popToRootViewController(animated: false)
+        nav.view.layoutIfNeeded()
 
         // 3. Load & display verified full test log -> unlocks Approve!
         let logState = await sheet.inspectFullTestLog()
@@ -2996,8 +3004,11 @@ final class WovraM2Tests: XCTestCase {
         } else {
             XCTFail("Expected verified full test log to load, got \(logState)")
         }
+        XCTAssertEqual(transport.diffFetchCount, 2, "inspectFullTestLog must perform a single deduplicated load")
         XCTAssertEqual(sheet.lastOpenedTestLogObjectSha256, realTestLogSha)
         XCTAssertTrue(sheet.isApproveButtonEnabled)
+        nav.popToRootViewController(animated: false)
+        nav.view.layoutIfNeeded()
 
         let approvedRes = await sheet.performDecision(.approve)
         if case .success(let updated) = approvedRes {
@@ -3087,6 +3098,11 @@ final class WovraM2Tests: XCTestCase {
             approvals: [u4Item],
             authenticator: auth
         )
+        let nav = UINavigationController(rootViewController: sheet)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        nav.view.layoutIfNeeded()
         sheet.loadViewIfNeeded()
 
         // Tapping/running inspectFullDiff when full diff is unavailable MUST NOT accept diffPreview or credit inspection!
@@ -3094,12 +3110,16 @@ final class WovraM2Tests: XCTestCase {
         XCTAssertEqual(failedDiff, .notCachedOffline(objectSha256: realDiffSha))
         XCTAssertFalse(sheet.hasInspectedFullDiff(for: u4Item))
         XCTAssertFalse(sheet.isApproveButtonEnabled)
+        nav.popToRootViewController(animated: false)
+        nav.view.layoutIfNeeded()
 
         // Tapping/running inspectFullTestLog when full test log is unavailable MUST NOT credit inspection!
         let failedLog = await sheet.inspectFullTestLog()
         XCTAssertEqual(failedLog, .notCachedOffline(objectSha256: realTestLogSha))
         XCTAssertFalse(sheet.hasInspectedFullTestLog(for: u4Item))
         XCTAssertFalse(sheet.isApproveButtonEnabled)
+        nav.popToRootViewController(animated: false)
+        nav.view.layoutIfNeeded()
 
         let blocked1 = await sheet.performDecision(.approve)
         if case .failure = blocked1 {
@@ -3116,6 +3136,8 @@ final class WovraM2Tests: XCTestCase {
         XCTAssertTrue(sheet.hasInspectedFullDiff(for: u4Item))
         XCTAssertFalse(sheet.hasInspectedFullTestLog(for: u4Item))
         XCTAssertFalse(sheet.isApproveButtonEnabled, "Approve MUST stay disabled while full test log is unavailable")
+        nav.popToRootViewController(animated: false)
+        nav.view.layoutIfNeeded()
 
         let blocked2 = await sheet.performDecision(.approve)
         if case .failure = blocked2 {
@@ -3129,6 +3151,8 @@ final class WovraM2Tests: XCTestCase {
         let loadedLog = await sheet.inspectFullTestLog()
         if case .loaded = loadedLog { /* ok */ } else { XCTFail("Expected full test log loaded, got \(loadedLog)") }
         XCTAssertTrue(sheet.isApproveButtonEnabled)
+        nav.popToRootViewController(animated: false)
+        nav.view.layoutIfNeeded()
 
         // Mutate policyGeneration on the same approvalId -> immutable ApprovalInspectionKey MUST invalidate prior inspection!
         let bumpedGenItem = ApprovalItem(
@@ -3346,6 +3370,247 @@ final class WovraM2Tests: XCTestCase {
         await coord.handleSceneWillEnterForeground()
         XCTAssertFalse(coord.isQuiesced)
         XCTAssertTrue(coord.isOfflineGrantLocked, "Foreground resume must re-verify offline grant and lock when expired")
+    }
+
+    // MARK: - 44. Astra Round-2 P0 #1: Empty/Blank session_id Refuses Inspection, Auth & Decide (NEVER Substitutes activeSession)
+
+    @MainActor
+    func testApprovalWithEmptySessionIdRefusesInspectionAuthAndDecideWithoutActiveSessionFallback() async throws {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let keychain = makeIsolatedKeychainStore()
+        defer { try? keychain.delete() }
+        try keychain.save(sampleIdentity())
+
+        let service = ReplicaService(baseDirectoryURL: baseDir)
+        _ = try await service.openForOwner(ReplicaOwner(identity: sampleIdentity()))
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        let validDiffSha = String(repeating: "7", count: 64)
+        let blankSessionApproval = ApprovalItem(
+            approvalId: "apr-empty-session",
+            taskId: "t-empty-session",
+            actionId: "publish-release",
+            sessionId: "   ",
+            title: "Independent Approval Missing Bound Session",
+            summary: "Valid diff & independent trust, but blank session_id",
+            diffPreview: "+valid diff preview\n",
+            paramsDigestHex: String(repeating: "8", count: 64),
+            policyGeneration: 6,
+            diffObjectSha256: validDiffSha,
+            diffComplete: true,
+            verificationTrust: VerificationTrust.independentVerified.rawValue,
+            testLogObject: nil,
+            sendGen: 1,
+            expiresAtMs: nowMs + 300_000,
+            status: "pending",
+            decidedBy: nil
+        )
+        XCTAssertNil(blankSessionApproval.boundSessionId)
+        XCTAssertFalse(blankSessionApproval.hasRequiredPublishEvidence, "Empty/blank session_id MUST fail evidence check")
+        XCTAssertNil(blankSessionApproval.inspectionKey)
+
+        let transport = MockSyncTransport()
+        transport.approvals = [blankSessionApproval]
+        transport.remoteDiffs[validDiffSha] = "+valid diff\n"
+        let coordinator = SyncCoordinator(
+            replicaService: service,
+            identityStore: keychain,
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: MockNetworkPathObserver(initialState: .satisfiedWifi)
+        )
+        _ = await coordinator.connectAndSync(reason: "empty-session-test")
+
+        let auth = MockLocalAuthenticator()
+        let sheet = ApprovalSheetViewController(
+            syncCoordinator: coordinator,
+            approvals: [blankSessionApproval],
+            authenticator: auth
+        )
+        let nav = UINavigationController(rootViewController: sheet)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        nav.view.layoutIfNeeded()
+        sheet.loadViewIfNeeded()
+
+        XCTAssertFalse(sheet.isApproveButtonEnabled, "Approve must be disabled when session_id is blank")
+        XCTAssertFalse(sheet.isDenyButtonEnabled, "Deny must be disabled when session_id is blank")
+
+        let inspectRes = await sheet.inspectFullDiff()
+        if case .failed = inspectRes { /* expected */ } else {
+            XCTFail("inspectFullDiff MUST refuse blank session_id instead of substituting activeSession, got \(inspectRes)")
+        }
+        XCTAssertNil(sheet.lastOpenedDiffSessionId)
+        XCTAssertEqual(transport.diffFetchCount, 0)
+
+        let approveRes = await sheet.performDecision(.approve)
+        if case .failure = approveRes { /* expected */ } else {
+            XCTFail("performDecision(.approve) MUST fail when session_id is blank")
+        }
+        let denyRes = await sheet.performDecision(.deny)
+        if case .failure = denyRes { /* expected */ } else {
+            XCTFail("performDecision(.deny) MUST fail when session_id is blank")
+        }
+        XCTAssertEqual(auth.promptCount, 0, "Blank session_id must fail BEFORE LAContext")
+        XCTAssertEqual(transport.decideCallCount, 0, "Zero Decide requests may be sent for blank session_id")
+    }
+
+    // MARK: - 45. Astra Round-2 P0 #2: Offscreen/Unpresented Sheet Without NavigationController/Window NEVER Credits U4 Inspection
+
+    @MainActor
+    func testUnpresentedApprovalSheetWithoutWindowNeverCreditsU4InspectionOrSendsDecide() async throws {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let keychain = makeIsolatedKeychainStore()
+        defer { try? keychain.delete() }
+        try keychain.save(sampleIdentity())
+
+        let service = ReplicaService(baseDirectoryURL: baseDir)
+        _ = try await service.openForOwner(ReplicaOwner(identity: sampleIdentity()))
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        let diffSha = String(repeating: "a", count: 64)
+        let testLogSha = String(repeating: "b", count: 64)
+        let u4Approval = ApprovalItem(
+            approvalId: "apr-u4-offscreen",
+            taskId: "t-u4-offscreen",
+            actionId: "publish-offscreen",
+            sessionId: "mac-session",
+            title: "U4 Offscreen Inspection Test",
+            summary: "Both full objects exist remotely, but sheet is NOT presented in any UIWindow",
+            diffPreview: "+preview\n",
+            paramsDigestHex: String(repeating: "9", count: 64),
+            policyGeneration: 8,
+            diffObjectSha256: diffSha,
+            diffComplete: true,
+            verificationTrust: VerificationTrust.selfVerifiedSingleHost.rawValue,
+            testLogObject: testLogSha,
+            sendGen: 1,
+            expiresAtMs: nowMs + 300_000,
+            status: "pending",
+            decidedBy: nil
+        )
+
+        let transport = MockSyncTransport()
+        transport.sessions = ["main", "mac-session"]
+        transport.approvals = [u4Approval]
+        transport.remoteDiffs[diffSha] = "diff --git a/A.swift b/A.swift\n+let x = 1\n"
+        transport.remoteDiffs[testLogSha] = "42 tests passed\n"
+        let coordinator = SyncCoordinator(
+            replicaService: service,
+            identityStore: keychain,
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: MockNetworkPathObserver(initialState: .satisfiedWifi)
+        )
+        _ = await coordinator.connectAndSync(reason: "u4-offscreen-test")
+
+        let auth = MockLocalAuthenticator()
+        // Intentionally NOT embedded in UINavigationController and NOT mounted in any UIWindow!
+        let offscreenSheet = ApprovalSheetViewController(
+            syncCoordinator: coordinator,
+            approvals: [u4Approval],
+            authenticator: auth
+        )
+        offscreenSheet.loadViewIfNeeded()
+        XCTAssertNil(offscreenSheet.navigationController)
+        XCTAssertNil(offscreenSheet.view.window)
+
+        let diffRes = await offscreenSheet.inspectFullDiff()
+        if case .failed = diffRes { /* expected */ } else {
+            XCTFail("Offscreen inspectFullDiff MUST NOT credit U4 inspection, got \(diffRes)")
+        }
+        let logRes = await offscreenSheet.inspectFullTestLog()
+        if case .failed = logRes { /* expected */ } else {
+            XCTFail("Offscreen inspectFullTestLog MUST NOT credit U4 inspection, got \(logRes)")
+        }
+
+        XCTAssertFalse(offscreenSheet.hasInspectedFullDiff(for: u4Approval))
+        XCTAssertFalse(offscreenSheet.hasInspectedFullTestLog(for: u4Approval))
+        XCTAssertFalse(offscreenSheet.isApproveButtonEnabled)
+        XCTAssertEqual(transport.diffFetchCount, 0)
+
+        let decideRes = await offscreenSheet.performDecision(.approve)
+        if case .failure = decideRes { /* expected */ } else {
+            XCTFail("Offscreen sheet MUST NOT approve without visible on-screen inspection")
+        }
+        XCTAssertEqual(auth.promptCount, 0)
+        XCTAssertEqual(transport.decideCallCount, 0)
+    }
+
+    // MARK: - 46. Astra Round-2 P1 #7: Failed resumeFromQuiesce Retains Pending Quiesced State & Retries on Next Foreground/Active
+
+    @MainActor
+    func testFailedResumeFromQuiesceRetainsQuiescedStateAndRetriesOnNextForegroundActive() async throws {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let keychain = makeIsolatedKeychainStore()
+        defer { try? keychain.delete() }
+        let id = sampleIdentity(workspace: "w1", homeCertFp: "sha256:home-p1-7-retry", deviceId: "dev-p1-7-retry")
+        try keychain.save(id)
+        let owner = ReplicaOwner(identity: id)
+
+        let service = ReplicaService(baseDirectoryURL: baseDir)
+        _ = try await service.openForOwner(owner)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        try await service.saveOfflineGrant(expiresAtMs: nowMs + ReplicaService.defaultOfflineGrantTtlMs, policyGeneration: 5)
+        _ = try await service.saveDraft(session: "main", text: "draft before retryable resume")
+
+        let transport = MockSyncTransport()
+        let coord = SyncCoordinator(
+            replicaService: service,
+            identityStore: keychain,
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: MockNetworkPathObserver(initialState: .satisfiedWifi)
+        )
+        let startup = await coord.prepareProductionStartup(nowMs: nowMs)
+        if case .authorized = startup { /* expected */ } else {
+            XCTFail("Expected .authorized startup, got \(startup)")
+        }
+        _ = await coord.connectAndSync(reason: "p1-7-retry-initial")
+
+        // 1. Background quiesce
+        _ = await coord.quiesceForBackground(deadlineMs: 2_000)
+        XCTAssertTrue(coord.isQuiesced)
+        XCTAssertTrue(service.isQuiesced)
+
+        // 2. Simulate held drain guard causing first foreground resumeFromQuiesce() to fail!
+        transport.failResumeFromQuiesceError = .invalid(
+            message: "cannot resume from quiesce while drain/locks are still active"
+        )
+        await coord.handleSceneWillEnterForeground()
+
+        // Coordinator & replica MUST stay quiesced (NEVER clear quiesced state on failure!).
+        XCTAssertTrue(coord.isQuiesced, "Failed resumeFromQuiesce MUST retain isQuiesced=true for retry")
+        XCTAssertTrue(service.isQuiesced, "Replica must remain quiesced while guard is held")
+        XCTAssertEqual(coord.resumeFromQuiesceCount, 0)
+        XCTAssertEqual(transport.resumeFromQuiesceCount, 1)
+        XCTAssertNotNil(coord.lastResumeFromQuiesceError)
+
+        // 3. Release drain guard -> next foreground/active callback cleanly retries resumeFromQuiesce() & re-verifies!
+        transport.failResumeFromQuiesceError = nil
+        coord.handleSceneDidBecomeActive()
+        await coord.waitForPendingLifecycleTransitions()
+
+        XCTAssertFalse(coord.isQuiesced, "Retry on next foreground/active must un-quiesce coordinator")
+        XCTAssertFalse(service.isQuiesced, "Retry on next foreground/active must reopen Rust replica")
+        XCTAssertEqual(coord.resumeFromQuiesceCount, 1)
+        XCTAssertEqual(transport.resumeFromQuiesceCount, 2)
+        XCTAssertNil(coord.lastResumeFromQuiesceError)
+        XCTAssertFalse(coord.isOfflineGrantLocked)
+
+        // Verify replica is live and writable again after retry!
+        let draft = try await service.fetchDraftWithVersion(session: "main")
+        XCTAssertEqual(draft.text, "draft before retryable resume")
+        _ = try await service.saveDraft(session: "main", text: "draft saved after resume retry")
+        let updated = try await service.fetchDraftWithVersion(session: "main")
+        XCTAssertEqual(updated.text, "draft saved after resume retry")
     }
 
     private func seedCommittedSessionPolicyInTestSQLite(

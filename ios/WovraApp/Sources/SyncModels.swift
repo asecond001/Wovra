@@ -325,10 +325,11 @@ struct ApprovalBindingSnapshot: Equatable, Sendable {
 }
 
 /// Immutable inspection key binding U4 Diff & Test Log inspection credit strictly to the exact
-/// approval snapshot `(approvalId, policyGeneration, diffObjectSha256, testLogObject, expiresAtMs)`
-/// (Astra P0 #2). Any change to any field immediately invalidates prior inspection credit.
+/// approval snapshot `(approvalId, sessionId, policyGeneration, diffObjectSha256, testLogObject, expiresAtMs)`
+/// (Astra P0 #1, P0 #2). Any change to any field immediately invalidates prior inspection credit.
 struct ApprovalInspectionKey: Hashable, Equatable, Sendable {
     let approvalId: String
+    let sessionId: String
     let policyGeneration: UInt64
     let diffObjectSha256: String
     let testLogObject: String?
@@ -404,7 +405,17 @@ struct ApprovalItem: Equatable, Sendable {
         parsedVerificationTrust.isSelfVerifiedSingleHost
     }
 
+    /// Non-blank bound `session_id` required for all inspection, auth, and `Decide` paths (Astra P0 #1).
+    /// NEVER substitute `activeSession` when this is `nil`.
+    var boundSessionId: String? {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     var hasRequiredPublishEvidence: Bool {
+        guard boundSessionId != nil else {
+            return false
+        }
         guard diffComplete, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
             return false
         }
@@ -417,11 +428,12 @@ struct ApprovalItem: Equatable, Sendable {
     }
 
     var inspectionKey: ApprovalInspectionKey? {
-        guard let diffSha = diffObjectSha256, !diffSha.isEmpty else {
+        guard let sid = boundSessionId, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
             return nil
         }
         return ApprovalInspectionKey(
             approvalId: approvalId,
+            sessionId: sid,
             policyGeneration: policyGeneration,
             diffObjectSha256: diffSha,
             testLogObject: testLogObject,
@@ -432,7 +444,7 @@ struct ApprovalItem: Equatable, Sendable {
     var bindingSnapshot: ApprovalBindingSnapshot {
         ApprovalBindingSnapshot(
             approvalId: approvalId,
-            sessionId: sessionId,
+            sessionId: boundSessionId ?? "",
             policyGeneration: policyGeneration,
             diffObjectSha256: diffObjectSha256,
             paramsDigestHex: paramsDigestHex,

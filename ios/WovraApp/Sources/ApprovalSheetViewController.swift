@@ -410,9 +410,10 @@ final class ApprovalSheetViewController: UIViewController {
         let diffObjDisplay = item.diffObjectSha256 ?? "（缺失独立 Diff 对象）"
         let testLogDisplay = item.testLogObject ?? "（无）"
         let sendGenDisplay = item.sendGen.map(String.init) ?? "-"
+        let sessionDisplay = item.boundSessionId ?? "（缺失绑定会话）"
         metaLabel.text = """
         approval_id: \(item.approvalId)
-        session_id: \(item.sessionId) | action_id: \(item.actionId) | task_id: \(item.taskId)
+        session_id: \(sessionDisplay) | action_id: \(item.actionId) | task_id: \(item.taskId)
         policy_generation: \(item.policyGeneration) | send_gen: \(sendGenDisplay)
         verification_trust: \(item.parsedVerificationTrust.displayLabel)
         diff_object_sha256: \(diffObjDisplay) (complete=\(item.diffComplete))
@@ -425,11 +426,14 @@ final class ApprovalSheetViewController: UIViewController {
             item.diffPreview.isEmpty ? "（无差异预览）" : item.diffPreview
         )
         diffPreviewTextView.attributedText = formattedDiff
+        let hasBoundSession = item.boundSessionId != nil
+        openFullDiffButton.isEnabled = hasBoundSession && item.diffComplete && (item.diffObjectSha256?.isEmpty == false)
         openTestLogButton.isHidden = (item.testLogObject == nil || item.testLogObject?.isEmpty == true)
+        openTestLogButton.isEnabled = hasBoundSession && !openTestLogButton.isHidden
         updateExpiryCountdown()
 
         let nowMs = nowMsProvider()
-        let baseCanDecide = online && !isSubmitting && !item.parsedStatus.isTerminal && item.remainingSeconds(nowMs: nowMs) > 0
+        let baseCanDecide = online && !isSubmitting && hasBoundSession && !item.parsedStatus.isTerminal && item.remainingSeconds(nowMs: nowMs) > 0
         let canApprove = baseCanDecide && item.hasRequiredPublishEvidence && hasCompletedSelfVerifiedInspection(for: item)
         approveButton.isEnabled = canApprove
         denyButton.isEnabled = baseCanDecide
@@ -489,6 +493,17 @@ final class ApprovalSheetViewController: UIViewController {
             return .failure(err)
         }
 
+        // 2a. Fail-closed bound `session_id` check BEFORE auth or submission (Astra P0 #1 — NEVER substitute activeSession!)
+        guard let boundSessionId = item.boundSessionId else {
+            let err = SyncTransportError.invalid(
+                message: "审批记录缺失绑定的 session_id，拒绝鉴权与提交（禁止使用当前会话兜底）。"
+            )
+            lastErrorMessage = err.localizedDescription
+            showBannerMessage(err.localizedDescription)
+            renderCurrentState()
+            return .failure(err)
+        }
+
         // 2b. Fail-closed publish evidence & U4 SelfVerifiedSingleHost inspection gate before approving (Astra P0 #1, P0 #2)
         if verdict == .approve {
             if !item.diffComplete {
@@ -536,7 +551,7 @@ final class ApprovalSheetViewController: UIViewController {
         // 4. Mandatory local device owner authentication (Gate 2 P0-9: NEVER degrade to alert confirm!)
         let actionText = verdict == .approve ? "批准" : "拒绝"
         let authOutcome = await authenticator.authenticate(
-            reason: "确认\(actionText)敏感操作：\(item.title)（session:\(item.sessionId), action:\(item.actionId)）",
+            reason: "确认\(actionText)敏感操作：\(item.title)（session:\(boundSessionId), action:\(item.actionId)）",
             presentingFrom: self
         )
         switch authOutcome {
@@ -571,7 +586,7 @@ final class ApprovalSheetViewController: UIViewController {
             liveApprovals = try await syncCoordinator.refreshApprovalsOnlineOnly()
             approvals = liveApprovals
         } catch {
-            let mapped = LiveFfiErrorMapper.map(error, defaultSession: item.sessionId)
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: boundSessionId)
             lastErrorMessage = mapped.localizedDescription
             lastReverificationFailureMessage = "鉴权后在线复核实时审批状态失败（拒绝使用本地缓存），已中止提交：\(mapped.localizedDescription)"
             showBannerMessage(lastReverificationFailureMessage!)
@@ -613,7 +628,8 @@ final class ApprovalSheetViewController: UIViewController {
             return .failure(.invalid(message: msg))
         }
 
-        let bindingMatches = (liveItem.bindingSnapshot == capturedBinding)
+        let bindingMatches = (liveItem.boundSessionId == boundSessionId)
+            && (liveItem.bindingSnapshot == capturedBinding)
             && (liveItem.verificationTrust == capturedTrust)
             && (liveItem.diffComplete == capturedDiffComplete)
             && (liveItem.testLogObject == capturedTestLog)
@@ -708,14 +724,22 @@ final class ApprovalSheetViewController: UIViewController {
         }
     }
 
-    /// Loads and displays the verified full Diff object for `currentApproval` (Astra P0 #2).
-    /// NEVER caches or accepts `diffPreview` as the full `diff_object_sha256` object; credits
-    /// inspection ONLY after the full verified object actually loads and is displayed.
+    /// Loads and visibly displays the verified full Diff object for `currentApproval` (Astra P0 #1, P0 #2).
+    /// - Requires non-blank bound `session_id` (NEVER substitutes `syncCoordinator.activeSession`).
+    /// - Requires a live presented `UINavigationController` + `UIWindow` so offscreen/unpresented/dismissed
+    ///   viewers NEVER credit U4 human inspection.
+    /// - Performs ONE single verified load (`autoLoadOnViewDidLoad: false`).
     @MainActor
     @discardableResult
     func inspectFullDiff() async -> DiffFetchState {
         guard let item = currentApproval else {
             return .failed(message: "当前无选中的审批项")
+        }
+        guard let targetSession = item.boundSessionId else {
+            let msg = "审批记录缺失绑定的 session_id，无法执行完整 Diff 复核（禁止使用当前会话兜底）。"
+            showBannerMessage(msg)
+            renderCurrentState()
+            return .failed(message: msg)
         }
         guard item.diffComplete else {
             let msg = "候选差异 Diff 不完整（diff_complete=false），无法通过完整 Diff 复核。"
@@ -727,7 +751,12 @@ final class ApprovalSheetViewController: UIViewController {
             showBannerMessage(msg)
             return .failed(message: msg)
         }
-        let targetSession = item.sessionId.isEmpty ? syncCoordinator.activeSession : item.sessionId
+        guard let nav = navigationController, isViewLoaded, view.window != nil, !isBeingDismissed, !isMovingFromParent else {
+            let msg = "审批界面未在可见窗口中展示，无法记入完整 Diff 人工复核。"
+            showBannerMessage(msg)
+            return .failed(message: msg)
+        }
+
         let expectedGen = syncCoordinator.currentGeneration(for: targetSession)
         lastOpenedDiffObjectSha256 = diffSha
         lastOpenedDiffSessionId = targetSession
@@ -738,20 +767,26 @@ final class ApprovalSheetViewController: UIViewController {
             initialDiffText: nil,
             session: targetSession,
             expectedGeneration: expectedGen,
+            autoLoadOnViewDidLoad: false,
             syncCoordinator: syncCoordinator
         )
-        navigationController?.pushViewController(viewer, animated: true)
+        nav.pushViewController(viewer, animated: false)
+        nav.view.layoutIfNeeded()
         viewer.loadViewIfNeeded()
         let state = await viewer.loadDiff()
 
         switch state {
-        case .loaded(let content, _) where !content.isEmpty && !viewer.renderedPlainText.isEmpty:
+        case .loaded(let content, _) where !content.isEmpty && viewer.renderedPlainText == content:
+            guard viewer.isVisiblyPresented else {
+                showBannerMessage("完整 Diff 视图未在可见窗口中展示或已被关闭，未通过复核。")
+                return .failed(message: "Diff 视图不可见，未通过复核")
+            }
             if currentApproval?.inspectionKey == key {
                 inspectedDiffKeys.insert(key)
                 renderCurrentState()
             }
         case .loaded:
-            showBannerMessage("完整 Diff 对象为空，未通过复核。")
+            showBannerMessage("完整 Diff 对象为空或渲染不一致，未通过复核。")
         case .notCachedOffline:
             showBannerMessage("完整 Diff 对象暂不可用（离线未缓存），未通过复核。")
         case .failed(let message):
@@ -760,20 +795,31 @@ final class ApprovalSheetViewController: UIViewController {
         return state
     }
 
-    /// Loads and displays the verified full Test Log object for `currentApproval` (Astra P0 #2).
-    /// Credits inspection ONLY after the verified full test-log object loads and is displayed.
+    /// Loads and visibly displays the verified full Test Log object for `currentApproval` (Astra P0 #1, P0 #2).
+    /// Requires non-blank bound `session_id`, live visible window presentation, and single verified load.
     @MainActor
     @discardableResult
     func inspectFullTestLog() async -> DiffFetchState {
         guard let item = currentApproval else {
             return .failed(message: "当前无选中的审批项")
         }
+        guard let targetSession = item.boundSessionId else {
+            let msg = "审批记录缺失绑定的 session_id，无法执行测试日志复核（禁止使用当前会话兜底）。"
+            showBannerMessage(msg)
+            renderCurrentState()
+            return .failed(message: msg)
+        }
         guard let logSha = item.testLogObject, !logSha.isEmpty, let key = item.inspectionKey else {
             let msg = "该审批缺失独立的 test_log_object 对象，无法完成测试日志复核。"
             showBannerMessage(msg)
             return .failed(message: msg)
         }
-        let targetSession = item.sessionId.isEmpty ? syncCoordinator.activeSession : item.sessionId
+        guard let nav = navigationController, isViewLoaded, view.window != nil, !isBeingDismissed, !isMovingFromParent else {
+            let msg = "审批界面未在可见窗口中展示，无法记入完整测试日志人工复核。"
+            showBannerMessage(msg)
+            return .failed(message: msg)
+        }
+
         let expectedGen = syncCoordinator.currentGeneration(for: targetSession)
         lastOpenedTestLogObjectSha256 = logSha
 
@@ -783,20 +829,26 @@ final class ApprovalSheetViewController: UIViewController {
             initialDiffText: nil,
             session: targetSession,
             expectedGeneration: expectedGen,
+            autoLoadOnViewDidLoad: false,
             syncCoordinator: syncCoordinator
         )
-        navigationController?.pushViewController(viewer, animated: true)
+        nav.pushViewController(viewer, animated: false)
+        nav.view.layoutIfNeeded()
         viewer.loadViewIfNeeded()
         let state = await viewer.loadDiff()
 
         switch state {
-        case .loaded(let content, _) where !content.isEmpty && !viewer.renderedPlainText.isEmpty:
+        case .loaded(let content, _) where !content.isEmpty && viewer.renderedPlainText == content:
+            guard viewer.isVisiblyPresented else {
+                showBannerMessage("完整测试日志视图未在可见窗口中展示或已被关闭，未通过复核。")
+                return .failed(message: "测试日志视图不可见，未通过复核")
+            }
             if currentApproval?.inspectionKey == key {
                 inspectedTestLogKeys.insert(key)
                 renderCurrentState()
             }
         case .loaded:
-            showBannerMessage("完整测试日志对象为空，未通过复核。")
+            showBannerMessage("完整测试日志对象为空或渲染不一致，未通过复核。")
         case .notCachedOffline:
             showBannerMessage("完整测试日志对象暂不可用（离线未缓存），未通过复核。")
         case .failed(let message):

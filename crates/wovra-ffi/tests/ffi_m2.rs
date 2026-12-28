@@ -736,12 +736,15 @@ fn ffi_quiesce_tight_deadline_and_active_sync_cancellation_return_bounded_report
     // Resume cleanly after tight deadline timeout.
     sync.resume_from_quiesce().unwrap();
 
-    // 2. Expired 0ms deadline returns immediately with drained_cleanly=false.
+    // 2. Expired 0ms deadline returns immediately with drained_cleanly=false while retaining sync shutdown.
     let zero_report = replica.quiesce(0).unwrap();
     assert!(!zero_report.drained_cleanly, "0ms deadline must report drained_cleanly=false");
     assert!(!zero_report.wal_truncated);
     assert!(zero_report.reason.is_some());
     assert!(matches!(replica.save_draft("main".into(), Some("blocked".into())), Err(FfiError::Quiesced)));
+    // Follow-up quiesce drains the retained sync shutdown cleanly before resuming.
+    let after_zero_clean = replica.quiesce(1_000).unwrap();
+    assert!(after_zero_clean.drained_cleanly && after_zero_clean.wal_truncated, "got {after_zero_clean:?}");
     sync.resume_from_quiesce().unwrap();
 
     // 3. Active slow sync_once is immediately cancelled by sync.quiesce() without waiting for 3.5s WS delay!
@@ -1097,6 +1100,203 @@ fn ffi_quiesce_cancels_in_flight_connect_under_lifecycle_generation_fence() {
     assert!(report.drained_cleanly && report.wal_truncated, "got {report:?}");
 
     home_rt.set_ws_delay_ms_for_test(0);
+    replica.resume_from_quiesce().unwrap();
+    let sync = FfiSyncHandle::connect(replica, identity, "main".into(), staging).unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+    sync.disconnect();
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn ffi_quiesce_heavy_wal_1ms_deadline_never_reports_clean_after_exceeding_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("heavy-wal-1ms.db");
+    let db_path_str = db_path.display().to_string();
+
+    let replica = WovraReplicaHandle::open(db_path_str.clone(), "w1".into()).unwrap();
+    // P1 #4: Write 80 x 8KB drafts into WAL before calling quiesce(1).
+    let payload_8kb = "W".repeat(8 * 1024);
+    for i in 0..80 {
+        replica.save_draft(format!("session-{i}"), Some(format!("{i}:{payload_8kb}"))).unwrap();
+    }
+
+    let t0 = std::time::Instant::now();
+    let report = replica.quiesce(1).unwrap();
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    // Caller wait MUST be strictly bounded by deadline and NEVER claim drained_cleanly=true past deadline!
+    if report.elapsed_ms > 1 || wall_ms > 1 {
+        assert!(
+            !report.drained_cleanly && !report.wal_truncated,
+            "quiesce(1) exceeding 1ms deadline MUST NOT report drained_cleanly=true (report={report:?}, wall_ms={wall_ms})"
+        );
+    }
+    assert!(
+        wall_ms < 250,
+        "quiesce(1) must return promptly without blocking on WAL checkpoint, took {wall_ms}ms"
+    );
+
+    // Follow-up quiesce with generous deadline waits for any retained DB drain worker & truncates WAL cleanly.
+    let clean = replica.quiesce(2_000).unwrap();
+    assert!(clean.drained_cleanly && clean.wal_truncated, "got {clean:?}");
+    let wal_len = std::fs::metadata(format!("{db_path_str}-wal")).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_len, 0, "WAL must be truncated to 0 bytes after clean drain");
+    replica.resume_from_quiesce().unwrap();
+    assert!(replica.draft("session-79".into()).unwrap().as_deref().unwrap_or_default().starts_with("79:WWW"));
+}
+
+#[test]
+fn ffi_quiesce_retains_sync_shutdown_ownership_across_timed_out_calls_and_blocks_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
+    let home_rt = srv.runtime();
+
+    let invite = home_rt.create_invite(Some(120)).unwrap();
+    let session = ffi_pair_begin(invite.qr_payload, "iPhone RetainedSync".into()).unwrap();
+    home_rt
+        .approve_pairing(
+            &session.pairing_id,
+            &session.short_code,
+            Some("iphone-retained-sync"),
+            vec![Role::Read, Role::Submit],
+            SessionAccessSpec::All,
+        )
+        .unwrap();
+    let identity = ffi_pair_finish(session).unwrap();
+
+    let db_path = dir.path().join("retained-sync.db").display().to_string();
+    let staging = dir.path().join("staging-retained-sync").display().to_string();
+    let replica = WovraReplicaHandle::open_with_owner(
+        db_path,
+        "default".into(),
+        "w1".into(),
+        identity.home_cert_fp.clone(),
+        identity.device_id.clone(),
+    )
+    .unwrap();
+    let sync = FfiSyncHandle::connect(replica.clone(), identity, "main".into(), staging).unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+
+    // P1 #5: Delay retained SyncClient::shutdown() by 180ms so tight quiesce(20) times out while
+    // retaining the JoinHandle on the replica lifecycle state.
+    replica.set_sync_shutdown_delay_for_test(180);
+
+    let r1 = sync.quiesce(20).unwrap();
+    assert!(
+        !r1.drained_cleanly && !r1.wal_truncated,
+        "first timed-out quiesce must not claim clean drain: {r1:?}"
+    );
+    assert!(
+        replica.pending_sync_shutdown_count_for_test() >= 1,
+        "sync shutdown handle MUST stay retained after timed-out quiesce"
+    );
+
+    // Second quiesce while shutdown is STILL running MUST STILL report drained_cleanly=false!
+    let r2 = sync.quiesce(20).unwrap();
+    assert!(
+        !r2.drained_cleanly && !r2.wal_truncated,
+        "second quiesce while retained sync shutdown is active must NEVER report drained_cleanly=true: {r2:?}"
+    );
+
+    // resume_from_quiesce MUST refuse reopening while retained sync shutdown is still active!
+    let premature_resume = sync.resume_from_quiesce();
+    assert!(
+        matches!(premature_resume, Err(FfiError::Invalid { .. })),
+        "resume_from_quiesce must refuse reopening until retained sync shutdown joins, got {premature_resume:?}"
+    );
+
+    // Generous quiesce joins the retained sync shutdown, closes DB & truncates WAL cleanly.
+    let r3 = sync.quiesce(2_000).unwrap();
+    assert!(r3.drained_cleanly && r3.wal_truncated, "final quiesce must drain cleanly: {r3:?}");
+    assert_eq!(replica.pending_sync_shutdown_count_for_test(), 0);
+
+    // Now resume succeeds cleanly and sync works again.
+    replica.set_sync_shutdown_delay_for_test(0);
+    sync.resume_from_quiesce().unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+    sync.disconnect();
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn ffi_quiesce_atomically_fences_connect_at_publication_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
+    let home_rt = srv.runtime();
+
+    let invite = home_rt.create_invite(Some(120)).unwrap();
+    let session = ffi_pair_begin(invite.qr_payload, "iPhone PubBarrier".into()).unwrap();
+    home_rt
+        .approve_pairing(
+            &session.pairing_id,
+            &session.short_code,
+            Some("iphone-pub-barrier"),
+            vec![Role::Read, Role::Submit],
+            SessionAccessSpec::All,
+        )
+        .unwrap();
+    let identity = ffi_pair_finish(session).unwrap();
+
+    let db_path = dir.path().join("pub-barrier.db").display().to_string();
+    let staging = dir.path().join("staging-pub-barrier").display().to_string();
+    let replica = WovraReplicaHandle::open_with_owner(
+        db_path,
+        "default".into(),
+        "w1".into(),
+        identity.home_cert_fp.clone(),
+        identity.device_id.clone(),
+    )
+    .unwrap();
+
+    // P1 #6: Pause FfiSyncHandle::connect AFTER SyncClient dial and RIGHT BEFORE atomic
+    // `try_register_sync_at_gen`, run `replica.quiesce(1_500)` concurrently, then release!
+    let enter_b = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let release_b = std::sync::Arc::new(std::sync::Barrier::new(2));
+    replica.set_connect_publish_barrier_for_test(Some((enter_b.clone(), release_b.clone())));
+    replica.set_sync_shutdown_delay_for_test(40);
+
+    let rep_connect = replica.clone();
+    let id_connect = identity.clone();
+    let staging_connect = staging.clone();
+    let connect_thread = std::thread::spawn(move || {
+        FfiSyncHandle::connect(rep_connect, id_connect, "main".into(), staging_connect)
+    });
+
+    // Wait until `connect` has finished dialing and is parked right before atomic publication.
+    enter_b.wait();
+
+    // Now start `quiesce(1_500)` on another thread: it will atomically bump `lifecycle_gen`,
+    // snapshot attached syncs under `sync_registry`, and block waiting for `connect`'s op guard.
+    let rep_quiesce = replica.clone();
+    let quiesce_thread = std::thread::spawn(move || rep_quiesce.quiesce(1_500));
+
+    // Wait until quiesce has entered and flipped the quiesced gate + bumped `lifecycle_gen`.
+    let spin_start = std::time::Instant::now();
+    while !replica.is_quiesced() && spin_start.elapsed() < std::time::Duration::from_secs(1) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    // Release `connect` into `try_register_sync_at_gen` -> MUST be fenced out and retain shutdown!
+    release_b.wait();
+
+    let connect_res = connect_thread.join().unwrap();
+    let quiesce_report = quiesce_thread.join().unwrap().unwrap();
+
+    assert!(
+        matches!(connect_res, Err(FfiError::Quiesced)),
+        "connect reaching publication after quiesce bumped lifecycle_gen MUST fail with Quiesced"
+    );
+    assert!(
+        quiesce_report.drained_cleanly && quiesce_report.wal_truncated,
+        "quiesce must await retained shutdown of fenced-out connect and drain cleanly: {quiesce_report:?}"
+    );
+    assert_eq!(replica.pending_sync_shutdown_count_for_test(), 0);
+
+    // Clear test hooks, resume, and verify fresh connect works cleanly.
+    replica.set_connect_publish_barrier_for_test(None);
+    replica.set_sync_shutdown_delay_for_test(0);
     replica.resume_from_quiesce().unwrap();
     let sync = FfiSyncHandle::connect(replica, identity, "main".into(), staging).unwrap();
     assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);

@@ -153,8 +153,10 @@ final class SyncCoordinator {
     private(set) var lastQuiesceReport: QuiesceReportSnapshot?
     private(set) var quiesceCount: Int = 0
     private(set) var resumeFromQuiesceCount: Int = 0
+    private(set) var lastResumeFromQuiesceError: String?
     /// Serialized tail for ALL background/foreground/active lifecycle transitions (Astra P1 #7).
     private var lifecycleTransitionTail: Task<Void, Never>?
+    private var lifecycleTransitionTailToken: UUID?
 
     var isQuiesced: Bool {
         isQuiescedBacking
@@ -402,25 +404,40 @@ final class SyncCoordinator {
         }
     }
 
+    /// Synchronously appends a transition onto the FIFO lifecycle queue on `@MainActor` so even
+    /// back-to-back `didEnterBackground` -> `willEnterForeground` -> `didBecomeActive` calls on the
+    /// same RunLoop tick execute strictly in arrival order (Astra P1 #7).
+    @discardableResult
+    private func enqueueLifecycleTransitionTask(
+        _ operation: @escaping @MainActor () async -> Void
+    ) -> Task<Void, Never> {
+        let prev = lifecycleTransitionTail
+        let token = UUID()
+        lifecycleTransitionTailToken = token
+        let task = Task { @MainActor [weak self] in
+            if let prev {
+                await prev.value
+            }
+            await operation()
+            if self?.lifecycleTransitionTailToken == token {
+                self?.lifecycleTransitionTail = nil
+            }
+        }
+        lifecycleTransitionTail = task
+        return task
+    }
+
     /// Serializes ALL background (`didEnterBackground`) and foreground (`willEnterForeground` /
     /// `didBecomeActive`) transitions strictly in arrival order (Astra P1 #7).
     @discardableResult
     func enqueueLifecycleTransition<T>(
         _ operation: @escaping @MainActor () async -> T
     ) async -> T {
-        let prev = lifecycleTransitionTail
         var resultBox: T?
-        let task = Task { @MainActor in
-            if let prev {
-                await prev.value
-            }
+        let task = enqueueLifecycleTransitionTask {
             resultBox = await operation()
         }
-        lifecycleTransitionTail = task
         await task.value
-        if lifecycleTransitionTail == task {
-            lifecycleTransitionTail = nil
-        }
         return resultBox!
     }
 
@@ -450,36 +467,39 @@ final class SyncCoordinator {
             return
         }
         // R2 P0-2, R2 P0-4, R5 P0-1, R7 P1-1, R9 P0-1 & Astra P1 #7:
-        // Serialize behind any in-flight background quiesce / foreground resume transition so rapid
-        // background -> foreground -> active transitions NEVER race or leave coordinator/replica stuck quiesced!
-        Task { @MainActor [weak self] in
+        // Synchronously enqueue behind any in-flight background quiesce / foreground resume transition
+        // so rapid background -> foreground -> active transitions NEVER race or leave coordinator/replica stuck quiesced!
+        enqueueLifecycleTransitionTask { [weak self] in
             guard let self else { return }
-            await self.enqueueLifecycleTransition { [weak self] in
-                guard let self else { return }
-                if self.isQuiescedBacking {
-                    await self.resumeFromBackgroundQuiesceInternal()
-                }
-                let fgOwnerKey = self.currentOwnerStorageKey
-                let fgIdGen = self.identityGeneration
-                if !self.pendingSessionWipes(forStorageKey: fgOwnerKey).isEmpty {
-                    await self.retryPendingSessionWipes(
-                        forOwnerStorageKey: fgOwnerKey,
-                        expectedIdentityGeneration: fgIdGen
-                    )
-                }
-                guard self.identityGeneration == fgIdGen && self.currentOwnerStorageKey == fgOwnerKey else {
-                    self.skippedOwnerMismatchWipeCount += 1
-                    return
-                }
-                _ = await self.verifyOfflineGrantNow()
-                guard self.identityGeneration == fgIdGen && self.currentOwnerStorageKey == fgOwnerKey else {
-                    return
-                }
-                guard self.hasStarted, !self.isRevoked, self.identity != nil else { return }
-                self.startForegroundEventPolling()
-                if self.lastNetworkState.isReachable {
-                    await self.syncNow(reason: "foreground")
-                }
+            if self.isQuiescedBacking {
+                await self.resumeFromBackgroundQuiesceInternal()
+            }
+            // Astra P1 #7: If resumeFromQuiesce() failed (e.g. pending drain guard still held),
+            // keep coordinator in quiesced state and do NOT start foreground polling/sync until
+            // a subsequent foreground/active retry succeeds!
+            guard !self.isQuiescedBacking else {
+                return
+            }
+            let fgOwnerKey = self.currentOwnerStorageKey
+            let fgIdGen = self.identityGeneration
+            if !self.pendingSessionWipes(forStorageKey: fgOwnerKey).isEmpty {
+                await self.retryPendingSessionWipes(
+                    forOwnerStorageKey: fgOwnerKey,
+                    expectedIdentityGeneration: fgIdGen
+                )
+            }
+            guard self.identityGeneration == fgIdGen && self.currentOwnerStorageKey == fgOwnerKey else {
+                self.skippedOwnerMismatchWipeCount += 1
+                return
+            }
+            _ = await self.verifyOfflineGrantNow()
+            guard self.identityGeneration == fgIdGen && self.currentOwnerStorageKey == fgOwnerKey else {
+                return
+            }
+            guard self.hasStarted, !self.isRevoked, self.identity != nil else { return }
+            self.startForegroundEventPolling()
+            if self.lastNetworkState.isReachable {
+                await self.syncNow(reason: "foreground")
             }
         }
     }
@@ -498,18 +518,15 @@ final class SyncCoordinator {
     ) {
         let sharedDeadline = Date().addingTimeInterval(Double(backgroundQuiesceDeadlineMs) / 1000.0)
         stopBackgroundTimersForSuspension()
-        Task { @MainActor [weak self] in
+        enqueueLifecycleTransitionTask { [weak self] in
             defer { onComplete?() }
             guard let self else { return }
-            await self.enqueueLifecycleTransition { [weak self] in
-                guard let self else { return }
-                if let preQuiesceDrain {
-                    await preQuiesceDrain()
-                }
-                let remainingSec = sharedDeadline.timeIntervalSinceNow
-                let remainingMs: UInt64 = remainingSec > 0 ? max(1, UInt64(remainingSec * 1000.0)) : 0
-                _ = await self.quiesceForBackgroundInternal(deadlineMs: remainingMs)
+            if let preQuiesceDrain {
+                await preQuiesceDrain()
             }
+            let remainingSec = sharedDeadline.timeIntervalSinceNow
+            let remainingMs: UInt64 = remainingSec > 0 ? max(1, UInt64(remainingSec * 1000.0)) : 0
+            _ = await self.quiesceForBackgroundInternal(deadlineMs: remainingMs)
         }
     }
 
@@ -586,7 +603,6 @@ final class SyncCoordinator {
             return
         }
         let usedTransport = quiescedViaTransport
-        quiescedViaTransport = false
         do {
             if usedTransport {
                 try await transport.resumeFromQuiesce()
@@ -596,30 +612,81 @@ final class SyncCoordinator {
             } else {
                 try await replicaService.resumeFromQuiesce()
             }
+            guard !replicaService.isQuiesced else {
+                lastResumeFromQuiesceError = "replica remained quiesced after resume attempt"
+                return
+            }
+            quiescedViaTransport = false
             isQuiescedBacking = false
+            lastResumeFromQuiesceError = nil
             resumeFromQuiesceCount += 1
             _ = await verifyOfflineGrantNow()
         } catch {
             let mapped = LiveFfiErrorMapper.map(error, defaultSession: activeSession)
-            if replicaService.isQuiesced {
-                try? await replicaService.resumeFromQuiesce()
-            }
-            isQuiescedBacking = false
-            resumeFromQuiesceCount += 1
             switch mapped {
+            case .invalid, .quiesced:
+                // Astra P1 #7: Do NOT clear `quiescedViaTransport` or `isQuiescedBacking` when
+                // `resumeFromQuiesce()` fails (e.g. Rust refused reopen because a drain/lock guard
+                // is still active). Retain pending quiesced state so subsequent foreground/active
+                // callbacks retry `resumeFromQuiesce()` + re-verification cleanly!
+                lastResumeFromQuiesceError = mapped.localizedDescription
+                return
             case .deviceRevoked(let msg):
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
                 await handleDeviceRevocation(reason: msg)
             case .reverifyRequired(let msg):
+                if replicaService.isQuiesced {
+                    try? await replicaService.resumeFromQuiesce()
+                }
+                guard !replicaService.isQuiesced else {
+                    lastResumeFromQuiesceError = mapped.localizedDescription
+                    return
+                }
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
                 triggerReverifyRequiredLockout(reason: msg)
             case .offlineGrantExpired(let exp, let gen, _):
+                if replicaService.isQuiesced {
+                    try? await replicaService.resumeFromQuiesce()
+                }
+                guard !replicaService.isQuiesced else {
+                    lastResumeFromQuiesceError = mapped.localizedDescription
+                    return
+                }
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
                 triggerOfflineGrantLockout(
                     expiresAtMs: exp > 0 ? exp : offlineGrantExpiresAtMs,
                     policyGeneration: gen > 0 ? gen : offlineGrantPolicyGeneration
                 )
             case .network:
+                if replicaService.isQuiesced {
+                    do {
+                        try await replicaService.resumeFromQuiesce()
+                    } catch {
+                        lastResumeFromQuiesceError = LiveFfiErrorMapper.map(error, defaultSession: activeSession).localizedDescription
+                        return
+                    }
+                }
+                guard !replicaService.isQuiesced else {
+                    lastResumeFromQuiesceError = mapped.localizedDescription
+                    return
+                }
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
                 _ = await verifyOfflineGrantNow()
             default:
-                _ = await verifyOfflineGrantNow()
+                lastResumeFromQuiesceError = mapped.localizedDescription
+                return
             }
         }
     }
