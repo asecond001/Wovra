@@ -302,6 +302,11 @@ fn insert_verifying_task(db: &mut HomeDb, task_id: &str, session: &str, executor
         through_chunk: 0,
         evidence: v1::ProcessEvidence::Stopped,
         manifest: manifest_obj.clone(),
+        started: true,
+        operator_isolated: false,
+        inputs: Default::default(),
+        host_id: format!("host-{executor}"),
+        host_binding_gen: 1,
     };
     db.connection()
         .execute(

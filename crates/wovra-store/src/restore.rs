@@ -832,12 +832,17 @@ fn resolve(
     match r.item_kind.as_str() {
         "effect" if r.generation_key.starts_with("v1-send:") => {
             // An absent one needs a new approval before it can be sent.
+            let send_gen = r
+                .generation_key
+                .strip_prefix("v1-send:")
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| StoreError::Corrupt(format!("invalid v1-send generation key: {}", r.generation_key)))?;
             let outcome = if happened {
                 ProbeOutcome::Found { receipt: r.evidence.clone() }
             } else {
                 ProbeOutcome::ProvenAbsent
             };
-            changes = state.decide(&Input::Probe { action_id: r.item_id.clone(), outcome }, now).changes;
+            changes = state.decide(&Input::Probe { action_id: r.item_id.clone(), send_gen, outcome }, now).changes;
             for c in &changes {
                 persist(tx, c, now)?;
             }
