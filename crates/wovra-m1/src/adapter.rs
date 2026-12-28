@@ -8,6 +8,7 @@ use crate::{
     claude::{ClaudeAdapter, ClaudeConfig},
     codex::{self, CodexAdapter, CodexConfig, EngineSpec, RunContext, StreamEvent},
     error::{ErrorCode, M1Error, Result, fail},
+    process::ProcessExitProof,
     util::{clip, now_wall_ms},
 };
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,9 @@ impl PersistedSessionRegistry {
 /// Authoritative launch state derived by the host/scheduler for the launching turn (NOT supplied
 /// by untrusted task specs). Used by [`SessionResumeGate::check_resume_authoritative`] to construct
 /// the current 12-field [`ResumeBoundaryKey`] and verify live authorization before `session/resume`.
+///
+/// Both `provider_account_id` and `model` are `Option<String>` so callers NEVER fabricate
+/// placeholders like `"local"` or `"acp-default"` — missing values force `session/new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthoritativeResumeLaunchState {
     pub account_id: String,
@@ -156,9 +160,9 @@ pub struct AuthoritativeResumeLaunchState {
     pub buddy_id: String,
     pub device_id: String,
     pub engine_identity: String,
-    pub provider_account_id: String,
+    pub provider_account_id: Option<String>,
     pub egress_profile: EgressProfile,
-    pub model: String,
+    pub model: Option<String>,
     pub policy_generation: u64,
     pub memory_auth_version: u64,
     pub baseline_digest: String,
@@ -169,22 +173,25 @@ pub struct AuthoritativeResumeLaunchState {
 
 impl AuthoritativeResumeLaunchState {
     /// Derives the authoritative 12-field [`ResumeBoundaryKey`] for `session_id` from resolved
-    /// launch parameters.
-    pub fn derive_current_key(&self, session_id: &str) -> ResumeBoundaryKey {
-        ResumeBoundaryKey {
+    /// launch parameters, returning `None` if `provider_account_id` or `model` is missing/blank.
+    pub fn derive_current_key(&self, session_id: &str) -> Option<ResumeBoundaryKey> {
+        let provider_account_id =
+            self.provider_account_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?.to_owned();
+        let model = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty())?.to_owned();
+        Some(ResumeBoundaryKey {
             account_id: self.account_id.clone(),
             workspace_id: self.workspace_id.clone(),
             buddy_id: self.buddy_id.clone(),
             session_id: session_id.to_owned(),
             device_id: self.device_id.clone(),
             engine_identity: self.engine_identity.clone(),
-            provider_account_id: self.provider_account_id.clone(),
+            provider_account_id,
             egress_profile: self.egress_profile,
-            model: self.model.clone(),
+            model,
             policy_generation: self.policy_generation,
             memory_auth_version: self.memory_auth_version,
             baseline_digest: self.baseline_digest.clone(),
-        }
+        })
     }
 }
 
@@ -287,18 +294,23 @@ impl SessionResumeGate {
                 actual_egress_profile, launch.egress_profile
             ));
         }
+        let Some(current_key) = launch.derive_current_key(requested_session_id) else {
+            return ResumeDecision::FreshSessionRequired(
+                "unguarded session/resume refused: missing authoritative resolved model or provider_account_id"
+                    .into(),
+            );
+        };
         if let Some(req_model) = actual_requested_model
-            && req_model != launch.model
+            && req_model != current_key.model
         {
             return ResumeDecision::FreshSessionRequired(format!(
                 "actual launch model {:?} differs from authoritative launch state {:?}",
-                req_model, launch.model
+                req_model, current_key.model
             ));
         }
         // Live filesystem check: if the prior attempt's ephemeral $HOME was deleted, resume is forbidden.
         let ephemeral_home_destroyed =
             prior.ephemeral_home_path.as_os_str().is_empty() || !prior.ephemeral_home_path.is_dir();
-        let current_key = launch.derive_current_key(requested_session_id);
         let auth = ResumeAuthRecheck {
             model_authorized: launch.live_model_authorized,
             memory_authorized: launch.live_memory_authorized,
@@ -1276,6 +1288,8 @@ pub struct AgentTurnResult {
     pub session_id: Option<String>,
     /// Normalized & accumulated upstream ACP usage summary when usage reporting is active.
     pub usage: Option<NormalizedUsageSummary>,
+    /// Honest ADR-002 §2.4 stop-line exit proof (never fabricates `Stopped` without containment).
+    pub exit_proof: ProcessExitProof,
 }
 
 /// What is known about an agent without running a turn.
@@ -1360,6 +1374,8 @@ struct ControlState {
     cancel: AtomicBool,
     turn: Mutex<Option<ActiveTurnState>>,
     steer_outcomes: Mutex<Vec<SteerOutcome>>,
+    usage_summary: Mutex<Option<NormalizedUsageSummary>>,
+    exit_proof: Mutex<Option<ProcessExitProof>>,
 }
 
 /// Exists while the agent works on a prompt.
@@ -1421,6 +1437,24 @@ impl TurnControl {
     /// Returns all typed [`SteerOutcome`] records observed during this turn.
     pub fn steer_outcomes(&self) -> Vec<SteerOutcome> {
         self.0.steer_outcomes.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set_usage_summary(&self, summary: Option<NormalizedUsageSummary>) {
+        *self.0.usage_summary.lock().unwrap_or_else(PoisonError::into_inner) = summary;
+    }
+
+    /// Returns the per-attempt normalized usage summary captured on BOTH success and error paths.
+    pub fn usage_summary(&self) -> Option<NormalizedUsageSummary> {
+        self.0.usage_summary.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set_exit_proof(&self, proof: ProcessExitProof) {
+        *self.0.exit_proof.lock().unwrap_or_else(PoisonError::into_inner) = Some(proof);
+    }
+
+    /// Returns the honest ADR-002 §2.4 [`ProcessExitProof`] captured on BOTH success and error paths.
+    pub fn exit_proof(&self) -> Option<ProcessExitProof> {
+        self.0.exit_proof.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn active_mut<T>(&self, then: impl FnOnce(&mut ActiveTurnState) -> Result<T>) -> Result<T> {
@@ -1553,7 +1587,7 @@ impl AgentAdapter for CodexAdapter {
             return Err(M1Error::capability_unsupported("resume"));
         }
         let _turn = request.control.begin(Self::engine_capabilities());
-        let summary = self.run_codex_with_egress(
+        let (summary, exit_proof) = self.run_codex_with_egress(
             &request.prompt,
             request.model.as_deref(),
             &request.control,
@@ -1563,7 +1597,7 @@ impl AgentAdapter for CodexAdapter {
             request.accesses_buddy_private,
             ctx,
         )?;
-        Ok(AgentTurnResult { summary, session_id: None, usage: None })
+        Ok(AgentTurnResult { summary, session_id: None, usage: None, exit_proof })
     }
 }
 
@@ -1693,6 +1727,7 @@ impl AdapterSet {
                 summary: self.codex.run(spec, ctx)?,
                 session_id: None,
                 usage: None,
+                exit_proof: ProcessExitProof::Stopped,
             });
         };
         let mut request = AgentTurnRequest {
@@ -2108,9 +2143,9 @@ mod tests {
             buddy_id: base.buddy_id.clone(),
             device_id: base.device_id.clone(),
             engine_identity: base.engine_identity.clone(),
-            provider_account_id: base.provider_account_id.clone(),
+            provider_account_id: Some(base.provider_account_id.clone()),
             egress_profile: EgressProfile::BrokeredStrict,
-            model: base.model.clone(),
+            model: Some(base.model.clone()),
             policy_generation: base.policy_generation,
             memory_auth_version: base.memory_auth_version,
             baseline_digest: base.baseline_digest.clone(),
@@ -2118,6 +2153,32 @@ mod tests {
             live_memory_authorized: true,
             accesses_buddy_private: false,
         };
+        // Missing authoritative model or provider_account_id MUST force fresh session!
+        let missing_model = AuthoritativeResumeLaunchState { model: None, ..auth_launch.clone() };
+        assert!(matches!(
+            SessionResumeGate::check_resume_authoritative(
+                "sess-1",
+                Some(&registry),
+                Some(&missing_model),
+                EgressProfile::BrokeredStrict,
+                None,
+                false,
+            ),
+            ResumeDecision::FreshSessionRequired(_)
+        ));
+        let missing_provider =
+            AuthoritativeResumeLaunchState { provider_account_id: None, ..auth_launch.clone() };
+        assert!(matches!(
+            SessionResumeGate::check_resume_authoritative(
+                "sess-1",
+                Some(&registry),
+                Some(&missing_provider),
+                EgressProfile::BrokeredStrict,
+                Some("gpt-5.4"),
+                false,
+            ),
+            ResumeDecision::FreshSessionRequired(_)
+        ));
         assert_eq!(
             SessionResumeGate::check_resume_authoritative(
                 "sess-1",

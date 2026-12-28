@@ -3,7 +3,7 @@
 use crate::{
     adapter::{
         AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind, NormalizedUsageSummary,
-        PersistedSessionRegistry,
+        PersistedSessionRecord, PersistedSessionRegistry,
     },
     binding::{self, Binding},
     buddy::{self, Buddy, Persona, WORKER_PERSONA},
@@ -129,6 +129,8 @@ pub struct M1Engine {
     pub(crate) session_registry: PersistedSessionRegistry,
     /// Latest normalized & accumulated ACP usage summary per `(graph_id, node_id)`.
     pub(crate) last_usage: Mutex<HashMap<(String, String), NormalizedUsageSummary>>,
+    /// Latest honest ADR-002 §2.4 stop-line exit proof per `(graph_id, node_id)`.
+    pub(crate) last_exit_proof: Mutex<HashMap<(String, String), crate::process::ProcessExitProof>>,
     /// Graphs being accepted or coordinated.
     pub(crate) coordinators: Mutex<HashMap<String, Coordinator>>,
     pub(crate) controls: Mutex<HashMap<String, Arc<AttemptControl>>>,
@@ -214,12 +216,21 @@ impl M1Engine {
             workspace.as_ref(),
             config.rebind,
         )?;
+        let session_registry = PersistedSessionRegistry::new();
+        for (sid, rec) in store::load_all_resume_sessions(&conn)? {
+            if rec.ephemeral_home_path.is_dir() {
+                session_registry.insert(sid, rec);
+            } else {
+                let _ = store::delete_resume_session(&conn, &sid);
+            }
+        }
         let engine = Self {
             work: WorkRoot::open(&store_dir)?,
             adapters: AdapterSet::new(config.codex.clone(), settings),
             limits: config.limits,
-            session_registry: PersistedSessionRegistry::new(),
+            session_registry,
             last_usage: Mutex::default(),
+            last_exit_proof: Mutex::default(),
             config,
             workspace,
             binding: Mutex::new(binding),
@@ -263,10 +274,51 @@ impl M1Engine {
         &self.session_registry
     }
 
+    /// Durably persists a trusted prior session resume record into SQLite (`m1_resume_sessions`)
+    /// and the in-memory registry ONLY if `record.ephemeral_home_path` currently exists on disk.
+    pub fn persist_resumable_session(&self, session_id: &str, record: PersistedSessionRecord) -> Result<()> {
+        if session_id.trim().is_empty() || record.boundary_key.session_id != session_id {
+            return fail(
+                ErrorCode::InvalidArgument,
+                "session_id must be non-empty and match boundary_key.session_id",
+            );
+        }
+        if !record.ephemeral_home_path.is_dir() {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "cannot persist resumable session whose $HOME directory does not exist on disk",
+            );
+        }
+        store::put_resume_session(&self.db(), session_id, &record)?;
+        self.session_registry.insert(session_id.to_owned(), record);
+        Ok(())
+    }
+
+    /// Removes a prior session record from BOTH durable SQLite storage and the in-memory registry.
+    pub fn delete_resumable_session(&self, session_id: &str) -> Result<()> {
+        store::delete_resume_session(&self.db(), session_id)?;
+        self.session_registry.remove(session_id);
+        Ok(())
+    }
+
     /// Returns the most recent normalized & accumulated ACP usage summary recorded for
     /// `(graph_id, node_id)`, carrying [`crate::adapter::BudgetCertainty`] to callers.
     pub fn last_node_usage(&self, graph_id: &str, node_id: &str) -> Option<NormalizedUsageSummary> {
         self.last_usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(graph_id.to_owned(), node_id.to_owned()))
+            .cloned()
+    }
+
+    /// Returns the most recent honest ADR-002 §2.4 stop-line exit proof recorded for
+    /// `(graph_id, node_id)`.
+    pub fn last_node_exit_proof(
+        &self,
+        graph_id: &str,
+        node_id: &str,
+    ) -> Option<crate::process::ProcessExitProof> {
+        self.last_exit_proof
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(graph_id.to_owned(), node_id.to_owned()))
@@ -612,7 +664,7 @@ impl M1Engine {
         self.stored("m1_persona")
     }
 
-    fn persona(&self, id: &str) -> Result<Persona> {
+    pub(crate) fn persona(&self, id: &str) -> Result<Persona> {
         self.list_personas()?
             .into_iter()
             .find(|p| p.id == id)
@@ -1224,7 +1276,10 @@ fn open_database(path: &Path) -> Result<Connection> {
         ]
         .concat(),
         3 => [&revisions, store::ARTIFACT_SCHEMA, store::MIGRATE_BLOBS, store::REVOKE_APPROVALS].concat(),
-        SCHEMA_VERSION => return Ok(conn),
+        SCHEMA_VERSION => {
+            store::ensure_resume_sessions_table(&conn)?;
+            return Ok(conn);
+        }
         other => {
             return fail(
                 ErrorCode::SchemaUnsupported,
@@ -1235,6 +1290,7 @@ fn open_database(path: &Path) -> Result<Connection> {
     conn.execute_batch(&format!(
         "BEGIN IMMEDIATE; {change} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
+    store::ensure_resume_sessions_table(&conn)?;
     Ok(conn)
 }
 

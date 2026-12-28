@@ -117,12 +117,13 @@ fn acp_spec(resume: Option<&str>) -> EngineSpec {
     EngineSpec::AcpStdio { prompt: "PROMPT-TEXT-42".into(), resume_session: resume.map(str::to_owned) }
 }
 
-/// Registers a trusted persisted prior session record in `e.session_registry()` matching the
-/// fixture's authoritative identity and pointing at a real on-disk `home_dir`.
+/// Durably persists a trusted prior session record in SQLite + `e.session_registry()` matching
+/// the fixture's authoritative identity (with real model & provider) and pointing at a real
+/// on-disk `home_dir`.
 fn register_live_session(f: &Fixture, e: &M1Engine, session_id: &str, home_dir: &Path) {
     let device_id = e.device_id().to_owned();
     let base_commit = f.git(&["rev-parse", "HEAD"]);
-    e.session_registry().insert(
+    e.persist_resumable_session(
         session_id,
         PersistedSessionRecord {
             boundary_key: ResumeBoundaryKey {
@@ -132,16 +133,17 @@ fn register_live_session(f: &Fixture, e: &M1Engine, session_id: &str, home_dir: 
                 session_id: session_id.into(),
                 device_id,
                 engine_identity: "acp".into(),
-                provider_account_id: f.config().account_id,
+                provider_account_id: "prov-openai-1".into(),
                 egress_profile: EgressProfile::BrokeredStrict,
-                model: "acp-default".into(),
+                model: "gpt-5.4".into(),
                 policy_generation: 1,
                 memory_auth_version: e.memory_revision().unwrap(),
                 baseline_digest: base_commit,
             },
             ephemeral_home_path: home_dir.to_path_buf(),
         },
-    );
+    )
+    .unwrap();
 }
 
 fn create(f: &Fixture, e: &M1Engine, engine: EngineSpec, verify: Option<&str>) {
@@ -265,10 +267,40 @@ done()";
 #[test]
 fn a_session_is_resumed_or_refused_but_never_replaced() {
     let f = fixture(&[("a.txt", "a\n")]);
-    let e = with_acp(&f, agent(&f, ALL, "say('continued ' + SESSION)\ndone()"));
+    let mut acp_cfg = agent(&f, ALL, "say('continued ' + SESSION)\ndone()");
+    acp_cfg.resolved_model = Some("gpt-5.4".into());
+    acp_cfg.provider_account_id = Some("prov-openai-1".into());
+    let e = with_acp(&f, acp_cfg.clone());
+    // Refuses persisting a session whose `$HOME` does not exist on disk!
+    assert_eq!(
+        code(e.persist_resumable_session(
+            "sess-missing",
+            PersistedSessionRecord {
+                boundary_key: ResumeBoundaryKey {
+                    account_id: f.config().account_id,
+                    workspace_id: f.config().workspace_id,
+                    buddy_id: "buddy-lead".into(),
+                    session_id: "sess-missing".into(),
+                    device_id: e.device_id().to_owned(),
+                    engine_identity: "acp".into(),
+                    provider_account_id: "prov-openai-1".into(),
+                    egress_profile: EgressProfile::BrokeredStrict,
+                    model: "gpt-5.4".into(),
+                    policy_generation: 1,
+                    memory_auth_version: e.memory_revision().unwrap(),
+                    baseline_digest: f.git(&["rev-parse", "HEAD"]),
+                },
+                ephemeral_home_path: f.dir.join("does-not-exist"),
+            },
+        )),
+        ErrorCode::PolicyDenied
+    );
     let persistent_home = f.dir.join("persisted-home-1");
     fs::create_dir_all(&persistent_home).unwrap();
     register_live_session(&f, &e, "sess-old", &persistent_home);
+    // Durable persistence check: close and reopen M1Engine -> session record reloads from SQLite!
+    close(e);
+    let e = with_acp(&f, acp_cfg.clone());
     let (g, log, _) = run(&f, &e, acp_spec(Some("sess-old")), None);
     assert_eq!(
         (g.nodes[0].status, g.nodes[0].summary.as_str()),
@@ -276,8 +308,8 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
     );
     assert_eq!(received(&log), ["initialize", "session/resume", "session/prompt"]);
 
-    // Because `remove_private` deleted the attempt's ephemeral `$HOME`, re-running with the same
-    // session ID now sees the deleted `$HOME` on disk and MUST force `session/new`!
+    // Deleting the preserved `$HOME` on disk MUST force `session/new` LIVE!
+    fs::remove_dir_all(&persistent_home).unwrap();
     let mut n2 = node("w", &[], &[("a.txt", "")]);
     n2.engine = acp_spec(Some("sess-old"));
     e.create_graph(plan(&f, "g-after-cleanup", vec![n2])).unwrap();
@@ -288,6 +320,24 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
         (NodeStatus::Completed, "continued sess-1")
     );
     assert_eq!(received(&log2), ["initialize", "session/new", "session/prompt"]);
+    close(e);
+
+    // Without real resolved_model / provider_account_id (NO placeholders!), resume MUST force session/new!
+    let e_no_meta = with_acp(&f, agent(&f, ALL, "say('continued ' + SESSION)\ndone()"));
+    let home_dir2 = f.dir.join("persisted-home-no-meta");
+    fs::create_dir_all(&home_dir2).unwrap();
+    register_live_session(&f, &e_no_meta, "sess-old", &home_dir2);
+    let mut n3 = node("w", &[], &[("a.txt", "")]);
+    n3.engine = acp_spec(Some("sess-old"));
+    e_no_meta.create_graph(plan(&f, "g-no-meta", vec![n3])).unwrap();
+    let g3 = e_no_meta.run_graph("g-no-meta").unwrap();
+    let log3 = e_no_meta.node_log("g-no-meta", "w").unwrap();
+    assert_eq!(
+        (g3.nodes[0].status, g3.nodes[0].summary.as_str()),
+        (NodeStatus::Completed, "continued sess-1")
+    );
+    assert_eq!(received(&log3), ["initialize", "session/new", "session/prompt"]);
+    close(e_no_meta);
 
     // Both the explicit and the standard way of not offering it.
     for init in [
@@ -295,7 +345,10 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
         "{'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}".into(),
     ] {
         let f = fixture(&[("a.txt", "a\n")]);
-        let e = with_acp(&f, agent_with(&f, &init, "write('a.txt', 'x')\ndone()"));
+        let mut cfg = agent_with(&f, &init, "write('a.txt', 'x')\ndone()");
+        cfg.resolved_model = Some("gpt-5.4".into());
+        cfg.provider_account_id = Some("prov-openai-1".into());
+        let e = with_acp(&f, cfg);
         let home_dir = f.dir.join("persisted-home-noref");
         fs::create_dir_all(&home_dir).unwrap();
         register_live_session(&f, &e, "sess-old", &home_dir);
@@ -311,6 +364,8 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
     // An agent that resumes something else is not believed.
     let f = fixture(&[("a.txt", "a\n")]);
     let mut acp = agent(&f, ALL, "done()");
+    acp.resolved_model = Some("gpt-5.4".into());
+    acp.provider_account_id = Some("prov-openai-1".into());
     let text = fs::read_to_string(acp.binary.as_ref().unwrap()).unwrap();
     let other = f.dir.join("other.py");
     script(&other, &text.replace("reply(m, {})", "reply(m, {'sessionId': 'sess-new'})"));
@@ -1213,9 +1268,9 @@ fn cross_mode_resume_guard_forces_session_new_instead_of_resume() {
         buddy_id: prior.buddy_id.clone(),
         device_id: prior.device_id.clone(),
         engine_identity: prior.engine_identity.clone(),
-        provider_account_id: prior.provider_account_id.clone(),
+        provider_account_id: Some(prior.provider_account_id.clone()),
         egress_profile: EgressProfile::ScopedEgressSubscription,
-        model: prior.model.clone(),
+        model: Some(prior.model.clone()),
         policy_generation: prior.policy_generation,
         memory_auth_version: prior.memory_auth_version,
         baseline_digest: prior.baseline_digest.clone(),
@@ -1333,7 +1388,66 @@ fn session_cancel_grace_never_overruns_stop_deadline_and_pin_blocks_tampered_ada
         resolved_cli_binary: Some(cli_bin.clone()),
         resolved_sdk_artifact: Some(sdk_file.clone()),
     };
-    wovra_m1::verify_pinned_adapter_artifact(&bin, &valid_pinned, &host_platform).unwrap();
+    let verified = wovra_m1::verify_pinned_adapter_artifact(&bin, &valid_pinned, &host_platform).unwrap();
+    assert_eq!(verified.cli_binary.0, fs::canonicalize(&cli_bin).unwrap());
+    assert_eq!(verified.sdk_artifact.0, fs::canonicalize(&sdk_file).unwrap());
+
+    // P1 #8: Launching with a valid full-chain pin MUST bind verified canonical CLI/SDK paths &
+    // versions directly into the spawned adapter's environment!
+    let check_pin_body = format!(
+        "\
+assert os.environ['WOVRA_PINNED_ADAPTER_NAME'] == 'test-acp'
+assert os.environ['WOVRA_PINNED_ADAPTER_VERSION'] == '0.4.0'
+assert os.environ['WOVRA_PINNED_CLI_BIN'] == '{cli}'
+assert os.environ['WOVRA_PINNED_CLI_VERSION'] == '1.0.0'
+assert os.environ['WOVRA_PINNED_SDK_PATH'] == '{sdk}'
+assert os.environ['WOVRA_PINNED_SDK_VERSION'] == '0.4.0'
+say('pinned-bound-ok')
+done()",
+        cli = fs::canonicalize(&cli_bin).unwrap().display(),
+        sdk = fs::canonicalize(&sdk_file).unwrap().display()
+    );
+    let mut bound_cfg = agent(&f, ALL, &check_pin_body);
+    let bound_bin = bound_cfg.binary.clone().unwrap();
+    let mut bound_pin = wovra_m1::AdapterArtifactPin {
+        binary_sha256: hex_sha(&bound_bin),
+        ed25519_signature_hex: String::new(),
+        ..valid_pin.clone()
+    };
+    let sig_b = key_pair.sign(&bound_pin.canonical_signing_bytes());
+    bound_pin.ed25519_signature_hex = sig_b.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    bound_cfg.require_verified_pins = true;
+    bound_cfg.artifact_pin = Some(PinnedAdapterArtifact {
+        pin: bound_pin,
+        trusted_ed25519_pubkey: trusted_pub,
+        resolved_cli_binary: Some(cli_bin.clone()),
+        resolved_sdk_artifact: Some(sdk_file.clone()),
+    });
+    let (bound_res, _, bound_log) = turn(
+        &AcpAdapter::new(bound_cfg),
+        &f,
+        &AgentTurnRequest { prompt: "p".into(), ..Default::default() },
+        |_, _| {},
+    );
+    assert_eq!(bound_res.unwrap().summary, "pinned-bound-ok", "{bound_log}");
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+
+    // Re-create the hanging agent script for tamper + stop_deadline checks.
+    let acp_cfg = agent(&f, ALL, body);
+    let bin = acp_cfg.binary.clone().unwrap();
+    let mut valid_pin2 = wovra_m1::AdapterArtifactPin {
+        binary_sha256: hex_sha(&bin),
+        ed25519_signature_hex: String::new(),
+        ..valid_pin
+    };
+    let sig2 = key_pair.sign(&valid_pin2.canonical_signing_bytes());
+    valid_pin2.ed25519_signature_hex = sig2.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let valid_pinned = PinnedAdapterArtifact {
+        pin: valid_pin2,
+        trusted_ed25519_pubkey: trusted_pub,
+        resolved_cli_binary: Some(cli_bin.clone()),
+        resolved_sdk_artifact: Some(sdk_file.clone()),
+    };
 
     // Tampered resolved CLI binary MUST refuse launch before spawn!
     fs::write(&cli_bin, b"tampered-cli").unwrap();
@@ -1465,14 +1579,69 @@ done()";
         ErrorCode::PolicyDenied
     );
 
-    // Also verify scheduler accounting receives and exposes the accumulated usage summary!
-    let e = with_acp(&f, cfg);
+    // Also verify scheduler accounting receives and exposes the accumulated usage summary
+    // AND enforces BudgetCertainty::VerifiedExact during actual budget settlement (P1 #9)!
+    let e = with_acp(&f, cfg.clone());
     let (g, log, _) = run(&f, &e, acp_spec(None), None);
     assert_eq!(g.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(spent(&g), (10, 0, 0), "VerifiedExact under BrokeredStrict settles as Consumed");
     let sched_usage = e.last_node_usage("g", "w").expect("scheduler must record node usage summary");
     assert_eq!((sched_usage.total_input_tokens, sched_usage.total_output_tokens), (Some(23), Some(6)));
     assert_eq!(sched_usage.certainty, wovra_m1::BudgetCertainty::VerifiedExact);
     assert!(log.contains("[usage scope=claude:turn:sess-1"), "{log}");
+    close(e);
+
+    // P1 #9: Missing usage on a succeeded turn MUST settle budget as `unknown` (locked), NOT `consumed`!
+    let e_missing = with_acp(&f, agent_with(&f, init, "done()"));
+    let mut n_m = node("w", &[], &[("a.txt", "")]);
+    n_m.engine = acp_spec(None);
+    e_missing.create_graph(plan(&f, "g-missing-usage", vec![n_m])).unwrap();
+    let g_missing = e_missing.run_graph("g-missing-usage").unwrap();
+    assert_eq!(g_missing.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(
+        spent(&g_missing),
+        (0, 0, 10),
+        "MissingUnknown usage MUST lock budget as unknown rather than blindly settling as consumed"
+    );
+    assert_eq!(
+        e_missing.last_node_usage("g-missing-usage", "w").unwrap().certainty,
+        wovra_m1::BudgetCertainty::MissingUnknown
+    );
+    close(e_missing);
+
+    // P1 #9: Error path (`max_tokens`) MUST STILL preserve per-attempt usage & settle by certainty!
+    let body_err_missing = "done('max_tokens')";
+    let e_err = with_acp(&f, agent_with(&f, init, body_err_missing));
+    let mut n_err = node("w", &[], &[("a.txt", "")]);
+    n_err.engine = acp_spec(None);
+    e_err.create_graph(plan(&f, "g-err-usage", vec![n_err])).unwrap();
+    let g_err = e_err.run_graph("g-err-usage").unwrap();
+    assert_eq!(g_err.nodes[0].status, NodeStatus::Failed);
+    assert_eq!(
+        spent(&g_err),
+        (0, 0, 10),
+        "error turn with MissingUnknown usage MUST settle budget as unknown"
+    );
+    let err_usage = e_err.last_node_usage("g-err-usage", "w").expect("error path must preserve usage");
+    assert_eq!(err_usage.certainty, wovra_m1::BudgetCertainty::MissingUnknown);
+    close(e_err);
+
+    let body_err_exact = "\
+send(method='_lody/session/usage', params={'usage': {'inputTokens': 7, 'outputTokens': 2}})
+done('max_tokens')";
+    let mut cfg_err_exact = agent_with(&f, init, body_err_exact);
+    cfg_err_exact.default_usage_source = cfg.default_usage_source.clone();
+    let e_err_exact = with_acp(&f, cfg_err_exact);
+    let mut n_ee = node("w", &[], &[("a.txt", "")]);
+    n_ee.engine = acp_spec(None);
+    e_err_exact.create_graph(plan(&f, "g-err-exact", vec![n_ee])).unwrap();
+    let g_ee = e_err_exact.run_graph("g-err-exact").unwrap();
+    assert_eq!(g_ee.nodes[0].status, NodeStatus::Failed);
+    assert_eq!(spent(&g_ee), (10, 0, 0), "error turn with VerifiedExact usage settles as consumed");
+    let ee_usage =
+        e_err_exact.last_node_usage("g-err-exact", "w").expect("error path must preserve exact usage");
+    assert_eq!((ee_usage.total_input_tokens, ee_usage.total_output_tokens), (Some(7), Some(2)));
+    close(e_err_exact);
 
     // 2. Unspecified provider source NEVER guesses Claude/Codex -> GenericAcp + ApproximateNoHardBudget!
     fs::remove_dir_all(f.dir.join("turn")).unwrap();
@@ -1751,12 +1920,31 @@ assert b'200 OK' in resp1 and b'msg_1' in resp1, resp1
 # P0 #3: Real retry with the EXACT SAME stable X-Wovra-Request-Id MUST be deduplicated by broker!
 resp2 = send_once()
 assert b'200 OK' not in resp2, f'expected duplicate request-id rejection, got {{resp2}}'
-# P0 #3: Spawn a real nested child tool INSIDE the running turn via WOVRA_SANITIZED_TOOL_WRAPPER
-# and assert ZERO proxy tokens or API keys leak into the nested child environment!
-wrapper = os.environ['WOVRA_SANITIZED_TOOL_WRAPPER']
-child_env = subprocess.check_output([wrapper, '/usr/bin/env'], text=True)
-for forbidden in ['WOVRA_ATTEMPT_TOKEN', 'WOVRA_PROXY_URL', 'WOVRA_PROXY_SOCKET', 'WOVRA_SANITIZED_TOOL_WRAPPER', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY']:
-    assert forbidden not in child_env, f'{{forbidden}} leaked into nested child env: {{child_env}}'
+# P0 #3: Spawn a real nested child tool via the adapter's ORDINARY ACP `terminal/create` entry
+# (enforced by host `SanitizedToolEnv`) — NOT a mock wrapper env var!
+# First verify forbidden proxy/API env var injection via `terminal/create` is REJECTED!
+send(id='t-bad', method='terminal/create', params={{
+    'sessionId': SESSION,
+    'command': '/usr/bin/env',
+    'args': [],
+    'env': [{{'name': 'WOVRA_ATTEMPT_TOKEN', 'value': 'sneaky'}}]
+}})
+bad_resp = read()
+assert bad_resp.get('id') == 't-bad' and 'error' in bad_resp and bad_resp['error']['code'] == -32600, bad_resp
+
+# Now run ordinary `terminal/create` -> `terminal/output` -> `terminal/release` for `/usr/bin/env`!
+send(id='t-1', method='terminal/create', params={{'sessionId': SESSION, 'command': '/usr/bin/env', 'args': []}})
+t_created = read()
+assert t_created.get('id') == 't-1' and 'result' in t_created, t_created
+tid = t_created['result']['terminalId']
+send(id='t-2', method='terminal/output', params={{'sessionId': SESSION, 'terminalId': tid}})
+t_out = read()
+assert t_out.get('id') == 't-2' and 'result' in t_out, t_out
+child_env = t_out['result']['output']
+send(id='t-3', method='terminal/release', params={{'sessionId': SESSION, 'terminalId': tid}})
+_ = read()
+for forbidden in ['WOVRA_ATTEMPT_TOKEN', 'WOVRA_PROXY_URL', 'WOVRA_PROXY_SOCKET', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY']:
+    assert forbidden not in child_env, f'{{forbidden}} leaked into ACP terminal child env: {{child_env}}'
 assert tok not in child_env and '{VAULT_SECRET}' not in child_env
 say('broker-e2e-ok')
 done()"
@@ -1779,7 +1967,14 @@ done()"
         },
         |_, _| {},
     );
-    assert_eq!(res.unwrap().summary, "broker-e2e-ok", "{log}");
+    let turn_res = res.unwrap();
+    assert_eq!(turn_res.summary, "broker-e2e-ok", "{log}");
+    // P0 #5: On macOS (no PID namespace / cgroup v2), exit_proof MUST honestly report Indeterminate!
+    assert!(
+        matches!(turn_res.exit_proof, wovra_m1::ProcessExitProof::Indeterminate { .. }),
+        "must never fabricate Stopped without PID namespace / cgroup v2: {:?}",
+        turn_res.exit_proof
+    );
     assert!(!log.contains(VAULT_SECRET), "vault secret must never appear in adapter logs");
 
     // Verify upstream received EXACTLY 1 request (retry with same X-Wovra-Request-Id was deduplicated!)
@@ -1924,4 +2119,103 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output
     assert!(res.is_ok(), "{res:?} {log}");
     assert!(!log.contains(VAULT_SECRET));
     handle.shutdown();
+}
+
+#[test]
+fn subscription_grant_revoked_before_start_gate_release_aborts_before_exec() {
+    use std::sync::{
+        RwLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    use wovra_m1::VerifiedSubscriptionGrant;
+    use wovra_proxy::{
+        BrokerEndpoint, MonotonicClock, PresenceLease, StrippedAccessToken, SubscriptionAuthGate,
+        TaskOperatorConfirmation, WorkspaceSensitivity,
+    };
+
+    struct FixedClock(AtomicU64);
+    impl MonotonicClock for FixedClock {
+        fn now_mono_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let f = fixture(&[("a.txt", "a\n")]);
+    let dir = f.dir.join("turn-gate");
+    let (work, private) = (dir.join("work"), dir.join("private"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&private).unwrap();
+    let marker = work.join("child-executed.txt");
+
+    // Child script handles `--version`/`--help` probe cleanly, and writes `marker` on its VERY
+    // FIRST line of actual turn execution if it ever gets past the start gate!
+    let claude_bin = f.dir.join("fake-claude-gate.sh");
+    script(
+        &claude_bin,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo '1.0.0'; exit 0;; --help) exit 0;; esac\necho executed > '{}'\necho '{DONE}'\n",
+            marker.display()
+        ),
+    );
+
+    let stripped = StrippedAccessToken::from_claude_credentials_json(
+        r#"{"claudeAiOauth":{"accessToken":"sub-gate-tok-1","refreshToken":"never","expiresAt":9999999999999}}"#,
+        1_000,
+    )
+    .unwrap();
+    let attempt =
+        AttemptIdentity { task_id: "task-gate-1".into(), attempt_id: "att-gate-1".into(), fence: 1 };
+    let clock = Arc::new(FixedClock(AtomicU64::new(1_000)));
+    let mut gate = SubscriptionAuthGate::new("ws-std", "task-gate-1", WorkspaceSensitivity::Standard);
+    gate.workspace_subscription_enabled = true;
+    gate.confirmation = Some(TaskOperatorConfirmation::create("ws-std", "task-gate-1", "alice", 100));
+    gate.presence_lease = Some(PresenceLease {
+        lease_id: "lease-gate-1".into(),
+        expires_at_mono_ms: 5_000,
+        screen_locked: false,
+        online: true,
+    });
+    let gate_arc = Arc::new(RwLock::new(gate));
+    let auth_priv = Arc::new(AtomicBool::new(false));
+    let grant =
+        VerifiedSubscriptionGrant::mint(Arc::clone(&gate_arc), clock, &attempt, &stripped, 1_000, auth_priv)
+            .unwrap();
+
+    let egress = EgressLaunchConfig::ScopedEgressSubscription {
+        connect_proxy_endpoint: BrokerEndpoint::Loopback("127.0.0.1:43219".parse().unwrap()),
+        stripped_access_token: stripped,
+        grant,
+        cutoff_hook: Some(ProxyCutoffHook::new(|| Ok(()))),
+    };
+    let adapter =
+        ClaudeAdapter::with_egress(ClaudeConfig { binary: Some(claude_bin), ..Default::default() }, egress);
+    let request = AgentTurnRequest { prompt: "p".into(), attempt: Some(attempt), ..Default::default() };
+    let (cancel, started) = (AtomicBool::new(false), Cell::new(false));
+    let (mut log, mut secrets) = (String::new(), vec![]);
+    let gate_on_spawn = Arc::clone(&gate_arc);
+    let res = adapter.run_turn(
+        &request,
+        &mut RunContext {
+            work: &work,
+            private: &private,
+            allowed_write: &["a.txt".into()],
+            timeout: Duration::from_secs(10),
+            cancel: &cancel,
+            // Simulate screen-lock arriving AFTER prepare_egress_env & PID registration,
+            // right BEFORE supervisor releases the start gate!
+            on_spawn: &mut |_pid| {
+                gate_on_spawn.write().unwrap().presence_lease.as_mut().unwrap().screen_locked = true;
+                Ok(())
+            },
+            started: &started,
+            on_event: &mut |_| {},
+            log: &mut log,
+            secrets: &mut secrets,
+        },
+    );
+    assert_eq!(code(res), ErrorCode::PolicyDenied);
+    assert!(!started.get(), "turn must NOT be marked started when pre_release_check fails");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!marker.exists(), "child binary MUST NEVER execute past the start gate after lock/revocation");
+    wovra_m1::codex::remove_private(&private).unwrap();
 }

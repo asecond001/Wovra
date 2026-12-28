@@ -44,8 +44,8 @@ pub use acp::{
     AcpAdapter, AcpConfig, AdapterArtifactPin, BinaryArtifactSpec, JSON_RPC_INVALID_REQUEST,
     LODY_CAPABILITY_STEERING, LODY_SPEC_REF, LODY_STEER_METHOD, LodyCapabilities, MAX_CANCEL_GRACE,
     NegotiatedCapabilities, PinnedAdapterArtifact, SteerOutcome, SteerRequest, SteerTracker, TurnParkAction,
-    TurnParkPolicy, bounded_cancel_grace, current_artifact_platform, negotiate_with_lody,
-    verify_adapter_artifact_pin, verify_pinned_adapter_artifact,
+    TurnParkPolicy, VerifiedPinnedArtifacts, bounded_cancel_grace, current_artifact_platform,
+    negotiate_with_lody, verify_adapter_artifact_pin, verify_pinned_adapter_artifact,
 };
 pub use adapter::{
     AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent,

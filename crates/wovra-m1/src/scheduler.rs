@@ -7,8 +7,8 @@
 
 use crate::{
     adapter::{
-        AgentEngineKind, AttemptIdentity, AuthoritativeResumeLaunchState, CutoffGuard,
-        NormalizedUsageSummary, PersistedSessionRecord, TurnControl,
+        AgentEngineKind, AttemptIdentity, AuthoritativeResumeLaunchState, CutoffGuard, EgressLaunchConfig,
+        EgressProfile, NormalizedUsageSummary, TurnControl, can_access_private_memory,
     },
     binding,
     codex::{self, RunContext, StreamEvent},
@@ -71,6 +71,11 @@ pub(crate) struct AttemptControl {
 impl AttemptControl {
     fn set_cutoff_guard(&self, guard: CutoffGuard) {
         *self.cutoff_guard.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+    }
+
+    fn set_default_deadline(&self, deadline: Instant) {
+        let mut dl = self.stop_deadline.lock().unwrap_or_else(PoisonError::into_inner);
+        *dl = Some(dl.map_or(deadline, |prev| prev.min(deadline)));
     }
 
     fn stop_deadline(&self) -> Option<Instant> {
@@ -171,6 +176,8 @@ struct AttemptReport {
     log: String,
     secrets: Vec<String>,
     usage: Option<NormalizedUsageSummary>,
+    egress_profile: Option<EgressProfile>,
+    exit_proof: Option<process::ProcessExitProof>,
 }
 
 /// Beginning of a diff with the size and completeness of the whole.
@@ -440,18 +447,19 @@ impl M1Engine {
         on_event: &(dyn Fn(&str, &StreamEvent) + Sync),
     ) -> Result<()> {
         let mut report = AttemptReport::default();
+        // Record the engine's authoritative deadline up front so `stop_deadline` is ALWAYS
+        // preserved across execute, cancel, discard, and teardown (NEVER synthesized as a fresh 5s!).
+        claim.control.set_default_deadline(Instant::now() + self.limits.engine_timeout);
         let mut outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.execute(graph_id, &claim, &mut report, on_event)
         }))
         .unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread panicked"));
         let stop_deadline = claim.control.stop_deadline().unwrap_or_else(|| Instant::now() + STOP_DEADLINE);
-        let pipes_clean = !matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
         if let Err(e) = self.confirm_attempt_ended(
             &claim.attempt_id,
             !report.engine_exit_confirmed
                 && claim.node.engine.kind() != AgentEngineKind::Scripted
                 && report.engine_started.get(),
-            pipes_clean,
             stop_deadline,
             || {
                 if let Some(guard) =
@@ -491,67 +499,37 @@ impl M1Engine {
     /// that is certain.
     pub(crate) fn confirm_ended(&self, owner: &str) -> Result<()> {
         let recorded = store::processes(&self.db(), owner)?;
-        let coverage = if recorded.is_empty() {
-            process::DescendantCoverage::NeverSpawned
-        } else {
-            process::DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true }
-        };
-        self.confirm_ended_with_proof(owner, &recorded, coverage, Instant::now() + STOP_DEADLINE, || Ok(()))
+        process::stop_owned_before_deadline(owner, &recorded, Instant::now() + STOP_DEADLINE)?;
+        store::clear_processes(&self.db(), owner)
     }
 
-    /// Confirms an attempt's processes ended using the preserved `stop_deadline` and honest
-    /// [`process::DescendantCoverage`] (NEVER fabricating `Stopped` for a spawned engine with
-    /// empty recorded PIDs or unproven coverage!).
+    /// Confirms an attempt's host proxy streams are closed and local recorded processes ended
+    /// strictly within the preserved `stop_deadline`.
     fn confirm_attempt_ended<F>(
         &self,
         owner: &str,
         spawned_real_engine: bool,
-        pipes_cleanly_drained: bool,
         stop_deadline: Instant,
         close_proxy_streams: F,
     ) -> Result<()>
     where
         F: FnOnce() -> std::result::Result<(), String>,
     {
-        let recorded = store::processes(&self.db(), owner)?;
-        let coverage = if !recorded.is_empty() {
-            process::DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained }
-        } else if !spawned_real_engine {
-            process::DescendantCoverage::NeverSpawned
-        } else {
-            // A real engine started without any recorded PID: coverage is UNPROVEN -> Indeterminate!
-            process::DescendantCoverage::Unproven
-        };
-        self.confirm_ended_with_proof(owner, &recorded, coverage, stop_deadline, close_proxy_streams)
-    }
-
-    /// Invokes `close_proxy_streams` first, then confirms full descendant tree exit within the
-    /// preserved `stop_deadline` via [`process::terminate_and_prove_exit`].
-    fn confirm_ended_with_proof<F>(
-        &self,
-        owner: &str,
-        recorded: &[process::RecordedProcess],
-        coverage: process::DescendantCoverage,
-        stop_deadline: Instant,
-        close_proxy_streams: F,
-    ) -> Result<()>
-    where
-        F: FnOnce() -> std::result::Result<(), String>,
-    {
-        match process::terminate_and_prove_exit(
-            owner,
-            recorded,
-            &[],
-            coverage,
-            close_proxy_streams,
-            stop_deadline,
-        ) {
-            process::ProcessExitProof::Stopped => store::clear_processes(&self.db(), owner),
-            process::ProcessExitProof::Indeterminate { reason } => Err(M1Error::new(
+        close_proxy_streams().map_err(|reason| {
+            M1Error::new(
                 ErrorCode::ProcessUnconfirmed,
-                format!("an earlier process may still be running: {reason}"),
-            )),
+                format!("proxy streams could not be proven closed: {reason}"),
+            )
+        })?;
+        let recorded = store::processes(&self.db(), owner)?;
+        if spawned_real_engine && recorded.is_empty() {
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                "real engine started without any recorded PID; process exit is unproven",
+            );
         }
+        process::stop_owned_before_deadline(owner, &recorded, stop_deadline)?;
+        store::clear_processes(&self.db(), owner)
     }
 
     /// Like [`M1Engine::confirm_ended`], but searches even if nothing was recorded.
@@ -561,14 +539,14 @@ impl M1Engine {
 
     fn stop_leftover_with_spawned(&self, owner: &str, maybe_spawned_without_record: bool) -> Result<()> {
         let recorded = store::processes(&self.db(), owner)?;
-        let coverage = if !recorded.is_empty() {
-            process::DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true }
-        } else if maybe_spawned_without_record {
-            process::DescendantCoverage::Unproven
-        } else {
-            process::DescendantCoverage::NeverSpawned
-        };
-        self.confirm_ended_with_proof(owner, &recorded, coverage, Instant::now() + STOP_DEADLINE, || Ok(()))
+        if maybe_spawned_without_record && recorded.is_empty() {
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                "interrupted real engine had no recorded PID; process exit is unproven",
+            );
+        }
+        process::stop_owned_before_deadline(owner, &recorded, Instant::now() + STOP_DEADLINE)?;
+        store::clear_processes(&self.db(), owner)
     }
 
     /// Before the user's decision about an uncertain node counts, its last attempt must have
@@ -636,41 +614,87 @@ impl M1Engine {
         let cutoff_guard =
             resolved_egress.as_ref().map(CutoffGuard::from_egress).unwrap_or_else(CutoffGuard::noop);
         claim.control.set_cutoff_guard(cutoff_guard.clone());
+        report.egress_profile = resolved_egress.as_ref().map(EgressLaunchConfig::profile);
 
-        let requested_model = match &node.engine {
-            codex::EngineSpec::Codex { model, .. } | codex::EngineSpec::ClaudeCode { model, .. } => {
-                model.clone().unwrap_or_else(|| "engine-default".into())
+        // P0 #1: Derive real authoritative resume launch state from live workspace/persona policy
+        // and egress token — NEVER substitute placeholder `"acp-default"`, `"local"`, or constant `true`!
+        let resolved_model: Option<String> = match &node.engine {
+            codex::EngineSpec::Codex { model: Some(m), .. }
+            | codex::EngineSpec::ClaudeCode { model: Some(m), .. } => Some(m.clone()),
+            codex::EngineSpec::AcpStdio { .. } => self.adapters.acp.resolved_model().map(str::to_owned),
+            _ => None,
+        }
+        .or_else(|| match resolved_egress.as_ref() {
+            Some(EgressLaunchConfig::BrokeredStrict { allowed_models, .. }) if allowed_models.len() == 1 => {
+                allowed_models.iter().next().cloned()
             }
-            _ => "acp-default".into(),
+            _ => None,
+        });
+
+        let provider_account_id: Option<String> = match resolved_egress.as_ref() {
+            Some(EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. })
+                if !ephemeral_channel_token.provider_id.trim().is_empty() =>
+            {
+                Some(ephemeral_channel_token.provider_id.clone())
+            }
+            _ => match node.engine.kind() {
+                AgentEngineKind::AcpStdio => self.adapters.acp.provider_account_id().map(str::to_owned),
+                _ => None,
+            },
         };
-        let memory_auth_version = self.memory_revision().unwrap_or(0);
+
+        let persona = self.persona(&node.policy.persona_id).ok();
+        let binding_ok = binding::require(&self.db(), &g).is_ok();
+        let memory_rev = self.memory_revision().ok();
         let resume_launch_state = resolved_egress.as_ref().map(|eg| {
             let policy_generation = match eg {
-                crate::adapter::EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
+                EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
                     ephemeral_channel_token.policy_generation
                 }
                 _ => 1,
             };
+            let live_model_authorized = match (&resolved_model, &persona) {
+                (Some(m), Some(p)) => {
+                    let persona_ok = p.allowed_models.is_empty()
+                        || p.allowed_models.iter().any(|am| am == m)
+                        || node.policy.models.iter().any(|nm| nm == m || nm == node.engine.kind().as_str());
+                    let egress_ok = match eg {
+                        EgressLaunchConfig::BrokeredStrict {
+                            allowed_models,
+                            ephemeral_channel_token,
+                            ..
+                        } => allowed_models.contains(m) && ephemeral_channel_token.allowed_models.contains(m),
+                        _ => true,
+                    };
+                    persona_ok && egress_ok
+                }
+                _ => false,
+            };
+            let accesses_buddy_private = false;
+            let live_memory_authorized = binding_ok
+                && memory_rev.is_some()
+                && persona.is_some()
+                && (!accesses_buddy_private || can_access_private_memory(eg.profile(), true).is_ok());
+
             AuthoritativeResumeLaunchState {
                 account_id: self.engine_config().account_id.clone(),
                 workspace_id: self.engine_config().workspace_id.clone(),
                 buddy_id: g.buddy_id.clone(),
                 device_id: self.device_id().to_owned(),
                 engine_identity: node.engine.kind().as_str().to_owned(),
-                provider_account_id: self.engine_config().account_id.clone(),
+                provider_account_id: provider_account_id.clone(),
                 egress_profile: eg.profile(),
-                model: requested_model,
+                model: resolved_model.clone(),
                 policy_generation,
-                memory_auth_version,
+                memory_auth_version: memory_rev.unwrap_or(0),
                 baseline_digest: baseline.clone(),
-                live_model_authorized: true,
-                live_memory_authorized: true,
-                accesses_buddy_private: false,
+                live_model_authorized,
+                live_memory_authorized,
+                accesses_buddy_private,
             }
         });
-        let engine_deadline = Instant::now() + self.limits.engine_timeout;
-        let effective_deadline =
-            claim.control.stop_deadline().map_or(engine_deadline, |d| d.min(engine_deadline));
+        let engine_deadline =
+            claim.control.stop_deadline().unwrap_or_else(|| Instant::now() + self.limits.engine_timeout);
 
         let ran = self.adapters.run_with_result(
             &node.engine,
@@ -679,7 +703,7 @@ impl M1Engine {
             resolved_egress.clone(),
             resume_launch_state.clone(),
             Some(self.session_registry.clone()),
-            Some(effective_deadline),
+            Some(engine_deadline),
             Some(cutoff_guard.clone()),
             &mut RunContext {
                 work: &work,
@@ -695,36 +719,11 @@ impl M1Engine {
                 secrets: &mut report.secrets,
             },
         );
-        // Whatever the engine did: preserve original stop_deadline, close proxy streams & confirm
-        // full descendant exit, then remove its private directory.
-        let stop_deadline = claim.control.stop_deadline().unwrap_or(engine_deadline);
-        let pipes_clean = !matches!(&ran, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
-        self.confirm_attempt_ended(
-            &claim.attempt_id,
-            node.engine.kind() != AgentEngineKind::Scripted && report.engine_started.get(),
-            pipes_clean,
-            stop_deadline,
-            || cutoff_guard.trigger(),
-        )?;
-        report.engine_exit_confirmed = true;
-        codex::remove_private(&private)?;
-        let turn_result = ran?;
-        report.summary = turn_result.summary;
-        if let Some(session_id) = &turn_result.session_id
-            && let Some(launch) = &resume_launch_state
-        {
-            // Persist the session record pointing at the attempt's ephemeral `$HOME`. Because
-            // `remove_private(&private)` deleted it above, any subsequent resume attempt checks
-            // disk live and forces `session/new` unless a persistent home directory survived.
-            self.session_registry.insert(
-                session_id.clone(),
-                PersistedSessionRecord {
-                    boundary_key: launch.derive_current_key(session_id),
-                    ephemeral_home_path: private.join("home"),
-                },
-            );
-        }
-        if let Some(usage) = turn_result.usage {
+        // P1 #9 & P0 #5: Capture per-attempt usage, BudgetCertainty, and honest ProcessExitProof
+        // on BOTH success AND error paths BEFORE returning any error!
+        let attempt_usage =
+            ran.as_ref().ok().and_then(|r| r.usage.clone()).or_else(|| claim.control.turn.usage_summary());
+        if let Some(usage) = attempt_usage {
             let hard_budget_ok = resolved_egress
                 .as_ref()
                 .is_some_and(|eg| usage.allows_unattended_hard_budget(eg.profile()).is_ok());
@@ -744,6 +743,32 @@ impl M1Engine {
                 .insert((graph_id.to_owned(), node.id.clone()), usage.clone());
             report.usage = Some(usage);
         }
+        let attempt_exit_proof =
+            ran.as_ref().ok().map(|r| r.exit_proof.clone()).or_else(|| claim.control.turn.exit_proof());
+        if let Some(proof) = attempt_exit_proof {
+            report.log.push_str(&format!("[exit_proof={proof:?}]\n"));
+            self.last_exit_proof
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((graph_id.to_owned(), node.id.clone()), proof.clone());
+            report.exit_proof = Some(proof);
+        }
+        // Whatever the engine did: preserve original stop_deadline, close proxy streams & confirm
+        // local process exit, then remove its private directory.
+        let stop_deadline = claim.control.stop_deadline().unwrap_or(engine_deadline);
+        self.confirm_attempt_ended(
+            &claim.attempt_id,
+            node.engine.kind() != AgentEngineKind::Scripted && report.engine_started.get(),
+            stop_deadline,
+            || cutoff_guard.trigger(),
+        )?;
+        report.engine_exit_confirmed = true;
+        codex::remove_private(&private)?;
+        // P0 #1: NEVER persist a resumable session record for an ephemeral attempt whose `$HOME`
+        // was just deleted by `remove_private`! Only explicitly preserved `$HOME` sessions may be
+        // stored in `m1_resume_sessions`.
+        let turn_result = ran?;
+        report.summary = turn_result.summary;
 
         // The file tree is checked before any command from the repository may run.
         let changes = tree.review(&node.allowed_paths, &snapshot.omitted)?;
@@ -828,12 +853,20 @@ impl M1Engine {
             if node.attempt_token != claim.token || node.status != NodeStatus::Running {
                 return store::finish_attempt(tx, &claim.attempt_id, "superseded", "a newer decision exists");
             }
-            store::settle(
-                tx,
-                graph_id,
-                &claim.node.id,
-                if report.engine_started.get() { Settlement::Consume } else { Settlement::Release },
-            )?;
+            // P1 #9: Enforce `BudgetCertainty::VerifiedExact` during actual budget settlement on
+            // BOTH success and error paths — non-exact or missing usage locks budget as `Unknown`!
+            let settlement = if !report.engine_started.get() {
+                Settlement::Release
+            } else if let Some(usage) = &report.usage {
+                let profile = report.egress_profile.unwrap_or(EgressProfile::BrokeredStrict);
+                match usage.allows_unattended_hard_budget(profile) {
+                    Ok(()) => Settlement::Consume,
+                    Err(_) => Settlement::Unknown,
+                }
+            } else {
+                Settlement::Consume
+            };
+            store::settle(tx, graph_id, &claim.node.id, settlement)?;
             node.log_total_bytes = report.log.len() as u64;
             node.changed_files.clone_from(&report.changed_files);
             node.diff_total_bytes = report.diff.total;

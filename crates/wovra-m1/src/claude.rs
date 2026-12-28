@@ -17,8 +17,8 @@ use crate::{
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
     isolation::{self, AgentBox, AgentNetworkMode, minimal_path},
-    process::ProcessExitProof,
-    supervisor::{self, Hooks, Limits},
+    process::{self, DescendantCoverage, ProcessExitProof},
+    supervisor::{self, Hooks, Limits, Termination},
     util::{clip, now_wall_ms},
 };
 use serde_json::Value;
@@ -435,15 +435,26 @@ impl AgentAdapter for ClaudeAdapter {
         let cutoff =
             request.cutoff_guard.clone().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
         let started = Instant::now();
+        let stop_deadline =
+            request.stop_deadline.map_or(started + ctx.timeout, |dl| dl.min(started + ctx.timeout));
         let mut reader = Reader::new(secrets, started);
         let on_event = &mut *ctx.on_event;
         let mut on_stdout = |bytes: &[u8]| reader.push(bytes, on_event);
         let (record, ran) = (&mut *ctx.on_spawn, ctx.started);
-        let mut on_spawn = |pid| {
-            record(pid)?;
+        let mut on_spawn = |pid| record(pid);
+        // P0 #4: Revalidate egress grant IMMEDIATELY BEFORE releasing the process start gate!
+        let mut pre_release = || {
+            effective_egress.validate_for_launch_bound(
+                request.attempt.as_ref(),
+                request.model.as_deref(),
+                request.accesses_buddy_private,
+                now_wall_ms(),
+            )?;
             ran.set(true);
             Ok(())
         };
+        let cutoff_teardown = cutoff.clone();
+        let mut on_cutoff = || cutoff_teardown.trigger();
         let _turn = request.control.begin(Self::capabilities());
         let cancel_flag = ctx.cancel;
         let cutoff_poll = cutoff.clone();
@@ -459,6 +470,8 @@ impl AgentAdapter for ClaudeAdapter {
             stdin: Some(request.prompt.as_bytes().to_vec()),
             cancel: Some(ctx.cancel),
             on_spawn: Some(&mut on_spawn),
+            pre_release_check: Some(&mut pre_release),
+            on_cutoff: Some(&mut on_cutoff),
             on_stdout: Some(&mut on_stdout),
             on_poll: Some(&mut on_poll),
             ..Hooks::default()
@@ -472,16 +485,34 @@ impl AgentAdapter for ClaudeAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        let exit_proof = match cutoff_result {
+        // P0 #5: Honest ADR-002 §2.4 exit proof — NEVER fabricates Stopped without PID namespace / cgroup v2!
+        let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
+        let exit_proof = match effective_cutoff {
             Ok(()) => {
-                ProcessExitProof::from_supervised_termination(out.termination, ProcessExitProof::Stopped)
+                let recorded = out.root_pid.as_slice();
+                let coverage = if recorded.is_empty() {
+                    DescendantCoverage::NeverSpawned
+                } else {
+                    DescendantCoverage::ProcessGroupOnly
+                };
+                let tree_proof =
+                    process::prove_descendant_tree_exit("", recorded, &[], coverage, true, stop_deadline);
+                ProcessExitProof::from_supervised_termination(out.termination, tree_proof)
             }
             Err(reason) => {
-                ProcessExitProof::Indeterminate { reason: format!("proxy stream cutoff unproven: {reason}") }
+                let proof = ProcessExitProof::Indeterminate {
+                    reason: format!("proxy stream cutoff unproven: {reason}"),
+                };
+                request.control.set_exit_proof(proof);
+                return fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("proxy stream cutoff unproven: {reason}"),
+                );
             }
         };
-        if let ProcessExitProof::Indeterminate { reason } = exit_proof {
-            return fail(ErrorCode::ProcessUnconfirmed, reason);
+        request.control.set_exit_proof(exit_proof.clone());
+        if matches!(out.termination, Termination::Undrained | Termination::ReadError) {
+            return fail(ErrorCode::ProcessUnconfirmed, format!("{exit_proof:?}"));
         }
         let out = out.completed("claude")?;
         let silent = out.stdout.is_empty();
@@ -501,7 +532,9 @@ impl AgentAdapter for ClaudeAdapter {
                 format!("claude exited with {:?}: {}", out.exit_code, clip(reason, 600)),
             );
         }
-        reader.verdict()
+        let mut result = reader.verdict()?;
+        result.exit_proof = exit_proof;
+        Ok(result)
     }
 }
 
@@ -627,7 +660,12 @@ fn outcome(event: &Value, subtype: Option<&str>, session_id: Option<String>) -> 
     let text = event.get("result").and_then(Value::as_str).map(str::trim);
     if subtype == Some("success") && event.get("is_error") == Some(&Value::Bool(false)) {
         let summary = clip(text?, 4000).to_owned();
-        return Some(Last::Completed(AgentTurnResult { summary, session_id, usage: None }));
+        return Some(Last::Completed(AgentTurnResult {
+            summary,
+            session_id,
+            usage: None,
+            exit_proof: ProcessExitProof::Indeterminate { reason: "unverified in unit reader".into() },
+        }));
     }
     let text = text.filter(|t| !t.is_empty());
     let errors =

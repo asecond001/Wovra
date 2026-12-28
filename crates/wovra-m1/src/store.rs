@@ -213,6 +213,53 @@ pub(crate) fn resumable_ids(conn: &Connection) -> Result<Vec<String>> {
     )
 }
 
+/// Durable table of trusted prior session resume records (ADR-002 §2.1 #2).
+/// Additive (`IF NOT EXISTS`) so existing v4 databases upgrade cleanly without breaking schema checks.
+pub(crate) const RESUME_SESSIONS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS m1_resume_sessions (
+  session_id TEXT PRIMARY KEY,
+  body TEXT NOT NULL
+) WITHOUT ROWID;
+";
+
+pub(crate) fn ensure_resume_sessions_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(RESUME_SESSIONS_SCHEMA)?;
+    Ok(())
+}
+
+pub(crate) fn put_resume_session(
+    conn: &Connection,
+    session_id: &str,
+    record: &crate::adapter::PersistedSessionRecord,
+) -> Result<()> {
+    let body = serde_json::to_string(record)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO m1_resume_sessions (session_id, body) VALUES (?1, ?2)",
+        params![session_id, body],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_resume_session(conn: &Connection, session_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM m1_resume_sessions WHERE session_id = ?1", [session_id])?;
+    Ok(())
+}
+
+pub(crate) fn load_all_resume_sessions(
+    conn: &Connection,
+) -> Result<Vec<(String, crate::adapter::PersistedSessionRecord)>> {
+    let mut st = conn.prepare("SELECT session_id, body FROM m1_resume_sessions")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (sid, body) = row?;
+        if let Ok(rec) = serde_json::from_str(&body) {
+            out.push((sid, rec));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn any_graph(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM m1_graph)", [], |r| r.get(0))?)
 }

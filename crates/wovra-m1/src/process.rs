@@ -54,18 +54,18 @@ pub(crate) type Recorded = RecordedProcess;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DescendantCoverage {
     /// Positive attestation that no child process was ever spawned for this attempt.
-    /// Returns [`ProcessExitProof::Stopped`] ONLY when `recorded` and `known_descendants` are both empty.
+    /// Returns [`ProcessExitProof::Stopped`] ONLY when `recorded` and `known_descendants` are both
+    /// empty AND the OS process table confirms zero matching processes.
     NeverSpawned,
     /// Positive OS-level containment proof (Linux PID namespace / cgroup v2 `cgroup.kill`).
     PidNamespaceOrCgroupV2,
-    /// Verified full OS process-table tree walk over a NON-EMPTY recorded process-group leader set
-    /// paired with a clean supervisor pipe drain (`pipes_cleanly_drained == true`).
-    /// On Windows (where `tasklist` lacks native start-time/Job-Object tree proof), this ALWAYS
-    /// yields [`ProcessExitProof::Indeterminate`].
-    VerifiedProcessTree { pipes_cleanly_drained: bool },
+    /// Only process-group / recorded-PID observation without PID namespace or cgroup v2
+    /// containment (e.g. macOS Seatbelt or Windows without Job Object containment).
+    /// Kills observed group members & descendants, then ALWAYS returns
+    /// [`ProcessExitProof::Indeterminate`] because detached `setsid` survivors cannot be ruled out.
+    ProcessGroupOnly,
     /// Descendant coverage is NOT proven (e.g., partial/missing PID recording, undrained pipes,
-    /// detached `setsid` survivor without containment, or platform without start-time verification).
-    /// ALWAYS yields [`ProcessExitProof::Indeterminate`].
+    /// or platform without start-time verification). ALWAYS yields [`ProcessExitProof::Indeterminate`].
     Unproven,
 }
 
@@ -308,6 +308,75 @@ fn owned(table: &[Entry], owner: &str, recorded: &[Recorded]) -> std::result::Re
     }
 }
 
+/// Terminates all processes owned by `owner` / `recorded` within the preserved `stop_deadline`
+/// for M1 local attempt/integration cleanup. Returns `Err(ProcessUnconfirmed)` if the process
+/// table is unavailable, an unrecorded process references `owner`, or any member survives past
+/// `stop_deadline`. (Does NOT claim ADR-002 §2.4 full-tree `ProcessExitProof::Stopped`.)
+#[cfg(unix)]
+pub(crate) fn stop_owned_before_deadline(
+    owner: &str,
+    recorded: &[Recorded],
+    stop_deadline: Instant,
+) -> Result<()> {
+    let started = Instant::now();
+    let settle_until = stop_deadline.min(started + SETTLE);
+    loop {
+        let table = fault::hit("process.table", owner).and_then(|()| table()).map_err(|e| {
+            crate::error::M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                format!("an earlier process may still be running: {e}"),
+            )
+        })?;
+        let members = match owned(&table, owner, recorded) {
+            Ok(m) if m.is_empty() => return Ok(()),
+            Ok(m) => m,
+            Err(_) if Instant::now() < settle_until => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(why) => {
+                return fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("an earlier process may still be running: {why}"),
+                );
+            }
+        };
+        if Instant::now() >= stop_deadline {
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                format!("an earlier process may still be running: {} process(es) did not end", members.len()),
+            );
+        }
+        for pid in members {
+            kill(&pid.to_string());
+        }
+        let sleep_for =
+            stop_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stop_owned_before_deadline(
+    owner: &str,
+    recorded: &[Recorded],
+    stop_deadline: Instant,
+) -> Result<()> {
+    let coverage = if recorded.is_empty() {
+        DescendantCoverage::NeverSpawned
+    } else {
+        DescendantCoverage::ProcessGroupOnly
+    };
+    match prove_descendant_tree_exit(owner, recorded, &[], coverage, true, stop_deadline) {
+        ProcessExitProof::Stopped => Ok(()),
+        ProcessExitProof::Indeterminate { reason } => {
+            fail(ErrorCode::ProcessUnconfirmed, format!("an earlier process may still be running: {reason}"))
+        }
+    }
+}
+
 /// Stops whatever a crashed daemon left running for `owner`, a random directory name, and
 /// confirms that it is gone. Only processes proven to be ours are ever signalled.
 #[cfg(all(test, unix))]
@@ -422,21 +491,10 @@ pub fn prove_descendant_tree_exit(
             // Still fall through to verify the process table contains zero unrecorded processes
             // referencing `owner` (and honor process-table availability checks).
         }
-        DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: false } => {
-            for r in recorded.iter().chain(known_descendants.iter()) {
-                kill_tree(r.pid);
-            }
-            return ProcessExitProof::Indeterminate {
-                reason: "child pipes were not cleanly drained; descendant exit is unproven".into(),
-            };
-        }
-        DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true } => {
-            if recorded.is_empty() && known_descendants.is_empty() {
-                return ProcessExitProof::Indeterminate {
-                    reason: "cannot claim VerifiedProcessTree exit proof with an empty recorded PID set"
-                        .into(),
-                };
-            }
+        DescendantCoverage::ProcessGroupOnly => {
+            // Best-effort termination of observed process group & descendants, then fall through
+            // to poll until exit or stop_deadline; NEVER returns `Stopped` because detached
+            // `setsid` survivors cannot be ruled out without PID namespace / cgroup v2 containment.
         }
         DescendantCoverage::PidNamespaceOrCgroupV2 => {}
     }
@@ -477,7 +535,16 @@ pub fn prove_descendant_tree_exit(
         }
 
         if members.is_empty() && surviving_descendants.is_empty() {
-            return ProcessExitProof::Stopped;
+            return match coverage {
+                DescendantCoverage::PidNamespaceOrCgroupV2 | DescendantCoverage::NeverSpawned => {
+                    ProcessExitProof::Stopped
+                }
+                DescendantCoverage::ProcessGroupOnly | DescendantCoverage::Unproven => {
+                    ProcessExitProof::Indeterminate {
+                        reason: "full descendant tree coverage is unproven without PID namespace / cgroup v2 containment".into(),
+                    }
+                }
+            };
         }
 
         if Instant::now() >= stop_deadline {
@@ -528,7 +595,7 @@ pub fn prove_descendant_tree_exit(
                 reason: "NeverSpawned coverage contradicted by recorded PIDs on Windows".into(),
             };
         }
-        DescendantCoverage::Unproven | DescendantCoverage::VerifiedProcessTree { .. } => {
+        DescendantCoverage::Unproven | DescendantCoverage::ProcessGroupOnly => {
             for r in recorded.iter().chain(known_descendants.iter()) {
                 kill_tree(r.pid);
             }
@@ -685,7 +752,7 @@ mod tests {
         );
         assert!(matches!(proof, ProcessExitProof::Indeterminate { .. }), "{proof:?}");
 
-        // 1b. Unproven coverage OR empty recorded PIDs with VerifiedProcessTree ALWAYS yields Indeterminate!
+        // 1b. Unproven coverage OR ProcessGroupOnly ALWAYS yields Indeterminate (NEVER fabricates Stopped)!
         let unproven = prove_descendant_tree_exit(
             tag,
             &[],
@@ -695,23 +762,38 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         );
         assert!(matches!(unproven, ProcessExitProof::Indeterminate { .. }), "{unproven:?}");
-        let empty_tree = prove_descendant_tree_exit(
+        let pg_only = prove_descendant_tree_exit(
             tag,
             &[],
             &[],
-            DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true },
+            DescendantCoverage::ProcessGroupOnly,
             true,
             Instant::now() + Duration::from_secs(2),
         );
-        assert!(matches!(empty_tree, ProcessExitProof::Indeterminate { .. }), "{empty_tree:?}");
+        assert!(matches!(pg_only, ProcessExitProof::Indeterminate { .. }), "{pg_only:?}");
 
         // 2. Undrained supervised termination (e.g. setsid survivor holding pipe) ALWAYS yields Indeterminate.
         let undrained =
             ProcessExitProof::from_supervised_termination(Termination::Undrained, ProcessExitProof::Stopped);
         assert!(matches!(undrained, ProcessExitProof::Indeterminate { .. }));
 
-        // 3. Real process group with setsid child: when proxy streams close and deadline allows kill,
-        //    full tree exit is proven -> Stopped.
+        // 3. Real process group with setsid child:
+        //    - Under ProcessGroupOnly, kills observed group/descendants and STILL returns Indeterminate
+        //      because setsid survivors cannot be ruled out without PID namespace / cgroup v2!
+        let mut c0 = group("sleep 60", tag);
+        let r0 = identify(c0.id()).unwrap();
+        let pg_proof = terminate_and_prove_exit(
+            tag,
+            &[r0],
+            &[],
+            DescendantCoverage::ProcessGroupOnly,
+            || Ok(()),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(pg_proof, ProcessExitProof::Indeterminate { .. }), "{pg_proof:?}");
+        c0.wait().unwrap();
+
+        //    - Under PidNamespaceOrCgroupV2, once all members exit within stop_deadline -> Stopped!
         let mut c = group("perl -MPOSIX -e 'setsid(); sleep 60' & sleep 60; :", tag);
         let r = identify(c.id()).unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -719,7 +801,7 @@ mod tests {
             tag,
             &[r],
             &[],
-            DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true },
+            DescendantCoverage::PidNamespaceOrCgroupV2,
             || Ok(()),
             Instant::now() + Duration::from_secs(5),
         );
@@ -740,7 +822,7 @@ mod tests {
             tag2,
             &[],
             &[desc],
-            DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true },
+            DescendantCoverage::PidNamespaceOrCgroupV2,
             true,
             Instant::now(),
         );

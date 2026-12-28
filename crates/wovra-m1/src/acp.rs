@@ -26,7 +26,7 @@ use crate::{
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
     isolation::{self, AgentBox, AgentNetworkMode},
-    process::ProcessExitProof,
+    process::{self, DescendantCoverage, ProcessExitProof},
     supervisor::{self, Hooks, Limits, Termination},
     util::{clip, now_wall_ms},
 };
@@ -661,15 +661,38 @@ pub fn verify_adapter_artifact_pin(
     )
 }
 
-/// Verifies a full [`PinnedAdapterArtifact`] including the adapter binary AND any resolved CLI
-/// binary and SDK artifact against the Ed25519-signed manifest (P1 #8).
+/// Canonical, cryptographically verified artifact paths and specs bound directly into ACP
+/// execution so the launched binary and runtime CLI/SDK paths CANNOT diverge from verified pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPinnedArtifacts {
+    pub adapter_binary: PathBuf,
+    pub adapter_name: String,
+    pub adapter_version: String,
+    pub cli_binary: (PathBuf, BinaryArtifactSpec),
+    pub sdk_artifact: (PathBuf, BinaryArtifactSpec),
+}
+
+/// Verifies a full [`PinnedAdapterArtifact`] including the adapter binary AND BOTH resolved CLI
+/// binary and SDK artifact against the Ed25519-signed manifest (P1 #8), returning canonical
+/// verified paths to bind directly into execution.
 pub fn verify_pinned_adapter_artifact(
     binary_path: &Path,
     pinned: &PinnedAdapterArtifact,
     current_platform: &str,
-) -> Result<()> {
-    verify_adapter_artifact_pin(binary_path, &pinned.pin, &pinned.trusted_ed25519_pubkey, current_platform)?;
-    match (&pinned.pin.cli_artifact, &pinned.resolved_cli_binary) {
+) -> Result<VerifiedPinnedArtifacts> {
+    let canonical_adapter = fs::canonicalize(binary_path).map_err(|e| {
+        M1Error::new(
+            ErrorCode::AcpUnavailable,
+            format!("cannot canonicalize pinned adapter binary {}: {e}", binary_path.display()),
+        )
+    })?;
+    verify_adapter_artifact_pin(
+        &canonical_adapter,
+        &pinned.pin,
+        &pinned.trusted_ed25519_pubkey,
+        current_platform,
+    )?;
+    let (cli_spec, cli_path) = match (&pinned.pin.cli_artifact, &pinned.resolved_cli_binary) {
         (Some(spec), Some(cli_path)) => {
             if spec.name.trim().is_empty() || spec.version.trim().is_empty() {
                 return fail(
@@ -677,7 +700,14 @@ pub fn verify_pinned_adapter_artifact(
                     "pinned CLI artifact requires non-empty name and version",
                 );
             }
-            verify_file_sha256(cli_path, &spec.sha256, &format!("cli:{}@{}", spec.name, spec.version))?;
+            let canonical_cli = fs::canonicalize(cli_path).map_err(|e| {
+                M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!("cannot canonicalize resolved CLI binary {}: {e}", cli_path.display()),
+                )
+            })?;
+            verify_file_sha256(&canonical_cli, &spec.sha256, &format!("cli:{}@{}", spec.name, spec.version))?;
+            (spec.clone(), canonical_cli)
         }
         (Some(spec), None) => {
             return fail(
@@ -694,9 +724,14 @@ pub fn verify_pinned_adapter_artifact(
                 format!("resolved CLI binary {} is not covered by signed pin", cli_path.display()),
             );
         }
-        (None, None) => {}
-    }
-    match (&pinned.pin.sdk_artifact, &pinned.resolved_sdk_artifact) {
+        (None, None) => {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "incomplete adapter artifact pin: signed CLI artifact dependency pin is required",
+            );
+        }
+    };
+    let (sdk_spec, sdk_path) = match (&pinned.pin.sdk_artifact, &pinned.resolved_sdk_artifact) {
         (Some(spec), Some(sdk_path)) => {
             if spec.name.trim().is_empty() || spec.version.trim().is_empty() {
                 return fail(
@@ -704,7 +739,14 @@ pub fn verify_pinned_adapter_artifact(
                     "pinned SDK artifact requires non-empty name and version",
                 );
             }
-            verify_file_sha256(sdk_path, &spec.sha256, &format!("sdk:{}@{}", spec.name, spec.version))?;
+            let canonical_sdk = fs::canonicalize(sdk_path).map_err(|e| {
+                M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!("cannot canonicalize resolved SDK artifact {}: {e}", sdk_path.display()),
+                )
+            })?;
+            verify_file_sha256(&canonical_sdk, &spec.sha256, &format!("sdk:{}@{}", spec.name, spec.version))?;
+            (spec.clone(), canonical_sdk)
         }
         (Some(spec), None) => {
             return fail(
@@ -721,9 +763,20 @@ pub fn verify_pinned_adapter_artifact(
                 format!("resolved SDK artifact {} is not covered by signed pin", sdk_path.display()),
             );
         }
-        (None, None) => {}
-    }
-    Ok(())
+        (None, None) => {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "incomplete adapter artifact pin: signed SDK artifact dependency pin is required",
+            );
+        }
+    };
+    Ok(VerifiedPinnedArtifacts {
+        adapter_binary: canonical_adapter,
+        adapter_name: pinned.pin.adapter_name.clone(),
+        adapter_version: pinned.pin.version.clone(),
+        cli_binary: (cli_path, cli_spec),
+        sdk_artifact: (sdk_path, sdk_spec),
+    })
 }
 
 // ------------------------------------------------ M5 no ApprovalParked & cancel grace (ADR-002 §2.4)
@@ -797,6 +850,10 @@ pub struct AcpConfig {
     pub default_usage_source: Option<UpstreamUsageSource>,
     /// Optional host-owned persisted session registry used when `request.session_registry` is None.
     pub session_registry: Option<PersistedSessionRegistry>,
+    /// Authoritative resolved model bound to this ACP adapter (optional; `None` forces `session/new`).
+    pub resolved_model: Option<String>,
+    /// Authoritative provider account ID bound to this ACP adapter (optional; `None` forces `session/new`).
+    pub provider_account_id: Option<String>,
 }
 
 impl Default for AcpConfig {
@@ -814,6 +871,8 @@ impl Default for AcpConfig {
             egress: None,
             default_usage_source: None,
             session_registry: None,
+            resolved_model: None,
+            provider_account_id: None,
         }
     }
 }
@@ -875,6 +934,14 @@ impl AcpAdapter {
         self.config.egress.as_ref()
     }
 
+    pub fn resolved_model(&self) -> Option<&str> {
+        self.config.resolved_model.as_deref()
+    }
+
+    pub fn provider_account_id(&self) -> Option<&str> {
+        self.config.provider_account_id.as_deref()
+    }
+
     fn usable_binary(&self) -> Result<&Path> {
         let binary = match (&self.config.invalid, self.config.binary.as_deref()) {
             (Some(why), _) => return fail(ErrorCode::AcpUnavailable, why.clone()),
@@ -893,11 +960,11 @@ impl AcpAdapter {
     }
 
     /// Enforces Ed25519-signed artifact pins before spawning an ACP adapter process (P1 #8).
-    /// Production builds ALWAYS require a verified pin; only test builds with
-    /// `require_verified_pins == false` may run ephemeral unpinned fake scripts.
-    pub fn verify_launch_pins(&self, binary: &Path) -> Result<()> {
+    /// Production builds ALWAYS require a verified full-chain pin (adapter + CLI + SDK); only test
+    /// builds with `require_verified_pins == false` may run ephemeral unpinned fake scripts.
+    pub fn verify_launch_pins(&self, binary: &Path) -> Result<Option<VerifiedPinnedArtifacts>> {
         if let Some(pinned) = &self.config.artifact_pin {
-            return verify_pinned_adapter_artifact(binary, pinned, &current_artifact_platform());
+            return verify_pinned_adapter_artifact(binary, pinned, &current_artifact_platform()).map(Some);
         }
         #[cfg(not(any(test, feature = "test-fixtures")))]
         {
@@ -913,7 +980,7 @@ impl AcpAdapter {
                     "ACP launch refused: require_verified_pins is enabled but artifact_pin is None",
                 );
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -948,7 +1015,7 @@ impl AgentAdapter for AcpAdapter {
             return Err(M1Error::capability_unsupported("model"));
         }
         let binary = self.usable_binary()?;
-        self.verify_launch_pins(binary)?;
+        let verified_pins = self.verify_launch_pins(binary)?;
         // ADR-002 §2.3 (P0 #2): EgressLaunchConfig is MANDATORY; fail-closed if absent!
         let Some(effective_egress) = request.egress.as_ref().or(self.config.egress.as_ref()) else {
             return fail(
@@ -988,33 +1055,47 @@ impl AgentAdapter for AcpAdapter {
         }
         let secrets = &*ctx.secrets;
 
+        // P1 #8: Execute the exact canonical verified binary and include verified CLI/SDK runtime dirs.
+        let mut runtime_dirs = self.config.runtime_dirs.clone();
+        let launch_program = if let Some(v) = &verified_pins {
+            if let Some(dir) = v.cli_binary.0.parent() {
+                runtime_dirs.push(dir.to_path_buf());
+            }
+            if let Some(dir) = v.sdk_artifact.0.parent() {
+                runtime_dirs.push(dir.to_path_buf());
+            }
+            v.adapter_binary.as_path()
+        } else {
+            binary
+        };
+
         let mut cmd = AgentBox {
             work: ctx.work,
             private: ctx.private,
-            program: binary,
-            runtime: &self.config.runtime_dirs,
+            program: launch_program,
+            runtime: &runtime_dirs,
             network: network_mode,
         }
         .command(&self.config.args)?;
+        // P1 #8: Bind verified canonical CLI/SDK paths & versions directly into execution env!
+        if let Some(v) = &verified_pins {
+            cmd.env("WOVRA_PINNED_ADAPTER_NAME", &v.adapter_name)
+                .env("WOVRA_PINNED_ADAPTER_VERSION", &v.adapter_version)
+                .env("WOVRA_PINNED_CLI_BIN", &v.cli_binary.0)
+                .env("WOVRA_PINNED_CLI_VERSION", &v.cli_binary.1.version)
+                .env("WOVRA_PINNED_SDK_PATH", &v.sdk_artifact.0)
+                .env("WOVRA_PINNED_SDK_VERSION", &v.sdk_artifact.1.version);
+        }
+        let sanitized_terminal_enabled =
+            matches!(effective_egress, EgressLaunchConfig::BrokeredStrict { .. });
         match effective_egress {
             EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. } => {
                 let url = EgressLaunchConfig::endpoint_url(proxy_endpoint);
                 cmd.env("WOVRA_PROXY_URL", &url)
                     .env("WOVRA_ATTEMPT_TOKEN", ephemeral_channel_token.expose_channel_token());
                 #[cfg(unix)]
-                {
-                    if let wovra_proxy::BrokerEndpoint::UnixSocket(sock) = proxy_endpoint {
-                        cmd.env("WOVRA_PROXY_SOCKET", sock);
-                    }
-                    // P0 #3: Expose an executable sanitized tool wrapper so nested child tools
-                    // spawned inside the turn execute with ZERO proxy auth / API keys!
-                    let canonical_private = fs::canonicalize(ctx.private)?;
-                    let wrapper = isolation::write_sanitized_tool_wrapper(
-                        &canonical_private,
-                        &canonical_private.join("home"),
-                        &canonical_private.join("tmp"),
-                    )?;
-                    cmd.env("WOVRA_SANITIZED_TOOL_WRAPPER", wrapper);
+                if let wovra_proxy::BrokerEndpoint::UnixSocket(sock) = proxy_endpoint {
+                    cmd.env("WOVRA_PROXY_SOCKET", sock);
                 }
             }
             EgressLaunchConfig::ScopedEgressSubscription {
@@ -1045,11 +1126,17 @@ impl AgentAdapter for AcpAdapter {
         let actual_egress_profile = effective_egress.profile();
         let cutoff_guard =
             request.cutoff_guard.clone().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
+        let canonical_private = fs::canonicalize(ctx.private)?;
         let (tx, input) = mpsc::channel();
         let client = RefCell::new(Client {
             request,
             secrets,
-            work: std::fs::canonicalize(ctx.work)?,
+            work: fs::canonicalize(ctx.work)?,
+            private_home: canonical_private.join("home"),
+            private_tmp: canonical_private.join("tmp"),
+            sanitized_terminal_enabled,
+            next_terminal_seq: 0,
+            terminals: HashMap::new(),
             cancel: ctx.cancel,
             ran: ctx.started,
             on_event: &mut *ctx.on_event,
@@ -1088,22 +1175,37 @@ impl AgentAdapter for AcpAdapter {
         client.borrow_mut().open();
         let mut on_stdout = |bytes: &[u8]| client.borrow_mut().receive(bytes);
         let mut on_poll = || client.borrow_mut().poll();
+        // P0 #4: Re-validate egress grant IMMEDIATELY BEFORE releasing the process start gate!
+        let mut pre_release = || {
+            effective_egress.validate_for_launch_bound(
+                request.attempt.as_ref(),
+                request.model.as_deref(),
+                request.accesses_buddy_private,
+                now_wall_ms(),
+            )
+        };
+        // P0 #5: Trigger host-side proxy cutoff BEFORE `ChildGuard::stop` on EVERY stop cause!
+        let cutoff_teardown = cutoff_guard.clone();
+        let mut on_cutoff = || cutoff_teardown.trigger();
         let hooks = Hooks {
             input: Some(input),
             on_spawn: Some(&mut *ctx.on_spawn),
+            pre_release_check: Some(&mut pre_release),
+            on_cutoff: Some(&mut on_cutoff),
             on_stdout: Some(&mut on_stdout),
             on_poll: Some(&mut on_poll),
             stream_only: true,
             ..Hooks::default()
         };
         let out = supervisor::run(cmd, Limits::new(ctx.timeout, 0, 1024 * 1024), hooks);
-        // ADR-002 §2.4 (P0 #5): Trigger idempotent cutoff (already fired AT stop initiation for
-        // cancel/timeout) and ALWAYS check & propagate cutoff errors!
         let cutoff_result = cutoff_guard.trigger();
         let mut client = client.into_inner();
         client.end();
         let Client { log, received, outcome, answer, session, cancelled, usage_accumulator, .. } = client;
         let usage_summary = usage_accumulator.map(|acc| acc.finish());
+        // P1 #9: Persist per-attempt usage on TurnControl BEFORE returning Ok OR Err so scheduler
+        // budget settlement ALWAYS sees usage & BudgetCertainty on BOTH success and error paths!
+        request.control.set_usage_summary(usage_summary.clone());
         let cancelled = cancelled || ctx.cancel.load(Ordering::SeqCst);
         ctx.log.push_str(&log.text);
         let out = out?;
@@ -1111,17 +1213,34 @@ impl AgentAdapter for AcpAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        // Fail-closed exit proof: proxy cutoff failure or Undrained/ReadError ALWAYS yields ProcessUnconfirmed!
-        let exit_proof = match cutoff_result {
+        // P0 #5: Honest ADR-002 §2.4 exit proof — NEVER fabricates Stopped without PID namespace / cgroup v2!
+        let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
+        let exit_proof = match effective_cutoff {
             Ok(()) => {
-                ProcessExitProof::from_supervised_termination(out.termination, ProcessExitProof::Stopped)
+                let recorded = out.root_pid.as_slice();
+                let coverage = if recorded.is_empty() {
+                    DescendantCoverage::NeverSpawned
+                } else {
+                    DescendantCoverage::ProcessGroupOnly
+                };
+                let tree_proof =
+                    process::prove_descendant_tree_exit("", recorded, &[], coverage, true, stop_deadline);
+                ProcessExitProof::from_supervised_termination(out.termination, tree_proof)
             }
             Err(reason) => {
-                ProcessExitProof::Indeterminate { reason: format!("proxy stream cutoff unproven: {reason}") }
+                let proof = ProcessExitProof::Indeterminate {
+                    reason: format!("proxy stream cutoff unproven: {reason}"),
+                };
+                request.control.set_exit_proof(proof);
+                return fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("proxy stream cutoff unproven: {reason}"),
+                );
             }
         };
-        if let ProcessExitProof::Indeterminate { reason } = exit_proof {
-            return fail(ErrorCode::ProcessUnconfirmed, reason);
+        request.control.set_exit_proof(exit_proof.clone());
+        if matches!(out.termination, Termination::Undrained | Termination::ReadError) {
+            return fail(ErrorCode::ProcessUnconfirmed, format!("{exit_proof:?}"));
         }
         // `Cancelled` means that the client ended the run and is explained by `outcome`.
         let exit_code = out.exit_code;
@@ -1139,6 +1258,7 @@ impl AgentAdapter for AcpAdapter {
                     summary: clip(summary, 4000).to_owned(),
                     session_id: session.filter(|s| redact(s, secrets) == *s),
                     usage: usage_summary,
+                    exit_proof,
                 })
             }
             _ => {
@@ -1270,10 +1390,22 @@ struct Held {
     dropping: bool,
 }
 
+struct SanitizedTerminalResult {
+    output: String,
+    exit_code: i32,
+}
+
 struct Client<'a> {
     request: &'a AgentTurnRequest,
     secrets: &'a [String],
     work: PathBuf,
+    private_home: PathBuf,
+    private_tmp: PathBuf,
+    /// Enabled ONLY under `BrokeredStrict` where Wovra enforces `SanitizedToolEnv` on every
+    /// `terminal/create` call (P0 #3). Disabled (`"terminal": false`) otherwise.
+    sanitized_terminal_enabled: bool,
+    next_terminal_seq: u64,
+    terminals: HashMap<String, SanitizedTerminalResult>,
     cancel: &'a AtomicBool,
     ran: &'a Cell<bool>,
     on_event: &'a mut dyn FnMut(&StreamEvent),
@@ -1336,14 +1468,16 @@ impl Client<'_> {
     }
 
     fn open(&mut self) {
-        // The agent uses its own tools inside of the sandbox. Ours are not offered.
+        // Under BrokeredStrict, Wovra offers `terminal` ONLY backed by host-enforced
+        // `SanitizedToolEnv` (`isolation::run_sanitized_tool`) so child tool processes inherit
+        // ZERO proxy tokens or API keys (P0 #3). Otherwise `terminal` stays disabled (`false`).
         // Client declares ONLY the `_meta.lody` fields it actually supports.
         let lody_meta = self.client_lody.to_client_meta_json();
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": {
                 "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false,
+                "terminal": self.sanitized_terminal_enabled,
                 "_meta": { "lody": lody_meta },
             },
             "clientInfo": { "name": "wovra", "version": env!("CARGO_PKG_VERSION") },
@@ -1905,15 +2039,163 @@ impl Client<'_> {
 
     fn asked(&mut self, id: &Value, method: &str, params: &Value) {
         let known = params.get("sessionId").and_then(Value::as_str) == self.session.as_deref();
-        let answer = match method {
-            "session/request_permission" if known => json!({ "outcome": self.permission(params) }),
+        match method {
+            "session/request_permission" if known => {
+                let answer = json!({ "outcome": self.permission(params) });
+                self.send(json!({ "jsonrpc": "2.0", "id": id, "result": answer }));
+            }
+            "terminal/create" if known && self.sanitized_terminal_enabled => {
+                match self.sanitized_terminal_create(params) {
+                    Ok(term_id) => {
+                        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": { "terminalId": term_id } }));
+                    }
+                    Err((code, msg)) => {
+                        self.send(
+                            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } }),
+                        );
+                    }
+                }
+            }
+            "terminal/output" if known && self.sanitized_terminal_enabled => {
+                let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default();
+                if let Some(res) = self.terminals.get(tid) {
+                    self.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "output": res.output,
+                            "truncated": false,
+                            "exitStatus": { "exitCode": res.exit_code },
+                        }
+                    }));
+                } else {
+                    self.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "unknown terminalId" }
+                    }));
+                }
+            }
+            "terminal/wait_for_exit" if known && self.sanitized_terminal_enabled => {
+                let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default();
+                if let Some(res) = self.terminals.get(tid) {
+                    self.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "exitCode": res.exit_code }
+                    }));
+                } else {
+                    self.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "unknown terminalId" }
+                    }));
+                }
+            }
+            "terminal/release" if known && self.sanitized_terminal_enabled => {
+                let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default();
+                self.terminals.remove(tid);
+                self.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+            }
             _ => {
-                // Neither files nor terminals of ours were offered.
                 let error = json!({ "code": -32601, "message": "method not found" });
-                return self.send(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+                self.send(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+            }
+        }
+    }
+
+    /// Executes an ACP `terminal/create` request strictly through [`isolation::run_sanitized_tool`]
+    /// (`SanitizedToolEnv`) so nested child tools inherit ZERO proxy tokens or API keys (P0 #3).
+    fn sanitized_terminal_create(&mut self, params: &Value) -> std::result::Result<String, (i64, String)> {
+        let Some(command) = params.get("command").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        else {
+            return Err((-32602, "terminal/create requires non-empty command".into()));
+        };
+        let args: Vec<&str> = match params.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err((-32602, "terminal/create args must be strings".into()));
+                    };
+                    out.push(s);
+                }
+                out
+            }
+            Some(_) => return Err((-32602, "terminal/create args must be an array".into())),
+        };
+        let cwd = match params.get("cwd").and_then(Value::as_str) {
+            None => self.work.clone(),
+            Some(raw) => {
+                let p = Path::new(raw);
+                if p.components().any(|c| c == Component::ParentDir) {
+                    return Err((-32602, "terminal/create cwd escapes workspace".into()));
+                }
+                let candidate = if p.is_relative() { self.work.join(p) } else { p.to_path_buf() };
+                let canon = fs::canonicalize(&candidate)
+                    .map_err(|e| (-32602, format!("invalid terminal/create cwd: {e}")))?;
+                if !canon.starts_with(&self.work) {
+                    return Err((-32602, "terminal/create cwd outside workspace".into()));
+                }
+                canon
             }
         };
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": answer }));
+        let mut extra_env: Vec<(String, String)> = Vec::new();
+        if let Some(env_val) = params.get("env") {
+            match env_val {
+                Value::Null => {}
+                Value::Array(items) => {
+                    for entry in items {
+                        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                            return Err((-32602, "terminal/create env item missing name".into()));
+                        };
+                        let Some(val) = entry.get("value").and_then(Value::as_str) else {
+                            return Err((-32602, "terminal/create env item missing value".into()));
+                        };
+                        extra_env.push((name.to_owned(), val.to_owned()));
+                    }
+                }
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        let Some(val) = v.as_str() else {
+                            return Err((-32602, "terminal/create env values must be strings".into()));
+                        };
+                        extra_env.push((k.clone(), val.to_owned()));
+                    }
+                }
+                _ => return Err((-32602, "terminal/create env must be an array or object".into())),
+            }
+        }
+        let remaining =
+            self.stop_deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30));
+        if remaining.is_zero() {
+            return Err((-32600, "stop_deadline reached".into()));
+        }
+        let out = isolation::run_sanitized_tool(
+            &cwd,
+            &self.private_home,
+            &self.private_tmp,
+            Path::new(command),
+            &args,
+            &extra_env,
+            Limits::new(remaining, 64 * 1024, 64 * 1024),
+        )
+        .map_err(|e| {
+            let code = if e.code() == ErrorCode::PolicyDenied { JSON_RPC_INVALID_REQUEST } else { -32001 };
+            (code, redact(e.message(), self.secrets))
+        })?;
+        self.next_terminal_seq += 1;
+        let term_id = format!("term-{}", self.next_terminal_seq);
+        let mut combined = out.stdout;
+        if !out.stderr.is_empty() {
+            combined.push_str(&out.stderr);
+        }
+        let combined = redact(&combined, self.secrets);
+        self.event("terminal.sanitized_exec", command);
+        self.terminals
+            .insert(term_id.clone(), SanitizedTerminalResult { output: combined, exit_code: out.exit_code });
+        Ok(term_id)
     }
 
     /// Nobody is there to ask, so work on files of the attempt is allowed, once at a time, and

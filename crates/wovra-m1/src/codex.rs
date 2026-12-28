@@ -14,9 +14,9 @@ use crate::{
     adapter::{AttemptIdentity, CutoffGuard, EgressLaunchConfig, SanitizedToolEnv, TurnControl},
     error::{ErrorCode, M1Error, Result, fail},
     isolation::{self, AgentBox, AgentNetworkMode, minimal_path},
-    process::ProcessExitProof,
+    process::{self, DescendantCoverage, ProcessExitProof},
     sandbox::WorkspaceGuard,
-    supervisor::{self, Hooks, Limits},
+    supervisor::{self, Hooks, Limits, Termination},
     util::{clip, now_wall_ms},
 };
 use serde::{Deserialize, Serialize};
@@ -445,7 +445,7 @@ impl CodexAdapter {
         control: &TurnControl,
         ctx: &mut RunContext<'_>,
     ) -> Result<String> {
-        self.run_codex_with_egress(prompt, model, control, None, None, None, false, ctx)
+        Ok(self.run_codex_with_egress(prompt, model, control, None, None, None, false, ctx)?.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,7 +459,7 @@ impl CodexAdapter {
         cutoff_guard: Option<&CutoffGuard>,
         accesses_buddy_private: bool,
         ctx: &mut RunContext<'_>,
-    ) -> Result<String> {
+    ) -> Result<(String, ProcessExitProof)> {
         let Some(bin) = self.usable_binary() else {
             return fail(
                 ErrorCode::CodexUnavailable,
@@ -488,15 +488,25 @@ impl CodexAdapter {
 
         let cutoff = cutoff_guard.cloned().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
         let started = Instant::now();
+        let stop_deadline = started + ctx.timeout;
         let mut events = EventReader::new(secrets);
         let on_event = &mut *ctx.on_event;
         let mut on_stdout = |bytes: &[u8]| events.push(bytes, started, on_event);
         let (record, ran) = (&mut *ctx.on_spawn, ctx.started);
-        let mut on_spawn = |pid| {
-            record(pid)?;
+        let mut on_spawn = |pid| record(pid);
+        // P0 #4: Revalidate egress grant IMMEDIATELY BEFORE releasing the process start gate!
+        let mut pre_release = || {
+            effective_egress.validate_for_launch_bound(
+                attempt,
+                model,
+                accesses_buddy_private,
+                now_wall_ms(),
+            )?;
             ran.set(true);
             Ok(())
         };
+        let cutoff_teardown = cutoff.clone();
+        let mut on_cutoff = || cutoff_teardown.trigger();
         let cancel_flag = ctx.cancel;
         let cutoff_poll = cutoff.clone();
         let mut on_poll = || {
@@ -511,6 +521,8 @@ impl CodexAdapter {
             stdin: Some(prompt.as_bytes().to_vec()),
             cancel: Some(ctx.cancel),
             on_spawn: Some(&mut on_spawn),
+            pre_release_check: Some(&mut pre_release),
+            on_cutoff: Some(&mut on_cutoff),
             on_stdout: Some(&mut on_stdout),
             on_poll: Some(&mut on_poll),
             ..Hooks::default()
@@ -524,16 +536,34 @@ impl CodexAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        let exit_proof = match cutoff_result {
+        // P0 #5: Honest ADR-002 §2.4 exit proof — NEVER fabricates Stopped without PID namespace / cgroup v2!
+        let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
+        let exit_proof = match effective_cutoff {
             Ok(()) => {
-                ProcessExitProof::from_supervised_termination(out.termination, ProcessExitProof::Stopped)
+                let recorded = out.root_pid.as_slice();
+                let coverage = if recorded.is_empty() {
+                    DescendantCoverage::NeverSpawned
+                } else {
+                    DescendantCoverage::ProcessGroupOnly
+                };
+                let tree_proof =
+                    process::prove_descendant_tree_exit("", recorded, &[], coverage, true, stop_deadline);
+                ProcessExitProof::from_supervised_termination(out.termination, tree_proof)
             }
             Err(reason) => {
-                ProcessExitProof::Indeterminate { reason: format!("proxy stream cutoff unproven: {reason}") }
+                let proof = ProcessExitProof::Indeterminate {
+                    reason: format!("proxy stream cutoff unproven: {reason}"),
+                };
+                control.set_exit_proof(proof.clone());
+                return fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("proxy stream cutoff unproven: {reason}"),
+                );
             }
         };
-        if let ProcessExitProof::Indeterminate { reason } = exit_proof {
-            return fail(ErrorCode::ProcessUnconfirmed, reason);
+        control.set_exit_proof(exit_proof.clone());
+        if matches!(out.termination, Termination::Undrained | Termination::ReadError) {
+            return fail(ErrorCode::ProcessUnconfirmed, format!("{exit_proof:?}"));
         }
         let out = out.completed("codex")?;
         // What a shell reports when it cannot execute the program at all.
@@ -557,7 +587,7 @@ impl CodexAdapter {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "codex completed".into());
-        Ok(clip(&summary, 4000).to_owned())
+        Ok((clip(&summary, 4000).to_owned(), exit_proof))
     }
 }
 
