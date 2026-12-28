@@ -36,8 +36,8 @@ use wovra_relay::{
     BucketSpec, ControlMessage, DurableRouteMetadata, FileRouteMetadataStore, Frame, HomeRegistrationKey,
     InMemoryRouteMetadataStore, MuxConfig, MuxSession, OpenMeta, RelayClient, RelayError, RelayHomeClient,
     RelayRateLimitConfig, RelayServer, RelayServerConfig, RelayState, ResetCode, RouteMetadataStore,
-    SharedMemoryTracker, TicketIssuer, TicketPurpose, TicketTransport, compute_revocation_snapshot_digest,
-    now_wall_ms, validate_qr_v2_relay_separation,
+    SharedMemoryTracker, SqliteRouteMetadataStore, TicketIssuer, TicketPurpose, TicketTransport,
+    compute_revocation_snapshot_digest, now_wall_ms, validate_qr_v2_relay_separation,
 };
 
 fn loopback() -> SocketAddr {
@@ -2552,6 +2552,345 @@ async fn r2_p1_4_in_flight_data_retains_memory_permits_until_sink_completes() {
     // Verify zero leaked memory after completion!
     assert_eq!(c_mux.buffered_memory_bytes(), 0);
     assert_eq!(shared_global.used_bytes(), 0);
+
+    c_mux.close();
+    s_mux.close();
+}
+
+/// Pausable `RouteMetadataStore` wrapper that intercepts a target `durable_rev` save right at
+/// store entry, notifies the test, and blocks until explicitly released.
+struct PausableSaveStore {
+    inner: SqliteRouteMetadataStore,
+    pause_on_rev: u64,
+    state: Mutex<(bool, bool, Option<DurableRouteMetadata>)>, // (entered, released, captured_meta)
+    entered_cv: std::sync::Condvar,
+    release_cv: std::sync::Condvar,
+}
+
+impl PausableSaveStore {
+    fn new(pause_on_rev: u64) -> Self {
+        Self {
+            inner: SqliteRouteMetadataStore::open_in_memory().unwrap(),
+            pause_on_rev,
+            state: Mutex::new((false, false, None)),
+            entered_cv: std::sync::Condvar::new(),
+            release_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait_until_paused(&self, timeout: Duration) -> DurableRouteMetadata {
+        let mut guard = self.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        while !guard.0 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for store save pause");
+            let (g, _) = self.entered_cv.wait_timeout(guard, rem).unwrap();
+            guard = g;
+        }
+        guard.2.clone().expect("captured paused metadata")
+    }
+
+    fn resume(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.release_cv.notify_all();
+    }
+}
+
+impl RouteMetadataStore for PausableSaveStore {
+    fn load(&self, home_route_id: &str) -> wovra_relay::Result<Option<DurableRouteMetadata>> {
+        self.inner.load(home_route_id)
+    }
+
+    fn save(&self, meta: &DurableRouteMetadata) -> wovra_relay::Result<()> {
+        if meta.durable_rev == self.pause_on_rev {
+            let mut guard = self.state.lock().unwrap();
+            if !guard.0 {
+                guard.0 = true;
+                guard.2 = Some(meta.clone());
+                self.entered_cv.notify_all();
+                while !guard.1 {
+                    guard = self.release_cv.wait(guard).unwrap();
+                }
+            }
+        }
+        self.inner.save(meta)
+    }
+}
+
+/// Round-3 P1 #1: Per-route serialization across registration, single-frame/chunked
+/// `RevocationSync`, and `RotateRouteGen` + monotonic `durable_rev` guard ensure an old
+/// connection paused at store entry can NEVER overwrite a newer gen-2 rotation & receipt!
+#[tokio::test]
+async fn r3_p1_1_per_route_serialization_and_monotonic_durable_rev_for_single_and_chunked_sync() {
+    for use_chunked in [false, true] {
+        let route_id = if use_chunked { "home-r3-chunked" } else { "home-r3-single" };
+        let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+        // durable_rev=1 is RegisterHome for conn1; durable_rev=2 is conn1's RevocationSync!
+        let store = Arc::new(PausableSaveStore::new(2));
+        let server = RelayServer::bind(
+            loopback(),
+            RelayServerConfig {
+                mux: mux_cfg.clone(),
+                metadata_store: Arc::clone(&store) as Arc<dyn RouteMetadataStore>,
+                ..RelayServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        let owner_key = Arc::new(HomeRegistrationKey::generate().unwrap());
+        let (_s1, r1) = TicketIssuer::issue_device_ticket("dev-r3-g1", 1, None, 2).unwrap();
+        let (s2, r2) = TicketIssuer::issue_device_ticket("dev-r3-g2", 2, None, 2).unwrap();
+
+        // 1. Old Home connection registers (saves durable_rev=1) and starts RevocationSync
+        //    (pauses right at store entry with durable_rev=2!).
+        let mut home1 =
+            RelayHomeClient::connect_tcp(addr, route_id, 1, &owner_key, mux_cfg.clone()).await.unwrap();
+        let r1_for_h1 = r1.clone();
+        let h1_sync = tokio::spawn(async move {
+            let res = if use_chunked {
+                home1.sync_revocations_chunked(1, None, vec![], vec![r1_for_h1]).await
+            } else {
+                home1.sync_revocations(1, vec![], vec![r1_for_h1]).await
+            };
+            (home1, res)
+        });
+
+        let store_wait = Arc::clone(&store);
+        let stale_captured_meta =
+            tokio::task::spawn_blocking(move || store_wait.wait_until_paused(Duration::from_secs(3)))
+                .await
+                .unwrap();
+        assert_eq!(stale_captured_meta.durable_rev, 2);
+        assert_eq!(stale_captured_meta.current_route_gen, 1);
+
+        // 2. While old conn1 is paused at store entry, reconnect Home (conn2) to register, sync,
+        //    and rotate to gen 2. Per-route async mutex cleanly serializes conn2 behind conn1's
+        //    in-flight durable save so they never interleave!
+        let key_h2 = Arc::clone(&owner_key);
+        let cfg_h2 = mux_cfg.clone();
+        let route_h2 = route_id.to_string();
+        let r1_h2 = r1.clone();
+        let r2_h2 = r2.clone();
+        let mut h2_task = tokio::spawn(async move {
+            let mut home2 = RelayHomeClient::connect_tcp(addr, &route_h2, 1, &key_h2, cfg_h2).await.unwrap();
+            assert!(home2.sync_revocations(2, vec![], vec![r1_h2, r2_h2]).await.unwrap());
+            let rot = home2.rotate_route_gen(2, 5_000).await.unwrap();
+            (home2, rot)
+        });
+
+        // Confirm conn2 is serialized behind conn1's paused store save (does not race!).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut h2_task).await.is_err(),
+            "conn2 registration/rotation must serialize behind conn1's in-flight durable save"
+        );
+
+        // 3. Resume conn1's paused save -> conn1 completes cleanly, conn2 immediately acquires
+        //    the per-route mutex, registers, syncs, and rotates to gen 2!
+        store.resume();
+        let (home1, h1_res) = tokio::time::timeout(Duration::from_secs(5), h1_sync).await.unwrap().unwrap();
+        assert!(h1_res.is_ok());
+
+        let (home2, rot2) = tokio::time::timeout(Duration::from_secs(5), h2_task).await.unwrap().unwrap();
+        assert_eq!(rot2.active_route_gen, 2);
+        assert_eq!(rot2.previous_route_gen, Some(1));
+
+        // 4. Verify durable metadata in store is strictly at gen 2 with its receipt intact!
+        let persisted = store.load(route_id).unwrap().expect("persisted metadata");
+        assert_eq!(persisted.current_route_gen, 2);
+        let rcpt = persisted.last_rotation_receipt.as_ref().expect("durable rotation receipt must be intact");
+        assert_eq!(rcpt.new_route_gen, 2);
+        assert_eq!(rcpt.previous_route_gen, Some(1));
+        assert_eq!(rcpt.durable_ack_id, rot2.durable_ack_id);
+
+        // 5. Belt-and-suspenders: even if a stale delayed save from conn1 (durable_rev=2, gen=1)
+        //    is replayed directly at the store AFTER gen-2 rotation, monotonic `durable_rev` CAS
+        //    MUST reject it and preserve gen 2 + receipt!
+        let stale_err =
+            store.save(&stale_captured_meta).expect_err("stale delayed durable_rev save must be rejected");
+        assert!(matches!(stale_err, RelayError::Storage(_)));
+        let persisted_after = store.load(route_id).unwrap().unwrap();
+        assert_eq!(persisted_after, persisted);
+
+        // Confirm gen-2 client authenticates cleanly against live server.
+        let c2 = RelayClient::connect_tcp(
+            addr,
+            route_id,
+            &s2,
+            TicketPurpose::DeviceStream,
+            TicketTransport::Header,
+            mux_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        c2.close();
+        home1.close();
+        home2.close();
+    }
+}
+
+/// Round-3 P1 #2: Cross-platform crash-safe `SqliteRouteMetadataStore` (`PRAGMA synchronous = FULL`,
+/// `BEGIN IMMEDIATE`) persists pinned pubkey + rotation receipt across server restarts and rejects
+/// stale `durable_rev` / regressed `current_route_gen`.
+#[tokio::test]
+async fn r3_p1_2_sqlite_route_metadata_store_crash_safe_restart_and_monotonic_rev() {
+    let tmp = TempDirGuard::new("sqlite-store");
+    let db_path = tmp.0.join("relay-meta.sqlite3");
+    let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    let owner_key = HomeRegistrationKey::generate().unwrap();
+    let attacker_key = HomeRegistrationKey::generate().unwrap();
+    let (_s1, r1) = TicketIssuer::issue_device_ticket("dev-sql-g1", 1, None, 2).unwrap();
+    let (s2, r2) = TicketIssuer::issue_device_ticket("dev-sql-g2", 2, None, 2).unwrap();
+
+    // Server #1 backed by SQLite durable store.
+    let store1 = Arc::new(SqliteRouteMetadataStore::open(&db_path).unwrap());
+    let server1 = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store1, ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let mut home1 =
+        RelayHomeClient::connect_tcp(server1.local_addr(), "home-sql", 1, &owner_key, mux_cfg.clone())
+            .await
+            .unwrap();
+    home1.sync_revocations(1, vec![], vec![r1.clone()]).await.unwrap();
+    let rot1 = home1.rotate_route_gen(2, 5_000).await.unwrap();
+    home1.close();
+    drop(server1);
+
+    // Server #2 reopens the exact same SQLite file!
+    let store2 = Arc::new(SqliteRouteMetadataStore::open(&db_path).unwrap());
+    let loaded = store2.load("home-sql").unwrap().expect("sqlite row persisted");
+    assert_eq!(loaded.current_route_gen, 2);
+    assert_eq!(
+        loaded.last_rotation_receipt.as_ref().map(|r| r.durable_ack_id.as_str()),
+        Some(rot1.durable_ack_id.as_str())
+    );
+
+    // Verify monotonic durable_rev guard directly in SQLite `BEGIN IMMEDIATE` transaction!
+    let mut stale = loaded.clone();
+    stale.current_route_gen = 1;
+    assert!(matches!(store2.save(&stale), Err(RelayError::Storage(_))));
+
+    let server2 = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store2, ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let addr2 = server2.local_addr();
+
+    // Attacker cannot hijack persisted SQLite route; stale route_gen=1 rejected.
+    assert!(matches!(
+        RelayHomeClient::connect_tcp(addr2, "home-sql", 2, &attacker_key, mux_cfg.clone()).await,
+        Err(RelayError::AuthFailed(_))
+    ));
+    assert!(matches!(
+        RelayHomeClient::connect_tcp(addr2, "home-sql", 1, &owner_key, mux_cfg.clone()).await,
+        Err(RelayError::AuthFailed(_))
+    ));
+
+    // Owner reconnects, replays lost ACK idempotently, and serves gen-2 clients.
+    let mut home2 =
+        RelayHomeClient::connect_tcp(addr2, "home-sql", 2, &owner_key, mux_cfg.clone()).await.unwrap();
+    let rot_replay = home2.rotate_route_gen(2, 5_000).await.unwrap();
+    assert_eq!(rot_replay.durable_ack_id, rot1.durable_ack_id);
+    assert_eq!(rot_replay.overlap_until_ms, rot1.overlap_until_ms);
+
+    home2.sync_revocations(2, vec![], vec![r1, r2]).await.unwrap();
+    let c2 = RelayClient::connect_tcp(
+        addr2,
+        "home-sql",
+        &s2,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .unwrap();
+    c2.close();
+    home2.close();
+}
+
+/// Round-3 P1 #3: Dropping `open_stream()` BEFORE the peer ever calls `accept_stream()`
+/// delivers a pre-accept `RST(stream_id, stream_gen)` that cancels the queued entry in
+/// `pending_inbound_opens` — neither endpoint leaks a slot (`max_streams = 1`), no stale `ACK`
+/// is sent, and a subsequent `open_stream()` succeeds cleanly.
+#[tokio::test]
+async fn r3_p1_3_pre_accept_rst_cancels_pending_inbound_open_with_max_streams_1() {
+    let mut cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    cfg.max_streams = 1;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (c_ws_res, s_ws_res) = tokio::join!(
+        client_async("ws://localhost/".into_client_request().unwrap(), client_io),
+        accept_async(server_io),
+    );
+    let (c_mux, _c_opens, _c_ctrl) = MuxSession::spawn(c_ws_res.unwrap().0, cfg.clone(), 1, None).unwrap();
+    let (s_mux, mut s_opens, _s_ctrl) = MuxSession::spawn(s_ws_res.unwrap(), cfg.clone(), 2, None).unwrap();
+
+    // 1. Client polls `open_stream()` once to enqueue `OPEN(1, 1)` onto the wire.
+    let mut open_fut = Box::pin(c_mux.open_stream(OpenMeta {
+        purpose: TicketPurpose::DeviceStream,
+        ticket_id: None,
+        route_gen: Some(1),
+    }));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(open_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    // Give server's reader time to receive `OPEN(1, 1)` into `pending_inbound_opens` and `s_opens`
+    // WITHOUT calling `accept_stream()` yet!
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(s_mux.active_stream_count(), 0);
+
+    // 2. Drop `open_fut` BEFORE server ever calls `accept` -> client emits pre-accept `RST(1, 1)`!
+    drop(open_fut);
+
+    // Wait for `RST(1, 1)` to arrive and cancel `pending_inbound_opens[1]` on server!
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(c_mux.active_stream_count(), 0);
+    assert_eq!(s_mux.active_stream_count(), 0);
+
+    // 3. Server calls `accept_next_stream(&mut s_opens)` while client opens a brand-new stream
+    //    on the SAME `max_streams = 1` connection: the cancelled OPEN(1, 1) MUST be skipped
+    //    without allocating a live slot or emitting ACK, and stream 2 MUST succeed!
+    let server_accept = tokio::spawn(async move {
+        let mut s = MuxSession::accept_next_stream(&mut s_opens)
+            .await
+            .expect("second valid stream must be accepted after skipping cancelled pre-accept OPEN");
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        s.shutdown().await.unwrap();
+        got
+    });
+
+    let mut c2 = c_mux
+        .open_stream(OpenMeta { purpose: TicketPurpose::DeviceStream, ticket_id: None, route_gen: Some(1) })
+        .await
+        .expect("subsequent open_stream with max_streams=1 must succeed after pre-accept RST");
+    c2.write_all(b"pre-accept-rst-skipped-cleanly").await.unwrap();
+    c2.shutdown().await.unwrap();
+    let got = server_accept.await.unwrap();
+    assert_eq!(got, b"pre-accept-rst-skipped-cleanly");
+
+    drop(c2);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if c_mux.active_stream_count() == 0 && s_mux.active_stream_count() == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected both sides active == 0, got client={}, server={}",
+            c_mux.active_stream_count(),
+            s_mux.active_stream_count()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     c_mux.close();
     s_mux.close();

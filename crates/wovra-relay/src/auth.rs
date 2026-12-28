@@ -20,18 +20,17 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
-    fs::{self, File},
-    io::Write,
+    fmt, fs,
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::{fs::File, io::Write};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
@@ -546,6 +545,9 @@ pub struct RotationReceipt {
 #[serde(deny_unknown_fields)]
 pub struct DurableRouteMetadata {
     pub home_route_id: String,
+    /// Strictly monotonic durable revision number guarding against stale delayed saves.
+    #[serde(default)]
+    pub durable_rev: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_home_pubkey_b64: Option<String>,
     pub current_route_gen: u64,
@@ -560,9 +562,33 @@ pub struct DurableRouteMetadata {
 }
 
 /// Pluggable durable storage for non-secret route ownership and planned rotation metadata.
+///
+/// Implementations enforce strictly monotonic `durable_rev` (and non-decreasing `current_route_gen`)
+/// so a stale delayed write can never overwrite a newer acknowledged registration or rotation.
 pub trait RouteMetadataStore: Send + Sync {
     fn load(&self, home_route_id: &str) -> Result<Option<DurableRouteMetadata>>;
     fn save(&self, meta: &DurableRouteMetadata) -> Result<()>;
+}
+
+fn check_monotonic_durable_update(
+    existing: Option<&DurableRouteMetadata>,
+    incoming: &DurableRouteMetadata,
+) -> Result<()> {
+    if let Some(prev) = existing {
+        if incoming.durable_rev <= prev.durable_rev {
+            return Err(RelayError::Storage(format!(
+                "stale durable_rev {} <= existing {} for route '{}'",
+                incoming.durable_rev, prev.durable_rev, incoming.home_route_id
+            )));
+        }
+        if incoming.current_route_gen < prev.current_route_gen {
+            return Err(RelayError::Storage(format!(
+                "stale current_route_gen {} < existing {} for route '{}'",
+                incoming.current_route_gen, prev.current_route_gen, incoming.home_route_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// In-memory `RouteMetadataStore` (default for embedded tests and DO-like durable storage simulation).
@@ -585,16 +611,160 @@ impl RouteMetadataStore for InMemoryRouteMetadataStore {
 
     fn save(&self, meta: &DurableRouteMetadata) -> Result<()> {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        check_monotonic_durable_update(map.get(&meta.home_route_id), meta)?;
         map.insert(meta.home_route_id.clone(), meta.clone());
         Ok(())
     }
 }
 
-/// Atomic file-backed JSON + `fsync` `RouteMetadataStore` for standalone relay persistence.
+/// Cross-platform crash-safe atomic `RouteMetadataStore` backed by SQLite
+/// (`PRAGMA synchronous = FULL`, `BEGIN IMMEDIATE` transactions, monotonic `durable_rev` guard).
+///
+/// Works identically on macOS, Linux, and Windows with `#![forbid(unsafe_code)]`.
+pub struct SqliteRouteMetadataStore {
+    conn: Mutex<rusqlite::Connection>,
+}
+
+impl fmt::Debug for SqliteRouteMetadataStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqliteRouteMetadataStore").finish()
+    }
+}
+
+impl SqliteRouteMetadataStore {
+    /// Open or create a crash-safe SQLite durable route metadata store at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = rusqlite::Connection::open(path)
+            .map_err(|e| RelayError::Storage(format!("open sqlite metadata store: {e}")))?;
+        Self::init_conn(conn)
+    }
+
+    /// Open an in-memory SQLite store (primarily for tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = rusqlite::Connection::open_in_memory()
+            .map_err(|e| RelayError::Storage(format!("open in-memory sqlite store: {e}")))?;
+        Self::init_conn(conn)
+    }
+
+    fn init_conn(conn: rusqlite::Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS route_metadata (
+                 home_route_id TEXT PRIMARY KEY NOT NULL,
+                 durable_rev INTEGER NOT NULL,
+                 current_route_gen INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL
+             ) STRICT;",
+        )
+        .map_err(|e| RelayError::Storage(format!("init sqlite metadata schema: {e}")))?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+}
+
+impl RouteMetadataStore for SqliteRouteMetadataStore {
+    fn load(&self, home_route_id: &str) -> Result<Option<DurableRouteMetadata>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare_cached("SELECT payload_json FROM route_metadata WHERE home_route_id = ?1")
+            .map_err(|e| RelayError::Storage(format!("prepare sqlite load: {e}")))?;
+        let mut rows = stmt
+            .query(rusqlite::params![home_route_id])
+            .map_err(|e| RelayError::Storage(format!("query sqlite load: {e}")))?;
+        let Some(row) = rows.next().map_err(|e| RelayError::Storage(format!("read sqlite row: {e}")))? else {
+            return Ok(None);
+        };
+        let payload: String =
+            row.get(0).map_err(|e| RelayError::Storage(format!("read sqlite payload column: {e}")))?;
+        let meta: DurableRouteMetadata = serde_json::from_str(&payload)
+            .map_err(|e| RelayError::Protocol(format!("corrupt sqlite route metadata: {e}")))?;
+        if meta.home_route_id != home_route_id {
+            return Err(RelayError::Protocol("route metadata home_route_id mismatch".into()));
+        }
+        Ok(Some(meta))
+    }
+
+    fn save(&self, meta: &DurableRouteMetadata) -> Result<()> {
+        let payload = serde_json::to_string(meta)
+            .map_err(|e| RelayError::Protocol(format!("serialize route metadata: {e}")))?;
+        let rev_i64 = i64::try_from(meta.durable_rev)
+            .map_err(|_| RelayError::Storage("durable_rev exceeds SQLite INTEGER range".into()))?;
+        let gen_i64 = i64::try_from(meta.current_route_gen)
+            .map_err(|_| RelayError::Storage("current_route_gen exceeds SQLite INTEGER range".into()))?;
+
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| RelayError::Storage(format!("begin sqlite transaction: {e}")))?;
+
+        let existing: Option<(i64, i64)> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT durable_rev, current_route_gen FROM route_metadata WHERE home_route_id = ?1",
+                )
+                .map_err(|e| RelayError::Storage(format!("prepare sqlite check: {e}")))?;
+            let mut rows = stmt
+                .query(rusqlite::params![&meta.home_route_id])
+                .map_err(|e| RelayError::Storage(format!("query sqlite check: {e}")))?;
+            match rows.next().map_err(|e| RelayError::Storage(format!("read sqlite check row: {e}")))? {
+                Some(r) => {
+                    let prev_rev: i64 =
+                        r.get(0).map_err(|e| RelayError::Storage(format!("read prev durable_rev: {e}")))?;
+                    let prev_gen: i64 =
+                        r.get(1).map_err(|e| RelayError::Storage(format!("read prev route_gen: {e}")))?;
+                    Some((prev_rev, prev_gen))
+                }
+                None => None,
+            }
+        };
+
+        if let Some((prev_rev, prev_gen)) = existing {
+            if rev_i64 <= prev_rev {
+                return Err(RelayError::Storage(format!(
+                    "stale durable_rev {} <= existing {} for route '{}'",
+                    meta.durable_rev, prev_rev, meta.home_route_id
+                )));
+            }
+            if gen_i64 < prev_gen {
+                return Err(RelayError::Storage(format!(
+                    "stale current_route_gen {} < existing {} for route '{}'",
+                    meta.current_route_gen, prev_gen, meta.home_route_id
+                )));
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO route_metadata (home_route_id, durable_rev, current_route_gen, payload_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(home_route_id) DO UPDATE SET
+                 durable_rev = excluded.durable_rev,
+                 current_route_gen = excluded.current_route_gen,
+                 payload_json = excluded.payload_json",
+            rusqlite::params![&meta.home_route_id, rev_i64, gen_i64, &payload],
+        )
+        .map_err(|e| RelayError::Storage(format!("upsert sqlite route metadata: {e}")))?;
+
+        tx.commit().map_err(|e| RelayError::Storage(format!("commit sqlite route metadata: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Atomic file-backed JSON + `fsync` + POSIX rename `RouteMetadataStore` (Unix only).
+///
+/// On non-Unix platforms (e.g. Windows), `save()` explicitly fails closed because POSIX atomic
+/// overwrite via `rename` is unavailable; use [`SqliteRouteMetadataStore`] for cross-platform
+/// crash-safe durability.
 #[derive(Debug)]
 pub struct FileRouteMetadataStore {
     dir: PathBuf,
     write_lock: Mutex<()>,
+    #[cfg(unix)]
     tmp_counter: AtomicU64,
 }
 
@@ -602,18 +772,20 @@ impl FileRouteMetadataStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir, write_lock: Mutex::new(()), tmp_counter: AtomicU64::new(1) })
+        Ok(Self {
+            dir,
+            write_lock: Mutex::new(()),
+            #[cfg(unix)]
+            tmp_counter: AtomicU64::new(1),
+        })
     }
 
     fn path_for(&self, home_route_id: &str) -> PathBuf {
         let hash = sha256_hex(home_route_id.as_bytes());
         self.dir.join(format!("route-{}.json", &hash[..32]))
     }
-}
 
-impl RouteMetadataStore for FileRouteMetadataStore {
-    fn load(&self, home_route_id: &str) -> Result<Option<DurableRouteMetadata>> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    fn load_unlocked(&self, home_route_id: &str) -> Result<Option<DurableRouteMetadata>> {
         let path = self.path_for(home_route_id);
         match fs::read(&path) {
             Ok(bytes) => {
@@ -628,9 +800,20 @@ impl RouteMetadataStore for FileRouteMetadataStore {
             Err(e) => Err(RelayError::Io(e)),
         }
     }
+}
 
+impl RouteMetadataStore for FileRouteMetadataStore {
+    fn load(&self, home_route_id: &str) -> Result<Option<DurableRouteMetadata>> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_unlocked(home_route_id)
+    }
+
+    #[cfg(unix)]
     fn save(&self, meta: &DurableRouteMetadata) -> Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = self.load_unlocked(&meta.home_route_id)?;
+        check_monotonic_durable_update(existing.as_ref(), meta)?;
+
         let final_path = self.path_for(&meta.home_route_id);
         let seq = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp_path = final_path.with_extension(format!("json.tmp.{seq}"));
@@ -649,41 +832,22 @@ impl RouteMetadataStore for FileRouteMetadataStore {
             return Err(RelayError::Io(err));
         }
 
-        #[cfg(unix)]
-        {
-            if let Err(err) = fs::rename(&tmp_path, &final_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(RelayError::Io(err));
-            }
-            // Propagate parent directory fsync failure cleanly!
-            let dir_file = File::open(&self.dir)?;
-            dir_file.sync_all()?;
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RelayError::Io(err));
         }
-        #[cfg(not(unix))]
-        {
-            let bak_path = final_path.with_extension(format!("json.bak.{seq}"));
-            let moved_old = if final_path.exists() {
-                if let Err(err) = fs::rename(&final_path, &bak_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(RelayError::Io(err));
-                }
-                true
-            } else {
-                false
-            };
-            if let Err(err) = fs::rename(&tmp_path, &final_path) {
-                let _ = fs::remove_file(&tmp_path);
-                if moved_old {
-                    // Restore last good file on replacement failure!
-                    let _ = fs::rename(&bak_path, &final_path);
-                }
-                return Err(RelayError::Io(err));
-            }
-            if moved_old {
-                let _ = fs::remove_file(&bak_path);
-            }
-        }
+        // Propagate parent directory fsync failure cleanly!
+        let dir_file = File::open(&self.dir)?;
+        dir_file.sync_all()?;
         Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn save(&self, _meta: &DurableRouteMetadata) -> Result<()> {
+        Err(RelayError::Storage(
+            "atomic file metadata replacement requires Unix; use SqliteRouteMetadataStore on non-Unix platforms"
+                .into(),
+        ))
     }
 }
 

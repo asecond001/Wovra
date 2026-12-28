@@ -236,7 +236,20 @@ pub struct IncomingOpenRequest {
 }
 
 impl IncomingOpenRequest {
+    /// Returns `true` if a matching `RST(stream_id, stream_gen)` already arrived before `accept()`.
+    pub fn is_cancelled(&self) -> bool {
+        let state = self.shared.lock_state();
+        match state.pending_inbound_opens.get(&self.stream_id) {
+            Some(p) => p.cancelled || p.stream_gen != self.stream_gen,
+            None => true,
+        }
+    }
+
     /// Accept the incoming stream, send `ACK(initial_stream_window)`, and return a `RelayByteStream`.
+    ///
+    /// Atomically verifies `pending_inbound_opens` under the mux lock: if the peer already sent
+    /// a pre-accept `RST(stream_id, stream_gen)`, returns `Err(RelayError::StreamReset { .. })`
+    /// WITHOUT allocating a live stream slot and WITHOUT sending `ACK`.
     pub fn accept(mut self) -> Result<RelayByteStream> {
         self.resolved = true;
         let stream_id = self.stream_id;
@@ -246,6 +259,18 @@ impl IncomingOpenRequest {
             .encode(self.shared.cfg.max_frame_slice)?;
 
         let mut state = self.shared.lock_state();
+        let pending = state.pending_inbound_opens.remove(&stream_id);
+        let cancelled_pre_accept = match pending {
+            Some(p) => p.cancelled || p.stream_gen != stream_gen,
+            None => true,
+        };
+        if cancelled_pre_accept {
+            return Err(RelayError::StreamReset {
+                stream_id,
+                code: ResetCode::Truncated,
+                reason: "stream reset by peer before accept".into(),
+            });
+        }
         if state.closed {
             return Err(RelayError::Closed);
         }
@@ -288,15 +313,21 @@ impl IncomingOpenRequest {
     pub fn reject(mut self, code: ResetCode, reason: impl Into<String>) {
         self.resolved = true;
         let mut state = self.shared.lock_state();
-        state.queue_orphan_rst(
-            self.stream_id,
-            self.stream_gen,
-            code,
-            reason.into(),
-            self.shared.cfg.max_frame_slice,
-        );
-        drop(state);
-        self.shared.writer_notify.notify_one();
+        let still_pending = state
+            .pending_inbound_opens
+            .remove(&self.stream_id)
+            .is_some_and(|p| !p.cancelled && p.stream_gen == self.stream_gen);
+        if still_pending {
+            state.queue_orphan_rst(
+                self.stream_id,
+                self.stream_gen,
+                code,
+                reason.into(),
+                self.shared.cfg.max_frame_slice,
+            );
+            drop(state);
+            self.shared.writer_notify.notify_one();
+        }
     }
 }
 
@@ -304,15 +335,21 @@ impl Drop for IncomingOpenRequest {
     fn drop(&mut self) {
         if !self.resolved {
             let mut state = self.shared.lock_state();
-            state.queue_orphan_rst(
-                self.stream_id,
-                self.stream_gen,
-                ResetCode::PeerDisconnected,
-                "incoming stream dropped before accept".into(),
-                self.shared.cfg.max_frame_slice,
-            );
-            drop(state);
-            self.shared.writer_notify.notify_one();
+            let still_pending = state
+                .pending_inbound_opens
+                .remove(&self.stream_id)
+                .is_some_and(|p| !p.cancelled && p.stream_gen == self.stream_gen);
+            if still_pending {
+                state.queue_orphan_rst(
+                    self.stream_id,
+                    self.stream_gen,
+                    ResetCode::PeerDisconnected,
+                    "incoming stream dropped before accept".into(),
+                    self.shared.cfg.max_frame_slice,
+                );
+                drop(state);
+                self.shared.writer_notify.notify_one();
+            }
         }
     }
 }
@@ -499,8 +536,16 @@ impl StreamEntry {
     }
 }
 
+struct PendingInboundOpen {
+    stream_gen: u64,
+    cancelled: bool,
+}
+
 struct MuxState {
     streams: HashMap<u32, StreamEntry>,
+    /// Inbound `OPEN` frames received and queued for `accept()`, tracked so pre-accept `RST`
+    /// cancels them cleanly without leaking slots or emitting stale `ACK`s.
+    pending_inbound_opens: HashMap<u32, PendingInboundOpen>,
     active_streams: usize,
     /// Monotonic outbound stream ID allocator (held under lock for atomic `OPEN` ordering).
     next_stream_id: u32,
@@ -668,6 +713,7 @@ impl MuxState {
         }
         self.closed = true;
         self.close_reason = Some(reason);
+        self.pending_inbound_opens.clear();
         let ids: Vec<u32> = self.streams.keys().copied().collect();
         let mut waiters = self.take_mem_waiters();
         for id in ids {
@@ -752,6 +798,7 @@ impl MuxSession {
             global_mem,
             state: Mutex::new(MuxState {
                 streams: HashMap::new(),
+                pending_inbound_opens: HashMap::new(),
                 active_streams: 0,
                 next_stream_id: start_id,
                 next_stream_gen: 1,
@@ -793,6 +840,19 @@ impl MuxSession {
     /// `OPEN` frames in strictly monotonic `stream_gen` order.
     pub async fn open_stream(&self, meta: OpenMeta) -> Result<RelayByteStream> {
         self.open_stream_internal(None, meta).await
+    }
+
+    /// Dequeue and accept the next valid inbound stream, automatically skipping any queued
+    /// `OPEN` frames that were already cancelled by a pre-accept `RST(stream_id, stream_gen)`.
+    pub async fn accept_next_stream(
+        open_rx: &mut mpsc::Receiver<IncomingOpenRequest>,
+    ) -> Option<RelayByteStream> {
+        while let Some(req) = open_rx.recv().await {
+            if let Ok(stream) = req.accept() {
+                return Some(stream);
+            }
+        }
+        None
     }
 
     /// Open a stream with explicit `(stream_id, stream_gen)` — primarily for chaos/security tests
@@ -1690,6 +1750,7 @@ async fn run_reader_loop<S>(
                         || stream_gen <= state.highest_inbound_open_gen
                         || stream_gen <= prev_for_id
                         || state.streams.contains_key(&stream_id)
+                        || state.pending_inbound_opens.contains_key(&stream_id)
                     {
                         Some((ResetCode::StaleStreamGen, "STALE_STREAM_GEN"))
                     } else if initial_window == 0 {
@@ -1697,6 +1758,11 @@ async fn run_reader_loop<S>(
                     } else {
                         state.highest_inbound_open_gen = stream_gen;
                         state.record_stream_gen(stream_id, stream_gen);
+                        // Record pending inbound OPEN BEFORE queuing for accept_stream() so
+                        // a pre-accept RST cancels it cleanly!
+                        state
+                            .pending_inbound_opens
+                            .insert(stream_id, PendingInboundOpen { stream_gen, cancelled: false });
                         None
                     }
                 };
@@ -1719,6 +1785,7 @@ async fn run_reader_loop<S>(
                 };
                 if open_tx.try_send(req).is_err() {
                     let mut state = shared.lock_state();
+                    state.pending_inbound_opens.remove(&stream_id);
                     state.queue_orphan_rst(
                         stream_id,
                         stream_gen,
@@ -1964,7 +2031,14 @@ async fn run_reader_loop<S>(
             Frame::Rst { stream_id, stream_gen, code, reason } => {
                 let waiters = {
                     let mut state = shared.lock_state();
-                    if let Some(s) = state.streams.get(&stream_id)
+                    if let Some(pending) = state.pending_inbound_opens.get_mut(&stream_id)
+                        && pending.stream_gen == stream_gen
+                    {
+                        // Pre-accept RST arrived while OPEN was still queued — mark cancelled
+                        // immediately so accept() skips it without allocating a slot or sending ACK!
+                        pending.cancelled = true;
+                        Vec::new()
+                    } else if let Some(s) = state.streams.get(&stream_id)
                         && s.stream_gen == stream_gen
                     {
                         state

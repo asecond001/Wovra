@@ -131,6 +131,8 @@ pub struct DoHibernationStateMachine {
     pub pinned_home_pubkey: Option<[u8; 32]>,
     /// Persisted in DO durable storage across hibernation.
     pub durable_min_route_gen: u64,
+    /// Strictly monotonic durable revision number persisted with `DurableRouteMetadata`.
+    pub durable_rev: u64,
     /// Volatile recovery state.
     pub state: RelayState,
     /// Volatile ticket & revocation registry (cleared on hibernation wake, while durable
@@ -148,6 +150,7 @@ impl DoHibernationStateMachine {
             home_route_id: home_route_id.into(),
             pinned_home_pubkey: None,
             durable_min_route_gen: 1,
+            durable_rev: 0,
             state: RelayState::AwaitingHomeReregisterAndRevocationSync,
             tickets: TicketRegistry::new(),
             staged_sync: None,
@@ -168,6 +171,7 @@ impl DoHibernationStateMachine {
             sm.pinned_home_pubkey = Some(pk);
         }
         sm.durable_min_route_gen = meta.current_route_gen.max(1);
+        sm.durable_rev = meta.durable_rev;
         sm.tickets.restore_durable_rotation(&meta, now_ms);
         Ok(sm)
     }
@@ -180,6 +184,7 @@ impl DoHibernationStateMachine {
         };
         DurableRouteMetadata {
             home_route_id: self.home_route_id.clone(),
+            durable_rev: self.durable_rev,
             pinned_home_pubkey_b64: self.pinned_home_pubkey.map(|pk| URL_SAFE_NO_PAD.encode(pk)),
             current_route_gen: self.durable_min_route_gen.max(self.tickets.current_route_gen()),
             previous_route_gen,
@@ -269,6 +274,7 @@ impl DoHibernationStateMachine {
         };
         let durable_meta = DurableRouteMetadata {
             home_route_id: self.home_route_id.clone(),
+            durable_rev: self.durable_rev.saturating_add(1),
             pinned_home_pubkey_b64: self.pinned_home_pubkey.map(|pk| URL_SAFE_NO_PAD.encode(pk)),
             current_route_gen: route_gen.max(self.durable_min_route_gen),
             previous_route_gen,
@@ -311,6 +317,7 @@ impl DoHibernationStateMachine {
             now_ms,
         )?;
         self.durable_min_route_gen = prepared.route_gen;
+        self.durable_rev = prepared.durable_meta.durable_rev;
         self.staged_sync = None;
         self.state = RelayState::Active;
         Ok(())

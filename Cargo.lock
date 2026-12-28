@@ -1985,6 +1985,7 @@ dependencies = [
  "http",
  "rcgen",
  "ring",
+ "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",

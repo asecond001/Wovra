@@ -30,9 +30,9 @@ pub use auth::{
     HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE, HomeRegistrationKey, HomeRegistrationProof,
     HomeRegistrationVerifyContext, InMemoryRouteMetadataStore, IssuedTicketRecord, MAX_PAIRING_TICKET_TTL_MS,
     MAX_ROUTE_ROTATION_OVERLAP_MS, RedactedTicket, ReplayProtector, RotationReceipt, RouteMetadataStore,
-    RouteRotationResult, TicketIssuer, TicketPurpose, TicketRegistry, compute_revocation_snapshot_digest,
-    now_wall_ms, redact_ticket_for_log, reject_ticket_in_query, validate_qr_v2_relay_separation,
-    verify_home_registration,
+    RouteRotationResult, SqliteRouteMetadataStore, TicketIssuer, TicketPurpose, TicketRegistry,
+    ValidatedSyncRotationState, compute_revocation_snapshot_digest, now_wall_ms, redact_ticket_for_log,
+    reject_ticket_in_query, validate_qr_v2_relay_separation, verify_home_registration,
 };
 pub use client::{IncomingRelayStream, RelayClient, RelayHomeClient, TicketTransport};
 pub use do_contract::{

@@ -135,12 +135,29 @@ struct RelayInner {
     next_conn_id: AtomicU64,
     next_bridge_id: AtomicU64,
     homes: Mutex<HashMap<String, HomeSlot>>,
+    /// Per-`home_route_id` async mutex serializing registration, single/chunked `RevocationSync`,
+    /// and `RotateRouteGen` across ownership check, durable `RouteMetadataStore::save`, and commit.
+    route_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     diag_logs: Mutex<VecDeque<String>>,
 }
 
 impl RelayInner {
     fn lock_homes(&self) -> std::sync::MutexGuard<'_, HashMap<String, HomeSlot>> {
         self.homes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn route_mutation_lock(&self, home_route_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.route_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            locks.entry(home_route_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    async fn save_metadata(&self, meta: crate::auth::DurableRouteMetadata) -> Result<()> {
+        let store = Arc::clone(&self.cfg.metadata_store);
+        tokio::task::spawn_blocking(move || store.save(&meta))
+            .await
+            .map_err(|e| RelayError::Storage(format!("metadata store task panicked: {e}")))?
     }
 
     fn record_log(&self, line: String) {
@@ -240,6 +257,7 @@ impl RelayServer {
             next_conn_id: AtomicU64::new(1),
             next_bridge_id: AtomicU64::new(1),
             homes: Mutex::new(HashMap::new()),
+            route_locks: Mutex::new(HashMap::new()),
             diag_logs: Mutex::new(VecDeque::new()),
             cfg,
         });
@@ -488,17 +506,6 @@ async fn handle_home_connection(
         }
     });
 
-    // Hydrate durable metadata for this home_route_id BEFORE accepting registration.
-    if let Err(e) = inner.ensure_home_slot(&home_route_id) {
-        let _ = mux.send_control(ControlMessage::ControlError {
-            code: ResetCode::ProtocolError,
-            reason: e.to_string(),
-        });
-        mux.flush_control(Duration::from_millis(500)).await;
-        reject_opens.abort();
-        return Err(e);
-    }
-
     // Step 1: Send Ed25519 registration challenge nonce.
     let challenge_nonce = random_token_b64(32)?;
     let server_time_ms = now_wall_ms();
@@ -530,22 +537,84 @@ async fn handle_home_connection(
         }
     };
 
+    let route_lock = inner.route_mutation_lock(&home_route_id);
     let my_conn_id = inner.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let (reg_result, durable_meta, prev_home_to_close, prev_bridges_to_reset) = {
-        let mut homes = inner.lock_homes();
-        let slot = homes.entry(home_route_id.clone()).or_insert_with(|| {
-            HomeSlot::from_state_machine(DoHibernationStateMachine::new(home_route_id.clone()))
-        });
-        match slot.do_sm.on_home_register(&proof, &challenge_nonce, now_wall_ms()) {
-            Ok(()) => {
-                let meta = slot.do_sm.to_durable_metadata();
-                let prev_home = slot.home_mux.replace(Arc::clone(&mux));
-                slot.home_conn_id = my_conn_id;
-                let prev_bridges: Vec<ActiveBridge> = slot.bridges.drain().map(|(_, b)| b).collect();
-                (Ok(proof.route_gen), Some(meta), prev_home, prev_bridges)
-            }
-            Err(e) => (Err(e), None, None, Vec::new()),
+
+    // Serialize registration ownership check + durable metadata save + in-memory commit per route!
+    let (route_gen, prev_home_to_close, prev_bridges_to_reset) = {
+        let _route_guard = route_lock.lock().await;
+        if let Err(e) = inner.ensure_home_slot(&home_route_id) {
+            let _ = mux.send_control(ControlMessage::ControlError {
+                code: ResetCode::ProtocolError,
+                reason: e.to_string(),
+            });
+            mux.flush_control(Duration::from_millis(500)).await;
+            reject_opens.abort();
+            return Err(e);
         }
+
+        let reg_res = {
+            let mut homes = inner.lock_homes();
+            let slot = homes.entry(home_route_id.clone()).or_insert_with(|| {
+                HomeSlot::from_state_machine(DoHibernationStateMachine::new(home_route_id.clone()))
+            });
+            let prev_pinned = slot.do_sm.pinned_home_pubkey;
+            let prev_min_gen = slot.do_sm.durable_min_route_gen;
+            let prev_state = slot.do_sm.state;
+            match slot.do_sm.on_home_register(&proof, &challenge_nonce, now_wall_ms()) {
+                Ok(()) => {
+                    let mut meta = slot.do_sm.to_durable_metadata();
+                    meta.durable_rev = slot.do_sm.durable_rev.saturating_add(1);
+                    Ok((proof.route_gen, meta, prev_pinned, prev_min_gen, prev_state))
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        let (route_gen, candidate_meta, prev_pinned, prev_min_gen, prev_state) = match reg_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = mux.send_control(ControlMessage::ControlError {
+                    code: ResetCode::TicketInvalid,
+                    reason: e.to_string(),
+                });
+                mux.flush_control(Duration::from_millis(500)).await;
+                reject_opens.abort();
+                return Err(e);
+            }
+        };
+
+        // Persist durably BEFORE switching route ownership or acknowledging!
+        if let Err(e) = inner.save_metadata(candidate_meta.clone()).await {
+            {
+                let mut homes = inner.lock_homes();
+                if let Some(slot) = homes.get_mut(&home_route_id) {
+                    slot.do_sm.pinned_home_pubkey = prev_pinned;
+                    slot.do_sm.durable_min_route_gen = prev_min_gen;
+                    slot.do_sm.state = prev_state;
+                }
+            }
+            let _ = mux.send_control(ControlMessage::ControlError {
+                code: ResetCode::ProtocolError,
+                reason: format!("persist home registration metadata failed: {e}"),
+            });
+            mux.flush_control(Duration::from_millis(500)).await;
+            reject_opens.abort();
+            return Err(e);
+        }
+
+        let (prev_home, prev_bridges) = {
+            let mut homes = inner.lock_homes();
+            let slot = homes.entry(home_route_id.clone()).or_insert_with(|| {
+                HomeSlot::from_state_machine(DoHibernationStateMachine::new(home_route_id.clone()))
+            });
+            slot.do_sm.durable_rev = candidate_meta.durable_rev;
+            let prev_home = slot.home_mux.replace(Arc::clone(&mux));
+            slot.home_conn_id = my_conn_id;
+            let prev_bridges: Vec<ActiveBridge> = slot.bridges.drain().map(|(_, b)| b).collect();
+            (prev_home, prev_bridges)
+        };
+        (route_gen, prev_home, prev_bridges)
     };
 
     if let Some(old_home) = prev_home_to_close {
@@ -556,32 +625,6 @@ async fn handle_home_connection(
         b.client_reset.reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
         b.home_reset.reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
     }
-
-    let route_gen = match reg_result {
-        Ok(g) => {
-            if let Some(meta) = durable_meta
-                && let Err(e) = inner.cfg.metadata_store.save(&meta)
-            {
-                let _ = mux.send_control(ControlMessage::ControlError {
-                    code: ResetCode::ProtocolError,
-                    reason: format!("persist home registration metadata failed: {e}"),
-                });
-                mux.flush_control(Duration::from_millis(500)).await;
-                reject_opens.abort();
-                return Err(e);
-            }
-            g
-        }
-        Err(e) => {
-            let _ = mux.send_control(ControlMessage::ControlError {
-                code: ResetCode::TicketInvalid,
-                reason: e.to_string(),
-            });
-            mux.flush_control(Duration::from_millis(500)).await;
-            reject_opens.abort();
-            return Err(e);
-        }
-    };
 
     inner.record_log(format!(
         "home_registered home_route_id={home_route_id} route_gen={route_gen} state=AwaitingRevocationSync"
@@ -612,6 +655,9 @@ async fn handle_home_connection(
                     });
                     continue;
                 }
+                // Hold per-route mutex across ownership check, durable save, and commit!
+                let _route_guard = route_lock.lock().await;
+
                 // Phase 1: Validate & prepare candidate durable metadata WITHOUT mutating state!
                 let prepared = {
                     let homes = inner.lock_homes();
@@ -643,7 +689,7 @@ async fn handle_home_connection(
                 };
 
                 // Phase 2: Persist durably BEFORE transitioning to Active or returning ACK!
-                if let Err(e) = inner.cfg.metadata_store.save(&prepared.durable_meta) {
+                if let Err(e) = inner.save_metadata(prepared.durable_meta.clone()).await {
                     let _ = mux.send_control(ControlMessage::ControlError {
                         code: ResetCode::ProtocolError,
                         reason: format!("persist RevocationSync metadata failed: {e}"),
@@ -677,6 +723,7 @@ async fn handle_home_connection(
                     }
                     (res.map(|()| slot.do_sm.state == RelayState::Active), to_kill)
                 };
+                drop(_route_guard);
 
                 for b in revoked_bridges {
                     b.client_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
@@ -716,6 +763,9 @@ async fn handle_home_connection(
                     });
                     continue;
                 }
+                // Hold per-route mutex across ownership check, staging, durable save, and commit!
+                let _route_guard = route_lock.lock().await;
+
                 // Phase 1: Stage chunk; when complete, prepare WITHOUT transitioning to Active yet!
                 let chunk_stage = {
                     let mut homes = inner.lock_homes();
@@ -742,7 +792,6 @@ async fn handle_home_connection(
 
                 let prepared = match chunk_stage {
                     Ok(PreparedRevocationSyncChunk::Staged { .. }) => {
-                        // Do NOT acknowledge or activate until ALL chunks arrive and persist!
                         continue;
                     }
                     Ok(PreparedRevocationSyncChunk::ReadyToCommit(p)) => *p,
@@ -756,7 +805,7 @@ async fn handle_home_connection(
                 };
 
                 // Phase 2: Persist durably BEFORE transitioning to Active or returning ACK!
-                if let Err(e) = inner.cfg.metadata_store.save(&prepared.durable_meta) {
+                if let Err(e) = inner.save_metadata(prepared.durable_meta.clone()).await {
                     let _ = mux.send_control(ControlMessage::ControlError {
                         code: ResetCode::ProtocolError,
                         reason: format!("persist chunked RevocationSync metadata failed: {e}"),
@@ -791,6 +840,7 @@ async fn handle_home_connection(
                     }
                     (res.map(|()| slot.do_sm.state == RelayState::Active), to_kill)
                 };
+                drop(_route_guard);
 
                 for b in revoked_bridges {
                     b.client_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
@@ -878,6 +928,9 @@ async fn handle_home_connection(
                 let _ = mux.send_control(ControlMessage::RevokeTicketAck { ticket_id, terminated_streams });
             }
             ControlMessage::RotateRouteGen { new_route_gen, overlap_window_ms } => {
+                // Hold per-route mutex across ownership check, durable save, and commit!
+                let _route_guard = route_lock.lock().await;
+
                 // Phase 1: Plan rotation without mutating in-memory state yet.
                 let planned = {
                     let homes = inner.lock_homes();
@@ -892,6 +945,7 @@ async fn handle_home_connection(
                         .plan_rotate_route_gen(new_route_gen, overlap_window_ms, now_wall_ms())
                         .map(|(rot, is_replay)| {
                             let mut meta = slot.do_sm.to_durable_metadata();
+                            meta.durable_rev = slot.do_sm.durable_rev.saturating_add(1);
                             meta.current_route_gen = rot.active_route_gen;
                             meta.previous_route_gen = rot.previous_route_gen;
                             meta.overlap_expires_at_ms = rot.previous_route_gen.map(|_| rot.overlap_until_ms);
@@ -909,7 +963,7 @@ async fn handle_home_connection(
                 match planned {
                     Ok((rot, is_replay, candidate_meta)) => {
                         // Phase 2: Persist durably BEFORE committing in memory and returning ACK!
-                        if !is_replay && let Err(e) = inner.cfg.metadata_store.save(&candidate_meta) {
+                        if !is_replay && let Err(e) = inner.save_metadata(candidate_meta.clone()).await {
                             let _ = mux.send_control(ControlMessage::ControlError {
                                 code: ResetCode::ProtocolError,
                                 reason: format!("durable route rotation persist failed: {e}"),
@@ -926,7 +980,9 @@ async fn handle_home_connection(
                             }
                             slot.do_sm.tickets.commit_rotate_route_gen(&rot);
                             slot.do_sm.durable_min_route_gen = rot.active_route_gen;
+                            slot.do_sm.durable_rev = candidate_meta.durable_rev;
                         }
+                        drop(_route_guard);
                         let _ = mux.send_control(ControlMessage::RotateRouteGenAck {
                             active_route_gen: rot.active_route_gen,
                             previous_route_gen: rot.previous_route_gen,
@@ -935,6 +991,7 @@ async fn handle_home_connection(
                         });
                     }
                     Err(e) => {
+                        drop(_route_guard);
                         let _ = mux.send_control(ControlMessage::ControlError {
                             code: ResetCode::ProtocolError,
                             reason: e.to_string(),
@@ -1095,6 +1152,11 @@ async fn handle_client_open(
     session_purpose: TicketPurpose,
     req: IncomingOpenRequest,
 ) {
+    // 0. If client already sent RST before accept, skip immediately without reserving permits!
+    if req.is_cancelled() {
+        return;
+    }
+
     // 1. Enforce strict ticket purpose binding (pairing_route_ticket NEVER opens DeviceStream!).
     if req.meta.purpose != session_purpose {
         req.reject(
