@@ -291,6 +291,7 @@ pub(super) fn budget_reject(e: budget::BudgetError) -> Reject {
 }
 
 /// Ensures a durable `CommandControlState` exists for `parent_budget`.
+/// R3 P1 #10: Persists a restart-safe `deadline_wall_ms` computed from `now.wall_ms + max_duration_ms`.
 pub(super) fn ensure_control(
     tx: &mut Tx<'_>,
     parent_budget: &str,
@@ -299,10 +300,18 @@ pub(super) fn ensure_control(
     if let Some(c) = tx.u().command_controls.get(parent_budget) {
         return c.clone();
     }
+    let max_ms = tx
+        .u()
+        .policy
+        .as_ref()
+        .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
+    let deadline_wall_ms = if max_ms > 0 { tx.now.wall_ms.saturating_add(max_ms) } else { 0 };
     let ctrl = CommandControlState {
         parent_budget: parent_budget.to_owned(),
         origin_command_id: origin_command_id.to_owned(),
         started_at_mono_ms: tx.now.mono_ms,
+        started_at_wall_ms: tx.now.wall_ms,
+        deadline_wall_ms,
         replans: 0,
         clarifications: 0,
         subagents_spawned: 0,
@@ -314,33 +323,64 @@ pub(super) fn ensure_control(
     ctrl
 }
 
-pub(super) fn check_duration(tx: &Tx<'_>, ctrl: &CommandControlState) -> Result<(), Reject> {
+/// R3 P1 #10: Restart-safe remaining command duration in milliseconds.
+/// Uses `deadline_wall_ms.saturating_sub(now.wall_ms)` across restarts (when `now.mono_ms` resets
+/// below `started_at_mono_ms`) AND takes `min` with monotonic remaining within the same process.
+pub(super) fn remaining_for_control(tx: &Tx<'_>, ctrl: &CommandControlState) -> Option<u64> {
     let max_ms = tx
         .u()
         .policy
         .as_ref()
         .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
-    if max_ms > 0 && tx.now.mono_ms.saturating_sub(ctrl.started_at_mono_ms) >= max_ms {
+    if max_ms == 0 && ctrl.deadline_wall_ms == 0 {
+        return None;
+    }
+    let wall_rem = if ctrl.deadline_wall_ms > 0 {
+        let wall_deadline = if max_ms > 0 && ctrl.started_at_wall_ms > 0 {
+            ctrl.started_at_wall_ms.saturating_add(max_ms).min(ctrl.deadline_wall_ms)
+        } else {
+            ctrl.deadline_wall_ms
+        };
+        Some(wall_deadline.saturating_sub(tx.now.wall_ms))
+    } else if max_ms > 0 && ctrl.started_at_wall_ms > 0 {
+        Some(ctrl.started_at_wall_ms.saturating_add(max_ms).saturating_sub(tx.now.wall_ms))
+    } else {
+        None
+    };
+    let mono_rem = if max_ms > 0 && tx.now.mono_ms >= ctrl.started_at_mono_ms {
+        Some(ctrl.started_at_mono_ms.saturating_add(max_ms).saturating_sub(tx.now.mono_ms))
+    } else {
+        None
+    };
+    match (wall_rem, mono_rem) {
+        (Some(w), Some(m)) => Some(w.min(m)),
+        (Some(w), None) => Some(w),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
+}
+
+pub(super) fn check_duration(tx: &Tx<'_>, ctrl: &CommandControlState) -> Result<(), Reject> {
+    if remaining_for_control(tx, ctrl) == Some(0) {
         return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
     }
     Ok(())
+}
+
+/// R3 P1 #10: Remaining duration in milliseconds for `parent_budget` (covers tasks AND child jobs).
+pub(super) fn remaining_budget_ms(tx: &Tx<'_>, parent_budget: &str) -> Option<u64> {
+    if parent_budget.is_empty() {
+        return None;
+    }
+    let ctrl = tx.u().command_controls.get(parent_budget)?;
+    remaining_for_control(tx, ctrl)
 }
 
 /// P1 #10: Remaining duration in milliseconds for the command owning `task_id`.
 /// Returns `Some(0)` once `now >= command_deadline`, `None` when the task has no duration cap.
 pub(super) fn remaining_command_ms(tx: &Tx<'_>, task_id: &str) -> Option<u64> {
     let ext = tx.u().tasks.get(task_id)?;
-    let ctrl = tx.u().command_controls.get(&ext.parent_budget)?;
-    let max_ms = tx
-        .u()
-        .policy
-        .as_ref()
-        .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
-    if max_ms == 0 {
-        return None;
-    }
-    let deadline = ctrl.started_at_mono_ms.saturating_add(max_ms);
-    Some(deadline.saturating_sub(tx.now.mono_ms))
+    remaining_budget_ms(tx, &ext.parent_budget)
 }
 
 /// Creates a graph, or the next version of one. Every way to a plan ends here, and either all
@@ -359,6 +399,10 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
     if let Some(g) = &prev {
         if g.finished() || g.status == GraphStatus::CancelRequested || g.session != p.session {
             return Err(Reject::new(ErrorCode::VersionConflict, "the graph can no longer change"));
+        }
+        // R3 P0 #5: Refuse replanning while ANY allowance under the parent budget is CostUnknown/overrun.
+        if tx.u().budget.parent_has_cost_unknown(&g.parent_budget) {
+            return Err(conflict(g, "command budget has unresolved unknown cost or overrun"));
         }
         if p.plan.budget_units > g.budget_units {
             return Err(Reject::new(ErrorCode::BudgetExceeded, "a new plan cannot raise the graph budget"));
@@ -434,10 +478,15 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
             accepted: None,
             waiting_path: false,
         };
-        // Reuse needs all four to match. A changed ancestor changes the closure, so everything
-        // downstream of a change is checked again.
+        // Reuse needs all four to match PLUS valid frozen originating attempt host provenance
+        // and verified non-empty result_commit (R3 P0 #6 & #9).
         if let Some(o) = old.get(id)
             && let Some(done) = &o.accepted
+            && !done.result_commit.is_empty()
+            && {
+                let prov = jobs::provenance_of_task(tx, &done.task);
+                !prov.is_empty() && !prov.contains("")
+            }
             && node.closure_digest.is_some()
             && o.closure_digest == node.closure_digest
             && o.spec_digest == node.spec_digest
@@ -557,7 +606,7 @@ fn needs_approval(tx: &Tx<'_>, g: &Graph, nodes: &BTreeMap<String, GraphNode>) -
 /// to keep free for that; `None` stands for the single-Mac exception, which this never widens.
 fn verifier_check(tx: &Tx<'_>, g: &Graph, nodes: &BTreeMap<String, GraphNode>) -> Result<Option<String>, ()> {
     let specs: BTreeMap<_, _> = g.plan.nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
-    let mut executors: Vec<BTreeSet<String>> = vec![];
+    let mut node_reqs: Vec<(BTreeSet<String>, BTreeSet<String>)> = vec![];
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut all_needs: BTreeSet<String> = BTreeSet::new();
     let policy = tx.u().policy.clone().unwrap_or_default();
@@ -572,13 +621,17 @@ fn verifier_check(tx: &Tx<'_>, g: &Graph, nodes: &BTreeMap<String, GraphNode>) -
         node_needs.extend(tmpl.required_needs.iter().cloned());
         all_needs.extend(node_needs.iter().cloned());
         if let Some(a) = &n.accepted {
-            // P0 #9: Retain the complete set of all upstream + own execution host_ids!
-            // If an accepted node lacks frozen host proof (empty or contains unknown sentinel ""),
-            // verifier_check MUST fail-closed (never reconstruct from current device bindings!).
-            if a.executor_hosts.is_empty() || a.executor_hosts.contains("") {
+            // R3 P0 #9: Revalidate originating attempt provenance (never trust stale cached hosts!).
+            let live_prov = jobs::provenance_of_task(tx, &a.task);
+            if a.executor_hosts.is_empty()
+                || a.executor_hosts.contains("")
+                || live_prov.is_empty()
+                || live_prov.contains("")
+            {
                 return Err(());
             }
             done.extend(a.executor_hosts.iter().cloned());
+            done.extend(live_prov);
             continue;
         }
         let needs_vec: Vec<String> = node_needs.iter().cloned().collect();
@@ -590,21 +643,36 @@ fn verifier_check(tx: &Tx<'_>, g: &Graph, nodes: &BTreeMap<String, GraphNode>) -
             model: &spec.model,
             units: spec.budget_units,
         };
-        executors.push(
-            jobs::online_hosts(tx, &g.session, &node_needs)
-                .into_iter()
-                .filter(|h| device_allows(&policy, &h.device, &ask))
-                .map(|h| h.host_id)
-                .collect(),
-        );
+        let online_for_node = jobs::online_hosts(tx, &g.session, &node_needs);
+        let execs: BTreeSet<String> = online_for_node
+            .iter()
+            .filter(|h| device_allows(&policy, &h.device, &ask))
+            .map(|h| h.host_id.clone())
+            .collect();
+        // R3 P0 #3: Enforce `is_mac == true` whenever the node's template is `mac_only`!
+        let n_verifs: BTreeSet<String> = online_for_node
+            .iter()
+            .filter(|h| {
+                h.can_verify
+                    && (!tmpl.requires_history_access || h.history_access)
+                    && (!tmpl.mac_only || h.is_mac)
+            })
+            .map(|h| h.host_id.clone())
+            .collect();
+        node_reqs.push((execs, n_verifs));
     }
-    // P0 #3: Graph BuildCandidate & IntegrateGraph ALWAYS require `history_access == true`!
+    // R3 P0 #3: Graph BuildCandidate & IntegrateGraph ALWAYS require `history_access == true`, AND
+    // enforce `is_mac == true` whenever `combo_test_cmd` template is `mac_only`!
     let verifiers: BTreeSet<String> = jobs::online_hosts(tx, &g.session, &all_needs)
         .into_iter()
-        .filter(|h| h.can_verify && h.history_access)
+        .filter(|h| h.can_verify && h.history_access && (!combo_tmpl.mac_only || h.is_mac))
         .map(|h| h.host_id)
         .collect();
-    let keeps_working = |v: &String| executors.iter().all(|e| e.iter().any(|h| h != v));
+    let keeps_working = |v: &String| {
+        node_reqs
+            .iter()
+            .all(|(execs, n_verifs)| execs.iter().any(|he| he != v && n_verifs.iter().any(|nv| nv != he)))
+    };
     if let Some(v) = verifiers.iter().find(|v| !done.contains(*v) && keeps_working(v)) {
         return Ok(Some(v.clone()));
     }
@@ -614,7 +682,7 @@ fn verifier_check(tx: &Tx<'_>, g: &Graph, nodes: &BTreeMap<String, GraphNode>) -
                 && all_mac_only
                 && verifiers.iter().all(|v| *v == mac)
                 && done.iter().all(|h| *h == mac)
-                && executors.iter().all(|e| e.contains(&mac)) =>
+                && node_reqs.iter().all(|(e, nv)| e.contains(&mac) && nv.contains(&mac)) =>
         {
             Ok(None)
         }
@@ -861,6 +929,13 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
                 continue;
             }
             let Some(job) = jobs::passed_verification(tx, &t, Some((&g.id, g.version))) else { continue };
+            // R3 P0 #6: Require verified result_commit == frozen expected_result_commit at acceptance!
+            if job.expected_result_commit.is_empty()
+                || job.receipt.as_ref().is_none_or(|r| r.result_commit != job.expected_result_commit)
+            {
+                live = true;
+                continue;
+            }
             let executor_hosts = jobs::all_upstream_hosts(tx, &t.id);
             // P0 #9: Never accept a node with missing frozen historical host_id!
             if executor_hosts.is_empty() || executor_hosts.contains("") {
@@ -878,12 +953,14 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
                 live = true;
                 continue;
             }
+            let trust = job.trust();
             n.accepted = Some(NodeAcceptance {
                 task: t.id.clone(),
                 manifest: t.manifest.clone(),
+                result_commit: job.expected_result_commit,
                 executor_host: executor,
                 executor_hosts,
-                trust: job.trust(),
+                trust,
             });
             put_node(tx, g, n.clone(), "");
             n.rev += 1;
@@ -1003,6 +1080,8 @@ fn start_node(
         node: Some(n.key.clone()),
         publish_key: None,
         frozen_root: None,
+        bound_manifest: String::new(),
+        expected_result_commit: String::new(),
         parent_budget: g.parent_budget.clone(),
         budget_units: spec.budget_units,
         turn_id: None,
@@ -1312,6 +1391,10 @@ pub(super) fn create(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::CreateGraph
 /// Online only. Exactly one answer counts, and only for the plan that was shown.
 pub(super) fn decide_plan(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::DecideGraphPlan) -> Res {
     let mut g = current(tx, &m.graph_id)?;
+    // R3 P0 #5: Block DecideGraphPlan while ANY allowance under the parent budget is CostUnknown/overrun!
+    if tx.u().budget.parent_has_cost_unknown(&g.parent_budget) {
+        return Err(conflict(&g, "command budget has unresolved unknown cost or overrun"));
+    }
     let Some(mut a) = g
         .approval
         .clone()
@@ -1372,6 +1455,10 @@ pub(super) fn replan(tx: &mut Tx<'_>, cmd: &str, m: &v1::TriggerReplan) -> Res {
     let g = current(tx, &m.graph_id)?;
     if m.graph_version != g.version || m.expected_rev != g.rev {
         return Err(conflict(&g, "graph changed"));
+    }
+    // R3 P0 #5: Block TriggerReplan while ANY allowance under the parent budget is CostUnknown/overrun!
+    if tx.u().budget.parent_has_cost_unknown(&g.parent_budget) {
+        return Err(conflict(&g, "command budget has unresolved unknown cost or overrun"));
     }
     // P1 #13: Bind TriggerReplan to `(origin_command_id, current_graph_version)` and reject
     // blind unchanged re-admissions when nothing in policy/trust/failure changed!

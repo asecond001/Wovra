@@ -417,6 +417,17 @@ fn complete(tx: &mut Tx<'_>, d: &Device, m: &v1::Complete) -> Result<(), Reject>
     } else {
         t.pause_requested = false;
         t.manifest = m.manifest.clone();
+        // R3 P0 #6: Freeze `expected_result_commit` from the task's validated artifact manifest.
+        if let Some(mut x) = ext.clone()
+            && (x.bound_manifest != m.manifest || x.expected_result_commit.is_empty())
+        {
+            if m.manifest.is_empty() {
+                return Err(Reject::new(ErrorCode::InvalidMessage, "missing artifact manifest"));
+            }
+            x.bound_manifest = m.manifest.clone();
+            x.expected_result_commit = m.manifest.clone();
+            tx.put_u(UnifiedChange::TaskExt(x));
+        }
         tx.transition(&mut t, TaskState::Verifying, "checking the result", &a.id);
         if ext.is_some() {
             jobs::queue_verify(tx, &t, &a);

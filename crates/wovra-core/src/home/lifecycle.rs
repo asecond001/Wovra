@@ -197,6 +197,13 @@ pub(super) fn finish_verification(tx: &mut Tx<'_>, task: &str, rev: u64, passed:
     if t.state != TaskState::Verifying || t.rev != rev {
         return;
     }
+    // R3 P0 #5: Defer task advancement while ANY allowance under this task or its parent budget
+    // is `CostUnknown` or overrun (e.g. a NodeVerify report that triggered a cost overrun).
+    if let Some(ext) = tx.u().tasks.get(task)
+        && (tx.u().budget.cost_unknown(task) || tx.u().budget.parent_has_cost_unknown(&ext.parent_budget))
+    {
+        return;
+    }
     let (state, why) =
         if passed { (TaskState::Succeeded, "verified") } else { (TaskState::Failed, "verification failed") };
     tx.transition(&mut t, state, why, "");
@@ -206,16 +213,30 @@ pub(super) fn finish_verification(tx: &mut Tx<'_>, task: &str, rev: u64, passed:
 }
 
 /// Builds the commit that a finished task outside any graph can be published as.
-/// P0 #6: Uses ONLY the `frozen_root` captured at admission (never mutable `SetRepoRoot`).
+/// P0 #6: Uses ONLY the `frozen_root` captured at admission (never mutable `SetRepoRoot`), and
+/// freezes `expected_result_commit` from the validated artifact manifest / NodeVerify receipt.
 fn prepare_publish(tx: &mut Tx<'_>, t: &Task) {
     let ext = tx.u().tasks.get(&t.id).cloned();
     let (Some(key), Some(root)) =
-        (ext.as_ref().and_then(|x| x.publish_key.clone()), ext.and_then(|x| x.frozen_root))
+        (ext.as_ref().and_then(|x| x.publish_key.clone()), ext.as_ref().and_then(|x| x.frozen_root.clone()))
     else {
         return;
     };
+    let Some(check) = jobs::passed_verification(tx, t, None) else { return };
+    if check.expected_result_commit.is_empty()
+        || check.receipt.as_ref().is_none_or(|r| r.result_commit != check.expected_result_commit)
+    {
+        return;
+    }
     let gen_before = tx.u().publishes.get(&key).map_or(0, |p| p.integration_gen);
-    let p = TaskPublish { key, task: t.id.clone(), root, integration_gen: gen_before + 1, candidate: None };
+    let p = TaskPublish {
+        key,
+        task: t.id.clone(),
+        root,
+        expected_result_commit: check.expected_result_commit,
+        integration_gen: gen_before + 1,
+        candidate: None,
+    };
     tx.put_u(UnifiedChange::TaskPublish(p.clone()));
     jobs::queue_task_build(tx, t, &p);
 }

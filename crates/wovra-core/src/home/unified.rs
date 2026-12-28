@@ -159,6 +159,12 @@ pub struct TaskExt {
     /// Publish root frozen at admission for standalone tasks (never re-read from mutable repo config).
     #[serde(default)]
     pub frozen_root: Option<RepoRoot>,
+    /// Validated artifact manifest bound to `expected_result_commit` (R3 P0 #6).
+    #[serde(default)]
+    pub bound_manifest: String,
+    /// Expected result commit frozen from the task's validated artifact manifest (R3 P0 #6).
+    #[serde(default)]
+    pub expected_result_commit: String,
     pub parent_budget: String,
     pub budget_units: u64,
     /// Lead work only: the turn its outcome must name.
@@ -262,6 +268,9 @@ impl Graph {
 pub struct NodeAcceptance {
     pub task: String,
     pub manifest: String,
+    /// Expected/verified result commit frozen from the validated artifact manifest (R3 P0 #6).
+    #[serde(default)]
+    pub result_commit: String,
     pub executor_host: String,
     /// Complete set of frozen execution `host_id`s across all attempts of this node and its upstream deps.
     #[serde(default)]
@@ -353,6 +362,9 @@ pub struct VerificationJob {
     pub attempt: String,
     pub task_rev: u64,
     pub manifest: String,
+    /// Expected result commit frozen from the task's validated artifact manifest (R3 P0 #6).
+    #[serde(default)]
+    pub expected_result_commit: String,
     pub needs: BTreeSet<String>,
     pub verify_cmd: String,
     /// Authoritative verification template id bound to this job.
@@ -544,6 +556,12 @@ pub struct CommandControlState {
     pub parent_budget: String,
     pub origin_command_id: String,
     pub started_at_mono_ms: u64,
+    /// Restart-safe wall-clock command start timestamp (R3 P1 #10).
+    #[serde(default)]
+    pub started_at_wall_ms: u64,
+    /// Restart-safe absolute wall-clock deadline (`started_at_wall_ms + max_duration_ms`, 0 = uncapped).
+    #[serde(default)]
+    pub deadline_wall_ms: u64,
     pub replans: u32,
     pub clarifications: u32,
     pub subagents_spawned: u32,
@@ -572,6 +590,9 @@ pub struct TaskPublish {
     pub key: String,
     pub task: String,
     pub root: RepoRoot,
+    /// Expected/verified result commit frozen from the task's validated artifact manifest (R3 P0 #6).
+    #[serde(default)]
+    pub expected_result_commit: String,
     pub integration_gen: u64,
     pub candidate: Option<Candidate>,
 }

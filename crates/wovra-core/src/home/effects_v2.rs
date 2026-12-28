@@ -287,19 +287,23 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
             if candidate.integration_gen != g.integration_gen {
                 return Err(conflict("the candidate is out of date"));
             }
-            // P0 #6: Full rebinding of NodeVerify, BuildCandidate, and IntegrateGraph receipts!
+            // R3 P0 #6: Full rebinding of NodeVerify (exact expected_result_commit), BuildCandidate,
+            // and IntegrateGraph receipts (covering reused nodes as well!).
             let all_node_receipts_ok = nodes.values().all(|n| {
                 n.accepted.as_ref().is_some_and(|acc| {
-                    u.jobs.values().any(|j| {
-                        j.kind == JobKind::NodeVerify
-                            && j.passed()
-                            && j.task.as_ref() == Some(&acc.task)
-                            && j.manifest == acc.manifest
-                            && j.graph.as_ref().is_some_and(|(gid, v)| gid == id && *v <= *version)
-                            && j.receipt.as_ref().is_some_and(|r| {
-                                !r.result_commit.is_empty() && r.log_object_sha256 != [0; 32]
-                            })
-                    })
+                    !acc.result_commit.is_empty()
+                        && u.jobs.values().any(|j| {
+                            j.kind == JobKind::NodeVerify
+                                && j.passed()
+                                && j.task.as_ref() == Some(&acc.task)
+                                && j.manifest == acc.manifest
+                                && !j.expected_result_commit.is_empty()
+                                && j.expected_result_commit == acc.result_commit
+                                && j.graph.as_ref().is_some_and(|(gid, v)| gid == id && *v <= *version)
+                                && j.receipt.as_ref().is_some_and(|r| {
+                                    r.result_commit == acc.result_commit && r.log_object_sha256 != [0; 32]
+                                })
+                        })
                 })
             });
             if !all_node_receipts_ok {
@@ -373,9 +377,11 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
                 .ok_or_else(|| conflict("the task has not succeeded or has unsettled stop/cost/effects"))?;
             let check = jobs::passed_verification(tx, &t, None)
                 .filter(|j| {
-                    j.receipt
-                        .as_ref()
-                        .is_some_and(|r| !r.result_commit.is_empty() && r.log_object_sha256 != [0; 32])
+                    !p.expected_result_commit.is_empty()
+                        && j.expected_result_commit == p.expected_result_commit
+                        && j.receipt.as_ref().is_some_and(|r| {
+                            r.result_commit == p.expected_result_commit && r.log_object_sha256 != [0; 32]
+                        })
                 })
                 .ok_or_else(|| conflict("the result was not verified with complete evidence"))?;
             let candidate = p.candidate.clone().ok_or_else(|| conflict("there is no candidate"))?;
@@ -939,6 +945,15 @@ pub(super) fn resolve(tx: &mut Tx<'_>, cmd: &str, m: &v1::ResolveEffectV2) -> Re
     let mut e = sent(tx, &m.action_id, m.send_gen)?;
     if e.state != EffectState::Unknown {
         return Err(conflict("the outcome is not in question"));
+    }
+    // R3 P0 #7: Generic ResolveEffectV2 MUST NOT settle EffectKind::GitPublish!
+    // Git publish requires an authenticated receipt/probe from the frozen authoritative publisher
+    // bound to (send_gen, binding_digest, publish_ref, candidate_sha).
+    if e.kind == EffectKind::GitPublish {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "git publish cannot be resolved via generic ResolveEffectV2; require bound receipt from the frozen publisher",
+        ));
     }
     if m.happened {
         e.state = EffectState::Done;

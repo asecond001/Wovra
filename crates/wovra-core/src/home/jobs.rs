@@ -44,15 +44,15 @@ pub(super) fn only_online_mac(
 }
 
 /// Whether the single-Mac exception holds right now. Asked again at every step of a job.
-fn self_verify_allowed(tx: &Tx<'_>, j: &VerificationJob, host: &str) -> bool {
+fn self_verify_allowed(tx: &Tx<'_>, j: &VerificationJob, live_hosts: &BTreeSet<String>, host: &str) -> bool {
     let u = tx.u();
     let independent = online_hosts(tx, &j.session, &j.needs).iter().any(|h| {
         h.can_verify
             && (!j.requires_history_access || h.history_access)
-            && !j.upstream_hosts.contains(&h.host_id)
+            && (!j.mac_only || h.is_mac)
+            && !live_hosts.contains(&h.host_id)
     });
-    let known = !j.upstream_hosts.contains("")
-        && (j.kind == JobKind::ComposeBaseline || !j.upstream_hosts.is_empty());
+    let known = !live_hosts.contains("") && (j.kind == JobKind::ComposeBaseline || !live_hosts.is_empty());
     u.policy.as_ref().is_some_and(|p| p.allow_single_host_self_verify)
         && j.mac_only
         && known
@@ -95,6 +95,7 @@ fn blank(kind: JobKind, session: &str, repo_id: &str, id: Canon) -> Verification
         attempt: String::new(),
         task_rev: 0,
         manifest: String::new(),
+        expected_result_commit: String::new(),
         needs: BTreeSet::new(),
         verify_cmd: String::new(),
         verify_template_id: String::new(),
@@ -125,19 +126,24 @@ fn blank(kind: JobKind, session: &str, repo_id: &str, id: Canon) -> Verification
 }
 
 /// Hosts of every attempt that may have contributed, using ONLY the `(host_id, binding_gen)`
-/// FROZEN at lease time (R2 P0 #9: NEVER reconstruct missing frozen historical `host_id` from
-/// current device bindings; return `""` sentinel so verifier eligibility fails closed!).
+/// FROZEN at lease time (R2/R3 P0 #9: NEVER reconstruct missing frozen historical `host_id` from
+/// current device bindings; return `""` sentinel if ANY attempt lacks frozen provenance or no
+/// originating attempt exists!).
 fn executors(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
-    tx.attempts_of(task)
-        .into_iter()
-        .filter(|a| a.evidence != ProcessEvidence::NeverStarted)
+    let ran: Vec<_> =
+        tx.attempts_of(task).into_iter().filter(|a| a.evidence != ProcessEvidence::NeverStarted).collect();
+    if ran.is_empty() {
+        return BTreeSet::from([String::new()]);
+    }
+    ran.into_iter()
         .map(|a| if !a.host_id.is_empty() && a.host_binding_gen > 0 { a.host_id } else { String::new() })
         .collect()
 }
 
-/// Complete set of frozen execution hosts for `task` plus all of its transitive upstream graph
-/// dependencies (R2 P0 #9: retained across retries and replan reuse; missing host -> `""` sentinel!).
-pub(super) fn all_upstream_hosts(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
+fn provenance_inner(tx: &Tx<'_>, task: &str, visited: &mut BTreeSet<String>) -> BTreeSet<String> {
+    if !visited.insert(task.to_owned()) {
+        return BTreeSet::new();
+    }
     let mut hosts = executors(tx, task);
     let u = tx.u();
     if let Some(key) = u.tasks.get(task).and_then(|x| x.node.as_ref())
@@ -147,10 +153,53 @@ pub(super) fn all_upstream_hosts(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
         let nodes = u.nodes_of(&key.graph_id, key.graph_version);
         for dep in &spec.deps {
             if let Some(acc) = nodes.get(dep).and_then(|n| n.accepted.as_ref()) {
+                hosts.extend(provenance_inner(tx, &acc.task, visited));
                 if acc.executor_hosts.is_empty() {
                     hosts.insert(String::new());
                 } else {
                     hosts.extend(acc.executor_hosts.iter().cloned());
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// R3 P0 #9: Authoritative provenance recomputed directly from originating attempts (and transitive
+/// upstream accepted nodes' originating attempts). Returns `""` sentinel if ANY originating attempt
+/// lacks frozen `(host_id, host_binding_gen)`.
+pub(super) fn provenance_of_task(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
+    provenance_inner(tx, task, &mut BTreeSet::new())
+}
+
+/// Complete set of frozen execution hosts for `task` plus all of its transitive upstream graph
+/// dependencies (R2/R3 P0 #9: retained across retries and replan reuse; missing host -> `""` sentinel!).
+pub(super) fn all_upstream_hosts(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
+    provenance_of_task(tx, task)
+}
+
+/// R3 P0 #9: Revalidates a job's cached `upstream_hosts` directly against originating attempts'
+/// frozen `(host_id, binding_gen)` provenance before issue, claim, renew, report, or reuse!
+fn live_upstream_hosts(tx: &Tx<'_>, j: &VerificationJob) -> BTreeSet<String> {
+    let mut hosts = j.upstream_hosts.clone();
+    if let Some(tid) = &j.task {
+        hosts.extend(provenance_of_task(tx, tid));
+    } else if let Some((gid, ver)) = &j.graph {
+        let u = tx.u();
+        let nodes = u.nodes_of(gid, *ver);
+        if nodes.is_empty() {
+            hosts.insert(String::new());
+        } else {
+            for n in nodes.values() {
+                if let Some(acc) = &n.accepted {
+                    hosts.extend(provenance_of_task(tx, &acc.task));
+                    if acc.executor_hosts.is_empty() {
+                        hosts.insert(String::new());
+                    } else {
+                        hosts.extend(acc.executor_hosts.iter().cloned());
+                    }
+                } else if j.kind != JobKind::ComposeBaseline {
+                    hosts.insert(String::new());
                 }
             }
         }
@@ -182,12 +231,18 @@ pub(super) fn queue_verify(tx: &mut Tx<'_>, t: &Task, a: &Attempt) {
     let id = Canon::new("wovra/node-verify/v1").str(&t.id).num(t.rev).str(&a.id).str(&t.manifest);
     let trust = upstream_trust(tx, &t.id);
     let job_budget = tx.u().policy.as_ref().map_or(0, |p| p.verify_job_budget_units);
+    let expected_commit = if x.bound_manifest == t.manifest && !x.expected_result_commit.is_empty() {
+        x.expected_result_commit.clone()
+    } else {
+        t.manifest.clone()
+    };
     let j = VerificationJob {
         graph: x.node.as_ref().map(|n| (n.graph_id.clone(), n.graph_version)),
         task: Some(t.id.clone()),
         attempt: a.id.clone(),
         task_rev: t.rev,
         manifest: t.manifest.clone(),
+        expected_result_commit: expected_commit,
         needs: t.needs.iter().cloned().collect(),
         verify_cmd: x.verify_cmd.clone(),
         verify_template_id: x.verify_template_id.clone(),
@@ -223,6 +278,7 @@ pub(super) fn queue_for_graph(
     needs.extend(combo_tmpl.required_needs.iter().cloned());
     let mut upstream_hosts: BTreeSet<String> = BTreeSet::new();
     for a in accepted() {
+        upstream_hosts.extend(provenance_of_task(tx, &a.task));
         if a.executor_hosts.is_empty() {
             upstream_hosts.insert(String::new());
         } else {
@@ -394,15 +450,30 @@ fn current(tx: &Tx<'_>, j: &VerificationJob) -> bool {
             && h.binding_gen == j.verifier_binding_gen
             && h.can_verify
             && (!j.requires_history_access || h.history_access)
+            && (!j.mac_only || h.is_mac)
     });
-    let caps_ok = tx.online(&j.verifier_device).is_none_or(|l| j.needs.is_subset(&l.capabilities));
+    // R3 P0 #3: Fail-closed live capability evidence — missing/stale heartbeat NEVER authorizes!
+    let caps_ok = tx.online(&j.verifier_device).is_some_and(|l| j.needs.is_subset(&l.capabilities));
+    // R3 P0 #9: Revalidate originating attempt provenance before Claim/Renew/Report!
+    let live_hosts = live_upstream_hosts(tx, j);
+    let provenance_ok = !live_hosts.contains("")
+        && (j.kind == JobKind::ComposeBaseline || !live_hosts.is_empty())
+        && if j.self_verify {
+            self_verify_allowed(tx, j, &live_hosts, &j.verifier_host)
+        } else {
+            !live_hosts.contains(&j.verifier_host)
+        };
+    // R3 P1 #10: Restart-safe command duration cap also applies to active verification jobs!
+    let within_deadline = graph::remaining_budget_ms(tx, &j.parent_budget) != Some(0);
     j.home_epoch == w.epoch
         && j.policy_generation == w.policy_generation
         && tx.now.mono_ms < j.expires_at
+        && within_deadline
         && verifier
             .is_some_and(|d| !d.revoked && d.roles.contains(&Role::Execute) && d.access.covers(&j.session))
         && host_ok
         && caps_ok
+        && provenance_ok
         && template_still_valid(tx, j)
         && wanted(tx, j)
 }
@@ -472,26 +543,59 @@ pub(super) fn assign(tx: &mut Tx<'_>) {
         if !job_ready(tx, &j) {
             continue;
         }
+        // R3 P1 #10: Clamp child verification job grants strictly to remaining command duration!
+        let eff_ttl = match graph::remaining_budget_ms(tx, &j.parent_budget) {
+            Some(0) => continue,
+            Some(rem) => tx.ws().limits.lease_ttl_ms.min(rem),
+            None => tx.ws().limits.lease_ttl_ms,
+        };
         if let Some((id, _)) = &j.graph
             && let Some(g) = tx.u().graphs.get(id)
             && graph::instances(tx, id) >= graph::concurrency(tx, g)
         {
             continue;
         }
+        // R3 P0 #9: Always revalidate `upstream_hosts` against originating attempt provenance!
+        let live_hosts = live_upstream_hosts(tx, &j);
+        let known =
+            !live_hosts.contains("") && (j.kind == JobKind::ComposeBaseline || !live_hosts.is_empty());
+        if !known {
+            if let Some((gid, ver)) = &j.graph
+                && let Some(mut g) = tx.u().graphs.get(gid).cloned()
+                && g.version == *ver
+                && matches!(g.status, GraphStatus::Running | GraphStatus::Integrating)
+            {
+                graph::set(
+                    tx,
+                    &mut g,
+                    GraphStatus::Paused,
+                    Some(GraphWait::NoIndependentVerifierAvailable),
+                    "",
+                );
+            } else if let Some(mut t) = j.task.as_ref().and_then(|t| tx.task(t)).filter(|t| {
+                t.state == TaskState::Verifying
+                    && t.reason != GraphWait::NoIndependentVerifierAvailable.text()
+            }) {
+                t.reason = GraphWait::NoIndependentVerifierAvailable.text().to_owned();
+                tx.announce(&t, "");
+            }
+            continue;
+        }
         let hosts = online_hosts(tx, &j.session, &j.needs);
+        // R3 P0 #3: Enforce `is_mac == true` whenever template requires `mac_only`!
         let free = |h: &&HostBinding| {
             h.can_verify
                 && (!j.requires_history_access || h.history_access)
+                && (!j.mac_only || h.is_mac)
                 && tx.online(&h.device).is_some_and(|l| tx.occupied_slots(&h.device) < l.slots as usize)
         };
-        let known = !j.upstream_hosts.contains("")
-            && (j.kind == JobKind::ComposeBaseline || !j.upstream_hosts.is_empty());
         let independent = hosts
             .iter()
             .filter(free)
-            .filter(|h| known && !j.upstream_hosts.contains(&h.host_id))
+            .filter(|h| !live_hosts.contains(&h.host_id))
             .min_by_key(|h| (tx.occupied_slots(&h.device), h.device.clone()));
-        let alone = || hosts.iter().filter(free).find(|h| self_verify_allowed(tx, &j, &h.host_id));
+        let alone =
+            || hosts.iter().filter(free).find(|h| self_verify_allowed(tx, &j, &live_hosts, &h.host_id));
         let Some(h) = independent.or_else(alone).cloned() else {
             if let Some(mut t) = j.task.as_ref().and_then(|t| tx.task(t)).filter(|t| {
                 t.state == TaskState::Verifying
@@ -516,6 +620,7 @@ pub(super) fn assign(tx: &mut Tx<'_>) {
             }
         }
         let w = tx.ws().clone();
+        j.upstream_hosts = live_hosts;
         j.self_verify = j.upstream_hosts.contains(&h.host_id);
         j.state = JobState::Assigned;
         j.verifier_device = h.device.clone();
@@ -523,7 +628,7 @@ pub(super) fn assign(tx: &mut Tx<'_>) {
         j.verifier_binding_gen = h.binding_gen;
         j.home_epoch = w.epoch;
         j.policy_generation = w.policy_generation;
-        j.expires_at = tx.now.mono_ms + w.limits.lease_ttl_ms;
+        j.expires_at = tx.now.mono_ms + eff_ttl;
         tx.act_u(UnifiedAction::LeaseJob { device: h.device, assignment_id: j.assignment_id.clone() });
         tx.put_u(UnifiedChange::Job(Box::new(j)));
     }
@@ -585,6 +690,13 @@ pub(super) fn message(
             Err(Reject::new(ErrorCode::IdReused, "another result was reported"))
         };
     }
+    // R3 P1 #10: Refuse Claim/Renew/Report once command duration cap elapsed, sealing the job!
+    if matches!(j.state, JobState::Assigned | JobState::Claimed)
+        && graph::remaining_budget_ms(tx, &j.parent_budget) == Some(0)
+    {
+        seal(tx, j);
+        return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+    }
     let expected = if *m == JobMessage::Claim { JobState::Assigned } else { JobState::Claimed };
     // A repeated claim is answered, not extended.
     if *m == JobMessage::Claim && j.state == JobState::Claimed && current(tx, &j) {
@@ -593,16 +705,24 @@ pub(super) fn message(
     if j.state != expected {
         return Err(stale());
     }
-    if !current(tx, &j) || (j.self_verify && !self_verify_allowed(tx, &j, &j.verifier_host)) {
+    if !current(tx, &j) {
         // Before the next tick already: a late message never brings an assignment back.
         seal(tx, j);
         return Err(stale());
     }
     match m {
         JobMessage::Claim | JobMessage::Renew => {
+            let eff_ttl = match graph::remaining_budget_ms(tx, &j.parent_budget) {
+                Some(0) => {
+                    seal(tx, j);
+                    return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+                }
+                Some(rem) => tx.ws().limits.lease_ttl_ms.min(rem),
+                None => tx.ws().limits.lease_ttl_ms,
+            };
             j.claimed = true;
             j.state = JobState::Claimed;
-            j.expires_at = tx.now.mono_ms + tx.ws().limits.lease_ttl_ms;
+            j.expires_at = tx.now.mono_ms + eff_ttl;
             tx.put_u(UnifiedChange::Job(Box::new(j)));
         }
         JobMessage::Report { result, evidence } => {
@@ -645,8 +765,15 @@ fn check_result(tx: &Tx<'_>, j: &VerificationJob, r: &JobResult) -> Result<(), R
     }
     match j.kind {
         JobKind::NodeVerify => {
-            if r.result_commit.is_empty() || r.candidate.is_some() {
-                return Err(invalid("NodeVerify requires non-empty result_commit and no candidate"));
+            // R3 P0 #6: Strictly compare `r.result_commit` against frozen `expected_result_commit`!
+            if r.result_commit.is_empty()
+                || j.expected_result_commit.is_empty()
+                || r.result_commit != j.expected_result_commit
+                || r.candidate.is_some()
+            {
+                return Err(invalid(
+                    "NodeVerify requires result_commit matching expected_result_commit and no candidate",
+                ));
             }
         }
         JobKind::ComposeBaseline => {
@@ -707,9 +834,14 @@ fn check_result(tx: &Tx<'_>, j: &VerificationJob, r: &JobResult) -> Result<(), R
 }
 
 /// Business follows only from a settled job: it ended, and there is a receipt.
+/// R3 P0 #5: If this job's parent budget has any `CostUnknown` / overrun allowance (for example
+/// triggered by this report itself), defer business advancement until reconciled!
 fn settled(tx: &mut Tx<'_>, j: &VerificationJob) {
     let (JobState::Settled, Some(r)) = (j.state, &j.receipt) else { return };
     if !wanted(tx, j) {
+        return;
+    }
+    if !j.parent_budget.is_empty() && tx.u().budget.parent_has_cost_unknown(&j.parent_budget) {
         return;
     }
     match (j.kind, &j.task) {
@@ -725,6 +857,21 @@ fn settled(tx: &mut Tx<'_>, j: &VerificationJob) {
         }
         // Graph jobs are picked up when the graph advances.
         _ => {}
+    }
+}
+
+/// R3 P0 #5: Re-applies deferred business advancement for settled jobs once their parent budget
+/// overrun / `CostUnknown` has been reconciled.
+pub(super) fn advance_settled(tx: &mut Tx<'_>) {
+    let ready: Vec<_> = tx
+        .u()
+        .jobs
+        .values()
+        .filter(|j| j.state == JobState::Settled && j.receipt.is_some() && wanted(tx, j))
+        .cloned()
+        .collect();
+    for j in ready {
+        settled(tx, &j);
     }
 }
 

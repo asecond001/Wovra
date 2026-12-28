@@ -242,6 +242,8 @@ pub(super) fn submit(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &TaskSpec) -> Re
         node: None,
         publish_key: Some(Canon::new("wovra/task-publish-key/v1").str(&d.id).str(cmd).str(&m.task).id("tp")),
         frozen_root: Some(root.clone()),
+        bound_manifest: String::new(),
+        expected_result_commit: String::new(),
         parent_budget: parent,
         budget_units: m.budget_units,
         turn_id: None,

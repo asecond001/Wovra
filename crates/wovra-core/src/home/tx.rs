@@ -450,6 +450,7 @@ impl<'a> Tx<'a> {
         for _ in 0..256 {
             let before = self.writes;
             jobs::expire(self);
+            jobs::advance_settled(self);
             graph::advance(self);
             jobs::assign(self);
             lifecycle::dispatch(self);

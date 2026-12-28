@@ -196,6 +196,13 @@ pub enum Input {
         command_id: String,
         assignment_id: String,
     },
+    /// Authoritatively binds a task's validated artifact manifest to its expected result commit
+    /// before verification completes (R3 P0 #6).
+    BindTaskManifest {
+        task: String,
+        manifest: String,
+        expected_result_commit: String,
+    },
     /// Typed canonical external effect request (P0 #2): Home persists the request and computes
     /// `params_digest` and durable `intent_key` authoritatively.
     RequestEffectV2 {
@@ -522,6 +529,9 @@ impl HomeState {
                 Ok(())
             }
             Input::BindHost(h) => self.bind_host(&mut tx, h),
+            Input::BindTaskManifest { task, manifest, expected_result_commit } => {
+                bind_task_manifest(&mut tx, task, manifest, expected_result_commit)
+            }
             Input::Usage { attempt, usage } => record_usage(&mut tx, attempt, usage),
             Input::RequestEffectV2 { from, lease, request, checkpoint, last_chunk, verification_trust } => {
                 self.runner(from).and_then(|d| {
@@ -788,6 +798,52 @@ fn record_usage(tx: &mut Tx<'_>, attempt: &str, u: &Usage) -> Result<(), Reject>
     }
     lifecycle::settle(tx, &a.task, "");
     lifecycle::dispatch(tx);
+    Ok(())
+}
+
+fn bind_task_manifest(
+    tx: &mut Tx<'_>,
+    task: &str,
+    manifest: &str,
+    expected_result_commit: &str,
+) -> Result<(), Reject> {
+    if manifest.is_empty() || expected_result_commit.is_empty() {
+        return Err(Reject::new(
+            ErrorCode::InvalidMessage,
+            "manifest and expected_result_commit must be non-empty",
+        ));
+    }
+    let Some(mut ext) = tx.u().tasks.get(task).cloned() else {
+        return Err(Reject::new(ErrorCode::NotFound, "no such unified task"));
+    };
+    if !ext.bound_manifest.is_empty()
+        && ext.bound_manifest == manifest
+        && ext.expected_result_commit != expected_result_commit
+    {
+        return Err(Reject::new(
+            ErrorCode::IdReused,
+            "manifest is already bound to a different expected_result_commit",
+        ));
+    }
+    ext.bound_manifest = manifest.to_owned();
+    ext.expected_result_commit = expected_result_commit.to_owned();
+    tx.put_u(UnifiedChange::TaskExt(ext));
+    let queued: Vec<_> = tx
+        .u()
+        .jobs
+        .values()
+        .filter(|j| {
+            j.kind == JobKind::NodeVerify
+                && j.state == JobState::Queued
+                && j.task.as_deref() == Some(task)
+                && j.manifest == manifest
+        })
+        .cloned()
+        .collect();
+    for mut j in queued {
+        j.expected_result_commit = expected_result_commit.to_owned();
+        tx.put_u(UnifiedChange::Job(Box::new(j)));
+    }
     Ok(())
 }
 
