@@ -1,4 +1,4 @@
-use crate::{Durability, Fault, ObjectStore, Result, StoreError, open, serve};
+use crate::{Durability, Fault, ObjectStore, Result, StoreError, home_schema::open_home, serve};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -20,7 +20,7 @@ use wovra_protocol::{
     },
 };
 
-const M2_EXTRA_SCHEMA: &str = "
+pub(crate) const M2_EXTRA_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pairing_invite (
     invite_id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
@@ -140,6 +140,23 @@ pub enum ObjectKind {
     M3TaskPayload,
     RestrictedSnapshotManifest,
     ArtifactManifest,
+    BaselineManifest,
+    RootBundle,
+    ComposedBundle,
+    GraphPlan,
+    CandidateBundle,
+    ConflictManifest,
+    IntegrationDiff,
+    VerificationJobInput,
+    VerificationJobResult,
+    VerifyLog,
+    SnapshotEvent,
+    SnapshotBlock,
+    EffectRequest,
+    EffectApproval,
+    EffectParams,
+    EffectDiff,
+    Checkpoint,
 }
 
 impl ObjectKind {
@@ -149,18 +166,63 @@ impl ObjectKind {
             ObjectKind::M3TaskPayload => "m3_task_payload",
             ObjectKind::RestrictedSnapshotManifest => "restricted_snapshot_manifest",
             ObjectKind::ArtifactManifest => "artifact_manifest",
+            ObjectKind::BaselineManifest => "baseline_manifest",
+            ObjectKind::RootBundle => "root_bundle",
+            ObjectKind::ComposedBundle => "composed_bundle",
+            ObjectKind::GraphPlan => "graph_plan",
+            ObjectKind::CandidateBundle => "candidate_bundle",
+            ObjectKind::ConflictManifest => "conflict_manifest",
+            ObjectKind::IntegrationDiff => "integration_diff",
+            ObjectKind::VerificationJobInput => "verification_job_input",
+            ObjectKind::VerificationJobResult => "verification_job_result",
+            ObjectKind::VerifyLog => "verify_log",
+            ObjectKind::SnapshotEvent => "snapshot_event",
+            ObjectKind::SnapshotBlock => "snapshot_block",
+            ObjectKind::EffectRequest => "effect_request",
+            ObjectKind::EffectApproval => "effect_approval",
+            ObjectKind::EffectParams => "effect_params",
+            ObjectKind::EffectDiff => "effect_diff",
+            ObjectKind::Checkpoint => "checkpoint",
         }
     }
 
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "artifact_manifest" => ObjectKind::ArtifactManifest,
+    /// The kind of that name, or `None` if this build does not know it.
+    pub fn parse_strict(s: &str) -> Option<Self> {
+        Some(match s {
+            "raw_blob" => ObjectKind::RawBlob,
             "m3_task_payload" => ObjectKind::M3TaskPayload,
             "restricted_snapshot_manifest" => ObjectKind::RestrictedSnapshotManifest,
-            _ => ObjectKind::RawBlob,
-        }
+            "artifact_manifest" => ObjectKind::ArtifactManifest,
+            "baseline_manifest" => ObjectKind::BaselineManifest,
+            "root_bundle" => ObjectKind::RootBundle,
+            "composed_bundle" => ObjectKind::ComposedBundle,
+            "graph_plan" => ObjectKind::GraphPlan,
+            "candidate_bundle" => ObjectKind::CandidateBundle,
+            "conflict_manifest" => ObjectKind::ConflictManifest,
+            "integration_diff" => ObjectKind::IntegrationDiff,
+            "verification_job_input" => ObjectKind::VerificationJobInput,
+            "verification_job_result" => ObjectKind::VerificationJobResult,
+            "verify_log" => ObjectKind::VerifyLog,
+            "snapshot_event" => ObjectKind::SnapshotEvent,
+            "snapshot_block" => ObjectKind::SnapshotBlock,
+            "effect_request" => ObjectKind::EffectRequest,
+            "effect_approval" => ObjectKind::EffectApproval,
+            "effect_params" => ObjectKind::EffectParams,
+            "effect_diff" => ObjectKind::EffectDiff,
+            "checkpoint" => ObjectKind::Checkpoint,
+            _ => return None,
+        })
+    }
+
+    /// Like [`Self::parse_strict`], with an unknown kind read as a blob. Whoever follows
+    /// references must not use this: an object of unknown kind may have some.
+    pub fn parse(s: &str) -> Self {
+        Self::parse_strict(s).unwrap_or(ObjectKind::RawBlob)
     }
 }
+
+/// Same as the default of the server, which takes assignments back after this time.
+const LEGACY_LEASE_MS: u64 = 30_000;
 
 /// Persisted cryptographic or operator isolation proof authorizing activation of a restored Home (P0-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,12 +370,14 @@ CREATE INDEX block_changed ON block (session, last_seq);
 
 /// The Home database plus the state it implies.
 pub struct HomeDb {
-    home_dir: PathBuf,
-    conn: Connection,
-    state: HomeState,
+    pub(crate) home_dir: PathBuf,
+    pub(crate) conn: Connection,
+    pub(crate) state: HomeState,
     pub objects: ObjectStore,
-    fault: Option<Fault>,
-    run_gen: Option<u64>,
+    pub(crate) fault: Option<Fault>,
+    pub(crate) run_gen: Option<u64>,
+    /// How long an assignment of the previous interface lives without a renewal.
+    pub(crate) legacy_lease_ms: u64,
 }
 
 fn parse_isolation_evidence(evidence: &str) -> Option<(String, u64, bool)> {
@@ -343,7 +407,7 @@ fn json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
 }
 
-fn verify_run_gen(tx: &Transaction<'_>, expected: Option<u64>) -> Result<()> {
+pub(crate) fn verify_run_gen(tx: &Transaction<'_>, expected: Option<u64>) -> Result<()> {
     let Some(expected_gen) = expected else {
         return Ok(());
     };
@@ -358,7 +422,7 @@ fn verify_run_gen(tx: &Transaction<'_>, expected: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-fn ensure_m2_migrations(conn: &Connection) -> Result<()> {
+pub(crate) fn ensure_m2_migrations(conn: &Connection) -> Result<()> {
     let has_col = |table: &str, col: &str| -> Result<bool> {
         let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let names: Vec<String> =
@@ -394,9 +458,7 @@ impl HomeDb {
     pub fn open(dir: impl AsRef<Path>, durability: Durability) -> Result<Self> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
-        let conn = open(&dir.join("home.db"), durability, SCHEMA)?;
-        conn.execute_batch(M2_EXTRA_SCHEMA)?;
-        ensure_m2_migrations(&conn)?;
+        let conn = open_home(dir, durability)?;
         let state = load(&conn)?;
         Ok(Self {
             home_dir: dir.to_path_buf(),
@@ -405,6 +467,7 @@ impl HomeDb {
             objects: ObjectStore::open(dir.join("objects"))?,
             fault: None,
             run_gen: None,
+            legacy_lease_ms: LEGACY_LEASE_MS,
         })
     }
 
@@ -420,9 +483,7 @@ impl HomeDb {
     ) -> Result<Self> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
-        let mut conn = open(&dir.join("home.db"), durability, SCHEMA)?;
-        conn.execute_batch(M2_EXTRA_SCHEMA)?;
-        ensure_m2_migrations(&conn)?;
+        let mut conn = open_home(dir, durability)?;
         let objects = ObjectStore::open(dir.join("objects"))?;
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -447,10 +508,20 @@ impl HomeDb {
         for c in &d.changes {
             persist(&tx, c, now)?;
         }
+        // Nothing of the previous run is connected or has a valid deadline any more.
+        crate::jobs::seal_previous_run(&tx, "home_restarted", now)?;
         tx.commit()?;
         d.changes.iter().for_each(|c| state.apply(c));
 
-        Ok(Self { home_dir: dir.to_path_buf(), conn, state, objects, fault: None, run_gen: Some(next_gen) })
+        Ok(Self {
+            home_dir: dir.to_path_buf(),
+            conn,
+            state,
+            objects,
+            fault: None,
+            run_gen: Some(next_gen),
+            legacy_lease_ms: LEGACY_LEASE_MS,
+        })
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -553,6 +624,19 @@ impl HomeDb {
         if let Some(refusal) = self.restore_gate(input, false) {
             return Ok(refusal);
         }
+        let clamped;
+        let input = match input {
+            // Whoever is fetching a snapshot still needs the events after it.
+            Input::Compact { feed, through } => {
+                let limit = crate::snapshot::compaction_limit(&self.conn, &feed.to_string(), now)?;
+                clamped = Input::Compact {
+                    feed: feed.clone(),
+                    through: limit.map_or(*through, |l| l.min(*through)),
+                };
+                &clamped
+            }
+            other => other,
+        };
         let mut d = self.state.decide(input, now);
         let mut frozen_obj: Option<(String, u64, String, u64)> = None;
         if let Some((task_id, session, payload_bytes)) = frozen_payload {
@@ -607,13 +691,13 @@ impl HomeDb {
             }
             for c in &d.changes {
                 persist(&tx, c, now)?;
-                // P1-3: Whenever a task leaves `Verifying` (e.g. `Cancel` -> `Canceled`), revoke
-                // its pending `m3_verification_assignment` inside the SAME SQLite transaction!
+                // Whoever verifies a task that no longer waits for it has to stop, and until
+                // that is proven it keeps occupying the runner.
                 if let Change::Task(t) = c
                     && t.state != TaskState::Verifying
                     && self.state.tasks.get(&t.id).is_some_and(|prev| prev.state == TaskState::Verifying)
                 {
-                    tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&t.id])?;
+                    crate::jobs::left_verifying(&tx, &t.id, "superseded", now)?;
                 }
             }
             if let Some(meta) = meta_to_insert {
@@ -623,6 +707,23 @@ impl HomeDb {
                 )?;
             }
             record_device_revocations(&tx, &self.state, &d.changes)?;
+            match input {
+                Input::Restarted => crate::jobs::seal_previous_run(&tx, "home_restarted", now)?,
+                Input::Restored { .. } => {
+                    crate::jobs::seal_previous_run(&tx, "restored", now)?;
+                    // The backup may stem from a restored Home itself. That origin is history.
+                    if let Some(old) = &self.state.workspace {
+                        tx.execute(
+                            "UPDATE home_restore_origin SET old_home_id = ?1, old_home_epoch = ?2,
+                               old_home_sealed = 0, restore_instance_id = ?3 WHERE id = 1",
+                            params![old.home_id, old.epoch as i64, crate::util::random_id("")?],
+                        )?;
+                    }
+                    tx.execute("DELETE FROM home_isolation_proof", [])?;
+                    crate::restore::ensure_stage(&tx)?;
+                }
+                _ => {}
+            }
             if self.fault == Some(Fault::BeforeCommit) {
                 return Err(StoreError::Crashed(Fault::BeforeCommit));
             }
@@ -932,13 +1033,15 @@ impl HomeDb {
         old_home_epoch: u64,
         restore_instance_id: &str,
     ) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO home_restore_origin
-             (id, old_home_id, old_home_epoch, old_home_sealed, restore_instance_id)
-             VALUES (1, ?1, ?2, 0, ?3)",
-            params![old_home_id, old_home_epoch as i64, restore_instance_id],
-        )?;
-        Ok(())
+        crate::jobs::legacy_write(self, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO home_restore_origin
+                 (id, old_home_id, old_home_epoch, old_home_sealed, restore_instance_id)
+                 VALUES (1, ?1, ?2, 0, ?3)",
+                params![old_home_id, old_home_epoch as i64, restore_instance_id],
+            )?;
+            crate::restore::ensure_stage(tx)
+        })
     }
 
     pub fn mark_old_home_sealed(&self) -> Result<()> {
@@ -965,9 +1068,10 @@ impl HomeDb {
             .map_err(StoreError::from)
     }
 
-    /// Atomically validates `ConfirmIsolation`, persists `home_isolation_proof` (and optionally
-    /// marks `home_restore_origin.old_home_sealed = 1`), and commits workspace activation in ONE
-    /// `BEGIN IMMEDIATE` SQLite transaction (P0-7).
+    /// Confirms isolation with one command. For a Home restored from a recorded origin this runs
+    /// the three steps described in the `restore` module one after the other, and the last of
+    /// them activates it. If a step is refused, the Home stays read-only and the answer says why;
+    /// the open items then have to be resolved with [`Self::reconcile_restored_state_tx`].
     pub fn confirm_isolation_tx(
         &mut self,
         input: &Input,
@@ -981,18 +1085,40 @@ impl HomeDb {
         let d = self.state.decide(input, now);
         let became_active =
             d.changes.iter().any(|c| matches!(c, Change::Workspace(w) if w.mode == HomeMode::Active));
+        if became_active && self.get_restore_origin()?.is_some() {
+            let Input::Message { from, body: Body::Command(f) } = input else {
+                return Err(StoreError::Corrupt("activation without a command".into()));
+            };
+            return Ok(
+                match self.confirm_isolation_steps(input, &from.device, proof, mark_old_sealed, now)? {
+                    Ok(d) => d,
+                    Err(refusal) => Decision {
+                        send: vec![(
+                            from.device.clone(),
+                            Body::Error(v1::Error {
+                                code: ErrorCode::HomeReadOnly as i32,
+                                ref_id: f.command_id.clone(),
+                                message: refusal.to_string(),
+                                ..Default::default()
+                            }),
+                        )],
+                        ..Default::default()
+                    },
+                },
+            );
+        }
         if d.changes.iter().any(|c| !matches!(c, Change::Liveness(..))) {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             verify_run_gen(&tx, self.run_gen)?;
             for c in &d.changes {
                 persist(&tx, c, now)?;
-                // P1-3: Whenever a task leaves `Verifying` (e.g. `Cancel` -> `Canceled`), revoke
-                // its pending `m3_verification_assignment` inside the SAME SQLite transaction!
+                // Whoever verifies a task that no longer waits for it has to stop, and until
+                // that is proven it keeps occupying the runner.
                 if let Change::Task(t) = c
                     && t.state != TaskState::Verifying
                     && self.state.tasks.get(&t.id).is_some_and(|prev| prev.state == TaskState::Verifying)
                 {
-                    tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&t.id])?;
+                    crate::jobs::left_verifying(&tx, &t.id, "superseded", now)?;
                 }
             }
             if became_active {
@@ -1081,13 +1207,13 @@ impl HomeDb {
         if ws_after.mode != HomeMode::Sealed {
             for c in &d.changes {
                 persist(&tx, c, now)?;
-                // P1-3: Whenever a task leaves `Verifying` (e.g. `Cancel` -> `Canceled`), revoke
-                // its pending `m3_verification_assignment` inside the SAME SQLite transaction!
+                // Whoever verifies a task that no longer waits for it has to stop, and until
+                // that is proven it keeps occupying the runner.
                 if let Change::Task(t) = c
                     && t.state != TaskState::Verifying
                     && self.state.tasks.get(&t.id).is_some_and(|prev| prev.state == TaskState::Verifying)
                 {
-                    tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&t.id])?;
+                    crate::jobs::left_verifying(&tx, &t.id, "superseded", now)?;
                 }
             }
             tx.commit()?;
@@ -1102,6 +1228,12 @@ impl HomeDb {
         let receipt_json = build_receipt(&old_home_id, sealed_at_epoch)?;
         for c in &d.changes {
             persist(&tx, c, now)?;
+            if let Change::Task(t) = c
+                && t.state != TaskState::Verifying
+                && self.state.tasks.get(&t.id).is_some_and(|prev| prev.state == TaskState::Verifying)
+            {
+                crate::jobs::left_verifying(&tx, &t.id, "home_sealed", now)?;
+            }
         }
         tx.execute(
             "INSERT INTO home_sealed_successor
@@ -1331,7 +1463,9 @@ impl HomeDb {
                 p.assignment_id,
             ],
         )?;
-        tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&p.task_id])?;
+        // Its verifier has reported, so nothing of this assignment runs any more.
+        crate::jobs::clear_legacy(&tx, &p.task_id)?;
+        crate::jobs::left_verifying(&tx, &p.task_id, "verified_elsewhere", now)?;
 
         let existing_meta: Option<String> = tx
             .prepare_cached("SELECT body FROM m3_task_meta WHERE task_id = ?1")?
@@ -1382,27 +1516,35 @@ impl HomeDb {
     }
 
     pub fn upsert_verification_assignment(&self, a: &VerificationAssignment) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO m3_verification_assignment
+        crate::jobs::legacy_write(self, |tx| {
+            if self
+                .get_verification_assignment(&a.task_id)?
+                .is_some_and(|old| old.assignment_id != a.assignment_id)
+            {
+                crate::jobs::seal_legacy(tx, &a.task_id, "replaced", crate::util::wall_ms())?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO m3_verification_assignment
              (task_id, attempt_id, epoch, rev, executor_device_id, assigned_verifier_device_id,
               verifier_pinned, manifest_digest, manifest_json, dispatched_at_ms, evidence_json, assignment_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                a.task_id,
-                a.attempt_id,
-                a.epoch as i64,
-                a.rev as i64,
-                a.executor_device_id,
-                a.assigned_verifier_device_id,
-                a.verifier_pinned,
-                a.manifest_digest,
-                a.manifest_json,
-                a.dispatched_at_ms as i64,
-                a.evidence_json,
-                a.assignment_id,
-            ],
-        )?;
-        Ok(())
+                params![
+                    a.task_id,
+                    a.attempt_id,
+                    a.epoch as i64,
+                    a.rev as i64,
+                    a.executor_device_id,
+                    a.assigned_verifier_device_id,
+                    a.verifier_pinned,
+                    a.manifest_digest,
+                    a.manifest_json,
+                    a.dispatched_at_ms as i64,
+                    a.evidence_json,
+                    a.assignment_id,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn assign_verifier(
@@ -1412,28 +1554,43 @@ impl HomeDb {
         assignment_id: &str,
         dispatched_at_ms: u64,
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE m3_verification_assignment
-             SET assigned_verifier_device_id = ?2, assignment_id = ?3, dispatched_at_ms = ?4
-             WHERE task_id = ?1",
-            params![task_id, verifier_device_id, assignment_id, dispatched_at_ms as i64],
-        )?;
-        Ok(())
+        crate::jobs::legacy_write(self, |tx| {
+            let same =
+                self.get_verification_assignment(task_id)?.is_some_and(|a| a.assignment_id == assignment_id);
+            if !same {
+                crate::jobs::seal_legacy(tx, task_id, "replaced", crate::util::wall_ms())?;
+            }
+            tx.execute(
+                "UPDATE m3_verification_assignment
+                 SET assigned_verifier_device_id = ?2, assignment_id = ?3, dispatched_at_ms = ?4
+                 WHERE task_id = ?1",
+                params![task_id, verifier_device_id, assignment_id, dispatched_at_ms as i64],
+            )?;
+            Ok(())
+        })
     }
 
+    /// Takes the assignment back. What its verifier may still be running keeps its record in
+    /// [`Self::unproven_stops`].
     pub fn reset_verifier_assignment(&self, task_id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE m3_verification_assignment
-             SET assigned_verifier_device_id = NULL, assignment_id = '', dispatched_at_ms = 0
-             WHERE task_id = ?1",
-            [task_id],
-        )?;
-        Ok(())
+        crate::jobs::legacy_write(self, |tx| {
+            crate::jobs::seal_legacy(tx, task_id, "reset", crate::util::wall_ms())?;
+            crate::jobs::clear_legacy(tx, task_id)
+        })
+    }
+
+    /// How long an assignment of [`Self::assign_verifier`] can be renewed after its last renewal.
+    /// Hosts that reset assignments sooner should set the same limit here.
+    pub fn set_verifier_lease_ms(&mut self, lease_ms: u64) {
+        self.legacy_lease_ms = lease_ms;
     }
 
     /// Renews the active verification assignment lease timestamp ONLY when the task is STILL
     /// `TaskState::Verifying` at exact `rev` AND ALL of `(task_id, attempt_id, rev,
     /// verifier_device_id, assignment_id)` match the live assignment (P1-3, P1-5, R8 P1).
+    ///
+    /// Checks and writes in one transaction. An assignment at or past its deadline is over: it is
+    /// taken back here, not at the next tick, and the answer is `AssignmentStale`.
     pub fn renew_verifier_assignment(
         &self,
         task_id: &str,
@@ -1452,6 +1609,8 @@ impl HomeDb {
         if task.state != TaskState::Verifying {
             return Ok(VerifyRenewOutcome::AssignmentStale);
         }
+        let tx = crate::util::immediate(&self.conn)?;
+        verify_run_gen(&tx, self.run_gen)?;
         let Some(assign) = self.get_verification_assignment(task_id)? else {
             return Ok(VerifyRenewOutcome::AssignmentStale);
         };
@@ -1465,7 +1624,13 @@ impl HomeDb {
         if task.rev != rev || assign.rev != rev || assign.attempt_id != attempt_id {
             return Ok(VerifyRenewOutcome::InvalidRequest);
         }
-        let updated = self.conn.execute(
+        if now_mono_ms >= assign.dispatched_at_ms.saturating_add(self.legacy_lease_ms) {
+            crate::jobs::seal_legacy(&tx, task_id, "expired", crate::util::wall_ms())?;
+            crate::jobs::clear_legacy(&tx, task_id)?;
+            tx.commit()?;
+            return Ok(VerifyRenewOutcome::AssignmentStale);
+        }
+        let updated = tx.execute(
             "UPDATE m3_verification_assignment
              SET dispatched_at_ms = ?6
              WHERE task_id = ?1
@@ -1475,6 +1640,7 @@ impl HomeDb {
                AND assignment_id = ?5",
             params![task_id, attempt_id, rev as i64, verifier_device_id, assignment_id, now_mono_ms as i64,],
         )?;
+        tx.commit()?;
         if updated > 0 { Ok(VerifyRenewOutcome::Renewed) } else { Ok(VerifyRenewOutcome::AssignmentStale) }
     }
 
@@ -1531,8 +1697,11 @@ impl HomeDb {
     }
 
     pub fn delete_verification_assignment(&self, task_id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [task_id])?;
-        Ok(())
+        crate::jobs::legacy_write(self, |tx| {
+            crate::jobs::seal_legacy(tx, task_id, "deleted", crate::util::wall_ms())?;
+            tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [task_id])?;
+            Ok(())
+        })
     }
 
     /// Takes an online consistent SQLite snapshot of `home.db` into `dest_file` using `rusqlite::backup`.
@@ -1625,6 +1794,30 @@ impl HomeDb {
     /// Removes erased content from the WAL. Call after a deletion or revocation.
     pub fn scrub(&self) -> Result<bool> {
         crate::scrub(&self.conn)
+    }
+
+    /// Searches shared memories via FTS5 (which runs with `secure-delete` enabled).
+    pub fn search_memory(&self, words: &str, limit: usize) -> Result<Vec<String>> {
+        crate::fts::search(&self.conn, words, limit)
+    }
+
+    /// Rebuilds and optimizes the FTS5 index over live shared memories with `secure-delete` enabled.
+    pub fn rebuild_memory_index(&mut self) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        crate::fts::rebuild(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Tombstones a shared memory, clears its FTS5 entry (under `secure-delete`), advances the
+    /// scope deletion watermark, and truncates the WAL.
+    pub fn erase_shared_memory(&mut self, memory_id: &str) -> Result<bool> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        crate::restore::erase_memory(&tx, memory_id)?;
+        tx.commit()?;
+        self.scrub()
     }
 
     pub fn event_count(&self) -> Result<usize> {
@@ -2142,7 +2335,11 @@ impl HomeDb {
     }
 }
 
-fn record_device_revocations(tx: &Transaction<'_>, prev_state: &HomeState, changes: &[Change]) -> Result<()> {
+pub(crate) fn record_device_revocations(
+    tx: &Transaction<'_>,
+    prev_state: &HomeState,
+    changes: &[Change],
+) -> Result<()> {
     let new_pg = changes
         .iter()
         .find_map(|c| match c {
@@ -2243,7 +2440,18 @@ fn record_device_revocations(tx: &Transaction<'_>, prev_state: &HomeState, chang
     Ok(())
 }
 
-fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
+pub(crate) fn register_object(tx: &Connection, digest: &str, size: u64, kind: ObjectKind) -> Result<()> {
+    tx.prepare_cached("INSERT OR IGNORE INTO object (digest, size) VALUES (?1, ?2)")?
+        .execute(params![digest, size as i64])?;
+    tx.prepare_cached(
+        "INSERT INTO object_kind (digest, kind) VALUES (?1, ?2)
+         ON CONFLICT (digest) DO UPDATE SET kind = excluded.kind WHERE kind = 'raw_blob'",
+    )?
+    .execute([digest, kind.as_str()])?;
+    Ok(())
+}
+
+pub(crate) fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
     match c {
         Change::Workspace(w) => {
             tx.prepare_cached("INSERT OR REPLACE INTO workspace (id, body) VALUES (1, ?1)")?
@@ -2254,8 +2462,12 @@ fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
                 .execute(params![d.id, json(d)?])?;
         }
         Change::Task(t) => {
-            tx.prepare_cached("INSERT OR REPLACE INTO task (id, rev, state, body) VALUES (?1, ?2, ?3, ?4)")?
-                .execute(params![t.id, t.rev as i64, t.state as i32, json(t)?])?;
+            // Jobs and graphs refer to the row, so it is updated in place.
+            tx.prepare_cached(
+                "INSERT INTO task (id, rev, state, body) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET rev = excluded.rev, state = excluded.state, body = excluded.body",
+            )?
+            .execute(params![t.id, t.rev as i64, t.state as i32, json(t)?])?;
             if is_sha256_hex_str(&t.input) {
                 tx.prepare_cached("INSERT OR IGNORE INTO object_kind (digest, kind) VALUES (?1, ?2)")?
                     .execute(params![t.input.to_ascii_lowercase(), ObjectKind::M3TaskPayload.as_str()])?;
@@ -2335,6 +2547,13 @@ fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
         }
         Change::EraseText { block } => {
             tx.prepare_cached("UPDATE block SET text = '' WHERE block_id = ?1")?.execute([block])?;
+            let session: Option<String> = tx
+                .prepare_cached("SELECT session FROM block WHERE block_id = ?1")?
+                .query_row([block], |r| r.get(0))
+                .optional()?;
+            if let Some(s) = session {
+                crate::snapshot::drop_for_feed(tx, &Feed::session(s).to_string())?;
+            }
         }
         Change::Event(e) => {
             tx.prepare_cached("INSERT INTO event (feed, seq, at_ms, body) VALUES (?1, ?2, ?3, ?4)")?
@@ -2379,7 +2598,7 @@ fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
     Ok(())
 }
 
-fn load(conn: &Connection) -> Result<HomeState> {
+pub(crate) fn load(conn: &Connection) -> Result<HomeState> {
     fn rows<T: DeserializeOwned>(conn: &Connection, sql: &str) -> Result<Vec<T>> {
         let mut st = conn.prepare(sql)?;
         let mut q = st.query([])?;

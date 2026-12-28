@@ -63,7 +63,7 @@ fn device(tx: &Transaction<'_>, who: &Identity) -> Result<Option<Device>> {
     Ok(body.map(|b| serde_json::from_str::<Device>(&b)).transpose()?.filter(|d| !d.revoked))
 }
 
-fn feed_state(tx: &Transaction<'_>, name: &str) -> Result<FeedState> {
+pub(crate) fn feed_state(tx: &Connection, name: &str) -> Result<FeedState> {
     let body: Option<String> = tx
         .prepare_cached("SELECT body FROM feed WHERE name = ?1")?
         .query_row([name], |r| r.get(0))
@@ -166,7 +166,22 @@ fn wire_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<v1::Block> {
 }
 
 /// Keyset page: up to `limit` blocks before `before`, returned ascending.
-fn page(tx: &Transaction<'_>, feed: &Feed, before: u64, limit: usize) -> Result<Vec<v1::Block>> {
+fn page(tx: &Connection, feed: &Feed, before: u64, limit: usize) -> Result<Vec<v1::Block>> {
+    blocks(tx, feed, before, limit, PAGE_BYTES)
+}
+
+/// The last blocks of a feed, ascending; fewer if their text exceeds `max_bytes`.
+pub(crate) fn tail(tx: &Connection, feed: &Feed, limit: usize, max_bytes: usize) -> Result<Vec<v1::Block>> {
+    blocks(tx, feed, u64::MAX, limit, max_bytes)
+}
+
+fn blocks(
+    tx: &Connection,
+    feed: &Feed,
+    before: u64,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<Vec<v1::Block>> {
     let Some(session) = feed.session_id() else { return Ok(vec![]) };
     let mut st = tx.prepare_cached(
         "SELECT block_id, ord, rev, text, sealed, deleted, author FROM block
@@ -179,7 +194,7 @@ fn page(tx: &Transaction<'_>, feed: &Feed, before: u64, limit: usize) -> Result<
     while let Some(r) = q.next()? {
         let b = wire_block(r)?;
         bytes += b.text.len();
-        if bytes > PAGE_BYTES && !out.is_empty() {
+        if bytes > max_bytes && !out.is_empty() {
             break;
         }
         out.push(b);
@@ -188,7 +203,7 @@ fn page(tx: &Transaction<'_>, feed: &Feed, before: u64, limit: usize) -> Result<
     Ok(out)
 }
 
-fn items(tx: &Transaction<'_>, name: &str, generation: u64, after: u64) -> Result<Vec<v1::Event>> {
+pub(crate) fn items(tx: &Connection, name: &str, generation: u64, after: u64) -> Result<Vec<v1::Event>> {
     let mut st = tx.prepare_cached("SELECT body FROM item WHERE feed = ?1 AND seq > ?2 ORDER BY seq")?;
     let mut q = st.query(params![name, after as i64])?;
     let mut out = vec![];

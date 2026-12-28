@@ -4,15 +4,23 @@
 //! transaction, and nothing is acknowledged before that commit returns.
 
 mod backup;
+mod fts;
 mod home;
+mod home_schema;
+mod jobs;
+mod m1_migrate;
 mod objects;
+mod private;
 mod queue;
 mod replica;
+mod restore;
 mod runner;
 mod serve;
+mod snapshot;
+mod util;
 
 pub use backup::{
-    BackupCreateSummary, BackupVerifySummary, RecursiveClosureCheck, RestoreFaultForTest,
+    BackupCreateSummary, BackupVerifySummary, GC_GRACE_MS, RecursiveClosureCheck, RestoreFaultForTest,
     collect_recursive_object_closure, create_encrypted_backup, restore_encrypted_backup,
     restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
 };
@@ -21,15 +29,37 @@ pub use home::{
     M3TaskMeta, ObjectKind, PairingInviteRecord, RestoreOrigin, SealSuccessorOutcome, VerificationAssignment,
     VerifyRenewOutcome,
 };
+pub use jobs::{
+    CancelTarget, DeviceHost, DispatchRequest, HostChoice, JobRefusal, JobRenewOutcome, JobReport, JobResult,
+    NewVerificationJob, OnlineVerifier, PathLock, ReleaseEvidence, ReleaseOutcome, ReportAck, RunnerSlot,
+    UnprovenStop, VerificationJob, VerificationJobIdentity, VerificationJobKind, VerificationJobLease,
+    VerificationJobState, VerificationTrust, VerifierEligibility, VerifierFacts, WorkspacePolicy,
+    host_fingerprint, job_result_digest,
+};
+pub use m1_migrate::{
+    ArchivedM1Graph, LocalQuarantineItem, M1MigrationBlocker, M1MigrationFault, M1MigrationOutcome,
+    M1MigrationReport, ScopeMigrationCounts, migrate_m1_db_scope_first, migrate_m1_db_scope_first_with_fault,
+};
 pub use objects::ObjectStore;
+pub use private::{
+    DirMasterKeyStore, MasterKeyStore, MemoryMasterKeyStore, PRIVATE_SCHEMA_VERSION, PrivateAuditRow,
+    PrivateDestroyFault, PrivateGrantRecord, PrivateImportLedgerSummary, PrivateImportRowEntry,
+    PrivateMemoryDb, PrivateMemoryInput, PrivateMemoryPayload, PrivateMemoryRecord, PrivateMemoryRefusal,
+    PrivateProposalInput, PrivateProposalPayload, PrivateProposalRecord,
+};
 pub use queue::WriteQueue;
 pub use replica::{
     CachedApproval, CachedObject, DeviceState, OfflineGrant, Owner, Page, REPLICA_SCHEMA_VERSION,
     ReplicaBinding, ReplicaDb, ReplicaOrigin, SessionPolicyRow, SessionStats, SqlTx, TaskProjection,
     home_lineage, replica_origin,
 };
+pub use restore::{
+    Resolution, RestoreItem, RestoreReconcile, RestoreReconciled, RestoreRefusal, RestoreResolution,
+    RestoreResult, RestoreStage,
+};
 pub use runner::RunnerDb;
 pub use serve::{HomeReader, serve, window_digest};
+pub use snapshot::{SnapshotManifest, SnapshotPage, SnapshotRefusal, StageDiscard, StageOutcome};
 
 use rusqlite::Connection;
 use std::path::Path;
@@ -63,8 +93,16 @@ pub enum StoreError {
     Crashed(Fault),
 }
 
-/// Version of the Home and Runner databases; the replica counts its own.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
+/// Version of `home.db`. Every database counts its own: see also [`RUNNER_SCHEMA_VERSION`],
+/// [`REPLICA_SCHEMA_VERSION`] and [`PRIVATE_SCHEMA_VERSION`].
+pub const HOME_SCHEMA_VERSION: i64 = 2;
+
+/// Version of `runner.db`.
+pub const RUNNER_SCHEMA_VERSION: i64 = 2;
+
+/// Former common version of the Home and Runner databases, kept so that existing callers build.
+#[doc(hidden)]
+pub const SUPPORTED_SCHEMA_VERSION: i64 = HOME_SCHEMA_VERSION;
 
 impl StoreError {
     /// True when the error indicates a corrupt or non-SQLite database file.
@@ -114,16 +152,6 @@ pub enum Durability {
     FullNoBarrier,
     /// No syncing. Survives a process crash but not power loss. Simulation only.
     Off,
-}
-
-fn open(path: &Path, durability: Durability, schema: &str) -> Result<Connection> {
-    let conn = connect(path, durability)?;
-    if schema_version(&conn, SUPPORTED_SCHEMA_VERSION)? == 0 {
-        conn.execute_batch(&format!(
-            "BEGIN IMMEDIATE; {schema} PRAGMA user_version = {SUPPORTED_SCHEMA_VERSION}; COMMIT;"
-        ))?;
-    }
-    Ok(conn)
 }
 
 /// The stored version, if this build can handle it. 0 is an empty database.
