@@ -4009,6 +4009,108 @@ async fn a_reconnected_runner_does_not_inherit_the_terms_of_its_last_connection(
     srv.stop().await;
 }
 
+fn submit_edit(srv: &HomeServer, task: &str) {
+    let spec = serde_json::json!({
+        "task_id": task, "session": "main", "prompt": "p", "engine": "codex", "allowed_paths": ["a"],
+    });
+    srv.runtime().submit_m3_task(serde_json::from_value(spec).unwrap()).unwrap();
+}
+
+/// A heartbeat that claims all an edit asks for.
+fn able(slots: u32) -> Body {
+    let capabilities = ["role:execute", "engine:codex", "isolation:worktree", "feature:task_kind_v1"];
+    Body::Heartbeat(v1::Heartbeat { capabilities: capabilities.map(str::to_owned).into(), slots })
+}
+
+#[tokio::test]
+async fn a_heartbeat_does_not_revive_the_registration_of_another_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_home(dir.path(), "ws-hb");
+    cfg.tick_interval_ms = 50;
+    let srv = HomeServer::start(cfg).await.unwrap();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let verifier_only = serde_json::to_string(&wovra_net::RunnerControlFrame::RegisterCapabilities(
+        wovra_net::RunnerCapabilities {
+            os: "old-os".into(),
+            healthy: true,
+            can_execute: false,
+            can_verify: true,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    // Replaced once after it is gone, and once while it is still there.
+    for (round, gone) in [true, false].into_iter().enumerate() {
+        let mut before = RawPeer::connect(&id, "/v1/runner").await;
+        before.hello(EDITS).await;
+        before.send_raw(verifier_only.clone().into()).await;
+        before.leases().await;
+        let listed = srv.runtime().list_runners().unwrap();
+        assert!(listed[0].online && listed[0].can_verify && !listed[0].can_execute);
+        let before = if gone {
+            drop(before);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Still shown, as a runner that is not there.
+            let listed = srv.runtime().list_runners().unwrap();
+            assert!(!listed[0].online && listed[0].os == "old-os");
+            None
+        } else {
+            Some(before)
+        };
+
+        let task = format!("t{round}");
+        submit_edit(&srv, &task);
+        let mut after = RawPeer::connect(&id, "/v1/runner").await;
+        after.hello(EDITS).await;
+        after.send(able(5)).await;
+        assert!(after.leases().await.contains(&task), "its own report counts, not the old can_execute");
+        // Nothing registered on this connection, so nobody may pick it as a verifier.
+        assert!(srv.runtime().list_runners().unwrap().is_empty());
+        drop((before, after));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_report_overtaken_by_a_newer_connection_changes_nothing() {
+    for as_heartbeat in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = local_home(dir.path(), "ws-late");
+        cfg.tick_interval_ms = 50;
+        let srv = HomeServer::start(cfg).await.unwrap();
+        let id =
+            pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+        submit_edit(&srv, "t1");
+        let mut old = RawPeer::connect(&id, "/v1/runner").await;
+        old.hello(EDITS).await;
+        let (arrived, go_on) = srv.runtime().hold_next_runner_report_for_test();
+        if as_heartbeat {
+            old.send(able(9)).await;
+        } else {
+            old.register(9).await;
+        }
+        arrived.await.unwrap();
+
+        // Agrees to less than the task needs, and takes over meanwhile.
+        let mut new = RawPeer::connect(&id, "/v1/runner").await;
+        new.hello(&["effects"]).await;
+        new.register(7).await;
+        assert!(new.leases().await.is_empty());
+        go_on.send(()).unwrap();
+        assert!(old.error().await.message.contains("newer connection"));
+        assert!(old.leases().await.is_empty() && new.leases().await.is_empty());
+        let listed = srv.runtime().list_runners().unwrap();
+        assert_eq!((listed.len(), listed[0].free_slots), (1, 7), "still what the newer one said");
+        srv.stop().await;
+
+        let db = wovra_store::HomeDb::open(dir.path(), wovra_store::Durability::Full).unwrap();
+        let t = &db.state().tasks["t1"];
+        assert_eq!((t.state, t.fence), (v1::TaskState::Queued, 0), "never leased");
+        assert!(t.last_attempt.is_none());
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_did_not_agree_to_batches_takes_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();

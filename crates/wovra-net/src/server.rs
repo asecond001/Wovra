@@ -326,6 +326,15 @@ struct ActiveRunnerConn {
     verifying: BTreeSet<String>,
 }
 
+/// Says that a report has arrived, and waits for the word to go on.
+type ReportGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
+/// What a runner says about itself, as text with everything or as a short heartbeat.
+enum RunnerReport {
+    Registration(RunnerCapabilities),
+    Heartbeat(v1::Heartbeat),
+}
+
 /// The runner connection a frame arrived on. Whatever answers the frame goes back on it.
 struct RunnerOrigin<'a> {
     conn_id: u64,
@@ -344,6 +353,9 @@ impl RunnerOrigin<'_> {
 
 #[derive(Debug, Clone)]
 struct RunnerRegistration {
+    /// The connection that registered. Only its own reports refresh this entry, and it goes
+    /// when that connection ends, renegotiates or is replaced.
+    owner_conn_id: u64,
     caps: RunnerCapabilities,
     last_hb_mono_ms: u64,
     last_hb_wall_ms: u64,
@@ -373,9 +385,13 @@ pub struct HomeRuntime {
     conns: Mutex<Vec<ActiveConn>>,
     runner_conns: Mutex<Vec<ActiveRunnerConn>>,
     runner_caps: Mutex<BTreeMap<String, RunnerRegistration>>,
+    /// Last known capabilities of runners that are gone, for [`Self::list_runners`] only.
+    offline_runners: Mutex<BTreeMap<String, RunnerRegistration>>,
     /// The connection each runner last reported its capabilities on, by device. Work goes there
     /// and nowhere else, because only that connection is known to be able to take it.
-    /// Lock order: `db`, `runner_caps`, `runner_routes`, `runner_conns`.
+    /// Changes only while `db` is locked, together with `runner_caps` and the liveness the
+    /// scheduler goes by, so the three always speak of the same connection.
+    /// Lock order: `db`, `runner_caps`, `offline_runners`, `runner_routes`, `runner_conns`.
     runner_routes: Mutex<BTreeMap<String, u64>>,
     upload_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Test-only switch to hold outgoing session-revocation WSS frames for out-of-order tests (R5 P1-1).
@@ -392,6 +408,8 @@ pub struct HomeRuntime {
     /// can deterministically interleave `Cancel`/`VerifyCancel` without blocking Tokio threads (R7 P1-3).
     hold_verify_leases_for_test: std::sync::atomic::AtomicBool,
     held_verify_leases_for_test: Mutex<Vec<(String, RunnerControlFrame)>>,
+    /// Test-only: holds up the next runner report between its arrival and its commit.
+    runner_report_gate_for_test: Mutex<Option<ReportGate>>,
     /// Shared update-draining flag blocking new submits & queued lease dispatch (P0-2).
     draining_for_update: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1607,8 +1625,12 @@ impl HomeRuntime {
         let now = self.now();
         let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         let regs = self.runner_caps.lock().map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
+        let offline =
+            self.offline_runners.lock().map_err(|_| NetError::Storage("offline_runners poisoned".into()))?;
         let mut out = Vec::new();
-        for (dev_id, reg) in regs.iter() {
+        for ((dev_id, reg), connected) in
+            regs.iter().map(|r| (r, true)).chain(offline.iter().map(|r| (r, false)))
+        {
             let active_dev = db
                 .state()
                 .devices
@@ -1632,7 +1654,7 @@ impl HomeRuntime {
                 arbitrary_cli_allowed: reg.caps.arbitrary_cli_allowed,
                 last_heartbeat_ms: reg.last_hb_wall_ms,
                 healthy: reg.caps.healthy && active_dev,
-                online: active_dev && hb_fresh,
+                online: connected && active_dev && hb_fresh,
                 can_execute: reg.caps.can_execute,
                 can_verify: reg.caps.can_verify,
                 supported_engines: reg.caps.supported_engines.clone(),
@@ -2202,22 +2224,129 @@ impl HomeRuntime {
         routes.iter().filter(|(_, id)| live(id)).map(|(device, _)| device.clone()).collect()
     }
 
-    /// Makes `conn_id` the connection its runner takes work on. A newer one that already is
-    /// keeps its place: whatever an older one still says is out of date.
-    fn route_runner(&self, device_id: &str, conn_id: u64) -> Result<()> {
-        let mut routes =
-            self.runner_routes.lock().map_err(|_| NetError::Storage("runner_routes poisoned".into()))?;
-        if routes.get(device_id).is_some_and(|current| *current > conn_id) {
-            return Err(NetError::Invalid("a newer connection of this runner has taken over".into()));
+    /// Takes in what a runner says about itself. The report makes its connection the one the
+    /// runner takes work on, unless a newer one already is: then it is out of date and changes
+    /// nothing. Deciding that, publishing the capabilities and handing out work on their account
+    /// is one step under the `db` lock, so no other connection or tick can come in between.
+    fn commit_runner_report(
+        &self,
+        identity: &Identity,
+        conn_id: u64,
+        negotiated: &BTreeSet<String>,
+        report: RunnerReport,
+    ) -> Result<HomeDispatch> {
+        let device = &identity.device;
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        db.set_dispatch_paused(self.is_draining_for_update());
+        let now = self.now();
+        let owner = self
+            .runner_routes
+            .lock()
+            .map_err(|_| NetError::Storage("runner_routes poisoned".into()))?
+            .get(device)
+            .copied();
+        if owner.is_some_and(|owner| owner > conn_id) {
+            return Err(NetError::PermissionDenied(
+                "a newer connection of this runner has taken over".into(),
+            ));
         }
-        routes.insert(device_id.to_owned(), conn_id);
-        Ok(())
+        if let Some(previous) = owner.filter(|owner| *owner != conn_id) {
+            self.unroute_locked(&mut db, device, previous);
+        }
+        let heartbeat = {
+            let mut regs =
+                self.runner_caps.lock().map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
+            let mut offline = self
+                .offline_runners
+                .lock()
+                .map_err(|_| NetError::Storage("offline_runners poisoned".into()))?;
+            offline.remove(device);
+            match report {
+                RunnerReport::Registration(caps) => {
+                    // P0-2: Verifier-only runners (`can_execute == false`) advertise 0 execution slots
+                    // to `wovra-core` so ordinary untagged execution tasks are NEVER dispatched to them!
+                    let hb = v1::Heartbeat {
+                        capabilities: with_feature_tags(negotiated, caps.capability_tags()),
+                        slots: if caps.healthy && caps.can_execute { caps.free_slots } else { 0 },
+                    };
+                    let registration = RunnerRegistration {
+                        owner_conn_id: conn_id,
+                        caps,
+                        last_hb_mono_ms: now.mono_ms,
+                        last_hb_wall_ms: now.wall_ms,
+                    };
+                    regs.insert(device.clone(), registration);
+                    hb
+                }
+                RunnerReport::Heartbeat(mut hb) => {
+                    hb.capabilities = with_feature_tags(negotiated, hb.capabilities);
+                    if let Some(reg) = regs.get_mut(device).filter(|r| r.owner_conn_id == conn_id) {
+                        reg.last_hb_mono_ms = now.mono_ms;
+                        reg.last_hb_wall_ms = now.wall_ms;
+                        if reg.caps.can_execute {
+                            reg.caps.free_slots = hb.slots;
+                        }
+                        if !reg.caps.can_execute || !reg.caps.healthy {
+                            hb.slots = 0;
+                        }
+                    }
+                    hb
+                }
+            }
+        };
+        self.runner_routes
+            .lock()
+            .map_err(|_| NetError::Storage("runner_routes poisoned".into()))?
+            .insert(device.clone(), conn_id);
+        let d =
+            db.handle(&Input::Message { from: identity.clone(), body: Body::Heartbeat(heartbeat) }, now)?;
+        let events = d.changes.iter().filter_map(|c| match c {
+            Change::Event(ev) => Some(ev.clone()),
+            _ => None,
+        });
+        let disconnects = d.actions.iter().filter_map(|a| match a {
+            Action::Disconnect { device } => Some(device.clone()),
+            _ => None,
+        });
+        Ok(HomeDispatch {
+            events: events.collect(),
+            disconnects: disconnects.collect(),
+            replies: d.send,
+            actions: d.actions,
+            narrowed_sessions: Vec::new(),
+        })
     }
 
-    /// Until this connection reports again, its runner gets no work through it. Another
-    /// connection of the same device is not affected.
-    fn unroute_runner(&self, device_id: &str, conn_id: u64) {
-        let Ok(mut db) = self.db.lock() else { return };
+    /// Test-only: the next runner report waits before it is committed. The first channel tells
+    /// that it has arrived, the second lets it go on.
+    pub fn hold_next_runner_report_for_test(
+        &self,
+    ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+        let (go_on, go_on_rx) = tokio::sync::oneshot::channel();
+        *self.runner_report_gate_for_test.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((arrived_tx, go_on_rx));
+        (arrived, go_on)
+    }
+
+    async fn pass_runner_report_gate(&self) {
+        let gate = self.runner_report_gate_for_test.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((arrived, go_on)) = gate {
+            let _ = arrived.send(());
+            let _ = go_on.await;
+        }
+    }
+
+    /// If `conn_id` is the connection its runner takes work on, forgets that together with all
+    /// it reported. Another connection of the same device is not affected.
+    fn unroute_locked(&self, db: &mut HomeDb, device_id: &str, conn_id: u64) {
+        if let Ok(mut regs) = self.runner_caps.lock()
+            && regs.get(device_id).is_some_and(|r| r.owner_conn_id == conn_id)
+            && let Some(reg) = regs.remove(device_id)
+            && let Ok(mut offline) = self.offline_runners.lock()
+        {
+            offline.insert(device_id.to_owned(), reg);
+        }
         let Ok(mut routes) = self.runner_routes.lock() else { return };
         if routes.get(device_id) == Some(&conn_id) {
             routes.remove(device_id);
@@ -2227,23 +2356,26 @@ impl HomeRuntime {
 
     /// Home has welcomed a runner connection. What it reported before was said on other terms.
     fn runner_welcomed(&self, device_id: &str, conn_id: u64, negotiated: &BTreeSet<String>) {
+        let Ok(mut db) = self.db.lock() else { return };
+        self.unroute_locked(&mut db, device_id, conn_id);
         if let Ok(mut conns) = self.runner_conns.lock()
             && let Some(conn) = conns.iter_mut().find(|c| c.conn_id == conn_id)
         {
             conn.negotiated = Some(negotiated.clone());
         }
-        self.unroute_runner(device_id, conn_id);
     }
 
     /// Drops the state of one connection, and gives its verifications to somebody else.
     fn runner_disconnected(&self, device_id: &str, conn_id: u64) {
+        if let Ok(mut db) = self.db.lock() {
+            self.unroute_locked(&mut db, device_id, conn_id);
+        }
         let mut verifying = BTreeSet::new();
         if let Ok(mut conns) = self.runner_conns.lock()
             && let Some(at) = conns.iter().position(|c| c.conn_id == conn_id)
         {
             verifying = conns.remove(at).verifying;
         }
-        self.unroute_runner(device_id, conn_id);
         self.release_verifier_assignments(device_id, &verifying);
     }
 
@@ -2274,27 +2406,26 @@ impl HomeRuntime {
             return;
         };
         let _guard = self.verify_dispatch_lock.lock();
-        let still_valid = self
-            .db
-            .lock()
-            .ok()
-            .and_then(|db| db.get_verification_assignment(task_id).ok().flatten())
-            .is_some_and(|a| {
-                a.assignment_id == *assignment_id
-                    && a.assigned_verifier_device_id.as_deref() == Some(verifier_id)
-            });
+        let Ok(db) = self.db.lock() else { return };
+        let still_valid = db.get_verification_assignment(task_id).ok().flatten().is_some_and(|a| {
+            a.assignment_id == *assignment_id && a.assigned_verifier_device_id.as_deref() == Some(verifier_id)
+        });
         if !still_valid {
             return;
         }
         let Ok(text) = serde_json::to_string(frame) else { return };
-        let sent = self.with_runner_conn(verifier_id, |c| {
-            c.verifying.insert(assignment_id.clone());
-            c.tx.try_send(RunnerWsOut::Text(text)).is_ok()
-        });
+        // The verifier may have been replaced since it was chosen, by a connection that is none.
+        let can_verify = self
+            .runner_caps
+            .lock()
+            .is_ok_and(|regs| regs.get(verifier_id).is_some_and(|r| r.caps.healthy && r.caps.can_verify));
+        let sent = can_verify
+            && self.with_runner_conn(verifier_id, |c| {
+                c.verifying.insert(assignment_id.clone());
+                c.tx.try_send(RunnerWsOut::Text(text)).is_ok()
+            }) == Some(true);
         // Nobody will answer it, so the next tick assigns it again.
-        if sent != Some(true)
-            && let Ok(db) = self.db.lock()
-        {
+        if !sent {
             let _ = db.reset_verifier_assignment(task_id);
         }
     }
@@ -2593,25 +2724,12 @@ impl HomeRuntime {
     ) -> Result<()> {
         match frame {
             RunnerControlFrame::RegisterCapabilities(caps) => {
-                self.route_runner(&identity.device, origin.conn_id)?;
-                let now = self.now();
-                // P0-2: Verifier-only runners (`can_execute == false`) advertise 0 execution slots
-                // to `wovra-core` so ordinary untagged execution tasks are NEVER dispatched to them!
-                let hb = v1::Heartbeat {
-                    capabilities: with_feature_tags(origin.negotiated, caps.capability_tags()),
-                    slots: if caps.healthy && caps.can_execute { caps.free_slots } else { 0 },
-                };
-                if let Ok(mut regs) = self.runner_caps.lock() {
-                    regs.insert(
-                        identity.device.clone(),
-                        RunnerRegistration {
-                            caps,
-                            last_hb_mono_ms: now.mono_ms,
-                            last_hb_wall_ms: now.wall_ms,
-                        },
-                    );
-                }
-                let mut dispatch = self.process_home_message(identity, Body::Heartbeat(hb))?;
+                let mut dispatch = self.commit_runner_report(
+                    identity,
+                    origin.conn_id,
+                    origin.negotiated,
+                    RunnerReport::Registration(caps),
+                )?;
                 for (target, body) in std::mem::take(&mut dispatch.replies) {
                     if target != identity.device || matches!(body, Body::Lease(_)) {
                         self.deliver(&target, body);
@@ -3718,6 +3836,7 @@ impl HomeServer {
             conns: Mutex::new(Vec::new()),
             runner_conns: Mutex::new(Vec::new()),
             runner_caps: Mutex::new(BTreeMap::new()),
+            offline_runners: Mutex::new(BTreeMap::new()),
             runner_routes: Mutex::new(BTreeMap::new()),
             upload_locks: Mutex::new(BTreeMap::new()),
             hold_session_revokes_for_test: std::sync::atomic::AtomicBool::new(false),
@@ -3727,6 +3846,7 @@ impl HomeServer {
             verify_dispatch_lock: Mutex::new(()),
             hold_verify_leases_for_test: std::sync::atomic::AtomicBool::new(false),
             held_verify_leases_for_test: Mutex::new(Vec::new()),
+            runner_report_gate_for_test: Mutex::new(None),
             draining_for_update: Arc::clone(&cfg.draining_for_update),
         });
 
@@ -4787,6 +4907,9 @@ async fn serve_wss_runner(
                         }
                     }
                     Ok(RunnerControlMessage::V1(ctrl_frame)) => {
+                        if matches!(*ctrl_frame, RunnerControlFrame::RegisterCapabilities(_)) {
+                            rt.pass_runner_report_gate().await;
+                        }
                         if let Err(e) = rt.handle_runner_control_frame(&identity, &origin, *ctrl_frame) {
                             let err_body = Body::Error(v1::Error {
                                 code: ErrorCode::PermissionDenied as i32,
@@ -4857,12 +4980,22 @@ async fn serve_wss_runner(
                 if let Body::Hello(ref mut h) = body {
                     h.known_home = None;
                 }
-                // Refresh heartbeat timestamps when runner sends a Protobuf Heartbeat frame.
-                if let Body::Heartbeat(ref mut hb) = body {
-                    if let Err(e) = rt.route_runner(&identity.device, conn_id) {
+                let outcome = match body {
+                    Body::Heartbeat(hb) => {
+                        rt.pass_runner_report_gate().await;
+                        let negotiated = handshake.clone().unwrap_or_default();
+                        rt.commit_runner_report(&identity, conn_id, &negotiated, RunnerReport::Heartbeat(hb))
+                    }
+                    body => rt.process_home_message(&identity, body),
+                };
+                let dispatch = match outcome {
+                    Ok(d) => d,
+                    // Such as a report from a connection that has been replaced. Work it still has
+                    // goes on, so it stays open.
+                    Err(NetError::PermissionDenied(message)) => {
                         let err_body = Body::Error(v1::Error {
                             code: ErrorCode::PermissionDenied as i32,
-                            message: e.to_string(),
+                            message,
                             ..Default::default()
                         });
                         if let Ok(frame) = rt.encode_body(err_body) {
@@ -4870,23 +5003,6 @@ async fn serve_wss_runner(
                         }
                         continue;
                     }
-                    let negotiated = handshake.clone().unwrap_or_default();
-                    hb.capabilities = with_feature_tags(&negotiated, std::mem::take(&mut hb.capabilities));
-                    let now = rt.now();
-                    if let Ok(mut regs) = rt.runner_caps.lock()
-                        && let Some(reg) = regs.get_mut(&identity.device)
-                    {
-                        reg.last_hb_mono_ms = now.mono_ms;
-                        reg.last_hb_wall_ms = now.wall_ms;
-                        if !reg.caps.can_execute {
-                            hb.slots = 0;
-                        } else {
-                            reg.caps.free_slots = hb.slots;
-                        }
-                    }
-                }
-                let dispatch = match rt.process_home_message(&identity, body) {
-                    Ok(d) => d,
                     Err(NetError::Store(wovra_store::StoreError::StaleWriter { .. })) => {
                         let _ = ctrl_tx.send(ControlMsg::Shutdown);
                         break;
