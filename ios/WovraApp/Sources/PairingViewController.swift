@@ -39,6 +39,7 @@ final class PairingViewController: UIViewController {
     private let spinner = UIActivityIndicatorView(style: .medium)
 
     private(set) var activeSession: PairingSessionInfo?
+    private var savedPickup: (session: PairingSessionInfo, identity: PairedIdentity)?
     private(set) var pairedIdentity: PairedIdentity?
     private(set) var lastErrorMessage: String?
 
@@ -377,8 +378,16 @@ final class PairingViewController: UIViewController {
 
         setLoading(true, message: "正在等待主机签发设备证书并写入系统钥匙串…")
         do {
-            let identity = try await syncCoordinator.pairingProvider.finishPairing(session: session)
-            try await syncCoordinator.applyPairedIdentity(identity)
+            let identity: PairedIdentity
+            if let saved = savedPickup, saved.session == session {
+                identity = saved.identity
+            } else {
+                identity = try await syncCoordinator.pairingProvider.finishPairing(session: session)
+                try await syncCoordinator.applyPairedIdentity(identity)
+                savedPickup = (session, identity)
+            }
+            try await syncCoordinator.pairingProvider.acknowledgePairing(session: session)
+            savedPickup = nil
             pairedIdentity = identity
             lastErrorMessage = nil
             setLoading(false, message: "配对完成！设备 \(identity.deviceId) 凭据已安全存入系统钥匙串。")

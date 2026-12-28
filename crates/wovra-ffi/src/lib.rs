@@ -18,7 +18,7 @@ use wovra_net::{
     NetError, PairedIdentity, PairingSession, SessionAccessSpec, SessionDirectory, SyncClient,
     SyncClientOptions, SyncEvent, SyncMetrics, SyncOutcome, SyncStatus,
     http1::send_http_request,
-    pair_begin, pair_finish,
+    pair_ack_v2, pair_begin, pair_begin_v2, pair_finish, pair_pickup_v2,
     pki::{mtls_client_config, server_name_for_addr},
 };
 
@@ -792,7 +792,27 @@ pub type FfiApprovalView = FfiApproval;
 
 impl From<ApprovalView> for FfiApproval {
     fn from(a: ApprovalView) -> Self {
-        let (clean_summary, meta) = parse_approval_v2_metadata(&a.summary);
+        let (clean_summary, meta) = if let Some(metadata) = a.metadata_v2 {
+            (
+                a.summary,
+                ApprovalV2Metadata {
+                    session_id: Some(a.session.clone()),
+                    diff_object_sha256: normalize_sha256_hex(metadata.diff_object_sha256.as_deref()),
+                    diff_complete: Some(metadata.diff_complete),
+                    verification_trust: Some(
+                        match metadata.verification_trust.as_str_name() {
+                            "INDEPENDENT_VERIFIED" => VERIFICATION_TRUST_INDEPENDENT,
+                            _ => VERIFICATION_TRUST_SELF_SINGLE_HOST,
+                        }
+                        .into(),
+                    ),
+                    test_log_object: normalize_sha256_hex(metadata.test_log_object.as_deref()),
+                    send_gen: metadata.send_gen,
+                },
+            )
+        } else {
+            parse_approval_v2_metadata(&a.summary)
+        };
         let session_id = {
             let trimmed = a.session.trim();
             if !trimmed.is_empty() {
@@ -923,6 +943,37 @@ pub fn ffi_pair_finish(session: FfiPairingSession) -> Result<FfiPairedIdentity, 
     let native: PairingSession = session.into();
     let identity = rt.block_on(pair_finish(&native))?;
     Ok(identity.into())
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiPairingCredentialsV2 {
+    pub identity: FfiPairedIdentity,
+    pub device_route_ticket: Option<String>,
+}
+
+#[uniffi::export]
+pub fn ffi_pair_begin_v2(qr_payload: String, device_name: String) -> Result<FfiPairingSession, FfiError> {
+    let session = ffi_runtime()?.block_on(pair_begin_v2(&qr_payload, &device_name, None))?;
+    Ok(session.into())
+}
+
+/// Returns the credential to the platform's secure store without acknowledging it.
+#[uniffi::export]
+pub fn ffi_pair_pickup_v2(session: FfiPairingSession) -> Result<FfiPairingCredentialsV2, FfiError> {
+    let native = session.into();
+    let credentials = ffi_runtime()?.block_on(pair_pickup_v2(&native, Duration::from_secs(120), None))?;
+    Ok(FfiPairingCredentialsV2 {
+        identity: credentials.identity.into(),
+        device_route_ticket: credentials.device_route_ticket,
+    })
+}
+
+/// The platform calls this once the credential is durable.
+#[uniffi::export]
+pub fn ffi_pair_ack_v2(session: FfiPairingSession) -> Result<(), FfiError> {
+    let native = session.into();
+    ffi_runtime()?.block_on(pair_ack_v2(&native, None))?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ Quiesce Coordination (ADR-002 §3.4)

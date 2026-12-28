@@ -33,9 +33,10 @@ use wovra_store::{
 
 pub use wovra_core::replica::REV_FROM_DEPENDENCY;
 pub use wovra_store::{
-    CachedApproval as ApprovalView, DeviceState as ClientDeviceState, Durability as ClientDurability,
-    OfflineGrant as ClientOfflineGrant, Owner, ReplicaBinding as ClientReplicaBinding,
-    SessionPolicyRow as ClientSessionPolicyState, TaskProjection as TaskView,
+    CachedApproval as ApprovalView, CachedApprovalV2 as ApprovalMetadataV2, DeviceState as ClientDeviceState,
+    Durability as ClientDurability, OfflineGrant as ClientOfflineGrant, Owner,
+    ReplicaBinding as ClientReplicaBinding, SessionPolicyRow as ClientSessionPolicyState,
+    TaskProjection as TaskView,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

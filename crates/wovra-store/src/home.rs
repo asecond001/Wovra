@@ -8,8 +8,8 @@ use std::{
 use wovra_core::{
     Now,
     home::{
-        Access, Approval, Change, Clearance, Decision, Device, Effect, HomeState, Identity, Input, Task,
-        is_terminal,
+        Access, Approval, Change, Clearance, Decision, Device, Effect, HomeState, Identity, Input, Receipt,
+        Role, Task, is_terminal,
     },
 };
 use wovra_protocol::{
@@ -479,6 +479,8 @@ impl HomeDb {
         )?;
 
         let mut state = load(&tx)?;
+        tx.execute("UPDATE effect_v2 SET state = 4, rev = rev + 1 WHERE kind = 1 AND state = 3", [])?;
+        crate::effect_exec::restore_external_send_fences(&tx, &mut state)?;
         let input = if state.workspace.is_none() {
             let (ws, devices) = init_if_empty();
             Input::Init { workspace: Box::new(ws), devices }
@@ -571,6 +573,58 @@ impl HomeDb {
         self.handle_inner(input, None, None, now)
     }
 
+    /// Fences a Submit before the caller consults dynamic project policy or its Git worktree.
+    pub fn preflight_submit(
+        &mut self,
+        who: &Identity,
+        frame: &v1::CommandFrame,
+        session: &str,
+    ) -> Result<(bool, Option<Decision>)> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let input = || Input::Message { from: who.clone(), body: Body::Command(frame.clone()) };
+        if self.state.ws().mode != HomeMode::Active {
+            return Ok((false, Some(self.state.decide(&input(), Now::default()))));
+        }
+        let Some(device) = self.state.active_device(who) else {
+            return Ok((false, Some(self.state.decide(&input(), Now::default()))));
+        };
+        let body: Option<String> = tx
+            .query_row(
+                "SELECT body FROM receipt WHERE device = ?1 AND command_id = ?2",
+                params![who.device, frame.command_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let receipt = body.as_deref().map(serde_json::from_str::<Receipt>).transpose()?;
+        let cached = self.state.receipts.get(&(who.device.clone(), frame.command_id.clone()));
+        if receipt.as_ref() != cached {
+            return Err(StoreError::Corrupt("Submit receipt disagrees with the durable record".into()));
+        }
+        if receipt.is_some() {
+            // Decide checks the original frame digest and the receipt's visibility using the same identity.
+            return Ok((false, Some(self.state.decide(&input(), Now::default()))));
+        }
+        Ok((device.roles.contains(&Role::Submit) && device.access.covers(session), None))
+    }
+
+    /// Resolves session ownership from the authoritative task row on a cache miss.
+    pub fn task_session(&self, task_id: &str) -> Result<Option<String>> {
+        if let Some(task) = self.state.tasks.get(task_id) {
+            return Ok(Some(task.session.clone()).filter(|session| !session.is_empty()));
+        }
+        let body: Option<String> = self
+            .conn
+            .query_row("SELECT body FROM task WHERE id = ?1", [task_id], |row| row.get(0))
+            .optional()?;
+        Ok(body
+            .as_deref()
+            .map(serde_json::from_str::<Task>)
+            .transpose()?
+            .filter(|task| task.id == task_id && !task.session.is_empty())
+            .map(|task| task.session))
+    }
+
     /// Executes `Submit` / `SubmitEnriched` inside ONE `BEGIN IMMEDIATE` transaction, atomically
     /// persisting `frozen_payload` (if provided) and `INSERT OR IGNORE INTO m3_task_meta` ONLY
     /// when `self.state.decide` actually created the new `Change::Task` (P0-4 + P1-7).
@@ -618,6 +672,8 @@ impl HomeDb {
             }
             other => other,
         };
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
         let mut d = self.state.decide(input, now);
         let mut frozen_obj: Option<(String, u64, String, u64)> = None;
         if let Some((task_id, session, payload_bytes)) = frozen_payload {
@@ -626,7 +682,8 @@ impl HomeDb {
             });
             if task_created {
                 let digest = self.objects.put(payload_bytes)?;
-                let generation = self.session_feed_generation(session);
+                let feed = Feed::session(session).to_string();
+                let generation = self.state.feeds.get(&feed).map_or(1, |feed| feed.generation);
                 for c in &mut d.changes {
                     if let Change::Task(t) = c
                         && t.id == task_id
@@ -653,8 +710,6 @@ impl HomeDb {
                 && d.changes.iter().any(|c| matches!(c, Change::Task(t) if t.id == m.task_id))
         });
         if d.changes.iter().any(|c| !matches!(c, Change::Liveness(..))) {
-            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            verify_run_gen(&tx, self.run_gen)?;
             if let Some((ref digest, size, ref session, generation)) = frozen_obj {
                 tx.execute(
                     "INSERT OR IGNORE INTO object (digest, size) VALUES (?1, ?2)",
@@ -747,7 +802,7 @@ impl HomeDb {
                 Body::Error(v1::Error {
                     code: ErrorCode::Unsupported as i32,
                     ref_id: f.command_id.clone(),
-                    message: "legacy one-step ConfirmIsolation is disabled for restored Homes; complete record_isolation_proof_tx, reconcile_restored_state_tx, and activate_restored_home_tx".into(),
+                    message: "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
                     ..Default::default()
                 }),
             )],
@@ -1049,7 +1104,7 @@ impl HomeDb {
                     Body::Error(v1::Error {
                         code: ErrorCode::Unsupported as i32,
                         ref_id,
-                        message: "legacy one-step ConfirmIsolation is disabled for restored Homes; complete record_isolation_proof_tx, reconcile_restored_state_tx, and activate_restored_home_tx".into(),
+                        message: "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
                         ..Default::default()
                     }),
                 )],
@@ -2701,5 +2756,6 @@ pub(crate) fn load(conn: &Connection) -> Result<HomeState> {
             digest: digest.try_into().map_err(|_| StoreError::Corrupt("chunk digest".into()))?,
         });
     }
+    crate::jobs::load_host_bindings(conn, &mut s)?;
     Ok(s)
 }

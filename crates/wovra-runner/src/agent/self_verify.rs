@@ -9,6 +9,8 @@
 //! [`VerificationJobClaimAck`] before execution inside a claimed isolated workspace tagged with
 //! `verifier_workdir_nonce`.
 
+pub use wovra_net::{VerificationJobClaim, VerificationJobClaimAck};
+
 use crate::{Result, RunnerError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -40,45 +42,6 @@ pub struct SelfVerifyGrant {
     pub upstream_execution_nonces: Vec<String>,
     /// Names the directory to verify in, which must never have existed.
     pub verifier_workdir_nonce: String,
-}
-
-/// Runner -> Home pre-execution claim frame for v2 `NodeVerify` / U4 self-verify.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerificationJobClaim {
-    pub assignment_id: String,
-    pub job_kind: VerificationJobKind,
-    pub verifier_device_id: String,
-    pub verifier_host_id: String,
-    pub binding_generation: u64,
-    pub policy_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trusted_toolchain_digest: Option<String>,
-    pub upstream_execution_nonces: Vec<String>,
-    pub verifier_workdir_nonce: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant_id: Option<String>,
-}
-
-/// Home -> Runner pre-execution confirmation required before running v2 `NodeVerify` / U4 self-verify.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerificationJobClaimAck {
-    pub assignment_id: String,
-    pub job_kind: VerificationJobKind,
-    pub verifier_device_id: String,
-    pub verifier_host_id: String,
-    pub binding_generation: u64,
-    pub policy_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trusted_toolchain_digest: Option<String>,
-    pub upstream_execution_nonces: Vec<String>,
-    pub verifier_workdir_nonce: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant_id: Option<String>,
-    pub approved: bool,
-    #[serde(default)]
-    pub reason: String,
 }
 
 /// What a verification lease says about machines, trust, nonces, grant, and claim ACK.

@@ -446,6 +446,8 @@ fn build_revocation_chunks(
 
 /// Device or pairing client connector to the zero-trust blind relay.
 pub struct RelayClient {
+    home_route_id: String,
+    ticket_digest: String,
     ticket_id: String,
     route_gen: u64,
     purpose: TicketPurpose,
@@ -488,6 +490,9 @@ impl RelayClient {
         let home_route_id = home_route_id.into();
         let mut request =
             url.into_client_request().map_err(|e| RelayError::Protocol(format!("invalid relay URL: {e}")))?;
+        if request.uri().path().strip_prefix("/v1/relay/client/") != Some(home_route_id.as_str()) {
+            return Err(RelayError::Protocol("relay URL and home route disagree".into()));
+        }
 
         if transport == TicketTransport::Header {
             let val = http::HeaderValue::from_str(ticket.expose_secret())
@@ -512,7 +517,7 @@ impl RelayClient {
 
         if transport == TicketTransport::FirstControlFrame {
             mux.send_control(ControlMessage::ClientAuth {
-                home_route_id,
+                home_route_id: home_route_id.clone(),
                 ticket: ticket.expose_secret().to_string(),
                 purpose,
             })?;
@@ -550,7 +555,21 @@ impl RelayClient {
             }
         };
 
-        Ok(Self { ticket_id, route_gen, purpose: acked_purpose, mux, _ctrl_rx: ctrl_rx, reject_opens_task })
+        Ok(Self {
+            home_route_id,
+            ticket_digest: ticket.sha256_hex(),
+            ticket_id,
+            route_gen,
+            purpose: acked_purpose,
+            mux,
+            _ctrl_rx: ctrl_rx,
+            reject_opens_task,
+        })
+    }
+
+    /// Binds a preconnected outer transport to the route and ticket supplied by its caller.
+    pub fn matches_credential(&self, route: &str, ticket: &RedactedTicket, purpose: TicketPurpose) -> bool {
+        self.home_route_id == route && self.purpose == purpose && self.ticket_digest == ticket.sha256_hex()
     }
 
     pub fn ticket_id(&self) -> &str {

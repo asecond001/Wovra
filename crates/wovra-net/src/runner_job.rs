@@ -211,6 +211,45 @@ pub struct VerificationJobLease {
     pub input_trust: VerificationTrustLevel,
 }
 
+/// Runner -> Home pre-execution claim frame for v2 `NodeVerify` / U4 self-verify.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationJobClaim {
+    pub assignment_id: String,
+    pub job_kind: VerificationJobKind,
+    pub verifier_device_id: String,
+    pub verifier_host_id: String,
+    pub binding_generation: u64,
+    pub policy_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_toolchain_digest: Option<String>,
+    pub upstream_execution_nonces: Vec<String>,
+    pub verifier_workdir_nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+/// Home -> Runner pre-execution confirmation required before running v2 `NodeVerify` / U4 self-verify.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationJobClaimAck {
+    pub assignment_id: String,
+    pub job_kind: VerificationJobKind,
+    pub verifier_device_id: String,
+    pub verifier_host_id: String,
+    pub binding_generation: u64,
+    pub policy_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_toolchain_digest: Option<String>,
+    pub upstream_execution_nonces: Vec<String>,
+    pub verifier_workdir_nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    pub approved: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationJobRenew {
@@ -242,6 +281,17 @@ pub struct VerificationJobRelease {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct VerificationReportProof {
+    /// The entire typed result covered by result_digest.
+    pub result: serde_json::Value,
+    pub verifier_workdir_nonce: String,
+    pub trusted_toolchain_digest: Option<String>,
+    /// The verifier has proved the whole process tree stopped.
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationJobReport {
     pub schema_version: u32,
     pub required_capabilities: Vec<String>,
@@ -260,6 +310,8 @@ pub struct VerificationJobReport {
     pub trust: VerificationTrustLevel,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<VerificationReportProof>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +581,7 @@ mod tests {
             result_object: kind.result_kind().map(|_| "e".repeat(64)),
             trust: VerificationTrustLevel::IndependentVerified,
             summary: String::new(),
+            proof: None,
         }
     }
     fn lease(write_policy: WritePolicySpec) -> RunnerControlFrameV2 {

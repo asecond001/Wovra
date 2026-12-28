@@ -21,9 +21,8 @@ use std::{
 };
 use wovra_m1::{AgentEngineKind, AuthenticatedSession, ErrorCode, M1Error, discover_all_adapters};
 use wovra_net::{
-    IsolationLevel, IsolationProof, M3TaskSubmitSpec, PairedIdentity, SignedSealedReceipt,
-    admin_confirm_isolation, admin_get_task_payload, admin_home_status, admin_list_m3_tasks,
-    admin_list_runners, admin_submit_m3_task, fetch_object_chunked_with_meta,
+    IsolationLevel, M3TaskSubmitSpec, PairedIdentity, admin_get_task_payload, admin_home_status,
+    admin_list_m3_tasks, admin_list_runners, admin_submit_m3_task, fetch_object_chunked_with_meta,
 };
 use wovra_protocol::{hex, sha256, v1::HomeMode};
 use wovra_runner::{safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot};
@@ -255,6 +254,25 @@ impl M3Manager {
         match method {
             "m3.fleet.status" => self.fleet_status().await,
             "m3.runner.list" => self.runner_list().await,
+            "m3.runner.bind_host" => {
+                self.m2.mode().check_local_home(method)?;
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct BindHost {
+                    device_id: String,
+                    fingerprint: String,
+                    choice: wovra_store::HostChoice,
+                }
+                let request: BindHost = parse_args(raw)?;
+                let home =
+                    self.m2.running_runtime().await.ok_or_else(|| {
+                        M1Error::new(ErrorCode::InvalidArgument, "Home server is not running")
+                    })?;
+                let binding = home
+                    .bind_runner_host(&request.device_id, &request.fingerprint, &request.choice)
+                    .map_err(net_err)?;
+                Ok(json!(binding))
+            }
             "m3.task.submit" => {
                 let p: TaskSubmitParams = parse_args(raw)?;
                 self.task_submit(p).await
@@ -275,10 +293,10 @@ impl M3Manager {
                 let p: BackupVerifyParams = parse_args(raw)?;
                 self.backup_verify_restore(p).await
             }
-            "m3.home.confirm_isolation" => {
-                let p: ConfirmIsolationParams = parse_args(raw)?;
-                self.home_confirm_isolation(p).await
-            }
+            "m3.home.confirm_isolation" => Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "one-step restore activation has been retired; use the three local Home restore commands",
+            )),
             "m3.drills.run" => {
                 let p: DrillsRunParams = parse_args(raw)?;
                 self.drills_run(p).await
@@ -674,36 +692,6 @@ impl M3Manager {
         }))
     }
 
-    async fn home_confirm_isolation(&self, p: ConfirmIsolationParams) -> Result<Value, M1Error> {
-        let proof = p.proof.or_else(|| {
-            p.sealed_receipt.map(|receipt| IsolationProof::SealedReceipt { receipt }).or_else(|| {
-                p.external_attestation
-                    .map(|operator_reason| IsolationProof::ExternalAttestation { operator_reason })
-            })
-        });
-        if let Some(rt) = self.m2.running_runtime().await {
-            let mode = rt.confirm_isolation(&p.old_home_id, p.old_home_epoch, proof).map_err(net_err)?;
-            let confirmed = mode == HomeMode::Active;
-            Ok(json!({
-                "home_mode": home_mode_str(mode),
-                "confirmed": confirmed,
-            }))
-        } else if let Some(remote) = self.remote_home_identity()? {
-            let mode = admin_confirm_isolation(&remote, &p.old_home_id, p.old_home_epoch, proof.as_ref())
-                .await
-                .map_err(net_err)?;
-            Ok(json!({
-                "home_mode": mode,
-                "confirmed": mode == "active",
-            }))
-        } else {
-            Err(M1Error::new(
-                ErrorCode::InvalidArgument,
-                "Home server is not running; call m2.home.start first",
-            ))
-        }
-    }
-
     async fn drills_run(self: &Arc<Self>, p: DrillsRunParams) -> Result<Value, M1Error> {
         let iterations = p.iterations_per_drill.unwrap_or(100).clamp(1, 500);
         let report = tokio::task::spawn_blocking(move || run_all_drills(iterations))
@@ -820,19 +808,6 @@ struct BackupCreateParams {
 struct BackupVerifyParams {
     backup_path: String,
     passphrase: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfirmIsolationParams {
-    old_home_id: String,
-    old_home_epoch: u64,
-    #[serde(default)]
-    proof: Option<IsolationProof>,
-    #[serde(default)]
-    sealed_receipt: Option<SignedSealedReceipt>,
-    #[serde(default)]
-    external_attestation: Option<String>,
 }
 
 #[derive(Deserialize)]

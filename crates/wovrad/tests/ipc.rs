@@ -1432,7 +1432,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
                 saw_stop.notify_waiters();
                 // Stay alive in PauseRequested until the test explicitly releases stop confirmation.
                 release.notified().await;
-                Err(RunnerError::Invalid("stopped at safe point".into()))
+                Err(RunnerError::Cancelled("stopped at safe point".into()))
             })
         }
     }
@@ -2126,8 +2126,8 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     use wovra_runner::{
         ArtifactManifest, BoxFuture, HandoffKind, RunnerAgent, RunnerConfig, TaskExecutionContext,
         TaskExecutionOutput, TaskExecutor, TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
-        agent::DisabledVerifier, create_git_bundle_from_worktree, download_artifact_bytes,
-        probe_platform_isolation, upload_artifact_bytes, verify_git_bundle_in_isolated_repo,
+        agent::DisabledVerifier, create_git_bundle_from_worktree, probe_platform_isolation,
+        upload_artifact_bytes, verify_git_bundle_in_workdir_async,
     };
 
     struct StageGate {
@@ -2234,22 +2234,29 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
         ) -> BoxFuture<wovra_runner::Result<TaskVerificationOutput>> {
             let repo = self.repo.clone();
             Box::pin(async move {
-                let staging = ctx.work_dir.join("verify-staging");
-                let bytes = download_artifact_bytes(
+                assert!(ctx.uses_job_objects);
+                let bytes = wovra_net::fetch_verification_job_object(
                     &ctx.identity,
-                    &ctx.session,
+                    &ctx.assignment_id,
                     &ctx.manifest.bundle_or_patch_object,
-                    &staging,
                 )
                 .await?;
-                let res = verify_git_bundle_in_isolated_repo(
+                let (_deadline, stop) = tokio::sync::watch::channel(None);
+                let res = verify_git_bundle_in_workdir_async(
                     &repo,
                     &ctx.manifest.baseline_commit,
                     &bytes,
                     &ctx.manifest.test_cmd,
+                    &ctx.expected_allowed_paths,
+                    &ctx.work_dir,
                     &ctx.isolation,
-                )?;
-                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+                    ctx.cancel_rx,
+                    stop,
+                )
+                .await?;
+                let log_sha =
+                    wovra_net::upload_verification_job_log(&ctx.identity, &ctx.assignment_id, &res.log_bytes)
+                        .await?;
                 Ok(TaskVerificationOutput {
                     passed: res.passed,
                     exit_code: res.exit_code,
@@ -2478,6 +2485,24 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     let exec_id = pair_runner("runner-exec-inf").await;
     let ver_id = pair_runner("runner-ver-inf").await;
 
+    let mut bindings = Vec::new();
+    for device in [&exec_id.device_id, &ver_id.device_id] {
+        let os = std::env::consts::OS;
+        let response = call_m1_raw(
+            &mut ctrl,
+            &mut seq,
+            "m3.runner.bind_host",
+            serde_json::json!({
+                "device_id": device,
+                "fingerprint": wovra_store::host_fingerprint("w-inflight", "home-1", os, device),
+                "choice": { "New": { "label": format!("fixture {device}"), "os_family": os } },
+            }),
+        )
+        .await
+        .unwrap();
+        bindings.push(serde_json::from_value::<wovra_store::DeviceHost>(response).unwrap());
+    }
+
     let iso = probe_platform_isolation(wovra_net::IsolationLevel::WorkspaceSandbox, None);
     let exec_caps = wovra_net::RunnerCapabilities {
         os: iso.os.clone(),
@@ -2516,7 +2541,8 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
         iso.clone(),
         Arc::new(RealBundleExec { repo: repo_dir.clone() }),
         Arc::new(DisabledVerifier),
-    );
+    )
+    .with_host_binding(bindings[0].host_id.clone(), bindings[0].binding_gen);
     r_exec_cfg.heartbeat_interval = std::time::Duration::from_millis(80);
     let mut r_ver_cfg = RunnerConfig::new(
         "runner-ver-inf",
@@ -2527,7 +2553,8 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
         iso,
         Arc::new(RealBundleExec { repo: repo_dir.clone() }),
         Arc::new(RealBundleVer { repo: repo_dir.clone() }),
-    );
+    )
+    .with_host_binding(bindings[1].host_id.clone(), bindings[1].binding_gen);
     r_ver_cfg.heartbeat_interval = std::time::Duration::from_millis(80);
     let agent_exec = RunnerAgent::start(r_exec_cfg).await.unwrap();
     let agent_ver = RunnerAgent::start(r_ver_cfg).await.unwrap();

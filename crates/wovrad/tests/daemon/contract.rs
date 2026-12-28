@@ -981,8 +981,8 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
     use wovra_runner::{
         ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
         TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext,
-        TaskVerificationOutput, TaskVerifier, create_restricted_snapshot, download_artifact_bytes,
-        probe_platform_isolation, upload_artifact_bytes, verify_restricted_snapshot_in_isolated_dir_checked,
+        TaskVerificationOutput, TaskVerifier, create_restricted_snapshot, probe_platform_isolation,
+        upload_artifact_bytes, verify_restricted_snapshot_in_workdir_async,
     };
 
     let env = Env::new();
@@ -1024,21 +1024,27 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
     impl TaskVerifier for SnapVer {
         fn verify(&self, ctx: TaskVerificationContext) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
             Box::pin(async move {
-                let staging = ctx.work_dir.join("snap-ver");
-                let bytes = download_artifact_bytes(
+                assert!(ctx.uses_job_objects);
+                let bytes = wovra_net::fetch_verification_job_object(
                     &ctx.identity,
-                    &ctx.session,
+                    &ctx.assignment_id,
                     &ctx.manifest.bundle_or_patch_object,
-                    &staging,
                 )
                 .await?;
-                let res = verify_restricted_snapshot_in_isolated_dir_checked(
+                let (_deadline, stop) = tokio::sync::watch::channel(None);
+                let res = verify_restricted_snapshot_in_workdir_async(
                     &bytes,
                     &ctx.manifest.test_cmd,
                     &ctx.expected_allowed_paths,
+                    &ctx.work_dir,
                     &ctx.isolation,
-                )?;
-                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+                    ctx.cancel_rx,
+                    stop,
+                )
+                .await?;
+                let log_sha =
+                    wovra_net::upload_verification_job_log(&ctx.identity, &ctx.assignment_id, &res.log_bytes)
+                        .await?;
                 Ok(TaskVerificationOutput {
                     passed: res.passed,
                     exit_code: res.exit_code,
@@ -1079,56 +1085,76 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
         let ver_id = pair("r-p19-ver").await;
         let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
-        let r_exec = RunnerAgent::start(RunnerConfig::new(
-            "r-p19-exec",
-            exec_id,
-            remote_dir.path().join("re.db"),
-            remote_dir.path().join("re-w"),
-            RunnerCapabilities {
-                os: iso.os.clone(),
-                arch: iso.arch.clone(),
-                toolchains: vec!["git".into()],
-                isolation_level: iso.isolation_level,
-                free_slots: 1,
-                on_ac_power: true,
-                verified_platform: iso.verified_platform,
-                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
-                healthy: true,
-                can_execute: true,
-                can_verify: false,
-                supported_engines: vec!["codex".into()],
-                ..Default::default()
-            },
-            iso.clone(),
-            Arc::new(SnapExec),
-            Arc::new(wovra_runner::agent::DisabledVerifier),
-        ))
+        let bind = |device: &str| {
+            srv.runtime()
+                .bind_runner_host(
+                    device,
+                    &wovra_store::host_fingerprint("ws1", "home-1", &iso.os, device),
+                    &wovra_store::HostChoice::New {
+                        label: format!("fixture {device}"),
+                        os_family: iso.os.clone(),
+                    },
+                )
+                .unwrap()
+        };
+        let exec_host = bind("r-p19-exec");
+        let ver_host = bind("r-p19-ver");
+        let r_exec = RunnerAgent::start(
+            RunnerConfig::new(
+                "r-p19-exec",
+                exec_id,
+                remote_dir.path().join("re.db"),
+                remote_dir.path().join("re-w"),
+                RunnerCapabilities {
+                    os: iso.os.clone(),
+                    arch: iso.arch.clone(),
+                    toolchains: vec!["git".into()],
+                    isolation_level: iso.isolation_level,
+                    free_slots: 1,
+                    on_ac_power: true,
+                    verified_platform: iso.verified_platform,
+                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                    healthy: true,
+                    can_execute: true,
+                    can_verify: false,
+                    supported_engines: vec!["codex".into()],
+                    ..Default::default()
+                },
+                iso.clone(),
+                Arc::new(SnapExec),
+                Arc::new(wovra_runner::agent::DisabledVerifier),
+            )
+            .with_host_binding(exec_host.host_id, exec_host.binding_gen),
+        )
         .await
         .unwrap();
-        let r_ver = RunnerAgent::start(RunnerConfig::new(
-            "r-p19-ver",
-            ver_id,
-            remote_dir.path().join("rv.db"),
-            remote_dir.path().join("rv-w"),
-            RunnerCapabilities {
-                os: iso.os.clone(),
-                arch: iso.arch.clone(),
-                toolchains: vec!["git".into()],
-                isolation_level: iso.isolation_level,
-                free_slots: 0,
-                on_ac_power: true,
-                verified_platform: iso.verified_platform,
-                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
-                healthy: true,
-                can_execute: false,
-                can_verify: true,
-                supported_engines: vec![],
-                ..Default::default()
-            },
-            iso,
-            Arc::new(SnapExec),
-            Arc::new(SnapVer),
-        ))
+        let r_ver = RunnerAgent::start(
+            RunnerConfig::new(
+                "r-p19-ver",
+                ver_id,
+                remote_dir.path().join("rv.db"),
+                remote_dir.path().join("rv-w"),
+                RunnerCapabilities {
+                    os: iso.os.clone(),
+                    arch: iso.arch.clone(),
+                    toolchains: vec!["git".into()],
+                    isolation_level: iso.isolation_level,
+                    free_slots: 0,
+                    on_ac_power: true,
+                    verified_platform: iso.verified_platform,
+                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                    healthy: true,
+                    can_execute: false,
+                    can_verify: true,
+                    supported_engines: vec![],
+                    ..Default::default()
+                },
+                iso,
+                Arc::new(SnapExec),
+                Arc::new(SnapVer),
+            )
+            .with_host_binding(ver_host.host_id, ver_host.binding_gen),
+        )
         .await
         .unwrap();
 
@@ -1240,8 +1266,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
         ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
         TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext,
         TaskVerificationOutput, TaskVerifier, create_git_bundle_from_worktree_scoped,
-        download_artifact_bytes, probe_platform_isolation, upload_artifact_bytes,
-        verify_git_bundle_in_isolated_repo_checked,
+        probe_platform_isolation, upload_artifact_bytes, verify_git_bundle_in_workdir_async,
     };
 
     let env = Env::new();
@@ -1314,6 +1339,21 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
     let exec_id = pair_via_wovrad(&mut c, "r-p01-exec", json!(["Read", "Execute"]));
     let ver_id = pair_via_wovrad(&mut c, "r-p01-ver", json!(["Read", "Execute"]));
 
+    let bind = |c: &mut Client, device: &str| {
+        let os = std::env::consts::OS;
+        let binding = c.ok(
+            "m3.runner.bind_host",
+            json!({
+                "device_id": device,
+                "fingerprint": wovra_store::host_fingerprint("ws1", "home-1", os, device),
+                "choice": { "New": { "label": format!("fixture {device}"), "os_family": os } },
+            }),
+        );
+        serde_json::from_value::<wovra_store::DeviceHost>(binding).unwrap()
+    };
+    let exec_host = bind(&mut c, "r-p01-exec");
+    let ver_host = bind(&mut c, "r-p01-ver");
+
     let seen_frozen = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
     struct FrozenCheckingExec {
         repo: std::path::PathBuf,
@@ -1375,23 +1415,29 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
             let repo = self.repo.clone();
             Box::pin(async move {
                 assert_eq!(ctx.expected_verify_cmd.as_deref(), Some("sh check_ws.sh"));
-                let staging = ctx.work_dir.join("ws-ver");
-                let bytes = download_artifact_bytes(
+                assert!(ctx.uses_job_objects);
+                let bytes = wovra_net::fetch_verification_job_object(
                     &ctx.identity,
-                    &ctx.session,
+                    &ctx.assignment_id,
                     &ctx.manifest.bundle_or_patch_object,
-                    &staging,
                 )
                 .await?;
-                let res = verify_git_bundle_in_isolated_repo_checked(
+                let (_deadline, stop) = tokio::sync::watch::channel(None);
+                let res = verify_git_bundle_in_workdir_async(
                     &repo,
                     &ctx.manifest.baseline_commit,
                     &bytes,
                     &ctx.manifest.test_cmd,
                     &ctx.expected_allowed_paths,
+                    &ctx.work_dir,
                     &ctx.isolation,
-                )?;
-                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+                    ctx.cancel_rx,
+                    stop,
+                )
+                .await?;
+                let log_sha =
+                    wovra_net::upload_verification_job_log(&ctx.identity, &ctx.assignment_id, &res.log_bytes)
+                        .await?;
                 Ok(TaskVerificationOutput {
                     passed: res.passed,
                     exit_code: res.exit_code,
@@ -1406,58 +1452,64 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
     let r_dir = tempfile::tempdir().unwrap();
     let (r_exec, r_ver) = rt.block_on(async {
-        let re = RunnerAgent::start(RunnerConfig::new(
-            "r-p01-exec",
-            exec_id,
-            r_dir.path().join("re.db"),
-            r_dir.path().join("re-w"),
-            RunnerCapabilities {
-                os: iso.os.clone(),
-                arch: iso.arch.clone(),
-                toolchains: vec!["git".into()],
-                repo_baselines: vec![expected_baseline.clone()],
-                isolation_level: iso.isolation_level,
-                free_slots: 2,
-                on_ac_power: true,
-                verified_platform: iso.verified_platform,
-                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
-                healthy: true,
-                can_execute: true,
-                can_verify: false,
-                supported_engines: vec!["codex".into()],
-                ..Default::default()
-            },
-            iso.clone(),
-            Arc::new(FrozenCheckingExec { repo: env.repo.clone(), seen: Arc::clone(&seen_frozen) }),
-            Arc::new(wovra_runner::agent::DisabledVerifier),
-        ))
+        let re = RunnerAgent::start(
+            RunnerConfig::new(
+                "r-p01-exec",
+                exec_id,
+                r_dir.path().join("re.db"),
+                r_dir.path().join("re-w"),
+                RunnerCapabilities {
+                    os: iso.os.clone(),
+                    arch: iso.arch.clone(),
+                    toolchains: vec!["git".into()],
+                    repo_baselines: vec![expected_baseline.clone()],
+                    isolation_level: iso.isolation_level,
+                    free_slots: 2,
+                    on_ac_power: true,
+                    verified_platform: iso.verified_platform,
+                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                    healthy: true,
+                    can_execute: true,
+                    can_verify: false,
+                    supported_engines: vec!["codex".into()],
+                    ..Default::default()
+                },
+                iso.clone(),
+                Arc::new(FrozenCheckingExec { repo: env.repo.clone(), seen: Arc::clone(&seen_frozen) }),
+                Arc::new(wovra_runner::agent::DisabledVerifier),
+            )
+            .with_host_binding(exec_host.host_id, exec_host.binding_gen),
+        )
         .await
         .unwrap();
-        let rv = RunnerAgent::start(RunnerConfig::new(
-            "r-p01-ver",
-            ver_id,
-            r_dir.path().join("rv.db"),
-            r_dir.path().join("rv-w"),
-            RunnerCapabilities {
-                os: iso.os.clone(),
-                arch: iso.arch.clone(),
-                toolchains: vec!["git".into()],
-                repo_baselines: vec![expected_baseline.clone()],
-                isolation_level: iso.isolation_level,
-                free_slots: 0,
-                on_ac_power: true,
-                verified_platform: iso.verified_platform,
-                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
-                healthy: true,
-                can_execute: false,
-                can_verify: true,
-                supported_engines: vec![],
-                ..Default::default()
-            },
-            iso,
-            Arc::new(FrozenCheckingExec { repo: env.repo.clone(), seen: Arc::clone(&seen_frozen) }),
-            Arc::new(WsBundleVer { repo: env.repo.clone() }),
-        ))
+        let rv = RunnerAgent::start(
+            RunnerConfig::new(
+                "r-p01-ver",
+                ver_id,
+                r_dir.path().join("rv.db"),
+                r_dir.path().join("rv-w"),
+                RunnerCapabilities {
+                    os: iso.os.clone(),
+                    arch: iso.arch.clone(),
+                    toolchains: vec!["git".into()],
+                    repo_baselines: vec![expected_baseline.clone()],
+                    isolation_level: iso.isolation_level,
+                    free_slots: 0,
+                    on_ac_power: true,
+                    verified_platform: iso.verified_platform,
+                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                    healthy: true,
+                    can_execute: false,
+                    can_verify: true,
+                    supported_engines: vec![],
+                    ..Default::default()
+                },
+                iso,
+                Arc::new(FrozenCheckingExec { repo: env.repo.clone(), seen: Arc::clone(&seen_frozen) }),
+                Arc::new(WsBundleVer { repo: env.repo.clone() }),
+            )
+            .with_host_binding(ver_host.host_id, ver_host.binding_gen),
+        )
         .await
         .unwrap();
         (re, rv)

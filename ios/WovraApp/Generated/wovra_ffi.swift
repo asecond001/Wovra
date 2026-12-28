@@ -2306,6 +2306,76 @@ public func FfiConverterTypeFfiPairedIdentity_lower(_ value: FfiPairedIdentity) 
 }
 
 
+public struct FfiPairingCredentialsV2 {
+    public var identity: FfiPairedIdentity
+    public var deviceRouteTicket: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(identity: FfiPairedIdentity, deviceRouteTicket: String?) {
+        self.identity = identity
+        self.deviceRouteTicket = deviceRouteTicket
+    }
+}
+
+#if compiler(>=6)
+extension FfiPairingCredentialsV2: Sendable {}
+#endif
+
+
+extension FfiPairingCredentialsV2: Equatable, Hashable {
+    public static func ==(lhs: FfiPairingCredentialsV2, rhs: FfiPairingCredentialsV2) -> Bool {
+        if lhs.identity != rhs.identity {
+            return false
+        }
+        if lhs.deviceRouteTicket != rhs.deviceRouteTicket {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(identity)
+        hasher.combine(deviceRouteTicket)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPairingCredentialsV2: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPairingCredentialsV2 {
+        return
+            try FfiPairingCredentialsV2(
+                identity: FfiConverterTypeFfiPairedIdentity.read(from: &buf),
+                deviceRouteTicket: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPairingCredentialsV2, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiPairedIdentity.write(value.identity, into: &buf)
+        FfiConverterOptionString.write(value.deviceRouteTicket, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPairingCredentialsV2_lift(_ buf: RustBuffer) throws -> FfiPairingCredentialsV2 {
+    return try FfiConverterTypeFfiPairingCredentialsV2.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPairingCredentialsV2_lower(_ value: FfiPairingCredentialsV2) -> RustBuffer {
+    return FfiConverterTypeFfiPairingCredentialsV2.lower(value)
+}
+
+
 public struct FfiPairingSession {
     public var pairingId: String
     public var workspace: String
@@ -4881,6 +4951,15 @@ fileprivate struct FfiConverterSequenceTypeFfiSyncEvent: FfiConverterRustBuffer 
         return seq
     }
 }
+/**
+ * The platform calls this once the credential is durable.
+ */
+public func ffiPairAckV2(session: FfiPairingSession)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_func_ffi_pair_ack_v2(
+        FfiConverterTypeFfiPairingSession_lower(session),$0
+    )
+}
+}
 public func ffiPairBegin(qrPayload: String, deviceName: String)throws  -> FfiPairingSession  {
     return try  FfiConverterTypeFfiPairingSession_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_func_ffi_pair_begin(
@@ -4889,9 +4968,27 @@ public func ffiPairBegin(qrPayload: String, deviceName: String)throws  -> FfiPai
     )
 })
 }
+public func ffiPairBeginV2(qrPayload: String, deviceName: String)throws  -> FfiPairingSession  {
+    return try  FfiConverterTypeFfiPairingSession_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_func_ffi_pair_begin_v2(
+        FfiConverterString.lower(qrPayload),
+        FfiConverterString.lower(deviceName),$0
+    )
+})
+}
 public func ffiPairFinish(session: FfiPairingSession)throws  -> FfiPairedIdentity  {
     return try  FfiConverterTypeFfiPairedIdentity_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_func_ffi_pair_finish(
+        FfiConverterTypeFfiPairingSession_lower(session),$0
+    )
+})
+}
+/**
+ * Returns the credential to the platform's secure store without acknowledging it.
+ */
+public func ffiPairPickupV2(session: FfiPairingSession)throws  -> FfiPairingCredentialsV2  {
+    return try  FfiConverterTypeFfiPairingCredentialsV2_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_func_ffi_pair_pickup_v2(
         FfiConverterTypeFfiPairingSession_lower(session),$0
     )
 })
@@ -4912,10 +5009,19 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_wovra_ffi_checksum_func_ffi_pair_ack_v2() != 50245) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wovra_ffi_checksum_func_ffi_pair_begin() != 20621) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wovra_ffi_checksum_func_ffi_pair_begin_v2() != 34235) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wovra_ffi_checksum_func_ffi_pair_finish() != 13447) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_wovra_ffi_checksum_func_ffi_pair_pickup_v2() != 1555) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_authorized_session_directory() != 10457) {

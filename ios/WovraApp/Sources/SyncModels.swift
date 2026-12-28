@@ -216,6 +216,7 @@ struct PairingSessionInfo: Equatable, Sendable {
     let syncAddr: String
     let clientKeyPem: String
     let expiresAtMs: UInt64
+    var receiptAckRequired = false
 }
 
 struct PairedIdentity: Codable, Equatable, Sendable {
@@ -226,6 +227,7 @@ struct PairedIdentity: Codable, Equatable, Sendable {
     let clientKeyPem: String
     let syncAddr: String
     let homeCertFp: String
+    var deviceRouteTicket: String? = nil
 }
 
 // MARK: - Approval Models
@@ -604,6 +606,11 @@ enum DiffFetchState: Equatable, Sendable {
 protocol WovraPairingProvider: AnyObject {
     func beginPairing(qrPayload: String, deviceName: String) async throws -> PairingSessionInfo
     func finishPairing(session: PairingSessionInfo) async throws -> PairedIdentity
+    func acknowledgePairing(session: PairingSessionInfo) async throws
+}
+
+extension WovraPairingProvider {
+    func acknowledgePairing(session: PairingSessionInfo) async throws {}
 }
 
 protocol WovraSyncTransport: AnyObject {

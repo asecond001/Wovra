@@ -194,7 +194,7 @@ pub async fn write_head_response<S: AsyncWrite + Unpin>(
         }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes()).await?;
-        stream.flush().await?;
+        stream.shutdown().await?;
         Ok(())
     })
     .await
@@ -236,7 +236,7 @@ async fn write_response_inner<S: AsyncWrite + Unpin>(
     if !body.is_empty() {
         stream.write_all(body).await?;
     }
-    stream.flush().await?;
+    stream.shutdown().await?;
     Ok(())
 }
 
@@ -273,10 +273,12 @@ pub async fn send_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     body: &[u8],
     max_resp_bytes: usize,
 ) -> Result<HttpResponse> {
-    tokio::time::timeout(
-        DEFAULT_REQUEST_TIMEOUT,
-        send_http_request_inner(stream, method, path, host, extra_headers, body, max_resp_bytes),
-    )
+    tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, async {
+        let response =
+            send_http_request_inner(stream, method, path, host, extra_headers, body, max_resp_bytes).await?;
+        let _ = stream.shutdown().await;
+        Ok(response)
+    })
     .await
     .map_err(|_| NetError::Network("HTTP request/response timed out".into()))?
 }

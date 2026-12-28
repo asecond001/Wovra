@@ -10,6 +10,7 @@
 
 use crate::{
     discovery::DiscoveryBeacon,
+    effect_exec::ExternalEffectExecutor,
     error::{NetError, Result},
     http1::{
         MAX_OBJECT_BYTES, MAX_PAIRING_BODY_BYTES, OBJECT_CHUNK_BYTES, PrefixedStream,
@@ -17,16 +18,23 @@ use crate::{
         write_json_response_with_headers, write_response,
     },
     pairing::{
-        CreatedInvite, DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS, PairBeginRequest,
-        PairBeginResponse, PairFinishRequest, PairFinishResponse, PairedIdentity, PendingPairingSummary,
-        QrPairingPayload, RateLimitConfig, RateLimiter, compute_short_code, generate_invite_token,
-        hash_invite_token, now_wall_ms, pop_begin_message, pop_finish_message,
+        CreatedInvite, DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS, PairAckRequest,
+        PairBeginRequest, PairBeginResponse, PairFinishRequest, PairFinishResponse, PairedIdentity,
+        PairingEndpoints, PairingRelayEndpoint, PendingPairingSummary, QrPairingPayload, QrPayloadV2,
+        RateLimitConfig, RateLimiter, compute_short_code, generate_invite_token, hash_invite_token,
+        now_wall_ms, pop_ack_message, pop_begin_message, pop_finish_message,
     },
     pki::{
         HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, constant_time_eq,
         csr_public_key_raw, detect_lan_ipv4, ed25519_verify, extract_device_identity, random_bytes,
     },
-    runner_job::{RunnerControlMessage, RunnerFrameError, decode_runner_control},
+    relay_transport::Transport,
+    runner_job::{
+        RUNNER_PROTO_SCHEMA_VERSION_V2, RunnerControlFrameV2, RunnerControlMessage, RunnerFrameError,
+        VerificationJobCancel, VerificationJobClaim, VerificationJobClaimAck, VerificationJobIdentity,
+        VerificationJobKind, VerificationJobLease, VerificationJobReleaseReason, VerificationJobReportAck,
+        VerificationTrustLevel, WritePolicySpec, decode_runner_control,
+    },
     runner_proto::{
         IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, NetworkMode,
         ProjectTaskDefaults, RunnerCapabilities, RunnerControlFrame, RunnerSummary, validate_edit_paths,
@@ -51,7 +59,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Semaphore, mpsc, watch},
     task::JoinSet,
 };
@@ -59,20 +67,28 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wovra_core::{
     Now,
-    home::{Access, Action, Change, Decision, Device, Identity, Input, Limits, Role, Workspace, can_read},
+    home::{
+        Access, Action, Change, Decision, Device, Identity, Input, Limits, RemoteOutcome, Role, Workspace,
+        can_read,
+    },
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, FEATURE_COMPACTED_BATCH, Feed, check_negotiated, decode, encode, envelope,
-    freeze_command, hex, sha256, thaw_command,
+    DEFAULT_MAX_FRAME, FEATURE_COMPACTED_BATCH, FEATURE_VERIFICATION_JOB_V2, Feed, check_negotiated, decode,
+    encode, envelope, freeze_command, hex, sha256, thaw_command,
     v1::{self, ApprovalState, ErrorCode, HomeMode, TaskState, Verdict, command::Kind, envelope::Body},
 };
+use wovra_relay::{RedactedTicket, RelayHomeClient, TicketPurpose};
 use wovra_store::{
-    BackupCreateSummary, CachedApproval, CommitVerificationOutcome, CommitVerificationParams, Durability,
-    HomeDb, IsolationProofRecord, M3TaskMeta, ObjectKind, RestoreOrigin, SealSuccessorOutcome,
-    VerificationAssignment, VerifyRenewOutcome, create_encrypted_backup,
+    BackupCreateSummary, CachedApproval, CommitVerificationOutcome, CommitVerificationParams, DeviceHost,
+    DispatchRequest, Durability, HomeDb, HostChoice, IsolationProofRecord, JobRenewOutcome, JobReport,
+    M3TaskMeta, NewVerificationJob, ObjectKind, OnlineVerifier, ReleaseEvidence, ReleaseOutcome,
+    RestoreOrigin, RestoreReconcile, RestoreReconciled, RestoreRefusal, RestoreResolution,
+    SealSuccessorOutcome, VerificationAssignment, VerificationJobState, VerifierFacts, VerifyRenewOutcome,
+    create_encrypted_backup,
 };
 
 pub const LOCAL_OPERATOR_DEVICE: &str = "home-local";
+const LEGACY_RESTORE_DISABLED: &str = "ConfirmIsolation is gone. Record isolation proof, reconcile restored state, then activate the restored Home.";
 
 /// Explicit session access scope (empty `Only` NEVER escalates to `All`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +151,10 @@ pub struct HomeServerConfig {
     /// (local RPC, `/v1/admin/tasks/submit`, WSS `/v1/sync` `Submit`) and pauses dispatching
     /// new `Lease`s to queued tasks while keeping existing active attempts able to finish/stop.
     pub draining_for_update: Arc<std::sync::atomic::AtomicBool>,
+    /// Home-owned HTTP executor. Configure TLS trust roots here for HTTPS effects.
+    pub external_effect_executor: Arc<ExternalEffectExecutor>,
+    /// Trusted Mac-only verification commands mapped to the verified toolchain digest.
+    pub mac_only_verification: BTreeMap<String, String>,
 }
 
 impl HomeServerConfig {
@@ -160,6 +180,8 @@ impl HomeServerConfig {
             tick_interval_ms: 250,
             project_defaults: ProjectTaskDefaults::default(),
             draining_for_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            external_effect_executor: Arc::new(ExternalEffectExecutor::default()),
+            mac_only_verification: BTreeMap::new(),
         }
     }
 
@@ -206,6 +228,8 @@ pub struct HomeStatus {
     pub old_home_id: Option<String>,
     #[serde(default)]
     pub old_home_epoch: Option<u64>,
+    #[serde(default)]
+    pub restore_instance_id: Option<String>,
     pub policy_generation: u64,
     pub pairing_addr: String,
     pub sync_addr: String,
@@ -272,6 +296,12 @@ struct PairingRecord {
     expires_at_ms: u64,
     outcome: PairingOutcome,
     pickup_count: u32,
+    #[serde(default)]
+    receipt_ack: bool,
+    #[serde(default)]
+    acknowledged: bool,
+    #[serde(default)]
+    device_route_ticket: Option<String>,
 }
 
 /// High-priority control commands delivered on an unbounded control channel so
@@ -305,6 +335,18 @@ struct HomeDispatch {
     actions: Vec<Action>,
     disconnects: Vec<String>,
     narrowed_sessions: Vec<(String, Vec<String>, u64)>,
+}
+
+impl HomeDispatch {
+    fn with_replies(replies: Vec<(String, Body)>) -> Self {
+        Self {
+            replies,
+            events: Vec::new(),
+            actions: Vec::new(),
+            disconnects: Vec::new(),
+            narrowed_sessions: Vec::new(),
+        }
+    }
 }
 
 struct ActiveConn {
@@ -344,7 +386,7 @@ struct RunnerOrigin<'a> {
 }
 
 impl RunnerOrigin<'_> {
-    fn reply(&self, frame: &RunnerControlFrame) {
+    fn reply(&self, frame: &impl Serialize) {
         if let Ok(text) = serde_json::to_string(frame) {
             let _ = self.tx.try_send(RunnerWsOut::Text(text));
         }
@@ -370,6 +412,7 @@ pub struct HomeRuntime {
     heartbeat_timeout_ms: u64,
     verification_timeout_ms: u64,
     project_defaults: ProjectTaskDefaults,
+    mac_only_verification: BTreeMap<String, String>,
     db: Mutex<HomeDb>,
     pki: Arc<HomePki>,
     pairing_addr: String,
@@ -393,6 +436,7 @@ pub struct HomeRuntime {
     /// scheduler goes by, so the three always speak of the same connection.
     /// Lock order: `db`, `runner_caps`, `offline_runners`, `runner_routes`, `runner_conns`.
     runner_routes: Mutex<BTreeMap<String, u64>>,
+    runner_generations: Mutex<BTreeMap<String, u64>>,
     upload_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Test-only switch to hold outgoing session-revocation WSS frames for out-of-order tests (R5 P1-1).
     hold_session_revokes_for_test: std::sync::atomic::AtomicBool,
@@ -577,6 +621,35 @@ impl HomeRuntime {
         })
     }
 
+    pub fn create_invite_v2(
+        &self,
+        ttl_secs: Option<u64>,
+        relay: Option<(PairingRelayEndpoint, &RedactedTicket)>,
+    ) -> Result<CreatedInvite> {
+        let mut invite = self.create_invite(ttl_secs)?;
+        let legacy: QrPairingPayload = serde_json::from_str(&invite.qr_payload)?;
+        let (endpoint, pairing_route_ticket) = match relay {
+            Some((endpoint, ticket)) => (Some(endpoint), Some(ticket.expose_secret().to_owned())),
+            None => (None, None),
+        };
+        let qr = QrPayloadV2 {
+            v: 2,
+            workspace_id: legacy.workspace,
+            endpoints: PairingEndpoints {
+                pairing_addr: legacy.pairing_addr,
+                sync_addr: legacy.sync_addr,
+                relay: endpoint,
+            },
+            home_cert_fp: legacy.home_cert_fp,
+            invite_token: legacy.token,
+            expires_at_ms: legacy.expires_at_ms,
+            pairing_route_ticket,
+        };
+        qr.validate(self.wall_ms())?;
+        invite.qr_payload = serde_json::to_string(&qr)?;
+        Ok(invite)
+    }
+
     /// Operator approves a pending pairing request after verifying the 6-digit SAS short code.
     /// Runs target-pending verification, invite consumption, `AddDevice`, approved pickup record,
     /// AND sibling-pending terminal rejection inside ONE `BEGIN IMMEDIATE` SQLite transaction.
@@ -588,6 +661,25 @@ impl HomeRuntime {
         device_id_opt: Option<&str>,
         roles: Vec<Role>,
         session_access: SessionAccessSpec,
+    ) -> Result<DeviceSummary> {
+        self.approve_pairing_with_route_ticket(
+            pairing_id,
+            short_code,
+            device_id_opt,
+            roles,
+            session_access,
+            None,
+        )
+    }
+
+    pub fn approve_pairing_with_route_ticket(
+        &self,
+        pairing_id: &str,
+        short_code: &str,
+        device_id_opt: Option<&str>,
+        roles: Vec<Role>,
+        session_access: SessionAccessSpec,
+        device_route_ticket: Option<&RedactedTicket>,
     ) -> Result<DeviceSummary> {
         let device_id = match device_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => explicit.to_owned(),
@@ -657,6 +749,11 @@ impl HomeRuntime {
                 if target.csr_pem != csr_pem_preview {
                     return Err(wovra_store::StoreError::Corrupt("pairing CSR changed concurrently".into()));
                 }
+                if device_route_ticket.is_some() && !target.receipt_ack {
+                    return Err(wovra_store::StoreError::Corrupt(
+                        "device route tickets require receipt ACK support".into(),
+                    ));
+                }
                 let invite_id = target.invite_id.clone();
                 let mut updates = Vec::new();
                 let mut records = Vec::new();
@@ -671,6 +768,8 @@ impl HomeRuntime {
                             home_cert_pem: home_cert_pem.clone(),
                             sync_addr: sync_addr.clone(),
                         };
+                        rec.device_route_ticket =
+                            device_route_ticket.map(|ticket| ticket.expose_secret().to_owned());
                         let body = serde_json::to_string(&rec)?;
                         updates.push((pid.clone(), body));
                         records.push(rec);
@@ -819,6 +918,7 @@ impl HomeRuntime {
             policy_generation: approval.policy_generation,
             expires_at_ms: approval.expires_at_wall_ms,
             status: approval_state_str(approval.state).to_owned(),
+            metadata_v2: None,
             decided_by: approval.decided_by,
         })
     }
@@ -887,11 +987,17 @@ impl HomeRuntime {
         }
         let mut out = Vec::new();
         for a in db.state().approvals.values() {
-            let task_session = db.state().tasks.get(&a.task).map(|t| t.session.as_str()).unwrap_or("main");
-            if !dev.access.covers(task_session) {
+            let Some(session) = db.task_session(&a.task)? else {
                 continue;
+            };
+            if dev.access.covers(&session) {
+                out.push(build_approval_view(&db, a, session)?);
             }
-            out.push(build_approval_view(&db, a)?);
+        }
+        for approval in db.list_effect_approvals()? {
+            if effect_approval_session_known(&db, &approval)? && dev.access.covers(&approval.session) {
+                out.push(approval);
+            }
         }
         out.sort_by(|a, b| b.approval_id.cmp(&a.approval_id));
         Ok(out)
@@ -1075,10 +1181,22 @@ impl HomeRuntime {
 
     pub fn get_approval_view(&self, approval_id: &str) -> Result<Option<CachedApproval>> {
         let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        let Some(a) = db.state().approvals.get(approval_id) else {
-            return Ok(None);
-        };
-        Ok(Some(build_approval_view(&db, a)?))
+        if let Some(a) = db.state().approvals.get(approval_id) {
+            let session = db
+                .task_session(&a.task)?
+                .ok_or_else(|| NetError::NotFound("approval session is unavailable".into()))?;
+            return Ok(Some(build_approval_view(&db, a, session)?));
+        }
+        for approval in db.list_effect_approvals()? {
+            if approval.approval_id == approval_id {
+                return if effect_approval_session_known(&db, &approval)? {
+                    Ok(Some(approval))
+                } else {
+                    Err(NetError::NotFound("approval session is unavailable".into()))
+                };
+            }
+        }
+        Ok(None)
     }
 
     pub fn connected_device_ids(&self) -> BTreeSet<String> {
@@ -1397,169 +1515,100 @@ impl HomeRuntime {
         }
     }
 
-    /// Confirms isolation of the old Home on a `RestoredReadOnly` Home, transitioning it to `Active`
-    /// ONLY when:
-    /// 1. `home_restore_origin` exists and matches `(old_home_id, backup_epoch)` (fail-closed!),
-    /// 2. The full typed recursive object closure has zero missing/tampered objects, AND
-    /// 3. A valid Workspace-CA [`SignedSealedReceipt`] bound to `(old_home_id, sealed_at_epoch >= backup_epoch,
-    ///    cur_home_id, cur_epoch)` OR an explicit non-empty `ExternalAttestation` is supplied and
-    ///    persisted to `home_isolation_proof` atomically (P0-1, P0-2, P0-7).
-    pub fn confirm_isolation(
+    /// Records proof for this restore instance while keeping business operations read-only.
+    pub fn record_isolation_proof(
         &self,
+        restore_instance_id: &str,
         old_home_id: &str,
         old_home_epoch: u64,
-        proof: Option<IsolationProof>,
-    ) -> Result<HomeMode> {
-        let from = Identity { workspace: self.workspace.clone(), device: LOCAL_OPERATOR_DEVICE.to_owned() };
-        let cmd_id = format!("confirm-iso-{}", hex(&random_bytes(8)?));
-        let dispatch =
-            self.confirm_isolation_for_device(&from, &cmd_id, old_home_id, old_home_epoch, proof)?;
-        let reply_opt =
-            dispatch.replies.iter().find(|(to, _)| to == LOCAL_OPERATOR_DEVICE).map(|(_, b)| b.clone());
-        self.apply_post_dispatch(dispatch);
-        match reply_opt {
-            Some(Body::Accepted(_)) => self.home_mode(),
-            Some(Body::Error(e)) => Err(error_from_proto(&e)),
-            other => Err(NetError::Invalid(format!("unexpected confirm_isolation reply: {other:?}"))),
-        }
-    }
-
-    /// Shared single-transaction `ConfirmIsolation` gate used by BOTH `/v1/admin/home/confirm-isolation`
-    /// AND generic WSS `Command::ConfirmIsolation` (P0-1, P0-2).
-    fn confirm_isolation_for_device(
-        &self,
-        from: &Identity,
-        cmd_id: &str,
-        old_home_id: &str,
-        old_home_epoch: u64,
-        proof: Option<IsolationProof>,
-    ) -> Result<HomeDispatch> {
-        let Some(proof) = proof else {
-            return Err(NetError::PermissionDenied(
-                "ConfirmIsolation requires a valid Workspace-CA SignedSealedReceipt or explicit external_attestation proof; refusing to activate restored Home without isolation proof".into(),
-            ));
-        };
-
-        let (cur_home_id, cur_epoch, origin, has_manage) = {
-            let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-            let ws = db.state().ws();
-            let has_manage = db.state().active_device(from).is_some_and(|d| d.roles.contains(&Role::Manage));
-            (ws.home_id.clone(), ws.epoch, db.get_restore_origin()?, has_manage)
-        };
-        if !has_manage {
-            return Err(NetError::PermissionDenied("Manage role required for ConfirmIsolation".into()));
-        }
-        let Some(origin) = origin else {
-            return Err(NetError::VersionConflict {
-                current_rev: cur_epoch,
-                message: "ConfirmIsolation refused: missing persisted home_restore_origin provenance".into(),
-            });
-        };
-        if origin.old_home_id != old_home_id || origin.old_home_epoch != old_home_epoch {
-            return Err(NetError::VersionConflict {
-                current_rev: origin.old_home_epoch,
-                message: format!(
-                    "ConfirmIsolation origin mismatch: expected old_home={} epoch={}",
-                    origin.old_home_id, origin.old_home_epoch
-                ),
-            });
-        }
-
-        let (proof_kind, proof_tag, mark_old_sealed, proof_json) = match &proof {
+        proof: &IsolationProof,
+    ) -> Result<()> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let ws = db.state().ws();
+        let cur_epoch = ws.epoch;
+        let now = self.now();
+        let (proof_kind, proof_json, mark_old_sealed) = match proof {
             IsolationProof::SealedReceipt { receipt } => {
                 self.pki.verify_sealed_receipt(receipt)?;
-                // P0-2:
-                // 1. Distinguish `backup_epoch` (`origin.old_home_epoch`) from `sealed_at_epoch`
-                //    (`receipt.sealed_at_epoch >= origin.old_home_epoch`) so normal old-Home restarts
-                //    between backup and sealing never prevent activation!
-                // 2. Bind `sealed_for_restore_instance_id` strictly to `origin.restore_instance_id`
-                //    so two restores with the SAME `new_home_id` can NEVER share a receipt, while a
-                //    restart of THIS restored Home (advancing `cur_epoch >= receipt.sealed_for_epoch`)
-                //    keeps the receipt valid!
-                let restore_id_ok = if !origin.restore_instance_id.is_empty() {
-                    !receipt.sealed_for_restore_instance_id.is_empty()
-                        && receipt.sealed_for_restore_instance_id == origin.restore_instance_id
-                        && cur_epoch >= receipt.sealed_for_epoch
-                } else {
-                    receipt.sealed_for_epoch == cur_epoch
-                };
-                if receipt.old_home_id != origin.old_home_id
-                    || receipt.sealed_at_epoch < origin.old_home_epoch
-                    || receipt.sealed_for_home_id != cur_home_id
-                    || !restore_id_ok
+                if receipt.old_home_id != old_home_id
+                    || receipt.sealed_at_epoch < old_home_epoch
+                    || receipt.sealed_for_home_id != ws.home_id
+                    || receipt.sealed_for_restore_instance_id != restore_instance_id
+                    || receipt.sealed_for_epoch > cur_epoch
                 {
                     return Err(NetError::PermissionDenied(
-                        "SignedSealedReceipt does not match (old_home_id, sealed_at_epoch >= backup_epoch, new_home_id, restore_instance_id, cur_epoch >= sealed_for_epoch)".into(),
+                        "sealed receipt does not bind this restore instance and its origin".into(),
                     ));
                 }
-                let digest = hex(&sha256(receipt.signature_hex.as_bytes()));
-                (
-                    "sealed_receipt".to_owned(),
-                    format!("sealed_receipt:{digest}"),
-                    true,
-                    serde_json::to_string(receipt)?,
-                )
+                let mut body = serde_json::to_value(receipt)?;
+                body["successor_restore_instance_id"] = json!(receipt.sealed_for_restore_instance_id);
+                ("sealed_receipt", serde_json::to_string(&body)?, true)
             }
             IsolationProof::ExternalAttestation { operator_reason } => {
                 let reason = operator_reason.trim();
                 if reason.len() < 8 {
                     return Err(NetError::PermissionDenied(
-                        "external_attestation requires an auditable operator_reason of at least 8 characters"
-                            .into(),
+                        "external attestation requires an auditable reason of at least 8 characters".into(),
                     ));
                 }
-                let digest = hex(&sha256(reason.as_bytes()));
                 (
-                    "external_attestation".to_owned(),
-                    format!("external_attestation:{digest}"),
+                    "external_attestation",
+                    serde_json::to_string(&json!({
+                        "operator_reason": reason,
+                        "restore_instance_id": restore_instance_id,
+                    }))?,
                     false,
-                    serde_json::to_string(&json!({ "operator_reason": reason }))?,
                 )
             }
         };
-
-        let evidence = format!("old_home={old_home_id};epoch={old_home_epoch};proof={proof_tag}");
-        let frame = freeze_command(cmd_id, Kind::ConfirmIsolation(v1::ConfirmIsolation { evidence }))
-            .map_err(|e| NetError::Invalid(e.to_string()))?;
-
-        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        let now = self.now();
-        let proof_rec = IsolationProofRecord {
+        let record = IsolationProofRecord {
             old_home_id: old_home_id.to_owned(),
             old_home_epoch,
-            proof_kind,
+            proof_kind: proof_kind.to_owned(),
             proof_json,
             confirmed_at_ms: now.wall_ms,
         };
-        let d = db.confirm_isolation_tx(
-            &Input::Message { from: from.clone(), body: Body::Command(frame) },
-            &proof_rec,
-            mark_old_sealed,
-            now,
-        )?;
-        let events: Vec<v1::Event> = d
-            .changes
-            .iter()
-            .filter_map(|c| match c {
-                Change::Event(ev) => Some(ev.clone()),
-                _ => None,
-            })
-            .collect();
-        let disconnects: Vec<String> = d
-            .actions
-            .iter()
-            .filter_map(|a| match a {
-                Action::Disconnect { device } => Some(device.clone()),
-                _ => None,
-            })
-            .collect();
-        Ok(HomeDispatch {
-            replies: d.send,
-            events,
-            actions: d.actions,
-            disconnects,
-            narrowed_sessions: Vec::new(),
-        })
+        db.record_isolation_proof_tx(restore_instance_id, &record, mark_old_sealed, now)?
+            .map_err(|refusal| restore_refusal(refusal, cur_epoch))
+    }
+
+    pub fn reconcile_restored_state(
+        &self,
+        restore_instance_id: &str,
+        request: &RestoreReconcile,
+    ) -> Result<RestoreReconciled> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let epoch = db.state().ws().epoch;
+        let result = db
+            .reconcile_restored_state_tx(restore_instance_id, request, self.now())?
+            .map_err(|refusal| restore_refusal(refusal, epoch))?;
+        drop(db);
+        self.pairings.lock().map_err(|_| NetError::Storage("pairings poisoned".into()))?.clear();
+        self.disconnect_devices(&request.revoked_devices.iter().cloned().collect::<Vec<_>>());
+        Ok(result)
+    }
+
+    pub fn record_restore_resolution(
+        &self,
+        restore_instance_id: &str,
+        operator: &str,
+        resolution: &RestoreResolution,
+    ) -> Result<()> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let epoch = db.state().ws().epoch;
+        db.record_restore_resolution_tx(restore_instance_id, operator, resolution, self.now())?
+            .map_err(|refusal| restore_refusal(refusal, epoch))
+    }
+
+    pub fn activate_restored_home(&self, restore_instance_id: &str, operator: &str) -> Result<HomeMode> {
+        if operator.trim().is_empty() {
+            return Err(NetError::Invalid("a named restore operator is required".into()));
+        }
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let epoch = db.state().ws().epoch;
+        db.activate_restored_home_tx(restore_instance_id, operator, self.now())?
+            .map_err(|refusal| restore_refusal(refusal, epoch))?;
+        Ok(db.state().ws().mode)
     }
 
     /// Creates an online consistent encrypted backup of this Home DB + complete object closure.
@@ -1569,12 +1618,67 @@ impl HomeRuntime {
         Ok(create_encrypted_backup(&db, out_path, passphrase)?)
     }
 
+    /// Consumes the approved operation in SQLite before issuing its single outbound request.
+    pub async fn execute_authorized_external(
+        &self,
+        action_id: &str,
+        executor: &ExternalEffectExecutor,
+    ) -> Result<RemoteOutcome> {
+        let (request, send) = {
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let canonical = db
+                .external_request(action_id)?
+                .ok_or_else(|| NetError::NotFound("no such ExternalRemote intent".into()))?;
+            let request = executor.prepare(&canonical)?;
+            let send = db.consume_external_send_tx(action_id, &canonical, self.now())?.ok_or_else(|| {
+                NetError::VersionConflict {
+                    current_rev: 0,
+                    message: "no current authorization to send this external intent".into(),
+                }
+            })?;
+            (request, send)
+        };
+
+        let outcome = if self.home_mode()? == HomeMode::Active {
+            executor.send(request, &send.intent_key, send.send_gen).await
+        } else {
+            RemoteOutcome::NoResponse
+        };
+        let result = {
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let updated = db.settle_external_send_tx(action_id, send.send_gen, &outcome)?;
+            if !updated {
+                return Err(NetError::VersionConflict {
+                    current_rev: send.send_gen,
+                    message: "external effect no longer has this send generation".into(),
+                });
+            }
+            db.state().unified.effects.get(action_id).and_then(|effect| {
+                let wovra_core::home::EffectSubject::Task(task) = &effect.subject else { return None };
+                let id = db.state().tasks.get(task)?.active_attempt.as_ref()?;
+                let attempt = db.state().attempts.get(id)?;
+                Some((
+                    attempt.runner.clone(),
+                    v1::EffectStatus {
+                        action_id: action_id.to_owned(),
+                        state: effect.state as i32,
+                        receipt: effect.receipt.clone(),
+                    },
+                ))
+            })
+        };
+        if let Some((runner, result)) = result {
+            self.deliver(&runner, Body::EffectStatus(result));
+        }
+        Ok(outcome)
+    }
+
     /// Drives periodic lease expiration, heartbeat timeout, verification reassignment, and queued task dispatch.
     pub fn tick(&self) -> Result<()> {
         let now = self.now();
-        let connected_runners = self.reachable_runners();
         let dispatch = {
             let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let connected_runners = self.reachable_runners();
             db.set_dispatch_paused(self.is_draining_for_update());
             check_frozen_inputs(&mut db);
             let d = db.handle(&Input::Tick, now)?;
@@ -1617,7 +1721,42 @@ impl HomeRuntime {
         };
         self.apply_post_dispatch(dispatch);
         self.dispatch_pending_verifications();
+        self.dispatch_pending_native_jobs();
         Ok(())
+    }
+
+    pub fn set_allow_single_host_self_verify(&self, allow: bool) -> Result<()> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        if db.state().ws().mode != HomeMode::Active {
+            return Err(NetError::PermissionDenied(
+                "self verification policy requires an active Home".into(),
+            ));
+        }
+        db.set_allow_single_host_self_verify(allow, LOCAL_OPERATOR_DEVICE, self.now())?;
+        Ok(())
+    }
+
+    /// The Home operator confirms which physical machine a paired Runner uses.
+    pub fn bind_runner_host(
+        &self,
+        device_id: &str,
+        fingerprint: &str,
+        choice: &HostChoice,
+    ) -> Result<DeviceHost> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        if db.state().ws().mode != HomeMode::Active
+            || !db
+                .state()
+                .devices
+                .get(device_id)
+                .is_some_and(|device| !device.revoked && device.roles.contains(&Role::Execute))
+        {
+            return Err(NetError::PermissionDenied(
+                "host binding requires an active Home and Execute device".into(),
+            ));
+        }
+        db.bind_device_host(device_id, fingerprint, choice, LOCAL_OPERATOR_DEVICE, self.now())?
+            .map_err(NetError::PermissionDenied)
     }
 
     /// Lists registered `Execute` Runners with live heartbeat freshness (`30s` timeout by default).
@@ -2082,7 +2221,7 @@ impl HomeRuntime {
     pub fn status(&self, running: bool) -> Result<HomeStatus> {
         let now_ms = self.wall_ms();
         let connected_ids = self.connected_device_ids();
-        let (ws, devices, pending_approvals, decided_approvals, origin) = {
+        let (ws, devices, pending_approvals, decided_approvals, origin, restore_instance_id) = {
             let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let ws = db.state().ws().clone();
             let origin = db.get_restore_origin().ok().flatten();
@@ -2095,16 +2234,28 @@ impl HomeRuntime {
             let mut pending = Vec::new();
             let mut decided = Vec::new();
             for a in db.state().approvals.values() {
-                let view = build_approval_view(&db, a)?;
+                let Some(session) = db.task_session(&a.task)? else {
+                    continue;
+                };
+                let view = build_approval_view(&db, a, session)?;
                 if a.state == ApprovalState::Pending {
                     pending.push(view);
                 } else {
                     decided.push(view);
                 }
             }
+            for approval in db.list_effect_approvals()? {
+                if effect_approval_session_known(&db, &approval)? {
+                    if approval.status == "pending" {
+                        pending.push(approval);
+                    } else {
+                        decided.push(approval);
+                    }
+                }
+            }
             pending.sort_by(|a, b| b.approval_id.cmp(&a.approval_id));
             decided.sort_by(|a, b| b.approval_id.cmp(&a.approval_id));
-            (ws, devices, pending, decided, origin)
+            (ws, devices, pending, decided, origin, db.restore_instance_id()?)
         };
         let pending_pairings = {
             let pairings = self.pairings.lock().map_err(|_| NetError::Storage("pairings poisoned".into()))?;
@@ -2131,6 +2282,7 @@ impl HomeRuntime {
             network_mode: self.network_mode,
             old_home_id: origin.as_ref().map(|o| o.old_home_id.clone()),
             old_home_epoch: origin.as_ref().map(|o| o.old_home_epoch),
+            restore_instance_id,
             policy_generation: ws.policy_generation,
             pairing_addr: self.pairing_addr.clone(),
             sync_addr: self.sync_addr.clone(),
@@ -2239,13 +2391,7 @@ impl HomeRuntime {
         let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         db.set_dispatch_paused(self.is_draining_for_update());
         let now = self.now();
-        let owner = self
-            .runner_routes
-            .lock()
-            .map_err(|_| NetError::Storage("runner_routes poisoned".into()))?
-            .get(device)
-            .copied();
-        if owner.is_some_and(|owner| owner > conn_id) {
+        if self.runner_generation(device)?.is_some_and(|owner| owner > conn_id) {
             return Err(NetError::PermissionDenied(
                 "a newer connection of this runner has taken over".into(),
             ));
@@ -2308,6 +2454,10 @@ impl HomeRuntime {
             self.runner_routes
                 .lock()
                 .map_err(|_| NetError::Storage("runner_routes poisoned".into()))?
+                .insert(device.clone(), conn_id);
+            self.runner_generations
+                .lock()
+                .map_err(|_| NetError::Storage("runner generations poisoned".into()))?
                 .insert(device.clone(), conn_id);
         }
         let events = d.changes.iter().filter_map(|c| match c {
@@ -2379,18 +2529,51 @@ impl HomeRuntime {
         }
     }
 
-    /// Drops the state of one connection, and gives its verifications to somebody else.
-    fn runner_disconnected(&self, device_id: &str, conn_id: u64) {
-        if let Ok(mut db) = self.db.lock() {
-            self.unroute_locked(&mut db, device_id, conn_id);
+    fn runner_generation(&self, device_id: &str) -> Result<Option<u64>> {
+        let generations = self
+            .runner_generations
+            .lock()
+            .map_err(|_| NetError::Storage("runner generations poisoned".into()))?;
+        Ok(generations.get(device_id).copied())
+    }
+
+    fn check_runner_generation(&self, device_id: &str, generation: u64) -> Result<()> {
+        if self.runner_generation(device_id)? != Some(generation) {
+            return Err(NetError::PermissionDenied("runner connection no longer owns this role".into()));
         }
-        let mut verifying = BTreeSet::new();
-        if let Ok(mut conns) = self.runner_conns.lock()
+        Ok(())
+    }
+
+    /// Drops only the closing generation's connection state. A replacement retains the device's
+    /// current assignments and may return receipts using their original identifiers.
+    fn runner_disconnected(&self, device_id: &str, conn_id: u64) {
+        let Ok(mut db) = self.db.lock() else {
+            return;
+        };
+        let owns = self.runner_generation(device_id).is_ok_and(|winner| winner == Some(conn_id));
+        self.unroute_locked(&mut db, device_id, conn_id);
+        let verifying = if let Ok(mut conns) = self.runner_conns.lock()
             && let Some(at) = conns.iter().position(|c| c.conn_id == conn_id)
         {
-            verifying = conns.remove(at).verifying;
+            conns.remove(at).verifying
+        } else {
+            BTreeSet::new()
+        };
+        let mut released = false;
+        if owns && let Ok(assignments) = db.list_verification_assignments() {
+            for assignment in assignments {
+                if assignment.assigned_verifier_device_id.as_deref() == Some(device_id)
+                    && verifying.contains(&assignment.assignment_id)
+                    && db.reset_verifier_assignment(&assignment.task_id).is_ok()
+                {
+                    released = true;
+                }
+            }
         }
-        self.release_verifier_assignments(device_id, &verifying);
+        drop(db);
+        if released {
+            self.dispatch_pending_verifications();
+        }
     }
 
     /// P1-3: Reliably enqueue `VerifyCancel` serialized with `VerifyLease` dispatch. If the runner's
@@ -2479,7 +2662,7 @@ impl HomeRuntime {
         let mut added = false;
         for a in actions {
             if let Action::Verify { task, rev, manifest } = a {
-                let Ok(db) = self.db.lock() else { continue };
+                let Ok(mut db) = self.db.lock() else { continue };
                 let Some(t) = db.state().tasks.get(task) else {
                     continue;
                 };
@@ -2515,6 +2698,48 @@ impl HomeRuntime {
                 meta.artifact_manifest_json = Some(resolved_manifest.clone());
                 meta.verification_status = "verifying".into();
                 let _ = db.put_m3_task_meta(&meta);
+
+                let Ok(binding) = db.device_host(&executor) else { continue };
+                if binding.is_some() {
+                    let input = (!t.input.is_empty())
+                        .then(|| db.objects.get(&t.input).ok())
+                        .flatten()
+                        .and_then(|body| serde_json::from_slice::<M3TaskPayload>(&body).ok());
+                    if let Some(input) = input
+                        && let (Some(baseline), Some(verify_cmd)) = (input.baseline_commit, input.verify_cmd)
+                        && !baseline.is_empty()
+                        && !verify_cmd.is_empty()
+                        && !input.allowed_paths.is_empty()
+                    {
+                        let job = NewVerificationJob {
+                            job_id: format!("node-verify:{task}:{rev}"),
+                            job_kind: wovra_store::VerificationJobKind::NodeVerify,
+                            graph_id: None,
+                            graph_version: None,
+                            node_id: None,
+                            task_publish_key: None,
+                            task_id: Some(task.clone()),
+                            attempt_id: Some(attempt_id),
+                            task_rev: Some(*rev),
+                            manifest_digest: Some(manifest_digest.clone()),
+                            integration_gen: None,
+                            input: json!({
+                                "artifact_manifest_sha256": manifest_digest,
+                                "baseline_commit": baseline,
+                                "template_digest": hex(&sha256(verify_cmd.as_bytes())),
+                                "verify_cmd": verify_cmd,
+                                "history_access": input.history_access,
+                            }),
+                            repo_id: self.workspace.clone(),
+                            allowed_paths: input.allowed_paths,
+                            upstream_devices: vec![executor],
+                        };
+                        if db.create_verification_job(&job, self.now()).is_ok_and(|result| result.is_ok()) {
+                            added = true;
+                        }
+                    }
+                    continue;
+                }
 
                 let assignment = VerificationAssignment {
                     task_id: task.clone(),
@@ -2603,27 +2828,6 @@ impl HomeRuntime {
         }
     }
 
-    /// Resets the pending verification assignments that `device_id` got on a connection it lost,
-    /// immediately triggering reassignment to another eligible independent verifier (P0-5).
-    fn release_verifier_assignments(&self, device_id: &str, lost: &BTreeSet<String>) {
-        let mut released = false;
-        if let Ok(db) = self.db.lock()
-            && let Ok(assignments) = db.list_verification_assignments()
-        {
-            for a in assignments {
-                if a.assigned_verifier_device_id.as_deref() == Some(device_id)
-                    && lost.contains(&a.assignment_id)
-                    && db.reset_verifier_assignment(&a.task_id).is_ok()
-                {
-                    released = true;
-                }
-            }
-        }
-        if released {
-            self.dispatch_pending_verifications();
-        }
-    }
-
     fn dispatch_pending_verifications(&self) {
         let now = self.now();
         let connected_runners = self.reachable_runners();
@@ -2638,7 +2842,9 @@ impl HomeRuntime {
                 return;
             };
             for pv in assignments {
-                if pv.assigned_verifier_device_id.is_some() {
+                if pv.assigned_verifier_device_id.is_some()
+                    || !matches!(db.device_host(&pv.executor_device_id), Ok(None))
+                {
                     continue;
                 }
                 let Some(task) = db.state().tasks.get(&pv.task_id) else {
@@ -2728,6 +2934,429 @@ impl HomeRuntime {
         for (verifier_id, frame) in to_send {
             self.enqueue_verify_lease_checked(&verifier_id, &frame);
         }
+    }
+
+    fn dispatch_pending_native_jobs(&self) {
+        let (queued, cancellations, pinned, toolchains) = {
+            let Ok(mut db) = self.db.lock() else {
+                return;
+            };
+            if db.state().ws().mode != HomeMode::Active {
+                return;
+            }
+            let now = self.now();
+            let cancellations = db.expire_verification_jobs(&BTreeSet::new(), now).unwrap_or_default();
+            if let Ok(released) = db.verification_jobs(VerificationJobState::Released) {
+                for job in released {
+                    let _ = db.requeue_verification_job(&job.job_id);
+                }
+            }
+            let queued = db.verification_jobs(VerificationJobState::Queued).unwrap_or_default();
+            let pinned: BTreeMap<_, _> = db
+                .list_m3_task_meta()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|meta| meta.verifier_runner.map(|runner| (meta.task_id, runner)))
+                .collect();
+            let toolchains: BTreeMap<_, _> = if self.mac_only_verification.is_empty() {
+                BTreeMap::new()
+            } else {
+                queued
+                    .iter()
+                    .filter_map(|job| {
+                        let input = serde_json::from_slice::<serde_json::Value>(
+                            &db.objects.get(&job.input_object).ok()?,
+                        )
+                        .ok()?;
+                        let digest = self.mac_only_verification.get(input["verify_cmd"].as_str()?)?;
+                        Some((job.job_id.clone(), digest.clone()))
+                    })
+                    .collect()
+            };
+            (queued, cancellations, pinned, toolchains)
+        };
+        for cancel in cancellations {
+            let frame = RunnerControlFrameV2::VerificationJobCancel(VerificationJobCancel {
+                schema_version: RUNNER_PROTO_SCHEMA_VERSION_V2,
+                required_capabilities: vec![FEATURE_VERIFICATION_JOB_V2.to_owned()],
+                assignment_id: cancel.assignment_id,
+                job_gen: cancel.job_gen,
+                reason: "verification lease is no longer live".into(),
+            });
+            if let Ok(text) = serde_json::to_string(&frame) {
+                self.send_to_runner(&cancel.verifier_device_id, RunnerWsOut::Text(text));
+            }
+        }
+        if queued.is_empty() {
+            return;
+        }
+        let candidates = self.list_runners().unwrap_or_default();
+        for job in queued {
+            if job.job_kind != wovra_store::VerificationJobKind::NodeVerify {
+                continue;
+            }
+            let fixed = job.task_id.as_ref().and_then(|task| pinned.get(task));
+            for candidate in &candidates {
+                if candidate.online
+                    && candidate.can_verify
+                    && fixed.is_none_or(|id| id == &candidate.device_id)
+                    && self
+                        .dispatch_verification_job(
+                            &job.job_id,
+                            &candidate.device_id,
+                            candidate.free_slots.max(1),
+                            toolchains.get(&job.job_id).cloned(),
+                        )
+                        .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn online_verifiers(&self) -> Vec<OnlineVerifier> {
+        let now = self.now().mono_ms;
+        let Ok(registrations) = self.runner_caps.lock() else { return Vec::new() };
+        registrations
+            .iter()
+            .filter(|(_, reg)| {
+                now < reg.last_hb_mono_ms.saturating_add(self.heartbeat_timeout_ms) && reg.caps.healthy
+            })
+            .map(|(device, reg)| OnlineVerifier {
+                device_id: device.clone(),
+                is_mac: reg.caps.os == "macos",
+                can_verify: reg.caps.can_verify,
+                toolchain_ok: reg.caps.verified_platform,
+            })
+            .collect()
+    }
+
+    /// Dispatches an existing durable job to a currently registered Runner. The caller is a
+    /// trusted Home scheduler and supplies the frozen Mac toolchain, when one is required.
+    pub fn dispatch_verification_job(
+        &self,
+        job_id: &str,
+        device: &str,
+        runner_slots: u32,
+        mac_toolchain_digest: Option<String>,
+    ) -> Result<()> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let ready = self.with_runner_conn(device, |conn| {
+            conn.negotiated.as_ref().is_some_and(|features| features.contains(FEATURE_VERIFICATION_JOB_V2))
+        }) == Some(true);
+        if !ready {
+            return Err(NetError::PermissionDenied(
+                "Runner has no negotiated v2 verification connection".into(),
+            ));
+        }
+        let now = self.now();
+        let lease = db
+            .dispatch_verification_job(
+                &DispatchRequest {
+                    job_id: job_id.to_owned(),
+                    verifier_device_id: device.to_owned(),
+                    ttl_ms: self.verification_timeout_ms,
+                    runner_slots,
+                    online: self.online_verifiers(),
+                    mac_toolchain_digest,
+                },
+                now,
+            )?
+            .map_err(|refusal| NetError::PermissionDenied(format!("{refusal:?}")))?;
+        let id = lease.identity.assignment_id.clone();
+        let result = (|| {
+            let view = db
+                .verification_assignment_view(&id)?
+                .ok_or_else(|| NetError::NotFound("assigned job is unavailable".into()))?;
+            let input: serde_json::Value = serde_json::from_slice(&db.objects.get(&view.input_object)?)?;
+            let manifest = view
+                .identity
+                .manifest_digest
+                .as_deref()
+                .map(|digest| {
+                    db.objects.get(digest).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                })
+                .transpose()?;
+            let trust = match lease.trust {
+                wovra_store::VerificationTrust::IndependentVerified => {
+                    VerificationTrustLevel::IndependentVerified
+                }
+                wovra_store::VerificationTrust::SelfVerifiedSingleHost => {
+                    VerificationTrustLevel::SelfVerifiedSingleHost
+                }
+            };
+            let frame = VerificationJobLease {
+                schema_version: RUNNER_PROTO_SCHEMA_VERSION_V2,
+                required_capabilities: vec![FEATURE_VERIFICATION_JOB_V2.to_owned()],
+                job: wire_job_identity(&view.identity),
+                session: view.session,
+                ttl_ms: lease.expires_at_mono.saturating_sub(now.mono_ms),
+                write_policy: WritePolicySpec::ReadOnlySnapshot { allowed_read_paths: view.allowed_paths },
+                input_trust: trust,
+            };
+            let mut payload =
+                serde_json::to_value(RunnerControlFrameV2::VerificationJobLease(Box::new(frame)))?;
+            payload["verifier_host_id"] = json!(view.verifier_host_id);
+            payload["binding_generation"] = json!(view.binding_generation);
+            payload["upstream_host_ids"] = json!(view.upstream_host_ids);
+            payload["upstream_execution_nonces"] = json!(view.upstream_execution_nonces);
+            payload["verifier_workdir_nonce"] = json!(view.workdir_nonce);
+            payload["executor_device_id"] = json!(view.first_upstream_device.unwrap_or_default());
+            payload["manifest_json"] = json!(manifest);
+            payload["expected_baseline_commit"] = input["baseline_commit"].clone();
+            payload["expected_verify_cmd"] = input["verify_cmd"].clone();
+            payload["template_digest"] = input["template_digest"].clone();
+            payload["result_tree_sha"] = input["tree_sha"].clone();
+            payload["expected_history_access"] = input["history_access"].clone();
+            if let Some(grant) = view.self_verify_grant {
+                payload["self_verify_grant"] = grant;
+            }
+            let text = serde_json::to_string(&payload)?;
+            if self.with_runner_conn(device, |conn| conn.tx.try_send(RunnerWsOut::Text(text)).is_ok())
+                == Some(true)
+            {
+                Ok(())
+            } else {
+                Err(NetError::Network("verifier connection could not accept the job".into()))
+            }
+        })();
+        if result.is_err() {
+            db.release_verification_job(
+                &id,
+                lease.identity.job_gen,
+                device,
+                ReleaseEvidence::NeverStarted,
+                now,
+            )?;
+        }
+        result
+    }
+
+    fn record_runner_execution_nonce(
+        &self,
+        identity: &Identity,
+        origin: &RunnerOrigin<'_>,
+        attempt_id: &str,
+        nonce: &str,
+    ) -> Result<()> {
+        if !(16..=128).contains(&nonce.len())
+            || !nonce.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_')
+        {
+            return Err(NetError::Invalid("malformed execution directory nonce".into()));
+        }
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        self.check_runner_generation(&identity.device, origin.conn_id)?;
+        let now = self.now();
+        let attempt = db
+            .state()
+            .attempts
+            .get(attempt_id)
+            .filter(|attempt| {
+                attempt.runner == identity.device
+                    && attempt.phase == wovra_core::home::Phase::Started
+                    && attempt.epoch == db.state().ws().epoch
+                    && now.mono_ms < attempt.expires_at
+                    && db.state().tasks.get(&attempt.task).is_some_and(|task| {
+                        task.active_attempt.as_deref() == Some(attempt_id)
+                            && !task.cancel_requested
+                            && !task.pause_requested
+                    })
+            })
+            .ok_or_else(|| {
+                NetError::PermissionDenied("execution directory belongs to no live attempt".into())
+            })?;
+        if db.device_host(&attempt.runner)?.is_none() {
+            return Err(NetError::PermissionDenied(
+                "execution directory needs a Home-issued host binding".into(),
+            ));
+        }
+        db.record_execution_nonce(attempt_id, nonce, now)?;
+        Ok(())
+    }
+
+    fn handle_verification_job_claim(
+        &self,
+        identity: &Identity,
+        origin: &RunnerOrigin<'_>,
+        claim: VerificationJobClaim,
+    ) -> Result<()> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        self.check_runner_generation(&identity.device, origin.conn_id)?;
+        let view = db
+            .verification_assignment_view(&claim.assignment_id)?
+            .ok_or_else(|| NetError::PermissionDenied("unknown verification assignment".into()))?;
+        let grant_id = view.self_verify_grant.as_ref().and_then(|grant| grant["grant_id"].as_str());
+        let bound = wire_job_kind(view.identity.job_kind) == claim.job_kind
+            && view.identity.verifier_device_id == identity.device
+            && claim.verifier_device_id == identity.device
+            && view.identity.policy_generation == claim.policy_generation
+            && view.binding_generation == claim.binding_generation
+            && view.verifier_host_id == claim.verifier_host_id
+            && view.upstream_execution_nonces == claim.upstream_execution_nonces
+            && grant_id == claim.grant_id.as_deref();
+        let (approved, reason) = if bound {
+            match db.claim_verification_job(
+                &view.identity,
+                &identity.device,
+                &VerifierFacts {
+                    workdir_nonce: claim.verifier_workdir_nonce.clone(),
+                    toolchain_digest: claim.trusted_toolchain_digest.clone(),
+                    online: self.online_verifiers(),
+                },
+                self.now(),
+            )? {
+                Ok(_) => (true, String::new()),
+                Err(refusal) => (false, format!("{refusal:?}")),
+            }
+        } else {
+            (false, "claim differs from the Home assignment".into())
+        };
+        let mut reply = serde_json::to_value(VerificationJobClaimAck {
+            assignment_id: claim.assignment_id,
+            job_kind: claim.job_kind,
+            verifier_device_id: claim.verifier_device_id,
+            verifier_host_id: claim.verifier_host_id,
+            binding_generation: claim.binding_generation,
+            policy_generation: claim.policy_generation,
+            trusted_toolchain_digest: claim.trusted_toolchain_digest,
+            upstream_execution_nonces: claim.upstream_execution_nonces,
+            verifier_workdir_nonce: claim.verifier_workdir_nonce,
+            grant_id: claim.grant_id,
+            approved,
+            reason,
+        })?;
+        reply["type"] = json!("verification_job_claim_ack");
+        origin.reply(&reply);
+        Ok(())
+    }
+
+    fn handle_v2_verification(
+        &self,
+        identity: &Identity,
+        origin: &RunnerOrigin<'_>,
+        frame: RunnerControlFrameV2,
+    ) -> Result<()> {
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let stored_identity = |db: &HomeDb, wire: &VerificationJobIdentity| {
+            db.verification_assignment_identity(&wire.assignment_id)?
+                .filter(|stored| {
+                    wire_job_identity(stored) == *wire && stored.verifier_device_id == identity.device
+                })
+                .ok_or_else(|| {
+                    NetError::PermissionDenied("this Home has issued no such verification job".into())
+                })
+        };
+        let now = self.now();
+        match frame {
+            RunnerControlFrameV2::VerificationJobRenew(renew) => {
+                self.check_runner_generation(&identity.device, origin.conn_id)?;
+                let id = stored_identity(&db, &renew.job)?;
+                match db.renew_verification_job(&id, &identity.device, self.verification_timeout_ms, now)? {
+                    JobRenewOutcome::Renewed { .. } => {}
+                    JobRenewOutcome::AssignmentStale { cancel: Some(cancel) } => {
+                        origin.reply(&RunnerControlFrameV2::VerificationJobCancel(VerificationJobCancel {
+                            schema_version: RUNNER_PROTO_SCHEMA_VERSION_V2,
+                            required_capabilities: vec![FEATURE_VERIFICATION_JOB_V2.to_owned()],
+                            assignment_id: cancel.assignment_id,
+                            job_gen: cancel.job_gen,
+                            reason: "assignment expired".into(),
+                        }));
+                    }
+                    JobRenewOutcome::AssignmentStale { cancel: None } => {}
+                    JobRenewOutcome::InvalidRequest(reason) => {
+                        return Err(NetError::PermissionDenied(format!("{reason:?}")));
+                    }
+                }
+            }
+            RunnerControlFrameV2::VerificationJobRelease(release) => {
+                if release.job.verifier_device_id != identity.device {
+                    return Err(NetError::PermissionDenied(
+                        "verification release belongs to another device".into(),
+                    ));
+                }
+                let evidence = match release.reason {
+                    VerificationJobReleaseReason::NeverStarted => ReleaseEvidence::NeverStarted,
+                    VerificationJobReleaseReason::Stopped => ReleaseEvidence::Stopped,
+                    VerificationJobReleaseReason::Indeterminate => ReleaseEvidence::Indeterminate,
+                };
+                if let ReleaseOutcome::Refused(reason) = db.release_verification_job(
+                    &release.job.assignment_id,
+                    release.job.job_gen,
+                    &identity.device,
+                    evidence,
+                    now,
+                )? {
+                    return Err(NetError::PermissionDenied(format!("{reason:?}")));
+                }
+            }
+            RunnerControlFrameV2::VerificationJobReport(report) => {
+                let id = stored_identity(&db, &report.job)?;
+                if db.verification_receipt_trust(&id.assignment_id)?.is_none() {
+                    self.check_runner_generation(&identity.device, origin.conn_id)?;
+                }
+                let proof = report
+                    .proof
+                    .ok_or_else(|| NetError::Invalid("verification result proof is required".into()))?;
+                if proof.result["passed"] != json!(report.passed)
+                    || proof.result["exit_code"] != json!(report.exit_code)
+                    || proof.result["log_object_sha256"] != json!(report.log_object)
+                {
+                    return Err(NetError::Invalid("verification report and complete result disagree".into()));
+                }
+                let result = db.report_verification_job(
+                    &id,
+                    &identity.device,
+                    &JobReport {
+                        result: proof.result,
+                        result_digest: report.result_digest.clone(),
+                        exit_evidence: if proof.stopped {
+                            ReleaseEvidence::Stopped
+                        } else {
+                            ReleaseEvidence::Indeterminate
+                        },
+                        facts: VerifierFacts {
+                            workdir_nonce: proof.verifier_workdir_nonce,
+                            toolchain_digest: proof.trusted_toolchain_digest,
+                            online: self.online_verifiers(),
+                        },
+                    },
+                    now,
+                )?;
+                drop(db);
+                let (accepted, message) = match result {
+                    Ok(ack) => {
+                        if let Some(decision) = ack.decision {
+                            let events: Vec<_> = decision
+                                .changes
+                                .into_iter()
+                                .filter_map(|change| match change {
+                                    Change::Event(event) => Some(event),
+                                    _ => None,
+                                })
+                                .collect();
+                            self.broadcast_events(&events);
+                            for (target, body) in decision.send {
+                                self.deliver(&target, body);
+                            }
+                        }
+                        (true, String::new())
+                    }
+                    Err(reason) => (false, format!("{reason:?}")),
+                };
+                origin.reply(&RunnerControlFrameV2::VerificationJobReportAck(VerificationJobReportAck {
+                    schema_version: RUNNER_PROTO_SCHEMA_VERSION_V2,
+                    required_capabilities: vec![FEATURE_VERIFICATION_JOB_V2.to_owned()],
+                    assignment_id: id.assignment_id,
+                    job_gen: id.job_gen,
+                    result_digest: report.result_digest,
+                    accepted,
+                    message,
+                }));
+            }
+            _ => return Err(NetError::Invalid("expected a Runner-originated verification frame".into())),
+        }
+        Ok(())
     }
 
     fn handle_runner_control_frame(
@@ -2856,6 +3485,7 @@ impl HomeRuntime {
                 // matches the currently active assignment — stale late releases NEVER reset a newer assignment!
                 let released = {
                     let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    self.check_runner_generation(&identity.device, origin.conn_id)?;
                     if !assignment_id.is_empty()
                         && let Some(assign) = db.get_verification_assignment(&task_id)?
                         && assign.assigned_verifier_device_id.as_deref() == Some(identity.device.as_str())
@@ -2887,14 +3517,28 @@ impl HomeRuntime {
                 let outcome = {
                     let now = self.now();
                     let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-                    db.renew_verifier_assignment(
-                        &task_id,
-                        &attempt_id,
-                        rev,
-                        &identity.device,
-                        &assignment_id,
-                        now.mono_ms,
-                    )?
+                    if self.runner_generation(&identity.device)? == Some(origin.conn_id) {
+                        db.renew_verifier_assignment(
+                            &task_id,
+                            &attempt_id,
+                            rev,
+                            &identity.device,
+                            &assignment_id,
+                            now.mono_ms,
+                        )?
+                    } else if assignment_id.is_empty()
+                        || db.get_verification_assignment(&task_id)?.is_some_and(|assignment| {
+                            assignment.assignment_id == assignment_id
+                                && assignment.assigned_verifier_device_id.as_deref()
+                                    == Some(identity.device.as_str())
+                        })
+                    {
+                        // A non-owner may observe that its old assignment is gone but may never
+                        // extend a live assignment or ask Home to cancel one.
+                        VerifyRenewOutcome::InvalidRequest
+                    } else {
+                        VerifyRenewOutcome::AssignmentStale
+                    }
                 };
                 if outcome == VerifyRenewOutcome::AssignmentStale && !assignment_id.is_empty() {
                     let cancel = RunnerControlFrame::VerifyCancel {
@@ -2921,65 +3565,33 @@ impl HomeRuntime {
     }
 
     fn process_home_message(&self, from: &Identity, body: Body) -> Result<HomeDispatch> {
-        // P0-1: NEVER let generic WSS `Command::ConfirmIsolation` bypass verified proof checks and
-        // `home_isolation_proof` persistence! Route it strictly through `confirm_isolation_for_device`.
+        self.process_home_message_with_generation(from, body, None)
+    }
+
+    fn process_home_message_with_generation(
+        &self,
+        from: &Identity,
+        body: Body,
+        runner_generation: Option<u64>,
+    ) -> Result<HomeDispatch> {
         if let Body::Command(ref frame) = body
-            && let Ok(Kind::ConfirmIsolation(ref ci)) = thaw_command(&frame.payload)
+            && matches!(thaw_command(&frame.payload), Ok(Kind::ConfirmIsolation(_)))
         {
-            #[derive(Deserialize)]
-            struct WssIsoEvidence {
-                old_home_id: String,
-                old_home_epoch: u64,
-                proof: IsolationProof,
-            }
-            let parsed = serde_json::from_str::<WssIsoEvidence>(&ci.evidence);
-            return match parsed {
-                Ok(req) => match self.confirm_isolation_for_device(
-                    from,
-                    &frame.command_id,
-                    &req.old_home_id,
-                    req.old_home_epoch,
-                    Some(req.proof),
-                ) {
-                    Ok(dispatch) => Ok(dispatch),
-                    Err(e) => {
-                        let code = match &e {
-                            NetError::VersionConflict { .. } => ErrorCode::VersionConflict,
-                            _ => ErrorCode::PermissionDenied,
-                        };
-                        Ok(HomeDispatch {
-                            replies: vec![(
-                                from.device.clone(),
-                                Body::Error(v1::Error {
-                                    code: code as i32,
-                                    ref_id: frame.command_id.clone(),
-                                    message: e.to_string(),
-                                    ..Default::default()
-                                }),
-                            )],
-                            events: Vec::new(),
-                            actions: Vec::new(),
-                            disconnects: Vec::new(),
-                            narrowed_sessions: Vec::new(),
-                        })
-                    }
-                },
-                Err(_) => Ok(HomeDispatch {
-                    replies: vec![(
-                        from.device.clone(),
-                        Body::Error(v1::Error {
-                            code: ErrorCode::PermissionDenied as i32,
-                            ref_id: frame.command_id.clone(),
-                            message: "WSS ConfirmIsolation requires structured JSON {old_home_id, old_home_epoch, proof} with verified SignedSealedReceipt or ExternalAttestation".into(),
-                            ..Default::default()
-                        }),
-                    )],
-                    events: Vec::new(),
-                    actions: Vec::new(),
-                    disconnects: Vec::new(),
-                    narrowed_sessions: Vec::new(),
-                }),
-            };
+            return Ok(HomeDispatch {
+                replies: vec![(
+                    from.device.clone(),
+                    Body::Error(v1::Error {
+                        code: ErrorCode::Unsupported as i32,
+                        ref_id: frame.command_id.clone(),
+                        message: LEGACY_RESTORE_DISABLED.into(),
+                        ..Default::default()
+                    }),
+                )],
+                events: Vec::new(),
+                actions: Vec::new(),
+                disconnects: Vec::new(),
+                narrowed_sessions: Vec::new(),
+            });
         }
 
         // P0-1 (R6): BEFORE reading dynamic policy files or running `git rev-parse` on an explicit
@@ -2993,15 +3605,12 @@ impl HomeRuntime {
             && !s.text.is_empty()
         {
             let should_enrich = {
-                let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-                let is_active = db.state().workspace.as_ref().is_some_and(|w| w.mode == v1::HomeMode::Active);
-                let authorized = db
-                    .state()
-                    .active_device(from)
-                    .is_some_and(|d| d.roles.contains(&Role::Submit) && d.access.covers(&s.session));
-                let has_receipt =
-                    db.state().receipts.contains_key(&(from.device.clone(), frame.command_id.clone()));
-                if !has_receipt && self.is_draining_for_update() {
+                let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                let (may_enrich, reply) = db.preflight_submit(from, frame, &s.session)?;
+                if let Some(reply) = reply {
+                    return Ok(HomeDispatch::with_replies(reply.send));
+                }
+                if may_enrich && self.is_draining_for_update() {
                     return Ok(HomeDispatch {
                         replies: vec![(
                             from.device.clone(),
@@ -3018,7 +3627,7 @@ impl HomeRuntime {
                         narrowed_sessions: Vec::new(),
                     });
                 }
-                is_active && authorized && !has_receipt
+                may_enrich
             };
             if should_enrich {
                 // Refused like an unusable policy file: nothing is stored, so the same command
@@ -3041,13 +3650,11 @@ impl HomeRuntime {
                     (Err(err_msg), _) | (_, Err(err_msg)) => {
                         // Re-check under DB lock in case a concurrent duplicate commit just wrote
                         // the receipt before returning policy/baseline error!
-                        let raced_receipt = {
-                            let db =
-                                self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-                            db.state().receipts.contains_key(&(from.device.clone(), frame.command_id.clone()))
-                        };
-                        if raced_receipt {
-                            None
+                        let mut db =
+                            self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                        let (_, reply) = db.preflight_submit(from, frame, &s.session)?;
+                        if let Some(reply) = reply {
+                            return Ok(HomeDispatch::with_replies(reply.send));
                         } else {
                             return Ok(HomeDispatch {
                                 replies: vec![(
@@ -3077,6 +3684,9 @@ impl HomeRuntime {
         // Acquire DB lock BEFORE reading clock so expiration/decision ordering is strictly serialized.
         let (d, before_access, known_sessions, policy_gen_after, cancelled_verifications) = {
             let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            if let (Body::Renew(_), Some(generation)) = (&body, runner_generation) {
+                self.check_runner_generation(&from.device, generation)?;
+            }
             let draining = self.is_draining_for_update();
             db.set_dispatch_paused(draining);
             // P0-2: Re-check draining flag INSIDE the DB lock for ANY new Submit command
@@ -3546,6 +4156,9 @@ impl HomeRuntime {
                         expires_at_ms: invite.expires_at_ms,
                         outcome: PairingOutcome::Pending,
                         pickup_count: 0,
+                        receipt_ack: req.receipt_ack,
+                        acknowledged: false,
+                        device_route_ticket: None,
                     };
                     let body = serde_json::to_string(&record)?;
                     Ok((pid, body, record))
@@ -3563,6 +4176,46 @@ impl HomeRuntime {
             pairings.insert(pairing_id.clone(), record);
         }
         Ok(PairBeginResponse { pairing_id, pairing_nonce, expires_at_ms })
+    }
+
+    fn handle_pair_ack(&self, req: PairAckRequest) -> Result<()> {
+        let signature = URL_SAFE_NO_PAD
+            .decode(&req.signature_b64)
+            .map_err(|_| NetError::Invalid("invalid pickup ACK signature".into()))?;
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let now = self.wall_ms();
+        let record = db
+            .update_pairing_session_tx(&req.pairing_id, |existing| {
+                let Some(raw) = existing else {
+                    return Ok((None, None));
+                };
+                let mut record: PairingRecord = serde_json::from_str(raw)?;
+                let message = pop_ack_message(
+                    &record.pairing_id,
+                    &self.workspace,
+                    self.pki.home_cert_fp(),
+                    &req.short_code,
+                );
+                if !record.receipt_ack
+                    || record.pickup_count == 0
+                    || !matches!(record.outcome, PairingOutcome::Approved { .. })
+                    || (!record.acknowledged && now >= record.expires_at_ms)
+                    || !constant_time_eq(record.short_code.as_bytes(), req.short_code.as_bytes())
+                    || ed25519_verify(&record.client_pubkey_raw, &message, &signature).is_err()
+                {
+                    return Ok((None, None));
+                }
+                record.acknowledged = true;
+                record.device_route_ticket = None;
+                Ok((Some(serde_json::to_string(&record)?), Some(record)))
+            })?
+            .ok_or_else(|| NetError::PermissionDenied("no matching credential pickup for ACK".into()))?;
+        drop(db);
+        self.pairings
+            .lock()
+            .map_err(|_| NetError::Storage("pairings poisoned".into()))?
+            .insert(req.pairing_id, record);
+        Ok(())
     }
 
     fn handle_pair_finish(
@@ -3603,6 +4256,7 @@ impl HomeRuntime {
                         Some((
                             PairFinishResponse {
                                 status: "expired".into(),
+                                device_route_ticket: None,
                                 device_id: None,
                                 home_cert_pem: None,
                                 client_cert_pem: None,
@@ -3621,6 +4275,7 @@ impl HomeRuntime {
                         Some((
                             PairFinishResponse {
                                 status: "pending".into(),
+                                device_route_ticket: None,
                                 device_id: None,
                                 home_cert_pem: None,
                                 client_cert_pem: None,
@@ -3637,6 +4292,7 @@ impl HomeRuntime {
                         Some((
                             PairFinishResponse {
                                 status: "rejected".into(),
+                                device_route_ticket: None,
                                 device_id: None,
                                 home_cert_pem: None,
                                 client_cert_pem: None,
@@ -3649,12 +4305,13 @@ impl HomeRuntime {
                         )),
                     )),
                     PairingOutcome::Approved { device_id, client_cert_pem, home_cert_pem, sync_addr } => {
-                        if rec.pickup_count >= 2 {
+                        if rec.acknowledged || (!rec.receipt_ack && rec.pickup_count >= 2) {
                             outcome_err = Some((403, "pairing credentials already collected".into()));
                             return Ok((None, None));
                         }
                         let resp = PairFinishResponse {
                             status: "approved".into(),
+                            device_route_ticket: rec.device_route_ticket.clone(),
                             device_id: Some(device_id.clone()),
                             home_cert_pem: Some(home_cert_pem.clone()),
                             client_cert_pem: Some(client_cert_pem.clone()),
@@ -3663,7 +4320,7 @@ impl HomeRuntime {
                             workspace: Some(workspace.clone()),
                             error: None,
                         };
-                        rec.pickup_count += 1;
+                        rec.pickup_count = rec.pickup_count.saturating_add(1);
                         let next_body = serde_json::to_string(&rec)?;
                         Ok((Some(next_body), Some((resp, Some(rec)))))
                     }
@@ -3694,6 +4351,8 @@ pub struct HomeServer {
     pairing_task: Option<tokio::task::JoinHandle<()>>,
     sync_task: Option<tokio::task::JoinHandle<()>>,
     tick_task: Option<tokio::task::JoinHandle<()>>,
+    relay_task: Option<tokio::task::JoinHandle<()>>,
+    effect_task: Option<tokio::task::JoinHandle<()>>,
     conn_tasks: Arc<tokio::sync::Mutex<JoinSet<()>>>,
 }
 
@@ -3835,6 +4494,7 @@ impl HomeServer {
             heartbeat_timeout_ms: hb_timeout_ms,
             verification_timeout_ms,
             project_defaults: cfg.project_defaults.clone(),
+            mac_only_verification: cfg.mac_only_verification.clone(),
             db: Mutex::new(db),
             pki: Arc::clone(&pki),
             pairing_addr,
@@ -3852,6 +4512,7 @@ impl HomeServer {
             runner_caps: Mutex::new(BTreeMap::new()),
             offline_runners: Mutex::new(BTreeMap::new()),
             runner_routes: Mutex::new(BTreeMap::new()),
+            runner_generations: Mutex::new(BTreeMap::new()),
             upload_locks: Mutex::new(BTreeMap::new()),
             hold_session_revokes_for_test: std::sync::atomic::AtomicBool::new(false),
             held_session_revokes_for_test: Mutex::new(Vec::new()),
@@ -3923,7 +4584,7 @@ impl HomeServer {
                                 let _permit = permit;
                                 tokio::select! {
                                     _ = conn_stop.changed() => {}
-                                    _ = serve_pairing_conn(tcp, peer, acceptor, rt) => {}
+                                    _ = serve_pairing_conn(Transport::Tcp(tcp), peer, acceptor, rt) => {}
                                 }
                             });
                         }
@@ -3950,7 +4611,7 @@ impl HomeServer {
                             let mut set = tasks_s.lock().await;
                             while set.try_join_next().is_some() {}
                             set.spawn(async move {
-                                let _ = serve_business_conn(tcp, acceptor, rt, conn_stop).await;
+                                let _ = serve_business_conn(Transport::Tcp(tcp), acceptor, rt, conn_stop).await;
                             });
                         }
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -3976,12 +4637,38 @@ impl HomeServer {
             }
         });
 
+        let effect_runtime = Arc::clone(&runtime);
+        let mut effect_stop = shutdown_tx.subscribe();
+        let executor = cfg.external_effect_executor;
+        let effect_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(tick_interval_ms));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = effect_stop.changed() => break,
+                    _ = interval.tick() => {
+                        let actions = effect_runtime.db.lock().ok()
+                            .and_then(|db| db.authorized_external_effects().ok())
+                            .unwrap_or_default();
+                        for action in actions {
+                            tokio::select! {
+                                _ = effect_stop.changed() => return,
+                                _ = effect_runtime.execute_authorized_external(&action, &executor) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         Ok(Self {
             runtime,
             shutdown_tx,
             pairing_task: Some(pairing_task),
             sync_task: Some(sync_task),
             tick_task: Some(tick_task),
+            relay_task: None,
+            effect_task: Some(effect_task),
             conn_tasks,
         })
     }
@@ -4002,6 +4689,58 @@ impl HomeServer {
         self.runtime.home_cert_fp()
     }
 
+    /// Adds a registered, revocation-synchronized blind relay to this Home.
+    pub fn attach_relay(&mut self, mut relay: RelayHomeClient) -> Result<()> {
+        if self.relay_task.is_some() {
+            return Err(NetError::Invalid("Home already has a relay connection".into()));
+        }
+        let pairing = TlsAcceptor::from(self.runtime.pki.pairing_server_config()?);
+        let active = Arc::clone(&self.runtime);
+        let business = TlsAcceptor::from(
+            self.runtime
+                .pki
+                .business_server_config(Arc::new(move |device| active.is_device_active(device)))?,
+        );
+        let runtime = Arc::clone(&self.runtime);
+        let tasks = Arc::clone(&self.conn_tasks);
+        let mut stop = self.shutdown_tx.subscribe();
+        self.relay_task = Some(tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    _ = stop.changed() => break,
+                    incoming = relay.accept_stream() => incoming,
+                };
+                let Some(incoming) = incoming else { break };
+                let stream = Transport::Relay(Box::new(incoming.stream));
+                let runtime = Arc::clone(&runtime);
+                let mut conn_stop = stop.clone();
+                let acceptor = match incoming.purpose {
+                    TicketPurpose::Pairing => pairing.clone(),
+                    TicketPurpose::DeviceStream => business.clone(),
+                };
+                let mut set = tasks.lock().await;
+                while set.try_join_next().is_some() {}
+                set.spawn(async move {
+                    match incoming.purpose {
+                        TicketPurpose::Pairing => {
+                            // The outer relay cannot attest to the client's IP address.
+                            let peer = SocketAddr::from(([0, 0, 0, 0], 0));
+                            tokio::select! {
+                                _ = conn_stop.changed() => {}
+                                _ = serve_pairing_conn(stream, peer, acceptor, runtime) => {}
+                            }
+                        }
+                        TicketPurpose::DeviceStream => {
+                            let _ = serve_business_conn(stream, acceptor, runtime, conn_stop).await;
+                        }
+                    }
+                });
+            }
+            relay.close();
+        }));
+        Ok(())
+    }
+
     /// Gracefully stops accept loops, sends immediate shutdown to every live WSS/HTTP connection,
     /// and awaits ALL active connection tasks to exit completely before returning.
     pub async fn stop(mut self) {
@@ -4014,6 +4753,12 @@ impl HomeServer {
             let _ = t.await;
         }
         if let Some(t) = self.tick_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.effect_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.relay_task.take() {
             let _ = t.await;
         }
         let mut set = self.conn_tasks.lock().await;
@@ -4041,7 +4786,7 @@ impl Drop for HomeServer {
 }
 
 async fn serve_pairing_conn(
-    tcp: TcpStream,
+    tcp: Transport,
     peer: SocketAddr,
     acceptor: TlsAcceptor,
     rt: Arc<HomeRuntime>,
@@ -4050,6 +4795,10 @@ async fn serve_pairing_conn(
         .await
         .map_err(|_| NetError::Network("pairing TLS timeout".into()))?
         .map_err(|e| NetError::Network(format!("pairing TLS error: {e}")))?;
+
+    if rt.home_mode()? == HomeMode::RestoredReadOnly {
+        return Err(NetError::PermissionDenied("pairing is disabled during restore".into()));
+    }
 
     let allowed = rt.rate_limiter.lock().map(|mut rl| rl.allow(peer.ip())).unwrap_or(false);
     let head = read_request_head(&mut tls).await?;
@@ -4110,6 +4859,19 @@ async fn serve_pairing_conn(
                 write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
             }
         },
+        "/v1/pair/ack" => match serde_json::from_slice::<PairAckRequest>(&body) {
+            Ok(req) => match rt.handle_pair_ack(req) {
+                Ok(()) => write_json_response(&mut tls, 200, "OK", &json!({ "acknowledged": true })).await?,
+                Err(error) => {
+                    write_json_response(&mut tls, 403, "Forbidden", &json!({ "error": error.to_string() }))
+                        .await?
+                }
+            },
+            Err(error) => {
+                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": error.to_string() }))
+                    .await?
+            }
+        },
         // Pairing port exposes ZERO business routes.
         _ => {
             write_json_response(&mut tls, 404, "Not Found", &json!({ "error": "not a pairing endpoint" }))
@@ -4120,7 +4882,7 @@ async fn serve_pairing_conn(
 }
 
 async fn serve_business_conn(
-    tcp: TcpStream,
+    tcp: Transport,
     acceptor: TlsAcceptor,
     rt: Arc<HomeRuntime>,
     mut stop_rx: watch::Receiver<bool>,
@@ -4154,6 +4916,36 @@ async fn serve_business_conn(
         res = read_request_head(&mut tls) => res?,
     };
     let (path, query) = head.path_and_query();
+
+    if rt.home_mode()? == HomeMode::RestoredReadOnly {
+        let local = identity.device == LOCAL_OPERATOR_DEVICE
+            && tls.get_ref().0.peer_addr().is_some_and(|peer| peer.ip().is_loopback());
+        let allowed = path == "/v1/admin/home/confirm-isolation"
+            || local
+                && matches!(
+                    path,
+                    "/v1/sync"
+                        | "/v1/admin/status"
+                        | "/v1/home/declaration"
+                        | "/v1/admin/home/precheck-isolation"
+                        | "/v1/admin/home/confirm-isolation"
+                        | "/v1/admin/home/record-isolation-proof"
+                        | "/v1/admin/home/reconcile-restored-state"
+                        | "/v1/admin/home/activate-restored-home"
+                );
+        if !allowed {
+            write_json_response(
+                &mut tls,
+                403,
+                "Forbidden",
+                &json!({
+                    "error": "Home is awaiting local restore operations", "code": "HOME_READ_ONLY"
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
 
     // P0-8: If the peer carries a Workspace-CA-signed `X-Wovra-Home-Declaration` header on WSS
     // or HTTP requests, verify it cryptographically and feed `Input::ObservedHome` (forged -> 403!).
@@ -4361,6 +5153,36 @@ async fn serve_business_conn(
         return Ok(());
     }
 
+    if head.method == "GET" && path == "/v1/runner/host-binding" {
+        let binding = {
+            let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            if !db
+                .state()
+                .active_device(&identity)
+                .is_some_and(|device| device.roles.contains(&Role::Execute))
+            {
+                return Err(NetError::PermissionDenied("Execute role required for host lookup".into()));
+            }
+            db.device_host(&identity.device)?
+        };
+        if let Some(binding) = binding {
+            write_json_response(&mut tls, 200, "OK", &serde_json::to_value(binding)?).await?;
+        } else {
+            write_json_response(
+                &mut tls,
+                404,
+                "Not Found",
+                &json!({ "error": "runner has no Home host binding" }),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    if let Some(job_path) = path.strip_prefix("/v1/runner/jobs/") {
+        return serve_verification_job_http(&mut tls, &head, job_path, &identity, &rt).await;
+    }
+
     if path.starts_with("/v1/admin/") {
         return serve_admin_http(&mut tls, &head, path, &query, &identity, &rt).await;
     }
@@ -4518,7 +5340,7 @@ fn granted_features(replies: &[(String, Body)], device: &str) -> Option<BTreeSet
 }
 
 async fn serve_wss_sync(
-    stream: PrefixedStream<TlsStream<TcpStream>>,
+    stream: PrefixedStream<TlsStream<Transport>>,
     identity: Identity,
     rt: Arc<HomeRuntime>,
     mut stop_rx: watch::Receiver<bool>,
@@ -4536,6 +5358,9 @@ async fn serve_wss_sync(
     let conn_id = rt.conn_seq.fetch_add(1, Ordering::Relaxed);
     {
         if let Ok(mut conns) = rt.conns.lock() {
+            for previous in conns.iter().filter(|conn| conn.device_id == identity.device) {
+                let _ = previous.ctrl_tx.send(ControlMsg::Shutdown);
+            }
             conns.push(ActiveConn {
                 conn_id,
                 device_id: identity.device.clone(),
@@ -4802,7 +5627,7 @@ impl Drop for RunnerConnCleanup {
 /// Binary frames carry `wovra.v1.Envelope` (Hello/Heartbeat/Claimed/Started/Chunk/Renew/Complete/etc.);
 /// Text frames carry `RunnerControlFrame` (RegisterCapabilities / VerifyLease / VerifyReport).
 async fn serve_wss_runner(
-    stream: PrefixedStream<TlsStream<TcpStream>>,
+    stream: PrefixedStream<TlsStream<Transport>>,
     identity: Identity,
     rt: Arc<HomeRuntime>,
     mut stop_rx: watch::Receiver<bool>,
@@ -4932,15 +5757,66 @@ async fn serve_wss_runner(
                     continue;
                 };
                 let origin = RunnerOrigin { conn_id, negotiated, tx: &tx, ctrl_tx: &ctrl_tx };
-                match decode_runner_control(txt.as_str(), negotiated) {
-                    // Valid, but this Home hands out no such jobs, so none can be answered.
-                    Ok(RunnerControlMessage::V2(_)) => {
-                        let err_body = Body::Error(v1::Error {
-                            code: ErrorCode::Unsupported as i32,
-                            message: "this Home has issued no verification job".into(),
+                #[derive(Deserialize)]
+                struct ExecutionDirectory {
+                    #[serde(rename = "type")]
+                    frame_type: String,
+                    attempt_id: String,
+                    nonce: String,
+                }
+                if negotiated.contains(FEATURE_VERIFICATION_JOB_V2)
+                    && let Ok(dir) = serde_json::from_str::<ExecutionDirectory>(txt.as_str())
+                    && dir.frame_type == "execution_directory"
+                {
+                    if let Err(error) =
+                        rt.record_runner_execution_nonce(&identity, &origin, &dir.attempt_id, &dir.nonce)
+                        && let Ok(frame) = rt.encode_body(Body::Error(v1::Error {
+                            code: ErrorCode::PermissionDenied as i32,
+                            message: error.to_string(),
                             ..Default::default()
-                        });
-                        if let Ok(frame) = rt.encode_body(err_body) {
+                        }))
+                    {
+                        let _ = tx.send(RunnerWsOut::Binary(frame)).await;
+                    }
+                    continue;
+                }
+                let claim =
+                    serde_json::from_str::<serde_json::Value>(txt.as_str()).ok().and_then(|mut value| {
+                        let object = value.as_object_mut()?;
+                        if object.get("type")?.as_str()? != "verification_job_claim" {
+                            return None;
+                        }
+                        object.remove("type");
+                        Some(serde_json::from_value::<VerificationJobClaim>(value))
+                    });
+                if let Some(claim) = claim {
+                    let result = if negotiated.contains(FEATURE_VERIFICATION_JOB_V2) {
+                        claim
+                            .map_err(NetError::from)
+                            .and_then(|claim| rt.handle_verification_job_claim(&identity, &origin, claim))
+                    } else {
+                        Err(NetError::PermissionDenied("verification_job_v2 is required for a claim".into()))
+                    };
+                    if let Err(error) = result
+                        && let Ok(frame) = rt.encode_body(Body::Error(v1::Error {
+                            code: ErrorCode::PermissionDenied as i32,
+                            message: error.to_string(),
+                            ..Default::default()
+                        }))
+                    {
+                        let _ = tx.send(RunnerWsOut::Binary(frame)).await;
+                    }
+                    continue;
+                }
+                match decode_runner_control(txt.as_str(), negotiated) {
+                    Ok(RunnerControlMessage::V2(frame)) => {
+                        if let Err(error) = rt.handle_v2_verification(&identity, &origin, *frame)
+                            && let Ok(frame) = rt.encode_body(Body::Error(v1::Error {
+                                code: ErrorCode::PermissionDenied as i32,
+                                message: error.to_string(),
+                                ..Default::default()
+                            }))
+                        {
                             let _ = tx.send(RunnerWsOut::Binary(frame)).await;
                         }
                     }
@@ -5018,13 +5894,20 @@ async fn serve_wss_runner(
                 if let Body::Hello(ref mut h) = body {
                     h.known_home = None;
                 }
+                let offer_v2 = matches!(&body, Body::Hello(hello) if hello.features.iter().any(|feature| feature == FEATURE_VERIFICATION_JOB_V2))
+                    && rt
+                        .db
+                        .lock()
+                        .map_err(|_| NetError::Storage("home db poisoned".into()))?
+                        .device_host(&identity.device)?
+                        .is_some();
                 let outcome = match body {
                     Body::Heartbeat(hb) => {
                         rt.pass_runner_report_gate().await;
                         let negotiated = handshake.clone().unwrap_or_default();
                         rt.commit_runner_report(&identity, conn_id, &negotiated, RunnerReport::Heartbeat(hb))
                     }
-                    body => rt.process_home_message(&identity, body),
+                    body => rt.process_home_message_with_generation(&identity, body, Some(conn_id)),
                 };
                 let dispatch = match outcome {
                     Ok(d) => d,
@@ -5047,7 +5930,16 @@ async fn serve_wss_runner(
                     }
                     Err(e) => return Err(e),
                 };
-                let HomeDispatch { replies, events, actions, disconnects, narrowed_sessions } = dispatch;
+                let HomeDispatch { mut replies, events, actions, disconnects, narrowed_sessions } = dispatch;
+                if offer_v2 {
+                    for (target, reply) in &mut replies {
+                        if target == &identity.device
+                            && let Body::Welcome(welcome) = reply
+                        {
+                            welcome.features.push(FEATURE_VERIFICATION_JOB_V2.to_owned());
+                        }
+                    }
+                }
                 if let Some(granted) = granted_features(&replies, &identity.device) {
                     rt.runner_welcomed(&identity.device, conn_id, &granted);
                     handshake = Some(granted);
@@ -5079,10 +5971,181 @@ async fn serve_wss_runner(
     Ok(())
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RecordIsolationRequest {
+    pub restore_instance_id: String,
+    pub old_home_id: String,
+    pub old_home_epoch: u64,
+    pub proof: IsolationProof,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReconcileRestoreRequest {
+    pub restore_instance_id: String,
+    #[serde(flatten)]
+    pub reconcile: RestoreReconcile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<RestoreResolution>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ActivateRestoreRequest {
+    pub restore_instance_id: String,
+    pub operator: String,
+}
+
+async fn serve_restore_admin(
+    tls: &mut TlsStream<Transport>,
+    head: &crate::http1::HttpRequestHead,
+    path: &str,
+    rt: &HomeRuntime,
+) -> Result<()> {
+    let body = read_body(tls, head, 256 * 1024).await?;
+    fn apply(rt: &HomeRuntime, path: &str, body: &[u8]) -> Result<serde_json::Value> {
+        match path {
+            "/v1/admin/home/record-isolation-proof" => {
+                let req: RecordIsolationRequest = serde_json::from_slice(body)?;
+                rt.record_isolation_proof(
+                    &req.restore_instance_id,
+                    &req.old_home_id,
+                    req.old_home_epoch,
+                    &req.proof,
+                )?;
+                Ok(json!({ "home_mode": "restored_read_only", "stage": "restored_isolated" }))
+            }
+            "/v1/admin/home/reconcile-restored-state" => {
+                let req: ReconcileRestoreRequest = serde_json::from_slice(body)?;
+                if let Some(resolution) = req.resolution {
+                    let expected =
+                        RestoreReconcile { operator: req.reconcile.operator.clone(), ..Default::default() };
+                    if req.reconcile != expected {
+                        return Err(NetError::Invalid(
+                            "send an individual resolution or a reconcile request".into(),
+                        ));
+                    }
+                    rt.record_restore_resolution(
+                        &req.restore_instance_id,
+                        &req.reconcile.operator,
+                        &resolution,
+                    )?;
+                    return Ok(json!({ "resolution_recorded": true }));
+                }
+                Ok(serde_json::to_value(
+                    rt.reconcile_restored_state(&req.restore_instance_id, &req.reconcile)?,
+                )?)
+            }
+            "/v1/admin/home/activate-restored-home" => {
+                let req: ActivateRestoreRequest = serde_json::from_slice(body)?;
+                let mode = rt.activate_restored_home(&req.restore_instance_id, &req.operator)?;
+                Ok(json!({ "home_mode": home_mode_str(mode) }))
+            }
+            _ => Err(NetError::NotFound("unknown restore route".into())),
+        }
+    }
+    match apply(rt, path, &body) {
+        Ok(reply) => write_json_response(tls, 200, "OK", &reply).await?,
+        Err(e) => {
+            let (status, reason) = match e {
+                NetError::PermissionDenied(_) => (403, "Forbidden"),
+                NetError::VersionConflict { .. } => (409, "Conflict"),
+                NetError::Storage(_) => (500, "Internal Server Error"),
+                _ => (400, "Bad Request"),
+            };
+            write_json_response(tls, status, reason, &json!({ "error": e.to_string() })).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn serve_verification_job_http(
+    tls: &mut TlsStream<Transport>,
+    head: &crate::http1::HttpRequestHead,
+    path: &str,
+    identity: &Identity,
+    runtime: &HomeRuntime,
+) -> Result<()> {
+    let Some((assignment, resource)) = path.split_once('/') else {
+        return write_json_response(tls, 404, "Not Found", &json!({ "error": "unknown job endpoint" })).await;
+    };
+    let job = {
+        let db = runtime.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        db.verification_assignment_identity(assignment)?.filter(|id| id.verifier_device_id == identity.device)
+    };
+    let Some(job) = job else {
+        return write_json_response(
+            tls,
+            403,
+            "Forbidden",
+            &json!({ "error": "no active verification authorization" }),
+        )
+        .await;
+    };
+    if let Some(digest) = resource.strip_prefix("objects/").filter(|_| head.method == "GET") {
+        let bytes = {
+            let mut db = runtime.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            if db.authorize_job_object(&job, &identity.device, digest, runtime.now())?.is_ok() {
+                Some(db.objects.get(digest)?)
+            } else {
+                None
+            }
+        };
+        return match bytes {
+            Some(bytes) => {
+                write_response(tls, 200, "OK", &[("Content-Type", "application/octet-stream")], &bytes).await
+            }
+            None => {
+                write_json_response(
+                    tls,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": "object is outside the active job closure" }),
+                )
+                .await
+            }
+        };
+    }
+    if let Some(kind) = resource.strip_prefix("upload/").filter(|_| head.method == "PUT") {
+        let kind = match kind {
+            "verify_log" => ObjectKind::VerifyLog,
+            "composed_bundle" => ObjectKind::ComposedBundle,
+            "conflict_manifest" => ObjectKind::ConflictManifest,
+            "candidate_bundle" => ObjectKind::CandidateBundle,
+            "integration_diff" => ObjectKind::IntegrationDiff,
+            _ => {
+                return write_json_response(
+                    tls,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "unknown job upload slot" }),
+                )
+                .await;
+            }
+        };
+        let body = read_body(tls, head, MAX_OBJECT_BYTES).await?;
+        let result = {
+            let mut db = runtime.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            db.commit_job_upload(&job, &identity.device, kind, &body, runtime.now())?
+        };
+        return match result {
+            Ok(digest) => write_json_response(tls, 200, "OK", &json!({ "sha256": digest })).await,
+            Err(_) => {
+                write_json_response(
+                    tls,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": "job upload is not authorized" }),
+                )
+                .await
+            }
+        };
+    }
+    write_json_response(tls, 404, "Not Found", &json!({ "error": "unknown job endpoint" })).await
+}
+
 /// Authenticated `Role::Manage` HTTP endpoints on the business mTLS 1.3 port so `wovra` CLI and
 /// remote `wovrad` manage the **already-running** Home without ever opening `home.db` (P0-2).
 async fn serve_admin_http(
-    tls: &mut TlsStream<TcpStream>,
+    tls: &mut TlsStream<Transport>,
     head: &crate::http1::HttpRequestHead,
     path: &str,
     query: &BTreeMap<String, String>,
@@ -5124,10 +6187,21 @@ async fn serve_admin_http(
             }
         },
         ("POST", "/v1/admin/pair/invite") => {
+            #[derive(Deserialize)]
+            struct InviteBody {
+                ttl_secs: Option<u64>,
+                version: Option<u32>,
+            }
             let body = read_body(tls, head, 16 * 1024).await?;
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            let ttl = v.get("ttl_secs").and_then(|x| x.as_u64());
-            match rt.create_invite(ttl) {
+            let invite =
+                serde_json::from_slice::<InviteBody>(&body).map_err(NetError::from).and_then(|request| {
+                    match request.version.unwrap_or(1) {
+                        1 => rt.create_invite(request.ttl_secs),
+                        2 => rt.create_invite_v2(request.ttl_secs, None),
+                        _ => Err(NetError::Invalid("unsupported pairing QR version".into())),
+                    }
+                });
+            match invite {
                 Ok(inv) => write_json_response(tls, 200, "OK", &serde_json::to_value(inv)?).await?,
                 Err(e) => {
                     write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
@@ -5169,6 +6243,34 @@ async fn serve_admin_http(
                 }
             }
         }
+        ("POST", "/v1/admin/runners/bind-host") => {
+            #[derive(Deserialize)]
+            struct BindHost {
+                device_id: String,
+                fingerprint: String,
+                choice: HostChoice,
+            }
+            if identity.device != LOCAL_OPERATOR_DEVICE
+                || !tls.get_ref().0.peer_addr().is_some_and(|peer| peer.ip().is_loopback())
+            {
+                write_json_response(
+                    tls,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": "local operator connection required" }),
+                )
+                .await?;
+                return Ok(());
+            }
+            let body = read_body(tls, head, 16 * 1024).await?;
+            let request: BindHost = serde_json::from_slice(&body)?;
+            match rt.bind_runner_host(&request.device_id, &request.fingerprint, &request.choice) {
+                Ok(binding) => write_json_response(tls, 200, "OK", &serde_json::to_value(binding)?).await?,
+                Err(error) => {
+                    write_json_response(tls, 403, "Forbidden", &json!({ "error": error.to_string() })).await?
+                }
+            }
+        }
         ("POST", "/v1/admin/home/precheck-isolation") => {
             #[derive(Deserialize)]
             struct PrecheckBody {
@@ -5189,54 +6291,37 @@ async fn serve_admin_http(
             }
         }
         ("POST", "/v1/admin/home/confirm-isolation") => {
-            #[derive(Deserialize)]
-            struct IsoBody {
-                old_home_id: String,
-                old_home_epoch: u64,
-                #[serde(default)]
-                proof: Option<IsolationProof>,
-                #[serde(default)]
-                sealed_receipt: Option<SignedSealedReceipt>,
-                #[serde(default)]
-                external_attestation: Option<String>,
+            write_json_response(
+                tls,
+                410,
+                "Gone",
+                &json!({
+                    "error": LEGACY_RESTORE_DISABLED, "code": "UNSUPPORTED"
+                }),
+            )
+            .await?;
+        }
+        (
+            "POST",
+            path @ ("/v1/admin/home/record-isolation-proof"
+            | "/v1/admin/home/reconcile-restored-state"
+            | "/v1/admin/home/activate-restored-home"),
+        ) => {
+            if identity.device != LOCAL_OPERATOR_DEVICE
+                || !tls.get_ref().0.peer_addr().is_some_and(|peer| peer.ip().is_loopback())
+            {
+                write_json_response(
+                    tls,
+                    403,
+                    "Forbidden",
+                    &json!({
+                        "error": "local operator connection required", "code": "PERMISSION_DENIED"
+                    }),
+                )
+                .await?;
+                return Ok(());
             }
-            let body = read_body(tls, head, 32 * 1024).await?;
-            match serde_json::from_slice::<IsoBody>(&body) {
-                Ok(req) => {
-                    let proof = req.proof.or_else(|| {
-                        req.sealed_receipt.map(|receipt| IsolationProof::SealedReceipt { receipt }).or_else(
-                            || {
-                                req.external_attestation.map(|operator_reason| {
-                                    IsolationProof::ExternalAttestation { operator_reason }
-                                })
-                            },
-                        )
-                    });
-                    match rt.confirm_isolation(&req.old_home_id, req.old_home_epoch, proof) {
-                        Ok(mode) => {
-                            write_json_response(
-                                tls,
-                                200,
-                                "OK",
-                                &json!({ "home_mode": home_mode_str(mode), "confirmed": mode == HomeMode::Active }),
-                            )
-                            .await?
-                        }
-                        Err(e) => {
-                            write_json_response(
-                                tls,
-                                409,
-                                "Conflict",
-                                &json!({ "error": e.to_string() }),
-                            )
-                            .await?
-                        }
-                    }
-                }
-                Err(e) => {
-                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
-                }
-            }
+            serve_restore_admin(tls, head, path, rt).await?;
         }
         ("POST", "/v1/admin/tasks/submit") => {
             let body = read_body(tls, head, 128 * 1024).await?;
@@ -5295,7 +6380,7 @@ async fn serve_admin_http(
 
 /// Auth-first resumable upload offset probe (`GET /v1/objects/<sha256>/upload-status?session=<sess>`) (P1-10).
 async fn serve_object_upload_status(
-    tls: &mut TlsStream<TcpStream>,
+    tls: &mut TlsStream<Transport>,
     head: &crate::http1::HttpRequestHead,
     digest: &str,
     query: &BTreeMap<String, String>,
@@ -5419,7 +6504,7 @@ fn verify_file_sha256_and_len(
 ///
 /// Authorization and session ownership are checked BEFORE touching the object store (zero existence oracle).
 async fn serve_object_http(
-    tls: &mut TlsStream<TcpStream>,
+    tls: &mut TlsStream<Transport>,
     head: &crate::http1::HttpRequestHead,
     digest: &str,
     query: &BTreeMap<String, String>,
@@ -6194,11 +7279,50 @@ fn approval_state_str(s: ApprovalState) -> &'static str {
     }
 }
 
-fn build_approval_view(db: &HomeDb, a: &wovra_core::home::Approval) -> Result<CachedApproval> {
+fn wire_job_kind(kind: wovra_store::VerificationJobKind) -> VerificationJobKind {
+    use wovra_store::VerificationJobKind as Stored;
+    match kind {
+        Stored::NodeVerify => VerificationJobKind::NodeVerify,
+        Stored::ComposeBaseline => VerificationJobKind::ComposeBaseline,
+        Stored::BuildCandidate => VerificationJobKind::BuildCandidate,
+        Stored::IntegrateGraph => VerificationJobKind::IntegrateGraph,
+    }
+}
+
+fn wire_job_identity(job: &wovra_store::VerificationJobIdentity) -> VerificationJobIdentity {
+    VerificationJobIdentity {
+        home_id: job.home_id.clone(),
+        home_epoch: job.home_epoch,
+        job_kind: wire_job_kind(job.job_kind),
+        graph_id: job.graph_id.clone(),
+        graph_version: job.graph_version,
+        node_id: job.node_id.clone(),
+        task_id: job.task_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        task_rev: job.task_rev,
+        manifest_digest: job.manifest_digest.clone(),
+        job_gen: job.job_gen,
+        assignment_id: job.assignment_id.clone(),
+        verifier_device_id: job.verifier_device_id.clone(),
+        policy_generation: job.policy_generation,
+        input_digest: job.input_digest.clone(),
+    }
+}
+
+fn restore_refusal(refusal: RestoreRefusal, current_rev: u64) -> NetError {
+    match refusal {
+        RestoreRefusal::InvalidProof(_) => NetError::PermissionDenied(refusal.to_string()),
+        _ => NetError::VersionConflict { current_rev, message: refusal.to_string() },
+    }
+}
+
+fn build_approval_view(
+    db: &HomeDb,
+    a: &wovra_core::home::Approval,
+    session: String,
+) -> Result<CachedApproval> {
     let meta = db.get_approval_meta(&a.id)?;
     let eff = db.state().effects.get(&a.action_id);
-    let session =
-        db.state().tasks.get(&a.task).map(|t| t.session.clone()).unwrap_or_else(|| "main".to_owned());
     let title = meta
         .as_ref()
         .map(|m| m.title.clone())
@@ -6222,8 +7346,15 @@ fn build_approval_view(db: &HomeDb, a: &wovra_core::home::Approval) -> Result<Ca
         policy_generation: a.policy_generation,
         expires_at_ms: a.expires_at_wall_ms,
         status: approval_state_str(a.state).to_owned(),
+        metadata_v2: None,
         decided_by: a.decided_by.clone(),
     })
+}
+
+fn effect_approval_session_known(db: &HomeDb, approval: &CachedApproval) -> Result<bool> {
+    Ok(!approval.session.is_empty()
+        && (approval.task_id.is_empty()
+            || db.task_session(&approval.task_id)?.as_deref() == Some(&approval.session)))
 }
 
 fn error_from_proto(e: &v1::Error) -> NetError {
@@ -6241,5 +7372,145 @@ fn error_from_proto(e: &v1::Error) -> NetError {
         ErrorCode::PermissionDenied => NetError::PermissionDenied(e.message.clone()),
         ErrorCode::NotFound => NetError::NotFound(e.message.clone()),
         _ => NetError::Invalid(format!("{}: {}", e.code, e.message)),
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+    use crate::{HttpEffectMethod, HttpEffectPayload};
+    use wovra_core::home::{
+        CanonicalEffectRequest, EffectKind, EffectSubject, EffectV2, RemoteOutcome, binding_digest,
+    };
+
+    #[tokio::test]
+    async fn external_send_commits_once_and_ambiguous_404_freezes_the_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = HomeServer::start(HomeServerConfig::local(dir.path(), "ws-effect")).await.unwrap();
+        server.effect_task.take().unwrap().abort();
+        let runtime = server.runtime();
+        let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/hook", remote.local_addr().unwrap());
+        let body = b"fixture event";
+        let request = CanonicalEffectRequest {
+            kind: EffectKind::ExternalRemote,
+            target: target.clone(),
+            expected_old: "fixture-etag".into(),
+            canonical_payload: serde_json::to_vec(&HttpEffectPayload {
+                method: HttpEffectMethod::Post,
+                body: body.to_vec(),
+            })
+            .unwrap(),
+            origin_call_id: "fixture-call".into(),
+            durable_call_seq: 1,
+        };
+        let task_id = "fixture-task";
+        let action_id = "fixture-effect";
+        let reserved = {
+            let mut db = runtime.db.lock().unwrap();
+            let now = runtime.now();
+            let local = Identity { workspace: "ws-effect".into(), device: LOCAL_OPERATOR_DEVICE.into() };
+            let apply = |db: &mut HomeDb, body| {
+                db.handle(&Input::Message { from: local.clone(), body }, now).unwrap()
+            };
+            let frame = freeze_command(
+                "fixture-submit",
+                Kind::Submit(v1::Submit {
+                    task: task_id.into(),
+                    session: "main".into(),
+                    text: "Call test fixture".into(),
+                    budget_units: 3,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            apply(&mut db, Body::Command(frame));
+            db.set_clearance(task_id, Ok(BTreeSet::new()));
+            let lease = apply(&mut db, Body::Heartbeat(v1::Heartbeat { capabilities: vec![], slots: 1 }))
+                .send
+                .into_iter()
+                .find_map(|(_, reply)| match reply {
+                    Body::Lease(lease) => lease.r#ref,
+                    _ => None,
+                })
+                .expect("fixture task should have an active lease");
+            apply(&mut db, Body::Claimed(v1::Claimed { r#ref: Some(lease.clone()), echo: 1 }));
+            apply(&mut db, Body::Started(v1::Started { r#ref: Some(lease), echo: 1 }));
+            assert_eq!(db.state().tasks[task_id].state, TaskState::Running);
+
+            let subject = EffectSubject::Task(task_id.into());
+            let effect = EffectV2 {
+                action_id: action_id.into(),
+                intent_key: request.intent_key(&subject),
+                canonical_request: Some(request.clone()),
+                kind: EffectKind::ExternalRemote,
+                subject,
+                session: "main".into(),
+                target,
+                expected_old: request.expected_old.clone(),
+                params_digest: request.canonical_params_digest(),
+                trust: v1::VerificationTrust::IndependentVerified,
+                publish: None,
+                state: v1::EffectState::Authorized,
+                approval: Some("ap/1.1".into()),
+                bound_policy_generation: db.state().ws().policy_generation,
+                bound_expires_at_ms: now.wall_ms + 30_000,
+                send_gen: 0,
+                receipt: String::new(),
+            };
+            let (object, _) = db
+                .put_object_with_kind(
+                    &serde_json::to_vec(&request).unwrap(),
+                    "main",
+                    ObjectKind::EffectRequest,
+                )
+                .unwrap();
+            db.connection().execute(
+                "INSERT INTO effect_v2 (effect_id, intent_key, session, task_id, kind, state, params_digest, request_object, rev)
+                 VALUES (?1, ?2, 'main', ?3, 1, 2, ?4, ?5, 1)",
+                rusqlite::params![action_id, effect.intent_key, task_id, &effect.params_digest[..], object],
+            ).unwrap();
+            db.connection().execute(
+                "INSERT INTO approval_v2 (approval_id, effect_id, binding_digest, policy_generation, expires_at_ms, state, decided_by, body)
+                 VALUES ('ap/1.1', ?1, ?2, ?3, ?4, 2, ?5, ?6)",
+                rusqlite::params![
+                    action_id, &binding_digest(&effect)[..], effect.bound_policy_generation as i64, effect.bound_expires_at_ms as i64,
+                    LOCAL_OPERATOR_DEVICE, json!({ "verification_trust": 1 }).to_string()
+                ],
+            ).unwrap();
+            db.state().ws().budget_reserved
+        };
+
+        let responder = tokio::spawn(async move {
+            let (mut stream, _) = remote.accept().await.unwrap();
+            let head = read_request_head(&mut stream).await.unwrap();
+            assert_eq!(head.method, "POST");
+            assert_eq!(head.path_and_query().0, "/hook");
+            assert_eq!(head.header("if-match"), Some("fixture-etag"));
+            assert_eq!(head.header("x-wovra-send-generation"), Some("1"));
+            assert_eq!(read_body(&mut stream, &head, 64).await.unwrap(), body);
+            write_response(&mut stream, 404, "Not Found", &[], b"index not caught up").await.unwrap();
+        });
+        let executor = ExternalEffectExecutor::default();
+        let (first, second) = tokio::join!(
+            runtime.execute_authorized_external(action_id, &executor),
+            runtime.execute_authorized_external(action_id, &executor),
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(RemoteOutcome::NoResponse), Err(NetError::VersionConflict { .. }))
+                | (Err(NetError::VersionConflict { .. }), Ok(RemoteOutcome::NoResponse))
+        ));
+        responder.await.unwrap();
+        assert!(runtime.execute_authorized_external(action_id, &executor).await.is_err());
+        let approval = runtime.get_approval_view("ap/1.1").unwrap().unwrap();
+        assert_eq!(approval.status, "consumed");
+        assert_eq!(approval.metadata_v2.unwrap().send_gen, Some(1));
+        {
+            let db = runtime.db.lock().unwrap();
+            assert_eq!(db.state().ws().budget_reserved, reserved);
+            assert_eq!(db.state().unified.effects[action_id].state, v1::EffectState::Unknown);
+        }
+        server.stop().await;
     }
 }

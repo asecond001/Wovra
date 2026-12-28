@@ -49,7 +49,8 @@ impl Env {
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.dir.join("home"))
             .env("WOVRA_WORKSPACE_DIR", &self.repo)
-            .env("WOVRA_CODEX_BIN", self.dir.join("codex"));
+            .env("WOVRA_CODEX_BIN", self.dir.join("codex"))
+            .env("WOVRA_TEST_FAKE_CODEX_EGRESS", "1");
         c
     }
 

@@ -20,8 +20,8 @@ pub use self_verify::{
 use crate::{
     Result, RunnerError,
     handoff::{
-        ArtifactManifest, download_artifact_bytes, upload_artifact_with_resume_retry_with_freeze,
-        wait_or_cancel,
+        ArtifactManifest, HandoffKind, download_artifact_bytes, git_safe,
+        upload_artifact_with_resume_retry_with_freeze, wait_or_cancel,
     },
     isolation::{ClockJumpMonitor, ClockSample, FreezeGate, PlatformIsolation},
 };
@@ -46,13 +46,16 @@ use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientReq
 use wovra_core::runner::{Finish, Probe, RunnerInput, RunnerOut, Stage};
 use wovra_net::{
     M3TaskPayload, NetError, PairedIdentity, RUNNER_PROTO_SCHEMA_VERSION_V2, RunnerCapabilities,
-    RunnerControlFrame, VerificationJobIdentity, VerificationJobKind, VerificationTrustLevel,
-    WritePolicySpec,
+    RunnerControlFrame, RunnerControlFrameV2, RunnerControlMessage, VerificationJobIdentity,
+    VerificationJobKind, VerificationJobRelease, VerificationJobReleaseReason, VerificationJobRenew,
+    VerificationJobReport, VerificationReportProof, VerificationTrustLevel, WritePolicySpec,
+    decode_runner_control,
     pki::{mtls_client_config, server_name_for_addr},
     validate_edit_paths,
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, PROTOCOL_VERSION, RUNNER_ENABLED_FEATURES, check_negotiated, decode, encode, envelope,
+    DEFAULT_MAX_FRAME, FEATURE_VERIFICATION_JOB_V2, PROTOCOL_VERSION, RUNNER_ENABLED_FEATURES,
+    check_negotiated, decode, encode, envelope,
     v1::{self, envelope::Body},
 };
 use wovra_store::{Durability, RunnerDb};
@@ -93,6 +96,7 @@ pub trait TaskExecutor: Send + Sync + 'static {
 /// Context passed to an independent verifier Runner on `RunnerControlFrame::VerifyLease`.
 #[derive(Debug, Clone)]
 pub struct TaskVerificationContext {
+    pub uses_job_objects: bool,
     pub task_id: String,
     pub attempt_id: String,
     pub rev: u64,
@@ -282,6 +286,8 @@ enum RunnerInternalEvent {
 /// A `verify_report` carrying explicit `VerificationTrustLevel` on EVERY report (Round-2 P0 #1).
 #[derive(Debug, Clone, serde::Serialize)]
 struct PendingVerifyReport {
+    #[serde(skip)]
+    native: Option<NativeVerification>,
     #[serde(flatten)]
     frame: RunnerControlFrame,
     verification_trust: VerificationTrustLevel,
@@ -291,6 +297,118 @@ struct PendingVerifyReport {
     upstream_execution_nonces: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grant_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct NativeVerification {
+    job: VerificationJobIdentity,
+    tree_sha: Option<String>,
+    baseline_commit: Option<String>,
+    template_digest: Option<String>,
+    toolchain_digest: Option<String>,
+}
+
+fn job_v2_features() -> Vec<String> {
+    vec![FEATURE_VERIFICATION_JOB_V2.to_owned()]
+}
+
+impl PendingVerifyReport {
+    fn to_wire(&self) -> Result<String> {
+        let Some(native) = &self.native else {
+            return Ok(serde_json::to_string(self)?);
+        };
+        let RunnerControlFrame::VerifyReport {
+            passed,
+            exit_code,
+            log_object,
+            result_commit_or_patch,
+            summary,
+            ..
+        } = &self.frame
+        else {
+            return Err(RunnerError::Invalid("not a verification result".into()));
+        };
+        let log = log_object
+            .as_ref()
+            .ok_or_else(|| RunnerError::Invalid("v2 verification needs a job log".into()))?;
+        let nonce = self
+            .verifier_workdir_nonce
+            .as_ref()
+            .ok_or_else(|| RunnerError::Invalid("v2 verification is missing its workdir nonce".into()))?;
+        let mut result = serde_json::json!({
+            "passed": passed,
+            "exit_code": exit_code,
+            "log_object_sha256": log,
+            "summary": summary,
+        });
+        if *passed {
+            result["result_commit"] = serde_json::json!(result_commit_or_patch);
+            result["baseline_commit"] = serde_json::json!(native.baseline_commit);
+            result["template_digest"] = serde_json::json!(native.template_digest);
+            if let Some(tree) = &native.tree_sha {
+                result["tree_sha"] = serde_json::json!(tree);
+            }
+        }
+        let result_digest = wovra_protocol::hex(&wovra_store::job_result_digest(&result)?);
+        Ok(serde_json::to_string(&RunnerControlFrameV2::VerificationJobReport(Box::new(
+            VerificationJobReport {
+                schema_version: RUNNER_PROTO_SCHEMA_VERSION_V2,
+                required_capabilities: job_v2_features(),
+                job: native.job.clone(),
+                passed: *passed,
+                exit_code: *exit_code,
+                result_digest,
+                log_object: log.clone(),
+                result_kind: None,
+                result_object: None,
+                trust: self.verification_trust,
+                summary: summary.clone(),
+                proof: Some(VerificationReportProof {
+                    result,
+                    verifier_workdir_nonce: nonce.clone(),
+                    trusted_toolchain_digest: native.toolchain_digest.clone(),
+                    stopped: true,
+                }),
+            },
+        )))?)
+    }
+}
+
+fn verification_control_text(
+    frame: &RunnerControlFrame,
+    native_jobs: &BTreeMap<String, VerificationJobIdentity>,
+) -> serde_json::Result<String> {
+    let native = match frame {
+        RunnerControlFrame::VerifyRenew { assignment_id, .. } => native_jobs.get(assignment_id).map(|job| {
+            RunnerControlFrameV2::VerificationJobRenew(VerificationJobRenew {
+                schema_version: RUNNER_PROTO_SCHEMA_VERSION_V2,
+                required_capabilities: job_v2_features(),
+                job: job.clone(),
+            })
+        }),
+        RunnerControlFrame::VerifyRelease { assignment_id, reason, .. } => {
+            native_jobs.get(assignment_id).map(|job| {
+                RunnerControlFrameV2::VerificationJobRelease(VerificationJobRelease {
+                    schema_version: RUNNER_PROTO_SCHEMA_VERSION_V2,
+                    required_capabilities: job_v2_features(),
+                    job: job.clone(),
+                    reason: if reason.starts_with("never_started:") {
+                        VerificationJobReleaseReason::NeverStarted
+                    } else if reason.contains("indeterminate") {
+                        VerificationJobReleaseReason::Indeterminate
+                    } else {
+                        VerificationJobReleaseReason::Stopped
+                    },
+                    detail: reason.clone(),
+                })
+            })
+        }
+        _ => None,
+    };
+    match native {
+        Some(frame) => serde_json::to_string(&frame),
+        None => serde_json::to_string(frame),
+    }
 }
 
 /// Wire envelope for pre-execution `verification_job_claim` sent from Runner -> Home.
@@ -334,10 +452,15 @@ struct V2VerificationJobLeaseWire {
     expected_verify_cmd: Option<String>,
     #[serde(default)]
     expected_history_access: Option<bool>,
+    #[serde(default)]
+    result_tree_sha: Option<String>,
+    #[serde(default)]
+    template_digest: Option<String>,
 }
 
 /// Lease awaiting Home's [`VerificationJobClaimAck`] matching `claim` before workdir claim & launch.
 struct PendingClaimedLease {
+    native: Option<NativeVerification>,
     task_id: String,
     attempt_id: String,
     rev: u64,
@@ -674,7 +797,8 @@ impl RunnerAgent {
         }
         let db = Arc::new(Mutex::new(db));
 
-        let (ws_stream, welcome_home, negotiated) = connect_runner_ws(&cfg.identity).await?;
+        let (ws_stream, welcome_home, negotiated) =
+            connect_runner_ws(&cfg.identity, cfg.host_id.is_some()).await?;
         let started_mono = Instant::now();
         {
             let mut guard = db.lock().map_err(|_| RunnerError::Invalid("runner db poisoned".into()))?;
@@ -760,6 +884,7 @@ type RunnerWsStream = tokio_tungstenite::WebSocketStream<tokio_rustls::client::T
 /// Connects and shakes hands. Also returns the features settled on for this connection.
 async fn connect_runner_ws(
     identity: &PairedIdentity,
+    bound_host: bool,
 ) -> Result<(RunnerWsStream, v1::HomeIdentity, BTreeSet<String>)> {
     let tls_cfg =
         mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
@@ -798,9 +923,13 @@ async fn connect_runner_ws(
             .map_err(|e| RunnerError::Invalid(format!("runner WS upgrade failed: {e}")))?;
 
     // Send Hello and await Welcome.
+    let mut features: Vec<_> = RUNNER_ENABLED_FEATURES.iter().map(|s| (*s).to_owned()).collect();
+    if bound_host {
+        features.push(FEATURE_VERIFICATION_JOB_V2.to_owned());
+    }
     let hello = Body::Hello(v1::Hello {
         versions: vec![PROTOCOL_VERSION],
-        features: RUNNER_ENABLED_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+        features,
         max_frame_bytes: DEFAULT_MAX_FRAME as u32,
         known_home: None,
         cursors: BTreeMap::new(),
@@ -924,6 +1053,8 @@ async fn run_runner_loop(
     let mut pending_indeterminate_reports: BTreeMap<String, Body> = BTreeMap::new();
     let mut chunk_seq_by_attempt: BTreeMap<String, u64> = BTreeMap::new();
     // P1-4: Key pending reports AND active verification cancel channels by `(task_id, attempt_id, assignment_id)`!
+    let mut native_jobs = BTreeMap::<String, VerificationJobIdentity>::new();
+    let mut cancelled_native_jobs = BTreeSet::<(String, u64)>::new();
     let mut pending_verify_reports: BTreeMap<(String, String, String), PendingVerifyReport> = BTreeMap::new();
     let mut verify_cancel_map: BTreeMap<(String, String, String), watch::Sender<bool>> = BTreeMap::new();
     // P0 #2: Leases awaiting Home's `VerificationJobClaimAck` before workdir claim & launch.
@@ -1028,7 +1159,7 @@ async fn run_runner_loop(
                     && !hold_reconnect.load(Ordering::SeqCst)
                     && Instant::now() >= next_reconnect_at
                 {
-                    match connect_runner_ws(&cfg.identity).await {
+                    match connect_runner_ws(&cfg.identity, cfg.host_id.is_some()).await {
                         Ok((_, home, _)) if clock.is_frozen() && !is_trusted_home(&db, &home) => {
                             reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(2_000);
                             next_reconnect_at = Instant::now() + Duration::from_millis(reconnect_backoff_ms);
@@ -1054,7 +1185,7 @@ async fn run_runner_loop(
                             }
                             // Re-flush all unacked VerifyReports upon reconnect (P1-10).
                             for frame in pending_verify_reports.values() {
-                                if let Ok(txt) = serde_json::to_string(frame) {
+                                if let Ok(txt) = frame.to_wire() {
                                     let _ = new_ws.send(WsMessage::Text(txt.into())).await;
                                 }
                             }
@@ -1124,7 +1255,7 @@ async fn run_runner_loop(
                 if let Some(ws) = ws_opt.as_mut() {
                     let mut dropped = false;
                     for frame in pending_verify_reports.values() {
-                        if let Ok(txt) = serde_json::to_string(frame)
+                        if let Ok(txt) = frame.to_wire()
                             && ws.send(WsMessage::Text(txt.into())).await.is_err()
                         {
                             dropped = true;
@@ -1359,7 +1490,7 @@ async fn run_runner_loop(
                         let report = *report;
                         pending_verify_reports.insert(key, report.clone());
                         if let Some(ws) = ws_opt.as_mut()
-                            && let Ok(txt) = serde_json::to_string(&report)
+                            && let Ok(txt) = report.to_wire()
                             && ws.send(WsMessage::Text(txt.into())).await.is_err()
                         {
                             on_ws_disconnected(
@@ -1377,9 +1508,9 @@ async fn run_runner_loop(
                         assignment_id,
                         frame,
                     } => {
-                        verify_cancel_map.remove(&(task_id, attempt_id, assignment_id));
+                        verify_cancel_map.remove(&(task_id, attempt_id, assignment_id.clone()));
                         if let Some(ws) = ws_opt.as_mut()
-                            && let Ok(txt) = serde_json::to_string(&*frame)
+                            && let Ok(txt) = verification_control_text(&frame, &native_jobs)
                             && ws.send(WsMessage::Text(txt.into())).await.is_err()
                         {
                             on_ws_disconnected(
@@ -1390,6 +1521,7 @@ async fn run_runner_loop(
                                 &mut verify_cancel_map,
                             );
                         }
+                        native_jobs.remove(&assignment_id);
                     }
                     RunnerInternalEvent::VerificationCancelled {
                         task_id,
@@ -1402,7 +1534,7 @@ async fn run_runner_loop(
                     }
                     RunnerInternalEvent::VerificationRenew { frame } => {
                         if let Some(ws) = ws_opt.as_mut()
-                            && let Ok(txt) = serde_json::to_string(&*frame)
+                            && let Ok(txt) = verification_control_text(&frame, &native_jobs)
                             && ws.send(WsMessage::Text(txt.into())).await.is_err()
                         {
                             on_ws_disconnected(
@@ -1471,6 +1603,38 @@ async fn run_runner_loop(
                         }
                     }
                     WsMessage::Text(txt) => {
+                        if let Ok(RunnerControlMessage::V2(frame)) = decode_runner_control(txt.as_str(), &negotiated) {
+                            match *frame {
+                                RunnerControlFrameV2::VerificationJobCancel(cancel) => {
+                                    if cancelled_native_jobs.len() >= 2048 {
+                                        cancelled_native_jobs.pop_first();
+                                    }
+                                    cancelled_native_jobs.insert((cancel.assignment_id.clone(), cancel.job_gen));
+                                    pending_claim_acks.remove(&cancel.assignment_id);
+                                    if let Some(job) = native_jobs.get(&cancel.assignment_id).filter(|job| job.job_gen == cancel.job_gen) {
+                                        let key = (job.task_id.clone().unwrap_or_default(), job.attempt_id.clone().unwrap_or_default(), cancel.assignment_id);
+                                        if let Some(stop) = verify_cancel_map.remove(&key) {
+                                            let _ = stop.send(true);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                RunnerControlFrameV2::VerificationJobReportAck(ack) => {
+                                    if let Some(job) = native_jobs.get(&ack.assignment_id).filter(|job| job.job_gen == ack.job_gen) {
+                                        let key = (job.task_id.clone().unwrap_or_default(), job.attempt_id.clone().unwrap_or_default(), ack.assignment_id.clone());
+                                        let matches = pending_verify_reports.get(&key).and_then(|report| report.to_wire().ok())
+                                            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                                            .is_some_and(|wire| wire["result_digest"] == ack.result_digest);
+                                        if matches {
+                                            pending_verify_reports.remove(&key);
+                                            native_jobs.remove(&ack.assignment_id);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         // Round-2 P0 #2: Handle Home's `verification_job_claim_ack` ONLY when a
                         // real matched pending claim exists in `pending_claim_acks`! Unsolicited
                         // ACKs without a matched pending claim are rejected/ignored.
@@ -1528,6 +1692,7 @@ async fn run_runner_loop(
                                             Some(ack.verifier_workdir_nonce),
                                             ack.upstream_execution_nonces,
                                             ack.grant_id,
+                                            pending.native,
                                         );
                                     }
                                     Err(why) => {
@@ -1562,6 +1727,13 @@ async fn run_runner_loop(
                                 }
                                 continue;
                             }
+                            let native = negotiated.contains(FEATURE_VERIFICATION_JOB_V2);
+                            if native && cancelled_native_jobs.contains(&(v2_lease.job.assignment_id.clone(), v2_lease.job.job_gen)) {
+                                continue;
+                            }
+                            if native {
+                                native_jobs.insert(v2_lease.job.assignment_id.clone(), v2_lease.job.clone());
+                            }
                             let task_id = v2_lease.job.task_id.clone().unwrap_or_default();
                             let attempt_id = v2_lease.job.attempt_id.clone().unwrap_or_default();
                             let rev = v2_lease.job.task_rev.unwrap_or(0);
@@ -1575,7 +1747,9 @@ async fn run_runner_loop(
                                 || v2_lease
                                     .required_capabilities
                                     .iter()
-                                    .any(|c| !RUNNER_ENABLED_FEATURES.contains(&c.as_str()))
+                                    .any(|c| !RUNNER_ENABLED_FEATURES.contains(&c.as_str())
+                                        && !(c == FEATURE_VERIFICATION_JOB_V2 && native))
+                                || v2_lease.job.job_kind != VerificationJobKind::NodeVerify
                             {
                                 let frame = RunnerControlFrame::VerifyRelease {
                                     task_id: task_id.clone(),
@@ -1663,6 +1837,13 @@ async fn run_runner_loop(
                                         pending_claim_acks.insert(
                                             assignment_id.clone(),
                                             PendingClaimedLease {
+                                                native: native.then(|| NativeVerification {
+                                                    job: v2_lease.job.clone(),
+                                                    tree_sha: v2_lease.result_tree_sha,
+                                                    baseline_commit: expected_baseline_commit.clone(),
+                                                    template_digest: v2_lease.template_digest,
+                                                    toolchain_digest: claim.trusted_toolchain_digest.clone(),
+                                                }),
                                                 task_id,
                                                 attempt_id,
                                                 rev,
@@ -1822,6 +2003,7 @@ async fn run_runner_loop(
                                         None,
                                         Vec::new(),
                                         None,
+                                        None,
                                     );
                                     continue;
                                 }
@@ -1903,6 +2085,7 @@ async fn run_runner_loop(
                                                 pending_claim_acks.insert(
                                                     assignment_id.clone(),
                                                     PendingClaimedLease {
+                                                        native: None,
                                                         task_id,
                                                         attempt_id,
                                                         rev,
@@ -1972,6 +2155,7 @@ async fn run_runner_loop(
                                     verdict.verifier_workdir_nonce,
                                     verdict.upstream_execution_nonces,
                                     grant_id,
+                                    None,
                                 );
                             }
                             _ => {}
@@ -2150,6 +2334,7 @@ fn launch_verified_lease(
     verifier_workdir_nonce: Option<String>,
     upstream_execution_nonces: Vec<String>,
     grant_id: Option<String>,
+    native: Option<NativeVerification>,
 ) {
     let fresh_dir = match verifier_workdir_nonce
         .as_deref()
@@ -2177,8 +2362,10 @@ fn launch_verified_lease(
     let report_nonce = verifier_workdir_nonce.clone();
     let report_upstream_nonces = upstream_execution_nonces.clone();
     let report_grant_id = grant_id;
+    let uses_job_objects = native.is_some();
     let to_report = move |frame| {
         Box::new(PendingVerifyReport {
+            native,
             frame,
             verification_trust,
             verifier_workdir_nonce: report_nonce,
@@ -2214,6 +2401,7 @@ fn launch_verified_lease(
     let renew_period = cfg.heartbeat_interval.max(Duration::from_millis(100)).min(Duration::from_secs(10));
     let vcancel_check = vcancel_rx.clone();
     let vctx = TaskVerificationContext {
+        uses_job_objects,
         task_id: task_id.clone(),
         attempt_id: attempt_id.clone(),
         rev,
@@ -2234,6 +2422,8 @@ fn launch_verified_lease(
         isolation: cfg.isolation.clone(),
         cancel_rx: vcancel_rx,
     };
+    let native_git_workdir = (uses_job_objects && vctx.manifest.handoff_kind == HandoffKind::GitBundle)
+        .then(|| vctx.work_dir.clone());
     tokio::spawn(async move {
         // P1-3 & P1-5: Periodically renew the verification assignment bound strictly to
         // `(task_id, attempt_id, rev, assignment_id)` while verification executes;
@@ -2285,6 +2475,19 @@ fn launch_verified_lease(
         };
         let _ = renew_stop_tx.send(true);
         let _ = renew_task.await;
+        let verified_tree = match (native_git_workdir, &verify_result) {
+            (Some(dir), Ok(output)) if output.passed => {
+                let name = format!("{}^{{tree}}", output.result_commit_or_patch);
+                tokio::task::spawn_blocking(move || {
+                    let output = git_safe(&dir).args(["rev-parse", &name]).output().ok()?;
+                    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            _ => None,
+        };
         drop(fresh_dir);
         // Round-2 P0 #4: Check `verify_result` even when cancelled! Unproven descendant exit or
         // stream cutoff MUST emit `VerifyRelease { reason: "indeterminate: ..." }` — NEVER hide
@@ -2346,11 +2549,17 @@ fn launch_verified_lease(
                     log_object: out.log_object,
                     summary: out.summary,
                 };
+                let mut report = to_report(frame);
+                if let Some(native) = &mut report.native
+                    && verified_tree.is_some()
+                {
+                    native.tree_sha = verified_tree;
+                }
                 let _ = ev_tx_v.send(RunnerInternalEvent::VerificationFinished {
                     task_id,
                     attempt_id,
                     assignment_id,
-                    report: to_report(frame),
+                    report,
                 });
             }
             Err(RunnerError::Indeterminate(_)) => unreachable!("handled above"),
@@ -2606,6 +2815,29 @@ async fn handle_runner_out(
             }
         }
 
+        let execution_directory = if negotiated.contains(FEATURE_VERIFICATION_JOB_V2)
+            && let Ok(bytes) = wovra_net::pki::random_bytes(24)
+        {
+            let nonce = wovra_protocol::hex(&bytes);
+            let directory = FreshWorkdir::claim_nonce(&cfg.work_dir, &nonce).ok();
+            if directory.is_some()
+                && let Some(ws) = ws_opt.as_mut()
+            {
+                let frame = serde_json::json!({
+                    "type": "execution_directory",
+                    "attempt_id": att,
+                    "nonce": nonce,
+                });
+                if ws.send(WsMessage::Text(frame.to_string().into())).await.is_err() {
+                    *ws_opt = None;
+                    connected.store(false, Ordering::SeqCst);
+                }
+            }
+            directory
+        } else {
+            None
+        };
+
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let initial_deadline = initial_stop_at.map(|ms| started_mono + Duration::from_millis(ms));
         let (deadline_tx, stop_deadline_rx) = watch::channel(initial_deadline);
@@ -2738,6 +2970,8 @@ async fn handle_runner_out(
         let runner_caps = honest_caps(cfg);
         let negotiated = negotiated.clone();
         tokio::spawn(async move {
+            let work_dir =
+                execution_directory.as_ref().map_or(work_dir, |directory| directory.path().to_path_buf());
             let thawed = async |what: &str| {
                 wait_or_cancel(isolation.freeze.wait_released(), &cancel_rx, &stop_deadline_rx, what).await
             };
@@ -2971,6 +3205,7 @@ mod tests {
             assignment_id: "va-1".into(),
         };
         let mut report = PendingVerifyReport {
+            native: None,
             frame: plain.clone(),
             verification_trust: VerificationTrustLevel::IndependentVerified,
             verifier_workdir_nonce: None,

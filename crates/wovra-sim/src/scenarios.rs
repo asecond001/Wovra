@@ -20,7 +20,10 @@ use wovra_protocol::{
     DEFAULT_MAX_FRAME, Feed, decode, encode, envelope, freeze_command, hex, sha256,
     v1::{self, EffectState, ErrorCode, ProcessEvidence, TaskState, Verdict, command::Kind, envelope::Body},
 };
-use wovra_store::{Durability, Fault, HomeDb, ReplicaDb, RunnerDb, StoreError};
+use wovra_store::{
+    Durability, Fault, HomeDb, IsolationProofRecord, ReplicaDb, Resolution, RestoreReconcile,
+    RestoreResolution as DurableResolution, RunnerDb, StoreError,
+};
 
 type R<T = ()> = Result<T, String>;
 pub type Drill = fn(u64) -> R<Lab>;
@@ -36,6 +39,72 @@ pub const DRILLS: [(&str, Drill); 6] = [
 
 fn s<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+fn record_durable_restore_step(db: &mut HomeDb, input: &Input, now: Now) -> R {
+    let operator = "drill operator";
+    match input {
+        Input::RecordIsolationProof(proof) => {
+            let instance = db.restore_instance_id().map_err(s)?.ok_or("missing restore instance")?;
+            let record = IsolationProofRecord {
+                old_home_id: proof.old_home_id.clone(),
+                old_home_epoch: proof.old_home_epoch,
+                proof_kind: "external_attestation".into(),
+                proof_json: serde_json::json!({
+                    "restore_instance_id": instance,
+                    "operator_reason": proof.evidence,
+                })
+                .to_string(),
+                confirmed_at_ms: now.wall_ms,
+            };
+            db.record_isolation_proof_tx(&instance, &record, false, now).map_err(s)?.map_err(s)?;
+        }
+        Input::ReconcileRestoredState { revoked, .. } => {
+            let instance = db.restore_instance_id().map_err(s)?.ok_or("missing restore instance")?;
+            db.reconcile_restored_state_tx(
+                &instance,
+                &RestoreReconcile {
+                    operator: operator.into(),
+                    revoked_devices: revoked.iter().cloned().collect(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .map_err(s)?
+            .map_err(s)?;
+        }
+        Input::ResolveRestoredEffect(resolved) | Input::ResolveRestoredIntent(resolved) => {
+            let instance = db.restore_instance_id().map_err(s)?.ok_or("missing restore instance")?;
+            let (resolution, evidence) = match &resolved.resolution {
+                RestoreResolution::Happened { evidence } => (Resolution::Happened, evidence.clone()),
+                RestoreResolution::Absent { evidence } => (Resolution::Absent, evidence.clone()),
+                _ => return Err("expected effect or intent reconciliation in this drill".into()),
+            };
+            let item = db
+                .unresolved_restore_items()
+                .map_err(s)?
+                .into_iter()
+                .find(|item| item.item_id == resolved.id && item.generation_key == resolved.generation_key)
+                .ok_or("missing durable restore item")?;
+            db.record_restore_resolution_tx(
+                &instance,
+                operator,
+                &DurableResolution {
+                    item_kind: item.item_kind,
+                    item_id: item.item_id,
+                    generation_key: item.generation_key,
+                    resolution,
+                    evidence,
+                    charged_units: None,
+                },
+                now,
+            )
+            .map_err(s)?
+            .map_err(s)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// A Home under test plus everything needed to record what happened.
@@ -118,9 +187,22 @@ impl Lab {
                 Crash::AfterCommit => Fault::AfterCommit,
             });
         }
-        match db.handle(&real, now) {
+        let decision = if matches!(real, Input::ActivateRestoredHome { .. }) {
+            let decision = db.state().decide(&real, now);
+            if decision.refused.is_none() {
+                let instance = db.restore_instance_id().map_err(s)?.ok_or("missing restore instance")?;
+                db.activate_restored_home_tx(&instance, "drill operator", now).map_err(s)?.map_err(s)?;
+            }
+            Ok(decision)
+        } else {
+            db.handle(&real, now)
+        };
+        match decision {
             Ok(d) => {
                 check!(crash.is_none(), "the injected crash did not fire");
+                if d.refused.is_none() {
+                    record_durable_restore_step(db, &real, now)?;
+                }
                 line.output = output(&d)?;
                 self.pushed.extend(d.changes.iter().filter_map(|c| match c {
                     Change::Event(e) => Some(e.clone()),

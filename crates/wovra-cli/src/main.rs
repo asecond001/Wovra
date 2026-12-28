@@ -15,10 +15,13 @@ use std::{
 use wovra_net::{
     ERR_EMPTY_WRITE_SUBSET, HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskPayload,
     M3TaskSubmitSpec, PairedIdentity, ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec,
-    TaskKindSpec, WritePolicySpec, admin_approve_pairing, admin_confirm_isolation, admin_create_invite,
-    admin_get_task_payload, admin_home_status, admin_list_m3_tasks, admin_list_pending_pairings,
-    admin_precheck_isolation, admin_submit_m3_task, fetch_signed_home_declaration,
-    observe_signed_home_over_mtls, pair_begin, pair_finish_with_timeout,
+    TaskKindSpec, WritePolicySpec, admin_activate_restored_home, admin_approve_pairing,
+    admin_bind_runner_host, admin_create_invite, admin_create_invite_v2, admin_get_task_payload,
+    admin_home_status, admin_list_m3_tasks, admin_list_pending_pairings, admin_precheck_isolation,
+    admin_reconcile_restored_state, admin_record_isolation_proof, admin_submit_m3_task,
+    fetch_signed_home_declaration, fetch_verification_job_object, observe_signed_home_over_mtls, pair_begin,
+    pair_begin_v2, pair_finish_v2, pair_finish_with_timeout, runner_host_binding,
+    upload_verification_job_log,
 };
 use wovra_runner::{
     ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig, RunnerError,
@@ -33,7 +36,8 @@ use wovra_runner::{
 };
 use wovra_sim::drills::run_all_drills;
 use wovra_store::{
-    Durability, HomeDb, create_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup,
+    Durability, HomeDb, HostChoice, RestoreReconcile, create_encrypted_backup, restore_encrypted_backup,
+    verify_encrypted_backup,
 };
 
 fn usage() -> &'static str {
@@ -45,14 +49,19 @@ USAGE:
                    [--repo DIR] [--verify-cmd CMD] [--default-engine ENGINE]
                    [--default-isolation LEVEL] [--persist-ports] [--ready-file FILE]
   wovra home status --home-dir DIR [--admin-identity FILE]
-  wovra home confirm-isolation --home-dir DIR --old-home-id ID --old-home-epoch EPOCH
-                               [--admin-identity FILE] [--old-home-admin-identity FILE]
-                               [--external-attestation REASON]
-  wovra pair invite --home-dir DIR [--admin-identity FILE] [--ttl SECS]
+  wovra home record-isolation-proof --home-dir DIR --restore-instance-id ID
+                    --old-home-id ID --old-home-epoch EPOCH
+                    [--old-home-admin-identity FILE | --external-attestation REASON]
+  wovra home reconcile-restored-state --home-dir DIR --restore-instance-id ID
+                    [--operator NAME | --reconcile-file FILE]
+  wovra home activate-restored-home --home-dir DIR --restore-instance-id ID --operator NAME
+  wovra pair invite --home-dir DIR [--admin-identity FILE] [--ttl SECS] [--qr-v2]
   wovra pair pending --home-dir DIR [--admin-identity FILE]
   wovra pair approve --home-dir DIR --pairing-id ID --short-code CODE
                      [--device-id ID] --role ROLE... [--session S... | --all-sessions]
                      [--admin-identity FILE]
+  wovra home bind-runner-host --home-dir DIR --device-id ID --fingerprint HASH
+                    [--new-host NAME --os OS | --existing-host ID]
   wovra runner pair --qr JSON --name NAME --out IDENTITY_FILE [--timeout-secs N]
   wovra runner start --identity FILE --db PATH --work-dir DIR --repo DIR
                      [--exec-program PROG] [--exec-arg ARG]... [--engine ENGINE]
@@ -555,6 +564,39 @@ struct CliGitVerifier {
     verify_exec_timeout: Duration,
 }
 
+async fn upload_verifier_log(
+    ctx: &TaskVerificationContext,
+    bytes: &[u8],
+    pending_dir: &Path,
+    timeout: Duration,
+) -> RunnerResult<String> {
+    if ctx.uses_job_objects {
+        let mut cancelled = ctx.cancel_rx.clone();
+        if *cancelled.borrow() {
+            return Err(RunnerError::Cancelled("verification cancelled before log upload".into()));
+        }
+        return tokio::select! {
+            _ = cancelled.changed() => Err(RunnerError::Cancelled("verification cancelled during log upload".into())),
+            result = tokio::time::timeout(timeout, upload_verification_job_log(&ctx.identity, &ctx.assignment_id, bytes)) => {
+                result.map_err(|_| RunnerError::Net(wovra_net::NetError::Network("verification log upload timed out".into())))?
+                    .map_err(RunnerError::from)
+            }
+        };
+    }
+    let (_deadline, deadline_rx) = tokio::sync::watch::channel(Some(Instant::now() + timeout));
+    upload_artifact_with_resume_retry(
+        &ctx.identity,
+        &ctx.session,
+        bytes,
+        pending_dir,
+        "verify-log",
+        &ctx.cancel_rx,
+        &deadline_rx,
+        &ctx.isolation.freeze,
+    )
+    .await
+}
+
 impl TaskVerifier for CliGitVerifier {
     fn verify(&self, ctx: TaskVerificationContext) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
         let baseline_repo = self.baseline_repo.clone();
@@ -651,14 +693,23 @@ impl TaskVerifier for CliGitVerifier {
             // `verify_*_in_workdir_async`!
             let aux_tmp = tempfile::tempdir()?;
             let staging = aux_tmp.path().join("verify-staging");
-            let artifact_bytes = download_artifact_with_retry(
-                &ctx.identity,
-                &ctx.session,
-                &ctx.manifest.bundle_or_patch_object,
-                &staging,
-                3,
-            )
-            .await?;
+            let artifact_bytes = if ctx.uses_job_objects {
+                fetch_verification_job_object(
+                    &ctx.identity,
+                    &ctx.assignment_id,
+                    &ctx.manifest.bundle_or_patch_object,
+                )
+                .await?
+            } else {
+                download_artifact_with_retry(
+                    &ctx.identity,
+                    &ctx.session,
+                    &ctx.manifest.bundle_or_patch_object,
+                    &staging,
+                    3,
+                )
+                .await?
+            };
 
             let pending_dir = aux_tmp.path().join("verify-pending-uploads");
             // Execute directly inside the claimed nonce directory when present (NEVER an
@@ -723,18 +774,7 @@ impl TaskVerifier for CliGitVerifier {
                     }
                     Err(e) => return Err(e),
                 };
-                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(Instant::now() + log_upload_timeout));
-                let log_sha = upload_artifact_with_resume_retry(
-                    &ctx.identity,
-                    &ctx.session,
-                    &log_bytes,
-                    &pending_dir,
-                    "verify-log",
-                    &cancel_rx,
-                    &dl_rx,
-                    &ctx.isolation.freeze,
-                )
-                .await?;
+                let log_sha = upload_verifier_log(&ctx, &log_bytes, &pending_dir, log_upload_timeout).await?;
                 return Ok(TaskVerificationOutput {
                     passed,
                     exit_code,
@@ -801,18 +841,7 @@ impl TaskVerifier for CliGitVerifier {
                 }
                 Err(e) => return Err(e),
             };
-            let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(Instant::now() + log_upload_timeout));
-            let log_sha = upload_artifact_with_resume_retry(
-                &ctx.identity,
-                &ctx.session,
-                &log_bytes,
-                &pending_dir,
-                "verify-log",
-                &cancel_rx,
-                &dl_rx,
-                &ctx.isolation.freeze,
-            )
-            .await?;
+            let log_sha = upload_verifier_log(&ctx, &log_bytes, &pending_dir, log_upload_timeout).await?;
             Ok(TaskVerificationOutput {
                 passed,
                 exit_code,
@@ -839,7 +868,13 @@ async fn main() -> ExitCode {
         }
         (Some("home"), Some("start")) => cmd_home_start(&args[2..]).await,
         (Some("home"), Some("status")) => cmd_home_status(&args[2..]).await,
-        (Some("home"), Some("confirm-isolation")) => cmd_home_confirm_isolation(&args[2..]).await,
+        (Some("home"), Some("bind-runner-host")) => cmd_home_bind_runner_host(&args[2..]).await,
+        (Some("home"), Some("confirm-isolation")) => Err(
+            "confirm-isolation has been retired. Run record-isolation-proof, reconcile-restored-state, then activate-restored-home.".to_owned()
+        ),
+        (Some("home"), Some("record-isolation-proof")) => cmd_home_record_isolation_proof(&args[2..]).await,
+        (Some("home"), Some("reconcile-restored-state")) => cmd_home_reconcile(&args[2..]).await,
+        (Some("home"), Some("activate-restored-home")) => cmd_home_activate(&args[2..]).await,
         (Some("pair"), Some("invite")) => cmd_pair_invite(&args[2..]).await,
         (Some("pair"), Some("pending")) => cmd_pair_pending(&args[2..]).await,
         (Some("pair"), Some("approve")) => cmd_pair_approve(&args[2..]).await,
@@ -953,6 +988,7 @@ async fn cmd_home_status(args: &[String]) -> Result<(), String> {
             "home_mode": format!("{:?}", ws.mode),
             "old_home_id": origin.as_ref().map(|o| o.old_home_id.clone()),
             "old_home_epoch": origin.as_ref().map(|o| o.old_home_epoch),
+            "restore_instance_id": db.restore_instance_id().map_err(|e| e.to_string())?,
             "policy_generation": ws.policy_generation,
             "devices": db.state().devices.len(),
             "tasks": db.state().tasks.len(),
@@ -962,8 +998,32 @@ async fn cmd_home_status(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_home_confirm_isolation(args: &[String]) -> Result<(), String> {
+async fn cmd_home_bind_runner_host(args: &[String]) -> Result<(), String> {
+    let admin = load_admin_identity(args)?;
+    let device = flag_val(args, "--device-id").ok_or_else(|| "missing --device-id".to_owned())?;
+    let fingerprint = flag_val(args, "--fingerprint").ok_or_else(|| "missing --fingerprint".to_owned())?;
+    let choice = match (flag_val(args, "--new-host"), flag_val(args, "--existing-host")) {
+        (Some(label), None) => HostChoice::New {
+            label,
+            os_family: flag_val(args, "--os").ok_or_else(|| "missing --os".to_owned())?,
+        },
+        (None, Some(host)) => HostChoice::Existing(host),
+        _ => return Err("choose --new-host with --os, or --existing-host".to_owned()),
+    };
+    let binding = admin_bind_runner_host(&admin, &device, &fingerprint, &choice)
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&binding).map_err(|error| error.to_string())?);
+    Ok(())
+}
+
+fn restore_instance_arg(args: &[String]) -> Result<String, String> {
+    flag_val(args, "--restore-instance-id").ok_or_else(|| "missing --restore-instance-id".to_owned())
+}
+
+async fn cmd_home_record_isolation_proof(args: &[String]) -> Result<(), String> {
     let admin_id = load_admin_identity(args)?;
+    let restore_instance_id = restore_instance_arg(args)?;
     let old_home_id = flag_val(args, "--old-home-id").ok_or_else(|| "missing --old-home-id".to_owned())?;
     let old_home_epoch: u64 = flag_val(args, "--old-home-epoch")
         .ok_or_else(|| "missing --old-home-epoch".to_owned())?
@@ -981,6 +1041,9 @@ async fn cmd_home_confirm_isolation(args: &[String]) -> Result<(), String> {
         let decl = fetch_signed_home_declaration(&admin_id)
             .await
             .map_err(|e| format!("failed to fetch signed declaration from new Home: {e}"))?;
+        if decl.restore_instance_id != restore_instance_id {
+            return Err("restore instance does not match the signed Home declaration".to_owned());
+        }
         let (sealed_mode, receipt_opt) = observe_signed_home_over_mtls(&old_admin, &decl)
             .await
             .map_err(|e| format!("failed to seal old Home over mTLS: {e}"))?;
@@ -990,24 +1053,47 @@ async fn cmd_home_confirm_isolation(args: &[String]) -> Result<(), String> {
         let receipt = receipt_opt.ok_or_else(|| {
             "old Home transitioned to sealed without returning a SignedSealedReceipt".to_owned()
         })?;
-        Some(IsolationProof::SealedReceipt { receipt })
+        IsolationProof::SealedReceipt { receipt }
     } else {
-        flag_val(args, "--external-attestation")
-            .map(|operator_reason| IsolationProof::ExternalAttestation { operator_reason })
+        let operator_reason = flag_val(args, "--external-attestation")
+            .ok_or_else(|| "provide --old-home-admin-identity or --external-attestation".to_owned())?;
+        IsolationProof::ExternalAttestation { operator_reason }
     };
 
-    // P0-2 & P0-7: Confirm isolation on the ALREADY RUNNING restored Home over mTLS 1.3!
-    let mode = admin_confirm_isolation(&admin_id, &old_home_id, old_home_epoch, proof.as_ref())
+    admin_record_isolation_proof(&admin_id, &restore_instance_id, &old_home_id, old_home_epoch, &proof)
         .await
         .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "confirmed": mode == "active",
-            "home_mode": mode,
-        }))
-        .map_err(|e| e.to_string())?
-    );
+    println!("{}", json!({ "home_mode": "restored_read_only", "stage": "restored_isolated" }));
+    Ok(())
+}
+
+async fn cmd_home_reconcile(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let restore_instance_id = restore_instance_arg(args)?;
+    let reconcile = if let Some(path) = flag_val(args, "--reconcile-file") {
+        let body = fs::read(path).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&body).map_err(|e| e.to_string())?
+    } else {
+        RestoreReconcile {
+            operator: flag_val(args, "--operator").ok_or_else(|| "missing --operator".to_owned())?,
+            ..Default::default()
+        }
+    };
+    let result = admin_reconcile_restored_state(&admin_id, &restore_instance_id, &reconcile)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_home_activate(args: &[String]) -> Result<(), String> {
+    let admin_id = load_admin_identity(args)?;
+    let restore_instance_id = restore_instance_arg(args)?;
+    let operator = flag_val(args, "--operator").ok_or_else(|| "missing --operator".to_owned())?;
+    let mode = admin_activate_restored_home(&admin_id, &restore_instance_id, &operator)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("{}", json!({ "home_mode": mode }));
     Ok(())
 }
 
@@ -1015,7 +1101,12 @@ async fn cmd_pair_invite(args: &[String]) -> Result<(), String> {
     // P0-2: Talk directly to the RUNNING Home over mTLS 1.3 (never open home.db!).
     let admin_id = load_admin_identity(args)?;
     let ttl = flag_val(args, "--ttl").and_then(|s| s.parse::<u64>().ok());
-    let inv = admin_create_invite(&admin_id, ttl).await.map_err(|e| e.to_string())?;
+    let inv = if has_flag(args, "--qr-v2") {
+        admin_create_invite_v2(&admin_id, ttl).await
+    } else {
+        admin_create_invite(&admin_id, ttl).await
+    }
+    .map_err(|e| e.to_string())?;
     println!("{}", serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -1065,7 +1156,16 @@ async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
         PathBuf::from(flag_val(args, "--out").ok_or_else(|| "missing --out <identity.json>".to_owned())?);
     let timeout_secs: u64 = flag_val(args, "--timeout-secs").and_then(|s| s.parse().ok()).unwrap_or(120);
 
-    let sess = pair_begin(&qr, &name).await.map_err(|e| e.to_string())?;
+    let qr_version = serde_json::from_str::<serde_json::Value>(&qr)
+        .map_err(|e| e.to_string())?
+        .get("v")
+        .and_then(serde_json::Value::as_u64);
+    let sess = if qr_version == Some(2) {
+        pair_begin_v2(&qr, &name, None).await
+    } else {
+        pair_begin(&qr, &name).await
+    }
+    .map_err(|e| e.to_string())?;
     println!(
         "{}",
         json!({
@@ -1077,23 +1177,19 @@ async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
     );
     let _ = std::io::stdout().flush();
 
-    let identity = pair_finish_with_timeout(&sess, Duration::from_secs(timeout_secs))
+    let timeout = Duration::from_secs(timeout_secs);
+    let identity = if qr_version == Some(2) {
+        pair_finish_v2(&sess, timeout, None, |credentials| {
+            save_runner_identity(&out_path, &credentials.identity, credentials.device_route_ticket.as_deref())
+        })
         .await
-        .map_err(|e| e.to_string())?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = out_path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&identity).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, &out_path).map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .identity
+    } else {
+        let identity = pair_finish_with_timeout(&sess, timeout).await.map_err(|e| e.to_string())?;
+        save_runner_identity(&out_path, &identity, None).map_err(|e| e.to_string())?;
+        identity
+    };
     println!(
         "{}",
         json!({
@@ -1103,6 +1199,27 @@ async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
             "identity_path": out_path.display().to_string(),
         })
     );
+    Ok(())
+}
+
+fn save_runner_identity(
+    path: &Path,
+    identity: &PairedIdentity,
+    route_ticket: Option<&str>,
+) -> wovra_net::Result<()> {
+    let directory =
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    let mut record = serde_json::to_value(identity)?;
+    if let Some(ticket) = route_ticket {
+        record["device_route_ticket"] = json!(ticket);
+    }
+    serde_json::to_writer_pretty(file.as_file_mut(), &record)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
 
@@ -1204,6 +1321,17 @@ async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(300));
+    let home_binding = runner_host_binding(&identity).await.map_err(|error| error.to_string())?;
+    let configured_host = flag_val(args, "--host-id");
+    let configured_generation = flag_val(args, "--binding-generation")
+        .map(|value| value.parse::<u64>().map_err(|_| "invalid --binding-generation".to_owned()))
+        .transpose()?;
+    if configured_host.as_ref().is_some_and(|host| home_binding.as_ref().is_none_or(|b| &b.host_id != host))
+        || configured_generation
+            .is_some_and(|generation| home_binding.as_ref().is_none_or(|b| b.binding_gen != generation))
+    {
+        return Err("configured host does not match the Home-issued binding".into());
+    }
     let mut cfg = RunnerConfig::new(
         device_id.clone(),
         identity,
@@ -1214,10 +1342,8 @@ async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
         Arc::new(ProductionGitExecutor { repo_dir: repo_dir.clone(), engine_adapters, engine_models }),
         Arc::new(CliGitVerifier { baseline_repo: Some(repo_dir), log_upload_timeout, verify_exec_timeout }),
     );
-    if let Some(host_id) = flag_val(args, "--host-id") {
-        let binding_gen =
-            flag_val(args, "--binding-generation").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
-        cfg = cfg.with_host_binding(host_id, binding_gen);
+    if let Some(binding) = home_binding {
+        cfg = cfg.with_host_binding(binding.host_id, binding.binding_gen);
     }
     let trusted_digests = flag_all(args, "--trusted-toolchain-digest");
     if !trusted_digests.is_empty() {
@@ -1630,6 +1756,7 @@ mod tests {
         let (_c_tx, c_rx) = tokio::sync::watch::channel(false);
         let out_snap = verifier
             .verify(TaskVerificationContext {
+                uses_job_objects: false,
                 task_id: "t-snap".into(),
                 attempt_id: "t-snap/a1".into(),
                 rev: 1,
@@ -1695,6 +1822,7 @@ mod tests {
         let git_dir = git_fresh.path().to_owned();
         let out_git = verifier
             .verify(TaskVerificationContext {
+                uses_job_objects: false,
                 task_id: "t-git".into(),
                 attempt_id: "t-git/a1".into(),
                 rev: 1,

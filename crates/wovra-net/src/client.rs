@@ -2,6 +2,7 @@
 //! automatic reconnect, online-only approval decider, and HEAD-verified 1 MiB resumable
 //! chunked object transfer.
 
+use crate::relay_transport::{RouteSelector, Transport};
 use crate::{
     error::{NetError, Result},
     http1::{OBJECT_CHUNK_BYTES, parse_content_range_span, send_http_request},
@@ -35,6 +36,7 @@ use wovra_protocol::{
     DEFAULT_MAX_FRAME, Feed, decode, encode, envelope, freeze_command, hex, sha256,
     v1::{self, ErrorCode, Verdict, command::Kind, envelope::Body},
 };
+use wovra_relay::TicketPurpose;
 
 const MAX_DATA_EVENT_QUEUE: usize = 512;
 const MAX_SYNC_PASSES: usize = 32;
@@ -77,6 +79,7 @@ impl Default for DirectoryPagePauseHook {
 #[derive(Debug, Clone)]
 pub struct SyncClientOptions {
     pub staging_dir: PathBuf,
+    pub routes: Option<Arc<RouteSelector>>,
     /// `true` for the built-in `HomeLocal` desktop operator (`wovrad`): skips writing the 24h
     /// mobile offline grant lease so desktop never locks out after >24h idle (P1-1).
     pub local_operator: bool,
@@ -106,6 +109,7 @@ impl SyncClientOptions {
     pub fn mobile(staging_dir: PathBuf) -> Self {
         Self {
             staging_dir,
+            routes: None,
             local_operator: false,
             offline_grant_ttl_ms: DEFAULT_OFFLINE_GRANT_TTL_MS,
             grant_refresh_margin_ms: DEFAULT_GRANT_REFRESH_MARGIN_MS,
@@ -125,6 +129,7 @@ impl SyncClientOptions {
     pub fn local_operator(staging_dir: PathBuf) -> Self {
         Self {
             staging_dir,
+            routes: None,
             local_operator: true,
             offline_grant_ttl_ms: DEFAULT_OFFLINE_GRANT_TTL_MS,
             grant_refresh_margin_ms: DEFAULT_GRANT_REFRESH_MARGIN_MS,
@@ -605,7 +610,7 @@ impl SyncClient {
         cursor: usize,
         limit: usize,
     ) -> Result<(DirectoryPage, usize)> {
-        let mut tls = connect_mtls_http(&self.identity).await?;
+        let mut tls = connect_mtls_routed(&self.identity, self.options.routes.as_deref()).await?;
         let req_path = format!("/v1/sessions?since_gen={since_gen}&cursor={cursor}&limit={limit}");
         let resp =
             send_http_request(&mut tls, "GET", &req_path, &self.identity.sync_addr, &[], &[], 256 * 1024)
@@ -1011,23 +1016,7 @@ impl SyncClient {
             return Err(NetError::DeviceRevoked("device has been revoked".into()));
         }
         let t0 = Instant::now();
-        let tls_cfg = mtls_client_config(
-            &self.identity.home_cert_fp,
-            &self.identity.client_cert_pem,
-            &self.identity.client_key_pem,
-        )?;
-        let sni = server_name_for_addr(&self.identity.sync_addr)?;
-        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&self.identity.sync_addr))
-            .await
-            .map_err(|_| NetError::Network("sync TCP connect timed out".into()))?
-            .map_err(|e| NetError::Network(format!("sync TCP connect failed: {e}")))?;
-
-        let tls =
-            tokio::time::timeout(Duration::from_secs(10), TlsConnector::from(tls_cfg).connect(sni, tcp))
-                .await
-                .map_err(|_| NetError::Network("sync mTLS handshake timed out".into()))?
-                .map_err(|e| classify_tls_handshake_error(&e))?;
-
+        let tls = connect_mtls_routed(&self.identity, self.options.routes.as_deref()).await?;
         let uri = format!("wss://{}/v1/sync", self.identity.sync_addr);
         let ws_req = uri.into_client_request().map_err(|e| NetError::Invalid(format!("ws request: {e}")))?;
         let (mut ws, _) = tokio_tungstenite::client_async(ws_req, tls)
@@ -1715,17 +1704,40 @@ impl SyncClient {
 
         let digest_bytes = decode_hex_32(params_digest_hex)?;
         let cmd_id = format!("mob-decide-{}", hex(&random_bytes(8)?));
-        let frame = freeze_command(
-            &cmd_id,
-            Kind::Decide(v1::Decide {
-                approval: approval_id.to_owned(),
-                action_id: action_id.to_owned(),
-                params_digest: digest_bytes.to_vec(),
-                policy_generation,
-                verdict: if approve { Verdict::Approve as i32 } else { Verdict::Deny as i32 },
-            }),
-        )
-        .map_err(|e| NetError::Invalid(e.to_string()))?;
+        let verdict = if approve { Verdict::Approve } else { Verdict::Deny } as i32;
+        let displayed = self.client.get_approval(approval_id)?;
+        let kind =
+            match displayed.as_ref().and_then(|view| view.metadata_v2.as_ref().map(|meta| (view, meta))) {
+                Some((view, meta)) => {
+                    if view.action_id != action_id
+                        || view.policy_generation != policy_generation
+                        || view.params_digest_hex != params_digest_hex
+                    {
+                        return Err(NetError::VersionConflict {
+                            current_rev: view.policy_generation,
+                            message: "the approval changed since it was shown".into(),
+                        });
+                    }
+                    Kind::DecideV2(v1::DecideV2 {
+                        approval: approval_id.to_owned(),
+                        action_id: action_id.to_owned(),
+                        kind: meta.kind as i32,
+                        params_digest: digest_bytes.to_vec(),
+                        policy_generation,
+                        expires_at_ms: view.expires_at_ms,
+                        verification_trust: meta.verification_trust as i32,
+                        verdict,
+                    })
+                }
+                None => Kind::Decide(v1::Decide {
+                    approval: approval_id.to_owned(),
+                    action_id: action_id.to_owned(),
+                    params_digest: digest_bytes.to_vec(),
+                    policy_generation,
+                    verdict,
+                }),
+            };
+        let frame = freeze_command(&cmd_id, kind).map_err(|e| NetError::Invalid(e.to_string()))?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         {
@@ -1764,6 +1776,11 @@ impl SyncClient {
                         return Ok(found);
                     }
                 }
+                if let Some(mut view) = displayed {
+                    view.status = if approve { "approved" } else { "denied" }.into();
+                    view.decided_by = Some(self.identity.device_id.clone());
+                    return Ok(view);
+                }
                 Ok(ApprovalView {
                     approval_id: approval_id.to_owned(),
                     task_id: String::new(),
@@ -1776,6 +1793,7 @@ impl SyncClient {
                     policy_generation,
                     expires_at_ms: 0,
                     status: if approve { "approved" } else { "denied" }.into(),
+                    metadata_v2: None,
                     decided_by: Some(self.identity.device_id.clone()),
                 })
             }
@@ -1829,11 +1847,12 @@ impl SyncClient {
             return Err(NetError::Client(ClientError::NotCachedOffline));
         }
 
-        let fetched = fetch_object_chunked_with_meta(
+        let fetched = fetch_object_routed(
             &self.identity,
             object_sha256,
             Some(session),
             Some(&self.options.staging_dir),
+            self.options.routes.as_deref(),
         )
         .await?;
 
@@ -1920,7 +1939,7 @@ impl SyncClient {
     }
 
     async fn fetch_approvals_http(&self) -> Result<(Vec<ApprovalView>, u64)> {
-        let mut tls = connect_mtls_http(&self.identity).await?;
+        let mut tls = connect_mtls_routed(&self.identity, self.options.routes.as_deref()).await?;
         let resp = send_http_request(
             &mut tls,
             "GET",
@@ -2158,11 +2177,20 @@ pub async fn head_object_mtls(
     object_sha256: &str,
     session: Option<&str>,
 ) -> Result<(usize, u64)> {
+    head_object_routed(identity, object_sha256, session, None).await
+}
+
+async fn head_object_routed(
+    identity: &PairedIdentity,
+    object_sha256: &str,
+    session: Option<&str>,
+    routes: Option<&RouteSelector>,
+) -> Result<(usize, u64)> {
     let path = match session {
         Some(s) if !s.is_empty() => format!("/v1/objects/{object_sha256}?session={s}"),
         _ => format!("/v1/objects/{object_sha256}"),
     };
-    let mut tls = connect_mtls_http(identity).await?;
+    let mut tls = connect_mtls_routed(identity, routes).await?;
     let mut headers = Vec::new();
     if let Some(s) = session.filter(|s| !s.is_empty()) {
         headers.push(("X-Wovra-Session", s));
@@ -2214,12 +2242,23 @@ pub async fn fetch_object_chunked_with_meta(
     session: Option<&str>,
     resume_dir: Option<&Path>,
 ) -> Result<FetchedObject> {
+    fetch_object_routed(identity, object_sha256, session, resume_dir, None).await
+}
+
+async fn fetch_object_routed(
+    identity: &PairedIdentity,
+    object_sha256: &str,
+    session: Option<&str>,
+    resume_dir: Option<&Path>,
+    routes: Option<&RouteSelector>,
+) -> Result<FetchedObject> {
     if object_sha256.len() != 64 || !object_sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(NetError::Invalid("invalid object sha256".into()));
     }
 
     // P1-6 & P0-4: Probe HEAD FIRST to verify auth, exact remote_total, and session_generation > 0!
-    let (remote_total, mut session_generation) = head_object_mtls(identity, object_sha256, session).await?;
+    let (remote_total, mut session_generation) =
+        head_object_routed(identity, object_sha256, session, routes).await?;
 
     let sess_name = session.filter(|s| !s.is_empty()).unwrap_or("default");
     let mut offset: usize = 0;
@@ -2284,7 +2323,7 @@ pub async fn fetch_object_chunked_with_meta(
             Some(s) if !s.is_empty() => format!("/v1/objects/{object_sha256}?session={s}"),
             _ => format!("/v1/objects/{object_sha256}"),
         };
-        let mut tls = connect_mtls_http(identity).await?;
+        let mut tls = connect_mtls_routed(identity, routes).await?;
         let mut headers = vec![("Range", range_val.as_str())];
         if let Some(s) = session.filter(|s| !s.is_empty()) {
             headers.push(("X-Wovra-Session", s));
@@ -2405,18 +2444,35 @@ pub async fn fetch_object_chunked_with_meta(
     Ok(FetchedObject { bytes: full, session_generation })
 }
 
-async fn connect_mtls_http(identity: &PairedIdentity) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+async fn connect_mtls_http(identity: &PairedIdentity) -> Result<tokio_rustls::client::TlsStream<Transport>> {
+    connect_mtls_routed(identity, None).await
+}
+
+async fn connect_mtls_routed(
+    identity: &PairedIdentity,
+    routes: Option<&RouteSelector>,
+) -> Result<tokio_rustls::client::TlsStream<Transport>> {
     let tls_cfg =
         mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
     let sni = server_name_for_addr(&identity.sync_addr)?;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))
+    let handshake = |stream| {
+        let connector = TlsConnector::from(tls_cfg.clone());
+        let name = sni.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
+                .await
+                .map_err(|_| NetError::Network("mTLS handshake timed out".into()))?
+                .map_err(|e| classify_tls_handshake_error(&e))
+        }
+    };
+    if let Some(routes) = routes {
+        return routes.connect(&identity.sync_addr, TicketPurpose::DeviceStream, handshake).await;
+    }
+    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))
         .await
         .map_err(|_| NetError::Network("mTLS HTTPS connect timed out".into()))?
-        .map_err(|e| NetError::Network(format!("mTLS HTTPS TCP connect failed: {e}")))?;
-    tokio::time::timeout(Duration::from_secs(10), TlsConnector::from(tls_cfg).connect(sni, tcp))
-        .await
-        .map_err(|_| NetError::Network("mTLS HTTPS handshake timed out".into()))?
-        .map_err(|e| classify_tls_handshake_error(&e))
+        .map_err(|error| NetError::Network(format!("mTLS HTTPS TCP connect failed: {error}")))?;
+    handshake(Transport::Tcp(stream)).await
 }
 
 fn classify_tls_handshake_error(e: &std::io::Error) -> NetError {

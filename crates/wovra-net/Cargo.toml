@@ -13,6 +13,7 @@ wovra-protocol.workspace = true
 wovra-core.workspace = true
 wovra-store.workspace = true
 wovra-client.workspace = true
+wovra-relay = { path = "../wovra-relay" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

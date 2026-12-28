@@ -9,13 +9,17 @@ use crate::{
         IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, mtls_client_config, server_name_for_addr,
     },
     runner_proto::{M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, RunnerSummary},
-    server::{DeviceSummary, HomeStatus, SessionAccessSpec},
+    server::{
+        ActivateRestoreRequest, DeviceSummary, HomeStatus, ReconcileRestoreRequest, RecordIsolationRequest,
+        SessionAccessSpec,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use wovra_store::{DeviceHost, HostChoice, RestoreReconcile, RestoreReconciled, RestoreResolution};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadResumeStatus {
@@ -68,6 +72,85 @@ async fn mtls_json_call(
     }
 }
 
+/// Reads one digest from the live assignment's authorized input closure.
+pub async fn fetch_verification_job_object(
+    identity: &PairedIdentity,
+    assignment: &str,
+    digest: &str,
+) -> Result<Vec<u8>> {
+    if !valid_assignment(assignment) || digest.len() != 64 || !digest.bytes().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Err(NetError::Invalid("invalid job object address".into()));
+    }
+    let mut tls = connect_mtls(identity).await?;
+    let path = format!("/v1/runner/jobs/{assignment}/objects/{digest}");
+    let response = send_http_request(
+        &mut tls,
+        "GET",
+        &path,
+        &identity.sync_addr,
+        &[],
+        &[],
+        crate::http1::MAX_OBJECT_BYTES,
+    )
+    .await?;
+    if response.status != 200 {
+        return Err(NetError::PermissionDenied("job object did not pass Home authorization".into()));
+    }
+    if wovra_protocol::hex(&wovra_protocol::sha256(&response.body)) != digest {
+        return Err(NetError::Integrity("job object digest does not match its address".into()));
+    }
+    Ok(response.body)
+}
+
+pub async fn upload_verification_job_log(
+    identity: &PairedIdentity,
+    assignment: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    if !valid_assignment(assignment) {
+        return Err(NetError::Invalid("invalid assignment id".into()));
+    }
+    let mut tls = connect_mtls(identity).await?;
+    let path = format!("/v1/runner/jobs/{assignment}/upload/verify_log");
+    let response = send_http_request(&mut tls, "PUT", &path, &identity.sync_addr, &[], bytes, 4096).await?;
+    if response.status != 200 {
+        return Err(NetError::PermissionDenied("job did not have an active log upload slot".into()));
+    }
+    let result: Value = serde_json::from_slice(&response.body)?;
+    let digest = wovra_protocol::hex(&wovra_protocol::sha256(bytes));
+    if result["sha256"] != digest {
+        return Err(NetError::Integrity("job log upload digest differs from local bytes".into()));
+    }
+    Ok(digest)
+}
+
+fn valid_assignment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Retrieves the binding for the Runner's own authenticated certificate.
+pub async fn runner_host_binding(identity: &PairedIdentity) -> Result<Option<DeviceHost>> {
+    match mtls_json_call(identity, "GET", "/v1/runner/host-binding", None).await {
+        Ok(value) => Ok(Some(serde_json::from_value(value)?)),
+        Err(NetError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub async fn admin_bind_runner_host(
+    identity: &PairedIdentity,
+    device_id: &str,
+    fingerprint: &str,
+    choice: &HostChoice,
+) -> Result<DeviceHost> {
+    let body = json!({ "device_id": device_id, "fingerprint": fingerprint, "choice": choice });
+    let value = mtls_json_call(identity, "POST", "/v1/admin/runners/bind-host", Some(&body)).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
 /// Queries Home's live status over mTLS 1.3 (`GET /v1/admin/status`).
 pub async fn admin_home_status(identity: &PairedIdentity) -> Result<HomeStatus> {
     let v = mtls_json_call(identity, "GET", "/v1/admin/status", None).await?;
@@ -78,6 +161,21 @@ pub async fn admin_home_status(identity: &PairedIdentity) -> Result<HomeStatus> 
 pub async fn admin_create_invite(identity: &PairedIdentity, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
     let v = mtls_json_call(identity, "POST", "/v1/admin/pair/invite", Some(&json!({ "ttl_secs": ttl_secs })))
         .await?;
+    Ok(serde_json::from_value(v)?)
+}
+
+/// Creates a v2 LAN pairing QR with an explicit persistence acknowledgement.
+pub async fn admin_create_invite_v2(
+    identity: &PairedIdentity,
+    ttl_secs: Option<u64>,
+) -> Result<CreatedInvite> {
+    let v = mtls_json_call(
+        identity,
+        "POST",
+        "/v1/admin/pair/invite",
+        Some(&json!({ "ttl_secs": ttl_secs, "version": 2 })),
+    )
+    .await?;
     Ok(serde_json::from_value(v)?)
 }
 
@@ -133,9 +231,7 @@ pub async fn admin_precheck_isolation(
     Ok(())
 }
 
-/// Runs `ConfirmIsolation` on the **running** restored Home (`POST /v1/admin/home/confirm-isolation`)
-/// carrying a mandatory [`IsolationProof`] (either a Workspace-CA `SignedSealedReceipt` or an
-/// explicit auditable `ExternalAttestation`) (P0-7).
+/// Calls the retired route to verify the server rejects legacy clients.
 pub async fn admin_confirm_isolation(
     identity: &PairedIdentity,
     old_home_id: &str,
@@ -154,6 +250,71 @@ pub async fn admin_confirm_isolation(
     )
     .await?;
     Ok(v.get("home_mode").and_then(|x| x.as_str()).unwrap_or("unknown").to_owned())
+}
+
+pub async fn admin_record_isolation_proof(
+    identity: &PairedIdentity,
+    restore_instance_id: &str,
+    old_home_id: &str,
+    old_home_epoch: u64,
+    proof: &IsolationProof,
+) -> Result<()> {
+    let body = serde_json::to_value(RecordIsolationRequest {
+        restore_instance_id: restore_instance_id.to_owned(),
+        old_home_id: old_home_id.to_owned(),
+        old_home_epoch,
+        proof: proof.clone(),
+    })?;
+    mtls_json_call(identity, "POST", "/v1/admin/home/record-isolation-proof", Some(&body)).await?;
+    Ok(())
+}
+
+pub async fn admin_reconcile_restored_state(
+    identity: &PairedIdentity,
+    restore_instance_id: &str,
+    reconcile: &RestoreReconcile,
+) -> Result<RestoreReconciled> {
+    let body = serde_json::to_value(ReconcileRestoreRequest {
+        restore_instance_id: restore_instance_id.to_owned(),
+        reconcile: reconcile.clone(),
+        resolution: None,
+    })?;
+    let reply =
+        mtls_json_call(identity, "POST", "/v1/admin/home/reconcile-restored-state", Some(&body)).await?;
+    Ok(serde_json::from_value(reply)?)
+}
+
+pub async fn admin_record_restore_resolution(
+    identity: &PairedIdentity,
+    restore_instance_id: &str,
+    operator: &str,
+    resolution: &RestoreResolution,
+) -> Result<()> {
+    let body = serde_json::to_value(ReconcileRestoreRequest {
+        restore_instance_id: restore_instance_id.to_owned(),
+        reconcile: RestoreReconcile { operator: operator.to_owned(), ..Default::default() },
+        resolution: Some(resolution.clone()),
+    })?;
+    mtls_json_call(identity, "POST", "/v1/admin/home/reconcile-restored-state", Some(&body)).await?;
+    Ok(())
+}
+
+pub async fn admin_activate_restored_home(
+    identity: &PairedIdentity,
+    restore_instance_id: &str,
+    operator: &str,
+) -> Result<String> {
+    let body = serde_json::to_value(ActivateRestoreRequest {
+        restore_instance_id: restore_instance_id.to_owned(),
+        operator: operator.to_owned(),
+    })?;
+    let reply =
+        mtls_json_call(identity, "POST", "/v1/admin/home/activate-restored-home", Some(&body)).await?;
+    reply
+        .get("home_mode")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| NetError::Invalid("restore activation reply is missing home_mode".into()))
 }
 
 /// Submits an M3 task to a running local or remote VPS Home over mTLS 1.3 (`POST /v1/admin/tasks/submit`).

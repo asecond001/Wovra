@@ -10,7 +10,11 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
             queue.async {
                 assert(!Thread.isMainThread, "LiveFfiPairingProvider.beginPairing must never run on main thread")
                 do {
-                    let s = try ffiPairBegin(qrPayload: qrPayload, deviceName: deviceName)
+                    let qr = try JSONSerialization.jsonObject(with: Data(qrPayload.utf8)) as? [String: Any]
+                    let version2 = (qr?["v"] as? Int) == 2
+                    let s = try version2
+                        ? ffiPairBeginV2(qrPayload: qrPayload, deviceName: deviceName)
+                        : ffiPairBegin(qrPayload: qrPayload, deviceName: deviceName)
                     cont.resume(returning: PairingSessionInfo(
                         pairingId: s.pairingId,
                         workspace: s.workspace,
@@ -19,7 +23,8 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
                         pairingAddr: s.pairingAddr,
                         syncAddr: s.syncAddr,
                         clientKeyPem: s.clientKeyPem,
-                        expiresAtMs: s.expiresAtMs
+                        expiresAtMs: s.expiresAtMs,
+                        receiptAckRequired: version2
                     ))
                 } catch {
                     cont.resume(throwing: LiveFfiErrorMapper.map(error))
@@ -33,17 +38,17 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
             queue.async {
                 assert(!Thread.isMainThread, "LiveFfiPairingProvider.finishPairing must never run on main thread")
                 do {
-                    let ffiSession = FfiPairingSession(
-                        pairingId: session.pairingId,
-                        workspace: session.workspace,
-                        homeCertFp: session.homeCertFp,
-                        shortCode: session.shortCode,
-                        pairingAddr: session.pairingAddr,
-                        syncAddr: session.syncAddr,
-                        clientKeyPem: session.clientKeyPem,
-                        expiresAtMs: session.expiresAtMs
-                    )
-                    let id = try ffiPairFinish(session: ffiSession)
+                    let ffiSession = Self.nativeSession(session)
+                    let id: FfiPairedIdentity
+                    let routeTicket: String?
+                    if session.receiptAckRequired {
+                        let credentials = try ffiPairPickupV2(session: ffiSession)
+                        id = credentials.identity
+                        routeTicket = credentials.deviceRouteTicket
+                    } else {
+                        id = try ffiPairFinish(session: ffiSession)
+                        routeTicket = nil
+                    }
                     cont.resume(returning: PairedIdentity(
                         workspace: id.workspace,
                         deviceId: id.deviceId,
@@ -51,7 +56,8 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
                         clientCertPem: id.clientCertPem,
                         clientKeyPem: id.clientKeyPem,
                         syncAddr: id.syncAddr,
-                        homeCertFp: id.homeCertFp
+                        homeCertFp: id.homeCertFp,
+                        deviceRouteTicket: routeTicket
                     ))
                 } catch {
                     cont.resume(throwing: LiveFfiErrorMapper.map(error))
@@ -59,6 +65,34 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
             }
         }
     }
+
+    func acknowledgePairing(session: PairingSessionInfo) async throws {
+        guard session.receiptAckRequired else { return }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try ffiPairAckV2(session: Self.nativeSession(session))
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error))
+                }
+            }
+        }
+    }
+
+    private static func nativeSession(_ session: PairingSessionInfo) -> FfiPairingSession {
+        FfiPairingSession(
+            pairingId: session.pairingId,
+            workspace: session.workspace,
+            homeCertFp: session.homeCertFp,
+            shortCode: session.shortCode,
+            pairingAddr: session.pairingAddr,
+            syncAddr: session.syncAddr,
+            clientKeyPem: session.clientKeyPem,
+            expiresAtMs: session.expiresAtMs
+        )
+    }
+
 }
 
 /// Production UniFFI sync transport directly wrapping `FfiSyncHandle`.
