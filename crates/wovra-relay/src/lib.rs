@@ -36,8 +36,8 @@ pub use auth::{
 };
 pub use client::{IncomingRelayStream, RelayClient, RelayHomeClient, TicketTransport};
 pub use do_contract::{
-    DoHibernationStateMachine, OpenGateDecision, PreparedRevocationSync, PreparedRevocationSyncChunk,
-    RelayState, RevocationSyncChunkInput, RevocationSyncChunkOutcome,
+    DoHibernationStateMachine, OpenGateDecision, PreparedHomeRegistration, PreparedRevocationSync,
+    PreparedRevocationSyncChunk, RelayState, RevocationSyncChunkInput, RevocationSyncChunkOutcome,
 };
 pub use error::{RelayError, Result};
 pub use frame::{

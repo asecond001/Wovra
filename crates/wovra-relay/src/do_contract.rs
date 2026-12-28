@@ -67,6 +67,16 @@ pub enum OpenGateDecision {
     Reject { code: ResetCode, reason: String },
 }
 
+/// Validated, pre-commit Home registration carrying the candidate `DurableRouteMetadata`
+/// that MUST be persisted via `RouteMetadataStore::save(...)` BEFORE transitioning
+/// `RelayState` to `AwaitingRevocationSync` or installing the new Home connection owner.
+#[derive(Debug, Clone)]
+pub struct PreparedHomeRegistration {
+    pub pubkey: [u8; 32],
+    pub route_gen: u64,
+    pub durable_meta: DurableRouteMetadata,
+}
+
 /// Validated, pre-commit `RevocationSync` payload carrying the exact `DurableRouteMetadata`
 /// that MUST be durably saved via `RouteMetadataStore::save(...)` BEFORE transitioning to `Active`.
 #[derive(Debug, Clone)]
@@ -205,16 +215,15 @@ impl DoHibernationStateMachine {
         self.staged_sync = None;
     }
 
-    /// Step 1 of recovery: verify Home's Ed25519 registration proof.
-    ///
-    /// Transitions `AwaitingHomeReregisterAndRevocationSync` -> `AwaitingRevocationSync`.
-    /// Note: Client `OPEN` remains hard-rejected until Step 2 (`commit_revocation_sync`).
-    pub fn on_home_register(
+    /// Phase 1 of Step 1: verify Home's Ed25519 registration proof WITHOUT mutating
+    /// `self.state`, `self.pinned_home_pubkey`, `self.durable_min_route_gen`, or `self.durable_rev`,
+    /// returning candidate `DurableRouteMetadata` to persist BEFORE committing!
+    pub fn prepare_home_register(
         &mut self,
         proof: &HomeRegistrationProof,
         expected_challenge_nonce: &str,
         now_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<PreparedHomeRegistration> {
         let pubkey = verify_home_registration(
             proof,
             &HomeRegistrationVerifyContext {
@@ -227,10 +236,32 @@ impl DoHibernationStateMachine {
             },
             &mut self.replay,
         )?;
-        self.pinned_home_pubkey = Some(pubkey);
-        self.durable_min_route_gen = proof.route_gen;
+        let mut durable_meta = self.to_durable_metadata();
+        durable_meta.durable_rev = self.durable_rev.saturating_add(1);
+        durable_meta.pinned_home_pubkey_b64 = Some(URL_SAFE_NO_PAD.encode(pubkey));
+        durable_meta.current_route_gen = proof.route_gen.max(durable_meta.current_route_gen);
+        Ok(PreparedHomeRegistration { pubkey, route_gen: proof.route_gen, durable_meta })
+    }
+
+    /// Phase 2 of Step 1: atomically commit a previously prepared (and durably persisted!)
+    /// Home registration and transition to `RelayState::AwaitingRevocationSync`.
+    pub fn commit_home_register(&mut self, prepared: PreparedHomeRegistration) {
+        self.pinned_home_pubkey = Some(prepared.pubkey);
+        self.durable_min_route_gen = prepared.route_gen;
+        self.durable_rev = prepared.durable_meta.durable_rev;
         self.staged_sync = None;
         self.state = RelayState::AwaitingRevocationSync;
+    }
+
+    /// Convenience in-memory Step 1 registration (prepare + commit).
+    pub fn on_home_register(
+        &mut self,
+        proof: &HomeRegistrationProof,
+        expected_challenge_nonce: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        let prepared = self.prepare_home_register(proof, expected_challenge_nonce, now_ms)?;
+        self.commit_home_register(prepared);
         Ok(())
     }
 

@@ -153,11 +153,47 @@ impl RelayInner {
         )
     }
 
+    async fn load_metadata(
+        &self,
+        home_route_id: String,
+    ) -> Result<Option<crate::auth::DurableRouteMetadata>> {
+        let store = Arc::clone(&self.cfg.metadata_store);
+        tokio::task::spawn_blocking(move || store.load(&home_route_id))
+            .await
+            .map_err(|e| RelayError::Storage(format!("metadata store load task panicked: {e}")))?
+    }
+
     async fn save_metadata(&self, meta: crate::auth::DurableRouteMetadata) -> Result<()> {
         let store = Arc::clone(&self.cfg.metadata_store);
         tokio::task::spawn_blocking(move || store.save(&meta))
             .await
             .map_err(|e| RelayError::Storage(format!("metadata store task panicked: {e}")))?
+    }
+
+    /// Load or rehydrate durable metadata from `RouteMetadataStore` under the caller's per-route mutex.
+    async fn ensure_home_slot_async(&self, home_route_id: &str) -> Result<()> {
+        let persisted = self.load_metadata(home_route_id.to_string()).await?;
+        let mut homes = self.lock_homes();
+        match homes.get_mut(home_route_id) {
+            Some(slot) => {
+                if let Some(meta) = persisted
+                    && meta.durable_rev > slot.do_sm.durable_rev
+                {
+                    slot.do_sm.durable_rev = meta.durable_rev;
+                    slot.do_sm.durable_min_route_gen =
+                        slot.do_sm.durable_min_route_gen.max(meta.current_route_gen);
+                    slot.do_sm.tickets.restore_durable_rotation(&meta, now_wall_ms());
+                }
+            }
+            None => {
+                let sm = match persisted {
+                    Some(meta) => DoHibernationStateMachine::from_durable_metadata(meta, now_wall_ms())?,
+                    None => DoHibernationStateMachine::new(home_route_id),
+                };
+                homes.insert(home_route_id.to_string(), HomeSlot::from_state_machine(sm));
+            }
+        }
+        Ok(())
     }
 
     fn record_log(&self, line: String) {
@@ -185,24 +221,6 @@ impl RelayInner {
                 Err(observed) => current = observed,
             }
         }
-    }
-
-    /// Load durable metadata from `RouteMetadataStore` if `home_route_id` is not yet cached in memory.
-    fn ensure_home_slot(&self, home_route_id: &str) -> Result<()> {
-        {
-            let homes = self.lock_homes();
-            if homes.contains_key(home_route_id) {
-                return Ok(());
-            }
-        }
-        let persisted = self.cfg.metadata_store.load(home_route_id)?;
-        let sm = match persisted {
-            Some(meta) => DoHibernationStateMachine::from_durable_metadata(meta, now_wall_ms())?,
-            None => DoHibernationStateMachine::new(home_route_id),
-        };
-        let mut homes = self.lock_homes();
-        homes.entry(home_route_id.to_string()).or_insert_with(|| HomeSlot::from_state_machine(sm));
-        Ok(())
     }
 }
 
@@ -299,22 +317,26 @@ impl RelayServer {
 
     /// Simulate a Cloudflare Workers Durable Object hibernation eviction + wake-up for `home_route_id`.
     ///
-    /// Immediately:
-    /// 1. Transitions the route to `RelayState::AwaitingHomeReregisterAndRevocationSync`.
-    /// 2. Wipes volatile in-memory ticket/revocation state (retaining durable metadata from
-    ///    `RouteMetadataStore`, including pinned pubkey, `current_route_gen`, and any non-expired
-    ///    planned rotation overlap window + `rotation_durable_ack_id`).
-    /// 3. Resets ALL active bridged streams with `RST(ResetCode::RelayRecovering, "RELAY_RECOVERING")`.
-    /// 4. Closes the prior Home registration connection so Home must re-authenticate via Ed25519
+    /// Serialized under the per-route mutation mutex so hibernation wake NEVER races with an
+    /// in-flight registration, `RevocationSync`, or `RotateRouteGen` durable save:
+    /// 1. Acquires the per-route mutex and rehydrates `durable_rev` / durable metadata from `RouteMetadataStore`.
+    /// 2. Transitions the route to `RelayState::AwaitingHomeReregisterAndRevocationSync` and clears ownership.
+    /// 3. Wipes volatile in-memory ticket/revocation state (retaining durable metadata including
+    ///    pinned pubkey, `current_route_gen`, `durable_rev`, and immutable `last_rotation_receipt`).
+    /// 4. Resets ALL active bridged streams with `RST(ResetCode::RelayRecovering, "RELAY_RECOVERING")`.
+    /// 5. Closes the prior Home registration connection so Home must re-authenticate via Ed25519
     ///    and push an authoritative `RevocationSync` before ANY client `OPEN` is accepted again.
-    pub fn simulate_hibernation_wake(&self, home_route_id: &str) -> usize {
-        let _ = self.inner.ensure_home_slot(home_route_id);
+    pub async fn simulate_hibernation_wake(&self, home_route_id: &str) -> usize {
+        let route_lock = self.inner.route_mutation_lock(home_route_id);
         let (resets, old_home_mux) = {
+            let _route_guard = route_lock.lock().await;
+            let _ = self.inner.ensure_home_slot_async(home_route_id).await;
             let mut homes = self.inner.lock_homes();
             let slot = homes.entry(home_route_id.to_string()).or_insert_with(|| {
                 HomeSlot::from_state_machine(DoHibernationStateMachine::new(home_route_id.to_string()))
             });
             slot.do_sm.on_hibernation_wake();
+            slot.home_conn_id = 0;
             let old_home = slot.home_mux.take();
             let bridges: Vec<ActiveBridge> = slot.bridges.drain().map(|(_, b)| b).collect();
             (bridges, old_home)
@@ -541,9 +563,12 @@ async fn handle_home_connection(
     let my_conn_id = inner.next_conn_id.fetch_add(1, Ordering::Relaxed);
 
     // Serialize registration ownership check + durable metadata save + in-memory commit per route!
+    // Registration is staged via `prepare_home_register` WITHOUT mutating `RelayState` until
+    // AFTER durable `save_metadata(...)` succeeds, then atomically commits `home_conn_id` +
+    // `RelayState::AwaitingRevocationSync` under the lock!
     let (route_gen, prev_home_to_close, prev_bridges_to_reset) = {
         let _route_guard = route_lock.lock().await;
-        if let Err(e) = inner.ensure_home_slot(&home_route_id) {
+        if let Err(e) = inner.ensure_home_slot_async(&home_route_id).await {
             let _ = mux.send_control(ControlMessage::ControlError {
                 code: ResetCode::ProtocolError,
                 reason: e.to_string(),
@@ -553,26 +578,16 @@ async fn handle_home_connection(
             return Err(e);
         }
 
-        let reg_res = {
+        let prepared = {
             let mut homes = inner.lock_homes();
             let slot = homes.entry(home_route_id.clone()).or_insert_with(|| {
                 HomeSlot::from_state_machine(DoHibernationStateMachine::new(home_route_id.clone()))
             });
-            let prev_pinned = slot.do_sm.pinned_home_pubkey;
-            let prev_min_gen = slot.do_sm.durable_min_route_gen;
-            let prev_state = slot.do_sm.state;
-            match slot.do_sm.on_home_register(&proof, &challenge_nonce, now_wall_ms()) {
-                Ok(()) => {
-                    let mut meta = slot.do_sm.to_durable_metadata();
-                    meta.durable_rev = slot.do_sm.durable_rev.saturating_add(1);
-                    Ok((proof.route_gen, meta, prev_pinned, prev_min_gen, prev_state))
-                }
-                Err(e) => Err(e),
-            }
+            slot.do_sm.prepare_home_register(&proof, &challenge_nonce, now_wall_ms())
         };
 
-        let (route_gen, candidate_meta, prev_pinned, prev_min_gen, prev_state) = match reg_res {
-            Ok(v) => v,
+        let prepared = match prepared {
+            Ok(p) => p,
             Err(e) => {
                 let _ = mux.send_control(ControlMessage::ControlError {
                     code: ResetCode::TicketInvalid,
@@ -584,16 +599,8 @@ async fn handle_home_connection(
             }
         };
 
-        // Persist durably BEFORE switching route ownership or acknowledging!
-        if let Err(e) = inner.save_metadata(candidate_meta.clone()).await {
-            {
-                let mut homes = inner.lock_homes();
-                if let Some(slot) = homes.get_mut(&home_route_id) {
-                    slot.do_sm.pinned_home_pubkey = prev_pinned;
-                    slot.do_sm.durable_min_route_gen = prev_min_gen;
-                    slot.do_sm.state = prev_state;
-                }
-            }
+        // Persist durably BEFORE mutating `RelayState`, switching route ownership, or acknowledging!
+        if let Err(e) = inner.save_metadata(prepared.durable_meta.clone()).await {
             let _ = mux.send_control(ControlMessage::ControlError {
                 code: ResetCode::ProtocolError,
                 reason: format!("persist home registration metadata failed: {e}"),
@@ -603,12 +610,15 @@ async fn handle_home_connection(
             return Err(e);
         }
 
+        let route_gen = prepared.route_gen;
         let (prev_home, prev_bridges) = {
             let mut homes = inner.lock_homes();
             let slot = homes.entry(home_route_id.clone()).or_insert_with(|| {
                 HomeSlot::from_state_machine(DoHibernationStateMachine::new(home_route_id.clone()))
             });
-            slot.do_sm.durable_rev = candidate_meta.durable_rev;
+            // Atomically commit registration (sets `RelayState::AwaitingRevocationSync` +
+            // `durable_rev` + `pinned_home_pubkey`) AND install the new `home_conn_id`!
+            slot.do_sm.commit_home_register(prepared);
             let prev_home = slot.home_mux.replace(Arc::clone(&mux));
             slot.home_conn_id = my_conn_id;
             let prev_bridges: Vec<ActiveBridge> = slot.bridges.drain().map(|(_, b)| b).collect();
@@ -1010,8 +1020,10 @@ async fn handle_home_connection(
 
     reject_opens.abort();
 
-    // Home disconnected: only clear slot if this connection is still the active Home owner.
+    // Home disconnected: acquire the SAME per-route mutation mutex and recheck `home_conn_id`
+    // so old Home disconnect cleanup can NEVER race with a replacement Home registration!
     let orphaned_bridges = {
+        let _route_guard = route_lock.lock().await;
         let mut homes = inner.lock_homes();
         if let Some(slot) = homes.get_mut(&home_route_id)
             && slot.home_conn_id == my_conn_id

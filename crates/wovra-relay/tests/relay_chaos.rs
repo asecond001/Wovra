@@ -684,7 +684,7 @@ async fn chaos_do_hibernation_wake_blocks_all_opens_until_reregister_and_revocat
     let _pre_home_stream = home1.accept_stream().await.unwrap().stream;
 
     // Trigger DO hibernation wake-up!
-    let killed = server.simulate_hibernation_wake("home-do");
+    let killed = server.simulate_hibernation_wake("home-do").await;
     assert_eq!(killed, 1);
     assert_eq!(server.home_state("home-do"), RelayState::AwaitingHomeReregisterAndRevocationSync);
 
@@ -1275,7 +1275,7 @@ async fn p1_1_durable_rotation_metadata_restart_overlap_and_idempotent_retry() {
 
     // Simulate DO hibernation wake -> re-register -> push RevocationSync with explicit expired overlap:
     // expired overlap must NOT revive gen-1!
-    server2.simulate_hibernation_wake("home-dur");
+    server2.simulate_hibernation_wake("home-dur").await;
     let mut home3 =
         RelayHomeClient::connect_tcp(addr2, "home-dur", 2, &owner_key, mux_cfg.clone()).await.unwrap();
     let expired_ts = now_wall_ms().saturating_sub(1_000);
@@ -2894,4 +2894,205 @@ async fn r3_p1_3_pre_accept_rst_cancels_pending_inbound_open_with_max_streams_1(
 
     c_mux.close();
     s_mux.close();
+}
+
+/// Round-4 P1 #1: `simulate_hibernation_wake` acquires the per-route mutation mutex and rehydrates
+/// `durable_rev`, so waking while a single-frame OR chunked `RevocationSync` save is paused at
+/// store entry never races or leaves `durable_rev` stale on subsequent Home re-registration.
+#[tokio::test]
+async fn r4_p1_1_hibernation_wake_serialized_with_in_flight_sync_save_and_reregister() {
+    for use_chunked in [false, true] {
+        let route_id = if use_chunked { "home-r4-wake-chunked" } else { "home-r4-wake-single" };
+        let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+        // durable_rev=1 is RegisterHome; durable_rev=2 is RevocationSync!
+        let store = Arc::new(PausableSaveStore::new(2));
+        let server = Arc::new(
+            RelayServer::bind(
+                loopback(),
+                RelayServerConfig {
+                    mux: mux_cfg.clone(),
+                    metadata_store: Arc::clone(&store) as Arc<dyn RouteMetadataStore>,
+                    ..RelayServerConfig::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let addr = server.local_addr();
+
+        let owner_key = HomeRegistrationKey::generate().unwrap();
+        let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-r4-wake", 1, None, 4).unwrap();
+
+        let mut home1 =
+            RelayHomeClient::connect_tcp(addr, route_id, 1, &owner_key, mux_cfg.clone()).await.unwrap();
+
+        let rec_for_h1 = dev_rec.clone();
+        let h1_sync = tokio::spawn(async move {
+            let res = if use_chunked {
+                home1.sync_revocations_chunked(1, None, vec![], vec![rec_for_h1]).await
+            } else {
+                home1.sync_revocations(1, vec![], vec![rec_for_h1]).await
+            };
+            (home1, res)
+        });
+
+        // Wait until home1's RevocationSync save (durable_rev=2) is paused right at store entry.
+        let store_wait = Arc::clone(&store);
+        let paused_meta =
+            tokio::task::spawn_blocking(move || store_wait.wait_until_paused(Duration::from_secs(3)))
+                .await
+                .unwrap();
+        assert_eq!(paused_meta.durable_rev, 2);
+
+        // Invoke `simulate_hibernation_wake` while the sync save is paused -> MUST serialize
+        // behind the per-route mutex instead of racing!
+        let server_wake = Arc::clone(&server);
+        let route_wake = route_id.to_string();
+        let mut wake_task =
+            tokio::spawn(async move { server_wake.simulate_hibernation_wake(&route_wake).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut wake_task).await.is_err(),
+            "simulate_hibernation_wake must serialize behind in-flight RevocationSync save"
+        );
+
+        // Resume paused save -> sync completes, then wake acquires mutex & resets route cleanly!
+        store.resume();
+        let (home1, h1_res) = tokio::time::timeout(Duration::from_secs(5), h1_sync).await.unwrap().unwrap();
+        assert!(h1_res.is_ok());
+        tokio::time::timeout(Duration::from_secs(5), wake_task).await.unwrap().unwrap();
+        assert_eq!(server.home_state(route_id), RelayState::AwaitingHomeReregisterAndRevocationSync);
+
+        // Fresh Home Ed25519 re-registration + RevocationSync MUST succeed cleanly (no stale
+        // `durable_rev 2 <= existing 2` error)!
+        let mut home2 = RelayHomeClient::connect_tcp(addr, route_id, 1, &owner_key, mux_cfg.clone())
+            .await
+            .expect("fresh Home re-registration after serialized hibernation wake must succeed");
+        let active = if use_chunked {
+            home2
+                .sync_revocations_chunked(2, None, vec![], vec![dev_rec])
+                .await
+                .expect("chunked RevocationSync after wake must succeed")
+        } else {
+            home2
+                .sync_revocations(2, vec![], vec![dev_rec])
+                .await
+                .expect("single-frame RevocationSync after wake must succeed")
+        };
+        assert!(active);
+        assert_eq!(server.home_state(route_id), RelayState::Active);
+
+        let c_ok = RelayClient::connect_tcp(
+            addr,
+            route_id,
+            &dev_secret,
+            TicketPurpose::DeviceStream,
+            TicketTransport::Header,
+            mux_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        c_ok.close();
+        home1.close();
+        home2.close();
+    }
+}
+
+/// Round-4 P1 #2: Replacement Home registration is staged WITHOUT mutating `RelayState` until
+/// AFTER durable `save` succeeds, and old Home disconnect cleanup acquires the SAME per-route
+/// mutex and rechecks `home_conn_id`, so dropping old Home during a paused replacement save
+/// NEVER leaves the replacement Home stuck in `AwaitingHomeReregisterAndRevocationSync`!
+#[tokio::test]
+async fn r4_p1_2_replacement_registration_staged_and_serialized_against_old_home_disconnect() {
+    for use_chunked in [false, true] {
+        let route_id = if use_chunked { "home-r4-repl-chunked" } else { "home-r4-repl-single" };
+        let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+        // rev 1 = old Home register, rev 2 = old Home sync, rev 3 = replacement Home register!
+        let store = Arc::new(PausableSaveStore::new(3));
+        let server = RelayServer::bind(
+            loopback(),
+            RelayServerConfig {
+                mux: mux_cfg.clone(),
+                metadata_store: Arc::clone(&store) as Arc<dyn RouteMetadataStore>,
+                ..RelayServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        let owner_key = Arc::new(HomeRegistrationKey::generate().unwrap());
+        let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-r4-repl", 1, None, 4).unwrap();
+
+        // 1. Old Home registers (rev=1) and syncs (rev=2) -> Active.
+        let mut home1 =
+            RelayHomeClient::connect_tcp(addr, route_id, 1, &owner_key, mux_cfg.clone()).await.unwrap();
+        assert!(home1.sync_revocations(1, vec![], vec![dev_rec.clone()]).await.unwrap());
+        assert_eq!(server.home_state(route_id), RelayState::Active);
+
+        // 2. Start replacement Home registration (pauses at store entry with durable_rev=3!).
+        let key2 = Arc::clone(&owner_key);
+        let cfg2 = mux_cfg.clone();
+        let route2 = route_id.to_string();
+        let h2_connect =
+            tokio::spawn(async move { RelayHomeClient::connect_tcp(addr, &route2, 1, &key2, cfg2).await });
+
+        let store_wait = Arc::clone(&store);
+        let paused_reg =
+            tokio::task::spawn_blocking(move || store_wait.wait_until_paused(Duration::from_secs(3)))
+                .await
+                .unwrap();
+        assert_eq!(paused_reg.durable_rev, 3);
+
+        // Verify replacement registration has NOT prematurely mutated RelayState before save!
+        assert_eq!(server.home_state(route_id), RelayState::Active);
+
+        // 3. Drop/close old Home while replacement registration is paused in durable save, and
+        //    give old Home's disconnect handler time to hit `route_lock.lock().await`!
+        home1.close();
+        drop(home1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 4. Release replacement registration save -> commits `home_conn_id` +
+        //    `AwaitingRevocationSync` atomically, then old Home's cleanup acquires `route_lock`,
+        //    rechecks `home_conn_id` (mismatch!), and leaves replacement Home untouched!
+        store.resume();
+        let mut home2 = tokio::time::timeout(Duration::from_secs(5), h2_connect)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("replacement Home registration must succeed");
+
+        // Give old Home's serialized disconnect cleanup a chance to run and prove it did NOT
+        // clobber `home2`'s `AwaitingRevocationSync` state!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(server.home_state(route_id), RelayState::AwaitingRevocationSync);
+
+        // Both single-frame AND chunked RevocationSync on replacement Home MUST succeed cleanly!
+        let active = if use_chunked {
+            home2
+                .sync_revocations_chunked(2, None, vec![], vec![dev_rec])
+                .await
+                .expect("chunked RevocationSync on replacement Home must succeed")
+        } else {
+            home2
+                .sync_revocations(2, vec![], vec![dev_rec])
+                .await
+                .expect("single-frame RevocationSync on replacement Home must succeed")
+        };
+        assert!(active);
+        assert_eq!(server.home_state(route_id), RelayState::Active);
+
+        let c_ok = RelayClient::connect_tcp(
+            addr,
+            route_id,
+            &dev_secret,
+            TicketPurpose::DeviceStream,
+            TicketTransport::Header,
+            mux_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        c_ok.close();
+        home2.close();
+    }
 }
