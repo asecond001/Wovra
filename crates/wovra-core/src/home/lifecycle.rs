@@ -70,8 +70,10 @@ pub(super) fn settle(tx: &mut Tx<'_>, task: &str, cause: &str) {
         // For a person, or for a late usage report.
     } else if never_started {
         requeue(tx, &mut t, "previous attempt never started", cause);
-    } else if t.retry_safe && t.auto_retries == 0 {
-        t.auto_retries = 1;
+    } else if t.retry_safe
+        && t.auto_retries < tx.u().policy.as_ref().map_or(1, |p| p.lead_bounds.max_auto_retries.min(1))
+    {
+        t.auto_retries += 1;
         requeue(tx, &mut t, "retrying a repeatable task once", cause);
     }
 }
@@ -136,6 +138,10 @@ pub(super) fn dispatch(tx: &mut Tx<'_>) {
         };
         let w = tx.ws().clone();
         t.fence += 1;
+        // P0 #9: Freeze the runner's physical host_id and binding_gen at lease time so a later
+        // BindHost change NEVER retroactively alters the recorded executor host!
+        let (host_id, host_binding_gen) =
+            tx.u().hosts.get(&pass.runner).map(|h| (h.host_id.clone(), h.binding_gen)).unwrap_or_default();
         let a = Attempt {
             // Epoch is part of the id, so a restored Home never reissues an id
             // that a runner has already claimed for the previous one.
@@ -153,6 +159,8 @@ pub(super) fn dispatch(tx: &mut Tx<'_>) {
             started: false,
             operator_isolated: false,
             inputs: BTreeMap::new(),
+            host_id,
+            host_binding_gen,
         };
         if let Some(x) = tx.u().tasks.get(&t.id).cloned()
             && tx.budget(|b| b.grant(&x.parent_budget, &a.id, &t.id, t.fence, pass.units)).is_err()
@@ -194,9 +202,14 @@ pub(super) fn finish_verification(tx: &mut Tx<'_>, task: &str, rev: u64, passed:
 }
 
 /// Builds the commit that a finished task outside any graph can be published as.
+/// P0 #6: Uses ONLY the `frozen_root` captured at admission (never mutable `SetRepoRoot`).
 fn prepare_publish(tx: &mut Tx<'_>, t: &Task) {
-    let key = tx.u().tasks.get(&t.id).and_then(|x| x.publish_key.clone());
-    let (Some(key), Some(root)) = (key, tx.u().repo.clone()) else { return };
+    let ext = tx.u().tasks.get(&t.id).cloned();
+    let (Some(key), Some(root)) =
+        (ext.as_ref().and_then(|x| x.publish_key.clone()), ext.and_then(|x| x.frozen_root))
+    else {
+        return;
+    };
     let gen_before = tx.u().publishes.get(&key).map_or(0, |p| p.integration_gen);
     let p = TaskPublish { key, task: t.id.clone(), root, integration_gen: gen_before + 1, candidate: None };
     tx.put_u(UnifiedChange::TaskPublish(p.clone()));
@@ -224,7 +237,9 @@ pub(super) fn request_publish(tx: &mut Tx<'_>, s: &EffectSubject) -> Result<(), 
 pub(super) fn resume_actions(tx: &mut Tx<'_>) {
     let probes: Vec<_> =
         tx.base.effects.keys().filter_map(|e| tx.effect(e)).filter(|e| effect_unresolved(e.state)).collect();
-    probes.into_iter().for_each(|e| tx.act(Action::ProbeRemote { action_id: e.action_id }));
+    probes.into_iter().for_each(|e| {
+        tx.act(Action::ProbeRemote { action_id: e.action_id, send_gen: u64::from(e.sends) });
+    });
     for t in tx.live_tasks().into_iter().filter(|t| t.state == TaskState::Verifying) {
         if !tx.u().tasks.contains_key(&t.id) {
             tx.act(Action::Verify { task: t.id, rev: t.rev, manifest: t.manifest });

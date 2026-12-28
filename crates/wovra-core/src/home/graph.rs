@@ -197,11 +197,33 @@ pub fn plan_digest(p: &v1::GraphPlan) -> Digest32 {
     p.nodes.iter().fold(c, |c, n| c.bytes(&spec_digest(n))).finish()
 }
 
-fn trust_policy(p: &CorePolicy, verify_cmd: &str) -> Digest32 {
+/// Resolves a verification command reference against the workspace's authoritative trusted
+/// templates (P0 #3). Raw unverified shell strings are strictly refused.
+pub(super) fn resolve_verify_template(
+    policy: &CorePolicy,
+    verify_ref: &str,
+) -> Result<VerifyTemplate, Reject> {
+    let key = verify_ref.trim();
+    if key.is_empty() {
+        return Err(denied("verification command must name a trusted workspace template"));
+    }
+    if let Some(t) = policy.verify_templates.get(key) {
+        return Ok(t.clone());
+    }
+    if let Some(t) = policy.verify_templates.values().find(|t| t.command == key) {
+        return Ok(t.clone());
+    }
+    Err(denied(format!("verify command {key:?} is not a trusted workspace verification template")))
+}
+
+fn trust_policy(p: &CorePolicy, tmpl: &VerifyTemplate) -> Digest32 {
     Canon::new("wovra/trust-policy/v1")
         .num(p.allow_single_host_self_verify.into())
-        .num(p.mac_only_verify.contains(verify_cmd).into())
-        .str(verify_cmd)
+        .num(tmpl.mac_only.into())
+        .num(tmpl.requires_history_access.into())
+        .str(&tmpl.id)
+        .str(&tmpl.command)
+        .list(&tmpl.required_needs)
         .finish()
 }
 
@@ -268,6 +290,42 @@ pub(super) fn budget_reject(e: budget::BudgetError) -> Reject {
     Reject::new(code, e.text())
 }
 
+/// Ensures a durable `CommandControlState` exists for `parent_budget`.
+pub(super) fn ensure_control(
+    tx: &mut Tx<'_>,
+    parent_budget: &str,
+    origin_command_id: &str,
+) -> CommandControlState {
+    if let Some(c) = tx.u().command_controls.get(parent_budget) {
+        return c.clone();
+    }
+    let ctrl = CommandControlState {
+        parent_budget: parent_budget.to_owned(),
+        origin_command_id: origin_command_id.to_owned(),
+        started_at_mono_ms: tx.now.mono_ms,
+        replans: 0,
+        clarifications: 0,
+        subagents_spawned: 0,
+        tool_calls: 0,
+        seen_plan_digests: BTreeSet::new(),
+        seen_replan_triggers: BTreeSet::new(),
+    };
+    tx.put_u(UnifiedChange::CommandControl(ctrl.clone()));
+    ctrl
+}
+
+pub(super) fn check_duration(tx: &Tx<'_>, ctrl: &CommandControlState) -> Result<(), Reject> {
+    let max_ms = tx
+        .u()
+        .policy
+        .as_ref()
+        .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
+    if max_ms > 0 && tx.now.mono_ms.saturating_sub(ctrl.started_at_mono_ms) > max_ms {
+        return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+    }
+    Ok(())
+}
+
 /// Creates a graph, or the next version of one. Every way to a plan ends here, and either all
 /// of it happens or, because the caller drops the transaction on an error, none.
 pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Graph, Reject> {
@@ -277,6 +335,9 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
     if p.plan.max_concurrency > max_parallel.min(wovra_protocol::MAX_GRAPH_CONCURRENCY) {
         return Err(denied("the plan asks for more parallel work than is allowed"));
     }
+    // P0 #3: Resolve combo_test_cmd against trusted workspace verification templates too!
+    let _combo_tmpl = resolve_verify_template(&policy, &p.plan.combo_test_cmd)?;
+    let new_digest = plan_digest(p.plan);
     let prev = tx.u().graphs.get(p.graph_id).cloned();
     if let Some(g) = &prev {
         if g.finished() || g.status == GraphStatus::CancelRequested || g.session != p.session {
@@ -285,6 +346,22 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
         if p.plan.budget_units > g.budget_units {
             return Err(Reject::new(ErrorCode::BudgetExceeded, "a new plan cannot raise the graph budget"));
         }
+        // P1 #13: Enforce durable replan bounds and deterministic convergence on duplicate/unchanged plans.
+        let mut ctrl = ensure_control(tx, &g.parent_budget, p.command);
+        check_duration(tx, &ctrl)?;
+        if ctrl.replans >= policy.lead_bounds.max_replans {
+            return Err(Reject::new(ErrorCode::BudgetExceeded, "maximum replan limit exceeded"));
+        }
+        if p.parent.is_some() && (new_digest == g.plan_digest || ctrl.seen_plan_digests.contains(&new_digest))
+        {
+            return Err(Reject::new(
+                ErrorCode::VersionConflict,
+                "unchanged or duplicate plan proposal rejected for convergence",
+            ));
+        }
+        ctrl.replans += 1;
+        ctrl.seen_plan_digests.insert(new_digest);
+        tx.put_u(UnifiedChange::CommandControl(ctrl));
     }
     // A graph keeps the root it started from; another root needs another graph.
     let root = prev.as_ref().map_or(repo, |g| g.root.clone());
@@ -302,11 +379,19 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
     let mut new_units = 0u64;
     for id in &check.order {
         let n = specs[id.as_str()];
+        // P0 #3: Resolve every node's verify_cmd against trusted workspace verification templates!
+        let tmpl = resolve_verify_template(&policy, &n.verify_cmd)?;
         let (write_paths, read_paths) = node_paths(n);
+        let mut all_needs = n.needs.clone();
+        for req in &tmpl.required_needs {
+            if !all_needs.contains(req) {
+                all_needs.push(req.clone());
+            }
+        }
         let ask = Ask {
             write: &write_paths,
             read: &read_paths,
-            needs: &n.needs,
+            needs: &all_needs,
             engine: &n.engine,
             model: &n.model,
             units: n.budget_units,
@@ -327,7 +412,7 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
             spec_digest: spec_digest(n),
             closure_digest: closure(&root.base, &n.deps, &nodes),
             policy_digest,
-            trust_policy_digest: trust_policy(&policy, &n.verify_cmd),
+            trust_policy_digest: trust_policy(&policy, &tmpl),
             reused_from_task: None,
             accepted: None,
             waiting_path: false,
@@ -372,10 +457,16 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
                     "the plan exceeds the budget of its command",
                 ));
             }
+            let mut ctrl = ensure_control(tx, id, p.command);
+            ctrl.seen_plan_digests.insert(new_digest);
+            tx.put_u(UnifiedChange::CommandControl(ctrl));
             (id.clone(), false, p.plan.budget_units)
         }
         (None, None) => {
             let id = open_budget(tx, p.creator, "", p.command, &policy.pricing_version, p.plan.budget_units)?;
+            let mut ctrl = ensure_control(tx, &id, p.command);
+            ctrl.seen_plan_digests.insert(new_digest);
+            tx.put_u(UnifiedChange::CommandControl(ctrl));
             (id, true, p.plan.budget_units)
         }
     };
@@ -453,45 +544,58 @@ fn verifier_check(tx: &Tx<'_>, g: &Graph, nodes: &BTreeMap<String, GraphNode>) -
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut all_needs: BTreeSet<String> = BTreeSet::new();
     let policy = tx.u().policy.clone().unwrap_or_default();
+    let combo_tmpl = resolve_verify_template(&policy, &g.plan.combo_test_cmd).map_err(|_| ())?;
+    all_needs.extend(combo_tmpl.required_needs.iter().cloned());
+    let mut all_mac_only = combo_tmpl.mac_only;
     for (id, n) in nodes {
         let spec = specs[id.as_str()];
-        all_needs.extend(spec.needs.iter().cloned());
+        let tmpl = resolve_verify_template(&policy, &spec.verify_cmd).map_err(|_| ())?;
+        all_mac_only &= tmpl.mac_only;
+        let mut node_needs: BTreeSet<String> = spec.needs.iter().cloned().collect();
+        node_needs.extend(tmpl.required_needs.iter().cloned());
+        all_needs.extend(node_needs.iter().cloned());
         if let Some(a) = &n.accepted {
-            done.insert(a.executor_host.clone());
+            // P0 #9: Retain the complete set of all upstream + own execution host_ids!
+            if a.executor_hosts.is_empty() {
+                if !a.executor_host.is_empty() {
+                    done.insert(a.executor_host.clone());
+                }
+            } else {
+                done.extend(a.executor_hosts.iter().cloned());
+            }
             continue;
         }
+        let needs_vec: Vec<String> = node_needs.iter().cloned().collect();
         let ask = Ask {
             write: &n.write_paths,
             read: &n.read_paths,
-            needs: &spec.needs,
+            needs: &needs_vec,
             engine: &spec.engine,
             model: &spec.model,
             units: spec.budget_units,
         };
-        let needs = spec.needs.iter().cloned().collect();
         executors.push(
-            jobs::online_hosts(tx, &g.session, &needs)
+            jobs::online_hosts(tx, &g.session, &node_needs)
                 .into_iter()
                 .filter(|h| device_allows(&policy, &h.device, &ask))
                 .map(|h| h.host_id)
                 .collect(),
         );
     }
+    // P0 #3: Graph BuildCandidate & IntegrateGraph ALWAYS require `history_access == true`!
     let verifiers: BTreeSet<String> = jobs::online_hosts(tx, &g.session, &all_needs)
         .into_iter()
-        .filter(|h| h.can_verify)
+        .filter(|h| h.can_verify && h.history_access)
         .map(|h| h.host_id)
         .collect();
     let keeps_working = |v: &String| executors.iter().all(|e| e.iter().any(|h| h != v));
     if let Some(v) = verifiers.iter().find(|v| !done.contains(*v) && keeps_working(v)) {
         return Ok(Some(v.clone()));
     }
-    let commands = nodes.keys().map(|id| &specs[id.as_str()].verify_cmd).chain([&g.plan.combo_test_cmd]);
-    let mac_only = commands.into_iter().all(|c| policy.mac_only_verify.contains(c));
-    match jobs::only_online_mac(tx, &g.session, &all_needs) {
+    match jobs::only_online_mac(tx, &g.session, &all_needs, true) {
         Some(mac)
             if policy.allow_single_host_self_verify
-                && mac_only
+                && all_mac_only
                 && verifiers.iter().all(|v| *v == mac)
                 && done.iter().all(|h| *h == mac)
                 && executors.iter().all(|e| e.contains(&mac)) =>
@@ -723,18 +827,32 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
             continue;
         };
         if t.state == TaskState::Succeeded {
-            // Only a receipt of this version's own verification counts.
+            // P0 #4: Only accept a node once stop proof, billing, and effects are settled AND
+            // this version's verification job passed!
+            if !t.unproven.is_empty() || tx.u().budget.cost_unknown(&t.id) || tx.has_unresolved_effects(&t.id)
+            {
+                live = true;
+                continue;
+            }
             let Some(job) = jobs::passed_verification(tx, &t, Some((&g.id, g.version))) else { continue };
+            let executor_hosts = jobs::all_upstream_hosts(tx, &t.id);
             let executor = t
                 .last_attempt
                 .as_ref()
                 .and_then(|a| tx.attempt(a))
-                .and_then(|a| tx.u().host_of(&a.runner).map(str::to_owned))
+                .map(|a| {
+                    if !a.host_id.is_empty() {
+                        a.host_id
+                    } else {
+                        tx.u().host_of(&a.runner).unwrap_or_default().to_owned()
+                    }
+                })
                 .unwrap_or_default();
             n.accepted = Some(NodeAcceptance {
                 task: t.id.clone(),
                 manifest: t.manifest.clone(),
                 executor_host: executor,
+                executor_hosts,
                 trust: job.trust(),
             });
             put_node(tx, g, n.clone(), "");
@@ -773,6 +891,17 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
             }
             continue;
         }
+        // P1 #13: Respect durable subagent spawn bound per command.
+        let max_sub = tx
+            .u()
+            .policy
+            .as_ref()
+            .map_or(LeadBounds::default().max_subagents, |p| p.lead_bounds.max_subagents);
+        if let Some(ctrl) = tx.u().command_controls.get(&g.parent_budget)
+            && ctrl.subagents_spawned >= max_sub
+        {
+            continue;
+        }
         let n = start_node(tx, g, spec, n.clone(), &nodes);
         nodes.insert(spec.node_id.clone(), n);
     }
@@ -785,6 +914,19 @@ fn start_node(
     mut n: GraphNode,
     nodes: &BTreeMap<String, GraphNode>,
 ) -> GraphNode {
+    if let Some(mut ctrl) = tx.u().command_controls.get(&g.parent_budget).cloned() {
+        ctrl.subagents_spawned += 1;
+        tx.put_u(UnifiedChange::CommandControl(ctrl));
+    }
+    let tmpl = tx.u().policy.as_ref().and_then(|p| resolve_verify_template(p, &spec.verify_cmd).ok());
+    let mut needs = spec.needs.clone();
+    if let Some(t) = &tmpl {
+        for req in &t.required_needs {
+            if !needs.contains(req) {
+                needs.push(req.clone());
+            }
+        }
+    }
     let mut salt = 0;
     let id = loop {
         let id = Canon::new("wovra/node-task/v1")
@@ -810,12 +952,16 @@ fn start_node(
         repo_id: g.root.repo_id.clone(),
         write_paths: n.write_paths.clone(),
         read_paths: n.read_paths.clone(),
-        verify_cmd: spec.verify_cmd.clone(),
+        verify_cmd: tmpl.as_ref().map_or_else(|| spec.verify_cmd.clone(), |t| t.command.clone()),
+        verify_template_id: tmpl.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+        requires_history_access: tmpl.as_ref().is_some_and(|t| t.requires_history_access),
+        mac_only_verify: tmpl.as_ref().is_some_and(|t| t.mac_only),
         engine: spec.engine.clone(),
         model: spec.model.clone(),
         policy_digest: n.policy_digest,
         node: Some(n.key.clone()),
         publish_key: None,
+        frozen_root: None,
         parent_budget: g.parent_budget.clone(),
         budget_units: spec.budget_units,
         turn_id: None,
@@ -825,12 +971,14 @@ fn start_node(
     let mut t = Task::new(&id, &g.session, &g.creator);
     t.input = wovra_protocol::hex(&n.spec_digest);
     t.base = g.root.base.clone();
-    t.needs = spec.needs.clone();
+    t.needs = needs;
     lifecycle::requeue(tx, &mut t, "", &g.id);
     tx.u().nodes.get(&n.key).cloned().unwrap_or(n)
 }
 
 /// Set 2: the task or job whose paths would collide, other than `me`.
+/// P0 #4: Retains path locks while ANY task on that path is non-terminal, has unproven stop,
+/// has `CostUnknown`, or has unresolved effects!
 pub(super) fn path_holder(tx: &Tx<'_>, me: &str, repo: &str, paths: &[String]) -> Option<String> {
     let u = tx.u();
     let task = u.tasks.values().find(|x| {
@@ -841,7 +989,11 @@ pub(super) fn path_holder(tx: &Tx<'_>, me: &str, repo: &str, paths: &[String]) -
                 // Standalone work takes its paths with its first attempt; merely queued, it
                 // holds nothing. A node has a task only once its paths were free.
                 let admitted = x.node.is_some() || t.last_attempt.is_some();
-                admitted && (!is_terminal(t.state) || !t.unproven.is_empty())
+                admitted
+                    && (!is_terminal(t.state)
+                        || !t.unproven.is_empty()
+                        || u.budget.cost_unknown(&x.task)
+                        || tx.has_unresolved_effects(&x.task))
             })
     });
     let job = || {
@@ -893,7 +1045,8 @@ pub(super) fn node_may_run(tx: &Tx<'_>, key: &NodeRef) -> bool {
 
 // -------------------------------------------------------------- integration
 
-/// Requires a passing verification of every node under the current version.
+/// Requires a passing verification of every node under the current version, plus settled
+/// stop proofs, billing, and effects across all graph tasks (P0 #4).
 fn integrate(tx: &mut Tx<'_>, g: &mut Graph) {
     let nodes = tx.u().nodes_of(&g.id, g.version);
     let complete = g.plan.nodes.iter().all(|s| nodes.get(&s.node_id).is_some_and(|n| n.accepted.is_some()));
@@ -902,6 +1055,18 @@ fn integrate(tx: &mut Tx<'_>, g: &mut Graph) {
     }
     if effects_v2::unresolved_for_graph(tx, &g.id) {
         return set(tx, g, GraphStatus::ReadyToIntegrate, Some(GraphWait::PublishUnknown), "");
+    }
+    let clean = tx.u().tasks_of(&g.id).iter().all(|tid| {
+        tx.task(tid).is_none_or(|t| t.unproven.is_empty())
+            && !tx.u().budget.cost_unknown(tid)
+            && !tx.has_unresolved_effects(tid)
+    }) && !tx
+        .u()
+        .jobs
+        .values()
+        .any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(gid, _)| gid == &g.id));
+    if !clean {
+        return set(tx, g, GraphStatus::ReadyToIntegrate, Some(GraphWait::StopProof), "");
     }
     g.integration_gen += 1;
     g.candidate = None;
@@ -942,7 +1107,15 @@ fn integration_result(tx: &mut Tx<'_>, g: &mut Graph) {
             }
         }
         Some(test) => {
-            g.candidate = candidate;
+            // P0 #5: Bind the verified IntegrateGraph test digest and test log object into the candidate!
+            let finalized = candidate.map(|mut c| {
+                if let Some(r) = &test.receipt {
+                    c.test_digest = r.result_digest;
+                    c.test_log_object_sha256 = r.log_object_sha256;
+                }
+                c
+            });
+            g.candidate = finalized;
             g.trust = weaker(g.trust, weaker(build.trust(), test.trust()));
             set(tx, g, GraphStatus::AwaitingPublishApproval, None, "");
             // It can only fail for a reason that a later, explicit request will name.
@@ -960,6 +1133,11 @@ fn close_budgets(tx: &mut Tx<'_>) {
         .values()
         .filter(|p| !p.closed && p.reserved == 0)
         .filter(|p| u.graphs.values().all(|g| g.parent_budget != p.id || g.finished()))
+        .filter(|p| {
+            !u.jobs.values().any(|j| {
+                j.parent_budget == p.id && !matches!(j.state, JobState::Released | JobState::Settled)
+            })
+        })
         .filter(|p| {
             u.tasks
                 .values()
@@ -1080,6 +1258,29 @@ pub(super) fn replan(tx: &mut Tx<'_>, cmd: &str, m: &v1::TriggerReplan) -> Res {
     if m.graph_version != g.version || m.expected_rev != g.rev {
         return Err(conflict(&g, "graph changed"));
     }
+    // P1 #13: Bind TriggerReplan to `(origin_command_id, current_graph_version)` and reject
+    // blind unchanged re-admissions when nothing in policy/trust/failure changed!
+    let mut ctrl = ensure_control(tx, &g.parent_budget, cmd);
+    let trigger_key = (ctrl.origin_command_id.clone(), g.version);
+    if !ctrl.seen_replan_triggers.insert(trigger_key) {
+        return Err(conflict(&g, "replan already triggered for this command and graph version"));
+    }
+    let policy_changed = tx.u().policy.as_ref().is_some_and(|pol| {
+        let nodes = tx.u().nodes_of(&g.id, g.version);
+        g.plan.nodes.iter().any(|spec| {
+            let Ok(tmpl) = resolve_verify_template(pol, &spec.verify_cmd) else {
+                return true;
+            };
+            let new_tp = trust_policy(pol, &tmpl);
+            nodes.get(&spec.node_id).is_some_and(|n| n.trust_policy_digest != new_tp)
+        })
+    });
+    let reason_non_empty = !m.reason.trim().is_empty();
+    let stalled = matches!(g.status, GraphStatus::Paused | GraphStatus::Conflict);
+    if !policy_changed && !stalled && !reason_non_empty {
+        return Err(conflict(&g, "replan requires a policy change, failure/conflict, or explicit reason"));
+    }
+    tx.put_u(UnifiedChange::CommandControl(ctrl));
     readmit(tx, &g, cmd)
 }
 

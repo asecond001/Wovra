@@ -85,7 +85,16 @@ pub(super) fn command<'a>(
         Err(e @ ProtocolError::NotCanonical) => return refuse(ErrorCode::Unsupported, e.to_string()),
         Err(e) => return refuse(ErrorCode::InvalidMessage, e.to_string()),
     };
-    if !tx.active_mode() && !matches!(kind, Kind::ConfirmIsolation(_)) {
+    // ADR-002 §3.3 #2: Legacy one-step ConfirmIsolation is permanently disabled; recovery MUST
+    // go through the 3 independent restore_instance_id-bound local operations
+    // (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome).
+    if matches!(kind, Kind::ConfirmIsolation(_)) {
+        return refuse(
+            ErrorCode::Unsupported,
+            "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
+        );
+    }
+    if !tx.active_mode() {
         return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
     }
     // Known on the wire, but nothing here executes them yet. No receipt is kept, so the same
@@ -356,7 +365,10 @@ fn execute(tx: &mut Tx<'_>, d: &Device, cmd: &str, kind: &Kind) -> Res {
             }
             admin_ok()
         }
-        Kind::ConfirmIsolation(m) => restore::confirm(tx, &m.evidence).and_then(|()| admin_ok()),
+        Kind::ConfirmIsolation(_) => Err(Reject::new(
+            ErrorCode::Unsupported,
+            "legacy ConfirmIsolation is unsupported; use 3-phase restore",
+        )),
         Kind::CreateGraph(m) => graph::create(tx, d, cmd, m).and_then(|()| admin_ok()),
         Kind::DecideGraphPlan(m) => graph::decide_plan(tx, d, cmd, m).and_then(|()| admin_ok()),
         Kind::CancelGraph(m) => graph::cancel_command(tx, d, cmd, m).and_then(|()| admin_ok()),
@@ -614,6 +626,27 @@ fn confirm_stopped(tx: &mut Tx<'_>, t: &mut Task) {
 /// Runs a command that the wire does not carry yet, under the rules of those it does: one
 /// receipt per command id, and a refusal is remembered like a success.
 pub(super) fn local<'a>(
+    tx: Tx<'a>,
+    from: &Identity,
+    cmd: &str,
+    digest: Digest32,
+    role: Role,
+    session: Option<String>,
+    run: impl FnOnce(&mut Tx<'a>, &Device) -> Result<(Option<Task>, String), Reject>,
+) -> Decision {
+    if !tx.base.unified_enabled {
+        let r = Reject::new(ErrorCode::Unsupported, "this Home does not store such work");
+        return Decision {
+            send: vec![(from.device.clone(), Body::Error(r.clone().into_error(cmd)))],
+            refused: Some(r),
+            ..Decision::default()
+        };
+    }
+    local_input(tx, from, cmd, digest, role, session, run)
+}
+
+/// Same as [`local`], for input-ledger operations that persist purely through core `Change` rows.
+pub(super) fn local_input<'a>(
     mut tx: Tx<'a>,
     from: &Identity,
     cmd: &str,
@@ -646,9 +679,6 @@ pub(super) fn local<'a>(
             tx.refused = Some(r.clone());
         }
         return tx.finish();
-    }
-    if !s.unified_enabled {
-        return refuse(ErrorCode::Unsupported, "this Home does not store such work");
     }
     if !tx.active_mode() {
         return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work");

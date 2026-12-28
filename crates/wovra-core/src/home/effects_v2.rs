@@ -57,6 +57,8 @@ fn publish_digest(b: &PublishBinding) -> Digest32 {
         .bytes(&c.diff_object_sha256)
         .num(c.diff_complete.into())
         .bytes(&c.test_digest)
+        .bytes(&c.test_log_object_sha256)
+        .str(&c.publish_ref)
         .finish()
 }
 
@@ -256,9 +258,20 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
             };
             let nodes = u.nodes_of(id, *version);
             let complete = nodes.len() == g.plan.nodes.len() && nodes.values().all(|n| n.accepted.is_some());
+            // P0 #4: Every task and job of this graph (across all versions) must have settled stop
+            // proof, settled billing (no CostUnknown / overrun), and no unresolved task effects.
+            let graph_clean = u.tasks_of(id).iter().all(|tid| {
+                tx.task(tid).is_none_or(|t| t.unproven.is_empty())
+                    && !u.budget.cost_unknown(tid)
+                    && !tx.has_unresolved_effects(tid)
+            }) && !u
+                .jobs
+                .values()
+                .any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(gid, _)| gid == id));
             if g.version != *version
                 || g.status != GraphStatus::AwaitingPublishApproval
                 || !complete
+                || !graph_clean
                 || !passed(JobKind::BuildCandidate)
                 || !passed(JobKind::IntegrateGraph)
             {
@@ -284,8 +297,13 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
             }
             let t = tx
                 .task(&p.task)
-                .filter(|t| t.state == TaskState::Succeeded && t.unproven.is_empty())
-                .ok_or_else(|| conflict("the task has not succeeded"))?;
+                .filter(|t| {
+                    t.state == TaskState::Succeeded
+                        && t.unproven.is_empty()
+                        && !u.budget.cost_unknown(&t.id)
+                        && !tx.has_unresolved_effects(&t.id)
+                })
+                .ok_or_else(|| conflict("the task has not succeeded or has unsettled stop/cost/effects"))?;
             let check = jobs::passed_verification(tx, &t, None)
                 .ok_or_else(|| conflict("the result was not verified"))?;
             let build = u
@@ -307,8 +325,19 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
             }
         }
     };
-    if !ready.binding.candidate.diff_complete {
-        return Err(conflict("the difference to be approved is incomplete"));
+    let c = &ready.binding.candidate;
+    let target_ref = format!("refs/heads/{}", ready.binding.root.target_branch);
+    if !c.diff_complete
+        || c.candidate_sha.is_empty()
+        || c.bundle_sha256 == [0; 32]
+        || c.diff_object_sha256 == [0; 32]
+        || c.test_digest == [0; 32]
+        || c.test_log_object_sha256 == [0; 32]
+        || c.publish_ref.is_empty()
+        || !c.publish_ref.starts_with("refs/heads/wovra/")
+        || c.publish_ref == target_ref
+    {
+        return Err(conflict("the candidate evidence or publish ref is incomplete"));
     }
     if ready.trust == VerificationTrust::Unspecified {
         return Err(conflict("the result was not verified"));
@@ -336,7 +365,9 @@ pub(super) fn propose_publish(tx: &mut Tx<'_>, s: EffectSubject, cause: &str) ->
         Some(e) if e.state == EffectState::Proposed => e,
         Some(_) => return Err(conflict("this publication was already decided")),
         None => EffectV2 {
-            action_id,
+            action_id: action_id.clone(),
+            intent_key: action_id,
+            canonical_request: None,
             kind: EffectKind::GitPublish,
             subject: s,
             session: p.session,
@@ -431,11 +462,21 @@ pub(super) fn consume(tx: &mut Tx<'_>, action_id: &str, cause: &str) -> Result<E
     }
     match &e.subject {
         EffectSubject::Task(t) => {
-            let running = tx
-                .task(t)
-                .is_some_and(|t| t.state == TaskState::Running && !t.cancel_requested && !t.pause_requested);
+            if tx.u().tasks.get(t).is_some_and(lead::is_lead) {
+                return Err(Reject::new(
+                    ErrorCode::PermissionDenied,
+                    "lead turns may not consume external effect authorizations",
+                ));
+            }
+            let running = tx.task(t).is_some_and(|t| {
+                t.state == TaskState::Running
+                    && !t.cancel_requested
+                    && !t.pause_requested
+                    && t.unproven.is_empty()
+                    && !tx.u().budget.cost_unknown(&t.id)
+            });
             if !running {
-                return Err(conflict("the task is not running"));
+                return Err(conflict("the task is not running or has unsettled stop/cost"));
             }
         }
         s => {
@@ -486,54 +527,116 @@ fn status(e: &EffectV2) -> Body {
     })
 }
 
-/// A runner asks for an external action. It never performs one itself, and it cannot publish.
-pub(super) fn request(
-    tx: &mut Tx<'_>,
-    mut t: Task,
-    a: Attempt,
-    m: &v1::EffectRequestV2,
-) -> Result<(), Reject> {
+/// A runner asks for an external action via the wire message. Home persists the canonical
+/// request and derives both `params_digest` and durable `intent_key` authoritatively (P0 #2).
+pub(super) fn request(tx: &mut Tx<'_>, t: Task, a: Attempt, m: &v1::EffectRequestV2) -> Result<(), Reject> {
     if m.kind != EffectKindV2::ExternalRemote as i32 {
         return Err(Reject::new(
             ErrorCode::PermissionDenied,
             "publishing needs a completed graph or task, not a running one",
         ));
     }
-    if !tx.u().tasks.contains_key(&t.id) {
+    if m.action_id.is_empty() || m.target.is_empty() || m.params_digest.is_empty() {
+        return Err(Reject::new(ErrorCode::InvalidMessage, "effect request missing canonical fields"));
+    }
+    let req = CanonicalEffectRequest {
+        kind: EffectKind::ExternalRemote,
+        target: m.target.clone(),
+        expected_old: m.expected_old.clone(),
+        canonical_payload: m.params_digest.clone(),
+        origin_call_id: m.action_id.clone(),
+        durable_call_seq: 0,
+    };
+    let claimed = VerificationTrust::try_from(m.verification_trust).unwrap_or_default();
+    request_canonical(tx, t, a, req, &m.checkpoint, m.last_chunk, claimed)
+}
+
+/// Authoritative typed external effect entry point: rejects lead turns, persists the canonical
+/// request, computes `params_digest` and durable `intent_key` inside Home, and enforces two-phase
+/// authorization + consumption (ADR-002 §2.5 / P0 #2).
+pub(super) fn request_canonical(
+    tx: &mut Tx<'_>,
+    mut t: Task,
+    a: Attempt,
+    req: CanonicalEffectRequest,
+    checkpoint: &str,
+    last_chunk: u64,
+    claimed_trust: VerificationTrust,
+) -> Result<(), Reject> {
+    if req.kind != EffectKind::ExternalRemote {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "publishing needs a completed graph or task, not a running one",
+        ));
+    }
+    let Some(x) = tx.u().tasks.get(&t.id) else {
         return Err(Reject::new(ErrorCode::Unsupported, "this task uses the earlier effect ledger"));
+    };
+    if lead::is_lead(x) {
+        return Err(Reject::new(ErrorCode::PermissionDenied, "lead turns may not request external effects"));
+    }
+    if req.target.is_empty()
+        || req.canonical_payload.is_empty()
+        || (req.origin_call_id.is_empty() && req.durable_call_seq == 0)
+    {
+        return Err(Reject::new(
+            ErrorCode::InvalidMessage,
+            "canonical effect request requires target, payload, and call identity",
+        ));
     }
     if t.cancel_requested || t.pause_requested {
         lifecycle::order_stop(tx, &t);
         return Ok(());
     }
-    if a.phase != Phase::Started || m.last_chunk != a.through_chunk {
+    if a.phase != Phase::Started || last_chunk != a.through_chunk {
         exec::ack_chunks(tx, &a);
         return Ok(());
     }
     // A runner can lower the trust in its own work, but not raise it.
-    let claimed = VerificationTrust::try_from(m.verification_trust).unwrap_or_default();
-    let trust = weaker(claimed, jobs::upstream_trust(tx, &t.id));
-    let mut e = match tx.u().effects.get(&m.action_id).cloned() {
+    let trust = weaker(claimed_trust, jobs::upstream_trust(tx, &t.id));
+    let subject = EffectSubject::Task(t.id.clone());
+    // Home authoritatively computes params_digest and durable intent_key from the canonical request!
+    let params_digest = req.canonical_params_digest();
+    let intent_key = req.intent_key(&subject);
+    // Reject reusing the same `(subject, origin_call_id, durable_call_seq)` with different parameters!
+    let conflicting_origin = tx.u().effects.values().any(|existing| {
+        existing.subject == subject
+            && existing.canonical_request.as_ref().is_some_and(|c| {
+                c.origin_call_id == req.origin_call_id
+                    && c.durable_call_seq == req.durable_call_seq
+                    && existing.intent_key != intent_key
+            })
+    });
+    if conflicting_origin {
+        return Err(Reject::new(
+            ErrorCode::IdReused,
+            "call identity was reused with different canonical parameters",
+        ));
+    }
+    let mut e = match tx.u().effects.get(&intent_key).cloned() {
         Some(e) => {
             let same = e.kind == EffectKind::ExternalRemote
-                && e.subject == EffectSubject::Task(t.id.clone())
-                && e.target == m.target
-                && e.expected_old == m.expected_old
-                && e.params_digest[..] == m.params_digest[..]
+                && e.subject == subject
+                && e.target == req.target
+                && e.expected_old == req.expected_old
+                && e.params_digest == params_digest
+                && e.canonical_request.as_ref() == Some(&req)
                 && e.trust == trust;
             if !same {
-                return Err(Reject::new(ErrorCode::IdReused, "action id has different parameters"));
+                return Err(Reject::new(ErrorCode::IdReused, "intent key has different parameters"));
             }
             e
         }
         None => EffectV2 {
-            action_id: m.action_id.clone(),
+            action_id: intent_key.clone(),
+            intent_key,
+            canonical_request: Some(req.clone()),
             kind: EffectKind::ExternalRemote,
-            subject: EffectSubject::Task(t.id.clone()),
+            subject,
             session: t.session.clone(),
-            target: m.target.clone(),
-            expected_old: m.expected_old.clone(),
-            params_digest: digest32(&m.params_digest),
+            target: req.target,
+            expected_old: req.expected_old,
+            params_digest,
             trust,
             publish: None,
             state: EffectState::Proposed,
@@ -542,7 +645,7 @@ pub(super) fn request(
             receipt: String::new(),
         },
     };
-    t.checkpoint = m.checkpoint.clone();
+    t.checkpoint = checkpoint.to_owned();
     if e.state == EffectState::Authorized {
         let before = tx.clone();
         match consume(tx, &e.action_id, &a.id) {
@@ -585,14 +688,30 @@ fn sent(tx: &Tx<'_>, action_id: &str, send_gen: u64) -> Result<EffectV2, Reject>
     Ok(e)
 }
 
-/// An answer about exactly one send.
+/// An answer about exactly one external remote send. `GitPublish` MUST use `PublishReceipt`
+/// from the frozen authoritative publisher (P0 #6).
 pub(super) fn remote(
     tx: &mut Tx<'_>,
     action_id: &str,
     send_gen: u64,
     outcome: &RemoteOutcome,
 ) -> Result<(), Reject> {
-    let mut e = sent(tx, action_id, send_gen)?;
+    let e = sent(tx, action_id, send_gen)?;
+    if e.kind == EffectKind::GitPublish {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "git publish must be settled by PublishReceipt from the frozen authoritative publisher",
+        ));
+    }
+    apply_remote_outcome(tx, e, send_gen, outcome)
+}
+
+fn apply_remote_outcome(
+    tx: &mut Tx<'_>,
+    mut e: EffectV2,
+    send_gen: u64,
+    outcome: &RemoteOutcome,
+) -> Result<(), Reject> {
     match outcome {
         RemoteOutcome::Done { receipt } => {
             e.state = EffectState::Done;
@@ -602,7 +721,7 @@ pub(super) fn remote(
         RemoteOutcome::NoResponse => {
             e.state = EffectState::Unknown;
             put(tx, &e, "");
-            tx.act_u(UnifiedAction::ProbeRemote { action_id: action_id.to_owned(), send_gen });
+            tx.act_u(UnifiedAction::ProbeRemote { action_id: e.action_id.clone(), send_gen });
             return Ok(());
         }
     }
@@ -610,7 +729,7 @@ pub(super) fn remote(
     Ok(())
 }
 
-/// The publisher's receipt, accepted from the frozen publisher only.
+/// The publisher's receipt, accepted from the frozen publisher only (P0 #6).
 pub(super) fn published(
     tx: &mut Tx<'_>,
     d: &Device,
@@ -620,11 +739,12 @@ pub(super) fn published(
     outcome: &RemoteOutcome,
 ) -> Result<(), Reject> {
     let e = sent(tx, action_id, send_gen)?;
-    let mine = e.publish.as_ref().is_some_and(|p| p.root.publisher_device == d.id);
+    let mine = e.kind == EffectKind::GitPublish
+        && e.publish.as_ref().is_some_and(|p| p.root.publisher_device == d.id);
     if !mine || *binding != binding_digest(&e) {
         return Err(Reject::new(ErrorCode::PermissionDenied, "not the publisher of this action"));
     }
-    remote(tx, action_id, send_gen, outcome)
+    apply_remote_outcome(tx, e, send_gen, outcome)
 }
 
 pub(super) fn probed(

@@ -50,6 +50,12 @@ pub struct SubAllowance {
     pub state: AllowanceState,
     /// The part no request accounts for has been settled.
     pub remainder_resolved: bool,
+    /// True once a usage report exceeded a hold or grant; keeps the share locked until reconciled.
+    #[serde(default)]
+    pub overrun_detected: bool,
+    /// Total overrun units reported for audit/reconciliation.
+    #[serde(default)]
+    pub overrun_units: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +224,19 @@ impl BudgetLedger {
 
     /// Moves `units` from the parent to one holder. A holder gets exactly one share, ever.
     pub fn grant(&mut self, parent: &str, holder: &str, task: &str, allowance_gen: u64, units: u64) -> R {
+        if units == 0 {
+            return Err(BudgetError::Exceeded);
+        }
+        self.grant_inner(parent, holder, task, allowance_gen, units)
+    }
+
+    /// Allocates a bounded share (or explicit checked zero-cost accounting entry) for an internal job
+    /// (`NodeVerify`, `ComposeBaseline`, `BuildCandidate`, `IntegrateGraph`) under the frozen parent budget.
+    pub fn grant_job(&mut self, parent: &str, holder: &str, task: &str, allowance_gen: u64, units: u64) -> R {
+        self.grant_inner(parent, holder, task, allowance_gen, units)
+    }
+
+    fn grant_inner(&mut self, parent: &str, holder: &str, task: &str, allowance_gen: u64, units: u64) -> R {
         let mut p = self.parents.get(parent).cloned().ok_or(BudgetError::NotFound)?;
         if p.closed {
             return Err(BudgetError::Closed);
@@ -227,7 +246,7 @@ impl BudgetLedger {
         }
         let reserved = p.reserved.checked_add(units).ok_or(BudgetError::Exceeded)?;
         let committed = p.spent.checked_add(reserved).ok_or(BudgetError::Exceeded)?;
-        if units == 0 || committed > p.total {
+        if committed > p.total {
             return Err(BudgetError::Exceeded);
         }
         p.reserved = reserved;
@@ -240,6 +259,8 @@ impl BudgetLedger {
             used: 0,
             state: AllowanceState::Open,
             remainder_resolved: false,
+            overrun_detected: false,
+            overrun_units: 0,
         };
         self.commit(vec![BudgetRow::Parent(p), BudgetRow::Allowance(a)])
     }
@@ -303,6 +324,36 @@ impl BudgetLedger {
         Ok(vec![BudgetRow::Request(r), BudgetRow::Allowance(a)])
     }
 
+    /// Atomically persists an overrun record and freezes the allowance to `CostUnknown` so no
+    /// subsequent holds can succeed until authoritative reconciliation.
+    pub fn freeze_overrun(&mut self, holder: &str, request_id: &str, usage_seq: u64, units: u64) -> R {
+        let mut a = self.allowances.get(holder).cloned().ok_or(BudgetError::NotFound)?;
+        if a.state == AllowanceState::Settled {
+            return Err(BudgetError::Closed);
+        }
+        let mut rows: Vec<BudgetRow> = self
+            .requests_of(holder)
+            .filter(|r| r.state == RequestState::Held)
+            .map(|r| BudgetRow::Request(BudgetRequest { state: RequestState::Unknown, ..r.clone() }))
+            .collect();
+        if !request_id.is_empty()
+            && usage_seq > 0
+            && !self.usage.contains_key(&(holder.to_owned(), usage_seq))
+        {
+            rows.push(BudgetRow::Usage(UsageRecord {
+                holder: holder.to_owned(),
+                usage_seq,
+                request_id: request_id.to_owned(),
+                units,
+            }));
+        }
+        a.overrun_detected = true;
+        a.overrun_units = a.overrun_units.saturating_add(units);
+        a.state = AllowanceState::CostUnknown;
+        rows.push(BudgetRow::Allowance(a));
+        self.commit(rows)
+    }
+
     /// Locks a share whose cost cannot be established.
     pub fn lock(&mut self, holder: &str) -> R {
         let mut a = self.allowances.get(holder).cloned().ok_or(BudgetError::NotFound)?;
@@ -320,14 +371,17 @@ impl BudgetLedger {
     }
 
     /// Ends a share. Without a credible total for all of it, the share stays locked.
+    /// An already-locked `CostUnknown` share is NEVER released by a final report — only by
+    /// authoritative cost reconciliation.
     pub fn close(&mut self, holder: &str, total: Option<u64>) -> R {
         let a = self.allowances.get(holder).ok_or(BudgetError::NotFound)?;
-        if a.state == AllowanceState::Settled {
+        if a.state == AllowanceState::Settled || a.state == AllowanceState::CostUnknown {
             return Ok(vec![]);
         }
         let settled = self.outstanding(holder) == Some(0);
         match total.map(|t| t.max(a.used)) {
             Some(t) if settled && t <= a.granted => self.finish(holder, t),
+            Some(t) if t > a.granted => self.freeze_overrun(holder, "", 0, t),
             _ => self.lock(holder),
         }
     }

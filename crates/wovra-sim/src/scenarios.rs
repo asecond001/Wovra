@@ -526,12 +526,12 @@ pub fn crash_after_claim(seed: u64) -> R<Lab> {
 
 fn ask() -> EffectAsk {
     EffectAsk {
-        action_id: "t1/push".into(),
-        kind: "git-push".into(),
-        target: "origin/main".into(),
+        action_id: "t1/webhook".into(),
+        kind: "webhook-post".into(),
+        target: "https://api.example.com/hook".into(),
         expected_old: "abc".into(),
         params_digest: sha256(b"diff"),
-        checkpoint: "before-push".into(),
+        checkpoint: "before-hook".into(),
     }
 }
 
@@ -578,7 +578,7 @@ pub fn external_unknown(seed: u64) -> R<Lab> {
     other.params_digest = sha256(b"another diff");
     let out = mac.step(RunnerInput::AskEffect { attempt: second.clone(), ask: other }, lab.mono)?;
     lab.pump(&mut mac, out)?;
-    check!(lab.state().effects["t1/push"].state == EffectState::Authorized, "approval was misused");
+    check!(lab.state().effects["t1/webhook"].state == EffectState::Authorized, "approval was misused");
 
     let r#ref = lab.state().attempts[&second].clone();
     let request = Body::EffectRequest(v1::EffectRequest {
@@ -588,12 +588,12 @@ pub fn external_unknown(seed: u64) -> R<Lab> {
             epoch: r#ref.epoch,
             fence: r#ref.fence,
         }),
-        action_id: "t1/push".into(),
-        kind: "git-push".into(),
-        target: "origin/main".into(),
+        action_id: "t1/webhook".into(),
+        kind: "webhook-post".into(),
+        target: "https://api.example.com/hook".into(),
         expected_old: "abc".into(),
         params_digest: sha256(b"diff").to_vec(),
-        checkpoint: "before-push".into(),
+        checkpoint: "before-hook".into(),
         last_chunk: 0,
     });
     let line = lab.peer_line("mac", request)?;
@@ -603,16 +603,20 @@ pub fn external_unknown(seed: u64) -> R<Lab> {
         lab.input_crash(line, Some(Crash::AfterCommit))?;
     } else {
         lab.input(line)?;
-        check!(lab.actions == [Action::CallRemote { action_id: "t1/push".into() }], "{:?}", lab.actions);
+        check!(
+            lab.actions == [Action::CallRemote { action_id: "t1/webhook".into(), send_gen: 1 }],
+            "{:?}",
+            lab.actions
+        );
         sends += 1;
     }
     check!(sends <= 1, "sent twice");
     lab.restart()?;
-    check!(lab.state().effects["t1/push"].state == EffectState::Unknown, "crash was forgotten");
+    check!(lab.state().effects["t1/webhook"].state == EffectState::Unknown, "crash was forgotten");
     let calls = |lab: &Lab| lab.actions.iter().any(|a| matches!(a, Action::CallRemote { .. }));
     check!(!calls(&lab), "blind resend after restart");
     check!(
-        lab.actions.contains(&Action::ProbeRemote { action_id: "t1/push".into() }),
+        lab.actions.contains(&Action::ProbeRemote { action_id: "t1/webhook".into(), send_gen: 1 }),
         "did not check the ledger first"
     );
     check!(lab.task("t1")?.state == TaskState::Reconciling, "kept going with an unknown outcome");
@@ -630,9 +634,9 @@ pub fn external_unknown(seed: u64) -> R<Lab> {
     )?;
     check!(lab.error_to("phone") == Some(ErrorCode::ResultUnknown), "retried over an unknown outcome");
 
-    let probe = |outcome| TraceInput::Probe { action_id: "t1/push".into(), outcome };
+    let probe = |outcome| TraceInput::Probe { action_id: "t1/webhook".into(), send_gen: 1, outcome };
     lab.input(probe(ProbeOutcome::Indeterminate))?;
-    check!(lab.state().effects["t1/push"].state == EffectState::Unknown && !calls(&lab), "guessed");
+    check!(lab.state().effects["t1/webhook"].state == EffectState::Unknown && !calls(&lab), "guessed");
     lab.heartbeat("mac")?;
     check!(lab.lease_for("mac").is_none(), "started a new attempt while unknown");
 
@@ -653,11 +657,11 @@ pub fn external_unknown(seed: u64) -> R<Lab> {
     }
     if seed.is_multiple_of(2) {
         lab.input(probe(ProbeOutcome::Found { receipt: "sha-9".into() }))?;
-        let e = &lab.state().effects["t1/push"];
+        let e = &lab.state().effects["t1/webhook"];
         check!(e.state == EffectState::Done && e.receipt == "sha-9" && e.sends == 1, "{e:?}");
     } else {
         lab.input(probe(ProbeOutcome::ProvenAbsent))?;
-        let e = &lab.state().effects["t1/push"];
+        let e = &lab.state().effects["t1/webhook"];
         // ADR-002 §2.5 #2: a consumed approval is NEVER reused even when ProvenAbsent.
         check!(
             e.state == EffectState::Proposed && e.approval.is_none(),
@@ -960,7 +964,18 @@ pub fn restore_old_home(seed: u64) -> R<Lab> {
         lab.actions
     );
     check!(lab.state().pending_actions().is_empty(), "pending_actions must be empty while restored");
-    check!(lab.state().effects["t1/push"].state == EffectState::Unknown, "assumed nothing happened");
+    check!(lab.state().effects["t1/webhook"].state == EffectState::Unknown, "assumed nothing happened");
+    // P0 #1: Old-identity reads and queries MUST be refused while Home mode is not Active!
+    let phone_id = Identity { workspace: WS.into(), device: "phone".into() };
+    check!(
+        lab.state().authorize_read(&phone_id, &Feed::session("s1")).is_err(),
+        "restored Home allowed old-identity feed read"
+    );
+    lab.peer("phone", Body::Query(v1::Query { command_id: "c1".into() }))?;
+    check!(
+        lab.error_to("phone") == Some(ErrorCode::HomeReadOnly),
+        "restored Home answered old-identity query"
+    );
     lab.heartbeat("mac")?;
     lab.heartbeat("linux")?;
     lab.input(TraceInput::Tick)?;
@@ -968,19 +983,17 @@ pub fn restore_old_home(seed: u64) -> R<Lab> {
     lab.submit("desk", "c9", "t9", "", false)?;
     check!(lab.error_to("desk") == Some(ErrorCode::HomeReadOnly), "read-only Home accepted work");
 
+    // P0 #1: Legacy one-step ConfirmIsolation MUST be hard-rejected with Unsupported!
     let confirm =
         Kind::ConfirmIsolation(v1::ConfirmIsolation { evidence: "VPS 已关机并吊销凭据".into() });
     if damaged {
-        lab.trace.len(); // refused by the store, not the state machine: not traced
-        let f = freeze_command("iso0", confirm.clone()).map_err(s)?;
-        let from = Identity { workspace: WS.into(), device: "desk".into() };
-        let now = Now { mono_ms: lab.mono, wall_ms: lab.wall };
-        let input = Input::Message { from, body: Body::Command(f) };
-        let d = lab.home.as_mut().ok_or("down")?.handle(&input, now).map_err(s)?;
-        check!(matches!(&d.send[..], [(_, Body::Error(e))] if e.message.contains("missing")), "{d:?}");
-        check!(lab.state().ws().mode == v1::HomeMode::RestoredReadOnly, "activated with missing objects");
+        let missing = lab.home().missing_objects().map_err(s)?;
+        check!(!missing.is_empty(), "missing object not detected");
         lab.home().objects.put(b"input object").map_err(s)?;
     }
+    lab.command("desk", "iso0", confirm)?;
+    check!(lab.error_to("desk") == Some(ErrorCode::Unsupported), "legacy ConfirmIsolation was not refused");
+    check!(lab.state().ws().mode == v1::HomeMode::RestoredReadOnly, "legacy ConfirmIsolation activated Home");
 
     // ADR-002 §3.3 #2: 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome).
     let stage = lab.state().ws().limits.restore.as_deref().ok_or("missing restore stage")?.clone();
@@ -998,6 +1011,10 @@ pub fn restore_old_home(seed: u64) -> R<Lab> {
         "did not enter isolated phase"
     );
     check!(lab.actions.is_empty() && lab.state().pending_actions().is_empty(), "outbound while isolated");
+    check!(
+        lab.state().authorize_read(&phone_id, &Feed::session("s1")).is_err(),
+        "isolated Home allowed old-identity feed read"
+    );
 
     // Phase 2: Reconcile scans open/unknown actions into blocking restore items; activation stays blocked.
     let all_facts = RestoreFacts {
@@ -1016,8 +1033,8 @@ pub fn restore_old_home(seed: u64) -> R<Lab> {
     let blocking = stage
         .items
         .iter()
-        .find(|i| i.id == "t1/push")
-        .ok_or("t1/push not flagged as blocking restore item")?
+        .find(|i| i.id == "t1/webhook")
+        .ok_or("t1/webhook not flagged as blocking restore item")?
         .clone();
     lab.input(TraceInput::ActivateRestoredHome { restore_instance_id: ri.clone() })?;
     check!(lab.state().ws().mode == v1::HomeMode::RestoredReadOnly, "activated with unresolved effect");

@@ -70,6 +70,7 @@ pub(super) fn start(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &LeadTurn) -> Res
     };
     let policy_digest = graph::effective(&policy, "lead", &a)?;
     let parent = graph::open_budget(tx, &d.id, &m.buddy_id, cmd, &policy.pricing_version, m.command_units)?;
+    graph::ensure_control(tx, &parent, cmd);
     tx.put_u(UnifiedChange::TaskExt(TaskExt {
         task: m.task.clone(),
         kind: if m.replan { TaskKind::LeadReplan } else { TaskKind::LeadPlan },
@@ -78,11 +79,15 @@ pub(super) fn start(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &LeadTurn) -> Res
         write_paths: vec![],
         read_paths: m.read_paths.clone(),
         verify_cmd: String::new(),
+        verify_template_id: String::new(),
+        requires_history_access: false,
+        mac_only_verify: false,
         engine: m.engine.clone(),
         model: m.model.clone(),
         policy_digest,
         node: None,
         publish_key: None,
+        frozen_root: None,
         parent_budget: parent,
         budget_units: m.turn_units,
         turn_id: Some(m.turn_id.clone()),
@@ -176,21 +181,42 @@ fn acknowledge(tx: &mut Tx<'_>, a: &Attempt) {
 }
 
 /// A proposed graph goes through the same admission as one a user creates.
+/// P1 #13: Enforces durable duration and clarification bounds on every LeadOutcome.
 fn carry_out(tx: &mut Tx<'_>, t: &Task, x: &TaskExt, o: &v1::LeadOutcome) -> Result<(), Reject> {
-    let Some(Lead::ProposeGraph(m)) = &o.outcome else { return Ok(()) };
-    let plan = m.plan.as_ref().ok_or_else(|| Reject::new(ErrorCode::InvalidMessage, "missing plan"))?;
-    let exists = tx.u().graphs.contains_key(&m.graph_id);
-    if exists != (x.kind == TaskKind::LeadReplan) {
-        let msg = if exists { "graph id already exists" } else { "there is no such graph to change" };
-        return Err(Reject::new(ErrorCode::VersionConflict, msg));
+    let mut ctrl = graph::ensure_control(tx, &x.parent_budget, &t.submit_command);
+    graph::check_duration(tx, &ctrl)?;
+    match &o.outcome {
+        Some(Lead::AskUser(_)) => {
+            let max_c = tx
+                .u()
+                .policy
+                .as_ref()
+                .map_or(LeadBounds::default().max_clarifications, |p| p.lead_bounds.max_clarifications);
+            if ctrl.clarifications >= max_c {
+                return Err(Reject::new(ErrorCode::BudgetExceeded, "maximum clarification limit exceeded"));
+            }
+            ctrl.clarifications += 1;
+            tx.put_u(UnifiedChange::CommandControl(ctrl));
+            Ok(())
+        }
+        Some(Lead::ProposeGraph(m)) => {
+            let plan =
+                m.plan.as_ref().ok_or_else(|| Reject::new(ErrorCode::InvalidMessage, "missing plan"))?;
+            let exists = tx.u().graphs.contains_key(&m.graph_id);
+            if exists != (x.kind == TaskKind::LeadReplan) {
+                let msg = if exists { "graph id already exists" } else { "there is no such graph to change" };
+                return Err(Reject::new(ErrorCode::VersionConflict, msg));
+            }
+            let p = graph::Proposal {
+                graph_id: &m.graph_id,
+                session: &t.session,
+                creator: &t.creator,
+                command: &t.submit_command,
+                plan,
+                parent: Some(x.parent_budget.clone()),
+            };
+            graph::admit(tx, &p, &t.id).map(|_| ())
+        }
+        _ => Ok(()),
     }
-    let p = graph::Proposal {
-        graph_id: &m.graph_id,
-        session: &t.session,
-        creator: &t.creator,
-        command: &t.submit_command,
-        plan,
-        parent: Some(x.parent_budget.clone()),
-    };
-    graph::admit(tx, &p, &t.id).map(|_| ())
 }

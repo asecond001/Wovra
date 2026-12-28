@@ -27,6 +27,48 @@ pub struct HostBinding {
     pub binding_gen: u64,
     pub is_mac: bool,
     pub can_verify: bool,
+    /// Whether this host has full repository history access (required for BuildCandidate /
+    /// IntegrateGraph and any verification template marked `requires_history_access`).
+    #[serde(default)]
+    pub history_access: bool,
+}
+
+/// Authoritative workspace verification template. Plans and tasks must reference a registered
+/// template — raw unverified shell strings are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyTemplate {
+    pub id: String,
+    pub command: String,
+    #[serde(default)]
+    pub required_needs: BTreeSet<String>,
+    #[serde(default)]
+    pub requires_history_access: bool,
+    #[serde(default)]
+    pub mac_only: bool,
+}
+
+/// Durable hard bounds per top-level Buddy command (ADR-002 §1.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadBounds {
+    pub max_replans: u32,
+    pub max_clarifications: u32,
+    pub max_subagents: u32,
+    pub max_tool_calls: u32,
+    pub max_duration_ms: u64,
+    pub max_auto_retries: u32,
+}
+
+impl Default for LeadBounds {
+    fn default() -> Self {
+        Self {
+            max_replans: 3,
+            max_clarifications: 3,
+            max_subagents: 8,
+            max_tool_calls: 64,
+            max_duration_ms: 30 * 60_000,
+            max_auto_retries: 1,
+        }
+    }
 }
 
 /// One layer of the policy intersection. `None` adds no restriction of its own.
@@ -57,6 +99,16 @@ pub struct CorePolicy {
     pub allow_single_host_self_verify: bool,
     /// Trusted verify commands that need a toolchain only a Mac has.
     pub mac_only_verify: BTreeSet<String>,
+    /// Authoritative workspace verification templates (keyed by template id).
+    #[serde(default)]
+    pub verify_templates: BTreeMap<String, VerifyTemplate>,
+    /// Units reserved from the frozen parent budget for each internal verification/build/integration job.
+    /// Zero records an explicit checked zero-cost accounting row under the parent budget.
+    #[serde(default)]
+    pub verify_job_budget_units: u64,
+    /// Durable per-command bounds for lead turns, replans, clarifications, subagents and tools.
+    #[serde(default)]
+    pub lead_bounds: LeadBounds,
     pub pricing_version: String,
 }
 
@@ -91,12 +143,22 @@ pub struct TaskExt {
     pub write_paths: Vec<String>,
     pub read_paths: Vec<String>,
     pub verify_cmd: String,
+    /// Authoritative resolved verification template id.
+    #[serde(default)]
+    pub verify_template_id: String,
+    #[serde(default)]
+    pub requires_history_access: bool,
+    #[serde(default)]
+    pub mac_only_verify: bool,
     pub engine: String,
     pub model: String,
     pub policy_digest: Digest32,
     pub node: Option<NodeRef>,
     /// Set for work outside any graph, and then the only way to publish it.
     pub publish_key: Option<String>,
+    /// Publish root frozen at admission for standalone tasks (never re-read from mutable repo config).
+    #[serde(default)]
+    pub frozen_root: Option<RepoRoot>,
     pub parent_budget: String,
     pub budget_units: u64,
     /// Lead work only: the turn its outcome must name.
@@ -151,6 +213,12 @@ pub struct Candidate {
     pub diff_object_sha256: Digest32,
     pub diff_complete: bool,
     pub test_digest: Digest32,
+    /// Verified test/verification log object digest bound into publish approval.
+    #[serde(default)]
+    pub test_log_object_sha256: Digest32,
+    /// Distinct target publish ref (e.g. `refs/heads/wovra/<id>`), never equal to `refs/heads/<target_branch>`.
+    #[serde(default)]
+    pub publish_ref: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +260,9 @@ pub struct NodeAcceptance {
     pub task: String,
     pub manifest: String,
     pub executor_host: String,
+    /// Complete set of frozen execution `host_id`s across all attempts of this node and its upstream deps.
+    #[serde(default)]
+    pub executor_hosts: BTreeSet<String>,
     #[serde(with = "proto_enum")]
     pub trust: VerificationTrust,
 }
@@ -221,6 +292,7 @@ pub struct GraphNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobKind {
     NodeVerify,
+    ComposeBaseline,
     BuildCandidate,
     IntegrateGraph,
 }
@@ -242,9 +314,24 @@ pub enum JobState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobResult {
     pub passed: bool,
+    /// Exit status of the verification/build command (must be 0 for `passed == true`).
+    #[serde(default)]
+    pub exit_code: i32,
     pub result_digest: Digest32,
+    /// Content-addressed verification/test log object SHA-256 (must be non-zero when `passed == true`).
+    #[serde(default)]
+    pub log_object_sha256: Digest32,
+    /// Verified or produced commit SHA (required for NodeVerify, ComposeBaseline, IntegrateGraph).
+    #[serde(default)]
+    pub result_commit: String,
+    /// Composed baseline tree/bundle digest (required for ComposeBaseline).
+    #[serde(default)]
+    pub composed_bundle_sha256: Digest32,
     /// Required from a build that passed.
     pub candidate: Option<Candidate>,
+    /// Units consumed by this job against its parent budget allowance.
+    #[serde(default)]
+    pub cost_units: u64,
 }
 
 /// One issue of a job to one machine. A repeat is a new row with a new `assignment_id`.
@@ -265,6 +352,13 @@ pub struct VerificationJob {
     pub manifest: String,
     pub needs: BTreeSet<String>,
     pub verify_cmd: String,
+    /// Authoritative verification template id bound to this job.
+    #[serde(default)]
+    pub verify_template_id: String,
+    #[serde(default)]
+    pub requires_history_access: bool,
+    #[serde(default)]
+    pub mac_only: bool,
     /// Everything that took part in producing the input.
     pub upstream_hosts: BTreeSet<String>,
     #[serde(with = "proto_enum")]
@@ -276,6 +370,9 @@ pub struct VerificationJob {
     pub state: JobState,
     pub verifier_device: String,
     pub verifier_host: String,
+    /// Verifier host binding generation frozen at assignment time.
+    #[serde(default)]
+    pub verifier_binding_gen: u64,
     pub self_verify: bool,
     pub home_epoch: u64,
     pub policy_generation: u64,
@@ -283,6 +380,18 @@ pub struct VerificationJob {
     #[serde(with = "proto_enum")]
     pub evidence: ProcessEvidence,
     pub operator_isolated: bool,
+    /// Set once the verifier has claimed, reported, or emitted an indeterminate release.
+    #[serde(default)]
+    pub claimed: bool,
+    #[serde(default)]
+    pub reported: bool,
+    #[serde(default)]
+    pub had_indeterminate_release: bool,
+    /// Frozen parent budget and allowance size reserved when this job is assigned.
+    #[serde(default)]
+    pub parent_budget: String,
+    #[serde(default)]
+    pub budget_units: u64,
     pub receipt: Option<JobResult>,
 }
 
@@ -352,9 +461,57 @@ pub struct PublishBinding {
     pub candidate: Candidate,
 }
 
+/// Authoritative typed canonical effect request stored by Home (ADR-002 §2.5).
+/// Home computes `params_digest` and `intent_key` from this record instead of trusting caller digests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalEffectRequest {
+    pub kind: EffectKind,
+    pub target: String,
+    pub expected_old: String,
+    pub canonical_payload: Vec<u8>,
+    pub origin_call_id: String,
+    pub durable_call_seq: u64,
+}
+
+impl CanonicalEffectRequest {
+    /// Authoritative digest of the canonical request parameters computed inside Home.
+    pub fn canonical_params_digest(&self) -> Digest32 {
+        let kind_num = match self.kind {
+            EffectKind::ExternalRemote => 1u64,
+            EffectKind::GitPublish => 2u64,
+        };
+        Canon::new("wovra/effect-params/v2")
+            .num(kind_num)
+            .str(&self.target)
+            .str(&self.expected_old)
+            .bytes(&self.canonical_payload)
+            .finish()
+    }
+
+    /// Durable intent key derived from `(subject, origin_call_id, durable_call_seq, canonical_params_digest)`.
+    pub fn intent_key(&self, subject: &EffectSubject) -> String {
+        let c = Canon::new("wovra/effect-intent/v2");
+        let c = match subject {
+            EffectSubject::Task(t) => c.str("task").str(t),
+            EffectSubject::Graph(g, v) => c.str("graph").str(g).num(*v),
+            EffectSubject::TaskPublish(k) => c.str("task-publish").str(k),
+        };
+        c.str(&self.origin_call_id)
+            .num(self.durable_call_seq)
+            .bytes(&self.canonical_params_digest())
+            .id("eff")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectV2 {
     pub action_id: String,
+    /// Home-derived durable intent key bound to `(origin_call_id, durable_call_seq, canonical_params_digest)`.
+    #[serde(default)]
+    pub intent_key: String,
+    /// Typed canonical request persisted authoritatively by Home for external effects.
+    #[serde(default)]
+    pub canonical_request: Option<CanonicalEffectRequest>,
     pub kind: EffectKind,
     pub subject: EffectSubject,
     pub session: String,
@@ -370,6 +527,22 @@ pub struct EffectV2 {
     /// Zero until it was sent; every send gets its own number.
     pub send_gen: u64,
     pub receipt: String,
+}
+
+/// Durable control counters for one top-level command (keyed by `parent_budget_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandControlState {
+    pub parent_budget: String,
+    pub origin_command_id: String,
+    pub started_at_mono_ms: u64,
+    pub replans: u32,
+    pub clarifications: u32,
+    pub subagents_spawned: u32,
+    pub tool_calls: u32,
+    #[serde(default)]
+    pub seen_plan_digests: BTreeSet<Digest32>,
+    #[serde(default)]
+    pub seen_replan_triggers: BTreeSet<(String, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,12 +612,13 @@ pub enum UnifiedChange {
     TaskExt(TaskExt),
     Graph(Graph),
     Node(GraphNode),
-    Job(VerificationJob),
+    Job(Box<VerificationJob>),
     LeadOutcome(LeadOutcomeRecord),
     Budget(BudgetRow),
     Effect(EffectV2),
     Approval(ApprovalV2),
     TaskPublish(TaskPublish),
+    CommandControl(CommandControlState),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -463,6 +637,8 @@ pub struct UnifiedState {
     pub effects: BTreeMap<String, EffectV2>,
     pub approvals: BTreeMap<String, ApprovalV2>,
     pub publishes: BTreeMap<String, TaskPublish>,
+    /// Durable per-command control counters keyed by `parent_budget`.
+    pub command_controls: BTreeMap<String, CommandControlState>,
 }
 
 impl UnifiedState {
@@ -483,7 +659,7 @@ impl UnifiedState {
                 self.nodes.insert(n.key.clone(), n);
             }
             UnifiedChange::Job(j) => {
-                self.jobs.insert(j.assignment_id.clone(), j);
+                self.jobs.insert(j.assignment_id.clone(), *j);
             }
             UnifiedChange::LeadOutcome(o) => {
                 self.lead_outcomes.insert((o.task.clone(), o.turn_id.clone()), o);
@@ -497,6 +673,9 @@ impl UnifiedState {
             }
             UnifiedChange::TaskPublish(p) => {
                 self.publishes.insert(p.key.clone(), p);
+            }
+            UnifiedChange::CommandControl(c) => {
+                self.command_controls.insert(c.parent_budget.clone(), c);
             }
         }
     }

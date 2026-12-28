@@ -109,10 +109,12 @@ pub enum Input {
     },
     Remote {
         action_id: String,
+        send_gen: u64,
         outcome: RemoteOutcome,
     },
     Probe {
         action_id: String,
+        send_gen: u64,
         outcome: ProbeOutcome,
     },
     /// The same, naming the restore, so that proofs and findings of an earlier one never count.
@@ -194,6 +196,21 @@ pub enum Input {
         command_id: String,
         assignment_id: String,
     },
+    /// Typed canonical external effect request (P0 #2): Home persists the request and computes
+    /// `params_digest` and durable `intent_key` authoritatively.
+    RequestEffectV2 {
+        from: Identity,
+        lease: v1::LeaseRef,
+        request: CanonicalEffectRequest,
+        checkpoint: String,
+        last_chunk: u64,
+        verification_trust: v1::VerificationTrust,
+    },
+    /// Records tool calls made by an attempt against its command's durable `max_tool_calls` bound (P1 #13).
+    RecordToolCall {
+        attempt: String,
+        count: u32,
+    },
     /// The second transaction of an approved publication. The first only authorised it.
     ConsumeAuthorization {
         action_id: String,
@@ -262,10 +279,12 @@ pub enum Action {
     /// Perform the external write. The ledger already says `Sending`.
     CallRemote {
         action_id: String,
+        send_gen: u64,
     },
     /// Ask the remote what happened. Never repeats the write.
     ProbeRemote {
         action_id: String,
+        send_gen: u64,
     },
     /// Close connections, drop push targets, rotate exposed credentials.
     Disconnect {
@@ -331,8 +350,12 @@ impl HomeState {
             Input::Verified { task, rev, passed } => lifecycle::verified(&mut tx, task, *rev, *passed),
             // Answers to a Home that is no longer active; a person settles those.
             Input::Remote { .. } | Input::Probe { .. } if !tx.active_mode() => {}
-            Input::Remote { action_id, outcome } => effects::remote(&mut tx, action_id, outcome),
-            Input::Probe { action_id, outcome } => effects::probed(&mut tx, action_id, outcome),
+            Input::Remote { action_id, send_gen, outcome } => {
+                effects::remote(&mut tx, action_id, *send_gen, outcome)
+            }
+            Input::Probe { action_id, send_gen, outcome } => {
+                effects::probed(&mut tx, action_id, *send_gen, outcome)
+            }
             Input::Compact { feed, through } => {
                 let name = feed.to_string();
                 if let Some(mut f) = tx.existing_feed(&name) {
@@ -384,13 +407,27 @@ impl HomeState {
                 };
                 return client::local(tx, from, command_id, turn.digest(), Role::Submit, session, run);
             }
+            Input::AssignInput { from, input } => {
+                if !tx.active_mode() {
+                    Err(Reject::new(ErrorCode::HomeReadOnly, "this Home may not act"))
+                } else {
+                    self.runner(from).and_then(|d| inputs::assign(&mut tx, d, input))
+                }
+            }
+            Input::SettleInput { from, input, outcome } => {
+                if !tx.active_mode() {
+                    Err(Reject::new(ErrorCode::HomeReadOnly, "this Home may not act"))
+                } else {
+                    self.runner(from).and_then(|d| inputs::settle(&mut tx, d, input, *outcome))
+                }
+            }
             Input::ResolveUncertainInput { from, command_id, resolution } => {
                 let session = tx.task(&resolution.task).map(|t| t.session);
                 let run = |tx: &mut Tx<'a>, d: &Device| {
                     inputs::resolve(tx, d, command_id, resolution).map(|t| (Some(t), String::new()))
                 };
                 let digest = resolution.digest();
-                return client::local(tx, from, command_id, digest, Role::Approve, session, run);
+                return client::local_input(tx, from, command_id, digest, Role::Approve, session, run);
             }
             Input::ResolveCost { from, command_id, attempt, request_id, units } => {
                 let digest =
@@ -471,13 +508,22 @@ impl HomeState {
                 Ok(())
             }
             Input::BindHost(h) => self.bind_host(&mut tx, h),
-            Input::AssignInput { from, input } => {
-                self.runner(from).and_then(|d| inputs::assign(&mut tx, d, input))
-            }
-            Input::SettleInput { from, input, outcome } => {
-                self.runner(from).and_then(|d| inputs::settle(&mut tx, d, input, *outcome))
-            }
             Input::Usage { attempt, usage } => record_usage(&mut tx, attempt, usage),
+            Input::RequestEffectV2 { from, lease, request, checkpoint, last_chunk, verification_trust } => {
+                self.runner(from).and_then(|d| {
+                    let (t, a) = exec::active(&tx, d, lease)?;
+                    effects_v2::request_canonical(
+                        &mut tx,
+                        t,
+                        a,
+                        request.clone(),
+                        checkpoint,
+                        *last_chunk,
+                        *verification_trust,
+                    )
+                })
+            }
+            Input::RecordToolCall { attempt, count } => record_tool_call(&mut tx, attempt, *count),
             Input::ConsumeAuthorization { action_id } => {
                 effects_v2::consume(&mut tx, action_id, "").map(|_| ())
             }
@@ -563,6 +609,14 @@ impl HomeState {
             }
             Body::Command(frame) => client::command(self, tx, device, frame),
             Body::Query(q) => {
+                // P0 #1: Refuse old-identity queries whenever Home mode is not Active.
+                if !tx.active_mode() {
+                    return refuse(
+                        ErrorCode::HomeReadOnly,
+                        &q.command_id,
+                        "restored or sealed Home refuses old-identity queries until activated",
+                    );
+                }
                 let outcome = client::query(self, device, &q.command_id);
                 tx.reply(
                     &device.id,
@@ -612,7 +666,14 @@ impl HomeState {
     }
 
     /// Read authorisation for a feed; hosts must call it before serving any page.
+    /// P0 #1: Refuses old-identity reads whenever Home mode is not Active.
     pub fn authorize_read(&self, id: &Identity, feed: &Feed) -> Result<(), Reject> {
+        if !self.may_act() {
+            return Err(Reject::new(
+                ErrorCode::HomeReadOnly,
+                "restored or sealed Home refuses old-identity reads until activated",
+            ));
+        }
         let ok = self.active_device(id).is_some_and(|d| can_read(d, feed));
         if ok { Ok(()) } else { Err(Reject::new(ErrorCode::Revoked, "feed is not authorised")) }
     }
@@ -630,7 +691,7 @@ impl HomeState {
             }
         }
         for e in self.effects.values().filter(|e| e.state == v1::EffectState::Unknown) {
-            out.push(Action::ProbeRemote { action_id: e.action_id.clone() });
+            out.push(Action::ProbeRemote { action_id: e.action_id.clone(), send_gen: u64::from(e.sends) });
         }
         out
     }
@@ -668,17 +729,52 @@ fn record_usage(tx: &mut Tx<'_>, attempt: &str, u: &Usage) -> Result<(), Reject>
     if a.phase != Phase::Closed && matches!(u, Usage::Final { .. }) {
         return Err(Reject::new(ErrorCode::VersionConflict, "the attempt has not ended"));
     }
-    tx.budget(|b| match u {
+    let res = tx.budget(|b| match u {
         Usage::Hold { request_id, units } => b.hold(attempt, request_id, *units),
         Usage::Settle { request_id, usage_seq, units } => {
             b.settle_request(attempt, request_id, *usage_seq, *units)
         }
         Usage::Unknown => b.lock(attempt),
         Usage::Final { units } => b.close(attempt, Some(*units)),
-    })
-    .map_err(graph::budget_reject)?;
+    });
+    match res {
+        Ok(()) => {}
+        // P0 #7: When reported cost exceeds held/granted, ATOMICALLY persist the overrun record
+        // AND freeze the allowance to `CostUnknown` EVEN WHILE returning `refused = BudgetExceeded`!
+        Err(BudgetError::Overflow) => {
+            if let Usage::Settle { request_id, usage_seq, units } = u {
+                let _ = tx.budget(|b| b.freeze_overrun(attempt, request_id, *usage_seq, *units));
+            } else {
+                let _ = tx.budget(|b| b.lock(attempt));
+            }
+            tx.refused = Some(graph::budget_reject(BudgetError::Overflow));
+            return Ok(());
+        }
+        Err(e) => return Err(graph::budget_reject(e)),
+    }
     lifecycle::settle(tx, &a.task, "");
     lifecycle::dispatch(tx);
+    Ok(())
+}
+
+fn record_tool_call(tx: &mut Tx<'_>, attempt: &str, count: u32) -> Result<(), Reject> {
+    let a = tx.attempt(attempt).ok_or_else(|| Reject::new(ErrorCode::NotFound, "unknown attempt"))?;
+    if a.phase == Phase::Closed {
+        return Err(Reject::new(ErrorCode::StaleLease, "the attempt has ended"));
+    }
+    let Some(ext) = tx.u().tasks.get(&a.task).cloned() else {
+        return Err(Reject::new(ErrorCode::NotFound, "task is not on the unified core"));
+    };
+    let mut ctrl = graph::ensure_control(tx, &ext.parent_budget, "");
+    graph::check_duration(tx, &ctrl)?;
+    let max_tools =
+        tx.u().policy.as_ref().map_or(LeadBounds::default().max_tool_calls, |p| p.lead_bounds.max_tool_calls);
+    let next = ctrl.tool_calls.saturating_add(count);
+    if next > max_tools {
+        return Err(Reject::new(ErrorCode::BudgetExceeded, "maximum tool call limit exceeded"));
+    }
+    ctrl.tool_calls = next;
+    tx.put_u(UnifiedChange::CommandControl(ctrl));
     Ok(())
 }
 

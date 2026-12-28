@@ -50,10 +50,14 @@ pub enum TraceInput {
     },
     Remote {
         action_id: String,
+        #[serde(default)]
+        send_gen: u64,
         outcome: RemoteOutcome,
     },
     Probe {
         action_id: String,
+        #[serde(default)]
+        send_gen: u64,
         outcome: ProbeOutcome,
     },
     Compact {
@@ -126,8 +130,8 @@ pub fn to_input(t: &TraceInput) -> Result<Option<Input>, String> {
             Input::ActivateRestoredHome { restore_instance_id }
         }
         TraceInput::Verified { task, rev, passed } => Input::Verified { task, rev, passed },
-        TraceInput::Remote { action_id, outcome } => Input::Remote { action_id, outcome },
-        TraceInput::Probe { action_id, outcome } => Input::Probe { action_id, outcome },
+        TraceInput::Remote { action_id, send_gen, outcome } => Input::Remote { action_id, send_gen, outcome },
+        TraceInput::Probe { action_id, send_gen, outcome } => Input::Probe { action_id, send_gen, outcome },
         TraceInput::Compact { feed, through } => {
             Input::Compact { feed: feed.parse().map_err(|()| "bad feed")?, through }
         }

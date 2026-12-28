@@ -345,16 +345,17 @@ fn complete(tx: &mut Tx<'_>, d: &Device, m: &v1::Complete) -> Result<(), Reject>
     let ext = tx.u().tasks.get(&t.id).cloned();
     // Decided by the ledger as it was before the attempt ended, in the transaction that ends it.
     let undecided = inputs::undecided(tx, &t);
+    // Close unified attempt budget BEFORE `close_attempt` (so an Open share settles with
+    // `m.cost_units`, while an already-locked `CostUnknown` or overrun stays locked!).
+    if ext.is_some() {
+        let _ = tx.budget(|b| b.close(&a.id, Some(m.cost_units)));
+    } else {
+        tx.edit_ws(|w| w.budget_spent += m.cost_units);
+    }
     let mut a = tx.close_attempt(&mut t, CloseReason::Completed).unwrap_or(a);
     if !undecided {
         a.manifest = m.manifest.clone();
         tx.put_attempt(a.clone());
-    }
-    if ext.is_some() {
-        // More than was granted, or requests nobody answered for: the share stays locked.
-        let _ = tx.budget(|b| b.close(&a.id, Some(m.cost_units)));
-    } else {
-        tx.edit_ws(|w| w.budget_spent += m.cost_units);
     }
     if undecided {
         // The result may or may not include an input. Not accepted, only kept as a candidate.

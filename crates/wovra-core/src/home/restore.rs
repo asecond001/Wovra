@@ -334,37 +334,3 @@ pub(super) fn activate(tx: &mut Tx<'_>, instance: &str) -> Result<(), Reject> {
     lifecycle::resume_actions(tx);
     Ok(())
 }
-
-/// The one-step command of older clients and hosts. The host checked the isolation, the storage
-/// and the revocations before it passes the command on, so all three steps are taken at once,
-/// but none of their conditions is waived: anything unsettled still refuses it.
-pub(super) fn confirm(tx: &mut Tx<'_>, evidence: &str) -> Result<(), Reject> {
-    if tx.ws().mode != HomeMode::RestoredReadOnly {
-        return Err(refuse("Home is not awaiting confirmation"));
-    }
-    if tx.ws().limits.restore.is_none() {
-        // Restored before the steps were told apart; which Home it was is not recorded.
-        begin(tx, None, "", 0);
-    }
-    let Some(s) = tx.ws().limits.restore.as_deref().cloned() else { return Ok(()) };
-    let instance = s.restore_instance_id;
-    if s.phase == RestorePhase::ReadOnly {
-        record_proof(
-            tx,
-            &IsolationProof {
-                restore_instance_id: instance.clone(),
-                old_home_id: s.old_home_id,
-                old_home_epoch: s.old_home_epoch,
-                evidence: evidence.to_owned(),
-            },
-        )?;
-    }
-    let facts = RestoreFacts {
-        revocations_complete: true,
-        invites_cleared: true,
-        deletions_checked: true,
-        objects_verified: true,
-    };
-    reconcile(tx, &instance, &[], facts)?;
-    activate(tx, &instance)
-}

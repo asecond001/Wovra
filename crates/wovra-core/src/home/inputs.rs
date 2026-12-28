@@ -28,13 +28,14 @@ fn ledger_of(t: &Task, attempts: &[Attempt], item: impl Fn(u64) -> Option<InputI
                     logical_input_id: r.logical_input_id.clone(),
                     state: r.state,
                     delivery_no: r.delivery_no,
-                    attempt: Some(a.id.clone()),
+                    attempt: (a.fence > 0).then(|| a.id.clone()),
                 },
                 None => InputEntry {
                     no,
                     logical_input_id: named(item(no)),
-                    // Read under the rules before this ledger.
-                    state: if no <= t.inputs_read { State::Applied } else { State::Pending },
+                    // Legacy rows with `no <= inputs_read` and no per-attempt delivery record
+                    // migrate conservatively to `Uncertain` (never blindly `Applied` or `Pending`).
+                    state: if no <= t.inputs_read { State::Uncertain } else { State::Pending },
                     delivery_no: 0,
                     attempt: None,
                 },
@@ -158,25 +159,11 @@ fn show_progress(tx: &mut Tx<'_>, t: &mut Task) {
     }
 }
 
-/// An engine without its own registration confirms with one number. It covers only what this
-/// very attempt was given and never registered for a turn.
-pub(super) fn read_through(tx: &mut Tx<'_>, t: &mut Task, a: &Attempt, through: u64) {
-    let Some(mut a) = tx.attempt(&a.id) else { return };
-    let mut done = vec![];
-    for (no, r) in a.inputs.range_mut(..=through).filter(|(_, r)| r.state == State::Delivered) {
-        r.state = State::Applied;
-        done.push((*no, r.clone()));
-    }
-    if done.is_empty() {
-        return;
-    }
-    tx.put_attempt(a.clone());
-    for (no, r) in done {
-        settled_event(tx, t, &a.id, no, &r, &a.id);
-    }
-    show_progress(tx, t);
-    deliver(tx, t, &a);
-}
+/// Legacy `InputRead` is strictly decoupled from input consumption (ADR-002 §2.2 / P0 #8):
+/// it NEVER marks a `Delivered` input as `Applied`. Only exact `(attempt_id, logical_input_id,
+/// delivery_no)` settlement via `SettleInput` advances state; `inputs_read` is derived solely
+/// as a read-only projection from the settled `Applied` prefix.
+pub(super) fn read_through(_tx: &mut Tx<'_>, _t: &mut Task, _a: &Attempt, _through: u64) {}
 
 /// The attempt is over. What was not registered goes to the next one; what was registered and
 /// not settled may have taken effect.
@@ -338,17 +325,54 @@ pub(super) fn resolve(
     if e.state != State::Uncertain || e.delivery_no != m.expected_delivery_no {
         return Err(Reject::conflict(&t, "the input changed"));
     }
-    let holder = e.attempt.as_ref().and_then(|a| tx.attempt(a));
-    let Some((mut a, mut r)) = holder.and_then(|a| a.inputs.get(&e.no).cloned().map(|r| (a, r))) else {
-        return Err(Reject::conflict(&t, "the input changed"));
-    };
-    r.state = match &m.choice {
+    let resolved_state = match &m.choice {
         InputResolution::MarkConfirmedApplied => State::Applied,
         InputResolution::MarkUserSkipped | InputResolution::ReplaceWithNewInput(_) => State::UserSkipped,
     };
-    a.inputs.insert(e.no, r.clone());
-    tx.put_attempt(a.clone());
-    settled_event(tx, &t, &a.id, e.no, &r, cmd);
+    if let Some(attempt_id) = &e.attempt {
+        let Some((mut a, mut r)) =
+            tx.attempt(attempt_id).and_then(|a| a.inputs.get(&e.no).cloned().map(|r| (a, r)))
+        else {
+            return Err(Reject::conflict(&t, "the input changed"));
+        };
+        r.state = resolved_state;
+        a.inputs.insert(e.no, r.clone());
+        tx.put_attempt(a.clone());
+        settled_event(tx, &t, &a.id, e.no, &r, cmd);
+    } else {
+        // Legacy no-delivery `Uncertain` row: persist the operator resolution in a dedicated
+        // zero-fence, non-slot-occupying resolution record so no runner Attempt is required and
+        // persistence stays 100% backward-compatible with existing `Task` schema (P0 #8).
+        let holder_id = format!("{}/input-resolution", t.id);
+        let mut holder = tx.attempt(&holder_id).unwrap_or_else(|| Attempt {
+            id: holder_id.clone(),
+            task: t.id.clone(),
+            runner: String::new(),
+            epoch: tx.ws().epoch,
+            fence: 0,
+            phase: Phase::Closed,
+            closed: Some(CloseReason::Withdrawn),
+            expires_at: 0,
+            through_chunk: 0,
+            evidence: v1::ProcessEvidence::NeverStarted,
+            manifest: String::new(),
+            started: false,
+            operator_isolated: true,
+            inputs: Default::default(),
+            host_id: String::new(),
+            host_binding_gen: 0,
+        });
+        let rec = InputRecord {
+            state: resolved_state,
+            delivery_no: 0,
+            logical_input_id: e.logical_input_id.clone(),
+            turn_id: String::new(),
+            steer_id: String::new(),
+        };
+        holder.inputs.insert(e.no, rec.clone());
+        tx.put_attempt(holder);
+        settled_event(tx, &t, "", e.no, &rec, cmd);
+    }
     if let InputResolution::ReplaceWithNewInput(text) = &m.choice {
         if text.is_empty() || text.len() > wovra_protocol::MAX_BLOCK_BYTES {
             return Err(Reject::new(ErrorCode::InvalidMessage, "the new text is empty or too long"));

@@ -198,10 +198,17 @@ pub(super) fn submit(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &TaskSpec) -> Re
         return Err(Reject::new(ErrorCode::InvalidMessage, "a task must name relative paths to edit"));
     }
     let (policy, root) = graph::trusted(tx)?;
+    let template = graph::resolve_verify_template(&policy, &m.verify_cmd)?;
+    let mut needs = m.needs.clone();
+    for req in &template.required_needs {
+        if !needs.contains(req) {
+            needs.push(req.clone());
+        }
+    }
     let a = graph::Ask {
         write: &write_paths,
         read: &read_paths,
-        needs: &m.needs,
+        needs: &needs,
         engine: &m.engine,
         model: &m.model,
         units: m.budget_units,
@@ -212,15 +219,19 @@ pub(super) fn submit(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &TaskSpec) -> Re
         task: m.task.clone(),
         kind: TaskKind::CodeEdit,
         result: v1::ResultKind::GitArtifact,
-        repo_id: root.repo_id,
+        repo_id: root.repo_id.clone(),
         write_paths,
         read_paths,
-        verify_cmd: m.verify_cmd.clone(),
+        verify_cmd: template.command,
+        verify_template_id: template.id,
+        requires_history_access: template.requires_history_access,
+        mac_only_verify: template.mac_only,
         engine: m.engine.clone(),
         model: m.model.clone(),
         policy_digest,
         node: None,
         publish_key: Some(Canon::new("wovra/task-publish-key/v1").str(&d.id).str(cmd).str(&m.task).id("tp")),
+        frozen_root: Some(root.clone()),
         parent_budget: parent,
         budget_units: m.budget_units,
         turn_id: None,
@@ -230,7 +241,7 @@ pub(super) fn submit(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &TaskSpec) -> Re
     t.submit_command = cmd.to_owned();
     t.input = m.input.clone();
     t.base = if m.base.is_empty() { root.base } else { m.base.clone() };
-    t.needs = m.needs.clone();
+    t.needs = needs;
     t.retry_safe = m.retry_safe;
     let mut block = String::new();
     if !m.text.is_empty() {

@@ -215,6 +215,12 @@ pub struct Attempt {
     /// What became of each input this attempt was given.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<u64, InputRecord>,
+    /// Physical host identity frozen at lease time (re-binding a device later never alters this).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_id: String,
+    /// Host binding generation frozen at lease time.
+    #[serde(default)]
+    pub host_binding_gen: u64,
 }
 
 impl Attempt {

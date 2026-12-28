@@ -108,7 +108,27 @@ fn status(e: &Effect) -> Body {
     })
 }
 
+fn is_legacy_publish_kind(kind: &str) -> bool {
+    let k = kind.trim().to_ascii_lowercase();
+    k == "git-push"
+        || k == "git_push"
+        || k == "git-publish"
+        || k == "git_publish"
+        || k == "publish"
+        || k.starts_with("git-publish")
+        || k.starts_with("git_publish")
+}
+
 pub(super) fn request(tx: &mut Tx<'_>, mut t: Task, a: Attempt, m: &v1::EffectRequest) -> Result<(), Reject> {
+    if tx.u().tasks.get(&t.id).is_some_and(lead::is_lead) {
+        return Err(Reject::new(ErrorCode::PermissionDenied, "lead turns may not request external effects"));
+    }
+    if is_legacy_publish_kind(&m.kind) {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "publishing is excluded from legacy v1 effects; use the unified GitPublish gate",
+        ));
+    }
     if tx.u().tasks.contains_key(&t.id) {
         return Err(Reject::new(ErrorCode::Unsupported, "this task needs the current effect ledger"));
     }
@@ -159,9 +179,10 @@ pub(super) fn request(tx: &mut Tx<'_>, mut t: Task, a: Attempt, m: &v1::EffectRe
             e.state = EffectState::Sending;
             e.proven_absent = false;
             e.sends += 1;
+            let send_gen = u64::from(e.sends);
             t.checkpoint = m.checkpoint.clone();
             tx.put_task(&t);
-            tx.act(Action::CallRemote { action_id: e.action_id.clone() });
+            tx.act(Action::CallRemote { action_id: e.action_id.clone(), send_gen });
             tx.reply(&a.runner, status(&e));
             tx.put_effect(e);
         }
@@ -205,10 +226,10 @@ fn finish(tx: &mut Tx<'_>, mut e: Effect) {
     lifecycle::settle(tx, &task, "");
 }
 
-pub(super) fn remote(tx: &mut Tx<'_>, action_id: &str, outcome: &RemoteOutcome) {
+pub(super) fn remote(tx: &mut Tx<'_>, action_id: &str, send_gen: u64, outcome: &RemoteOutcome) {
     let Some(mut e) = tx.effect(action_id) else { return };
-    // A definite answer may still arrive after a timeout; it is always welcome.
-    if !effect_unresolved(e.state) {
+    // Strictly fence callback to the active send generation (P1 #11).
+    if send_gen == 0 || send_gen != u64::from(e.sends) || !effect_unresolved(e.state) {
         return;
     }
     match outcome {
@@ -220,16 +241,17 @@ pub(super) fn remote(tx: &mut Tx<'_>, action_id: &str, outcome: &RemoteOutcome) 
         RemoteOutcome::NoResponse => {
             e.state = EffectState::Unknown;
             tx.put_effect(e);
-            tx.act(Action::ProbeRemote { action_id: action_id.to_owned() });
+            tx.act(Action::ProbeRemote { action_id: action_id.to_owned(), send_gen });
             return;
         }
     }
     finish(tx, e);
 }
 
-pub(super) fn probed(tx: &mut Tx<'_>, action_id: &str, outcome: &ProbeOutcome) {
+pub(super) fn probed(tx: &mut Tx<'_>, action_id: &str, send_gen: u64, outcome: &ProbeOutcome) {
     let Some(mut e) = tx.effect(action_id) else { return };
-    if e.state != EffectState::Unknown {
+    // Strictly fence probe callback to the active send generation (P1 #11).
+    if send_gen == 0 || send_gen != u64::from(e.sends) || e.state != EffectState::Unknown {
         return;
     }
     match outcome {
