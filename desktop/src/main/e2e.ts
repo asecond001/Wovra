@@ -16,6 +16,7 @@ import {
   isWindowsNamedPipe,
   LocalIpcClient,
   parseDaemonReadyJson,
+  resolveDaemonRoleMode,
   validateIpcAuthToken,
   verifyDaemon,
 } from "./localIpc";
@@ -4157,6 +4158,30 @@ async function checkAutoUpdater(): Promise<void> {
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
+  equal("desktop launches embedded Home by default", resolveDaemonRoleMode({}), "embedded-home");
+  equal(
+    "desktop honors standalone Home mode",
+    resolveDaemonRoleMode({ WOVRA_DAEMON_MODE: "standalone-home" }),
+    "standalone-home"
+  );
+  equal(
+    "desktop honors paired-remote mode",
+    resolveDaemonRoleMode({ WOVRA_DAEMON_MODE: "paired-remote" }),
+    "paired-remote"
+  );
+  equal(
+    "paired identity takes precedence over a local launch mode",
+    resolveDaemonRoleMode({
+      WOVRA_DAEMON_MODE: "standalone-home",
+      WOVRA_REMOTE_HOME_IDENTITY: "paired-home.json",
+    }),
+    "paired-remote"
+  );
+  equal(
+    "trusted preload ping reports the live daemon role",
+    await first.js(`window.wovra.ping().then((p) => p.daemonRoleMode)`),
+    "embedded-home"
+  );
   await checkSecurity(first);
   await checkDaemonBinding(pid);
   checkDefaultPaths();

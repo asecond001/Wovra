@@ -8,6 +8,7 @@ import type {
   BlockView,
   BubbleState,
   CancelOutcome,
+  DaemonRoleMode,
   DraftSaved,
   FollowUpInput,
   PageView,
@@ -140,11 +141,16 @@ function mapBubble(raw: Record<string, unknown>): PendingBubble {
 
 function mapPing(resp: Record<string, unknown>): PingInfo {
   const p = resp.ping as Record<string, unknown>;
+  const role = p.daemonRoleMode;
   return {
     pid: toNum(p.pid),
     workspace: String(p.workspace ?? ""),
     dbPath: String(p.dbPath ?? ""),
     socketPath: String(p.socketPath ?? ""),
+    daemonRoleMode:
+      role === "embedded-home" || role === "standalone-home" || role === "paired-remote"
+        ? role
+        : null,
   };
 }
 
@@ -557,6 +563,14 @@ export class LocalIpcClient {
   }
 }
 
+/** Select the role explicitly when starting a daemon, including on installs with an existing Home. */
+export function resolveDaemonRoleMode(env: NodeJS.ProcessEnv): DaemonRoleMode {
+  if (env.WOVRA_DAEMON_MODE === "paired-remote" || env.WOVRA_REMOTE_HOME_IDENTITY?.trim()) {
+    return "paired-remote";
+  }
+  return env.WOVRA_DAEMON_MODE === "standalone-home" ? "standalone-home" : "embedded-home";
+}
+
 export interface DaemonLaunchOptions {
   socketPath: string;
   dbPath: string;
@@ -889,6 +903,7 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
   const child = spawn(
     opts.daemonBinary,
     [
+      "--mode", resolveDaemonRoleMode(process.env),
       ...["--socket", opts.socketPath, "--db", opts.dbPath],
       ...["--workspace", opts.workspace, "--account", opts.account],
       ...(opts.stateDir === null ? [] : ["--state-dir", opts.stateDir]),

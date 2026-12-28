@@ -5,7 +5,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-sample="$root/ios/WovraApp/Resources/wovra-sample-100k.db"
+sample="${WOVRA_DESKTOP_E2E_SAMPLE:-$root/ios/WovraApp/Resources/wovra-sample-100k.db}"
 wovrad="${WOVRA_DAEMON_BIN:-$root/target/release/wovrad}"
 time_limit=330
 
@@ -80,6 +80,10 @@ cat >"$launcher" <<LAUNCHER
 #!/bin/sh
 echo "\$\$" >>"$pids"
 case " \$* " in *" $sock "*) echo "\$\$" >>"$main_pids" ;; esac
+case " \$* " in
+  *" --mode embedded-home "*) ;;
+  *) echo "verify-desktop: expected an explicit --mode embedded-home" >&2; exit 1 ;;
+esac
 exec "$wovrad" "\$@"
 LAUNCHER
 chmod 700 "$launcher"
@@ -98,6 +102,7 @@ export WOVRA_WORKSPACE=e2e
 export WOVRA_ACCOUNT=e2e-account
 export WOVRA_WORKSPACE_DIR="$tmp_dir/workspace"
 export WOVRA_DAEMON_BIN="$launcher"
+unset WOVRA_DAEMON_MODE WOVRA_REMOTE_HOME_IDENTITY WOVRA_EXTERNAL_DAEMON WOVRA_SOCKET_PATH
 
 "$root/desktop/node_modules/.bin/electron" "$root/desktop" --user-data-dir="$tmp_dir/electron" \
   >"$tmp_dir/out.log" 2>&1 &
