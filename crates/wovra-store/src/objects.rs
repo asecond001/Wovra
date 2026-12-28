@@ -1,5 +1,7 @@
-use crate::{Result, StoreError};
+use crate::{ObjectKind, Result, StoreError};
+use serde_json::Value;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -55,6 +57,13 @@ fn verify_existing_regular_object(dest: &Path, expected_digest: &str) -> Result<
     Ok(total_len)
 }
 
+/// Someone is about to refer to an object that was there already. Its age protects it until the
+/// reference is written, so it starts anew.
+fn keep_from_collection(path: &Path) -> Result<()> {
+    File::options().write(true).open(path)?.set_modified(std::time::SystemTime::now())?;
+    Ok(())
+}
+
 /// Content-addressed files. A file is complete before it becomes visible under
 /// its digest; the database references it only after that.
 pub struct ObjectStore {
@@ -77,6 +86,7 @@ impl ObjectStore {
         let dest = self.path(&digest);
         if fs::symlink_metadata(&dest).is_ok() {
             verify_existing_regular_object(&dest, &digest)?;
+            keep_from_collection(&dest)?;
             return Ok(digest);
         }
         let dir = dest.parent().unwrap_or(&self.root).to_owned();
@@ -114,6 +124,7 @@ impl ObjectStore {
         let dest = self.path(digest);
         if fs::symlink_metadata(&dest).is_ok() {
             let verified_len = verify_existing_regular_object(&dest, digest)?;
+            keep_from_collection(&dest)?;
             let _ = fs::remove_file(staged_path);
             return Ok(verified_len);
         }
@@ -180,4 +191,298 @@ impl ObjectStore {
     pub fn root(&self) -> &Path {
         &self.root
     }
+}
+
+// ---------------------------------------------------------------- object graph
+
+/// How far references may be nested.
+const MAX_DEPTH: usize = 64;
+
+#[derive(Debug, Default)]
+pub(crate) struct Children {
+    pub refs: Vec<(String, ObjectKind)>,
+    pub problems: Vec<String>,
+}
+
+impl Children {
+    /// A field that holds a digest if it is there. Something else in it is damage.
+    fn digest(&mut self, v: &Value, field: &str, kind: ObjectKind) {
+        match v.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if crate::util::is_object_digest(s) => self.refs.push((s.clone(), kind)),
+            Some(_) => self.problems.push(format!("{field} is not an object digest")),
+        }
+    }
+
+    /// The same for objects written by earlier versions, which put other things there as well.
+    fn legacy_digest(&mut self, v: &Value, field: &str, kind: ObjectKind) {
+        if let Some(d) = v.get(field).and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase())
+            && crate::util::is_object_digest(&d)
+        {
+            self.refs.push((d, kind));
+        }
+    }
+
+    /// A list of digests, or of objects that hold one under the first of `fields` present.
+    fn list(&mut self, v: &Value, field: &str, fields: &[&str], kind: ObjectKind) {
+        let items = match v.get(field) {
+            None | Some(Value::Null) => return,
+            Some(Value::Array(items)) => items,
+            Some(_) => return self.problems.push(format!("{field} is not a list")),
+        };
+        for item in items {
+            let digest = item.as_str().or_else(|| fields.iter().find_map(|f| item.get(f)?.as_str()));
+            match digest.filter(|d| crate::util::is_object_digest(d)) {
+                Some(d) => self.refs.push((d.to_owned(), kind)),
+                None => self.problems.push(format!("{field} has an entry without an object digest")),
+            }
+        }
+    }
+}
+
+/// The objects that `bytes` names, by the named fields of its kind. Text, logs, and unnamed
+/// fields are never searched for digests. Every kind has to be listed here, also those
+/// without references.
+pub(crate) fn child_refs(kind: ObjectKind, bytes: &[u8]) -> Children {
+    let mut out = Children::default();
+    let parsed = || serde_json::from_slice::<Value>(bytes).ok().filter(Value::is_object);
+    macro_rules! strict {
+        () => {
+            match parsed() {
+                Some(v) => v,
+                None => {
+                    out.problems.push(format!("not a readable {}", kind.as_str()));
+                    return out;
+                }
+            }
+        };
+    }
+    match kind {
+        ObjectKind::RawBlob
+        | ObjectKind::RootBundle
+        | ObjectKind::ComposedBundle
+        | ObjectKind::CandidateBundle
+        | ObjectKind::ConflictManifest
+        | ObjectKind::IntegrationDiff
+        | ObjectKind::VerifyLog
+        | ObjectKind::SnapshotEvent
+        | ObjectKind::SnapshotBlock
+        | ObjectKind::EffectParams
+        | ObjectKind::EffectDiff
+        | ObjectKind::Checkpoint => {}
+        ObjectKind::GraphPlan => {
+            // The plan itself names no objects; a plan written as JSON may name its baseline.
+            if let Some(v) = parsed() {
+                out.digest(&v, "baseline_manifest_sha256", ObjectKind::BaselineManifest);
+            }
+        }
+        ObjectKind::M3TaskPayload => {
+            // The first version had no such fields and was not always JSON.
+            let Some(v) = parsed() else { return out };
+            out.digest(&v, "baseline_manifest_sha256", ObjectKind::BaselineManifest);
+            match v.get("input_objects") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        match item.get("kind").and_then(Value::as_str).and_then(ObjectKind::parse_strict) {
+                            Some(k) if item.get("sha256").is_some_and(Value::is_string) => {
+                                out.digest(item, "sha256", k)
+                            }
+                            _ => {
+                                out.problems.push("input_objects has an entry without kind or digest".into())
+                            }
+                        }
+                    }
+                }
+                Some(_) => out.problems.push("input_objects is not a list".into()),
+            }
+        }
+        ObjectKind::BaselineManifest => {
+            let v = strict!();
+            out.digest(&v, "root_bundle_sha256", ObjectKind::RootBundle);
+            out.digest(&v, "composed_bundle_sha256", ObjectKind::ComposedBundle);
+            out.list(
+                &v,
+                "upstream_artifacts",
+                &["artifact_manifest_sha256", "manifest_sha256", "sha256"],
+                ObjectKind::ArtifactManifest,
+            );
+        }
+        ObjectKind::ArtifactManifest => {
+            let Some(v) = parsed() else { return out };
+            let restricted = v.get("handoff_kind").and_then(Value::as_str) == Some("restricted_snapshot");
+            let bundle =
+                if restricted { ObjectKind::RestrictedSnapshotManifest } else { ObjectKind::RawBlob };
+            out.legacy_digest(&v, "bundle_or_patch_object", bundle);
+            for field in ["bundle_object", "patch_object", "log_object"] {
+                out.legacy_digest(&v, field, ObjectKind::RawBlob);
+            }
+        }
+        ObjectKind::RestrictedSnapshotManifest => {
+            let Some(v) = parsed() else { return out };
+            for entry in v.get("entries").and_then(Value::as_array).into_iter().flatten() {
+                out.legacy_digest(entry, "object_sha256", ObjectKind::RawBlob);
+                // Without the content in place, `sha256` is where it is.
+                let inline = entry.get("content_b64").is_some_and(|x| !x.is_null());
+                let symlink = entry.get("kind").and_then(Value::as_str) == Some("symlink");
+                if !inline && !symlink {
+                    out.legacy_digest(entry, "sha256", ObjectKind::RawBlob);
+                }
+            }
+        }
+        ObjectKind::VerificationJobInput => {
+            let v = strict!();
+            out.digest(&v, "artifact_manifest_sha256", ObjectKind::ArtifactManifest);
+            out.digest(&v, "baseline_manifest_sha256", ObjectKind::BaselineManifest);
+            out.digest(&v, "write_set_sha256", ObjectKind::RawBlob);
+            out.digest(&v, "candidate_bundle_sha256", ObjectKind::CandidateBundle);
+            out.list(&v, "ordered_parents", &["artifact_manifest_sha256"], ObjectKind::ArtifactManifest);
+            out.list(
+                &v,
+                "upstream_receipts",
+                &["result_object", "result_object_sha256"],
+                ObjectKind::VerificationJobResult,
+            );
+        }
+        ObjectKind::VerificationJobResult => {
+            let v = strict!();
+            out.digest(&v, "log_object_sha256", ObjectKind::VerifyLog);
+            out.digest(&v, "candidate_bundle_sha256", ObjectKind::CandidateBundle);
+            out.digest(&v, "diff_object_sha256", ObjectKind::IntegrationDiff);
+            out.digest(&v, "composed_bundle_sha256", ObjectKind::ComposedBundle);
+            out.digest(&v, "conflict_manifest_sha256", ObjectKind::ConflictManifest);
+        }
+        ObjectKind::EffectRequest => {
+            let v = strict!();
+            out.digest(&v, "params_object_sha256", ObjectKind::EffectParams);
+            out.digest(&v, "diff_object_sha256", ObjectKind::EffectDiff);
+        }
+        ObjectKind::EffectApproval => {
+            let v = strict!();
+            out.digest(&v, "effect_request_sha256", ObjectKind::EffectRequest);
+            out.digest(&v, "request_object", ObjectKind::EffectRequest);
+            out.digest(&v, "integration_diff_sha256", ObjectKind::IntegrationDiff);
+            out.digest(&v, "diff_object_sha256", ObjectKind::EffectDiff);
+            out.digest(&v, "log_object_sha256", ObjectKind::VerifyLog);
+            out.digest(&v, "candidate_bundle_sha256", ObjectKind::CandidateBundle);
+        }
+    }
+    out
+}
+
+pub(crate) enum Fetched {
+    Found(Vec<u8>),
+    Missing,
+    Tampered,
+}
+
+impl ObjectStore {
+    /// Every complete object on disk and when it was last put.
+    pub(crate) fn list(&self) -> Result<Vec<(String, std::time::SystemTime)>> {
+        let mut out = vec![];
+        for shard in fs::read_dir(&self.root)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str()
+                    && crate::util::is_object_digest(name)
+                {
+                    out.push((name.to_owned(), entry.metadata()?.modified()?));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn remove(&self, digest: &str) -> Result<()> {
+        Ok(fs::remove_file(self.path(digest))?)
+    }
+
+    pub(crate) fn fetch(&self, digest: &str) -> Result<Fetched> {
+        match self.get(digest) {
+            Ok(bytes) => Ok(Fetched::Found(bytes)),
+            Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Fetched::Missing),
+            Err(StoreError::Corrupt(_)) => Ok(Fetched::Tampered),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Everything reachable from some roots.
+#[derive(Debug, Default)]
+pub(crate) struct Walk {
+    pub kinds: BTreeMap<String, BTreeSet<ObjectKind>>,
+    pub missing: BTreeSet<String>,
+    pub tampered: BTreeSet<String>,
+    /// `(digest, what is wrong)`
+    pub problems: Vec<(String, String)>,
+}
+
+/// The one traversal behind backup, restore, activation and garbage collection. An object that
+/// is referred to under several kinds is followed under each of them.
+///
+/// Detects cycles along the active recursion path as well as nesting deeper than `MAX_DEPTH`,
+/// while allowing diamond DAG sharing without false cycle reports.
+pub(crate) fn walk(
+    roots: impl IntoIterator<Item = (String, ObjectKind)>,
+    mut fetch: impl FnMut(&str) -> Result<Fetched>,
+) -> Result<Walk> {
+    fn visit(
+        digest: String,
+        kind: ObjectKind,
+        depth: usize,
+        active: &mut BTreeSet<String>,
+        out: &mut Walk,
+        fetch: &mut impl FnMut(&str) -> Result<Fetched>,
+    ) -> Result<()> {
+        if active.contains(&digest) {
+            out.problems.push((digest, "cycle detected in object reference graph".into()));
+            return Ok(());
+        }
+        if !out.kinds.entry(digest.clone()).or_default().insert(kind) {
+            return Ok(());
+        }
+        if depth > MAX_DEPTH {
+            out.problems.push((digest, format!("nested deeper than {MAX_DEPTH}")));
+            return Ok(());
+        }
+        match fetch(&digest)? {
+            Fetched::Missing => {
+                out.missing.insert(digest);
+            }
+            Fetched::Tampered => {
+                out.tampered.insert(digest);
+            }
+            Fetched::Found(bytes) => {
+                let children = child_refs(kind, &bytes);
+                out.problems.extend(children.problems.into_iter().map(|p| (digest.clone(), p)));
+                active.insert(digest.clone());
+                for (child_digest, child_kind) in children.refs {
+                    visit(child_digest, child_kind, depth + 1, active, out, fetch)?;
+                }
+                active.remove(&digest);
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = Walk::default();
+    let mut active = BTreeSet::new();
+    for (digest, kind) in roots {
+        visit(digest, kind, 0, &mut active, &mut out, &mut fetch)?;
+    }
+    Ok(out)
+}
+
+/// What can be reached from one object, itself included, with the kind it is referred to as.
+pub(crate) fn closure_of(
+    objects: &ObjectStore,
+    digest: &str,
+    kind: ObjectKind,
+) -> Result<BTreeMap<String, ObjectKind>> {
+    let walk = walk([(digest.to_owned(), kind)], |d| objects.fetch(d))?;
+    Ok(walk.kinds.into_iter().filter_map(|(d, k)| Some((d, *k.last()?))).collect())
 }

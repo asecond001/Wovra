@@ -9,7 +9,10 @@
 //!   `HOME_MODE_RESTORED_READ_ONLY` + `home_restore_origin` + `fsync` BEFORE atomic `rename` into
 //!   target (refusing existing directories and never exposing a half-restored or `Active` DB) (P0-7).
 
-use crate::{Durability, HomeDb, ObjectKind, ObjectStore, Result, StoreError};
+use crate::{
+    Durability, HomeDb, ObjectKind, ObjectStore, Result, StoreError,
+    objects::{Fetched, Walk, walk},
+};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     pbkdf2,
@@ -81,7 +84,10 @@ pub struct RecursiveClosureCheck {
     pub referenced: BTreeSet<String>,
     pub loaded: BTreeMap<String, Vec<u8>>,
     pub missing: Vec<String>,
+    /// Damaged objects, and objects whose references cannot be followed.
     pub tampered: Vec<String>,
+    /// What is wrong with references, in words. Never empty without something in `tampered`.
+    pub problems: Vec<String>,
 }
 
 /// Deterministic fault injection point for atomic restore testing (P0-7).
@@ -126,312 +132,292 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
     Ok(exists > 0)
 }
 
-fn insert_typed_ref(refs: &mut BTreeMap<String, ObjectKind>, digest: &str, kind: ObjectKind) {
-    let trimmed = digest.trim();
-    if !is_sha256_hex(trimmed) {
-        return;
-    }
-    let key = trimmed.to_ascii_lowercase();
-    refs.entry(key)
-        .and_modify(|existing| {
-            if kind > *existing {
-                *existing = kind;
-            }
-        })
-        .or_insert(kind);
+/// References that the database holds itself.
+#[derive(Debug, Default)]
+pub(crate) struct Roots {
+    pub refs: BTreeSet<(String, ObjectKind)>,
+    /// `(where, what is wrong)`
+    pub problems: Vec<(String, String)>,
 }
 
-fn load_object_kind_map(conn: &Connection) -> Result<BTreeMap<String, ObjectKind>> {
-    let mut map = BTreeMap::new();
-    if table_exists(conn, "object_kind")? {
-        let mut st = conn.prepare("SELECT digest, kind FROM object_kind")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for r in rows {
-            let (d, k) = r?;
-            insert_typed_ref(&mut map, &d, ObjectKind::parse(&k));
+impl Roots {
+    /// Columns of earlier versions hold other things than digests as well.
+    fn legacy(&mut self, digest: &str, kind: ObjectKind) {
+        let digest = digest.trim();
+        if is_sha256_hex(digest) {
+            self.refs.insert((digest.to_ascii_lowercase(), kind));
         }
     }
-    Ok(map)
+
+    fn strict(&mut self, digest: &str, kind: ObjectKind, whence: &str) {
+        if crate::util::is_object_digest(digest) {
+            self.refs.insert((digest.to_owned(), kind));
+        } else {
+            self.problems.push((digest.to_owned(), format!("{whence} is not an object digest")));
+        }
+    }
+
+    fn field(&mut self, body: &str, field: &str, kind: ObjectKind, whence: &str) -> Result<()> {
+        match serde_json::from_str::<serde_json::Value>(body)?.get(field) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => self.strict(v.as_str().unwrap_or_default(), kind, whence),
+        }
+        Ok(())
+    }
 }
 
-/// Strictly traverses ONLY explicitly typed manifest objects using their exact named reference
-/// fields (P1-9). Arbitrary JSON prompts, logs, or `RawBlob` objects are NEVER scanned for hex!
-fn extract_typed_child_refs(kind: ObjectKind, bytes: &[u8]) -> Vec<(String, ObjectKind)> {
-    let mut out = Vec::new();
-    match kind {
-        ObjectKind::RawBlob | ObjectKind::M3TaskPayload => {
-            // Prompts, logs, diffs, git bundles, and arbitrary blobs have ZERO object children!
+type Texts = Vec<Option<String>>;
+
+/// Rows of `sql` as text, or nothing if the table is not there: backups of version 1 are read too.
+fn texts(conn: &Connection, table: &str, sql: &str) -> Result<Vec<Texts>> {
+    if !table_exists(conn, table)? {
+        return Ok(vec![]);
+    }
+    let mut st = conn.prepare(sql)?;
+    let columns = st.column_count();
+    let rows = st.query_map([], |r| (0..columns).map(|i| r.get(i)).collect())?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Collects object references from explicitly named columns and fields. Prompts, text and
+/// arbitrary JSON are never searched.
+///
+/// `registered` adds what the `object` table lists. Garbage collection leaves that out: being
+/// listed is not a reason to stay. `pin_feed_objects` includes `feed_object_ref` rows (pinned
+/// during GC while their grant exists, excluded from backups/restores since feed objects are
+/// regenerated on restore).
+pub(crate) fn collect_roots(conn: &Connection, registered: bool, pin_feed_objects: bool) -> Result<Roots> {
+    let mut out = Roots::default();
+    let mut kinds: BTreeMap<String, ObjectKind> = BTreeMap::new();
+    for row in texts(conn, "object_kind", "SELECT digest, kind FROM object_kind")? {
+        let [Some(digest), Some(kind)] = &row[..] else { continue };
+        match ObjectKind::parse_strict(kind) {
+            Some(k) => {
+                kinds.insert(digest.to_ascii_lowercase(), k);
+            }
+            None => out.problems.push((digest.clone(), format!("unknown kind {kind}"))),
         }
-        ObjectKind::ArtifactManifest => {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
-                let is_restricted = v
-                    .get("handoff_kind")
-                    .and_then(|x| x.as_str())
-                    .is_some_and(|s| s == "restricted_snapshot");
-                let bundle_kind =
-                    if is_restricted { ObjectKind::RestrictedSnapshotManifest } else { ObjectKind::RawBlob };
-                if let Some(d) = v.get("bundle_or_patch_object").and_then(|x| x.as_str())
-                    && is_sha256_hex(d.trim())
-                {
-                    out.push((d.trim().to_ascii_lowercase(), bundle_kind));
-                }
-                for field in ["bundle_object", "patch_object", "log_object"] {
-                    if let Some(d) = v.get(field).and_then(|x| x.as_str())
-                        && is_sha256_hex(d.trim())
-                    {
-                        out.push((d.trim().to_ascii_lowercase(), ObjectKind::RawBlob));
-                    }
+    }
+    let kind_of = |d: &str| kinds.get(&d.to_ascii_lowercase()).copied().unwrap_or(ObjectKind::RawBlob);
+
+    if registered {
+        for d in texts(conn, "object", "SELECT digest FROM object")?.into_iter().flatten().flatten() {
+            out.legacy(&d, kind_of(&d));
+        }
+    }
+    let bound = "SELECT DISTINCT sha256 FROM object_session_ref";
+    for d in texts(conn, "object_session_ref", bound)?.into_iter().flatten().flatten() {
+        out.legacy(&d, kind_of(&d));
+    }
+    for d in
+        texts(conn, "quarantine", "SELECT DISTINCT manifest FROM quarantine")?.into_iter().flatten().flatten()
+    {
+        out.legacy(&d, ObjectKind::ArtifactManifest);
+    }
+    for (table, fields) in [
+        ("task", &[("manifest", ObjectKind::ArtifactManifest), ("input", ObjectKind::M3TaskPayload)][..]),
+        ("attempt", &[("manifest", ObjectKind::ArtifactManifest)][..]),
+    ] {
+        for body in texts(conn, table, &format!("SELECT body FROM {table}"))?.into_iter().flatten().flatten()
+        {
+            let v: serde_json::Value = serde_json::from_str(&body)?;
+            for (field, kind) in fields {
+                if let Some(d) = v.get(field).and_then(|x| x.as_str()) {
+                    out.legacy(d, *kind);
                 }
             }
+            if let Some(d) = v.get("checkpoint_object").and_then(|x| x.as_str()) {
+                out.legacy(d, ObjectKind::Checkpoint);
+            }
         }
-        ObjectKind::RestrictedSnapshotManifest => {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes)
-                && let Some(entries) = v.get("entries").and_then(|x| x.as_array())
+    }
+    // Of the evidence only these two fields name objects.
+    let evidence = |out: &mut Roots, text: &str| {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+            for (field, kind) in
+                [("manifest_digest", ObjectKind::ArtifactManifest), ("log_object", ObjectKind::RawBlob)]
             {
-                for entry in entries {
-                    // Explicit external object reference field.
-                    if let Some(d) = entry.get("object_sha256").and_then(|x| x.as_str())
-                        && is_sha256_hex(d.trim())
-                    {
-                        out.push((d.trim().to_ascii_lowercase(), ObjectKind::RawBlob));
-                    }
-                    // When an entry omits inline `content_b64` (and is not a symlink), `sha256`
-                    // references an external object stored in Home's ObjectStore.
-                    let has_inline = entry.get("content_b64").is_some_and(|x| !x.is_null());
-                    let is_symlink =
-                        entry.get("kind").and_then(|x| x.as_str()).is_some_and(|k| k == "symlink");
-                    if !has_inline
-                        && !is_symlink
-                        && let Some(d) = entry.get("sha256").and_then(|x| x.as_str())
-                        && is_sha256_hex(d.trim())
-                    {
-                        out.push((d.trim().to_ascii_lowercase(), ObjectKind::RawBlob));
-                    }
+                if let Some(d) = v.get(field).and_then(|x| x.as_str()) {
+                    out.legacy(d, kind);
                 }
             }
         }
+    };
+    for row in texts(
+        conn,
+        "m3_verification_assignment",
+        "SELECT manifest_digest, evidence_json FROM m3_verification_assignment",
+    )? {
+        if let Some(d) = &row[0] {
+            out.legacy(d, ObjectKind::ArtifactManifest);
+        }
+        evidence(&mut out, row[1].as_deref().unwrap_or_default());
     }
-    out
+    let receipts = "SELECT evidence_json FROM m3_verify_receipt";
+    for text in texts(conn, "m3_verify_receipt", receipts)?.into_iter().flatten().flatten() {
+        evidence(&mut out, &text);
+    }
+    let held = "SELECT payload_json FROM migration_quarantine";
+    for text in texts(conn, "migration_quarantine", held)?.into_iter().flatten().flatten() {
+        evidence(&mut out, &text);
+    }
+
+    // Tables of version 2. Whatever a column of theirs holds has to be a digest.
+    for (table, column, kind) in [
+        ("graph_plan", "plan_object", ObjectKind::GraphPlan),
+        ("verification_job", "input_object", ObjectKind::VerificationJobInput),
+        ("verification_job_receipt", "result_object", ObjectKind::VerificationJobResult),
+        ("effect_v2", "request_object", ObjectKind::EffectRequest),
+        ("effect_v2", "diff_object_sha256", ObjectKind::EffectDiff),
+        ("effect_v2", "test_log_object", ObjectKind::VerifyLog),
+        ("publish_authorization", "candidate_bundle_sha256", ObjectKind::CandidateBundle),
+        ("publish_authorization", "diff_object_sha256", ObjectKind::IntegrationDiff),
+        ("publish_authorization", "test_log_object", ObjectKind::VerifyLog),
+    ] {
+        let sql = format!("SELECT DISTINCT {column} FROM {table}");
+        for d in texts(conn, table, &sql)?.into_iter().flatten().flatten() {
+            out.strict(&d, kind, &format!("{table}.{column}"));
+        }
+    }
+    for body in texts(conn, "task_graph", "SELECT body FROM task_graph")?.into_iter().flatten().flatten() {
+        out.field(&body, "baseline_manifest_sha256", ObjectKind::BaselineManifest, "task_graph.body")?;
+    }
+    for body in texts(conn, "approval_v2", "SELECT body FROM approval_v2")?.into_iter().flatten().flatten() {
+        out.field(&body, "review_object", ObjectKind::EffectApproval, "approval_v2.body")?;
+    }
+    for row in texts(
+        conn,
+        "object_upload_slot",
+        "SELECT sha256, slot_kind FROM object_upload_slot WHERE state IN ('committed', 'bound')",
+    )? {
+        let [Some(digest), Some(kind)] = &row[..] else { continue };
+        match ObjectKind::parse_strict(kind) {
+            Some(k) => out.strict(digest, k, "object_upload_slot.sha256"),
+            None => out.problems.push((digest.clone(), format!("unknown kind {kind}"))),
+        }
+    }
+    if pin_feed_objects {
+        for row in texts(conn, "feed_object_ref", "SELECT DISTINCT sha256, kind FROM feed_object_ref")? {
+            let [Some(digest), Some(kind)] = &row[..] else { continue };
+            match ObjectKind::parse_strict(kind) {
+                Some(k) => out.strict(digest, k, "feed_object_ref.sha256"),
+                None => out.problems.push((digest.clone(), format!("unknown kind {kind}"))),
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// Collects direct typed object references from SQLite tables using ONLY explicit named columns
-/// and manifest fields — zero heuristic scanning of prompts, text, or arbitrary JSON (P1-9).
-fn collect_direct_typed_refs(conn: &Connection) -> Result<BTreeMap<String, ObjectKind>> {
-    let kind_map = load_object_kind_map(conn)?;
-    let mut referenced = BTreeMap::new();
-
-    // 1. Registered objects in `object` table.
-    {
-        let mut st = conn.prepare("SELECT digest FROM object")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            let d = r?;
-            let k = kind_map.get(&d.to_ascii_lowercase()).copied().unwrap_or(ObjectKind::RawBlob);
-            insert_typed_ref(&mut referenced, &d, k);
-        }
-    }
-
-    // 2. Quarantined manifests.
-    {
-        let mut st = conn.prepare("SELECT DISTINCT manifest FROM quarantine")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            insert_typed_ref(&mut referenced, &r?, ObjectKind::ArtifactManifest);
-        }
-    }
-
-    // 3. Task exact named fields ONLY: `manifest` (ArtifactManifest) and `input` (M3TaskPayload).
-    {
-        let mut st = conn.prepare("SELECT body FROM task")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            let v: serde_json::Value = serde_json::from_str(&r?)?;
-            if let Some(m) = v.get("manifest").and_then(|x| x.as_str()) {
-                insert_typed_ref(&mut referenced, m, ObjectKind::ArtifactManifest);
-            }
-            if let Some(inp) = v.get("input").and_then(|x| x.as_str()) {
-                insert_typed_ref(&mut referenced, inp, ObjectKind::M3TaskPayload);
-            }
-        }
-    }
-
-    // 4. Attempt exact named field ONLY: `manifest` (ArtifactManifest).
-    {
-        let mut st = conn.prepare("SELECT body FROM attempt")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            let v: serde_json::Value = serde_json::from_str(&r?)?;
-            if let Some(m) = v.get("manifest").and_then(|x| x.as_str()) {
-                insert_typed_ref(&mut referenced, m, ObjectKind::ArtifactManifest);
-            }
-        }
-    }
-
-    // 5. Session-scoped object bindings.
-    if table_exists(conn, "object_session_ref")? {
-        let mut st = conn.prepare("SELECT DISTINCT sha256 FROM object_session_ref")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            let d = r?;
-            let k = kind_map.get(&d.to_ascii_lowercase()).copied().unwrap_or(ObjectKind::RawBlob);
-            insert_typed_ref(&mut referenced, &d, k);
-        }
-    }
-
-    // 6. Pending verification assignments: `manifest_digest` (ArtifactManifest) and `evidence.log_object`.
-    if table_exists(conn, "m3_verification_assignment")? {
-        let mut st = conn.prepare("SELECT manifest_digest, evidence_json FROM m3_verification_assignment")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
-        for r in rows {
-            let (md, ev) = r?;
-            insert_typed_ref(&mut referenced, &md, ObjectKind::ArtifactManifest);
-            if let Some(ev_s) = ev
-                && !ev_s.trim().is_empty()
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev_s)
-                && let Some(log_obj) = v.get("log_object").and_then(|x| x.as_str())
-            {
-                insert_typed_ref(&mut referenced, log_obj, ObjectKind::RawBlob);
-            }
-        }
-    }
-
-    // 7. Committed verification receipts: `evidence.manifest_digest` and `evidence.log_object`.
-    if table_exists(conn, "m3_verify_receipt")? {
-        let mut st = conn.prepare("SELECT evidence_json FROM m3_verify_receipt")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r?) {
-                if let Some(md) = v.get("manifest_digest").and_then(|x| x.as_str()) {
-                    insert_typed_ref(&mut referenced, md, ObjectKind::ArtifactManifest);
-                }
-                if let Some(log_obj) = v.get("log_object").and_then(|x| x.as_str()) {
-                    insert_typed_ref(&mut referenced, log_obj, ObjectKind::RawBlob);
-                }
-            }
-        }
-    }
-
-    Ok(referenced)
+fn check(conn: &Connection, fetch: impl FnMut(&str) -> Result<Fetched>) -> Result<Walk> {
+    let roots = collect_roots(conn, true, false)?;
+    let mut found = walk(roots.refs, fetch)?;
+    found.problems.extend(roots.problems);
+    // Callers that look at damage only must notice this as well.
+    found.tampered.extend(found.problems.iter().map(|(d, _)| d.clone()));
+    Ok(found)
 }
 
-/// SINGLE unified fail-closed typed recursive object-closure verifier shared by backup creation,
-/// backup restore verification, and `HomeDb::missing_objects()` / `ConfirmIsolation` (P1-9).
-/// Traverses ONLY explicitly typed manifests (`ArtifactManifest`, `RestrictedSnapshotManifest`)
-/// via their named reference fields — never scans arbitrary prompts/logs for hex strings!
+/// The one check of every object that the database needs, shared by backup, restore,
+/// [`HomeDb::missing_objects`] and activation. It follows named references only.
 pub fn collect_recursive_object_closure(
     conn: &Connection,
     objects: &ObjectStore,
 ) -> Result<RecursiveClosureCheck> {
-    let mut typed_refs = collect_direct_typed_refs(conn)?;
-    let mut queue: Vec<(String, ObjectKind)> = typed_refs.iter().map(|(d, k)| (d.clone(), *k)).collect();
-    let mut processed: BTreeMap<String, ObjectKind> = BTreeMap::new();
-    let mut loaded: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut missing = BTreeSet::new();
-    let mut tampered = BTreeSet::new();
-
-    while let Some((digest, kind)) = queue.pop() {
-        if let Some(&prev_kind) = processed.get(&digest)
-            && prev_kind >= kind
-        {
-            continue;
+    let mut loaded = BTreeMap::new();
+    let found = check(conn, |digest| {
+        if let Some(bytes) = loaded.get(digest) {
+            return Ok(Fetched::Found(Vec::clone(bytes)));
         }
-        processed.insert(digest.clone(), kind);
-
-        let bytes = if let Some(b) = loaded.get(&digest) {
-            b.clone()
-        } else {
-            match objects.get(&digest) {
-                Ok(b) => {
-                    if hex(&sha256(&b)) != digest {
-                        tampered.insert(digest);
-                        continue;
-                    }
-                    loaded.insert(digest.clone(), b.clone());
-                    b
-                }
-                Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing.insert(digest);
-                    continue;
-                }
-                Err(StoreError::Corrupt(_)) => {
-                    tampered.insert(digest);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-        };
-
-        for (child_digest, child_kind) in extract_typed_child_refs(kind, &bytes) {
-            let prev = typed_refs.get(&child_digest).copied();
-            if prev.is_none_or(|pk| child_kind > pk) {
-                typed_refs.insert(child_digest.clone(), child_kind);
-                queue.push((child_digest, child_kind));
-            }
+        let fetched = objects.fetch(digest)?;
+        if let Fetched::Found(bytes) = &fetched {
+            loaded.insert(digest.to_owned(), bytes.clone());
         }
-    }
-
+        Ok(fetched)
+    })?;
     Ok(RecursiveClosureCheck {
-        referenced: typed_refs.into_keys().collect(),
+        referenced: found.kinds.into_keys().collect(),
         loaded,
-        missing: missing.into_iter().collect(),
-        tampered: tampered.into_iter().collect(),
+        missing: found.missing.into_iter().collect(),
+        tampered: found.tampered.into_iter().collect(),
+        problems: found.problems.into_iter().map(|(d, p)| format!("{d}: {p}")).collect(),
     })
 }
 
-/// Recursively verifies an in-memory decrypted object map against the backup's SQLite DB
-/// using the exact same typed named-field closure traversal as `collect_recursive_object_closure`.
+/// The same check over a decrypted archive that was not written anywhere yet.
 fn verify_closure_in_memory(
     conn: &Connection,
     objects: &ObjectBytesMap,
 ) -> Result<(usize, Vec<String>, Vec<String>)> {
-    let mut typed_refs = collect_direct_typed_refs(conn)?;
-    let mut queue: Vec<(String, ObjectKind)> = typed_refs.iter().map(|(d, k)| (d.clone(), *k)).collect();
-    let mut processed: BTreeMap<String, ObjectKind> = BTreeMap::new();
-    let mut verified_set = BTreeSet::new();
-    let mut missing = BTreeSet::new();
-    let mut tampered = BTreeSet::new();
+    let intact: BTreeSet<&String> =
+        objects.iter().filter(|(d, bytes)| hex(&sha256(bytes)) == **d).map(|(d, _)| d).collect();
+    let mut found = check(conn, |digest| {
+        Ok(match objects.get(digest) {
+            None => Fetched::Missing,
+            Some(_) if !intact.contains(&digest.to_owned()) => Fetched::Tampered,
+            Some(bytes) => Fetched::Found(bytes.clone()),
+        })
+    })?;
+    found.tampered.extend(objects.keys().filter(|d| !intact.contains(d)).cloned());
+    Ok((intact.len(), found.missing.into_iter().collect(), found.tampered.into_iter().collect()))
+}
 
-    while let Some((digest, kind)) = queue.pop() {
-        if let Some(&prev_kind) = processed.get(&digest)
-            && prev_kind >= kind
-        {
-            continue;
+/// How long an object stays although nothing refers to it. Covers the time between storing an
+/// object and writing the reference.
+pub const GC_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+
+impl HomeDb {
+    /// Deletes objects that nothing has referred to for `grace_ms`, normally [`GC_GRACE_MS`].
+    ///
+    /// Deletes nothing at all if anything about the object graph is unclear: an unknown kind, a
+    /// damaged or a missing object. Holds the write lock, so no reference can be added meanwhile.
+    pub fn collect_garbage(&mut self, now_ms: u64, grace_ms: u64) -> Result<Vec<String>> {
+        use wovra_protocol::v1::HomeMode;
+        if self.state.workspace.as_ref().is_none_or(|w| w.mode != HomeMode::Active) {
+            return Ok(vec![]);
         }
-        processed.insert(digest.clone(), kind);
+        let Some(before) =
+            UNIX_EPOCH.checked_add(std::time::Duration::from_millis(now_ms.saturating_sub(grace_ms)))
+        else {
+            return Ok(vec![]);
+        };
+        let mark = |conn: &Connection, objects: &ObjectStore| -> Result<Option<Walk>> {
+            let roots = collect_roots(conn, false, true)?;
+            let found = walk(roots.refs, |d| objects.fetch(d))?;
+            let clean = roots.problems.is_empty()
+                && found.problems.is_empty()
+                && found.missing.is_empty()
+                && found.tampered.is_empty();
+            Ok(clean.then_some(found))
+        };
+        let run_gen = self.run_gen;
 
-        match objects.get(&digest) {
-            None => {
-                missing.insert(digest);
+        // First the rows, then the files: a crash in between leaves a file nobody lists, which
+        // the next round finds on disk. The other way round it would leave a dangling row.
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::home::verify_run_gen(&tx, run_gen)?;
+        let Some(marked) = mark(&tx, &self.objects)? else { return Ok(vec![]) };
+        let mut victims = vec![];
+        for (digest, modified) in self.objects.list()? {
+            if modified < before && !marked.kinds.contains_key(&digest) {
+                tx.execute("DELETE FROM object WHERE digest = ?1", [&digest])?;
+                tx.execute("DELETE FROM object_kind WHERE digest = ?1", [&digest])?;
+                victims.push(digest);
             }
-            Some(bytes) => {
-                if hex(&sha256(bytes)) != digest {
-                    tampered.insert(digest);
-                    continue;
-                }
-                verified_set.insert(digest.clone());
-                for (child_digest, child_kind) in extract_typed_child_refs(kind, bytes) {
-                    let prev = typed_refs.get(&child_digest).copied();
-                    if prev.is_none_or(|pk| child_kind > pk) {
-                        typed_refs.insert(child_digest.clone(), child_kind);
-                        queue.push((child_digest, child_kind));
-                    }
-                }
-            }
         }
+        tx.commit()?;
+        if victims.is_empty() {
+            return Ok(victims);
+        }
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(marked) = mark(&tx, &self.objects)? else { return Ok(vec![]) };
+        let listed: BTreeSet<String> =
+            texts(&tx, "object", "SELECT digest FROM object")?.into_iter().flatten().flatten().collect();
+        victims.retain(|d| !marked.kinds.contains_key(d) && !listed.contains(d));
+        for digest in &victims {
+            self.objects.remove(digest)?;
+        }
+        Ok(victims)
     }
-
-    // Also verify integrity of any extra objects included in the archive.
-    for (digest, bytes) in objects {
-        if verified_set.contains(digest) || tampered.contains(digest) {
-            continue;
-        }
-        if hex(&sha256(bytes)) == *digest {
-            verified_set.insert(digest.clone());
-        } else {
-            tampered.insert(digest.clone());
-        }
-    }
-    Ok((verified_set.len(), missing.into_iter().collect(), tampered.into_iter().collect()))
 }
 
 /// Validates that a Home DB has an initialized workspace identity AND complete Workspace CA/PKI

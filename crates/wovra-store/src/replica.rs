@@ -143,7 +143,48 @@ const SCHEMA_9: &str = "
 CREATE TABLE IF NOT EXISTS peer_feature (name TEXT PRIMARY KEY) WITHOUT ROWID;
 ";
 
-pub const REPLICA_SCHEMA_VERSION: i64 = 9;
+/// Added in version 10: pages of a snapshot that is not complete yet, and a search index over
+/// shared memory. Runs on databases that may have parts of it already.
+fn migrate_10(tx: &Connection) -> Result<()> {
+    let has = |table: &str, column: &str| -> Result<bool> {
+        Ok(tx.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column])?)
+    };
+    if !has("item", "tombstone")? {
+        tx.execute_batch("ALTER TABLE item ADD COLUMN tombstone INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !has("feed", "feature_digest")? {
+        tx.execute_batch("ALTER TABLE feed ADD COLUMN feature_digest BLOB")?;
+    }
+    tx.execute_batch(crate::snapshot::REPLICA_SCHEMA)?;
+    tx.execute_batch(crate::fts::SCHEMA)?;
+    let bodies: Vec<Vec<u8>> = tx
+        .prepare("SELECT body FROM item WHERE key LIKE 'mem:%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for body in bodies {
+        index_memory(tx, &decode_event(&body)?)?;
+    }
+    Ok(())
+}
+
+fn is_tombstone(e: &v1::Event) -> bool {
+    match &e.kind {
+        Some(v1::event::Kind::MemoryChanged(m)) => m.deleted,
+        Some(v1::event::Kind::GraphNodeDeleted(_)) => true,
+        _ => false,
+    }
+}
+
+/// Keeps the search index at what the item says.
+fn index_memory(tx: &Connection, e: &v1::Event) -> Result<()> {
+    match &e.kind {
+        Some(v1::event::Kind::MemoryChanged(m)) if m.deleted => crate::fts::remove(tx, &m.memory_id),
+        Some(v1::event::Kind::MemoryChanged(m)) => crate::fts::put(tx, &m.memory_id, &m.title, &m.content),
+        _ => Ok(()),
+    }
+}
+
+pub const REPLICA_SCHEMA_VERSION: i64 = 10;
 
 /// Locally projected approval record stored in the replica for offline inspection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -382,6 +423,9 @@ impl ReplicaDb {
         }
         if version < 9 {
             tx.execute_batch(SCHEMA_9)?;
+        }
+        if version < 10 {
+            migrate_10(&tx)?;
             tx.pragma_update(None, "user_version", REPLICA_SCHEMA_VERSION)?;
         }
         let recorded = read_owner(&tx)?;
@@ -540,6 +584,17 @@ impl ReplicaDb {
         })
     }
 
+    /// Ids of shared memories that contain every one of `words`, best first. Memory of a feed that
+    /// is locked is not in the index any more.
+    pub fn search_memory(&self, words: &str, limit: usize) -> Result<Vec<String>> {
+        self.read(|t| crate::fts::search(&t.tx, words, limit))
+    }
+
+    /// Writes the search index anew from nothing but the live entries.
+    pub fn rebuild_memory_index(&mut self) -> Result<()> {
+        self.write(|t| crate::fts::rebuild(&t.tx))
+    }
+
     /// Rows with content of a session; zero after revocation. The bare ids of superseded
     /// commands are not counted: they stay barred.
     pub fn residue(&self, session: &str) -> Result<usize> {
@@ -551,6 +606,8 @@ impl ReplicaDb {
                   + (SELECT COUNT(*) FROM draft WHERE session = ?1)
                   + (SELECT COUNT(*) FROM item WHERE feed = ?2)
                   + (SELECT COUNT(*) FROM stash WHERE feed = ?2)
+                  + (SELECT COUNT(*) FROM snapshot_stage_page WHERE feed = ?2)
+                  + (SELECT COUNT(*) FROM snapshot_stage_external WHERE feed = ?2)
                   + (SELECT COUNT(*) FROM intent WHERE json_extract(body, '$.session') = ?1)
                   + (SELECT COUNT(*) FROM object_cache WHERE session_id = ?1)
                   + (SELECT COUNT(*) FROM approval_cache WHERE session_id = ?1)",
@@ -570,6 +627,9 @@ impl ReplicaDb {
                       + (SELECT COUNT(*) FROM draft)
                       + (SELECT COUNT(*) FROM item)
                       + (SELECT COUNT(*) FROM stash)
+                      + (SELECT COUNT(*) FROM snapshot_stage_page)
+                      + (SELECT COUNT(*) FROM snapshot_stage_external)
+                      + (SELECT COUNT(*) FROM memory_fts)
                       + (SELECT COUNT(*) FROM intent)
                       + (SELECT COUNT(*) FROM object_cache)
                       + (SELECT COUNT(*) FROM approval_cache)",
@@ -743,6 +803,10 @@ fn pos_row(r: &Row<'_>, at: usize) -> rusqlite::Result<FeedPos> {
 }
 
 impl SqlTx<'_> {
+    pub(crate) fn raw(&self) -> &Connection {
+        &self.tx
+    }
+
     /// 0-based index of `ord` among currently present blocks in `session`.
     pub fn present_rank_before(&self, session: &str, ord: u64) -> Result<u64> {
         let count: i64 = self
@@ -1221,8 +1285,10 @@ impl ReplicaTx for SqlTx<'_> {
     fn set_pos(&mut self, feed: &str, p: &FeedPos) -> Result<()> {
         self.tx
             .prepare_cached(
-                "INSERT OR REPLACE INTO feed (name, generation, seq, subscription, ready, locked)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO feed (name, generation, seq, subscription, ready, locked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (name) DO UPDATE SET generation = excluded.generation, seq = excluded.seq,
+                   subscription = excluded.subscription, ready = excluded.ready, locked = excluded.locked",
             )?
             .execute(params![
                 feed,
@@ -1314,13 +1380,17 @@ impl ReplicaTx for SqlTx<'_> {
         .collect()
     }
     fn put_item(&mut self, feed: &str, key: &str, e: &v1::Event) -> Result<()> {
-        self.tx
+        let changed = self
+            .tx
             .prepare_cached(
-                "INSERT INTO item (feed, key, seq, body) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (feed, key) DO UPDATE SET seq = excluded.seq, body = excluded.body
+                "INSERT INTO item (feed, key, seq, body, tombstone) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (feed, key) DO UPDATE SET seq = excluded.seq, body = excluded.body, tombstone = excluded.tombstone
                  WHERE excluded.seq > item.seq",
             )?
-            .execute(params![feed, key, e.seq as i64, encode_event(e)])?;
+            .execute(params![feed, key, e.seq as i64, encode_event(e), is_tombstone(e)])?;
+        if changed > 0 {
+            index_memory(&self.tx, e)?;
+        }
         Ok(())
     }
 
@@ -1354,6 +1424,13 @@ impl ReplicaTx for SqlTx<'_> {
             self.tx.prepare_cached("DELETE FROM object_cache WHERE session_id = ?1")?.execute([&s])?;
             self.tx.prepare_cached("DELETE FROM approval_cache WHERE session_id = ?1")?.execute([&s])?;
         }
+        self.tx
+            .prepare_cached(
+                "DELETE FROM memory_fts WHERE memory_id IN
+                   (SELECT substr(key, 5) FROM item WHERE feed = ?1 AND key LIKE 'mem:%')",
+            )?
+            .execute([feed])?;
+        crate::snapshot::drop_stage(&self.tx, feed)?;
         self.tx.prepare_cached("DELETE FROM item WHERE feed = ?1")?.execute([feed])?;
         self.tx.prepare_cached("DELETE FROM stash WHERE feed = ?1")?.execute([feed])?;
         Ok(())
