@@ -39,7 +39,7 @@ node desktop/scripts/bench-g2-diff.mjs
 node desktop/scripts/verify-g5-shell.mjs
 ```
 
-The desktop typecheck and build passed. The macOS desktop E2E check confirmed the explicit embedded Home launch and role reporting through trusted preload ping, including refusal from an unregistered window. The full suite stopped later at the worker task for a missing combo test and timed out waiting for verification. The pre-change desktop reproduced that same failure with the same daemon and replica fixture.
+The desktop typecheck and build passed. Run `WOVRA_DESKTOP_E2E_ROLES_ONLY=1 desktop/scripts/verify-desktop.sh` against the current `wovrad` build to verify role enforcement separately from the full workbench suite. The role check exercises reuse of a real embedded Home and starts a fresh paired replica with a valid test identity while its Home is offline. The full workbench baseline stopped later at the worker task for a missing combo test and timed out waiting for verification. The pre-change desktop reproduced that failure with the same daemon and replica fixture.
 
 ### G2 Node benchmark
 

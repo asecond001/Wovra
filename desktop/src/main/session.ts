@@ -5,7 +5,9 @@ import path from "node:path";
 import { app } from "electron";
 import {
   connectOrLaunchDaemon,
+  DaemonInstanceChangedError,
   LocalIpcError,
+  resolveDaemonRoleMode,
   type DaemonLaunchOptions,
   type DaemonSession,
 } from "./localIpc";
@@ -113,6 +115,7 @@ export function resolveConfig(
   const homedir = overrides?.homedir ?? os.homedir();
   const account = env.WOVRA_ACCOUNT || "local";
   const workspace = env.WOVRA_WORKSPACE || "w1";
+  const daemonRoleMode = resolveDaemonRoleMode(env);
   const externalDaemon = env.WOVRA_EXTERNAL_DAEMON === "1";
   const bins = resolveBinaryPaths({ isPackaged, resourcesPath, platform, env });
 
@@ -137,6 +140,7 @@ export function resolveConfig(
       stateDir,
       account,
       workspace,
+      daemonRoleMode,
       workspaceDir: env.WOVRA_WORKSPACE_DIR || p.join(base, "workspaces", workspace),
       daemonBinary: bins.daemonBinary,
       protoPath: bins.protoPath,
@@ -154,6 +158,7 @@ export function resolveConfig(
     stateDir: env.WOVRA_DB ? null : path.join(base, "wovra-state"),
     account,
     workspace,
+    daemonRoleMode,
     // Never derived from the launch directory: that would make the same app verify
     // against a different folder depending on where it was started from.
     workspaceDir: env.WOVRA_WORKSPACE_DIR || path.join(base, "workspaces", workspace),
@@ -227,8 +232,8 @@ export async function withDaemon<T>(fn: (s: DaemonSession) => Promise<T>): Promi
     return await fn(s);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    // Refused before anything was sent, so nothing ran; the next call starts afresh.
-    if ((code === "ECONNREFUSED" || code === "ENOENT") && session === s) {
+    // The request never reached a verified connection. Re-open on the next call.
+    if ((code === "ECONNREFUSED" || code === "ENOENT" || err instanceof DaemonInstanceChangedError) && session === s) {
       s.close();
       session = null;
     }

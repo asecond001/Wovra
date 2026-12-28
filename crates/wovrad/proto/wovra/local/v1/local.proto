@@ -87,6 +87,7 @@ message PingResponse {
   string repo_identity = 7;
   // "standalone-home", "embedded-home" or "paired-remote".
   string daemon_role_mode = 8;
+  string daemon_instance_id = 9;
 }
 
 message OpenRequest {

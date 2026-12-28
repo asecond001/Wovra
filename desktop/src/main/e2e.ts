@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { app, type BrowserWindow } from "electron";
 import protobuf from "protobufjs";
-import type { GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
+import type { DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
 import { testHooks } from "./ipc";
 import {
@@ -87,15 +87,21 @@ async function codeOf(p: Promise<unknown>): Promise<string> {
 class Page {
   private constructor(readonly win: BrowserWindow) {}
 
-  static async open(): Promise<Page> {
+  static async open(role?: DaemonRoleMode): Promise<Page> {
     const win = createWindow(false);
     win.webContents.setBackgroundThrottling(false);
     const page = new Page(win);
     await new Promise<void>((r) => win.webContents.once("did-finish-load", () => r()));
     win.webContents.debugger.attach("1.3");
     await page.cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
-    await page.until(`document.querySelector("[data-preset]")`, "workbench connected");
-    return page;
+    try {
+      const ready = role ? `[data-daemon-role="${role}"]` : "[data-preset]";
+      await page.until(`document.querySelector(${JSON.stringify(ready)})`, "workbench connected");
+      return page;
+    } catch (err) {
+      win.destroy();
+      throw err;
+    }
   }
 
   js<T>(code: string): Promise<T> {
@@ -559,6 +565,32 @@ async function checkDaemonBinding(pid: number): Promise<void> {
     equal(`handshake: ${name}`, await handshake(ping, overview), "ERR_DAEMON_MISMATCH");
   }
   const known = await withDaemon(async (s) => s.identity());
+  let pretendRole: string | undefined = cfg.daemonRoleMode;
+  const reconnectRequests: string[] = [];
+  const reconnect = new LocalIpcClient(cfg.socketPath, cfg.protoPath, async (call) => {
+    await verifyDaemon(cfg, async (payload) => {
+      reconnectRequests.push(String((payload.m1Call as Reply | undefined)?.method ?? "ping"));
+      const response = await call(payload);
+      return payload.ping
+        ? { ...response, ping: { ...(response.ping as Reply), daemonRoleMode: pretendRole } }
+        : response;
+    }, known);
+  });
+  try {
+    await reconnect.connect();
+    for (const role of [undefined, "invalid-mode", "paired-remote"]) {
+      reconnect.close();
+      reconnectRequests.length = 0;
+      pretendRole = role;
+      equal(
+        `reconnect rejects ${role ?? "missing"} role before overview`,
+        [await codeOf(reconnect.ping()), reconnectRequests],
+        ["ERR_DAEMON_MISMATCH", ["ping"]]
+      );
+    }
+  } finally {
+    reconnect.close();
+  }
   const moved = new LocalIpcClient(cfg.socketPath, cfg.protoPath, async (call) => {
     await verifyDaemon(cfg, call, { ...known, repoIdentity: "git:earlier" });
   });
@@ -4155,9 +4187,7 @@ async function checkAutoUpdater(): Promise<void> {
   }
 }
 
-async function scenario(): Promise<number> {
-  const first = await Page.open();
-  const { pid } = await withDaemon((s) => s.data.ping());
+async function checkDaemonRoles(): Promise<number> {
   equal("desktop launches embedded Home by default", resolveDaemonRoleMode({}), "embedded-home");
   equal(
     "desktop honors standalone Home mode",
@@ -4177,6 +4207,106 @@ async function scenario(): Promise<number> {
     }),
     "paired-remote"
   );
+
+  const cfg = resolveConfig();
+  const embedded = await withDaemon(async (s) => s.identity());
+  disconnect();
+  const envKeys = ["WOVRA_DAEMON_MODE", "WOVRA_REMOTE_HOME_IDENTITY", "WOVRA_SOCKET_PATH", "WOVRA_DB"] as const;
+  const savedEnv = envKeys.map((key) => [key, process.env[key]] as const);
+  const restoreEnv = () => {
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  try {
+    process.env.WOVRA_DAEMON_MODE = "paired-remote";
+    equal(
+      "live reuse refuses embedded Home when desktop requests paired-remote",
+      await codeOf(connectOrLaunchDaemon(resolveConfig()).then((s) => s.close())),
+      "ERR_DAEMON_MISMATCH"
+    );
+    const stillRunning = await connectOrLaunchDaemon(cfg);
+    try {
+      equal("refusal preserves the original daemon", stillRunning.identity().daemonInstanceId, embedded.daemonInstanceId);
+    } finally {
+      stillRunning.close();
+    }
+  } finally {
+    restoreEnv();
+  }
+
+  // Get a real signed test identity, then shut down its Home before starting a fresh replica.
+  const dir = fs.mkdtempSync(path.join(path.dirname(cfg.dbPath), "roles-"));
+  const origin = await connectOrLaunchDaemon({
+    ...cfg,
+    account: "e2e-role-origin",
+    socketPath: `${cfg.socketPath}.role-origin`,
+    dbPath: path.join(dir, "origin.db"),
+    stateDir: path.join(dir, "origin-state"),
+  });
+  const homeKey = createHash("sha256").update(JSON.stringify([origin.identity().accountId, cfg.workspace])).digest("hex");
+  const identityFile = path.join(dir, "origin-state", "home", homeKey.slice(0, 24), "local-admin-identity.json");
+  try {
+    await origin.m1.m1Call("m2.home.start", { bind_host: "127.0.0.1", pairing_port: 0, sync_port: 0 });
+    check("isolated Home wrote a real test identity", fs.existsSync(identityFile));
+    await origin.m1.m1Call("m2.home.stop");
+  } finally {
+    origin.close();
+    const pid = origin.launchedPid();
+    if (pid !== null) process.kill(pid);
+    check("test Home is offline before paired startup", await origin.waitForLaunchedExit());
+  }
+
+  try {
+    process.env.WOVRA_REMOTE_HOME_IDENTITY = identityFile;
+    process.env.WOVRA_SOCKET_PATH = `${cfg.socketPath}.paired`;
+    process.env.WOVRA_DB = path.join(dir, "paired", "replica.db");
+    const page = await Page.open("paired-remote");
+    const paired = await withDaemon(async (s) => s);
+    try {
+      const info = paired.identity();
+      const lanePings = await Promise.all([paired.data.ping(), paired.m1.ping(), paired.exec.ping()]);
+      equal(
+        "fresh paired replica verifies its role, account and workspace on all lanes",
+        lanePings.map((p) => [p.daemonRoleMode, p.accountId, p.workspace, p.pid]),
+        Array.from({ length: 3 }, () => ["paired-remote", cfg.account, cfg.workspace, info.pid])
+      );
+      check("fresh paired daemon reports its own instance ID",
+        !!info.daemonInstanceId && info.daemonInstanceId === paired.launchedInstanceId());
+      equal("paired renderer starts while its real Home is offline", await page.count('[data-host="connection"]'), 0);
+      const overviewError = await page.js<string>(
+        `window.wovra.m1Overview().then(() => "", (err) => err.message)`
+      );
+      check("paired daemon still forbids local M1 overview", overviewError.includes("ERR_ROLE_MODE_FORBIDDEN"), overviewError);
+      await page.until(`document.querySelector('[data-m3="status-error"]')`, "offline remote fleet status");
+      equal("paired renderer distinguishes an offline fleet from an offline replica", await page.count('[data-host="connection"]'), 0);
+
+      await paired.data.send({
+        commandId: "e2e-paired-offline",
+        session: "main",
+        task: "paired-test",
+        text: "offline replica polling fixture",
+        expectedDraftVersion: 0,
+      });
+      await page.until(`document.querySelector('[data-bubble="e2e-paired-offline"]')`, "paired replica refresh");
+      equal("paired polling keeps the replica online without local overview", await page.count('[data-host="connection"]'), 0);
+    } finally {
+      await page.close();
+      const pid = paired.launchedPid();
+      if (pid !== null) process.kill(pid);
+      check("paired test daemon exited", await paired.waitForLaunchedExit());
+    }
+  } finally {
+    disconnect();
+    restoreEnv();
+  }
+  return embedded.pid;
+}
+
+async function scenario(): Promise<number> {
+  const first = await Page.open();
+  const { pid } = await withDaemon((s) => s.data.ping());
   equal(
     "trusted preload ping reports the live daemon role",
     await first.js(`window.wovra.ping().then((p) => p.daemonRoleMode)`),
@@ -4256,7 +4386,13 @@ export async function runE2e(): Promise<void> {
   let daemonPid = 0;
   let error: string | undefined;
   try {
-    daemonPid = await scenario();
+    const rolesPid = await checkDaemonRoles();
+    if (process.env.WOVRA_DESKTOP_E2E_ROLES_ONLY === "1") {
+      await checkDaemonBinding(rolesPid);
+      daemonPid = rolesPid;
+    } else {
+      daemonPid = await scenario();
+    }
   } catch (err) {
     error = String((err as Error)?.stack ?? err);
   }

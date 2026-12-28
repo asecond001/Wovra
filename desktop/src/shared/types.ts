@@ -93,6 +93,7 @@ export type DaemonRoleMode = "embedded-home" | "standalone-home" | "paired-remot
 
 export interface PingInfo {
   pid: number;
+  accountId: string;
   workspace: string;
   dbPath: string;
   socketPath: string;

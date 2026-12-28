@@ -79,8 +79,18 @@ launcher="$tmp_dir/launch-wovrad"
 cat >"$launcher" <<LAUNCHER
 #!/bin/sh
 echo "\$\$" >>"$pids"
-case " \$* " in *" $sock "*) echo "\$\$" >>"$main_pids" ;; esac
 case " \$* " in
+  *" $sock "*)
+    echo "\$\$" >>"$main_pids"
+    case " \$* " in
+      *" --mode embedded-home "*) ;;
+      *) echo "verify-desktop: expected an explicit --mode embedded-home" >&2; exit 1 ;;
+    esac ;;
+  *" $sock.paired "*)
+    case " \$* " in
+      *" --mode paired-remote "*) ;;
+      *) echo "verify-desktop: expected an explicit --mode paired-remote" >&2; exit 1 ;;
+    esac ;;
   *" --mode embedded-home "*) ;;
   *) echo "verify-desktop: expected an explicit --mode embedded-home" >&2; exit 1 ;;
 esac

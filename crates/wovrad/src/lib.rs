@@ -844,6 +844,7 @@ impl DaemonState {
                     account_id: self.account.clone(),
                     repo_identity: self.engine().and_then(|e| e.repo_identity()).unwrap_or_default(),
                     daemon_role_mode: self.role_mode().to_string(),
+                    daemon_instance_id: self.daemon_instance_id().to_owned(),
                 }))
             }
             ReqBody::Open(r) => {
