@@ -1998,6 +1998,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "wovra-relay"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "futures-util",
+ "http",
+ "rcgen",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "zeroize",
+]
+
+[[package]]
 name = "wovra-runner"
 version = "0.1.0"
 dependencies = [
