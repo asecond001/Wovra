@@ -19,16 +19,16 @@
 
 use crate::{
     adapter::{
-        self, ActiveTurn, ActualLaunchContext, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest,
-        AgentTurnResult, ClaudeUsageScope, EgressLaunchConfig, EgressProfile, EngineCapabilities, Lines, Log,
-        NormalizedUsageRecord, ResumeDecision, SessionResumeGate, UpstreamUsageSource,
+        self, ActiveTurn, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
+        CutoffGuard, EgressLaunchConfig, EgressProfile, EngineCapabilities, Lines, Log,
+        PersistedSessionRegistry, ResumeDecision, SessionResumeGate, UpstreamUsageSource, UsageAccumulator,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
     isolation::{self, AgentBox, AgentNetworkMode},
     process::ProcessExitProof,
     supervisor::{self, Hooks, Limits, Termination},
-    util::clip,
+    util::{clip, now_wall_ms},
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,8 @@ const MAX_HELD: usize = 64 * 1024;
 const MAX_ANSWER: usize = 64 * 1024;
 /// "Authentication required" in the protocol.
 const AUTH_REQUIRED: i64 = -32000;
-/// Variables of the sandbox that a configuration cannot replace.
+/// Variables of the sandbox that a configuration cannot replace (test-fixture mode).
+#[cfg(any(test, feature = "test-fixtures"))]
 const RESERVED: &[&str] = &["HOME", "TMPDIR", "PATH", "LANG", "PYTHONDONTWRITEBYTECODE"];
 
 // ------------------------------------------------ Lody _meta.lody negotiation (ADR-002 §2.1)
@@ -490,11 +491,22 @@ pub fn current_artifact_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Cryptographically pinned auxiliary binary/artifact descriptor (e.g. resolved CLI binary or
+/// extension SDK artifact) verified alongside the ACP adapter binary (ADR-002 §2.1 #3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinaryArtifactSpec {
+    pub name: String,
+    pub version: String,
+    /// Expected 64-character hex-encoded SHA-256 digest of the resolved artifact on disk.
+    pub sha256: String,
+}
+
 /// Locked adapter artifact pin verified cryptographically before launching an ACP adapter binary
 /// (ADR-002 §2.1 #3).
 ///
 /// Carries an Ed25519 signature over the canonical binding payload covering
-/// `(adapter_name, version, platform, binary_sha256, cli_version, sdk_version)` verified against
+/// `(adapter_name, version, platform, binary_sha256, cli_artifact, sdk_artifact)` verified against
 /// a caller-supplied trusted pinned public key (NEVER trusting a self-asserted boolean!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -504,12 +516,12 @@ pub struct AdapterArtifactPin {
     pub platform: String,
     /// Expected 64-character hex-encoded SHA-256 digest of the adapter binary.
     pub binary_sha256: String,
-    /// Optional pinned CLI binary version bound under the signature (e.g. Claude/Codex CLI).
+    /// Optional pinned resolved CLI binary (name, version, SHA-256) bound under the Ed25519 signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cli_version: Option<String>,
-    /// Optional pinned SDK version bound under the signature.
+    pub cli_artifact: Option<BinaryArtifactSpec>,
+    /// Optional pinned resolved SDK artifact (name, version, SHA-256) bound under the Ed25519 signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sdk_version: Option<String>,
+    pub sdk_artifact: Option<BinaryArtifactSpec>,
     /// 128-character hex-encoded 64-byte Ed25519 signature over [`Self::canonical_signing_bytes`].
     pub ed25519_signature_hex: String,
 }
@@ -518,7 +530,7 @@ impl AdapterArtifactPin {
     /// Deterministic domain-separated byte payload covered by `ed25519_signature_hex`.
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"wovra.adapter_artifact_pin.v1\0");
+        out.extend_from_slice(b"wovra.adapter_artifact_pin.v2\0");
         out.extend_from_slice(self.adapter_name.as_bytes());
         out.push(0);
         out.extend_from_slice(self.version.as_bytes());
@@ -527,19 +539,34 @@ impl AdapterArtifactPin {
         out.push(0);
         out.extend_from_slice(self.binary_sha256.trim().to_ascii_lowercase().as_bytes());
         out.push(0);
-        out.extend_from_slice(self.cli_version.as_deref().unwrap_or("").as_bytes());
+        if let Some(cli) = &self.cli_artifact {
+            out.extend_from_slice(cli.name.as_bytes());
+            out.push(0);
+            out.extend_from_slice(cli.version.as_bytes());
+            out.push(0);
+            out.extend_from_slice(cli.sha256.trim().to_ascii_lowercase().as_bytes());
+        }
         out.push(0);
-        out.extend_from_slice(self.sdk_version.as_deref().unwrap_or("").as_bytes());
+        if let Some(sdk) = &self.sdk_artifact {
+            out.extend_from_slice(sdk.name.as_bytes());
+            out.push(0);
+            out.extend_from_slice(sdk.version.as_bytes());
+            out.push(0);
+            out.extend_from_slice(sdk.sha256.trim().to_ascii_lowercase().as_bytes());
+        }
         out
     }
 }
 
-/// Pair of an [`AdapterArtifactPin`] and the pinned 32-byte Ed25519 trusted public key configured
-/// by Wovra (never deserialized from untrusted pin payloads).
+/// Pair of an [`AdapterArtifactPin`], the pinned 32-byte Ed25519 trusted public key configured
+/// by Wovra (never deserialized from untrusted pin payloads), and any resolved CLI/SDK artifact
+/// paths verified before launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedAdapterArtifact {
     pub pin: AdapterArtifactPin,
     pub trusted_ed25519_pubkey: [u8; 32],
+    pub resolved_cli_binary: Option<PathBuf>,
+    pub resolved_sdk_artifact: Option<PathBuf>,
 }
 
 fn decode_hex_bytes(hex: &str, expected_len: usize) -> Option<Vec<u8>> {
@@ -554,6 +581,35 @@ fn decode_hex_bytes(hex: &str, expected_len: usize) -> Option<Vec<u8>> {
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str, label: &str) -> Result<()> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fail(
+            ErrorCode::PolicyDenied,
+            format!("artifact pin for {label} has invalid SHA-256 digest format"),
+        );
+    }
+    let bytes = fs::read(path).map_err(|e| {
+        M1Error::new(
+            ErrorCode::AcpUnavailable,
+            format!("cannot read pinned artifact {label} at {}: {e}", path.display()),
+        )
+    })?;
+    let digest = Sha256::digest(&bytes);
+    let mut actual = String::with_capacity(64);
+    for b in digest {
+        use fmt::Write as _;
+        let _ = write!(&mut actual, "{b:02x}");
+    }
+    if actual != expected {
+        return fail(
+            ErrorCode::PolicyDenied,
+            format!("artifact SHA-256 mismatch for {label}: expected {expected}, got {actual}"),
+        );
+    }
+    Ok(())
 }
 
 /// Cryptographically verifies `binary_path` against `pin` and `trusted_ed25519_pubkey`, enforcing:
@@ -581,13 +637,6 @@ pub fn verify_adapter_artifact_pin(
             ),
         );
     }
-    let expected = pin.binary_sha256.trim().to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return fail(
-            ErrorCode::PolicyDenied,
-            format!("adapter artifact pin for {} has invalid SHA-256 digest format", pin.adapter_name),
-        );
-    }
     let Some(sig_bytes) = decode_hex_bytes(&pin.ed25519_signature_hex, 64) else {
         return fail(
             ErrorCode::PolicyDenied,
@@ -605,26 +654,74 @@ pub fn verify_adapter_artifact_pin(
         )
     })?;
 
-    let bytes = fs::read(binary_path).map_err(|e| {
-        M1Error::new(
-            ErrorCode::AcpUnavailable,
-            format!("cannot read pinned adapter binary {}: {e}", binary_path.display()),
-        )
-    })?;
-    let digest = Sha256::digest(&bytes);
-    let mut actual = String::with_capacity(64);
-    for b in digest {
-        use fmt::Write as _;
-        let _ = write!(&mut actual, "{b:02x}");
+    verify_file_sha256(
+        binary_path,
+        &pin.binary_sha256,
+        &format!("{}@{} ({})", pin.adapter_name, pin.version, pin.platform),
+    )
+}
+
+/// Verifies a full [`PinnedAdapterArtifact`] including the adapter binary AND any resolved CLI
+/// binary and SDK artifact against the Ed25519-signed manifest (P1 #8).
+pub fn verify_pinned_adapter_artifact(
+    binary_path: &Path,
+    pinned: &PinnedAdapterArtifact,
+    current_platform: &str,
+) -> Result<()> {
+    verify_adapter_artifact_pin(binary_path, &pinned.pin, &pinned.trusted_ed25519_pubkey, current_platform)?;
+    match (&pinned.pin.cli_artifact, &pinned.resolved_cli_binary) {
+        (Some(spec), Some(cli_path)) => {
+            if spec.name.trim().is_empty() || spec.version.trim().is_empty() {
+                return fail(
+                    ErrorCode::PolicyDenied,
+                    "pinned CLI artifact requires non-empty name and version",
+                );
+            }
+            verify_file_sha256(cli_path, &spec.sha256, &format!("cli:{}@{}", spec.name, spec.version))?;
+        }
+        (Some(spec), None) => {
+            return fail(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "signed pin requires resolved CLI binary {}@{} but none was supplied",
+                    spec.name, spec.version
+                ),
+            );
+        }
+        (None, Some(cli_path)) => {
+            return fail(
+                ErrorCode::PolicyDenied,
+                format!("resolved CLI binary {} is not covered by signed pin", cli_path.display()),
+            );
+        }
+        (None, None) => {}
     }
-    if actual != expected {
-        return fail(
-            ErrorCode::PolicyDenied,
-            format!(
-                "adapter artifact SHA-256 mismatch for {}@{} ({}): expected {expected}, got {actual}",
-                pin.adapter_name, pin.version, pin.platform
-            ),
-        );
+    match (&pinned.pin.sdk_artifact, &pinned.resolved_sdk_artifact) {
+        (Some(spec), Some(sdk_path)) => {
+            if spec.name.trim().is_empty() || spec.version.trim().is_empty() {
+                return fail(
+                    ErrorCode::PolicyDenied,
+                    "pinned SDK artifact requires non-empty name and version",
+                );
+            }
+            verify_file_sha256(sdk_path, &spec.sha256, &format!("sdk:{}@{}", spec.name, spec.version))?;
+        }
+        (Some(spec), None) => {
+            return fail(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "signed pin requires resolved SDK artifact {}@{} but none was supplied",
+                    spec.name, spec.version
+                ),
+            );
+        }
+        (None, Some(sdk_path)) => {
+            return fail(
+                ErrorCode::PolicyDenied,
+                format!("resolved SDK artifact {} is not covered by signed pin", sdk_path.display()),
+            );
+        }
+        (None, None) => {}
     }
     Ok(())
 }
@@ -671,7 +768,7 @@ pub fn bounded_cancel_grace(now: Instant, stop_deadline: Instant) -> Duration {
     MAX_CANCEL_GRACE.min(stop_deadline.saturating_duration_since(now))
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AcpConfig {
     /// `WOVRA_ACP_BIN`. There is no default agent.
     pub binary: Option<PathBuf>,
@@ -686,12 +783,39 @@ pub struct AcpConfig {
     pub network: bool,
     /// Why the configuration cannot be used. Reported instead of running something else.
     pub invalid: Option<String>,
-    /// Optional locked artifact pin + trusted Ed25519 key enforced before launch.
+    /// Locked Ed25519-signed artifact pin + trusted public key (REQUIRED in production builds!).
     pub artifact_pin: Option<PinnedAdapterArtifact>,
+    /// Enforces signed artifact pins before launch. Defaults to `true`.
+    /// Production builds ALWAYS require a verified pin regardless of this field; only test builds
+    /// (`test-fixtures`) may set this to `false` for ephemeral fake-script harnesses.
+    pub require_verified_pins: bool,
     /// M5 turn parking policy (forbids `ApprovalParked`).
     pub park_policy: TurnParkPolicy,
     /// Mandatory credential-zero egress launch configuration (ADR-002 §2.3; fail-closed if `None`).
     pub egress: Option<EgressLaunchConfig>,
+    /// Trusted upstream usage source for this adapter (NEVER guessed from `resumed_session`).
+    pub default_usage_source: Option<UpstreamUsageSource>,
+    /// Optional host-owned persisted session registry used when `request.session_registry` is None.
+    pub session_registry: Option<PersistedSessionRegistry>,
+}
+
+impl Default for AcpConfig {
+    fn default() -> Self {
+        Self {
+            binary: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            runtime_dirs: Vec::new(),
+            network: false,
+            invalid: None,
+            artifact_pin: None,
+            require_verified_pins: true,
+            park_policy: TurnParkPolicy::default(),
+            egress: None,
+            default_usage_source: None,
+            session_registry: None,
+        }
+    }
 }
 
 impl fmt::Debug for AcpConfig {
@@ -703,8 +827,10 @@ impl fmt::Debug for AcpConfig {
             .field("network", &self.network)
             .field("invalid", &self.invalid)
             .field("artifact_pin", &self.artifact_pin)
+            .field("require_verified_pins", &self.require_verified_pins)
             .field("park_policy", &self.park_policy)
             .field("egress", &self.egress)
+            .field("default_usage_source", &self.default_usage_source)
             .finish_non_exhaustive()
     }
 }
@@ -761,14 +887,34 @@ impl AcpAdapter {
             }
         };
         if let Some(pinned) = &self.config.artifact_pin {
-            verify_adapter_artifact_pin(
-                binary,
-                &pinned.pin,
-                &pinned.trusted_ed25519_pubkey,
-                &current_artifact_platform(),
-            )?;
+            verify_pinned_adapter_artifact(binary, pinned, &current_artifact_platform())?;
         }
         Ok(binary)
+    }
+
+    /// Enforces Ed25519-signed artifact pins before spawning an ACP adapter process (P1 #8).
+    /// Production builds ALWAYS require a verified pin; only test builds with
+    /// `require_verified_pins == false` may run ephemeral unpinned fake scripts.
+    pub fn verify_launch_pins(&self, binary: &Path) -> Result<()> {
+        if let Some(pinned) = &self.config.artifact_pin {
+            return verify_pinned_adapter_artifact(binary, pinned, &current_artifact_platform());
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            let _ = binary;
+            fail(ErrorCode::PolicyDenied, "ACP launch refused: missing Ed25519-signed PinnedAdapterArtifact")
+        }
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            let _ = binary;
+            if self.config.require_verified_pins {
+                return fail(
+                    ErrorCode::PolicyDenied,
+                    "ACP launch refused: require_verified_pins is enabled but artifact_pin is None",
+                );
+            }
+            Ok(())
+        }
     }
 
     fn ready(&self) -> Result<()> {
@@ -802,6 +948,7 @@ impl AgentAdapter for AcpAdapter {
             return Err(M1Error::capability_unsupported("model"));
         }
         let binary = self.usable_binary()?;
+        self.verify_launch_pins(binary)?;
         // ADR-002 §2.3 (P0 #2): EgressLaunchConfig is MANDATORY; fail-closed if absent!
         let Some(effective_egress) = request.egress.as_ref().or(self.config.egress.as_ref()) else {
             return fail(
@@ -809,7 +956,12 @@ impl AgentAdapter for AcpAdapter {
                 "ACP launch refused: missing authorized EgressLaunchConfig",
             );
         };
-        effective_egress.validate_for_launch(request.model.as_deref(), request.accesses_buddy_private)?;
+        effective_egress.validate_for_launch_bound(
+            request.attempt.as_ref(),
+            request.model.as_deref(),
+            request.accesses_buddy_private,
+            now_wall_ms(),
+        )?;
         let local_ports = effective_egress.local_ports();
         let unix_sockets = effective_egress.unix_sockets();
         let network_mode = match effective_egress {
@@ -819,6 +971,7 @@ impl AgentAdapter for AcpAdapter {
             EgressLaunchConfig::ScopedEgressSubscription { .. } => {
                 AgentNetworkMode::ProxyOnly { local_ports: &local_ports, unix_sockets: &unix_sockets }
             }
+            #[cfg(any(test, feature = "test-fixtures"))]
             EgressLaunchConfig::TestFake { .. } => AgentNetworkMode::Disabled,
         };
         match effective_egress {
@@ -828,6 +981,7 @@ impl AgentAdapter for AcpAdapter {
             EgressLaunchConfig::ScopedEgressSubscription { stripped_access_token, .. } => {
                 *ctx.secrets = vec![stripped_access_token.env_pair().1.to_owned()];
             }
+            #[cfg(any(test, feature = "test-fixtures"))]
             EgressLaunchConfig::TestFake { .. } => {
                 *ctx.secrets = self.config.env.iter().map(|(_, value)| value.clone()).collect();
             }
@@ -848,8 +1002,19 @@ impl AgentAdapter for AcpAdapter {
                 cmd.env("WOVRA_PROXY_URL", &url)
                     .env("WOVRA_ATTEMPT_TOKEN", ephemeral_channel_token.expose_channel_token());
                 #[cfg(unix)]
-                if let wovra_proxy::BrokerEndpoint::UnixSocket(sock) = proxy_endpoint {
-                    cmd.env("WOVRA_PROXY_SOCKET", sock);
+                {
+                    if let wovra_proxy::BrokerEndpoint::UnixSocket(sock) = proxy_endpoint {
+                        cmd.env("WOVRA_PROXY_SOCKET", sock);
+                    }
+                    // P0 #3: Expose an executable sanitized tool wrapper so nested child tools
+                    // spawned inside the turn execute with ZERO proxy auth / API keys!
+                    let canonical_private = fs::canonicalize(ctx.private)?;
+                    let wrapper = isolation::write_sanitized_tool_wrapper(
+                        &canonical_private,
+                        &canonical_private.join("home"),
+                        &canonical_private.join("tmp"),
+                    )?;
+                    cmd.env("WOVRA_SANITIZED_TOOL_WRAPPER", wrapper);
                 }
             }
             EgressLaunchConfig::ScopedEgressSubscription {
@@ -861,6 +1026,7 @@ impl AgentAdapter for AcpAdapter {
                 let (var, val) = stripped_access_token.env_pair();
                 cmd.env("HTTPS_PROXY", &url).env("HTTP_PROXY", &url).env(var, val);
             }
+            #[cfg(any(test, feature = "test-fixtures"))]
             EgressLaunchConfig::TestFake { .. } => {
                 // Offline test fixture only (AgentNetworkMode::Disabled).
                 cmd.envs(
@@ -877,6 +1043,8 @@ impl AgentAdapter for AcpAdapter {
         let timeout_deadline = started + ctx.timeout;
         let stop_deadline = request.stop_deadline.map_or(timeout_deadline, |dl| dl.min(timeout_deadline));
         let actual_egress_profile = effective_egress.profile();
+        let cutoff_guard =
+            request.cutoff_guard.clone().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
         let (tx, input) = mpsc::channel();
         let client = RefCell::new(Client {
             request,
@@ -889,6 +1057,9 @@ impl AgentAdapter for AcpAdapter {
             started,
             stop_deadline,
             actual_egress_profile,
+            cutoff_guard: cutoff_guard.clone(),
+            config_session_registry: self.config.session_registry.as_ref(),
+            default_usage_source: self.config.default_usage_source.as_ref(),
             lines: Lines::default(),
             received: 0,
             log: Log::new(secrets),
@@ -905,8 +1076,7 @@ impl AgentAdapter for AcpAdapter {
             park_policy: self.config.park_policy,
             steer_tracker: SteerTracker::new(),
             session: None,
-            resumed_session: false,
-            usage_record: None,
+            usage_accumulator: None,
             turn: None,
             tools: HashMap::new(),
             cancel_sent: None,
@@ -927,11 +1097,13 @@ impl AgentAdapter for AcpAdapter {
             ..Hooks::default()
         };
         let out = supervisor::run(cmd, Limits::new(ctx.timeout, 0, 1024 * 1024), hooks);
-        // ADR-002 §2.4 (P0 #5): Always invoke host-side proxy stream cutoff on turn termination!
-        let cutoff_result = effective_egress.invoke_cutoff();
+        // ADR-002 §2.4 (P0 #5): Trigger idempotent cutoff (already fired AT stop initiation for
+        // cancel/timeout) and ALWAYS check & propagate cutoff errors!
+        let cutoff_result = cutoff_guard.trigger();
         let mut client = client.into_inner();
         client.end();
-        let Client { log, received, outcome, answer, session, cancelled, usage_record, .. } = client;
+        let Client { log, received, outcome, answer, session, cancelled, usage_accumulator, .. } = client;
+        let usage_summary = usage_accumulator.map(|acc| acc.finish());
         let cancelled = cancelled || ctx.cancel.load(Ordering::SeqCst);
         ctx.log.push_str(&log.text);
         let out = out?;
@@ -966,7 +1138,7 @@ impl AgentAdapter for AcpAdapter {
                 Ok(AgentTurnResult {
                     summary: clip(summary, 4000).to_owned(),
                     session_id: session.filter(|s| redact(s, secrets) == *s),
-                    usage: usage_record,
+                    usage: usage_summary,
                 })
             }
             _ => {
@@ -1109,6 +1281,9 @@ struct Client<'a> {
     started: Instant,
     stop_deadline: Instant,
     actual_egress_profile: EgressProfile,
+    cutoff_guard: CutoffGuard,
+    config_session_registry: Option<&'a PersistedSessionRegistry>,
+    default_usage_source: Option<&'a UpstreamUsageSource>,
     lines: Lines,
     received: usize,
     log: Log<'a>,
@@ -1127,8 +1302,7 @@ struct Client<'a> {
     park_policy: TurnParkPolicy,
     steer_tracker: SteerTracker,
     session: Option<String>,
-    resumed_session: bool,
-    usage_record: Option<NormalizedUsageRecord>,
+    usage_accumulator: Option<UsageAccumulator>,
     turn: Option<ActiveTurn>,
     /// Kind and affected paths of the tool calls announced so far.
     tools: HashMap<String, (String, Vec<String>)>,
@@ -1192,17 +1366,18 @@ impl Client<'_> {
         if let Some(src) = &self.request.usage_source {
             return src.clone();
         }
-        let session_id = self.session.clone().unwrap_or_else(|| "unknown".into());
-        if self.resumed_session {
-            UpstreamUsageSource::CodexAcp { session_id, resumed_session: true, includes_subagents: false }
-        } else {
-            UpstreamUsageSource::ClaudeAcp { session_id, scope_kind: ClaudeUsageScope::TurnDelta }
+        if let Some(src) = self.default_usage_source {
+            return src.clone();
         }
+        // P1 #9: NEVER guess Codex vs Claude from `resumed_session`!
+        let session_id = self.session.clone().unwrap_or_else(|| "unknown".into());
+        UpstreamUsageSource::GenericAcp { session_id }
     }
 
     fn record_usage_payload(&mut self, payload: &Value, late: bool) {
         let source = self.effective_usage_source();
-        let record = NormalizedUsageRecord::from_acp_json(&source, Some(payload), late);
+        let acc = self.usage_accumulator.get_or_insert_with(|| UsageAccumulator::new(source));
+        let record = acc.record_payload(payload, late);
         let event_name = if late {
             "usage.late"
         } else if record.missing_report {
@@ -1214,19 +1389,22 @@ impl Client<'_> {
             "scope={} mode={:?} certainty={:?}",
             record.usage_scope_id, record.mode, record.certainty
         );
-        self.usage_record = Some(record);
         self.event(event_name, &preview);
     }
 
     fn drain_queued_steers_as_uncertain(&mut self, reason: &str) {
         if let Some(turn) = self.turn.take() {
+            // P1 #7: Atomically close steer admission BEFORE draining queued messages so no
+            // concurrent caller can enqueue after the final drain begins!
+            turn.close_admission();
             let session_id = self.session.clone().unwrap_or_default();
             let mut legacy_unsent = 0usize;
             for queued in turn.messages.try_iter() {
                 if self.uses_lody_steer || queued.steer_id.is_some() {
-                    self.next_steer_seq += 1;
-                    let steer_id =
-                        queued.steer_id.unwrap_or_else(|| format!("steer-{}", self.next_steer_seq));
+                    let steer_id = queued.steer_id.unwrap_or_else(|| {
+                        self.next_steer_seq += 1;
+                        format!("steer-fallback-{}", self.next_steer_seq)
+                    });
                     let logical_input_id = queued.logical_input_id.unwrap_or_else(|| steer_id.clone());
                     self.record_steer_outcome(SteerOutcome::Uncertain {
                         session_id: session_id.clone(),
@@ -1282,15 +1460,16 @@ impl Client<'_> {
             self.record_steer_outcome(u);
         }
         self.drain_queued_steers_as_uncertain("process ended or disconnected");
-        // If usage reporting was negotiated or explicitly requested, materialize a missing-report
-        // record when no usage payload arrived so callers never mistake missing usage for exact.
-        if self.usage_record.is_none()
+        // If usage reporting was negotiated or explicitly configured, materialize a missing-report
+        // summary when no usage payload arrived so callers never mistake missing usage for exact.
+        if self.usage_accumulator.is_none()
             && self.session.is_some()
-            && (self.lody_capabilities.usage || self.request.usage_source.is_some())
+            && (self.lody_capabilities.usage
+                || self.request.usage_source.is_some()
+                || self.default_usage_source.is_some())
         {
             let source = self.effective_usage_source();
-            let missing = NormalizedUsageRecord::from_acp_json(&source, None, false);
-            self.usage_record = Some(missing);
+            self.usage_accumulator = Some(UsageAccumulator::new(source));
             self.event("usage.missing", "no usage report received before turn end");
         }
         self.out = None;
@@ -1305,6 +1484,8 @@ impl Client<'_> {
             return self.leave_until.is_none_or(|until| now >= until) || now >= self.stop_deadline;
         }
         if now >= self.stop_deadline {
+            // P0 #5: Invoke proxy cutoff AT stop initiation (BEFORE waiting for child exit)!
+            let _ = self.cutoff_guard.trigger();
             let uncertain = self.steer_tracker.settle_remaining_uncertain("stop_deadline reached");
             for u in uncertain {
                 self.record_steer_outcome(u);
@@ -1315,6 +1496,7 @@ impl Client<'_> {
             return true;
         }
         if self.session.is_none() && self.started.elapsed() >= HANDSHAKE {
+            let _ = self.cutoff_guard.trigger();
             self.fail(ErrorCode::ProcessTimeout, "the agent did not open a session in time");
             return true;
         }
@@ -1322,6 +1504,9 @@ impl Client<'_> {
         // so it NEVER overruns `stop_deadline` (ADR-002 §2.4).
         let margin = MAX_CANCEL_GRACE.min(self.timeout / 10);
         if stop || now + margin >= self.stop_deadline {
+            // P0 #5: Cut off host proxy streams IMMEDIATELY at stop initiation (BEFORE waiting for
+            // cancel grace or child process exit!). Result is cached in `CutoffGuard` and checked!
+            let _ = self.cutoff_guard.trigger();
             match self.cancel_sent {
                 None if self.turn.is_some() && self.capabilities.cancel => {
                     let grace = bounded_cancel_grace(now, self.stop_deadline);
@@ -1349,12 +1534,14 @@ impl Client<'_> {
         while let Some(queued) = self.turn.as_ref().and_then(|t| t.messages.try_recv().ok()) {
             if self.uses_lody_steer {
                 let session_id = self.session.clone().unwrap_or_default();
-                self.next_steer_seq += 1;
-                let steer_id = queued.steer_id.unwrap_or_else(|| format!("steer-{}", self.next_steer_seq));
+                let steer_id = queued.steer_id.unwrap_or_else(|| {
+                    self.next_steer_seq += 1;
+                    format!("steer-fallback-{}", self.next_steer_seq)
+                });
                 let logical_input_id = queued.logical_input_id.unwrap_or_else(|| steer_id.clone());
                 let next_rpc_id = self.next_id + 1;
-                // P1 #7: Reserve `(session_id, steer_id, logical_input_id)` in SteerTracker BEFORE
-                // transmitting the RPC so duplicates are NEVER sent on the wire!
+                // P1 #7: Unified steer_id already reserved in TurnControl; register in SteerTracker
+                // BEFORE transmitting the RPC so duplicates are NEVER sent on the wire!
                 if let Err(err) = self.steer_tracker.register_inflight(
                     next_rpc_id,
                     SteerRequest {
@@ -1543,7 +1730,6 @@ impl Client<'_> {
                     self.fail(ErrorCode::AcpProtocol, "the agent resumed a different session");
                     return true;
                 }
-                self.resumed_session = true;
                 self.prompt(asked);
             }
             Call::Prompt => return self.stopped(result),
@@ -1573,15 +1759,17 @@ impl Client<'_> {
                 self.call(Call::New, params);
             }
             Some(session) => {
-                // P0 #1: ALWAYS enforce launch-bound SessionResumeGate; NEVER permit unguarded resume!
-                let actual = ActualLaunchContext {
-                    requested_session_id: session,
-                    egress_profile: Some(self.actual_egress_profile),
-                    requested_model: self.request.model.as_deref(),
-                    accesses_buddy_private: self.request.accesses_buddy_private,
-                };
-                match SessionResumeGate::check_resume_for_launch(self.request.resume_guard.as_ref(), &actual)
-                {
+                // P0 #1: ALWAYS enforce authoritative SessionResumeGate backed by host-owned
+                // PersistedSessionRegistry (live $HOME check on disk) + AuthoritativeResumeLaunchState!
+                let registry = self.request.session_registry.as_ref().or(self.config_session_registry);
+                match SessionResumeGate::check_resume_authoritative(
+                    session,
+                    registry,
+                    self.request.resume_launch_state.as_ref(),
+                    self.actual_egress_profile,
+                    self.request.model.as_deref(),
+                    self.request.accesses_buddy_private,
+                ) {
                     ResumeDecision::FreshSessionRequired(reason) => {
                         self.event("resume.fresh_required", &reason);
                         self.call(Call::New, params);
@@ -1917,7 +2105,7 @@ mod tests {
                 list.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
             move |name: &str| owned.iter().find(|(n, _)| n == name).map(|(_, v)| OsString::from(v))
         };
-        let c = AcpConfig::from_vars(vars(&[
+        let mut c = AcpConfig::from_vars(vars(&[
             ("WOVRA_ACP_BIN", existing_bin.as_str()),
             ("WOVRA_ACP_ARGS", r#"["--stdio","a b"]"#),
             ("WOVRA_ACP_ENV", "AGENT_KEY, MISSING"),
@@ -1926,7 +2114,15 @@ mod tests {
         ]));
         assert_eq!((c.args.len(), c.network, c.env.len()), (2, true, 1));
         assert!(!format!("{c:?}").contains("KEY-VALUE"));
-        assert!(AcpAdapter::new(c).usable_binary().is_ok());
+        // Default require_verified_pins == true MUST refuse launching an unpinned adapter binary!
+        let adapter = AcpAdapter::new(c.clone());
+        assert!(adapter.usable_binary().is_ok());
+        assert_eq!(
+            adapter.verify_launch_pins(Path::new(&existing_bin)).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        c.require_verified_pins = false;
+        assert!(AcpAdapter::new(c).verify_launch_pins(Path::new(&existing_bin)).is_ok());
         let c = AcpConfig::from_vars(vars(&[
             ("WOVRA_ACP_BIN", existing_bin.as_str()),
             ("WOVRA_ACP_ARGS", "--stdio"),
@@ -2138,9 +2334,16 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("adapter-bin");
+        let cli_bin = dir.path().join("codex-cli");
+        let sdk_file = dir.path().join("acp-sdk.js");
         fs::write(&bin, b"locked-adapter-payload-v1").unwrap();
-        let digest = Sha256::digest(b"locked-adapter-payload-v1");
-        let sha_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(&cli_bin, b"locked-cli-binary-v1").unwrap();
+        fs::write(&sdk_file, b"locked-sdk-bundle-v1").unwrap();
+        let hex_sha =
+            |bytes: &[u8]| -> String { Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect() };
+        let sha_hex = hex_sha(b"locked-adapter-payload-v1");
+        let cli_sha = hex_sha(b"locked-cli-binary-v1");
+        let sdk_sha = hex_sha(b"locked-sdk-bundle-v1");
 
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -2156,14 +2359,51 @@ mod tests {
             version: "1.12.0".into(),
             platform: host_platform.clone(),
             binary_sha256: sha_hex,
-            cli_version: Some("codex-0.1.0".into()),
-            sdk_version: Some("0.4.0".into()),
+            cli_artifact: Some(BinaryArtifactSpec {
+                name: "codex".into(),
+                version: "0.1.0".into(),
+                sha256: cli_sha,
+            }),
+            sdk_artifact: Some(BinaryArtifactSpec {
+                name: "acp-extension-core".into(),
+                version: "0.4.0".into(),
+                sha256: sdk_sha,
+            }),
             ed25519_signature_hex: String::new(),
         };
         let sig = key_pair.sign(&valid_pin.canonical_signing_bytes());
         valid_pin.ed25519_signature_hex = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
 
-        verify_adapter_artifact_pin(&bin, &valid_pin, &trusted_pub, &host_platform).unwrap();
+        let pinned = PinnedAdapterArtifact {
+            pin: valid_pin.clone(),
+            trusted_ed25519_pubkey: trusted_pub,
+            resolved_cli_binary: Some(cli_bin.clone()),
+            resolved_sdk_artifact: Some(sdk_file.clone()),
+        };
+        verify_pinned_adapter_artifact(&bin, &pinned, &host_platform).unwrap();
+
+        // Missing resolved CLI binary when pin specifies one MUST fail!
+        let missing_cli = PinnedAdapterArtifact { resolved_cli_binary: None, ..pinned.clone() };
+        assert_eq!(
+            verify_pinned_adapter_artifact(&bin, &missing_cli, &host_platform).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // Tampered resolved CLI binary on disk MUST fail SHA-256 verification!
+        fs::write(&cli_bin, b"tampered-cli").unwrap();
+        assert_eq!(
+            verify_pinned_adapter_artifact(&bin, &pinned, &host_platform).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        fs::write(&cli_bin, b"locked-cli-binary-v1").unwrap();
+
+        // Tampered resolved SDK artifact on disk MUST fail SHA-256 verification!
+        fs::write(&sdk_file, b"tampered-sdk").unwrap();
+        assert_eq!(
+            verify_pinned_adapter_artifact(&bin, &pinned, &host_platform).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        fs::write(&sdk_file, b"locked-sdk-bundle-v1").unwrap();
 
         // Wrong trusted public key MUST fail Ed25519 verification!
         assert_eq!(
@@ -2171,9 +2411,9 @@ mod tests {
             ErrorCode::PolicyDenied
         );
 
-        // Tampered CLI/SDK version metadata MUST fail Ed25519 verification!
+        // Tampered CLI version metadata MUST fail Ed25519 verification!
         let mut tampered_cli = valid_pin.clone();
-        tampered_cli.cli_version = Some("codex-9.9.9".into());
+        tampered_cli.cli_artifact.as_mut().unwrap().version = "9.9.9".into();
         assert_eq!(
             verify_adapter_artifact_pin(&bin, &tampered_cli, &trusted_pub, &host_platform)
                 .unwrap_err()

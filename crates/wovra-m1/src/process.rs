@@ -50,14 +50,21 @@ pub struct RecordedProcess {
 
 pub(crate) type Recorded = RecordedProcess;
 
-/// Whether complete descendant containment/coverage is positively known for an exit check.
+/// Whether complete descendant containment/coverage is positively proven for an exit check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DescendantCoverage {
-    /// Complete descendant visibility is proven (e.g., PID namespace / cgroup v2 termination,
-    /// or full OS process-table walk over recorded process-group leaders with clean pipe drain).
-    VerifiedComplete,
-    /// Descendant coverage is NOT proven (e.g., partial/missing PID recording, detached `setsid`
-    /// survivor without containment, or platform without start-time verification).
+    /// Positive attestation that no child process was ever spawned for this attempt.
+    /// Returns [`ProcessExitProof::Stopped`] ONLY when `recorded` and `known_descendants` are both empty.
+    NeverSpawned,
+    /// Positive OS-level containment proof (Linux PID namespace / cgroup v2 `cgroup.kill`).
+    PidNamespaceOrCgroupV2,
+    /// Verified full OS process-table tree walk over a NON-EMPTY recorded process-group leader set
+    /// paired with a clean supervisor pipe drain (`pipes_cleanly_drained == true`).
+    /// On Windows (where `tasklist` lacks native start-time/Job-Object tree proof), this ALWAYS
+    /// yields [`ProcessExitProof::Indeterminate`].
+    VerifiedProcessTree { pipes_cleanly_drained: bool },
+    /// Descendant coverage is NOT proven (e.g., partial/missing PID recording, undrained pipes,
+    /// detached `setsid` survivor without containment, or platform without start-time verification).
     /// ALWAYS yields [`ProcessExitProof::Indeterminate`].
     Unproven,
 }
@@ -66,7 +73,7 @@ pub enum DescendantCoverage {
 ///
 /// After closing proxy streams and terminating the process group + descendants, this returns
 /// [`ProcessExitProof::Stopped`] ONLY when proxy cutoff succeeded, full descendant coverage is
-/// [`DescendantCoverage::VerifiedComplete`], AND zero surviving processes remain.
+/// positively proven (not [`DescendantCoverage::Unproven`]), AND zero surviving processes remain.
 /// Whenever full descendant exit cannot be proven (e.g., `setsid` survivor, wait timeout,
 /// unclosed proxy streams, unproven coverage, or unavailable process table), it ALWAYS returns
 /// [`ProcessExitProof::Indeterminate`] — never fabricating `Stopped`.
@@ -378,9 +385,10 @@ where
 /// Verifies full descendant exit after proxy streams have been closed.
 ///
 /// `known_descendants` allows callers (such as live probes or tracked subprocesses) to include
-/// children that may have detached via `setsid()`. If `coverage != DescendantCoverage::VerifiedComplete`,
-/// `proxy_streams_closed == false`, or ANY recorded leader / known descendant cannot be proven gone
-/// before `stop_deadline`, returns [`ProcessExitProof::Indeterminate`].
+/// children that may have detached via `setsid()`. NEVER fabricates [`ProcessExitProof::Stopped`]
+/// when `proxy_streams_closed == false`, `coverage` is [`DescendantCoverage::Unproven`],
+/// `pipes_cleanly_drained == false`, `recorded` is empty for a spawned attempt, or ANY recorded
+/// leader / known descendant cannot be proven gone before `stop_deadline`.
 #[cfg(unix)]
 pub fn prove_descendant_tree_exit(
     owner: &str,
@@ -393,15 +401,46 @@ pub fn prove_descendant_tree_exit(
     if !proxy_streams_closed {
         return ProcessExitProof::Indeterminate { reason: "proxy streams are not proven closed".into() };
     }
-    if coverage != DescendantCoverage::VerifiedComplete {
-        // Still attempt best-effort kill of any known PIDs, but NEVER fabricate Stopped.
-        for r in recorded.iter().chain(known_descendants.iter()) {
-            kill_tree(r.pid);
+    match coverage {
+        DescendantCoverage::Unproven => {
+            for r in recorded.iter().chain(known_descendants.iter()) {
+                kill_tree(r.pid);
+            }
+            return ProcessExitProof::Indeterminate {
+                reason: "full descendant tree coverage is unproven; refusing to claim Stopped".into(),
+            };
         }
-        return ProcessExitProof::Indeterminate {
-            reason: "full descendant tree coverage is unproven; refusing to claim Stopped".into(),
-        };
+        DescendantCoverage::NeverSpawned => {
+            if !recorded.is_empty() || !known_descendants.is_empty() {
+                for r in recorded.iter().chain(known_descendants.iter()) {
+                    kill_tree(r.pid);
+                }
+                return ProcessExitProof::Indeterminate {
+                    reason: "NeverSpawned coverage contradicted by recorded/descendant PIDs".into(),
+                };
+            }
+            // Still fall through to verify the process table contains zero unrecorded processes
+            // referencing `owner` (and honor process-table availability checks).
+        }
+        DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: false } => {
+            for r in recorded.iter().chain(known_descendants.iter()) {
+                kill_tree(r.pid);
+            }
+            return ProcessExitProof::Indeterminate {
+                reason: "child pipes were not cleanly drained; descendant exit is unproven".into(),
+            };
+        }
+        DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true } => {
+            if recorded.is_empty() && known_descendants.is_empty() {
+                return ProcessExitProof::Indeterminate {
+                    reason: "cannot claim VerifiedProcessTree exit proof with an empty recorded PID set"
+                        .into(),
+                };
+            }
+        }
+        DescendantCoverage::PidNamespaceOrCgroupV2 => {}
     }
+
     let started = Instant::now();
     let settle_until = stop_deadline.min(started + SETTLE);
     loop {
@@ -465,9 +504,9 @@ pub fn prove_descendant_tree_exit(
     }
 }
 
-/// Windows fail-closed descendant exit proof: closes/terminates tracked trees and checks via
-/// `tasklist` within `stop_deadline`. Never fabricates `Stopped` when coverage is unproven,
-/// probing fails, or any PID remains visible.
+/// Windows fail-closed descendant exit proof: without native Job Object / PID-namespace
+/// containment, `tasklist` alone cannot prove full descendant coverage, so ONLY `NeverSpawned`
+/// (with empty PIDs) or `PidNamespaceOrCgroupV2` (confirmed absent) may return `Stopped`.
 #[cfg(windows)]
 pub fn prove_descendant_tree_exit(
     owner: &str,
@@ -480,13 +519,25 @@ pub fn prove_descendant_tree_exit(
     if !proxy_streams_closed {
         return ProcessExitProof::Indeterminate { reason: "proxy streams are not proven closed".into() };
     }
-    if coverage != DescendantCoverage::VerifiedComplete {
-        for r in recorded.iter().chain(known_descendants.iter()) {
-            kill_tree(r.pid);
+    match coverage {
+        DescendantCoverage::NeverSpawned => {
+            if recorded.is_empty() && known_descendants.is_empty() {
+                return ProcessExitProof::Stopped;
+            }
+            return ProcessExitProof::Indeterminate {
+                reason: "NeverSpawned coverage contradicted by recorded PIDs on Windows".into(),
+            };
         }
-        return ProcessExitProof::Indeterminate {
-            reason: "full descendant tree coverage is unproven on Windows; refusing to claim Stopped".into(),
-        };
+        DescendantCoverage::Unproven | DescendantCoverage::VerifiedProcessTree { .. } => {
+            for r in recorded.iter().chain(known_descendants.iter()) {
+                kill_tree(r.pid);
+            }
+            return ProcessExitProof::Indeterminate {
+                reason: "full descendant tree coverage is unproven on Windows without Job Object containment"
+                    .into(),
+            };
+        }
+        DescendantCoverage::PidNamespaceOrCgroupV2 => {}
     }
     if let Err(e) = fault::hit("process.table", owner) {
         return ProcessExitProof::Indeterminate { reason: e.to_string() };
@@ -528,12 +579,10 @@ pub fn prove_descendant_tree_exit(
     proxy_streams_closed: bool,
     _stop_deadline: Instant,
 ) -> ProcessExitProof {
-    if !proxy_streams_closed || coverage != DescendantCoverage::VerifiedComplete {
-        return ProcessExitProof::Indeterminate {
-            reason: "proxy cutoff or descendant coverage unproven".into(),
-        };
+    if !proxy_streams_closed {
+        return ProcessExitProof::Indeterminate { reason: "proxy cutoff unproven".into() };
     }
-    if recorded.is_empty() && known_descendants.is_empty() {
+    if coverage == DescendantCoverage::NeverSpawned && recorded.is_empty() && known_descendants.is_empty() {
         ProcessExitProof::Stopped
     } else {
         ProcessExitProof::Indeterminate { reason: "cannot prove descendant exit on this platform".into() }
@@ -630,13 +679,13 @@ mod tests {
             tag,
             &[],
             &[],
-            DescendantCoverage::VerifiedComplete,
+            DescendantCoverage::NeverSpawned,
             || Err("active proxy tunnel hung".into()),
             Instant::now() + Duration::from_secs(2),
         );
         assert!(matches!(proof, ProcessExitProof::Indeterminate { .. }), "{proof:?}");
 
-        // 1b. Unproven descendant coverage ALWAYS yields Indeterminate even with empty recorded list!
+        // 1b. Unproven coverage OR empty recorded PIDs with VerifiedProcessTree ALWAYS yields Indeterminate!
         let unproven = prove_descendant_tree_exit(
             tag,
             &[],
@@ -646,6 +695,15 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         );
         assert!(matches!(unproven, ProcessExitProof::Indeterminate { .. }), "{unproven:?}");
+        let empty_tree = prove_descendant_tree_exit(
+            tag,
+            &[],
+            &[],
+            DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true },
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(matches!(empty_tree, ProcessExitProof::Indeterminate { .. }), "{empty_tree:?}");
 
         // 2. Undrained supervised termination (e.g. setsid survivor holding pipe) ALWAYS yields Indeterminate.
         let undrained =
@@ -661,7 +719,7 @@ mod tests {
             tag,
             &[r],
             &[],
-            DescendantCoverage::VerifiedComplete,
+            DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true },
             || Ok(()),
             Instant::now() + Duration::from_secs(5),
         );
@@ -682,7 +740,7 @@ mod tests {
             tag2,
             &[],
             &[desc],
-            DescendantCoverage::VerifiedComplete,
+            DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true },
             true,
             Instant::now(),
         );

@@ -152,6 +152,7 @@ pub(crate) fn git_query(root: &Path, git_dir: &Path, common: &Path) -> Result<Co
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AgentNetworkMode<'a> {
     /// Completely offline (no `system-socket`, no `network-outbound`).
+    #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
     Disabled,
     /// `BrokeredStrict`: strictly restricted to the attempt-exclusive host broker endpoint.
     BrokerOnly { local_ports: &'a [u16], unix_sockets: &'a [PathBuf] },
@@ -264,6 +265,26 @@ impl AgentBox<'_> {
             .env("PYTHONDONTWRITEBYTECODE", "1");
         Ok(cmd)
     }
+}
+
+/// Writes an executable POSIX wrapper script inside `dir` that clears all forbidden proxy/API
+/// environment variables (`WOVRA_ATTEMPT_TOKEN`, `WOVRA_PROXY_*`, `*_API_KEY`, `*_TOKEN`,
+/// `*_PROXY`, etc.) before `exec`ing a nested child tool command inside a turn (ADR-002 §2.3).
+#[cfg(unix)]
+pub fn write_sanitized_tool_wrapper(dir: &Path, home: &Path, tmp: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let wrapper = dir.join("wovra-sanitized-tool");
+    let env_map = wovra_proxy::SanitizedToolEnv::new(home, tmp).build_env_map();
+    let mut script = String::from("#!/bin/sh\nexec /usr/bin/env -i");
+    for (k, v) in env_map {
+        let escaped = v.replace('\'', "'\\''");
+        script.push_str(&format!(" '{k}={escaped}'"));
+    }
+    script.push_str(" \"$@\"\n");
+    fs::write(&wrapper, script)?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+    Ok(wrapper)
 }
 
 /// Runs a child tool command with [`wovra_proxy::SanitizedToolEnv`] applied directly to the

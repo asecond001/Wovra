@@ -1934,6 +1934,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "winapi-util",
+ "wovra-m1",
  "wovra-proxy",
 ]
 

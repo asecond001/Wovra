@@ -6,7 +6,10 @@
 //! command starts.
 
 use crate::{
-    adapter::{AgentEngineKind, TurnControl},
+    adapter::{
+        AgentEngineKind, AttemptIdentity, AuthoritativeResumeLaunchState, CutoffGuard,
+        NormalizedUsageSummary, PersistedSessionRecord, TurnControl,
+    },
     binding,
     codex::{self, RunContext, StreamEvent},
     engine::M1Engine,
@@ -57,17 +60,37 @@ pub(crate) struct AttemptControl {
     cancel: AtomicBool,
     /// Reaches the agent while it works on its prompt.
     turn: TurnControl,
+    /// Original stop-line deadline preserved across cutoff & exit proof (P0 #5).
+    stop_deadline: Mutex<Option<Instant>>,
+    /// Shared idempotent proxy cutoff guard triggered AT stop initiation (BEFORE waiting for exit).
+    cutoff_guard: Mutex<Option<CutoffGuard>>,
     done: Mutex<bool>,
     signal: Condvar,
 }
 
 impl AttemptControl {
+    fn set_cutoff_guard(&self, guard: CutoffGuard) {
+        *self.cutoff_guard.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+    }
+
+    fn stop_deadline(&self) -> Option<Instant> {
+        *self.stop_deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn finish(&self) {
         *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.signal.notify_all();
     }
 
     fn stop(&self, deadline: Instant) -> bool {
+        {
+            let mut dl = self.stop_deadline.lock().unwrap_or_else(PoisonError::into_inner);
+            *dl = Some(dl.map_or(deadline, |prev| prev.min(deadline)));
+        }
+        // P0 #5: Cut off host proxy streams IMMEDIATELY AT stop initiation (BEFORE waiting on exit)!
+        if let Some(guard) = self.cutoff_guard.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            let _ = guard.trigger();
+        }
         self.cancel.store(true, Ordering::SeqCst);
         let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         let left = deadline.saturating_duration_since(Instant::now());
@@ -139,6 +162,7 @@ struct Claim {
 #[derive(Default)]
 struct AttemptReport {
     engine_started: Cell<bool>,
+    engine_exit_confirmed: bool,
     baseline: Option<String>,
     candidate: Option<String>,
     changed_files: Vec<String>,
@@ -146,6 +170,7 @@ struct AttemptReport {
     summary: String,
     log: String,
     secrets: Vec<String>,
+    usage: Option<NormalizedUsageSummary>,
 }
 
 /// Beginning of a diff with the size and completeness of the whole.
@@ -419,7 +444,25 @@ impl M1Engine {
             self.execute(graph_id, &claim, &mut report, on_event)
         }))
         .unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread panicked"));
-        if let Err(e) = self.confirm_ended(&claim.attempt_id) {
+        let stop_deadline = claim.control.stop_deadline().unwrap_or_else(|| Instant::now() + STOP_DEADLINE);
+        let pipes_clean = !matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
+        if let Err(e) = self.confirm_attempt_ended(
+            &claim.attempt_id,
+            !report.engine_exit_confirmed
+                && claim.node.engine.kind() != AgentEngineKind::Scripted
+                && report.engine_started.get(),
+            pipes_clean,
+            stop_deadline,
+            || {
+                if let Some(guard) =
+                    claim.control.cutoff_guard.lock().unwrap_or_else(PoisonError::into_inner).clone()
+                {
+                    guard.trigger()
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
             outcome = Err(e);
         }
         let unconfirmed = matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
@@ -447,33 +490,61 @@ impl M1Engine {
     /// Makes sure nothing recorded for `owner` is running any more. The record stays until
     /// that is certain.
     pub(crate) fn confirm_ended(&self, owner: &str) -> Result<()> {
-        self.confirm_ended_with_cutoff(owner, || Ok(()))
+        let recorded = store::processes(&self.db(), owner)?;
+        let coverage = if recorded.is_empty() {
+            process::DescendantCoverage::NeverSpawned
+        } else {
+            process::DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true }
+        };
+        self.confirm_ended_with_proof(owner, &recorded, coverage, Instant::now() + STOP_DEADLINE, || Ok(()))
     }
 
-    /// Invokes `close_proxy_streams` first, then confirms full descendant tree exit within the
-    /// stop-line deadline via [`process::terminate_and_prove_exit`].
-    pub(crate) fn confirm_ended_with_cutoff<F>(&self, owner: &str, close_proxy_streams: F) -> Result<()>
+    /// Confirms an attempt's processes ended using the preserved `stop_deadline` and honest
+    /// [`process::DescendantCoverage`] (NEVER fabricating `Stopped` for a spawned engine with
+    /// empty recorded PIDs or unproven coverage!).
+    fn confirm_attempt_ended<F>(
+        &self,
+        owner: &str,
+        spawned_real_engine: bool,
+        pipes_cleanly_drained: bool,
+        stop_deadline: Instant,
+        close_proxy_streams: F,
+    ) -> Result<()>
     where
         F: FnOnce() -> std::result::Result<(), String>,
     {
         let recorded = store::processes(&self.db(), owner)?;
-        if recorded.is_empty() {
-            close_proxy_streams().map_err(|reason| {
-                M1Error::new(
-                    ErrorCode::ProcessUnconfirmed,
-                    format!("proxy streams could not be proven closed: {reason}"),
-                )
-            })?;
-            return Ok(());
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let coverage = if !recorded.is_empty() {
+            process::DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained }
+        } else if !spawned_real_engine {
+            process::DescendantCoverage::NeverSpawned
+        } else {
+            // A real engine started without any recorded PID: coverage is UNPROVEN -> Indeterminate!
+            process::DescendantCoverage::Unproven
+        };
+        self.confirm_ended_with_proof(owner, &recorded, coverage, stop_deadline, close_proxy_streams)
+    }
+
+    /// Invokes `close_proxy_streams` first, then confirms full descendant tree exit within the
+    /// preserved `stop_deadline` via [`process::terminate_and_prove_exit`].
+    fn confirm_ended_with_proof<F>(
+        &self,
+        owner: &str,
+        recorded: &[process::RecordedProcess],
+        coverage: process::DescendantCoverage,
+        stop_deadline: Instant,
+        close_proxy_streams: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> std::result::Result<(), String>,
+    {
         match process::terminate_and_prove_exit(
             owner,
-            &recorded,
+            recorded,
             &[],
-            process::DescendantCoverage::VerifiedComplete,
+            coverage,
             close_proxy_streams,
-            deadline,
+            stop_deadline,
         ) {
             process::ProcessExitProof::Stopped => store::clear_processes(&self.db(), owner),
             process::ProcessExitProof::Indeterminate { reason } => Err(M1Error::new(
@@ -485,22 +556,19 @@ impl M1Engine {
 
     /// Like [`M1Engine::confirm_ended`], but searches even if nothing was recorded.
     pub(crate) fn stop_leftover(&self, owner: &str) -> Result<()> {
+        self.stop_leftover_with_spawned(owner, false)
+    }
+
+    fn stop_leftover_with_spawned(&self, owner: &str, maybe_spawned_without_record: bool) -> Result<()> {
         let recorded = store::processes(&self.db(), owner)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        match process::terminate_and_prove_exit(
-            owner,
-            &recorded,
-            &[],
-            process::DescendantCoverage::VerifiedComplete,
-            || Ok(()),
-            deadline,
-        ) {
-            process::ProcessExitProof::Stopped => store::clear_processes(&self.db(), owner),
-            process::ProcessExitProof::Indeterminate { reason } => Err(M1Error::new(
-                ErrorCode::ProcessUnconfirmed,
-                format!("an earlier process may still be running: {reason}"),
-            )),
-        }
+        let coverage = if !recorded.is_empty() {
+            process::DescendantCoverage::VerifiedProcessTree { pipes_cleanly_drained: true }
+        } else if maybe_spawned_without_record {
+            process::DescendantCoverage::Unproven
+        } else {
+            process::DescendantCoverage::NeverSpawned
+        };
+        self.confirm_ended_with_proof(owner, &recorded, coverage, Instant::now() + STOP_DEADLINE, || Ok(()))
     }
 
     /// Before the user's decision about an uncertain node counts, its last attempt must have
@@ -555,9 +623,64 @@ impl M1Engine {
         read.extend(parse_patterns(&node.allowed_paths)?);
         let (tree, snapshot) = repo.materialize(&baseline, &work, &dir.join("git"), &read)?;
 
-        let ran = self.adapters.run(
+        let attempt = AttemptIdentity {
+            task_id: node.id.clone(),
+            attempt_id: claim.attempt_id.clone(),
+            fence: claim.token,
+        };
+        let resolved_egress = match self.adapters.resolve_egress(&attempt, node.engine.kind()) {
+            Some(Ok(e)) => Some(e),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        let cutoff_guard =
+            resolved_egress.as_ref().map(CutoffGuard::from_egress).unwrap_or_else(CutoffGuard::noop);
+        claim.control.set_cutoff_guard(cutoff_guard.clone());
+
+        let requested_model = match &node.engine {
+            codex::EngineSpec::Codex { model, .. } | codex::EngineSpec::ClaudeCode { model, .. } => {
+                model.clone().unwrap_or_else(|| "engine-default".into())
+            }
+            _ => "acp-default".into(),
+        };
+        let memory_auth_version = self.memory_revision().unwrap_or(0);
+        let resume_launch_state = resolved_egress.as_ref().map(|eg| {
+            let policy_generation = match eg {
+                crate::adapter::EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
+                    ephemeral_channel_token.policy_generation
+                }
+                _ => 1,
+            };
+            AuthoritativeResumeLaunchState {
+                account_id: self.engine_config().account_id.clone(),
+                workspace_id: self.engine_config().workspace_id.clone(),
+                buddy_id: g.buddy_id.clone(),
+                device_id: self.device_id().to_owned(),
+                engine_identity: node.engine.kind().as_str().to_owned(),
+                provider_account_id: self.engine_config().account_id.clone(),
+                egress_profile: eg.profile(),
+                model: requested_model,
+                policy_generation,
+                memory_auth_version,
+                baseline_digest: baseline.clone(),
+                live_model_authorized: true,
+                live_memory_authorized: true,
+                accesses_buddy_private: false,
+            }
+        });
+        let engine_deadline = Instant::now() + self.limits.engine_timeout;
+        let effective_deadline =
+            claim.control.stop_deadline().map_or(engine_deadline, |d| d.min(engine_deadline));
+
+        let ran = self.adapters.run_with_result(
             &node.engine,
             &claim.control.turn,
+            attempt,
+            resolved_egress.clone(),
+            resume_launch_state.clone(),
+            Some(self.session_registry.clone()),
+            Some(effective_deadline),
+            Some(cutoff_guard.clone()),
             &mut RunContext {
                 work: &work,
                 private: &private,
@@ -572,14 +695,55 @@ impl M1Engine {
                 secrets: &mut report.secrets,
             },
         );
-        // Whatever the engine did: first close proxy streams & confirm all processes exited,
-        // then remove its private directory.
-        let egress_cutoff = self.adapters.egress_for(node.engine.kind());
-        self.confirm_ended_with_cutoff(&claim.attempt_id, || {
-            if let Some(egress) = egress_cutoff { egress.invoke_cutoff() } else { Ok(()) }
-        })?;
+        // Whatever the engine did: preserve original stop_deadline, close proxy streams & confirm
+        // full descendant exit, then remove its private directory.
+        let stop_deadline = claim.control.stop_deadline().unwrap_or(engine_deadline);
+        let pipes_clean = !matches!(&ran, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
+        self.confirm_attempt_ended(
+            &claim.attempt_id,
+            node.engine.kind() != AgentEngineKind::Scripted && report.engine_started.get(),
+            pipes_clean,
+            stop_deadline,
+            || cutoff_guard.trigger(),
+        )?;
+        report.engine_exit_confirmed = true;
         codex::remove_private(&private)?;
-        report.summary = ran?;
+        let turn_result = ran?;
+        report.summary = turn_result.summary;
+        if let Some(session_id) = &turn_result.session_id
+            && let Some(launch) = &resume_launch_state
+        {
+            // Persist the session record pointing at the attempt's ephemeral `$HOME`. Because
+            // `remove_private(&private)` deleted it above, any subsequent resume attempt checks
+            // disk live and forces `session/new` unless a persistent home directory survived.
+            self.session_registry.insert(
+                session_id.clone(),
+                PersistedSessionRecord {
+                    boundary_key: launch.derive_current_key(session_id),
+                    ephemeral_home_path: private.join("home"),
+                },
+            );
+        }
+        if let Some(usage) = turn_result.usage {
+            let hard_budget_ok = resolved_egress
+                .as_ref()
+                .is_some_and(|eg| usage.allows_unattended_hard_budget(eg.profile()).is_ok());
+            report.log.push_str(&format!(
+                "[usage scope={} mode={:?} in={:?} out={:?} reports={} certainty={:?} hard_budget_allowed={}]\n",
+                usage.usage_scope_id,
+                usage.mode,
+                usage.total_input_tokens,
+                usage.total_output_tokens,
+                usage.report_count,
+                usage.certainty,
+                hard_budget_ok,
+            ));
+            self.last_usage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((graph_id.to_owned(), node.id.clone()), usage.clone());
+            report.usage = Some(usage);
+        }
 
         // The file tree is checked before any command from the repository may run.
         let changes = tree.review(&node.allowed_paths, &snapshot.omitted)?;
@@ -931,11 +1095,9 @@ impl M1Engine {
     pub(crate) fn recover_attempts(&self) -> Result<()> {
         let leftovers = store::running_attempts(&self.db())?;
         for a in leftovers {
-            let ended = self.stop_leftover(&a.id);
             let real_engine = a.engine != "scripted";
-            // Before the engine started nothing can have been charged; scripted edits are free
-            // and repeatable. Anything else must not be run or billed twice on a guess.
             let free = a.phase == "preparing" || !real_engine;
+            let ended = self.stop_leftover_with_spawned(&a.id, !free);
             store::mutate(&mut self.db(), &a.graph_id, |tx, g| {
                 store::finish_attempt(tx, &a.id, "interrupted", &a.phase)?;
                 let node = g.node_mut(&a.node_id)?;

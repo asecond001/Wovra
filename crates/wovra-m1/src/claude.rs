@@ -11,15 +11,15 @@
 
 use crate::{
     adapter::{
-        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
-        EgressLaunchConfig, EngineCapabilities, Lines, Log, SanitizedToolEnv,
+        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult, AttemptIdentity,
+        CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log, SanitizedToolEnv,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
     isolation::{self, AgentBox, AgentNetworkMode, minimal_path},
     process::ProcessExitProof,
     supervisor::{self, Hooks, Limits},
-    util::clip,
+    util::{clip, now_wall_ms},
 };
 use serde_json::Value;
 use std::{
@@ -28,8 +28,8 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{OnceLock, atomic::Ordering},
+    time::{Duration, Instant},
 };
 
 const TOOLS: &str = "Read,Edit,Write,Glob,Grep";
@@ -41,6 +41,7 @@ const NEWER_OPTIONS: &[(&str, Option<&str>)] = &[
     ("--disable-slash-commands", None),
     ("--no-chrome", None),
 ];
+#[cfg(any(test, feature = "test-fixtures"))]
 const MAX_LOGIN_FILE: u64 = 1024 * 1024;
 
 #[derive(Clone, Default)]
@@ -91,6 +92,7 @@ struct Probe {
 
 pub struct ClaudeAdapter {
     binary: Option<PathBuf>,
+    #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
     config: ClaudeConfig,
     egress: Option<EgressLaunchConfig>,
     probe: OnceLock<Probe>,
@@ -104,7 +106,8 @@ pub struct PreparedClaudeEnv {
     pub secrets: Vec<String>,
 }
 
-/// One login, passed on through the variable `name`.
+/// One login, passed on through the variable `name` (test-fixture mode only).
+#[cfg(any(test, feature = "test-fixtures"))]
 struct Login {
     name: &'static str,
     value: String,
@@ -155,10 +158,11 @@ impl ClaudeAdapter {
     pub fn prepare_egress_env(
         &self,
         egress: &EgressLaunchConfig,
+        attempt: Option<&AttemptIdentity>,
         requested_model: Option<&str>,
         accesses_buddy_private: bool,
     ) -> Result<PreparedClaudeEnv> {
-        egress.validate_for_launch(requested_model, accesses_buddy_private)?;
+        egress.validate_for_launch_bound(attempt, requested_model, accesses_buddy_private, now_wall_ms())?;
         match egress {
             EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. } => {
                 let url = EgressLaunchConfig::endpoint_url(proxy_endpoint);
@@ -193,6 +197,7 @@ impl ClaudeAdapter {
                     secrets: vec![token_val.to_owned()],
                 })
             }
+            #[cfg(any(test, feature = "test-fixtures"))]
             EgressLaunchConfig::TestFake { .. } => {
                 let login = self.login(Duration::from_secs(60))?;
                 Ok(PreparedClaudeEnv {
@@ -254,8 +259,23 @@ impl ClaudeAdapter {
             );
         }
         match &self.egress {
-            Some(EgressLaunchConfig::TestFake { .. }) | None => self.login(Duration::ZERO).map(drop),
-            Some(egress) => egress.validate_for_launch(None, false),
+            Some(egress) => {
+                #[cfg(any(test, feature = "test-fixtures"))]
+                if matches!(egress, EgressLaunchConfig::TestFake { .. }) {
+                    return self.login(Duration::ZERO).map(drop);
+                }
+                egress.validate_static_readiness()
+            }
+            None => {
+                #[cfg(any(test, feature = "test-fixtures"))]
+                {
+                    self.login(Duration::ZERO).map(drop)
+                }
+                #[cfg(not(any(test, feature = "test-fixtures")))]
+                {
+                    fail(ErrorCode::PolicyDenied, "Claude requires an authorized EgressLaunchConfig")
+                }
+            }
         }
     }
 
@@ -290,7 +310,10 @@ impl ClaudeAdapter {
         args
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     fn login(&self, needed_for: Duration) -> Result<Login> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let given = [
             ("ANTHROPIC_API_KEY", &self.config.api_key),
             ("CLAUDE_CODE_OAUTH_TOKEN", &self.config.oauth_token),
@@ -362,6 +385,7 @@ impl AgentAdapter for ClaudeAdapter {
         };
         let prepared = self.prepare_egress_env(
             effective_egress,
+            request.attempt.as_ref(),
             request.model.as_deref(),
             request.accesses_buddy_private,
         )?;
@@ -375,6 +399,7 @@ impl AgentAdapter for ClaudeAdapter {
                 local_ports: &prepared.local_ports,
                 unix_sockets: &unix_sockets,
             },
+            #[cfg(any(test, feature = "test-fixtures"))]
             EgressLaunchConfig::TestFake { .. } => AgentNetworkMode::Disabled,
         };
         let mut cmd = AgentBox {
@@ -392,12 +417,23 @@ impl AgentAdapter for ClaudeAdapter {
         let secrets = &*ctx.secrets;
 
         let private = fs::canonicalize(ctx.private)?;
+        #[cfg(unix)]
+        if matches!(effective_egress, EgressLaunchConfig::BrokeredStrict { .. }) {
+            let wrapper = isolation::write_sanitized_tool_wrapper(
+                &private,
+                &private.join("home"),
+                &private.join("tmp"),
+            )?;
+            cmd.env("WOVRA_SANITIZED_TOOL_WRAPPER", wrapper);
+        }
         cmd.env("CLAUDE_CONFIG_DIR", private.join("home/.claude"))
             // It would use a directory shared by all runs below `/tmp` otherwise.
             .env("CLAUDE_CODE_TMPDIR", private.join("tmp"))
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("DISABLE_AUTOUPDATER", "1");
 
+        let cutoff =
+            request.cutoff_guard.clone().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
         let started = Instant::now();
         let mut reader = Reader::new(secrets, started);
         let on_event = &mut *ctx.on_event;
@@ -409,7 +445,16 @@ impl AgentAdapter for ClaudeAdapter {
             Ok(())
         };
         let _turn = request.control.begin(Self::capabilities());
-        let mut on_poll = || request.control.cancel_requested();
+        let cancel_flag = ctx.cancel;
+        let cutoff_poll = cutoff.clone();
+        let mut on_poll = || {
+            if cancel_flag.load(Ordering::SeqCst) || request.control.cancel_requested() {
+                // P0 #5: Trigger host proxy cutoff AT stop initiation (BEFORE waiting for exit)!
+                let _ = cutoff_poll.trigger();
+                return true;
+            }
+            false
+        };
         let hooks = Hooks {
             stdin: Some(request.prompt.as_bytes().to_vec()),
             cancel: Some(ctx.cancel),
@@ -419,7 +464,7 @@ impl AgentAdapter for ClaudeAdapter {
             ..Hooks::default()
         };
         let out = supervisor::run(cmd, Limits::new(ctx.timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
-        let cutoff_result = effective_egress.invoke_cutoff();
+        let cutoff_result = cutoff.trigger();
         reader.finish(&mut *ctx.on_event);
         ctx.log.push_str(&reader.log.text);
         let out = out?;
@@ -754,7 +799,13 @@ mod tests {
             ClaudeConfig { api_key: Some("sk-ant-LEGACY-MUST-NOT-LEAK".into()), ..Default::default() },
             egress.clone(),
         );
-        let prepared = adapter.prepare_egress_env(&egress, Some("claude-sonnet-4-5"), true).unwrap();
+        let attempt = AttemptIdentity {
+            task_id: "task-claude-broker".into(),
+            attempt_id: "att-claude-1".into(),
+            fence: 1,
+        };
+        let prepared =
+            adapter.prepare_egress_env(&egress, Some(&attempt), Some("claude-sonnet-4-5"), true).unwrap();
         assert!(!prepared.env_vars.iter().any(|(k, _)| {
             k == "ANTHROPIC_API_KEY" || k == "OPENAI_API_KEY" || k == "CLAUDE_CODE_OAUTH_TOKEN"
         }));
@@ -779,7 +830,7 @@ mod tests {
         use crate::adapter::VerifiedSubscriptionGrant;
         use std::sync::{
             Arc, RwLock,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         };
         use wovra_proxy::{
             BrokerEndpoint, MonotonicClock, PresenceLease, StrippedAccessToken, SubscriptionAuthGate,
@@ -800,6 +851,12 @@ mod tests {
         )
         .unwrap();
 
+        let attempt = AttemptIdentity {
+            task_id: "task-claude-1".into(),
+            attempt_id: "att-claude-sub-1".into(),
+            fence: 1,
+        };
+        let auth_private_flag = Arc::new(AtomicBool::new(false));
         let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
         let mut gate = SubscriptionAuthGate::new("ws-std", "task-claude-1", WorkspaceSensitivity::Standard);
         gate.workspace_subscription_enabled = true;
@@ -814,10 +871,10 @@ mod tests {
         let grant = VerifiedSubscriptionGrant::mint(
             Arc::clone(&gate_arc),
             clock,
-            "task-claude-1",
+            &attempt,
             &stripped,
             1_000,
-            false,
+            Arc::clone(&auth_private_flag),
         )
         .unwrap();
 
@@ -830,11 +887,18 @@ mod tests {
         };
         // U2xU3 ban on BuddyPrivate!
         assert_eq!(
-            adapter.prepare_egress_env(&verified, None, true).unwrap_err().code(),
+            adapter.prepare_egress_env(&verified, Some(&attempt), None, true).unwrap_err().code(),
             ErrorCode::PolicyDenied
         );
+        // Authoritative private-memory flag flip AFTER minting MUST fail-closed!
+        auth_private_flag.store(true, Ordering::SeqCst);
+        assert_eq!(
+            adapter.prepare_egress_env(&verified, Some(&attempt), None, false).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        auth_private_flag.store(false, Ordering::SeqCst);
 
-        let prepared = adapter.prepare_egress_env(&verified, None, false).unwrap();
+        let prepared = adapter.prepare_egress_env(&verified, Some(&attempt), None, false).unwrap();
         assert!(!prepared.env_vars.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY" || k == "OPENAI_API_KEY"));
         assert!(!prepared.env_vars.iter().any(|(_, v)| v.contains("claude-refresh-NEVER")));
         assert!(
@@ -848,7 +912,7 @@ mod tests {
         // Live revocation AFTER minting MUST fail-closed at launch!
         gate_arc.write().unwrap().revoked = true;
         assert_eq!(
-            adapter.prepare_egress_env(&verified, None, false).unwrap_err().code(),
+            adapter.prepare_egress_env(&verified, Some(&attempt), None, false).unwrap_err().code(),
             ErrorCode::PolicyDenied
         );
     }

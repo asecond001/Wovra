@@ -1,7 +1,10 @@
 //! The engine: one workspace's durable state, opened under an exclusive lock.
 
 use crate::{
-    adapter::{AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind},
+    adapter::{
+        AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind, NormalizedUsageSummary,
+        PersistedSessionRegistry,
+    },
     binding::{self, Binding},
     buddy::{self, Buddy, Persona, WORKER_PERSONA},
     codex::{AdapterCapabilities, CodexConfig, EngineSpec},
@@ -122,6 +125,10 @@ pub struct M1Engine {
     pub(crate) work: WorkRoot,
     pub(crate) adapters: AdapterSet,
     pub(crate) limits: RunLimits,
+    /// Host-owned registry of trusted prior session records for authoritative `session/resume` checks.
+    pub(crate) session_registry: PersistedSessionRegistry,
+    /// Latest normalized & accumulated ACP usage summary per `(graph_id, node_id)`.
+    pub(crate) last_usage: Mutex<HashMap<(String, String), NormalizedUsageSummary>>,
     /// Graphs being accepted or coordinated.
     pub(crate) coordinators: Mutex<HashMap<String, Coordinator>>,
     pub(crate) controls: Mutex<HashMap<String, Arc<AttemptControl>>>,
@@ -211,6 +218,8 @@ impl M1Engine {
             work: WorkRoot::open(&store_dir)?,
             adapters: AdapterSet::new(config.codex.clone(), settings),
             limits: config.limits,
+            session_registry: PersistedSessionRegistry::new(),
+            last_usage: Mutex::default(),
             config,
             workspace,
             binding: Mutex::new(binding),
@@ -239,6 +248,29 @@ impl M1Engine {
     pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         // A panic cannot leave a half-applied change: every write is a transaction.
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn engine_config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Host-owned registry of trusted persisted sessions checked before any `session/resume`.
+    pub fn session_registry(&self) -> &PersistedSessionRegistry {
+        &self.session_registry
+    }
+
+    /// Returns the most recent normalized & accumulated ACP usage summary recorded for
+    /// `(graph_id, node_id)`, carrying [`crate::adapter::BudgetCertainty`] to callers.
+    pub fn last_node_usage(&self, graph_id: &str, node_id: &str) -> Option<NormalizedUsageSummary> {
+        self.last_usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(graph_id.to_owned(), node_id.to_owned()))
+            .cloned()
     }
 
     pub(crate) fn reclaim(&self, workdir: &str) -> Result<()> {
@@ -990,7 +1022,7 @@ impl M1Engine {
             (AgentEngineKind::Codex, model) => EngineSpec::Codex { prompt: instructions, model },
             (AgentEngineKind::ClaudeCode, model) => EngineSpec::ClaudeCode { prompt: instructions, model },
             (AgentEngineKind::AcpStdio, None) => {
-                EngineSpec::AcpStdio { prompt: instructions, resume_session: None, resume_guard: None }
+                EngineSpec::AcpStdio { prompt: instructions, resume_session: None }
             }
             (AgentEngineKind::AcpStdio, Some(_)) => return Err(M1Error::capability_unsupported("model")),
             (AgentEngineKind::Scripted, _) => {
