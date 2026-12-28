@@ -455,7 +455,19 @@ impl M1Engine {
         }))
         .unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread panicked"));
         let stop_deadline = claim.control.stop_deadline().unwrap_or_else(|| Instant::now() + STOP_DEADLINE);
-        if let Err(e) = self.confirm_attempt_ended(
+        let exit_indeterminate =
+            matches!(report.exit_proof, Some(crate::process::ProcessExitProof::Indeterminate { .. }));
+        if exit_indeterminate {
+            // P0 #3: Retain unresolved UnprovenStop state — NEVER clear `m1_process` rows, NEVER
+            // allow `Completed`, and NEVER reclaim the attempt slot/workdir until both proxy
+            // cutoff and full descendant exit are proven!
+            if let Some(crate::process::ProcessExitProof::Indeterminate { reason }) = &report.exit_proof {
+                outcome = fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("attempt exit proof is Indeterminate: {reason}"),
+                );
+            }
+        } else if let Err(e) = self.confirm_attempt_ended(
             &claim.attempt_id,
             !report.engine_exit_confirmed
                 && claim.node.engine.kind() != AgentEngineKind::Scripted
@@ -473,7 +485,8 @@ impl M1Engine {
         ) {
             outcome = Err(e);
         }
-        let unconfirmed = matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
+        let unconfirmed =
+            exit_indeterminate || matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
         let stored = self.store_attempt(graph_id, &claim, outcome, report);
         // Only a stored result makes the directory disposable, and only without its processes.
         let reclaimed = if stored.is_ok() && !unconfirmed { self.reclaim(&claim.attempt_id) } else { Ok(()) };
@@ -559,6 +572,17 @@ impl M1Engine {
         let node = g.node(node_id)?;
         match &node.attempt_id {
             Some(attempt) if node.status == NodeStatus::Reconciling => {
+                // P0 #3: Block retry/discard while exit proof remains unresolved Indeterminate!
+                if let Some(crate::process::ProcessExitProof::Indeterminate { reason }) =
+                    self.attempt_exit_proof(attempt)
+                {
+                    return fail(
+                        ErrorCode::ProcessUnconfirmed,
+                        format!(
+                            "attempt {attempt} has unresolved Indeterminate exit proof; retry/reclaim blocked until cutoff and full descendant exit are proven: {reason}"
+                        ),
+                    );
+                }
                 self.stop_leftover(attempt)?;
                 self.reclaim(attempt)
             }
@@ -617,7 +641,8 @@ impl M1Engine {
         report.egress_profile = resolved_egress.as_ref().map(EgressLaunchConfig::profile);
 
         // P0 #1: Derive real authoritative resume launch state from live workspace/persona policy
-        // and egress token — NEVER substitute placeholder `"acp-default"`, `"local"`, or constant `true`!
+        // and adapter/egress authority — NEVER substitute `provider_id` for `provider_account_id`,
+        // NEVER fabricate `policy_generation = 1`, and NEVER hardcode `accesses_buddy_private = false`!
         let resolved_model: Option<String> = match &node.engine {
             codex::EngineSpec::Codex { model: Some(m), .. }
             | codex::EngineSpec::ClaudeCode { model: Some(m), .. } => Some(m.clone()),
@@ -631,27 +656,23 @@ impl M1Engine {
             _ => None,
         });
 
-        let provider_account_id: Option<String> = match resolved_egress.as_ref() {
-            Some(EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. })
-                if !ephemeral_channel_token.provider_id.trim().is_empty() =>
-            {
-                Some(ephemeral_channel_token.provider_id.clone())
-            }
-            _ => match node.engine.kind() {
-                AgentEngineKind::AcpStdio => self.adapters.acp.provider_account_id().map(str::to_owned),
-                _ => None,
-            },
+        let provider_account_id: Option<String> = match node.engine.kind() {
+            AgentEngineKind::AcpStdio => self.adapters.acp.provider_account_id().map(str::to_owned),
+            _ => None,
         };
 
         let persona = self.persona(&node.policy.persona_id).ok();
         let binding_ok = binding::require(&self.db(), &g).is_ok();
         let memory_rev = self.memory_revision().ok();
         let resume_launch_state = resolved_egress.as_ref().map(|eg| {
-            let policy_generation = match eg {
+            let policy_generation: Option<u64> = match eg {
                 EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
-                    ephemeral_channel_token.policy_generation
+                    Some(ephemeral_channel_token.policy_generation)
                 }
-                _ => 1,
+                _ => match node.engine.kind() {
+                    AgentEngineKind::AcpStdio => self.adapters.acp.policy_generation(),
+                    _ => None,
+                },
             };
             let live_model_authorized = match (&resolved_model, &persona) {
                 (Some(m), Some(p)) => {
@@ -670,11 +691,16 @@ impl M1Engine {
                 }
                 _ => false,
             };
-            let accesses_buddy_private = false;
+            let accesses_buddy_private: Option<bool> = match node.engine.kind() {
+                AgentEngineKind::AcpStdio => self.adapters.acp.accesses_buddy_private(),
+                _ => None,
+            };
             let live_memory_authorized = binding_ok
                 && memory_rev.is_some()
                 && persona.is_some()
-                && (!accesses_buddy_private || can_access_private_memory(eg.profile(), true).is_ok());
+                && accesses_buddy_private.is_some_and(|priv_mem| {
+                    !priv_mem || can_access_private_memory(eg.profile(), true).is_ok()
+                });
 
             AuthoritativeResumeLaunchState {
                 account_id: self.engine_config().account_id.clone(),
@@ -737,21 +763,29 @@ impl M1Engine {
                 usage.certainty,
                 hard_budget_ok,
             ));
-            self.last_usage
+            self.attempt_usage
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert((graph_id.to_owned(), node.id.clone()), usage.clone());
+                .insert(claim.attempt_id.clone(), usage.clone());
             report.usage = Some(usage);
         }
         let attempt_exit_proof =
             ran.as_ref().ok().map(|r| r.exit_proof.clone()).or_else(|| claim.control.turn.exit_proof());
         if let Some(proof) = attempt_exit_proof {
             report.log.push_str(&format!("[exit_proof={proof:?}]\n"));
-            self.last_exit_proof
+            self.attempt_exit_proof
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert((graph_id.to_owned(), node.id.clone()), proof.clone());
+                .insert(claim.attempt_id.clone(), proof.clone());
             report.exit_proof = Some(proof);
+        }
+        // P0 #3: If exit_proof is Indeterminate, DO NOT clear `m1_process` rows or advance to
+        // Completed; keep UnprovenStop unresolved and block completion/reclaim/retry!
+        if let Some(crate::process::ProcessExitProof::Indeterminate { reason }) = &report.exit_proof {
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                format!("attempt exit proof is Indeterminate: {reason}"),
+            );
         }
         // Whatever the engine did: preserve original stop_deadline, close proxy streams & confirm
         // local process exit, then remove its private directory.
@@ -843,7 +877,13 @@ impl M1Engine {
         let clean = |text: &str| codex::redact(text, &report.secrets);
         report.log = clean(&report.log);
         report.summary = clean(&report.summary);
-        let outcome = outcome.map_err(|e| M1Error::new(e.code(), clean(e.message())));
+        let outcome = match &report.exit_proof {
+            Some(crate::process::ProcessExitProof::Indeterminate { reason }) => Err(M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                clean(&format!("attempt exit proof is Indeterminate: {reason}")),
+            )),
+            _ => outcome.map_err(|e| M1Error::new(e.code(), clean(e.message()))),
+        };
         if report.log.len() > codex::MAX_LOG_BYTES {
             report.log.truncate(report.log.floor_char_boundary(codex::MAX_LOG_BYTES));
             report.log.push_str("\n[log truncated]\n");
@@ -853,10 +893,13 @@ impl M1Engine {
             if node.attempt_token != claim.token || node.status != NodeStatus::Running {
                 return store::finish_attempt(tx, &claim.attempt_id, "superseded", "a newer decision exists");
             }
-            // P1 #9: Enforce `BudgetCertainty::VerifiedExact` during actual budget settlement on
-            // BOTH success and error paths — non-exact or missing usage locks budget as `Unknown`!
+            // P1 #6: Enforce `BudgetCertainty::VerifiedExact` during actual budget settlement on
+            // BOTH success and error paths — real engines with missing or non-exact usage settle as
+            // `Unknown` rather than unconditionally consuming reserved budget!
             let settlement = if !report.engine_started.get() {
                 Settlement::Release
+            } else if claim.node.engine.kind() == AgentEngineKind::Scripted {
+                Settlement::Consume
             } else if let Some(usage) = &report.usage {
                 let profile = report.egress_profile.unwrap_or(EgressProfile::BrokeredStrict);
                 match usage.allows_unattended_hard_budget(profile) {
@@ -864,7 +907,7 @@ impl M1Engine {
                     Err(_) => Settlement::Unknown,
                 }
             } else {
-                Settlement::Consume
+                Settlement::Unknown
             };
             store::settle(tx, graph_id, &claim.node.id, settlement)?;
             node.log_total_bytes = report.log.len() as u64;

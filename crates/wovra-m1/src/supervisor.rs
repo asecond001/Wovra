@@ -80,6 +80,9 @@ pub struct Supervised {
     pub cutoff_error: Option<String>,
     /// Recorded root child PID/start-time captured right after spawn (when available).
     pub root_pid: Option<process::RecordedProcess>,
+    /// Always `true` once `cmd.spawn()` succeeded; distinguishes a spawned process whose PID
+    /// start-time identification failed (`Unproven`) from an attempt that never spawned a child.
+    pub spawned: bool,
 }
 
 impl Supervised {
@@ -376,6 +379,7 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         elapsed: started.elapsed(),
         cutoff_error,
         root_pid,
+        spawned: true,
     })
 }
 

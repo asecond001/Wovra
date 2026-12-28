@@ -165,11 +165,17 @@ pub(crate) enum AgentNetworkMode<'a> {
 /// user's home, other attempts, general internet TCP, and unrelated local services stay invisible.
 pub(crate) struct AgentBox<'a> {
     pub work: &'a Path,
-    /// Holds the agent's `home` and `tmp`, both created here.
+    /// Holds the agent's `home` and `tmp`, both created here (unless `home_override` is set).
     pub private: &'a Path,
     pub program: &'a Path,
     /// Further directories the program is loaded from.
     pub runtime: &'a [PathBuf],
+    /// Exact canonical files allowlisted for read-only access without exposing sibling files in
+    /// the same parent directory (P1 #5: pinned CLI/SDK artifacts).
+    pub allowed_files: &'a [PathBuf],
+    /// Optional preserved `$HOME` directory mounted strictly for authenticated `session/resume`
+    /// (P0 #1). When `None`, a fresh `private/home` directory is created for the attempt.
+    pub home_override: Option<&'a Path>,
     pub network: AgentNetworkMode<'a>,
 }
 
@@ -187,10 +193,21 @@ impl AgentBox<'_> {
     pub(crate) fn build_seatbelt_profile(&self) -> Result<SeatbeltProfileSpec> {
         let (work, private) = (fs::canonicalize(self.work)?, fs::canonicalize(self.private)?);
         let program = fs::canonicalize(self.program)?;
-        let (home, tmp) = (private.join("home"), private.join("tmp"));
-        for dir in [&home, &tmp] {
-            crate::util::create_private_dir(dir)?;
-        }
+        let (home, tmp) = match self.home_override {
+            Some(preserved_home) => {
+                let canonical_home = fs::canonicalize(preserved_home)?;
+                let tmp = private.join("tmp");
+                crate::util::create_private_dir(&tmp)?;
+                (canonical_home, tmp)
+            }
+            None => {
+                let (home, tmp) = (private.join("home"), private.join("tmp"));
+                for dir in [&home, &tmp] {
+                    crate::util::create_private_dir(dir)?;
+                }
+                (home, tmp)
+            }
+        };
         let mut runtime = Vec::new();
         for dir in self.runtime {
             runtime.push(fs::canonicalize(dir)?);
@@ -206,6 +223,13 @@ impl AgentBox<'_> {
             ("DEV".into(), developer_dir()),
             ("PROGRAM".into(), program.clone()),
         ];
+        if self.home_override.is_some() {
+            profile.push_str(
+                "(allow file-read* file-write* (subpath (param \"HOME_DIR\")))\n\
+                 (allow file-read-metadata (path-ancestors (param \"HOME_DIR\")))\n",
+            );
+            params.push(("HOME_DIR".to_owned(), home.clone()));
+        }
         profile.push_str("(allow file-read* (literal (param \"PROGRAM\")))\n");
         profile.push_str("(allow file-read-metadata (path-ancestors (param \"PROGRAM\")))\n");
         for (i, dir) in runtime.into_iter().enumerate() {
@@ -214,6 +238,14 @@ impl AgentBox<'_> {
                  (allow file-read-metadata (path-ancestors (param \"RUNTIME{i}\")))\n"
             ));
             params.push((format!("RUNTIME{i}"), dir));
+        }
+        for (i, file) in self.allowed_files.iter().enumerate() {
+            let canonical_file = fs::canonicalize(file)?;
+            profile.push_str(&format!(
+                "(allow file-read* (literal (param \"PINFILE{i}\")))\n\
+                 (allow file-read-metadata (path-ancestors (param \"PINFILE{i}\")))\n"
+            ));
+            params.push((format!("PINFILE{i}"), canonical_file));
         }
         match self.network {
             AgentNetworkMode::Disabled => {}
@@ -287,19 +319,67 @@ pub fn write_sanitized_tool_wrapper(dir: &Path, home: &Path, tmp: &Path) -> Resu
     Ok(wrapper)
 }
 
-/// Runs a child tool command with [`wovra_proxy::SanitizedToolEnv`] applied directly to the
-/// spawned process so ZERO proxy tokens, API keys, or proxy routing vars can ever be inherited
-/// (ADR-002 §2.3).
-pub fn run_sanitized_tool(
+/// Resolves a bare tool program name against [`minimal_path`] so [`AgentBox`] can canonicalize
+/// and sandbox-confine it strictly without inheriting host `PATH`.
+pub(crate) fn resolve_tool_program(program: &Path) -> Result<PathBuf> {
+    if program.is_absolute() || program.components().count() > 1 {
+        return fs::canonicalize(program).map_err(|e| {
+            crate::error::M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!("tool program {:?} cannot be resolved: {e}", program),
+            )
+        });
+    }
+    let path_env = minimal_path();
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return fs::canonicalize(&candidate).map_err(Into::into);
+        }
+    }
+    fail(ErrorCode::InvalidArgument, format!("tool program {:?} not found in minimal PATH", program))
+}
+
+/// Builds a sandbox-confined, env-sanitized [`Command`] for an ACP `terminal/create` or nested
+/// child tool process (ADR-002 §2.3, P0 #2).
+///
+/// Enforces ALL of:
+/// 1. [`wovra_proxy::SanitizedToolEnv`] validation — refuses forbidden proxy/API/token env vars.
+/// 2. [`AgentBox`] Seatbelt confinement with [`AgentNetworkMode::Disabled`] (blocks outbound TCP,
+///    blocks broker UDS, blocks host `$HOME`, exposes only `work` + `tool_scratch`).
+/// 3. Clean child environment containing ZERO proxy tokens, API keys, or proxy routing vars.
+pub(crate) fn build_confined_sanitized_tool_command(
     work: &Path,
-    home: &Path,
-    tmp: &Path,
+    tool_scratch: &Path,
     program: &Path,
     args: &[&str],
     extra_env: &[(String, String)],
-    limits: Limits,
-) -> Result<CommandOutput> {
-    let mut sanitized = wovra_proxy::SanitizedToolEnv::new(home, tmp);
+) -> Result<Command> {
+    // Validate extra_env BEFORE creating scratch subdirs or spawning anything.
+    let mut precheck =
+        wovra_proxy::SanitizedToolEnv::new(tool_scratch.join("home"), tool_scratch.join("tmp"));
+    for (k, v) in extra_env {
+        precheck.insert_safe(k.clone(), v.clone()).map_err(|e| {
+            crate::error::M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!("refused unsafe child tool env var {k:?}: {e}"),
+            )
+        })?;
+    }
+    let resolved_program = resolve_tool_program(program)?;
+    let mut cmd = AgentBox {
+        work,
+        private: tool_scratch,
+        program: &resolved_program,
+        runtime: &[],
+        allowed_files: &[],
+        home_override: None,
+        network: AgentNetworkMode::Disabled,
+    }
+    .command(args)?;
+    let canonical_scratch = fs::canonicalize(tool_scratch)?;
+    let mut sanitized =
+        wovra_proxy::SanitizedToolEnv::new(canonical_scratch.join("home"), canonical_scratch.join("tmp"));
     for (k, v) in extra_env {
         sanitized.insert_safe(k.clone(), v.clone()).map_err(|e| {
             crate::error::M1Error::new(
@@ -308,11 +388,34 @@ pub fn run_sanitized_tool(
             )
         })?;
     }
-    let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(work);
     sanitized.apply_to_command(&mut cmd);
-    cmd.env("PATH", minimal_path());
+    cmd.env("PATH", minimal_path())
+        .env("DEVELOPER_DIR", developer_dir())
+        .env("LANG", "en_US.UTF-8")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    Ok(cmd)
+}
+
+/// Runs a child tool command inside a confined [`AgentBox`] (`AgentNetworkMode::Disabled`) with
+/// [`wovra_proxy::SanitizedToolEnv`] applied directly to the spawned process so ZERO proxy tokens,
+/// API keys, or proxy routing vars can ever be inherited and the child cannot escape the attempt
+/// sandbox (ADR-002 §2.3, P0 #2).
+pub fn run_sanitized_tool(
+    work: &Path,
+    _home: &Path,
+    tmp: &Path,
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(String, String)],
+    limits: Limits,
+) -> Result<CommandOutput> {
+    static NEXT_TOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_TOOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tool_scratch = tmp.join(format!("tool-{}-{seq}", std::process::id()));
+    crate::util::create_private_dir(&tool_scratch)?;
+    let cmd = build_confined_sanitized_tool_command(work, &tool_scratch, program, args, extra_env)?;
     let out = supervisor::run(cmd, limits, Hooks::default())?.completed("sanitized tool")?;
+    let _ = fs::remove_dir_all(&tool_scratch);
     Ok(CommandOutput {
         exit_code: out.exit_code.unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

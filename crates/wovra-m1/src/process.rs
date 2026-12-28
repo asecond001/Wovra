@@ -59,10 +59,17 @@ pub enum DescendantCoverage {
     NeverSpawned,
     /// Positive OS-level containment proof (Linux PID namespace / cgroup v2 `cgroup.kill`).
     PidNamespaceOrCgroupV2,
-    /// Only process-group / recorded-PID observation without PID namespace or cgroup v2
-    /// containment (e.g. macOS Seatbelt or Windows without Job Object containment).
-    /// Kills observed group members & descendants, then ALWAYS returns
-    /// [`ProcessExitProof::Indeterminate`] because detached `setsid` survivors cannot be ruled out.
+    /// macOS Seatbelt + supervisor pipe-drain + full process-table tree proof (ADR-002 §2.4):
+    /// returns [`ProcessExitProof::Stopped`] ONLY on macOS when ALL of the following hold:
+    /// (1) `proxy_streams_closed == true`, (2) `pipes_cleanly_drained == true`, (3) `!owner.is_empty()`,
+    /// (4) `!recorded.is_empty()` (root PID with verified start time), (5) zero surviving processes
+    /// in `owned(&table, owner, recorded)` and zero unrecorded processes matching `owner`, and
+    /// (6) all explicitly tracked `known_descendants` (e.g. ACP `terminal/create` children) exited
+    /// strictly before `stop_deadline`. Any missing precondition yields [`ProcessExitProof::Indeterminate`].
+    MacOsSeatbeltTreeVerified { pipes_cleanly_drained: bool },
+    /// Only process-group / recorded-PID observation without PID namespace, cgroup v2, or macOS
+    /// Seatbelt full-tree verification. Kills observed group members & descendants, then ALWAYS
+    /// returns [`ProcessExitProof::Indeterminate`].
     ProcessGroupOnly,
     /// Descendant coverage is NOT proven (e.g., partial/missing PID recording, undrained pipes,
     /// or platform without start-time verification). ALWAYS yields [`ProcessExitProof::Indeterminate`].
@@ -291,21 +298,30 @@ fn owned(table: &[Entry], owner: &str, recorded: &[Recorded]) -> std::result::Re
             // The system never reuses a PID while a group of that number exists, so a different
             // process here means that our whole group has ended.
             Some(_) => {}
-            None if group().any(|e| e.command.contains(owner)) => members.extend(group().map(|e| e.pid)),
+            None if !owner.is_empty() && group().any(|e| e.command.contains(owner)) => {
+                members.extend(group().map(|e| e.pid));
+            }
             None if group().next().is_some() => {
                 return Err(format!("process group {} is alive but carries no mark of this attempt", r.pid));
             }
             None => {}
         }
     }
-    members.extend(
-        table.iter().filter(|e| e.command.contains(OWNER_CONFIG) && e.command.contains(owner)).map(|e| e.pid),
-    );
-    let members = with_descendants(table, members);
-    match table.iter().find(|e| e.command.contains(owner) && !members.contains(&e.pid)) {
-        Some(e) => Err(format!("process {} mentions this attempt but was not recorded", e.pid)),
-        None => Ok(members),
+    if !owner.is_empty() {
+        members.extend(
+            table
+                .iter()
+                .filter(|e| e.command.contains(OWNER_CONFIG) && e.command.contains(owner))
+                .map(|e| e.pid),
+        );
     }
+    let members = with_descendants(table, members);
+    if !owner.is_empty()
+        && let Some(e) = table.iter().find(|e| e.command.contains(owner) && !members.contains(&e.pid))
+    {
+        return Err(format!("process {} mentions this attempt but was not recorded", e.pid));
+    }
+    Ok(members)
 }
 
 /// Terminates all processes owned by `owner` / `recorded` within the preserved `stop_deadline`
@@ -491,6 +507,33 @@ pub fn prove_descendant_tree_exit(
             // Still fall through to verify the process table contains zero unrecorded processes
             // referencing `owner` (and honor process-table availability checks).
         }
+        DescendantCoverage::MacOsSeatbeltTreeVerified { pipes_cleanly_drained } => {
+            if !cfg!(target_os = "macos") {
+                for r in recorded.iter().chain(known_descendants.iter()) {
+                    kill_tree(r.pid);
+                }
+                return ProcessExitProof::Indeterminate {
+                    reason: "MacOsSeatbeltTreeVerified coverage is only valid on macOS".into(),
+                };
+            }
+            if !pipes_cleanly_drained {
+                for r in recorded.iter().chain(known_descendants.iter()) {
+                    kill_tree(r.pid);
+                }
+                return ProcessExitProof::Indeterminate {
+                    reason: "pipes did not drain cleanly; descendant exit is unproven".into(),
+                };
+            }
+            if owner.trim().is_empty() || recorded.is_empty() {
+                for r in recorded.iter().chain(known_descendants.iter()) {
+                    kill_tree(r.pid);
+                }
+                return ProcessExitProof::Indeterminate {
+                    reason: "missing attempt owner tag or recorded root PID; descendant exit is unproven"
+                        .into(),
+                };
+            }
+        }
         DescendantCoverage::ProcessGroupOnly => {
             // Best-effort termination of observed process group & descendants, then fall through
             // to poll until exit or stop_deadline; NEVER returns `Stopped` because detached
@@ -539,11 +582,16 @@ pub fn prove_descendant_tree_exit(
                 DescendantCoverage::PidNamespaceOrCgroupV2 | DescendantCoverage::NeverSpawned => {
                     ProcessExitProof::Stopped
                 }
-                DescendantCoverage::ProcessGroupOnly | DescendantCoverage::Unproven => {
-                    ProcessExitProof::Indeterminate {
-                        reason: "full descendant tree coverage is unproven without PID namespace / cgroup v2 containment".into(),
-                    }
+                DescendantCoverage::MacOsSeatbeltTreeVerified { pipes_cleanly_drained: true }
+                    if cfg!(target_os = "macos") && !owner.trim().is_empty() && !recorded.is_empty() =>
+                {
+                    ProcessExitProof::Stopped
                 }
+                DescendantCoverage::MacOsSeatbeltTreeVerified { .. }
+                | DescendantCoverage::ProcessGroupOnly
+                | DescendantCoverage::Unproven => ProcessExitProof::Indeterminate {
+                    reason: "full descendant tree coverage is unproven without PID namespace / cgroup v2 containment".into(),
+                },
             };
         }
 
@@ -595,7 +643,9 @@ pub fn prove_descendant_tree_exit(
                 reason: "NeverSpawned coverage contradicted by recorded PIDs on Windows".into(),
             };
         }
-        DescendantCoverage::Unproven | DescendantCoverage::ProcessGroupOnly => {
+        DescendantCoverage::Unproven
+        | DescendantCoverage::ProcessGroupOnly
+        | DescendantCoverage::MacOsSeatbeltTreeVerified { .. } => {
             for r in recorded.iter().chain(known_descendants.iter()) {
                 kill_tree(r.pid);
             }
@@ -771,6 +821,36 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         );
         assert!(matches!(pg_only, ProcessExitProof::Indeterminate { .. }), "{pg_only:?}");
+
+        // 1c. MacOsSeatbeltTreeVerified rejects empty owner, empty recorded PIDs, or undrained pipes!
+        for bad in [
+            prove_descendant_tree_exit(
+                "",
+                &[Recorded { pid: 999_999, start: "x".into() }],
+                &[],
+                DescendantCoverage::MacOsSeatbeltTreeVerified { pipes_cleanly_drained: true },
+                true,
+                Instant::now() + Duration::from_secs(2),
+            ),
+            prove_descendant_tree_exit(
+                tag,
+                &[],
+                &[],
+                DescendantCoverage::MacOsSeatbeltTreeVerified { pipes_cleanly_drained: true },
+                true,
+                Instant::now() + Duration::from_secs(2),
+            ),
+            prove_descendant_tree_exit(
+                tag,
+                &[Recorded { pid: 999_999, start: "x".into() }],
+                &[],
+                DescendantCoverage::MacOsSeatbeltTreeVerified { pipes_cleanly_drained: false },
+                true,
+                Instant::now() + Duration::from_secs(2),
+            ),
+        ] {
+            assert!(matches!(bad, ProcessExitProof::Indeterminate { .. }), "{bad:?}");
+        }
 
         // 2. Undrained supervised termination (e.g. setsid survivor holding pipe) ALWAYS yields Indeterminate.
         let undrained =

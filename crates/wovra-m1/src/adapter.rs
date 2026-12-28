@@ -151,8 +151,9 @@ impl PersistedSessionRegistry {
 /// by untrusted task specs). Used by [`SessionResumeGate::check_resume_authoritative`] to construct
 /// the current 12-field [`ResumeBoundaryKey`] and verify live authorization before `session/resume`.
 ///
-/// Both `provider_account_id` and `model` are `Option<String>` so callers NEVER fabricate
-/// placeholders like `"local"` or `"acp-default"` — missing values force `session/new`.
+/// `provider_account_id`, `model`, `policy_generation`, and `accesses_buddy_private` are `Option`
+/// so callers NEVER fabricate placeholders like `"local"`, `"acp-default"`, `1`, or `false` —
+/// missing authoritative evidence forces `session/new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthoritativeResumeLaunchState {
     pub account_id: String,
@@ -163,21 +164,23 @@ pub struct AuthoritativeResumeLaunchState {
     pub provider_account_id: Option<String>,
     pub egress_profile: EgressProfile,
     pub model: Option<String>,
-    pub policy_generation: u64,
+    pub policy_generation: Option<u64>,
     pub memory_auth_version: u64,
     pub baseline_digest: String,
     pub live_model_authorized: bool,
     pub live_memory_authorized: bool,
-    pub accesses_buddy_private: bool,
+    pub accesses_buddy_private: Option<bool>,
 }
 
 impl AuthoritativeResumeLaunchState {
     /// Derives the authoritative 12-field [`ResumeBoundaryKey`] for `session_id` from resolved
-    /// launch parameters, returning `None` if `provider_account_id` or `model` is missing/blank.
+    /// launch parameters, returning `None` if `provider_account_id`, `model`, or
+    /// `policy_generation` is missing/blank.
     pub fn derive_current_key(&self, session_id: &str) -> Option<ResumeBoundaryKey> {
         let provider_account_id =
             self.provider_account_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?.to_owned();
         let model = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty())?.to_owned();
+        let policy_generation = self.policy_generation?;
         Some(ResumeBoundaryKey {
             account_id: self.account_id.clone(),
             workspace_id: self.workspace_id.clone(),
@@ -188,7 +191,7 @@ impl AuthoritativeResumeLaunchState {
             provider_account_id,
             egress_profile: self.egress_profile,
             model,
-            policy_generation: self.policy_generation,
+            policy_generation,
             memory_auth_version: self.memory_auth_version,
             baseline_digest: self.baseline_digest.clone(),
         })
@@ -251,12 +254,15 @@ impl SessionResumeGate {
         ResumeDecision::AllowResume { session_id: current.session_id.clone() }
     }
 
-    /// Authoritative launch-bound resume gate (ADR-002 §2.1 #2):
+    /// Authoritative launch-bound resume gate (ADR-002 §2.1 #2, P0 #1):
     /// - Loads the trusted prior session record from `registry` (refuses unknown sessions).
-    /// - Verifies LIVE on disk that `prior.ephemeral_home_path` still exists as a directory
-    ///   (if the scheduler cleaned up the ephemeral `$HOME`, `ephemeral_home_destroyed = true`).
-    /// - Constructs `current_key` authoritatively from `launch` (NEVER trusting caller-supplied
-    ///   keys or booleans) and verifies `actual_egress_profile` / `actual_model` match `launch`.
+    /// - Verifies LIVE on disk that `prior.ephemeral_home_path` still exists as a directory AND
+    ///   that the canonicalized `actual_launch_home` mounted for this attempt equals the
+    ///   canonicalized `prior.ephemeral_home_path` (a fresh per-attempt `$HOME` ALWAYS forces
+    ///   `session/new`).
+    /// - Constructs `current_key` authoritatively from `launch` (requiring non-fabricated
+    ///   `provider_account_id`, `model`, `policy_generation`, and `accesses_buddy_private`) and
+    ///   verifies `actual_egress_profile` / `actual_model` match `launch`.
     pub fn check_resume_authoritative(
         requested_session_id: &str,
         registry: Option<&PersistedSessionRegistry>,
@@ -264,6 +270,7 @@ impl SessionResumeGate {
         actual_egress_profile: EgressProfile,
         actual_requested_model: Option<&str>,
         actual_accesses_buddy_private: bool,
+        actual_launch_home: &Path,
     ) -> ResumeDecision {
         if requested_session_id.trim().is_empty() {
             return ResumeDecision::FreshSessionRequired("empty resume_session id".into());
@@ -296,7 +303,13 @@ impl SessionResumeGate {
         }
         let Some(current_key) = launch.derive_current_key(requested_session_id) else {
             return ResumeDecision::FreshSessionRequired(
-                "unguarded session/resume refused: missing authoritative resolved model or provider_account_id"
+                "unguarded session/resume refused: missing authoritative resolved model, provider_account_id, or policy_generation"
+                    .into(),
+            );
+        };
+        let Some(launch_private_memory) = launch.accesses_buddy_private else {
+            return ResumeDecision::FreshSessionRequired(
+                "unguarded session/resume refused: missing authoritative BuddyPrivate memory access attestation"
                     .into(),
             );
         };
@@ -308,13 +321,27 @@ impl SessionResumeGate {
                 req_model, current_key.model
             ));
         }
-        // Live filesystem check: if the prior attempt's ephemeral $HOME was deleted, resume is forbidden.
+        // Live filesystem check: prior preserved $HOME must exist on disk AND match the exact
+        // canonicalized $HOME mounted for this launch (never reuse across a fresh per-attempt $HOME).
         let ephemeral_home_destroyed =
             prior.ephemeral_home_path.as_os_str().is_empty() || !prior.ephemeral_home_path.is_dir();
+        if !ephemeral_home_destroyed {
+            let prior_canon = std::fs::canonicalize(&prior.ephemeral_home_path).ok();
+            let actual_canon = std::fs::canonicalize(actual_launch_home).ok();
+            match (prior_canon, actual_canon) {
+                (Some(p), Some(a)) if p == a => {}
+                _ => {
+                    return ResumeDecision::FreshSessionRequired(format!(
+                        "actual launch $HOME {:?} does not match prior preserved $HOME {:?}; forcing session/new",
+                        actual_launch_home, prior.ephemeral_home_path
+                    ));
+                }
+            }
+        }
         let auth = ResumeAuthRecheck {
             model_authorized: launch.live_model_authorized,
             memory_authorized: launch.live_memory_authorized,
-            carries_private_memory: launch.accesses_buddy_private || actual_accesses_buddy_private,
+            carries_private_memory: launch_private_memory || actual_accesses_buddy_private,
         };
         Self::check_resume_with_auth(&prior.boundary_key, &current_key, ephemeral_home_destroyed, &auth)
     }
@@ -1594,6 +1621,7 @@ impl AgentAdapter for CodexAdapter {
             request.attempt.as_ref(),
             request.egress.as_ref(),
             request.cutoff_guard.as_ref(),
+            request.stop_deadline,
             request.accesses_buddy_private,
             ctx,
         )?;
@@ -2129,6 +2157,7 @@ mod tests {
         // Authoritative launch-bound resume check (P0 #1): requires PersistedSessionRegistry,
         // live on-disk ephemeral $HOME directory, and AuthoritativeResumeLaunchState!
         let home_dir = tempfile::tempdir().unwrap();
+        let other_home_dir = tempfile::tempdir().unwrap();
         let registry = PersistedSessionRegistry::new();
         registry.insert(
             "sess-1",
@@ -2146,36 +2175,43 @@ mod tests {
             provider_account_id: Some(base.provider_account_id.clone()),
             egress_profile: EgressProfile::BrokeredStrict,
             model: Some(base.model.clone()),
-            policy_generation: base.policy_generation,
+            policy_generation: Some(base.policy_generation),
             memory_auth_version: base.memory_auth_version,
             baseline_digest: base.baseline_digest.clone(),
             live_model_authorized: true,
             live_memory_authorized: true,
-            accesses_buddy_private: false,
+            accesses_buddy_private: Some(false),
         };
-        // Missing authoritative model or provider_account_id MUST force fresh session!
-        let missing_model = AuthoritativeResumeLaunchState { model: None, ..auth_launch.clone() };
+        // Missing authoritative model, provider_account_id, policy_generation, or private-memory attestation MUST force fresh session!
+        for bad_launch in [
+            AuthoritativeResumeLaunchState { model: None, ..auth_launch.clone() },
+            AuthoritativeResumeLaunchState { provider_account_id: None, ..auth_launch.clone() },
+            AuthoritativeResumeLaunchState { policy_generation: None, ..auth_launch.clone() },
+            AuthoritativeResumeLaunchState { accesses_buddy_private: None, ..auth_launch.clone() },
+        ] {
+            assert!(matches!(
+                SessionResumeGate::check_resume_authoritative(
+                    "sess-1",
+                    Some(&registry),
+                    Some(&bad_launch),
+                    EgressProfile::BrokeredStrict,
+                    Some("gpt-5.4"),
+                    false,
+                    home_dir.path(),
+                ),
+                ResumeDecision::FreshSessionRequired(_)
+            ));
+        }
+        // Fresh per-attempt $HOME differing from preserved $HOME MUST force fresh session!
         assert!(matches!(
             SessionResumeGate::check_resume_authoritative(
                 "sess-1",
                 Some(&registry),
-                Some(&missing_model),
-                EgressProfile::BrokeredStrict,
-                None,
-                false,
-            ),
-            ResumeDecision::FreshSessionRequired(_)
-        ));
-        let missing_provider =
-            AuthoritativeResumeLaunchState { provider_account_id: None, ..auth_launch.clone() };
-        assert!(matches!(
-            SessionResumeGate::check_resume_authoritative(
-                "sess-1",
-                Some(&registry),
-                Some(&missing_provider),
+                Some(&auth_launch),
                 EgressProfile::BrokeredStrict,
                 Some("gpt-5.4"),
                 false,
+                other_home_dir.path(),
             ),
             ResumeDecision::FreshSessionRequired(_)
         ));
@@ -2187,6 +2223,7 @@ mod tests {
                 EgressProfile::BrokeredStrict,
                 Some("gpt-5.4"),
                 false,
+                home_dir.path(),
             ),
             ResumeDecision::AllowResume { session_id: "sess-1".into() }
         );
@@ -2199,6 +2236,7 @@ mod tests {
                 EgressProfile::BrokeredStrict,
                 Some("gpt-5.4"),
                 false,
+                home_dir.path(),
             ),
             ResumeDecision::FreshSessionRequired(_)
         ));
@@ -2210,6 +2248,7 @@ mod tests {
                 EgressProfile::BrokeredStrict,
                 Some("gpt-5.4"),
                 false,
+                home_dir.path(),
             ),
             ResumeDecision::FreshSessionRequired(_)
         ));
@@ -2222,6 +2261,7 @@ mod tests {
                 EgressProfile::ScopedEgressSubscription,
                 Some("gpt-5.4"),
                 false,
+                home_dir.path(),
             ),
             ResumeDecision::FreshSessionRequired(_)
         ));
@@ -2237,6 +2277,7 @@ mod tests {
                 EgressProfile::BrokeredStrict,
                 Some("gpt-5.4"),
                 false,
+                &missing_path,
             ),
             ResumeDecision::FreshSessionRequired(_)
         ));

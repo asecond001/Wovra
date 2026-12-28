@@ -375,6 +375,13 @@ impl AgentAdapter for ClaudeAdapter {
         if request.resume_session.is_some() {
             return Err(M1Error::capability_unsupported("resume"));
         }
+        let started = Instant::now();
+        // P0 #4: Enforce request.stop_deadline across start gate, execution, AND cleanup!
+        let stop_deadline =
+            request.stop_deadline.map_or(started + ctx.timeout, |dl| dl.min(started + ctx.timeout));
+        if Instant::now() >= stop_deadline {
+            return fail(ErrorCode::ProcessTimeout, "stop_deadline already expired before claude launch");
+        }
         let binary = self.usable_binary()?;
         // ADR-002 §2.3 (P0 #2): Mandatory authorized EgressLaunchConfig; NEVER fall back to raw API key env!
         let Some(effective_egress) = request.egress.as_ref().or(self.egress.as_ref()) else {
@@ -407,6 +414,8 @@ impl AgentAdapter for ClaudeAdapter {
             private: ctx.private,
             program: binary,
             runtime: &[],
+            allowed_files: &[],
+            home_override: None,
             network: network_mode,
         }
         .command(self.args(request.model.as_deref()))?;
@@ -434,16 +443,19 @@ impl AgentAdapter for ClaudeAdapter {
 
         let cutoff =
             request.cutoff_guard.clone().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
-        let started = Instant::now();
-        let stop_deadline =
-            request.stop_deadline.map_or(started + ctx.timeout, |dl| dl.min(started + ctx.timeout));
         let mut reader = Reader::new(secrets, started);
         let on_event = &mut *ctx.on_event;
         let mut on_stdout = |bytes: &[u8]| reader.push(bytes, on_event);
         let (record, ran) = (&mut *ctx.on_spawn, ctx.started);
         let mut on_spawn = |pid| record(pid);
-        // P0 #4: Revalidate egress grant IMMEDIATELY BEFORE releasing the process start gate!
+        // P0 #4: Revalidate egress grant AND stop_deadline IMMEDIATELY BEFORE releasing the start gate!
         let mut pre_release = || {
+            if Instant::now() >= stop_deadline {
+                return fail(
+                    ErrorCode::ProcessTimeout,
+                    "stop_deadline reached before claude start gate release",
+                );
+            }
             effective_egress.validate_for_launch_bound(
                 request.attempt.as_ref(),
                 request.model.as_deref(),
@@ -476,7 +488,9 @@ impl AgentAdapter for ClaudeAdapter {
             on_poll: Some(&mut on_poll),
             ..Hooks::default()
         };
-        let out = supervisor::run(cmd, Limits::new(ctx.timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
+        // Compute effective timeout AFTER `self.args(...)` (which may run `probe()`).
+        let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
+        let out = supervisor::run(cmd, Limits::new(effective_timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
         let cutoff_result = cutoff.trigger();
         reader.finish(&mut *ctx.on_event);
         ctx.log.push_str(&reader.log.text);
@@ -485,18 +499,31 @@ impl AgentAdapter for ClaudeAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        // P0 #5: Honest ADR-002 §2.4 exit proof — NEVER fabricates Stopped without PID namespace / cgroup v2!
+        // P0 #3: Honest ADR-002 §2.4 exit proof — missing PID after spawn is ALWAYS Unproven!
+        let owner = fs::canonicalize(ctx.work)
+            .unwrap_or_else(|_| ctx.work.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
         let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
         let exit_proof = match effective_cutoff {
             Ok(()) => {
                 let recorded = out.root_pid.as_slice();
-                let coverage = if recorded.is_empty() {
+                let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
+                } else if recorded.is_empty() {
+                    DescendantCoverage::Unproven
+                } else if cfg!(target_os = "macos") {
+                    DescendantCoverage::MacOsSeatbeltTreeVerified {
+                        pipes_cleanly_drained: !matches!(
+                            out.termination,
+                            Termination::Undrained | Termination::ReadError
+                        ),
+                    }
                 } else {
                     DescendantCoverage::ProcessGroupOnly
                 };
                 let tree_proof =
-                    process::prove_descendant_tree_exit("", recorded, &[], coverage, true, stop_deadline);
+                    process::prove_descendant_tree_exit(&owner, recorded, &[], coverage, true, stop_deadline);
                 ProcessExitProof::from_supervised_termination(out.termination, tree_proof)
             }
             Err(reason) => {
@@ -511,8 +538,8 @@ impl AgentAdapter for ClaudeAdapter {
             }
         };
         request.control.set_exit_proof(exit_proof.clone());
-        if matches!(out.termination, Termination::Undrained | Termination::ReadError) {
-            return fail(ErrorCode::ProcessUnconfirmed, format!("{exit_proof:?}"));
+        if let ProcessExitProof::Indeterminate { reason } = &exit_proof {
+            return fail(ErrorCode::ProcessUnconfirmed, reason.clone());
         }
         let out = out.completed("claude")?;
         let silent = out.stdout.is_empty();

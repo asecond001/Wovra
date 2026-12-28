@@ -127,10 +127,10 @@ pub struct M1Engine {
     pub(crate) limits: RunLimits,
     /// Host-owned registry of trusted prior session records for authoritative `session/resume` checks.
     pub(crate) session_registry: PersistedSessionRegistry,
-    /// Latest normalized & accumulated ACP usage summary per `(graph_id, node_id)`.
-    pub(crate) last_usage: Mutex<HashMap<(String, String), NormalizedUsageSummary>>,
-    /// Latest honest ADR-002 §2.4 stop-line exit proof per `(graph_id, node_id)`.
-    pub(crate) last_exit_proof: Mutex<HashMap<(String, String), crate::process::ProcessExitProof>>,
+    /// Normalized & accumulated ACP usage summary keyed by `attempt_id` (P1 #6).
+    pub(crate) attempt_usage: Mutex<HashMap<String, NormalizedUsageSummary>>,
+    /// Honest ADR-002 §2.4 stop-line exit proof keyed by `attempt_id` (P0 #3).
+    pub(crate) attempt_exit_proof: Mutex<HashMap<String, crate::process::ProcessExitProof>>,
     /// Graphs being accepted or coordinated.
     pub(crate) coordinators: Mutex<HashMap<String, Coordinator>>,
     pub(crate) controls: Mutex<HashMap<String, Arc<AttemptControl>>>,
@@ -229,8 +229,8 @@ impl M1Engine {
             adapters: AdapterSet::new(config.codex.clone(), settings),
             limits: config.limits,
             session_registry,
-            last_usage: Mutex::default(),
-            last_exit_proof: Mutex::default(),
+            attempt_usage: Mutex::default(),
+            attempt_exit_proof: Mutex::default(),
             config,
             workspace,
             binding: Mutex::new(binding),
@@ -301,28 +301,35 @@ impl M1Engine {
         Ok(())
     }
 
+    /// Returns the normalized & accumulated ACP usage summary recorded for a specific
+    /// `attempt_id` (P1 #6).
+    pub fn attempt_usage(&self, attempt_id: &str) -> Option<NormalizedUsageSummary> {
+        self.attempt_usage.lock().unwrap_or_else(PoisonError::into_inner).get(attempt_id).cloned()
+    }
+
+    /// Returns the honest ADR-002 §2.4 stop-line exit proof recorded for a specific `attempt_id`.
+    pub fn attempt_exit_proof(&self, attempt_id: &str) -> Option<crate::process::ProcessExitProof> {
+        self.attempt_exit_proof.lock().unwrap_or_else(PoisonError::into_inner).get(attempt_id).cloned()
+    }
+
     /// Returns the most recent normalized & accumulated ACP usage summary recorded for
-    /// `(graph_id, node_id)`, carrying [`crate::adapter::BudgetCertainty`] to callers.
+    /// `(graph_id, node_id)` by resolving the node's current `attempt_id`.
     pub fn last_node_usage(&self, graph_id: &str, node_id: &str) -> Option<NormalizedUsageSummary> {
-        self.last_usage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(graph_id.to_owned(), node_id.to_owned()))
-            .cloned()
+        let g = self.get_graph(graph_id).ok()?;
+        let aid = g.node(node_id).ok()?.attempt_id.as_deref()?;
+        self.attempt_usage(aid)
     }
 
     /// Returns the most recent honest ADR-002 §2.4 stop-line exit proof recorded for
-    /// `(graph_id, node_id)`.
+    /// `(graph_id, node_id)` by resolving the node's current `attempt_id`.
     pub fn last_node_exit_proof(
         &self,
         graph_id: &str,
         node_id: &str,
     ) -> Option<crate::process::ProcessExitProof> {
-        self.last_exit_proof
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(graph_id.to_owned(), node_id.to_owned()))
-            .cloned()
+        let g = self.get_graph(graph_id).ok()?;
+        let aid = g.node(node_id).ok()?.attempt_id.as_deref()?;
+        self.attempt_exit_proof(aid)
     }
 
     pub(crate) fn reclaim(&self, workdir: &str) -> Result<()> {

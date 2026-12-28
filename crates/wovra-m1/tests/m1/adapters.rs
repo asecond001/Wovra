@@ -239,7 +239,8 @@ done()";
     let (n, log) = (&g.nodes[0], e.node_log("g", "w").unwrap());
     assert_eq!(n.status, NodeStatus::Completed, "{} {log}", n.summary);
     assert_eq!((n.summary.as_str(), &n.changed_files[..]), ("all done", &["a.txt".to_owned()][..]));
-    assert_eq!((spent(&g), log.contains("CHECK-RAN")), ((10, 0, 0), true));
+    // P1 #6: Standard ACP turn without a verified usage report settles reserved budget as Unknown!
+    assert_eq!((spent(&g), log.contains("CHECK-RAN")), ((0, 0, 10), true));
     assert_eq!(received(&log), ["initialize", "session/new", "session/prompt", "session/steer"]);
     assert!(log.contains("PROMPT-TEXT-42") && log.contains("input ended"), "{log}");
 
@@ -267,9 +268,14 @@ done()";
 #[test]
 fn a_session_is_resumed_or_refused_but_never_replaced() {
     let f = fixture(&[("a.txt", "a\n")]);
-    let mut acp_cfg = agent(&f, ALL, "say('continued ' + SESSION)\ndone()");
+    let persistent_home = f.dir.join("persisted-home-1");
+    fs::create_dir_all(&persistent_home).unwrap();
+    let canon_persistent_home = fs::canonicalize(&persistent_home).unwrap();
+    let mut acp_cfg = agent(&f, ALL, "say('continued ' + SESSION + ' home=' + os.environ['HOME'])\ndone()");
     acp_cfg.resolved_model = Some("gpt-5.4".into());
     acp_cfg.provider_account_id = Some("prov-openai-1".into());
+    acp_cfg.policy_generation = Some(1);
+    acp_cfg.accesses_buddy_private = Some(false);
     let e = with_acp(&f, acp_cfg.clone());
     // Refuses persisting a session whose `$HOME` does not exist on disk!
     assert_eq!(
@@ -295,16 +301,15 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
         )),
         ErrorCode::PolicyDenied
     );
-    let persistent_home = f.dir.join("persisted-home-1");
-    fs::create_dir_all(&persistent_home).unwrap();
     register_live_session(&f, &e, "sess-old", &persistent_home);
     // Durable persistence check: close and reopen M1Engine -> session record reloads from SQLite!
     close(e);
     let e = with_acp(&f, acp_cfg.clone());
     let (g, log, _) = run(&f, &e, acp_spec(Some("sess-old")), None);
+    let expected_resumed = format!("continued sess-old home={}", canon_persistent_home.display());
     assert_eq!(
         (g.nodes[0].status, g.nodes[0].summary.as_str()),
-        (NodeStatus::Completed, "continued sess-old")
+        (NodeStatus::Completed, expected_resumed.as_str())
     );
     assert_eq!(received(&log), ["initialize", "session/resume", "session/prompt"]);
 
@@ -315,29 +320,44 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
     e.create_graph(plan(&f, "g-after-cleanup", vec![n2])).unwrap();
     let g2 = e.run_graph("g-after-cleanup").unwrap();
     let log2 = e.node_log("g-after-cleanup", "w").unwrap();
-    assert_eq!(
-        (g2.nodes[0].status, g2.nodes[0].summary.as_str()),
-        (NodeStatus::Completed, "continued sess-1")
-    );
+    assert_eq!(g2.nodes[0].status, NodeStatus::Completed);
+    assert!(g2.nodes[0].summary.starts_with("continued sess-1 "), "{}", g2.nodes[0].summary);
     assert_eq!(received(&log2), ["initialize", "session/new", "session/prompt"]);
     close(e);
 
-    // Without real resolved_model / provider_account_id (NO placeholders!), resume MUST force session/new!
-    let e_no_meta = with_acp(&f, agent(&f, ALL, "say('continued ' + SESSION)\ndone()"));
-    let home_dir2 = f.dir.join("persisted-home-no-meta");
-    fs::create_dir_all(&home_dir2).unwrap();
-    register_live_session(&f, &e_no_meta, "sess-old", &home_dir2);
-    let mut n3 = node("w", &[], &[("a.txt", "")]);
-    n3.engine = acp_spec(Some("sess-old"));
-    e_no_meta.create_graph(plan(&f, "g-no-meta", vec![n3])).unwrap();
-    let g3 = e_no_meta.run_graph("g-no-meta").unwrap();
-    let log3 = e_no_meta.node_log("g-no-meta", "w").unwrap();
-    assert_eq!(
-        (g3.nodes[0].status, g3.nodes[0].summary.as_str()),
-        (NodeStatus::Completed, "continued sess-1")
-    );
-    assert_eq!(received(&log3), ["initialize", "session/new", "session/prompt"]);
-    close(e_no_meta);
+    // Without authoritative resolved_model / provider_account_id / policy_generation /
+    // accesses_buddy_private (NO placeholders!), resume MUST force session/new!
+    for (idx, bad_cfg) in [
+        agent(&f, ALL, "say('continued ' + SESSION)\ndone()"),
+        {
+            let mut c = acp_cfg.clone();
+            c.policy_generation = None;
+            c
+        },
+        {
+            let mut c = acp_cfg.clone();
+            c.accesses_buddy_private = None;
+            c
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let e_no_meta = with_acp(&f, bad_cfg);
+        let home_dir2 = f.dir.join(format!("persisted-home-no-meta-{idx}"));
+        fs::create_dir_all(&home_dir2).unwrap();
+        register_live_session(&f, &e_no_meta, "sess-old", &home_dir2);
+        let mut n3 = node("w", &[], &[("a.txt", "")]);
+        n3.engine = acp_spec(Some("sess-old"));
+        let gid = format!("g-no-meta-{idx}");
+        e_no_meta.create_graph(plan(&f, &gid, vec![n3])).unwrap();
+        let g3 = e_no_meta.run_graph(&gid).unwrap();
+        let log3 = e_no_meta.node_log(&gid, "w").unwrap();
+        assert_eq!(g3.nodes[0].status, NodeStatus::Completed);
+        assert!(g3.nodes[0].summary.starts_with("continued sess-1"), "{}", g3.nodes[0].summary);
+        assert_eq!(received(&log3), ["initialize", "session/new", "session/prompt"]);
+        close(e_no_meta);
+    }
 
     // Both the explicit and the standard way of not offering it.
     for init in [
@@ -348,6 +368,8 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
         let mut cfg = agent_with(&f, &init, "write('a.txt', 'x')\ndone()");
         cfg.resolved_model = Some("gpt-5.4".into());
         cfg.provider_account_id = Some("prov-openai-1".into());
+        cfg.policy_generation = Some(1);
+        cfg.accesses_buddy_private = Some(false);
         let e = with_acp(&f, cfg);
         let home_dir = f.dir.join("persisted-home-noref");
         fs::create_dir_all(&home_dir).unwrap();
@@ -366,6 +388,8 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
     let mut acp = agent(&f, ALL, "done()");
     acp.resolved_model = Some("gpt-5.4".into());
     acp.provider_account_id = Some("prov-openai-1".into());
+    acp.policy_generation = Some(1);
+    acp.accesses_buddy_private = Some(false);
     let text = fs::read_to_string(acp.binary.as_ref().unwrap()).unwrap();
     let other = f.dir.join("other.py");
     script(&other, &text.replace("reply(m, {})", "reply(m, {'sessionId': 'sess-new'})"));
@@ -497,7 +521,7 @@ fn an_agent_that_hangs_is_stopped_in_time() {
     assert!(g.nodes[0].summary.starts_with("ERR_PROCESS_TIMEOUT"), "{}", g.nodes[0].summary);
     assert!(begun.elapsed() < Duration::from_secs(20), "{:?}", begun.elapsed());
     assert_eq!(received(&log).last(), Some(&"session/cancel"), "it was asked first: {log}");
-    assert_eq!(spent(&g), (10, 0, 0));
+    assert_eq!(spent(&g), (0, 0, 10));
 }
 
 #[test]
@@ -538,7 +562,7 @@ fn only_a_valid_final_answer_counts_whatever_the_exit_code() {
         let n = &g.nodes[0];
         assert!(n.summary.starts_with(expected), "{body}: {}", n.summary);
         assert!(n.candidate_commit.is_none() && !log.contains("CHECK-RAN"), "{body}");
-        assert_eq!((g.status, spent(&g)), (GraphStatus::Failed, (10, 0, 0)), "{body}");
+        assert_eq!((g.status, spent(&g)), (GraphStatus::Failed, (0, 0, 10)), "{body}");
     }
 }
 
@@ -598,7 +622,7 @@ fn a_run_that_never_reached_the_prompt_costs_nothing() {
     expect(e.run_graph("g").unwrap(), "ERR_ACP_UNAVAILABLE");
     script(&bin, &text);
     let g = e.run_graph("g").unwrap();
-    assert_eq!((g.nodes[0].status, spent(&g)), (NodeStatus::Completed, (10, 0, 0)), "{}", g.nodes[0].summary);
+    assert_eq!((g.nodes[0].status, spent(&g)), (NodeStatus::Completed, (0, 0, 10)), "{}", g.nodes[0].summary);
 }
 
 /// Every form in which a login could slip through, among them being cut into pieces.
@@ -799,7 +823,7 @@ fn claude_gets_a_private_home_and_the_prompt_on_stdin_only() {
     assert_eq!(n.status, NodeStatus::Completed, "{} {log}", n.summary);
     assert_eq!(
         (n.summary.as_str(), &n.changed_files[..], spent(&g)),
-        ("finished", &["a.txt".to_owned()][..], (10, 0, 0))
+        ("finished", &["a.txt".to_owned()][..], (0, 0, 10))
     );
     assert_eq!(events, "system.init: \nassistant: looking Edit a.txt\nresult.success: finished\n");
 
@@ -856,8 +880,8 @@ fn claude_succeeds_only_with_a_final_result() {
         assert!(n.candidate_commit.is_none() && !log.contains("CHECK-RAN"), "{body}");
         assert_eq!(
             (g.status, spent(&g)),
-            (GraphStatus::Failed, (10, 0, 0)),
-            "the engine ran, so it is charged"
+            (GraphStatus::Failed, (0, 0, 10)),
+            "the engine ran without verified usage, so budget settles as unknown"
         );
     }
 }
@@ -1024,7 +1048,7 @@ fn claude_without_a_program_or_login_costs_nothing() {
     failed("ERR_CLAUDE_AUTH");
     fs::rename(&away, &login).unwrap();
     let g = e.run_graph("g").unwrap();
-    assert_eq!((g.nodes[0].status, spent(&g)), (NodeStatus::Completed, (10, 0, 0)), "{}", g.nodes[0].summary);
+    assert_eq!((g.nodes[0].status, spent(&g)), (NodeStatus::Completed, (0, 0, 10)), "{}", g.nodes[0].summary);
 }
 
 #[test]
@@ -1271,12 +1295,12 @@ fn cross_mode_resume_guard_forces_session_new_instead_of_resume() {
         provider_account_id: Some(prior.provider_account_id.clone()),
         egress_profile: EgressProfile::ScopedEgressSubscription,
         model: Some(prior.model.clone()),
-        policy_generation: prior.policy_generation,
+        policy_generation: Some(prior.policy_generation),
         memory_auth_version: prior.memory_auth_version,
         baseline_digest: prior.baseline_digest.clone(),
         live_model_authorized: true,
         live_memory_authorized: true,
-        accesses_buddy_private: false,
+        accesses_buddy_private: Some(false),
     };
     let request = AgentTurnRequest {
         prompt: "p".into(),
@@ -1334,10 +1358,14 @@ fn session_cancel_grace_never_overruns_stop_deadline_and_pin_blocks_tampered_ada
     let body = "say('started\\n')\nwhile True: time.sleep(10)";
     let acp_cfg = agent(&f, ALL, body);
     let bin = acp_cfg.binary.clone().unwrap();
-    let cli_bin = f.dir.join("pinned-cli");
-    let sdk_file = f.dir.join("pinned-sdk.js");
-    fs::write(&cli_bin, b"cli-binary-bytes-v1").unwrap();
+    let pin_dir = f.dir.join("pinned-artifacts");
+    fs::create_dir_all(&pin_dir).unwrap();
+    let cli_bin = pin_dir.join("pinned-cli");
+    let sdk_file = pin_dir.join("pinned-sdk.js");
+    let sibling_secret = pin_dir.join("unpinned-sibling.txt");
+    script(&cli_bin, "#!/bin/sh\necho CLI-EXEC-OK-777\n");
     fs::write(&sdk_file, b"sdk-bundle-bytes-v1").unwrap();
+    fs::write(&sibling_secret, b"UNPINNED-SIBLING-DENIED").unwrap();
 
     // P1 #8: require_verified_pins == true with artifact_pin == None MUST refuse launch before spawn!
     let mut unpinned_strict = acp_cfg.clone();
@@ -1392,8 +1420,9 @@ fn session_cancel_grace_never_overruns_stop_deadline_and_pin_blocks_tampered_ada
     assert_eq!(verified.cli_binary.0, fs::canonicalize(&cli_bin).unwrap());
     assert_eq!(verified.sdk_artifact.0, fs::canonicalize(&sdk_file).unwrap());
 
-    // P1 #8: Launching with a valid full-chain pin MUST bind verified canonical CLI/SDK paths &
-    // versions directly into the spawned adapter's environment!
+    // P1 #5: Launching with a valid full-chain pin MUST bind verified canonical CLI/SDK paths &
+    // allow ACTUAL execution of the pinned CLI + read of the pinned SDK, while Seatbelt DENIES
+    // reading an unpinned sibling file in the exact same parent directory!
     let check_pin_body = format!(
         "\
 assert os.environ['WOVRA_PINNED_ADAPTER_NAME'] == 'test-acp'
@@ -1402,10 +1431,20 @@ assert os.environ['WOVRA_PINNED_CLI_BIN'] == '{cli}'
 assert os.environ['WOVRA_PINNED_CLI_VERSION'] == '1.0.0'
 assert os.environ['WOVRA_PINNED_SDK_PATH'] == '{sdk}'
 assert os.environ['WOVRA_PINNED_SDK_VERSION'] == '0.4.0'
+cli_out = subprocess.check_output([os.environ['WOVRA_PINNED_CLI_BIN']], text=True).strip()
+assert cli_out == 'CLI-EXEC-OK-777', cli_out
+sdk_bytes = open(os.environ['WOVRA_PINNED_SDK_PATH']).read()
+assert sdk_bytes == 'sdk-bundle-bytes-v1', sdk_bytes
+try:
+    open('{sibling}').read()
+    raise RuntimeError('unpinned sibling file unexpectedly readable')
+except PermissionError:
+    pass
 say('pinned-bound-ok')
 done()",
         cli = fs::canonicalize(&cli_bin).unwrap().display(),
-        sdk = fs::canonicalize(&sdk_file).unwrap().display()
+        sdk = fs::canonicalize(&sdk_file).unwrap().display(),
+        sibling = fs::canonicalize(&sibling_secret).unwrap().display()
     );
     let mut bound_cfg = agent(&f, ALL, &check_pin_body);
     let bound_bin = bound_cfg.binary.clone().unwrap();
@@ -1608,6 +1647,20 @@ done()";
         wovra_m1::BudgetCertainty::MissingUnknown
     );
     close(e_missing);
+
+    // P1 #6: Standard ACP turn (NO `_meta.lody.usage` capability, NO usage report) MUST settle as
+    // `(consumed=0, reserved=0, unknown=10)` and track usage keyed by `attempt_id` across retries!
+    let e_std_no_usage = with_acp(&f, agent(&f, ALL, "done()"));
+    let mut n_std = node("w", &[], &[("a.txt", "")]);
+    n_std.engine = acp_spec(None);
+    e_std_no_usage.create_graph(plan(&f, "g-std-no-usage", vec![n_std])).unwrap();
+    let g_std = e_std_no_usage.run_graph("g-std-no-usage").unwrap();
+    assert_eq!(g_std.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(spent(&g_std), (0, 0, 10), "standard ACP without usage report MUST settle as Unknown");
+    let aid_std = g_std.nodes[0].attempt_id.as_deref().unwrap();
+    let u_std = e_std_no_usage.attempt_usage(aid_std).expect("usage must be keyed by attempt_id");
+    assert_eq!(u_std.certainty, wovra_m1::BudgetCertainty::MissingUnknown);
+    close(e_std_no_usage);
 
     // P1 #9: Error path (`max_tokens`) MUST STILL preserve per-attempt usage & settle by certainty!
     let body_err_missing = "done('max_tokens')";
@@ -1932,11 +1985,14 @@ send(id='t-bad', method='terminal/create', params={{
 bad_resp = read()
 assert bad_resp.get('id') == 't-bad' and 'error' in bad_resp and bad_resp['error']['code'] == -32600, bad_resp
 
-# Now run ordinary `terminal/create` -> `terminal/output` -> `terminal/release` for `/usr/bin/env`!
+# Now run ordinary `terminal/create` -> `terminal/wait_for_exit` -> `terminal/output` -> `terminal/release`!
 send(id='t-1', method='terminal/create', params={{'sessionId': SESSION, 'command': '/usr/bin/env', 'args': []}})
 t_created = read()
 assert t_created.get('id') == 't-1' and 'result' in t_created, t_created
 tid = t_created['result']['terminalId']
+send(id='t-w1', method='terminal/wait_for_exit', params={{'sessionId': SESSION, 'terminalId': tid}})
+t_wait = read()
+assert t_wait.get('id') == 't-w1' and t_wait.get('result', {{}}).get('exitCode') == 0, t_wait
 send(id='t-2', method='terminal/output', params={{'sessionId': SESSION, 'terminalId': tid}})
 t_out = read()
 assert t_out.get('id') == 't-2' and 'result' in t_out, t_out
@@ -1946,8 +2002,50 @@ _ = read()
 for forbidden in ['WOVRA_ATTEMPT_TOKEN', 'WOVRA_PROXY_URL', 'WOVRA_PROXY_SOCKET', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY']:
     assert forbidden not in child_env, f'{{forbidden}} leaked into ACP terminal child env: {{child_env}}'
 assert tok not in child_env and '{VAULT_SECRET}' not in child_env
+
+# P0 #2: Verify ACP `terminal/create` child is ALSO sandbox-confined (cannot dial outbound TCP,
+# cannot dial the attempt's own broker UDS, and cannot read host $HOME)!
+probe_code = '\\n'.join([
+    'import os, socket',
+    'ok = True',
+    'try:',
+    '    socket.create_connection((\"1.1.1.1\", 443), 1)',
+    '    ok = False',
+    'except OSError:',
+    '    pass',
+    'try:',
+    '    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
+    '    s.connect(\"{sock}\")',
+    '    ok = False',
+    'except OSError:',
+    '    pass',
+    'try:',
+    '    os.listdir(\"{host_home}\")',
+    '    ok = False',
+    'except PermissionError:',
+    '    pass',
+    'print(\"CONFINED_OK\" if ok else \"ESCAPED\")',
+])
+send(id='t-conf', method='terminal/create', params={{
+    'sessionId': SESSION,
+    'command': 'python3',
+    'args': ['-c', probe_code]
+}})
+t_conf_created = read()
+assert t_conf_created.get('id') == 't-conf' and 'result' in t_conf_created, t_conf_created
+tid_conf = t_conf_created['result']['terminalId']
+send(id='t-conf-w', method='terminal/wait_for_exit', params={{'sessionId': SESSION, 'terminalId': tid_conf}})
+t_conf_wait = read()
+assert t_conf_wait.get('result', {{}}).get('exitCode') == 0, t_conf_wait
+send(id='t-conf-o', method='terminal/output', params={{'sessionId': SESSION, 'terminalId': tid_conf}})
+t_conf_out = read()
+assert 'CONFINED_OK' in t_conf_out.get('result', {{}}).get('output', ''), t_conf_out
+send(id='t-conf-r', method='terminal/release', params={{'sessionId': SESSION, 'terminalId': tid_conf}})
+_ = read()
 say('broker-e2e-ok')
 done()"
+    , sock = fs::canonicalize(f.dir.join("broker.sock")).unwrap().display(),
+      host_home = std::env::var("HOME").unwrap()
     );
     let mut cfg = agent(&f, ALL, &body);
     cfg.egress = Some(EgressLaunchConfig::brokered_strict_with_handle(handle.clone(), token));
@@ -1967,14 +2065,10 @@ done()"
         },
         |_, _| {},
     );
-    let turn_res = res.unwrap();
+    let turn_res = res.unwrap_or_else(|e| panic!("{e}\nLOG:\n{log}"));
     assert_eq!(turn_res.summary, "broker-e2e-ok", "{log}");
-    // P0 #5: On macOS (no PID namespace / cgroup v2), exit_proof MUST honestly report Indeterminate!
-    assert!(
-        matches!(turn_res.exit_proof, wovra_m1::ProcessExitProof::Indeterminate { .. }),
-        "must never fabricate Stopped without PID namespace / cgroup v2: {:?}",
-        turn_res.exit_proof
-    );
+    // On macOS Seatbelt with proxy cutoff + clean pipe drain + verified tree exit -> Stopped!
+    assert_eq!(turn_res.exit_proof, wovra_m1::ProcessExitProof::Stopped);
     assert!(!log.contains(VAULT_SECRET), "vault secret must never appear in adapter logs");
 
     // Verify upstream received EXACTLY 1 request (retry with same X-Wovra-Request-Id was deduplicated!)
@@ -2218,4 +2312,246 @@ fn subscription_grant_revoked_before_start_gate_release_aborts_before_exec() {
     std::thread::sleep(Duration::from_millis(100));
     assert!(!marker.exists(), "child binary MUST NEVER execute past the start gate after lock/revocation");
     wovra_m1::codex::remove_private(&private).unwrap();
+}
+
+#[test]
+fn acp_confined_terminal_child_is_cancelled_promptly_when_turn_cancels() {
+    use std::collections::BTreeSet;
+    use wovra_proxy::{
+        AttemptRegistration, BudgetSubAllowance, CredentialVault, ProviderAuth, SecretString,
+        StrictBrokerConfig, StrictBrokerProxy, UpstreamTarget,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = fixture(&[("a.txt", "a\n")]);
+    let (handle, token) = rt.block_on(async {
+        let mut vault = CredentialVault::new();
+        vault.insert("anthropic", ProviderAuth::AnthropicApiKey(SecretString::new("sk-ant-cancel-term")));
+        let upstream = UpstreamTarget::HttpLocalTestOnly {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            host_header: "api.anthropic.com".into(),
+        };
+        let sock_path = f.dir.join("term-cancel-broker.sock");
+        let handle =
+            StrictBrokerProxy::start_uds(&sock_path, StrictBrokerConfig::new(vault, upstream)).unwrap();
+        let allowed_models: BTreeSet<String> = ["claude-sonnet-4-5".to_owned()].into_iter().collect();
+        let token = handle
+            .register_attempt(AttemptRegistration {
+                attempt_id: "att-term-cancel-1".into(),
+                workspace_id: "ws-tc".into(),
+                provider_id: "anthropic".into(),
+                fence: 1,
+                policy_generation: 1,
+                allowed_models,
+                sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
+            })
+            .unwrap();
+        (handle, token)
+    });
+
+    let body = "\
+send(id='t-sleep', method='terminal/create', params={
+    'sessionId': SESSION,
+    'command': '/bin/sh',
+    'args': ['-c', 'echo $$ > child.pid; exec /bin/sleep 30']
+})
+t_created = read()
+tid = t_created['result']['terminalId']
+for _ in range(50):
+    if os.path.exists('child.pid'):
+        break
+    time.sleep(0.02)
+say('term-started\\n')
+send(id='t-wait', method='terminal/wait_for_exit', params={'sessionId': SESSION, 'terminalId': tid})
+_ = read()
+done()";
+    let mut cfg = agent(&f, ALL, body);
+    cfg.egress = Some(EgressLaunchConfig::brokered_strict_with_handle(handle.clone(), token));
+    let adapter = AcpAdapter::new(cfg);
+    let control = TurnControl::default();
+    let req = AgentTurnRequest {
+        prompt: "p".into(),
+        control: control.clone(),
+        attempt: Some(AttemptIdentity {
+            task_id: "t-tc".into(),
+            attempt_id: "att-term-cancel-1".into(),
+            fence: 1,
+        }),
+        stop_deadline: Some(Instant::now() + Duration::from_secs(10)),
+        ..Default::default()
+    };
+    let begun = Instant::now();
+    let (res, _, _) = turn(&adapter, &f, &req, |_, text| {
+        if text == "term-started" {
+            let _ = control.cancel();
+        }
+    });
+    assert_eq!(code(res), ErrorCode::ProcessCancelled);
+    assert!(
+        begun.elapsed() < Duration::from_secs(3),
+        "terminal/create child blocked turn cancel: {:?}",
+        begun.elapsed()
+    );
+    let child_pid = fs::read_to_string(f.dir.join("turn/work/child.pid")).unwrap();
+    assert!(!alive(child_pid.trim()), "sleeping terminal child PID {child_pid} must be killed on cancel");
+    handle.shutdown();
+}
+
+#[test]
+fn indeterminate_exit_proof_blocks_completed_preserves_process_and_blocks_retry() {
+    use std::collections::BTreeSet;
+    use wovra_proxy::{
+        AttemptRegistration, BudgetSubAllowance, CredentialVault, ProviderAuth, SecretString,
+        StrictBrokerConfig, StrictBrokerProxy, UpstreamTarget,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = fixture(&[("a.txt", "a\n")]);
+    let handle = rt.block_on(async {
+        let mut vault = CredentialVault::new();
+        vault.insert("anthropic", ProviderAuth::AnthropicApiKey(SecretString::new("sk-ant-indet-1")));
+        let upstream = UpstreamTarget::HttpLocalTestOnly {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            host_header: "api.anthropic.com".into(),
+        };
+        let sock_path = f.dir.join("indet-broker.sock");
+        StrictBrokerProxy::start_uds(&sock_path, StrictBrokerConfig::new(vault, upstream)).unwrap()
+    });
+    let handle_prov = handle.clone();
+    let provider: wovra_m1::EgressProvider = Arc::new(move |attempt, _| {
+        let allowed_models: BTreeSet<String> = ["claude-sonnet-4-5".to_owned()].into_iter().collect();
+        let token = handle_prov
+            .register_attempt(AttemptRegistration {
+                attempt_id: attempt.attempt_id.clone(),
+                workspace_id: "ws-indet".into(),
+                provider_id: "anthropic".into(),
+                fence: attempt.fence,
+                policy_generation: 1,
+                allowed_models: allowed_models.clone(),
+                sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
+            })
+            .unwrap();
+        Ok(EgressLaunchConfig::BrokeredStrict {
+            proxy_endpoint: handle_prov.endpoint().clone(),
+            ephemeral_channel_token: token,
+            allowed_models,
+            // Force proxy cutoff failure -> ProcessExitProof::Indeterminate!
+            cutoff_hook: Some(ProxyCutoffHook::new(|| Err("broker tunnel still open".into()))),
+        })
+    });
+
+    let acp = agent(&f, ALL, "write('a.txt', 'changed')\nsay('all done')\ndone()");
+    let e = Arc::new(
+        M1Engine::open_with(
+            f.config(),
+            AdapterSettings {
+                acp,
+                claude: no_claude(&f),
+                egress_provider: Some(provider),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (g, _, _) = run(&f, &e, acp_spec(None), None);
+    let n = &g.nodes[0];
+    // P0 #3: NEVER transition to Completed when exit_proof is Indeterminate!
+    assert_eq!((g.status, n.status), (GraphStatus::Paused, NodeStatus::Reconciling));
+    assert!(n.summary.starts_with("ERR_PROCESS_UNCONFIRMED"), "{}", n.summary);
+    assert!(n.candidate_commit.is_none());
+    let aid = n.attempt_id.as_deref().unwrap();
+    assert!(matches!(e.attempt_exit_proof(aid), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
+    // Attempt workdir & m1_process state MUST remain retained (NOT reclaimed / NOT cleared)!
+    assert!(
+        e.store_dir().join("work").join(aid).exists(),
+        "attempt slot/workdir must stay retained while exit proof is Indeterminate"
+    );
+    let conn = rusqlite::Connection::open(e.store_dir().join("m1.db")).unwrap();
+    let proc_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM m1_process WHERE owner = ?1", [aid], |r| r.get(0)).unwrap();
+    assert!(proc_count >= 1, "m1_process rows must stay preserved on Indeterminate exit proof");
+    // Retry and discard MUST be blocked while Indeterminate remains unresolved!
+    assert_eq!(code(e.retry_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+    assert_eq!(code(e.discard_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+    handle.shutdown();
+}
+
+#[test]
+fn claude_and_codex_enforce_stop_deadline_across_start_gate_exec_and_cleanup() {
+    let f = fixture(&[("a.txt", "a\n")]);
+
+    // 1. Fake Claude sleeping 2.5s against a 600ms stop_deadline MUST abort promptly with ProcessTimeout!
+    let claude_cfg = claude(&f, &format!("sleep 2.5\n{DONE}"));
+    let claude_adapter = ClaudeAdapter::with_egress(
+        claude_cfg,
+        EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict },
+    );
+    // Warm up probe() before measuring execution deadline.
+    let _ = claude_adapter.info();
+    let begun = Instant::now();
+    let (res, _, _) = turn(
+        &claude_adapter,
+        &f,
+        &AgentTurnRequest {
+            prompt: "p".into(),
+            stop_deadline: Some(Instant::now() + Duration::from_millis(600)),
+            ..Default::default()
+        },
+        |_, _| {},
+    );
+    assert_eq!(code(res), ErrorCode::ProcessTimeout);
+    assert!(
+        begun.elapsed() < Duration::from_millis(1600),
+        "claude overran 600ms stop_deadline: {:?}",
+        begun.elapsed()
+    );
+
+    // Already-expired stop_deadline MUST refuse Claude before start gate release!
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let (res_exp, started_exp, _) = turn(
+        &claude_adapter,
+        &f,
+        &AgentTurnRequest { prompt: "p".into(), stop_deadline: Some(Instant::now()), ..Default::default() },
+        |_, _| {},
+    );
+    assert_eq!((code(res_exp), started_exp), (ErrorCode::ProcessTimeout, false));
+
+    // 2. Fake Codex sleeping 2.5s against a 600ms stop_deadline MUST abort promptly with ProcessTimeout!
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let codex_bin = f.dir.join("fake-codex-slow.sh");
+    script(
+        &codex_bin,
+        "#!/bin/sh\nsleep 2.5\necho '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n",
+    );
+    let codex_adapter = CodexAdapter::with_egress(
+        CodexConfig { binary: Some(codex_bin), auth_home: None },
+        EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict },
+    );
+    let begun_c = Instant::now();
+    let (res_c, _, _) = turn(
+        &codex_adapter,
+        &f,
+        &AgentTurnRequest {
+            prompt: "p".into(),
+            stop_deadline: Some(Instant::now() + Duration::from_millis(600)),
+            ..Default::default()
+        },
+        |_, _| {},
+    );
+    assert_eq!(code(res_c), ErrorCode::ProcessTimeout);
+    assert!(
+        begun_c.elapsed() < Duration::from_millis(1600),
+        "codex overran 600ms stop_deadline: {:?}",
+        begun_c.elapsed()
+    );
+
+    // Already-expired stop_deadline MUST refuse Codex before start gate release!
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let (res_cexp, started_cexp, _) = turn(
+        &codex_adapter,
+        &f,
+        &AgentTurnRequest { prompt: "p".into(), stop_deadline: Some(Instant::now()), ..Default::default() },
+        |_, _| {},
+    );
+    assert_eq!((code(res_cexp), started_cexp), (ErrorCode::ProcessTimeout, false));
 }

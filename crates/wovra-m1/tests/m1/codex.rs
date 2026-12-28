@@ -106,7 +106,10 @@ fn only_a_clean_completed_turn_counts() {
         let n = &g.nodes[0];
         assert!(n.summary.starts_with(expected.as_str()), "{body}: {}", n.summary);
         assert!(n.candidate_commit.is_none());
-        assert_eq!(g.budget.consumed, 10, "the engine ran, so it is charged");
+        assert_eq!(
+            g.budget.unknown, 10,
+            "the engine ran without verified usage, so budget settles as unknown"
+        );
     }
 }
 
@@ -123,7 +126,7 @@ fn an_engine_that_leaves_a_process_behind_waits_for_the_user() {
         "{}",
         n.summary
     );
-    assert_eq!(g.budget.consumed, 10, "the engine ran, so it is charged");
+    assert_eq!(g.budget.unknown, 10, "the engine ran without verified usage, so budget settles as unknown");
     assert!(
         e.store_dir().join("work").join(n.attempt_id.as_ref().unwrap()).exists(),
         "kept for the decision"
@@ -208,7 +211,7 @@ fn a_run_that_never_started_costs_nothing_and_can_be_repeated() {
     mode(0o700);
     g = again(&e);
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
-    assert_eq!((g.budget.consumed, g.budget.reserved), (10, 0));
+    assert_eq!((g.budget.consumed, g.budget.reserved, g.budget.unknown), (0, 0, 10));
 }
 
 /// The login has no recognisable shape, so only knowing its value can hide it.
@@ -289,7 +292,7 @@ fn a_login_copy_that_cannot_be_removed_stops_the_attempt() {
     assert_eq!(n.status, NodeStatus::Reconciling);
     assert!(n.summary.starts_with("ERR_CREDENTIAL_CLEANUP_FAILED"), "{}", n.summary);
     assert!(n.candidate_commit.is_none() && !e.node_log("g", "w").unwrap().contains("CHECK-RAN"));
-    assert_eq!((g.status, g.budget.consumed), (GraphStatus::Paused, 10));
+    assert_eq!((g.status, g.budget.unknown), (GraphStatus::Paused, 10));
     assert_eq!(
         e.list_graphs(None, None, true).unwrap()["graphs"][0]["id"],
         "g",

@@ -332,6 +332,8 @@ impl CodexAdapter {
                         private: spec.private,
                         program: spec.bin,
                         runtime: &[],
+                        allowed_files: &[],
+                        home_override: None,
                         network: AgentNetworkMode::BrokerOnly {
                             local_ports: &local_ports,
                             unix_sockets: &unix_sockets,
@@ -352,6 +354,8 @@ impl CodexAdapter {
                         private: spec.private,
                         program: spec.bin,
                         runtime: &[],
+                        allowed_files: &[],
+                        home_override: None,
                         network: AgentNetworkMode::ProxyOnly {
                             local_ports: &local_ports,
                             unix_sockets: &unix_sockets,
@@ -445,7 +449,7 @@ impl CodexAdapter {
         control: &TurnControl,
         ctx: &mut RunContext<'_>,
     ) -> Result<String> {
-        Ok(self.run_codex_with_egress(prompt, model, control, None, None, None, false, ctx)?.0)
+        Ok(self.run_codex_with_egress(prompt, model, control, None, None, None, None, false, ctx)?.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -457,9 +461,17 @@ impl CodexAdapter {
         attempt: Option<&AttemptIdentity>,
         egress_override: Option<&EgressLaunchConfig>,
         cutoff_guard: Option<&CutoffGuard>,
+        stop_deadline_override: Option<Instant>,
         accesses_buddy_private: bool,
         ctx: &mut RunContext<'_>,
     ) -> Result<(String, ProcessExitProof)> {
+        let started = Instant::now();
+        // P0 #4: Enforce request.stop_deadline across start gate, execution, AND cleanup!
+        let stop_deadline =
+            stop_deadline_override.map_or(started + ctx.timeout, |dl| dl.min(started + ctx.timeout));
+        if Instant::now() >= stop_deadline {
+            return fail(ErrorCode::ProcessTimeout, "stop_deadline already expired before codex launch");
+        }
         let Some(bin) = self.usable_binary() else {
             return fail(
                 ErrorCode::CodexUnavailable,
@@ -478,7 +490,7 @@ impl CodexAdapter {
             private: ctx.private,
             allowed_write: ctx.allowed_write,
             model,
-            timeout: ctx.timeout,
+            timeout: stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout),
             attempt,
             egress_override: Some(effective_egress),
             accesses_buddy_private,
@@ -487,15 +499,19 @@ impl CodexAdapter {
         let secrets = &*ctx.secrets;
 
         let cutoff = cutoff_guard.cloned().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
-        let started = Instant::now();
-        let stop_deadline = started + ctx.timeout;
         let mut events = EventReader::new(secrets);
         let on_event = &mut *ctx.on_event;
         let mut on_stdout = |bytes: &[u8]| events.push(bytes, started, on_event);
         let (record, ran) = (&mut *ctx.on_spawn, ctx.started);
         let mut on_spawn = |pid| record(pid);
-        // P0 #4: Revalidate egress grant IMMEDIATELY BEFORE releasing the process start gate!
+        // P0 #4: Revalidate egress grant AND stop_deadline IMMEDIATELY BEFORE releasing the start gate!
         let mut pre_release = || {
+            if Instant::now() >= stop_deadline {
+                return fail(
+                    ErrorCode::ProcessTimeout,
+                    "stop_deadline reached before codex start gate release",
+                );
+            }
             effective_egress.validate_for_launch_bound(
                 attempt,
                 model,
@@ -527,7 +543,8 @@ impl CodexAdapter {
             on_poll: Some(&mut on_poll),
             ..Hooks::default()
         };
-        let out = supervisor::run(cmd, Limits::new(ctx.timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
+        let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
+        let out = supervisor::run(cmd, Limits::new(effective_timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
         let cutoff_result = cutoff.trigger();
         events.finish(started, &mut *ctx.on_event);
         ctx.log.push_str(&events.log);
@@ -536,18 +553,31 @@ impl CodexAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        // P0 #5: Honest ADR-002 §2.4 exit proof — NEVER fabricates Stopped without PID namespace / cgroup v2!
+        // P0 #3: Honest ADR-002 §2.4 exit proof — missing PID after spawn is ALWAYS Unproven!
+        let owner = fs::canonicalize(ctx.work)
+            .unwrap_or_else(|_| ctx.work.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
         let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
         let exit_proof = match effective_cutoff {
             Ok(()) => {
                 let recorded = out.root_pid.as_slice();
-                let coverage = if recorded.is_empty() {
+                let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
+                } else if recorded.is_empty() {
+                    DescendantCoverage::Unproven
+                } else if cfg!(target_os = "macos") {
+                    DescendantCoverage::MacOsSeatbeltTreeVerified {
+                        pipes_cleanly_drained: !matches!(
+                            out.termination,
+                            Termination::Undrained | Termination::ReadError
+                        ),
+                    }
                 } else {
                     DescendantCoverage::ProcessGroupOnly
                 };
                 let tree_proof =
-                    process::prove_descendant_tree_exit("", recorded, &[], coverage, true, stop_deadline);
+                    process::prove_descendant_tree_exit(&owner, recorded, &[], coverage, true, stop_deadline);
                 ProcessExitProof::from_supervised_termination(out.termination, tree_proof)
             }
             Err(reason) => {
@@ -562,8 +592,8 @@ impl CodexAdapter {
             }
         };
         control.set_exit_proof(exit_proof.clone());
-        if matches!(out.termination, Termination::Undrained | Termination::ReadError) {
-            return fail(ErrorCode::ProcessUnconfirmed, format!("{exit_proof:?}"));
+        if let ProcessExitProof::Indeterminate { reason } = &exit_proof {
+            return fail(ErrorCode::ProcessUnconfirmed, reason.clone());
         }
         let out = out.completed("codex")?;
         // What a shell reports when it cannot execute the program at all.

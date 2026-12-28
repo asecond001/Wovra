@@ -854,6 +854,10 @@ pub struct AcpConfig {
     pub resolved_model: Option<String>,
     /// Authoritative provider account ID bound to this ACP adapter (optional; `None` forces `session/new`).
     pub provider_account_id: Option<String>,
+    /// Authoritative policy generation bound to this ACP adapter (optional; `None` forces `session/new`).
+    pub policy_generation: Option<u64>,
+    /// Authoritative `BuddyPrivate` memory access flag for this ACP adapter (optional; `None` forces `session/new`).
+    pub accesses_buddy_private: Option<bool>,
 }
 
 impl Default for AcpConfig {
@@ -873,6 +877,8 @@ impl Default for AcpConfig {
             session_registry: None,
             resolved_model: None,
             provider_account_id: None,
+            policy_generation: None,
+            accesses_buddy_private: None,
         }
     }
 }
@@ -940,6 +946,14 @@ impl AcpAdapter {
 
     pub fn provider_account_id(&self) -> Option<&str> {
         self.config.provider_account_id.as_deref()
+    }
+
+    pub fn policy_generation(&self) -> Option<u64> {
+        self.config.policy_generation
+    }
+
+    pub fn accesses_buddy_private(&self) -> Option<bool> {
+        self.config.accesses_buddy_private
     }
 
     fn usable_binary(&self) -> Result<&Path> {
@@ -1055,29 +1069,58 @@ impl AgentAdapter for AcpAdapter {
         }
         let secrets = &*ctx.secrets;
 
-        // P1 #8: Execute the exact canonical verified binary and include verified CLI/SDK runtime dirs.
-        let mut runtime_dirs = self.config.runtime_dirs.clone();
+        let started = Instant::now();
+        let timeout_deadline = started + ctx.timeout;
+        let stop_deadline = request.stop_deadline.map_or(timeout_deadline, |dl| dl.min(timeout_deadline));
+        if Instant::now() >= stop_deadline {
+            return fail(ErrorCode::ProcessTimeout, "stop_deadline already expired before ACP launch");
+        }
+
+        // P1 #5: Execute the exact canonical verified binary and allowlist ONLY the exact
+        // verified canonical CLI/SDK files (NEVER wildcard parent directories!).
+        let mut allowed_files: Vec<PathBuf> = Vec::new();
         let launch_program = if let Some(v) = &verified_pins {
-            if let Some(dir) = v.cli_binary.0.parent() {
-                runtime_dirs.push(dir.to_path_buf());
-            }
-            if let Some(dir) = v.sdk_artifact.0.parent() {
-                runtime_dirs.push(dir.to_path_buf());
-            }
+            allowed_files.push(v.cli_binary.0.clone());
+            allowed_files.push(v.sdk_artifact.0.clone());
             v.adapter_binary.as_path()
         } else {
             binary
         };
 
+        // P0 #1: Mount the prior session's preserved `$HOME` ONLY if the authoritative resume gate
+        // approves resuming that exact on-disk directory; otherwise mount a fresh per-attempt `$HOME`
+        // so `Client::negotiated` is guaranteed to force `session/new`!
+        let session_registry = request.session_registry.as_ref().or(self.config.session_registry.as_ref());
+        let preserved_resume_home: Option<PathBuf> = request.resume_session.as_deref().and_then(|sid| {
+            let prior = session_registry?.get(sid)?;
+            if !prior.ephemeral_home_path.is_dir() {
+                return None;
+            }
+            match SessionResumeGate::check_resume_authoritative(
+                sid,
+                session_registry,
+                request.resume_launch_state.as_ref(),
+                effective_egress.profile(),
+                request.model.as_deref(),
+                request.accesses_buddy_private,
+                &prior.ephemeral_home_path,
+            ) {
+                ResumeDecision::AllowResume { .. } => fs::canonicalize(&prior.ephemeral_home_path).ok(),
+                ResumeDecision::FreshSessionRequired(_) => None,
+            }
+        });
+
         let mut cmd = AgentBox {
             work: ctx.work,
             private: ctx.private,
             program: launch_program,
-            runtime: &runtime_dirs,
+            runtime: &self.config.runtime_dirs,
+            allowed_files: &allowed_files,
+            home_override: preserved_resume_home.as_deref(),
             network: network_mode,
         }
         .command(&self.config.args)?;
-        // P1 #8: Bind verified canonical CLI/SDK paths & versions directly into execution env!
+        // P1 #5: Bind verified canonical CLI/SDK paths & versions directly into execution env!
         if let Some(v) = &verified_pins {
             cmd.env("WOVRA_PINNED_ADAPTER_NAME", &v.adapter_name)
                 .env("WOVRA_PINNED_ADAPTER_VERSION", &v.adapter_version)
@@ -1120,23 +1163,26 @@ impl AgentAdapter for AcpAdapter {
             }
         }
 
-        let started = Instant::now();
-        let timeout_deadline = started + ctx.timeout;
-        let stop_deadline = request.stop_deadline.map_or(timeout_deadline, |dl| dl.min(timeout_deadline));
         let actual_egress_profile = effective_egress.profile();
         let cutoff_guard =
             request.cutoff_guard.clone().unwrap_or_else(|| CutoffGuard::from_egress(effective_egress));
         let canonical_private = fs::canonicalize(ctx.private)?;
+        let actual_launch_home = preserved_resume_home.unwrap_or_else(|| canonical_private.join("home"));
+        let terminal_cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let terminal_pids =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<process::RecordedProcess>::new()));
         let (tx, input) = mpsc::channel();
         let client = RefCell::new(Client {
             request,
             secrets,
             work: fs::canonicalize(ctx.work)?,
-            private_home: canonical_private.join("home"),
-            private_tmp: canonical_private.join("tmp"),
+            private_dir: canonical_private,
+            actual_launch_home,
             sanitized_terminal_enabled,
             next_terminal_seq: 0,
             terminals: HashMap::new(),
+            terminal_cancel: std::sync::Arc::clone(&terminal_cancel),
+            terminal_pids: std::sync::Arc::clone(&terminal_pids),
             cancel: ctx.cancel,
             ran: ctx.started,
             on_event: &mut *ctx.on_event,
@@ -1175,8 +1221,14 @@ impl AgentAdapter for AcpAdapter {
         client.borrow_mut().open();
         let mut on_stdout = |bytes: &[u8]| client.borrow_mut().receive(bytes);
         let mut on_poll = || client.borrow_mut().poll();
-        // P0 #4: Re-validate egress grant IMMEDIATELY BEFORE releasing the process start gate!
+        // P0 #4: Re-validate egress grant & stop_deadline IMMEDIATELY BEFORE releasing the start gate!
         let mut pre_release = || {
+            if Instant::now() >= stop_deadline {
+                return fail(
+                    ErrorCode::ProcessTimeout,
+                    "stop_deadline reached before ACP start gate release",
+                );
+            }
             effective_egress.validate_for_launch_bound(
                 request.attempt.as_ref(),
                 request.model.as_deref(),
@@ -1186,7 +1238,11 @@ impl AgentAdapter for AcpAdapter {
         };
         // P0 #5: Trigger host-side proxy cutoff BEFORE `ChildGuard::stop` on EVERY stop cause!
         let cutoff_teardown = cutoff_guard.clone();
-        let mut on_cutoff = || cutoff_teardown.trigger();
+        let terminal_cancel_cutoff = std::sync::Arc::clone(&terminal_cancel);
+        let mut on_cutoff = || {
+            terminal_cancel_cutoff.store(true, Ordering::SeqCst);
+            cutoff_teardown.trigger()
+        };
         let hooks = Hooks {
             input: Some(input),
             on_spawn: Some(&mut *ctx.on_spawn),
@@ -1197,13 +1253,14 @@ impl AgentAdapter for AcpAdapter {
             stream_only: true,
             ..Hooks::default()
         };
-        let out = supervisor::run(cmd, Limits::new(ctx.timeout, 0, 1024 * 1024), hooks);
+        let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
+        let out = supervisor::run(cmd, Limits::new(effective_timeout, 0, 1024 * 1024), hooks);
         let cutoff_result = cutoff_guard.trigger();
         let mut client = client.into_inner();
         client.end();
         let Client { log, received, outcome, answer, session, cancelled, usage_accumulator, .. } = client;
         let usage_summary = usage_accumulator.map(|acc| acc.finish());
-        // P1 #9: Persist per-attempt usage on TurnControl BEFORE returning Ok OR Err so scheduler
+        // P1 #6: Persist per-attempt usage on TurnControl BEFORE returning Ok OR Err so scheduler
         // budget settlement ALWAYS sees usage & BudgetCertainty on BOTH success and error paths!
         request.control.set_usage_summary(usage_summary.clone());
         let cancelled = cancelled || ctx.cancel.load(Ordering::SeqCst);
@@ -1213,18 +1270,39 @@ impl AgentAdapter for AcpAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        // P0 #5: Honest ADR-002 §2.4 exit proof — NEVER fabricates Stopped without PID namespace / cgroup v2!
+        // P0 #3: Honest ADR-002 §2.4 exit proof — missing PID after spawn is ALWAYS Unproven!
+        let owner = fs::canonicalize(ctx.work)
+            .unwrap_or_else(|_| ctx.work.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let tracked_terminal_pids =
+            terminal_pids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
         let exit_proof = match effective_cutoff {
             Ok(()) => {
                 let recorded = out.root_pid.as_slice();
-                let coverage = if recorded.is_empty() {
+                let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
+                } else if recorded.is_empty() {
+                    DescendantCoverage::Unproven
+                } else if cfg!(target_os = "macos") {
+                    DescendantCoverage::MacOsSeatbeltTreeVerified {
+                        pipes_cleanly_drained: !matches!(
+                            out.termination,
+                            Termination::Undrained | Termination::ReadError
+                        ),
+                    }
                 } else {
                     DescendantCoverage::ProcessGroupOnly
                 };
-                let tree_proof =
-                    process::prove_descendant_tree_exit("", recorded, &[], coverage, true, stop_deadline);
+                let tree_proof = process::prove_descendant_tree_exit(
+                    &owner,
+                    recorded,
+                    &tracked_terminal_pids,
+                    coverage,
+                    true,
+                    stop_deadline,
+                );
                 ProcessExitProof::from_supervised_termination(out.termination, tree_proof)
             }
             Err(reason) => {
@@ -1239,8 +1317,8 @@ impl AgentAdapter for AcpAdapter {
             }
         };
         request.control.set_exit_proof(exit_proof.clone());
-        if matches!(out.termination, Termination::Undrained | Termination::ReadError) {
-            return fail(ErrorCode::ProcessUnconfirmed, format!("{exit_proof:?}"));
+        if let ProcessExitProof::Indeterminate { reason } = &exit_proof {
+            return fail(ErrorCode::ProcessUnconfirmed, reason.clone());
         }
         // `Cancelled` means that the client ended the run and is explained by `outcome`.
         let exit_code = out.exit_code;
@@ -1390,22 +1468,41 @@ struct Held {
     dropping: bool,
 }
 
-struct SanitizedTerminalResult {
+struct SanitizedTerminalState {
+    done: bool,
     output: String,
     exit_code: i32,
+}
+
+struct SanitizedTerminalHandle {
+    cancel: std::sync::Arc<AtomicBool>,
+    state: std::sync::Arc<(std::sync::Mutex<SanitizedTerminalState>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SanitizedTerminalHandle {
+    fn cancel_and_join(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 struct Client<'a> {
     request: &'a AgentTurnRequest,
     secrets: &'a [String],
     work: PathBuf,
-    private_home: PathBuf,
-    private_tmp: PathBuf,
-    /// Enabled ONLY under `BrokeredStrict` where Wovra enforces `SanitizedToolEnv` on every
-    /// `terminal/create` call (P0 #3). Disabled (`"terminal": false`) otherwise.
+    private_dir: PathBuf,
+    /// The actual canonical `$HOME` mounted into the launching sandbox (P0 #1).
+    actual_launch_home: PathBuf,
+    /// Enabled ONLY under `BrokeredStrict` where Wovra enforces Seatbelt + `SanitizedToolEnv`
+    /// on every `terminal/create` call (P0 #2). Disabled (`"terminal": false`) otherwise.
     sanitized_terminal_enabled: bool,
     next_terminal_seq: u64,
-    terminals: HashMap<String, SanitizedTerminalResult>,
+    terminals: HashMap<String, SanitizedTerminalHandle>,
+    terminal_cancel: std::sync::Arc<AtomicBool>,
+    terminal_pids: std::sync::Arc<std::sync::Mutex<Vec<process::RecordedProcess>>>,
     cancel: &'a AtomicBool,
     ran: &'a Cell<bool>,
     on_event: &'a mut dyn FnMut(&StreamEvent),
@@ -1563,11 +1660,26 @@ impl Client<'_> {
         self.finish(Err(M1Error::new(code, message)));
     }
 
+    fn cancel_all_terminals(&mut self) {
+        self.terminal_cancel.store(true, Ordering::SeqCst);
+        for handle in self.terminals.values_mut() {
+            handle.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn join_all_terminals(&mut self) {
+        self.cancel_all_terminals();
+        for (_, mut handle) in self.terminals.drain() {
+            handle.cancel_and_join();
+        }
+    }
+
     /// Ends the conversation. An error replaces an earlier success, never the reverse.
     fn finish(&mut self, outcome: Result<()>) {
         if !matches!(self.outcome, Some(Err(_))) {
             self.outcome = Some(outcome);
         }
+        self.cancel_all_terminals();
         self.flush();
         let uncertain =
             self.steer_tracker.settle_remaining_uncertain("the turn ended before steer confirmation");
@@ -1586,6 +1698,7 @@ impl Client<'_> {
 
     /// The process has ended or was stopped.
     fn end(&mut self) {
+        self.join_all_terminals();
         let rest = self.lines.rest();
         self.line(&rest);
         self.flush();
@@ -1594,14 +1707,10 @@ impl Client<'_> {
             self.record_steer_outcome(u);
         }
         self.drain_queued_steers_as_uncertain("process ended or disconnected");
-        // If usage reporting was negotiated or explicitly configured, materialize a missing-report
-        // summary when no usage payload arrived so callers never mistake missing usage for exact.
-        if self.usage_accumulator.is_none()
-            && self.session.is_some()
-            && (self.lody_capabilities.usage
-                || self.request.usage_source.is_some()
-                || self.default_usage_source.is_some())
-        {
+        // P1 #6: Whenever a session ran without ANY usage report (even if `_meta.lody.usage` was
+        // not negotiated), materialize a MissingUnknown summary so scheduler budget settlement
+        // settles reserved budget as Unknown rather than unconditionally consuming it!
+        if self.usage_accumulator.is_none() && self.session.is_some() {
             let source = self.effective_usage_source();
             self.usage_accumulator = Some(UsageAccumulator::new(source));
             self.event("usage.missing", "no usage report received before turn end");
@@ -1614,6 +1723,9 @@ impl Client<'_> {
         let now = Instant::now();
         let stop = self.cancel.load(Ordering::SeqCst) || self.request.control.cancel_requested();
         self.cancelled |= stop && self.outcome.is_none();
+        if stop || now >= self.stop_deadline {
+            self.cancel_all_terminals();
+        }
         if self.outcome.is_some() {
             return self.leave_until.is_none_or(|until| now >= until) || now >= self.stop_deadline;
         }
@@ -1903,6 +2015,7 @@ impl Client<'_> {
                     self.actual_egress_profile,
                     self.request.model.as_deref(),
                     self.request.accesses_buddy_private,
+                    &self.actual_launch_home,
                 ) {
                     ResumeDecision::FreshSessionRequired(reason) => {
                         self.event("resume.fresh_required", &reason);
@@ -2058,15 +2171,22 @@ impl Client<'_> {
             }
             "terminal/output" if known && self.sanitized_terminal_enabled => {
                 let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default();
-                if let Some(res) = self.terminals.get(tid) {
+                let maybe_result = self.terminals.get(tid).map(|handle| {
+                    let st = handle.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut result = json!({
+                        "output": st.output,
+                        "truncated": false,
+                    });
+                    if st.done {
+                        result["exitStatus"] = json!({ "exitCode": st.exit_code });
+                    }
+                    result
+                });
+                if let Some(result) = maybe_result {
                     self.send(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "output": res.output,
-                            "truncated": false,
-                            "exitStatus": { "exitCode": res.exit_code },
-                        }
+                        "result": result,
                     }));
                 } else {
                     self.send(json!({
@@ -2077,13 +2197,29 @@ impl Client<'_> {
                 }
             }
             "terminal/wait_for_exit" if known && self.sanitized_terminal_enabled => {
+                let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                match self.wait_for_sanitized_terminal(&tid) {
+                    Ok(exit_code) => {
+                        self.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "exitCode": exit_code }
+                        }));
+                    }
+                    Err((code, msg)) => {
+                        self.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": code, "message": msg }
+                        }));
+                    }
+                }
+            }
+            "terminal/kill" if known && self.sanitized_terminal_enabled => {
                 let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default();
-                if let Some(res) = self.terminals.get(tid) {
-                    self.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "exitCode": res.exit_code }
-                    }));
+                if let Some(handle) = self.terminals.get_mut(tid) {
+                    handle.cancel.store(true, Ordering::SeqCst);
+                    self.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
                 } else {
                     self.send(json!({
                         "jsonrpc": "2.0",
@@ -2094,7 +2230,9 @@ impl Client<'_> {
             }
             "terminal/release" if known && self.sanitized_terminal_enabled => {
                 let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default();
-                self.terminals.remove(tid);
+                if let Some(mut handle) = self.terminals.remove(tid) {
+                    handle.cancel_and_join();
+                }
                 self.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
             }
             _ => {
@@ -2104,8 +2242,44 @@ impl Client<'_> {
         }
     }
 
-    /// Executes an ACP `terminal/create` request strictly through [`isolation::run_sanitized_tool`]
-    /// (`SanitizedToolEnv`) so nested child tools inherit ZERO proxy tokens or API keys (P0 #3).
+    /// Waits for a confined ACP terminal to finish in short bounded slices so turn cancellation
+    /// or `stop_deadline` aborts the terminal promptly instead of blocking the supervisor (P0 #2).
+    fn wait_for_sanitized_terminal(&mut self, tid: &str) -> std::result::Result<i32, (i64, String)> {
+        let Some(state_arc) = self.terminals.get(tid).map(|h| std::sync::Arc::clone(&h.state)) else {
+            return Err((-32602, "unknown terminalId".into()));
+        };
+        let (lock, cvar) = &*state_arc;
+        let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !guard.done {
+            let stop = self.cancel.load(Ordering::SeqCst)
+                || self.request.control.cancel_requested()
+                || self.terminal_cancel.load(Ordering::SeqCst)
+                || Instant::now() >= self.stop_deadline;
+            if stop {
+                drop(guard);
+                self.cancel_all_terminals();
+                if let Some(handle) = self.terminals.get_mut(tid) {
+                    handle.cancel_and_join();
+                }
+                return Err((JSON_RPC_INVALID_REQUEST, "terminal cancelled or stop_deadline reached".into()));
+            }
+            let slice =
+                self.stop_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20));
+            if slice.is_zero() {
+                drop(guard);
+                self.cancel_all_terminals();
+                return Err((JSON_RPC_INVALID_REQUEST, "stop_deadline reached".into()));
+            }
+            let (next_guard, _) =
+                cvar.wait_timeout(guard, slice).unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
+        Ok(guard.exit_code)
+    }
+
+    /// Spawns an ACP `terminal/create` child strictly inside a confined [`AgentBox`]
+    /// (`AgentNetworkMode::Disabled`) with [`wovra_proxy::SanitizedToolEnv`], attempt PID/descendant
+    /// tracking, and non-blocking turn-cancellation & `stop_deadline` monitoring (P0 #2).
     fn sanitized_terminal_create(&mut self, params: &Value) -> std::result::Result<String, (i64, String)> {
         let Some(command) = params.get("command").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
         else {
@@ -2169,32 +2343,92 @@ impl Client<'_> {
         }
         let remaining =
             self.stop_deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30));
-        if remaining.is_zero() {
-            return Err((-32600, "stop_deadline reached".into()));
+        if remaining.is_zero() || self.terminal_cancel.load(Ordering::SeqCst) {
+            return Err((JSON_RPC_INVALID_REQUEST, "stop_deadline reached or turn cancelled".into()));
         }
-        let out = isolation::run_sanitized_tool(
+        self.next_terminal_seq += 1;
+        let term_id = format!("term-{}", self.next_terminal_seq);
+        let tool_scratch = self.private_dir.join(format!("term-{}", self.next_terminal_seq));
+        crate::util::create_private_dir(&tool_scratch)
+            .map_err(|e| (-32001, format!("cannot create terminal scratch dir: {e}")))?;
+
+        let cmd = isolation::build_confined_sanitized_tool_command(
             &cwd,
-            &self.private_home,
-            &self.private_tmp,
+            &tool_scratch,
             Path::new(command),
             &args,
             &extra_env,
-            Limits::new(remaining, 64 * 1024, 64 * 1024),
         )
         .map_err(|e| {
+            let _ = fs::remove_dir_all(&tool_scratch);
             let code = if e.code() == ErrorCode::PolicyDenied { JSON_RPC_INVALID_REQUEST } else { -32001 };
             (code, redact(e.message(), self.secrets))
         })?;
-        self.next_terminal_seq += 1;
-        let term_id = format!("term-{}", self.next_terminal_seq);
-        let mut combined = out.stdout;
-        if !out.stderr.is_empty() {
-            combined.push_str(&out.stderr);
-        }
-        let combined = redact(&combined, self.secrets);
+
+        let per_term_cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(SanitizedTerminalState {
+                done: false,
+                output: String::new(),
+                exit_code: -1,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let per_term_cancel_bg = std::sync::Arc::clone(&per_term_cancel);
+        let turn_cancel_bg = std::sync::Arc::clone(&self.terminal_cancel);
+        let terminal_pids_bg = std::sync::Arc::clone(&self.terminal_pids);
+        let state_bg = std::sync::Arc::clone(&state);
+        let stop_deadline = self.stop_deadline;
+        let secrets_owned: Vec<String> = self.secrets.to_vec();
+        let control_bg = self.request.control.clone();
+        let thread = std::thread::spawn(move || {
+            let mut on_spawn = |pid: u32| -> Result<()> {
+                if let Ok(rec) = process::identify(pid) {
+                    terminal_pids_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(rec);
+                }
+                Ok(())
+            };
+            let mut on_poll = || {
+                per_term_cancel_bg.load(Ordering::SeqCst)
+                    || turn_cancel_bg.load(Ordering::SeqCst)
+                    || control_bg.cancel_requested()
+                    || Instant::now() >= stop_deadline
+            };
+            let limits = Limits::new(
+                stop_deadline.saturating_duration_since(Instant::now()).min(remaining),
+                64 * 1024,
+                64 * 1024,
+            );
+            let hooks = Hooks {
+                cancel: Some(&per_term_cancel_bg),
+                on_spawn: Some(&mut on_spawn),
+                on_poll: Some(&mut on_poll),
+                ..Hooks::default()
+            };
+            let (output, exit_code) = match supervisor::run(cmd, limits, hooks) {
+                Ok(out) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.is_empty() {
+                        combined.push_str(&stderr);
+                    }
+                    (redact(&combined, &secrets_owned), out.exit_code.unwrap_or(-1))
+                }
+                Err(e) => (redact(&e.to_string(), &secrets_owned), -1),
+            };
+            let _ = fs::remove_dir_all(&tool_scratch);
+            let (lock, cvar) = &*state_bg;
+            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.done = true;
+            st.output = output;
+            st.exit_code = exit_code;
+            cvar.notify_all();
+        });
         self.event("terminal.sanitized_exec", command);
-        self.terminals
-            .insert(term_id.clone(), SanitizedTerminalResult { output: combined, exit_code: out.exit_code });
+        self.terminals.insert(
+            term_id.clone(),
+            SanitizedTerminalHandle { cancel: per_term_cancel, state, thread: Some(thread) },
+        );
         Ok(term_id)
     }
 
