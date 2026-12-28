@@ -48,25 +48,14 @@ async fn send_raw_http_over_endpoint(endpoint: &BrokerEndpoint, raw_request: &st
     String::from_utf8_lossy(&resp).into_owned()
 }
 
-fn build_post_request(
-    path: &str,
-    token: &str,
-    fence: u64,
-    req_id: &str,
-    reserve_units: Option<u64>,
-    body: &str,
-) -> String {
-    let mut extra = String::new();
-    if let Some(r) = reserve_units {
-        extra.push_str(&format!("X-Wovra-Reserve-Units: {r}\r\n"));
-    }
+fn build_post_request(path: &str, token: &str, fence: u64, req_id: Option<&str>, body: &str) -> String {
+    let req_id_hdr = req_id.map(|id| format!("X-Wovra-Request-Id: {id}\r\n")).unwrap_or_default();
     format!(
         "POST {path} HTTP/1.1\r\n\
          Host: localhost\r\n\
          X-Wovra-Attempt-Token: {token}\r\n\
          X-Wovra-Fence: {fence}\r\n\
-         X-Wovra-Request-Id: {req_id}\r\n\
-         {extra}\
+         {req_id_hdr}\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
@@ -186,18 +175,19 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
                 let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
                 obs.lock().unwrap().push(req_text.clone());
 
-                if req_text.contains("\"trigger\":\"redirect\"") {
+                if req_text.contains("trigger:redirect") {
                     let resp = format!(
                         "HTTP/1.1 302 Found\r\nLocation: {redirect_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
                     let _ = sock.shutdown().await;
-                } else if req_text.contains("\"trigger\":\"ambiguous_drop\"") {
+                } else if req_text.contains("trigger:ambiguous_drop") {
                     // Send partial Content-Length body then abruptly drop socket -> CostUnknown!
                     let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\npartial").await;
                     drop(sock);
                 } else {
-                    let body = r#"{"id":"resp_1","usage":{"total_tokens":12}}"#;
+                    // input_tokens=4 (cost 4) + output_tokens=5 (cost 20) + fixed 10 = 34 units
+                    let body = r#"{"id":"resp_1","usage":{"input_tokens":4,"output_tokens":5}}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -230,7 +220,8 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
     let mut allowed_models = BTreeSet::new();
     allowed_models.insert("gpt-5.4".to_owned());
 
-    // Sub-allowance: 50 units total, default reserve 20, max per-request reserve 30.
+    // Sub-allowance bound to frozen `pricing-v1`: 200 units total, max 150 per request.
+    // Under default pricing-v1: fixed=10, input_rate=1/tok, output_rate=4/tok.
     let token = handle
         .register_attempt(AttemptRegistration {
             attempt_id: "att-1".into(),
@@ -239,19 +230,19 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
             fence: 7,
             policy_generation: 1,
             allowed_models,
-            sub_allowance: BudgetSubAllowance::new(50, 20, 30).unwrap(),
+            sub_allowance: BudgetSubAllowance::new(200, 150, "pricing-v1").unwrap(),
         })
         .unwrap();
     let ephemeral = token.expose_channel_token().to_owned();
 
     // 1. Valid request succeeds, injects real API key ONLY upstream (strips ephemeral token!).
+    //    input="hello" (5 bytes + 8 framing = 13 input bound) + max_output_tokens=20 (*4 = 80) + fixed 10 = 103 reserved.
     let ok_req = build_post_request(
         "/v1/responses",
         &ephemeral,
         7,
-        "req-ok-1",
-        Some(20),
-        r#"{"model":"gpt-5.4","input":"hello"}"#,
+        Some("req-ok-1"),
+        r#"{"model":"gpt-5.4","input":"hello","max_output_tokens":20}"#,
     );
     let resp = send_raw_http_over_endpoint(handle.endpoint(), &ok_req).await;
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
@@ -264,12 +255,12 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
         assert!(!reqs[0].contains(&ephemeral), "ephemeral token leaked upstream!");
     }
 
-    // Verify budget committed actual 12 units and released 8 back -> remaining = 50 - 12 = 38!
+    // Verify budget committed actual 34 units (10 + 4*1 + 5*4) and released 69 back -> remaining = 200 - 34 = 166!
     let snap = handle.budget_snapshot("att-1").unwrap();
-    assert_eq!(snap.spent_units, 12);
+    assert_eq!(snap.spent_units, 34);
     assert_eq!(snap.reserved_in_flight_units, 0);
     assert_eq!(snap.locked_unknown_units, 0);
-    assert_eq!(snap.remaining_units, 38);
+    assert_eq!(snap.remaining_units, 166);
 
     // 2. Duplicate committed request_id is refused (no double charge!).
     let dup_resp = send_raw_http_over_endpoint(handle.endpoint(), &ok_req).await;
@@ -281,9 +272,8 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
         "/v1/responses",
         &ephemeral,
         7,
-        "req-bad-model",
-        Some(10),
-        r#"{"model":"gpt-4o-unauthorized","input":"hi"}"#,
+        Some("req-bad-model"),
+        r#"{"model":"gpt-4o-unauthorized","input":"hi","max_output_tokens":10}"#,
     );
     let resp = send_raw_http_over_endpoint(handle.endpoint(), &bad_model).await;
     assert!(resp.starts_with("HTTP/1.1 403"), "resp={resp}");
@@ -291,8 +281,13 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
 
     // 4. Disallowed paths / methods / traversal are rejected before touching upstream!
     for bad_path in ["/v1/files", "/v1/responses?foo=bar", "/v1/../v1/responses"] {
-        let bad_req =
-            build_post_request(bad_path, &ephemeral, 7, "req-bad-path", Some(10), r#"{"model":"gpt-5.4"}"#);
+        let bad_req = build_post_request(
+            bad_path,
+            &ephemeral,
+            7,
+            Some("req-bad-path"),
+            r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":10}"#,
+        );
         let resp = send_raw_http_over_endpoint(handle.endpoint(), &bad_req).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "path={bad_path} resp={resp}");
         assert!(resp.contains("disallowed_route"));
@@ -309,9 +304,8 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
         "/v1/responses",
         &ephemeral,
         99,
-        "req-bad-fence",
-        Some(10),
-        r#"{"model":"gpt-5.4"}"#,
+        Some("req-bad-fence"),
+        r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":10}"#,
     );
     let resp = send_raw_http_over_endpoint(handle.endpoint(), &bad_fence).await;
     assert!(resp.starts_with("HTTP/1.1 403"), "resp={resp}");
@@ -322,33 +316,32 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
         "/v1/responses",
         &ephemeral,
         7,
-        "req-redirect",
-        Some(15),
-        r#"{"model":"gpt-5.4","trigger":"redirect"}"#,
+        Some("req-redirect"),
+        r#"{"model":"gpt-5.4","input":"trigger:redirect","max_output_tokens":15}"#,
     );
     let resp = send_raw_http_over_endpoint(handle.endpoint(), &redirect_req).await;
     assert!(resp.starts_with("HTTP/1.1 502"), "resp={resp}");
     assert!(resp.contains("upstream_redirect_blocked"));
     assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0, "broker followed a 3xx redirect!");
-    // Redirect rejected before inference -> reservation cleanly released (still 38 remaining).
-    assert_eq!(handle.budget_snapshot("att-1").unwrap().remaining_units, 38);
+    // Redirect rejected before inference -> reservation cleanly released (still 166 remaining).
+    assert_eq!(handle.budget_snapshot("att-1").unwrap().remaining_units, 166);
 
-    // 7. Ambiguous upstream drop -> marks request CostUnknown, locks 25 units, refuses retry!
+    // 7. Ambiguous upstream drop -> marks request CostUnknown, locks computed reservation, refuses retry!
+    //    input="trigger:ambiguous_drop" (22 + 8 = 30) + max_output_tokens=20 (*4 = 80) + fixed 10 = 120 units locked!
     let drop_req = build_post_request(
         "/v1/responses",
         &ephemeral,
         7,
-        "req-ambiguous-1",
-        Some(25),
-        r#"{"model":"gpt-5.4","trigger":"ambiguous_drop"}"#,
+        Some("req-ambiguous-1"),
+        r#"{"model":"gpt-5.4","input":"trigger:ambiguous_drop","max_output_tokens":20}"#,
     );
     let _ = send_raw_http_over_endpoint(handle.endpoint(), &drop_req).await;
     let snap = handle.budget_snapshot("att-1").unwrap();
-    assert_eq!(snap.locked_unknown_units, 25);
-    assert_eq!(snap.remaining_units, 13); // 50 - 12 spent - 25 locked_unknown = 13
+    assert_eq!(snap.locked_unknown_units, 120);
+    assert_eq!(snap.remaining_units, 46); // 200 - 34 spent - 120 locked_unknown = 46
     assert!(matches!(
         snap.requests.get("req-ambiguous-1"),
-        Some(RequestBudgetState::CostUnknown { reserved: 25, .. })
+        Some(RequestBudgetState::CostUnknown { reserved: 120, .. })
     ));
 
     // Retry of the CostUnknown request_id MUST be refused!
@@ -356,18 +349,20 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
     assert!(retry_resp.starts_with("HTTP/1.1 409"), "retry={retry_resp}");
     assert!(retry_resp.contains("cost_unknown_retry_refused"));
 
-    // 8. Budget overflow rejection: only 13 units left, requesting 20 MUST fail with 402!
+    // 8. Pricing-derived budget overflow rejection: only 46 units left; requesting max_output_tokens=20
+    //    requires 10 + (2+8)*1 + 20*4 = 100 units -> MUST fail with 402 BEFORE dialing upstream!
+    let hits_before = observed_requests.lock().unwrap().len();
     let over_req = build_post_request(
         "/v1/responses",
         &ephemeral,
         7,
-        "req-over-budget",
-        Some(20),
-        r#"{"model":"gpt-5.4"}"#,
+        Some("req-over-budget"),
+        r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":20}"#,
     );
     let resp = send_raw_http_over_endpoint(handle.endpoint(), &over_req).await;
     assert!(resp.starts_with("HTTP/1.1 402"), "resp={resp}");
     assert!(resp.contains("budget_exceeded"));
+    assert_eq!(observed_requests.lock().unwrap().len(), hits_before, "unaffordable request dialed upstream!");
 
     // 9. MCP tool policy enforcement on proxy path.
     assert!(
@@ -433,7 +428,7 @@ async fn strict_broker_revoke_attempt_and_policy_bump_immediately_kill_active_st
             fence: 1,
             policy_generation: 1,
             allowed_models: allowed.clone(),
-            sub_allowance: BudgetSubAllowance::new(100, 10, 50).unwrap(),
+            sub_allowance: BudgetSubAllowance::new(100_000, 50_000, "pricing-v1").unwrap(),
         })
         .unwrap();
     let eph_a = tok_a.expose_channel_token().to_owned();
@@ -443,20 +438,25 @@ async fn strict_broker_revoke_attempt_and_policy_bump_immediately_kill_active_st
         "/v1/responses",
         &eph_a,
         1,
-        "req-stream-a",
-        Some(10),
-        r#"{"model":"gpt-5.4","stream":true}"#,
+        Some("req-stream-a"),
+        r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":16,"stream":true}"#,
     );
     client.write_all(req.as_bytes()).await.unwrap();
 
-    // Wait for first streamed chunk to arrive at client.
+    // Wait for first streamed chunk to arrive at client (headers and first chunk may arrive in
+    // separate TCP segments).
     stream_started.notified().await;
-    let mut initial = vec![0u8; 512];
-    let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut initial))
-        .await
-        .expect("timed out waiting for first chunk")
-        .unwrap();
-    assert!(String::from_utf8_lossy(&initial[..n]).contains("hello"));
+    let mut seen = String::new();
+    let mut initial = [0u8; 512];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !seen.contains("hello") {
+            let n = client.read(&mut initial).await.unwrap();
+            assert!(n > 0, "stream closed before first chunk arrived: {seen}");
+            seen.push_str(&String::from_utf8_lossy(&initial[..n]));
+        }
+    })
+    .await
+    .expect("timed out waiting for first chunk");
 
     // Revoke attempt -> active stream MUST terminate promptly (well under 500ms)!
     assert!(handle.revoke_attempt("att-stream-revoke"));
@@ -469,9 +469,8 @@ async fn strict_broker_revoke_attempt_and_policy_bump_immediately_kill_active_st
         "/v1/responses",
         &eph_a,
         1,
-        "req-after-revoke",
-        Some(10),
-        r#"{"model":"gpt-5.4"}"#,
+        Some("req-after-revoke"),
+        r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":16}"#,
     );
     let after_resp = send_raw_http_over_endpoint(handle.endpoint(), &after_req).await;
     assert!(after_resp.starts_with("HTTP/1.1 403"), "after={after_resp}");
@@ -486,7 +485,7 @@ async fn strict_broker_revoke_attempt_and_policy_bump_immediately_kill_active_st
             fence: 1,
             policy_generation: 1,
             allowed_models: allowed,
-            sub_allowance: BudgetSubAllowance::new(100, 10, 50).unwrap(),
+            sub_allowance: BudgetSubAllowance::new(100_000, 50_000, "pricing-v1").unwrap(),
         })
         .unwrap();
     let eph_b = tok_b.expose_channel_token().to_owned();
@@ -496,9 +495,8 @@ async fn strict_broker_revoke_attempt_and_policy_bump_immediately_kill_active_st
         "/v1/responses",
         &eph_b,
         1,
-        "req-stream-b",
-        Some(10),
-        r#"{"model":"gpt-5.4","stream":true}"#,
+        Some("req-stream-b"),
+        r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":16,"stream":true}"#,
     );
     client_b.write_all(req_b.as_bytes()).await.unwrap();
     stream_started.notified().await;
@@ -588,19 +586,24 @@ fn subscription_auth_gate_enforces_three_layer_defense_and_u2_u3_isolation() {
     assert!(can_access_private_memory(EgressProfile::BrokeredStrict, true).is_ok());
     assert!(can_access_private_memory(EgressProfile::BrokeredStrict, false).is_ok());
 
-    // Cross-mode session resume boundary check (ADR-002 §2.1 #2).
+    // Complete 12-field session resume boundary check (ADR-002 §2.1 #2).
     let strict_key = ResumeBoundaryKey {
+        account_id: "acct-1".into(),
         workspace_id: "ws-std".into(),
+        buddy_id: "buddy-1".into(),
         session_id: "sess-1".into(),
+        device_id: "dev-1".into(),
         engine_identity: "codex".into(),
-        provider_account_id: "acct-1".into(),
+        provider_account_id: "prov-acct-1".into(),
         egress_profile: EgressProfile::BrokeredStrict,
         model: "gpt-5.4".into(),
         policy_generation: 1,
         memory_auth_version: 1,
+        baseline_digest: "sha256:0123456789abcdef".into(),
     };
     let mut sub_key = strict_key.clone();
     sub_key.egress_profile = EgressProfile::ScopedEgressSubscription;
+    assert!(!strict_key.can_resume(&sub_key));
     assert!(matches!(strict_key.ensure_compatible(&sub_key), Err(ProxyError::ResumeBoundaryViolation(_))));
 }
 
@@ -979,4 +982,413 @@ async fn live_macos_sandbox_exec_uds_probe_allows_single_uds_and_blocks_tcp_and_
     assert!(report.scratch_write_succeeded, "scratch write failed: {report:?}");
     assert!(report.direct_tcp_blocked, "direct TCP was NOT blocked: {report:?}");
     assert!(report.env_sanitized, "env was NOT sanitized: {report:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Astra Compliance Regression Tests (P0 Budget Conservation, P1 Missing Usage
+//    & Request-ID Stability, P1 Typed Per-Route Schemas)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn strict_broker_pricing_budget_overflow_reconciliation_and_freeze() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&upstream_hits);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = upstream_listener.accept().await {
+            let hits = Arc::clone(&hits_bg);
+            tokio::spawn(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                // Deliberately report usage far exceeding the pre-reserved upper bound!
+                let body = r#"{"id":"resp_overflow","usage":{"input_tokens":500,"output_tokens":500}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut vault = CredentialVault::new();
+    vault.insert("openai", ProviderAuth::Bearer(SecretString::new("sk-pricing-test-secret")));
+
+    let config = StrictBrokerConfig::new(
+        vault,
+        UpstreamTarget::HttpLocalTestOnly { addr: upstream_addr, host_header: "api.openai.com".into() },
+    );
+    let handle = StrictBrokerProxy::start_loopback(config).await.unwrap();
+
+    let mut allowed = BTreeSet::new();
+    allowed.insert("gpt-5.4".to_owned());
+
+    // Total sub-allowance = 150 units, max per-request = 150 units (pricing-v1: fixed=10, in=1, out=4).
+    let token = handle
+        .register_attempt(AttemptRegistration {
+            attempt_id: "att-overflow".into(),
+            workspace_id: "ws-1".into(),
+            provider_id: "openai".into(),
+            fence: 1,
+            policy_generation: 1,
+            allowed_models: allowed,
+            sub_allowance: BudgetSubAllowance::new(150, 150, "pricing-v1").unwrap(),
+        })
+        .unwrap();
+    let eph = token.expose_channel_token().to_owned();
+
+    // (a) Untrusted client hint header MUST NOT lower pricing-derived reservation:
+    //     max_output_tokens=100 => 10 + (2+8)*1 + 100*4 = 420 units > 150 total => rejected BEFORE dialing!
+    let spoof_body = r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":100}"#;
+    let unaffordable_with_spoof_hdr = format!(
+        "POST /v1/responses HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         X-Wovra-Attempt-Token: {eph}\r\n\
+         X-Wovra-Request-Id: req-spoof-1\r\n\
+         X-Wovra-Reserve-Units: 1\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {spoof_body}",
+        spoof_body.len()
+    );
+    let resp = send_raw_http_over_endpoint(handle.endpoint(), &unaffordable_with_spoof_hdr).await;
+    assert!(resp.starts_with("HTTP/1.1 402"), "resp={resp}");
+    assert!(resp.contains("budget_exceeded"));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0, "unaffordable request dialed upstream!");
+
+    // (b) Affordable request (max_output_tokens=10 => 10 + (2+8)*1 + 10*4 = 60 units reserved)
+    //     receives upstream reported usage = 10 + 500*1 + 500*4 = 2510 > 60!
+    //     MUST record BudgetOverflowPendingReconciliation, return 409, freeze attempt, and keep
+    //     strict conservation: spent(0) + reserved(0) + locked(60) <= total(150)!
+    let req_ok = build_post_request(
+        "/v1/responses",
+        &eph,
+        1,
+        Some("req-trigger-overflow"),
+        r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":10}"#,
+    );
+    let resp = send_raw_http_over_endpoint(handle.endpoint(), &req_ok).await;
+    assert!(resp.starts_with("HTTP/1.1 409"), "expected 409 overflow, got: {resp}");
+    assert!(resp.contains("budget_overflow_pending_reconciliation"));
+
+    let snap = handle.budget_snapshot("att-overflow").unwrap();
+    assert_eq!(snap.spent_units, 0, "spent must NOT be inflated on overflow");
+    assert_eq!(snap.reserved_in_flight_units, 0);
+    assert_eq!(snap.locked_unknown_units, 60);
+    assert_eq!(snap.remaining_units, 90);
+    assert!(
+        snap.spent_units + snap.reserved_in_flight_units + snap.locked_unknown_units <= snap.total_units,
+        "conservation invariant violated!"
+    );
+    assert!(snap.frozen_reason.is_some(), "attempt MUST be frozen after budget overflow");
+    assert!(matches!(
+        snap.requests.get("req-trigger-overflow"),
+        Some(RequestBudgetState::BudgetOverflowPendingReconciliation {
+            reserved: 60,
+            reported_actual: 2510,
+            ..
+        })
+    ));
+
+    // Any subsequent request on the frozen attempt MUST be rejected BEFORE dialing upstream!
+    let hits_before = upstream_hits.load(Ordering::SeqCst);
+    let next_req = build_post_request(
+        "/v1/responses",
+        &eph,
+        1,
+        Some("req-after-freeze"),
+        r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":5}"#,
+    );
+    let resp = send_raw_http_over_endpoint(handle.endpoint(), &next_req).await;
+    assert!(resp.starts_with("HTTP/1.1 409"), "resp={resp}");
+    assert!(resp.contains("budget_overflow_frozen"));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn strict_broker_requires_stable_request_id_and_locks_missing_usage_in_cost_unknown() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req_text.contains("mode:2xx-no-usage") {
+                    let body = r#"{"id":"resp_no_usage","output":"ok"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req_text.contains("mode:4xx-no-proof") {
+                    let body = r#"{"error":"upstream_400_unverified"}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"error":"pre_billing_auth_rejected"}"#;
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nX-Wovra-Zero-Bill-Proof: pre_billing_rejected\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut vault = CredentialVault::new();
+    vault.insert("openai", ProviderAuth::Bearer(SecretString::new("sk-reqid-test-secret")));
+    let config = StrictBrokerConfig::new(
+        vault,
+        UpstreamTarget::HttpLocalTestOnly { addr: upstream_addr, host_header: "api.openai.com".into() },
+    );
+    let handle = StrictBrokerProxy::start_loopback(config).await.unwrap();
+
+    let mut allowed = BTreeSet::new();
+    allowed.insert("gpt-5.4".to_owned());
+    let token = handle
+        .register_attempt(AttemptRegistration {
+            attempt_id: "att-usage".into(),
+            workspace_id: "ws-1".into(),
+            provider_id: "openai".into(),
+            fence: 1,
+            policy_generation: 1,
+            allowed_models: allowed,
+            sub_allowance: BudgetSubAllowance::new(1_000, 500, "pricing-v1").unwrap(),
+        })
+        .unwrap();
+    let eph = token.expose_channel_token().to_owned();
+
+    // 1. Missing X-Wovra-Request-Id MUST be rejected with 400 (no silent random ID generation!).
+    let no_id_req = build_post_request(
+        "/v1/responses",
+        &eph,
+        1,
+        None,
+        r#"{"model":"gpt-5.4","input":"hello","max_output_tokens":10}"#,
+    );
+    let resp = send_raw_http_over_endpoint(handle.endpoint(), &no_id_req).await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "resp={resp}");
+    assert!(resp.contains("missing_request_id"));
+
+    // 2. 2xx response WITHOUT verifiable usage MUST enter CostUnknown (NEVER fabricate Committed(reserved))!
+    let req_2xx = build_post_request(
+        "/v1/responses",
+        &eph,
+        1,
+        Some("req-2xx-missing-usage"),
+        r#"{"model":"gpt-5.4","input":"mode:2xx-no-usage","max_output_tokens":10}"#,
+    );
+    let resp = send_raw_http_over_endpoint(handle.endpoint(), &req_2xx).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+    let snap = handle.budget_snapshot("att-usage").unwrap();
+    assert_eq!(snap.spent_units, 0);
+    assert!(snap.locked_unknown_units > 0);
+    assert!(matches!(
+        snap.requests.get("req-2xx-missing-usage"),
+        Some(RequestBudgetState::CostUnknown { .. })
+    ));
+
+    // Retrying that same request_id MUST be refused!
+    let retry = send_raw_http_over_endpoint(handle.endpoint(), &req_2xx).await;
+    assert!(retry.starts_with("HTTP/1.1 409"), "retry={retry}");
+    assert!(retry.contains("cost_unknown_retry_refused"));
+
+    // 3. 4xx response WITHOUT explicit zero-bill proof MUST ALSO enter CostUnknown (NEVER assume 0)!
+    let locked_before = snap.locked_unknown_units;
+    let req_4xx_unverified = build_post_request(
+        "/v1/responses",
+        &eph,
+        1,
+        Some("req-4xx-unverified"),
+        r#"{"model":"gpt-5.4","input":"mode:4xx-no-proof","max_output_tokens":10}"#,
+    );
+    let resp = send_raw_http_over_endpoint(handle.endpoint(), &req_4xx_unverified).await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "resp={resp}");
+    let snap2 = handle.budget_snapshot("att-usage").unwrap();
+    assert!(snap2.locked_unknown_units > locked_before);
+    assert!(matches!(snap2.requests.get("req-4xx-unverified"), Some(RequestBudgetState::CostUnknown { .. })));
+
+    // 4. Verified pre-billing 401 WITH explicit X-Wovra-Zero-Bill-Proof commits 0 cleanly!
+    let req_4xx_proof = build_post_request(
+        "/v1/responses",
+        &eph,
+        1,
+        Some("req-401-zero-bill"),
+        r#"{"model":"gpt-5.4","input":"mode:401-proof","max_output_tokens":10}"#,
+    );
+    let resp = send_raw_http_over_endpoint(handle.endpoint(), &req_4xx_proof).await;
+    assert!(resp.starts_with("HTTP/1.1 401"), "resp={resp}");
+    let snap3 = handle.budget_snapshot("att-usage").unwrap();
+    assert_eq!(snap3.locked_unknown_units, snap2.locked_unknown_units);
+    assert!(matches!(
+        snap3.requests.get("req-401-zero-bill"),
+        Some(RequestBudgetState::Committed { actual_cost: 0 })
+    ));
+
+    // 5. Explicit reconciliation settles CostUnknown cleanly and returns unused remainder!
+    handle.reconcile_cost_unknown("att-usage", "req-2xx-missing-usage", 25).unwrap();
+    let snap4 = handle.budget_snapshot("att-usage").unwrap();
+    assert_eq!(snap4.spent_units, 25);
+    assert!(matches!(
+        snap4.requests.get("req-2xx-missing-usage"),
+        Some(RequestBudgetState::Committed { actual_cost: 25 })
+    ));
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn strict_broker_typed_route_schemas_accept_valid_and_reject_invalid_on_all_three_routes() {
+    let observed_bodies: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let obs_bg = Arc::clone(&observed_bodies);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = upstream_listener.accept().await {
+            let obs = Arc::clone(&obs_bg);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path =
+                    raw.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_owned();
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+                obs.lock().unwrap().push((path, body));
+
+                let reply = r#"{"id":"ok","usage":{"input_tokens":5,"output_tokens":5}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut vault = CredentialVault::new();
+    vault.insert("multi", ProviderAuth::Bearer(SecretString::new("sk-schema-test-key")));
+    let config = StrictBrokerConfig::new(
+        vault,
+        UpstreamTarget::HttpLocalTestOnly { addr: upstream_addr, host_header: "api.openai.com".into() },
+    );
+    let handle = StrictBrokerProxy::start_loopback(config).await.unwrap();
+
+    let mut allowed = BTreeSet::new();
+    allowed.insert("gpt-5.4".to_owned());
+    allowed.insert("claude-sonnet-4-5".to_owned());
+    let token = handle
+        .register_attempt(AttemptRegistration {
+            attempt_id: "att-schema".into(),
+            workspace_id: "ws-1".into(),
+            provider_id: "multi".into(),
+            fence: 1,
+            policy_generation: 1,
+            allowed_models: allowed,
+            sub_allowance: BudgetSubAllowance::new(100_000, 50_000, "pricing-v1").unwrap(),
+        })
+        .unwrap();
+    let eph = token.expose_channel_token().to_owned();
+
+    // 1. Valid requests across ALL 3 routes MUST succeed and forward re-serialized canonical JSON
+    //    (including materialized max_output_tokens / max_completion_tokens when omitted!).
+    let valid_cases = [
+        (
+            "/v1/responses",
+            "req-valid-responses",
+            r#"{"model":"gpt-5.4","input":"hello responses"}"#,
+            "max_output_tokens",
+        ),
+        (
+            "/v1/chat/completions",
+            "req-valid-chat",
+            r#"{"model":"gpt-5.4","messages":[{"role":"user","content":"hello chat"}]}"#,
+            "max_completion_tokens",
+        ),
+        (
+            "/v1/messages",
+            "req-valid-messages",
+            r#"{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hello claude"}]}"#,
+            "max_tokens",
+        ),
+    ];
+
+    for (path, req_id, body, expected_cap_field) in valid_cases {
+        let raw_req = build_post_request(path, &eph, 1, Some(req_id), body);
+        let resp = send_raw_http_over_endpoint(handle.endpoint(), &raw_req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "path={path} resp={resp}");
+        let obs = observed_bodies.lock().unwrap();
+        let (seen_path, seen_body) = obs.last().unwrap();
+        assert_eq!(seen_path, path);
+        assert!(
+            seen_body.contains(expected_cap_field),
+            "re-serialized upstream body for {path} missing {expected_cap_field}: {seen_body}"
+        );
+    }
+
+    // 2. Invalid/unknown fields, missing required fields, bad roles, or out-of-range caps MUST be
+    //    rejected with 400 BEFORE dialing upstream on ALL 3 routes!
+    let hits_before = observed_bodies.lock().unwrap().len();
+    let invalid_cases = [
+        // /v1/responses: unknown field
+        ("/v1/responses", r#"{"model":"gpt-5.4","input":"hi","smuggled_tool":"shell"}"#),
+        // /v1/responses: missing required `input`
+        ("/v1/responses", r#"{"model":"gpt-5.4","max_output_tokens":16}"#),
+        // /v1/responses: out-of-range max_output_tokens
+        ("/v1/responses", r#"{"model":"gpt-5.4","input":"hi","max_output_tokens":999999}"#),
+        // /v1/chat/completions: unknown field
+        (
+            "/v1/chat/completions",
+            r#"{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function"}]}"#,
+        ),
+        // /v1/chat/completions: empty messages
+        ("/v1/chat/completions", r#"{"model":"gpt-5.4","messages":[]}"#),
+        // /v1/chat/completions: both max_tokens and max_completion_tokens
+        (
+            "/v1/chat/completions",
+            r#"{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"max_completion_tokens":20}"#,
+        ),
+        // /v1/messages: missing required `max_tokens`
+        ("/v1/messages", r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#),
+        // /v1/messages: unknown field
+        (
+            "/v1/messages",
+            r#"{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"extra":true}"#,
+        ),
+        // /v1/messages: invalid Anthropic role
+        (
+            "/v1/messages",
+            r#"{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"system","content":"hi"}]}"#,
+        ),
+    ];
+
+    for (idx, (path, body)) in invalid_cases.into_iter().enumerate() {
+        let req_id = format!("req-invalid-{idx}");
+        let raw_req = build_post_request(path, &eph, 1, Some(&req_id), body);
+        let resp = send_raw_http_over_endpoint(handle.endpoint(), &raw_req).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "case {idx} ({path}) expected 400, got: {resp}");
+        assert!(resp.contains("invalid_request_schema"), "case {idx} ({path}) resp={resp}");
+    }
+    assert_eq!(
+        observed_bodies.lock().unwrap().len(),
+        hits_before,
+        "invalid schema requests must NEVER dial upstream!"
+    );
+
+    handle.shutdown();
 }

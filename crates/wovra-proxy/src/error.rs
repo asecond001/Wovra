@@ -73,8 +73,25 @@ pub enum ProxyError {
     #[error("request body invalid: {0}")]
     InvalidRequestBody(String),
 
+    #[error("missing or invalid stable X-Wovra-Request-Id header")]
+    MissingRequestId,
+
+    #[error("pricing schedule mismatch or missing model pricing: {0}")]
+    MissingModelPricing(String),
+
     #[error("budget sub-allowance exceeded (requested {requested}, remaining {remaining})")]
     BudgetExceeded { requested: u64, remaining: u64 },
+
+    #[error("budget arithmetic overflow or conservation violation: {0}")]
+    BudgetArithmeticOverflow(String),
+
+    #[error(
+        "budget overflow pending reconciliation for request '{request_id}' (reserved={reserved}, reported_actual={reported_actual})"
+    )]
+    BudgetOverflowPendingReconciliation { request_id: String, reserved: u64, reported_actual: u64 },
+
+    #[error("attempt budget is frozen pending reconciliation: {reason}")]
+    AttemptBudgetFrozen { reason: String },
 
     #[error("request '{request_id}' is in CostUnknown state; automatic retry is refused")]
     CostUnknownRetryRefused { request_id: String },

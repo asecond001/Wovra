@@ -307,45 +307,95 @@ pub fn can_access_private_memory(profile: EgressProfile, _memory_is_model_restri
     }
 }
 
-/// Session resume boundary key (ADR-002 §2.1 #2):
-/// Switching `egress_profile`, `engine_identity`, or `provider_account_id` MUST start a fresh
-/// session and NEVER reuse a session that may carry private context from `BrokeredStrict`.
+/// Complete 12-field session resume boundary key (ADR-002 §2.1 #2):
+/// `(account_id, workspace_id, buddy_id, session_id, device_id, engine_identity,
+///   provider_account_id, egress_profile, model, policy_generation, memory_auth_version,
+///   baseline_digest)`.
+///
+/// Changing ANY of the 12 fields—or deserializing an incomplete legacy record—forces a fresh
+/// session and NEVER reuses a session that may carry private context across boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResumeBoundaryKey {
+    pub account_id: String,
     pub workspace_id: String,
+    pub buddy_id: String,
     pub session_id: String,
+    pub device_id: String,
     pub engine_identity: String,
     pub provider_account_id: String,
     pub egress_profile: EgressProfile,
     pub model: String,
     pub policy_generation: u64,
     pub memory_auth_version: u64,
+    pub baseline_digest: String,
 }
 
 impl ResumeBoundaryKey {
+    /// Strictly deserializes a persisted resume key, rejecting any missing or unknown fields
+    /// (so incomplete legacy records always force a fresh session).
+    pub fn from_persisted_json(raw: &str) -> Result<Self> {
+        let key: Self = serde_json::from_str(raw)
+            .map_err(|e| ProxyError::ResumeBoundaryViolation(format!("invalid or legacy resume key: {e}")))?;
+        key.validate_non_empty()?;
+        Ok(key)
+    }
+
+    fn validate_non_empty(&self) -> Result<()> {
+        for (name, val) in [
+            ("account_id", &self.account_id),
+            ("workspace_id", &self.workspace_id),
+            ("buddy_id", &self.buddy_id),
+            ("session_id", &self.session_id),
+            ("device_id", &self.device_id),
+            ("engine_identity", &self.engine_identity),
+            ("provider_account_id", &self.provider_account_id),
+            ("model", &self.model),
+            ("baseline_digest", &self.baseline_digest),
+        ] {
+            if val.trim().is_empty() {
+                return Err(ProxyError::ResumeBoundaryViolation(format!(
+                    "resume key field '{name}' cannot be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` ONLY when all 12 boundary fields are valid and match identically.
+    pub fn can_resume(&self, requested: &Self) -> bool {
+        self.ensure_compatible(requested).is_ok()
+    }
+
     pub fn ensure_compatible(&self, requested: &Self) -> Result<()> {
+        self.validate_non_empty()?;
+        requested.validate_non_empty()?;
         if self.egress_profile != requested.egress_profile {
             return Err(ProxyError::ResumeBoundaryViolation(format!(
                 "egress_profile changed from {:?} to {:?}",
                 self.egress_profile, requested.egress_profile
             )));
         }
-        if self.engine_identity != requested.engine_identity
-            || self.provider_account_id != requested.provider_account_id
-        {
-            return Err(ProxyError::ResumeBoundaryViolation(
-                "engine_identity or provider_account_id changed".into(),
-            ));
+        for (field, lhs, rhs) in [
+            ("account_id", &self.account_id, &requested.account_id),
+            ("workspace_id", &self.workspace_id, &requested.workspace_id),
+            ("buddy_id", &self.buddy_id, &requested.buddy_id),
+            ("session_id", &self.session_id, &requested.session_id),
+            ("device_id", &self.device_id, &requested.device_id),
+            ("engine_identity", &self.engine_identity, &requested.engine_identity),
+            ("provider_account_id", &self.provider_account_id, &requested.provider_account_id),
+            ("model", &self.model, &requested.model),
+            ("baseline_digest", &self.baseline_digest, &requested.baseline_digest),
+        ] {
+            if lhs != rhs {
+                return Err(ProxyError::ResumeBoundaryViolation(format!("{field} changed")));
+            }
         }
-        if self.workspace_id != requested.workspace_id
-            || self.session_id != requested.session_id
-            || self.model != requested.model
-            || self.policy_generation != requested.policy_generation
-            || self.memory_auth_version != requested.memory_auth_version
-        {
-            return Err(ProxyError::ResumeBoundaryViolation(
-                "workspace, session, model, policy_generation, or memory_auth_version changed".into(),
-            ));
+        if self.policy_generation != requested.policy_generation {
+            return Err(ProxyError::ResumeBoundaryViolation("policy_generation changed".into()));
+        }
+        if self.memory_auth_version != requested.memory_auth_version {
+            return Err(ProxyError::ResumeBoundaryViolation("memory_auth_version changed".into()));
         }
         Ok(())
     }
@@ -365,6 +415,23 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn sample_resume_key() -> ResumeBoundaryKey {
+        ResumeBoundaryKey {
+            account_id: "acct-user-1".into(),
+            workspace_id: "ws-std".into(),
+            buddy_id: "buddy-main".into(),
+            session_id: "sess-1".into(),
+            device_id: "dev-mbp-1".into(),
+            engine_identity: "codex-acp-1.12.0".into(),
+            provider_account_id: "prov-openai-1".into(),
+            egress_profile: EgressProfile::BrokeredStrict,
+            model: "gpt-5.4".into(),
+            policy_generation: 3,
+            memory_auth_version: 2,
+            baseline_digest: "sha256:abcdef0123456789".into(),
+        }
+    }
+
     #[test]
     fn buddy_private_memory_always_requires_brokered_strict() {
         for restricted in [false, true] {
@@ -374,5 +441,56 @@ mod tests {
             ));
             assert!(can_access_private_memory(EgressProfile::BrokeredStrict, restricted).is_ok());
         }
+    }
+
+    #[test]
+    fn resume_boundary_key_rejects_change_in_any_of_12_fields_and_legacy_records() {
+        let base = sample_resume_key();
+        assert!(base.can_resume(&base));
+
+        type KeyMutator = fn(&mut ResumeBoundaryKey);
+        let mutations: [(&str, KeyMutator); 12] = [
+            ("account_id", |k| k.account_id = "acct-other".into()),
+            ("workspace_id", |k| k.workspace_id = "ws-other".into()),
+            ("buddy_id", |k| k.buddy_id = "buddy-other".into()),
+            ("session_id", |k| k.session_id = "sess-other".into()),
+            ("device_id", |k| k.device_id = "dev-other".into()),
+            ("engine_identity", |k| k.engine_identity = "claude-acp".into()),
+            ("provider_account_id", |k| k.provider_account_id = "prov-other".into()),
+            ("egress_profile", |k| k.egress_profile = EgressProfile::ScopedEgressSubscription),
+            ("model", |k| k.model = "claude-sonnet-4-5".into()),
+            ("policy_generation", |k| k.policy_generation += 1),
+            ("memory_auth_version", |k| k.memory_auth_version += 1),
+            ("baseline_digest", |k| k.baseline_digest = "sha256:999999".into()),
+        ];
+
+        for (field, mutate) in mutations {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(!base.can_resume(&changed), "changing {field} MUST disallow resume");
+            assert!(
+                matches!(base.ensure_compatible(&changed), Err(ProxyError::ResumeBoundaryViolation(_))),
+                "changing {field} MUST return ResumeBoundaryViolation"
+            );
+        }
+
+        // Strict deserialization: valid 12-field JSON round-trips; legacy 8-field record fails!
+        let serialized = serde_json::to_string(&base).unwrap();
+        assert_eq!(ResumeBoundaryKey::from_persisted_json(&serialized).unwrap(), base);
+
+        let legacy_json = r#"{
+            "workspace_id": "ws-std",
+            "session_id": "sess-1",
+            "engine_identity": "codex-acp-1.12.0",
+            "provider_account_id": "prov-openai-1",
+            "egress_profile": "brokered_strict",
+            "model": "gpt-5.4",
+            "policy_generation": 3,
+            "memory_auth_version": 2
+        }"#;
+        assert!(matches!(
+            ResumeBoundaryKey::from_persisted_json(legacy_json),
+            Err(ProxyError::ResumeBoundaryViolation(_))
+        ));
     }
 }

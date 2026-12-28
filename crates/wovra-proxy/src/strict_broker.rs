@@ -355,27 +355,489 @@ impl SanitizedToolEnv {
 }
 
 // ---------------------------------------------------------------------------
+// Frozen Pricing Schedule & Strict Typed Per-Route Schemas (ADR-002 §1.4, §2.3)
+// ---------------------------------------------------------------------------
+
+/// Per-model frozen pricing rate and output ceiling (integer micro-units per token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPricing {
+    /// Cost in budget units per input token.
+    pub input_unit_per_token: u64,
+    /// Cost in budget units per output token.
+    pub output_unit_per_token: u64,
+    /// Fixed per-request overhead in budget units.
+    pub fixed_request_units: u64,
+    /// Hard maximum allowed `max_output_tokens` / `max_tokens` for this model.
+    pub max_allowed_output_tokens: u64,
+    /// Default output token ceiling materialized into requests that omit an explicit cap.
+    pub default_max_output_tokens: u64,
+}
+
+impl ModelPricing {
+    pub fn validate(&self, model: &str) -> Result<()> {
+        if self.max_allowed_output_tokens == 0
+            || self.default_max_output_tokens == 0
+            || self.default_max_output_tokens > self.max_allowed_output_tokens
+        {
+            return Err(ProxyError::InvalidConfig(format!(
+                "invalid output token bounds in pricing for model '{model}'"
+            )));
+        }
+        if self.input_unit_per_token == 0 && self.output_unit_per_token == 0 && self.fixed_request_units == 0
+        {
+            return Err(ProxyError::InvalidConfig(format!("model '{model}' pricing cannot be all-zero")));
+        }
+        Ok(())
+    }
+}
+
+/// Frozen pricing schedule bound to an immutable `pricing_version` (ADR-002 §1.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingSchedule {
+    pub pricing_version: String,
+    pub models: BTreeMap<String, ModelPricing>,
+}
+
+impl PricingSchedule {
+    pub fn new(pricing_version: impl Into<String>, models: BTreeMap<String, ModelPricing>) -> Result<Self> {
+        let schedule = Self { pricing_version: pricing_version.into(), models };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+
+    /// Returns the default frozen pricing schedule (`pricing-v1`) covering standard models.
+    pub fn default_frozen() -> Self {
+        let mut models = BTreeMap::new();
+        let standard = ModelPricing {
+            input_unit_per_token: 1,
+            output_unit_per_token: 4,
+            fixed_request_units: 10,
+            max_allowed_output_tokens: 16_384,
+            default_max_output_tokens: 1_024,
+        };
+        for model in ["gpt-5.4", "gpt-4.1", "claude-sonnet-4-5", "claude-opus-4-1"] {
+            models.insert(model.to_owned(), standard.clone());
+        }
+        Self { pricing_version: "pricing-v1".into(), models }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.pricing_version.trim().is_empty() {
+            return Err(ProxyError::InvalidConfig("pricing_version cannot be empty".into()));
+        }
+        if self.models.is_empty() {
+            return Err(ProxyError::InvalidConfig("pricing schedule models cannot be empty".into()));
+        }
+        for (model, pricing) in &self.models {
+            if model.trim().is_empty() {
+                return Err(ProxyError::InvalidConfig("model name in pricing schedule is empty".into()));
+            }
+            pricing.validate(model)?;
+        }
+        Ok(())
+    }
+
+    pub fn model_pricing(&self, model: &str) -> Result<&ModelPricing> {
+        self.models.get(model).ok_or_else(|| {
+            ProxyError::MissingModelPricing(format!(
+                "model '{model}' is not present in frozen pricing schedule '{}'",
+                self.pricing_version
+            ))
+        })
+    }
+
+    /// Computes a verifiable worst-case upper-bound budget reservation directly from the
+    /// validated typed request and frozen per-model rates using strictly checked arithmetic.
+    pub fn compute_upper_bound_cost(&self, req: &ValidatedRouteRequest) -> Result<u64> {
+        let pricing = self.model_pricing(req.model())?;
+        let input_tokens_upper = req.input_token_upper_bound()?;
+        let output_tokens_upper = req.max_output_tokens();
+        let input_cost = input_tokens_upper
+            .checked_mul(pricing.input_unit_per_token)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("input cost overflow".into()))?;
+        let output_cost = output_tokens_upper
+            .checked_mul(pricing.output_unit_per_token)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("output cost overflow".into()))?;
+        pricing
+            .fixed_request_units
+            .checked_add(input_cost)
+            .and_then(|v| v.checked_add(output_cost))
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("total upper-bound cost overflow".into()))
+    }
+
+    /// Computes actual cost from verified upstream usage under the SAME frozen pricing schedule.
+    fn compute_actual_cost(&self, model: &str, usage: &ReportedUsage) -> Result<u64> {
+        match usage {
+            ReportedUsage::DirectUnits(units) => Ok(*units),
+            ReportedUsage::Split { input_tokens, output_tokens } => {
+                let pricing = self.model_pricing(model)?;
+                let input_cost = input_tokens.checked_mul(pricing.input_unit_per_token).ok_or_else(|| {
+                    ProxyError::BudgetArithmeticOverflow("actual input cost overflow".into())
+                })?;
+                let output_cost =
+                    output_tokens.checked_mul(pricing.output_unit_per_token).ok_or_else(|| {
+                        ProxyError::BudgetArithmeticOverflow("actual output cost overflow".into())
+                    })?;
+                pricing
+                    .fixed_request_units
+                    .checked_add(input_cost)
+                    .and_then(|v| v.checked_add(output_cost))
+                    .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("actual total cost overflow".into()))
+            }
+            ReportedUsage::TotalTokens(total) => {
+                let pricing = self.model_pricing(model)?;
+                let max_rate = pricing.input_unit_per_token.max(pricing.output_unit_per_token);
+                let token_cost = total.checked_mul(max_rate).ok_or_else(|| {
+                    ProxyError::BudgetArithmeticOverflow("actual total token cost overflow".into())
+                })?;
+                pricing
+                    .fixed_request_units
+                    .checked_add(token_cost)
+                    .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("actual total cost overflow".into()))
+            }
+        }
+    }
+}
+
+/// Message item for `/v1/responses` (`ResponsesRequestV1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesMessageV1 {
+    pub role: String,
+    pub content: String,
+}
+
+/// Strict typed input for `/v1/responses` (`ResponsesRequestV1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponsesInputV1 {
+    Text(String),
+    Messages(Vec<ResponsesMessageV1>),
+}
+
+/// Strict versioned schema for `POST /v1/responses`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesRequestV1 {
+    pub model: String,
+    pub input: ResponsesInputV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+}
+
+/// Message item for `/v1/chat/completions` (`ChatCompletionsRequestV1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageV1 {
+    pub role: String,
+    pub content: String,
+}
+
+/// Strict versioned schema for `POST /v1/chat/completions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatCompletionsRequestV1 {
+    pub model: String,
+    pub messages: Vec<ChatMessageV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Vec<String>>,
+}
+
+/// Message item for `/v1/messages` (`MessagesRequestV1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnthropicMessageV1 {
+    pub role: String,
+    pub content: String,
+}
+
+/// Strict versioned schema for `POST /v1/messages` (Anthropic Messages API).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessagesRequestV1 {
+    pub model: String,
+    pub max_tokens: u64,
+    pub messages: Vec<AnthropicMessageV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
+}
+
+/// Validated, normalized request for one of the 3 official `BrokeredStrict` routes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValidatedRouteRequest {
+    Responses(ResponsesRequestV1),
+    ChatCompletions(ChatCompletionsRequestV1),
+    Messages(MessagesRequestV1),
+}
+
+fn validate_sampling(temperature: Option<f64>, max_temp: f64, top_p: Option<f64>) -> Result<()> {
+    if let Some(t) = temperature
+        && (!t.is_finite() || !(0.0..=max_temp).contains(&t))
+    {
+        return Err(ProxyError::InvalidRequestBody(format!(
+            "temperature must be finite and within 0.0..={max_temp}"
+        )));
+    }
+    if let Some(p) = top_p
+        && (!p.is_finite() || !(0.0..=1.0).contains(&p))
+    {
+        return Err(ProxyError::InvalidRequestBody("top_p must be finite and within 0.0..=1.0".into()));
+    }
+    Ok(())
+}
+
+impl ValidatedRouteRequest {
+    /// Parses, strictly validates (`#[serde(deny_unknown_fields)]`), and bounds the output token
+    /// ceiling of an incoming JSON request against `pricing_schedule`.
+    pub fn parse_and_validate(
+        path: &str,
+        raw_body: &[u8],
+        pricing_schedule: &PricingSchedule,
+    ) -> Result<Self> {
+        match path {
+            "/v1/responses" => {
+                let mut req: ResponsesRequestV1 = serde_json::from_slice(raw_body).map_err(|e| {
+                    ProxyError::InvalidRequestBody(format!("/v1/responses schema invalid: {e}"))
+                })?;
+                if req.model.trim().is_empty() {
+                    return Err(ProxyError::InvalidRequestBody("model must be non-empty".into()));
+                }
+                match &req.input {
+                    ResponsesInputV1::Text(s) if s.is_empty() => {
+                        return Err(ProxyError::InvalidRequestBody("input text cannot be empty".into()));
+                    }
+                    ResponsesInputV1::Messages(msgs) => {
+                        if msgs.is_empty() {
+                            return Err(ProxyError::InvalidRequestBody(
+                                "input messages cannot be empty".into(),
+                            ));
+                        }
+                        for m in msgs {
+                            if !matches!(m.role.as_str(), "system" | "developer" | "user" | "assistant") {
+                                return Err(ProxyError::InvalidRequestBody(format!(
+                                    "unsupported role '{}'",
+                                    m.role
+                                )));
+                            }
+                        }
+                    }
+                    ResponsesInputV1::Text(_) => {}
+                }
+                validate_sampling(req.temperature, 2.0, req.top_p)?;
+                let pricing = pricing_schedule.model_pricing(&req.model)?;
+                let cap = req.max_output_tokens.unwrap_or(pricing.default_max_output_tokens);
+                if cap == 0 || cap > pricing.max_allowed_output_tokens {
+                    return Err(ProxyError::InvalidRequestBody(format!(
+                        "max_output_tokens {cap} outside 1..={}",
+                        pricing.max_allowed_output_tokens
+                    )));
+                }
+                // Always materialize explicit output cap so upstream enforces the exact reserved ceiling!
+                req.max_output_tokens = Some(cap);
+                Ok(Self::Responses(req))
+            }
+            "/v1/chat/completions" => {
+                let mut req: ChatCompletionsRequestV1 = serde_json::from_slice(raw_body).map_err(|e| {
+                    ProxyError::InvalidRequestBody(format!("/v1/chat/completions schema invalid: {e}"))
+                })?;
+                if req.model.trim().is_empty() {
+                    return Err(ProxyError::InvalidRequestBody("model must be non-empty".into()));
+                }
+                if req.messages.is_empty() {
+                    return Err(ProxyError::InvalidRequestBody("messages cannot be empty".into()));
+                }
+                for m in &req.messages {
+                    if !matches!(m.role.as_str(), "system" | "developer" | "user" | "assistant") {
+                        return Err(ProxyError::InvalidRequestBody(format!("unsupported role '{}'", m.role)));
+                    }
+                }
+                if req.max_tokens.is_some() && req.max_completion_tokens.is_some() {
+                    return Err(ProxyError::InvalidRequestBody(
+                        "specify at most one of max_tokens or max_completion_tokens".into(),
+                    ));
+                }
+                validate_sampling(req.temperature, 2.0, req.top_p)?;
+                let pricing = pricing_schedule.model_pricing(&req.model)?;
+                let cap =
+                    req.max_completion_tokens.or(req.max_tokens).unwrap_or(pricing.default_max_output_tokens);
+                if cap == 0 || cap > pricing.max_allowed_output_tokens {
+                    return Err(ProxyError::InvalidRequestBody(format!(
+                        "max_tokens/max_completion_tokens {cap} outside 1..={}",
+                        pricing.max_allowed_output_tokens
+                    )));
+                }
+                if req.max_tokens.is_none() && req.max_completion_tokens.is_none() {
+                    req.max_completion_tokens = Some(cap);
+                }
+                Ok(Self::ChatCompletions(req))
+            }
+            "/v1/messages" => {
+                let req: MessagesRequestV1 = serde_json::from_slice(raw_body).map_err(|e| {
+                    ProxyError::InvalidRequestBody(format!("/v1/messages schema invalid: {e}"))
+                })?;
+                if req.model.trim().is_empty() {
+                    return Err(ProxyError::InvalidRequestBody("model must be non-empty".into()));
+                }
+                if req.messages.is_empty() {
+                    return Err(ProxyError::InvalidRequestBody("messages cannot be empty".into()));
+                }
+                for m in &req.messages {
+                    if !matches!(m.role.as_str(), "user" | "assistant") {
+                        return Err(ProxyError::InvalidRequestBody(format!(
+                            "unsupported Anthropic role '{}'",
+                            m.role
+                        )));
+                    }
+                }
+                validate_sampling(req.temperature, 1.0, req.top_p)?;
+                let pricing = pricing_schedule.model_pricing(&req.model)?;
+                if req.max_tokens == 0 || req.max_tokens > pricing.max_allowed_output_tokens {
+                    return Err(ProxyError::InvalidRequestBody(format!(
+                        "max_tokens {} outside 1..={}",
+                        req.max_tokens, pricing.max_allowed_output_tokens
+                    )));
+                }
+                Ok(Self::Messages(req))
+            }
+            other => Err(ProxyError::DisallowedRoute { method: "POST".into(), path: other.to_owned() }),
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Responses(r) => &r.model,
+            Self::ChatCompletions(r) => &r.model,
+            Self::Messages(r) => &r.model,
+        }
+    }
+
+    pub fn max_output_tokens(&self) -> u64 {
+        match self {
+            Self::Responses(r) => r.max_output_tokens.unwrap_or(0),
+            Self::ChatCompletions(r) => r.max_completion_tokens.or(r.max_tokens).unwrap_or(0),
+            Self::Messages(r) => r.max_tokens,
+        }
+    }
+
+    /// Conservative worst-case upper bound on input tokens derived solely from the validated
+    /// typed request (at most 1 BPE token per UTF-8 byte + 8 framing tokens per message).
+    pub fn input_token_upper_bound(&self) -> Result<u64> {
+        let mut total: u64 = 0;
+        let add = |acc: &mut u64, n: u64| -> Result<()> {
+            *acc = acc
+                .checked_add(n)
+                .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("input token bound overflow".into()))?;
+            Ok(())
+        };
+        match self {
+            Self::Responses(r) => {
+                if let Some(inst) = &r.instructions {
+                    add(&mut total, inst.len() as u64)?;
+                    add(&mut total, 8)?;
+                }
+                match &r.input {
+                    ResponsesInputV1::Text(s) => {
+                        add(&mut total, s.len() as u64)?;
+                        add(&mut total, 8)?;
+                    }
+                    ResponsesInputV1::Messages(msgs) => {
+                        for m in msgs {
+                            add(&mut total, m.role.len() as u64)?;
+                            add(&mut total, m.content.len() as u64)?;
+                            add(&mut total, 8)?;
+                        }
+                    }
+                }
+            }
+            Self::ChatCompletions(r) => {
+                for m in &r.messages {
+                    add(&mut total, m.role.len() as u64)?;
+                    add(&mut total, m.content.len() as u64)?;
+                    add(&mut total, 8)?;
+                }
+            }
+            Self::Messages(r) => {
+                if let Some(sys) = &r.system {
+                    add(&mut total, sys.len() as u64)?;
+                    add(&mut total, 8)?;
+                }
+                for m in &r.messages {
+                    add(&mut total, m.role.len() as u64)?;
+                    add(&mut total, m.content.len() as u64)?;
+                    add(&mut total, 8)?;
+                }
+            }
+        }
+        Ok(total.max(1))
+    }
+
+    /// Re-serializes ONLY the validated typed request struct for outbound upstream transmission
+    /// (never forwarding raw unvalidated client JSON bytes).
+    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>> {
+        let bytes = match self {
+            Self::Responses(r) => serde_json::to_vec(r),
+            Self::ChatCompletions(r) => serde_json::to_vec(r),
+            Self::Messages(r) => serde_json::to_vec(r),
+        }
+        .map_err(|e| ProxyError::InvalidRequestBody(format!("failed to serialize validated request: {e}")))?;
+        Ok(bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Budget Sub-Allowance & Per-Request Cost Accounting (ADR-002 §1.4)
 // ---------------------------------------------------------------------------
 
-/// Exclusive bounded budget sub-allowance allocated to a single attempt.
+/// Exclusive bounded budget sub-allowance allocated to a single attempt, bound to a frozen
+/// `pricing_version`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSubAllowance {
     pub total_units: u64,
-    pub default_request_reserve: u64,
     pub max_per_request_reserve: u64,
+    pub pricing_version: String,
 }
 
 impl BudgetSubAllowance {
-    pub fn new(total_units: u64, default_request_reserve: u64, max_per_request_reserve: u64) -> Result<Self> {
-        if total_units == 0
-            || default_request_reserve == 0
-            || max_per_request_reserve == 0
-            || default_request_reserve > max_per_request_reserve
-        {
+    pub fn new(
+        total_units: u64,
+        max_per_request_reserve: u64,
+        pricing_version: impl Into<String>,
+    ) -> Result<Self> {
+        let pricing_version = pricing_version.into();
+        if total_units == 0 || max_per_request_reserve == 0 || pricing_version.trim().is_empty() {
             return Err(ProxyError::InvalidConfig("invalid BudgetSubAllowance bounds".into()));
         }
-        Ok(Self { total_units, default_request_reserve, max_per_request_reserve })
+        Ok(Self { total_units, max_per_request_reserve, pricing_version })
     }
 }
 
@@ -385,15 +847,18 @@ pub enum RequestBudgetState {
     Committed { actual_cost: u64 },
     Released,
     CostUnknown { reserved: u64, reason: String },
+    BudgetOverflowPendingReconciliation { reserved: u64, reported_actual: u64, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSnapshot {
     pub total_units: u64,
+    pub pricing_version: String,
     pub spent_units: u64,
     pub reserved_in_flight_units: u64,
     pub locked_unknown_units: u64,
     pub remaining_units: u64,
+    pub frozen_reason: Option<String>,
     pub requests: BTreeMap<String, RequestBudgetState>,
 }
 
@@ -403,6 +868,7 @@ struct AttemptBudgetLedger {
     spent_units: u64,
     reserved_in_flight_units: u64,
     locked_unknown_units: u64,
+    frozen_reason: Option<String>,
     requests: BTreeMap<String, RequestBudgetState>,
 }
 
@@ -413,24 +879,51 @@ impl AttemptBudgetLedger {
             spent_units: 0,
             reserved_in_flight_units: 0,
             locked_unknown_units: 0,
+            frozen_reason: None,
             requests: BTreeMap::new(),
         }
     }
 
-    fn remaining(&self) -> u64 {
+    /// Strict checked conservation check: `spent + reserved + locked <= total_units`.
+    fn accounted_total(&self) -> Result<u64> {
+        let accounted = self
+            .spent_units
+            .checked_add(self.reserved_in_flight_units)
+            .and_then(|v| v.checked_add(self.locked_unknown_units))
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("ledger sum overflow".into()))?;
+        if accounted > self.config.total_units {
+            return Err(ProxyError::BudgetArithmeticOverflow(format!(
+                "budget conservation violated: accounted {accounted} > total {}",
+                self.config.total_units
+            )));
+        }
+        Ok(accounted)
+    }
+
+    fn remaining(&self) -> Result<u64> {
+        let accounted = self.accounted_total()?;
         self.config
             .total_units
-            .saturating_sub(self.spent_units)
-            .saturating_sub(self.reserved_in_flight_units)
-            .saturating_sub(self.locked_unknown_units)
+            .checked_sub(accounted)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("remaining underflow".into()))
     }
 
     fn reserve(&mut self, request_id: &str, amount: u64) -> Result<u64> {
+        if let Some(reason) = &self.frozen_reason {
+            return Err(ProxyError::AttemptBudgetFrozen { reason: reason.clone() });
+        }
         if let Some(existing) = self.requests.get(request_id) {
             return match existing {
                 RequestBudgetState::CostUnknown { .. } => {
                     Err(ProxyError::CostUnknownRetryRefused { request_id: request_id.to_owned() })
                 }
+                RequestBudgetState::BudgetOverflowPendingReconciliation {
+                    reserved, reported_actual, ..
+                } => Err(ProxyError::BudgetOverflowPendingReconciliation {
+                    request_id: request_id.to_owned(),
+                    reserved: *reserved,
+                    reported_actual: *reported_actual,
+                }),
                 RequestBudgetState::Reserved { .. } => {
                     Err(ProxyError::DuplicateInFlightRequest { request_id: request_id.to_owned() })
                 }
@@ -447,54 +940,187 @@ impl AttemptBudgetLedger {
     }
 
     fn reserve_fresh(&mut self, request_id: &str, amount: u64) -> Result<u64> {
+        let rem = self.remaining()?;
         if amount == 0 || amount > self.config.max_per_request_reserve {
             return Err(ProxyError::BudgetExceeded {
                 requested: amount,
-                remaining: self.remaining().min(self.config.max_per_request_reserve),
+                remaining: rem.min(self.config.max_per_request_reserve),
             });
         }
-        let rem = self.remaining();
         if amount > rem {
             return Err(ProxyError::BudgetExceeded { requested: amount, remaining: rem });
         }
-        self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_add(amount);
+        let next_reserved = self
+            .reserved_in_flight_units
+            .checked_add(amount)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reserved_in_flight overflow".into()))?;
+        let next_accounted = self
+            .spent_units
+            .checked_add(next_reserved)
+            .and_then(|v| v.checked_add(self.locked_unknown_units))
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("accounted total overflow".into()))?;
+        if next_accounted > self.config.total_units {
+            return Err(ProxyError::BudgetExceeded { requested: amount, remaining: rem });
+        }
+        self.reserved_in_flight_units = next_reserved;
         self.requests.insert(request_id.to_owned(), RequestBudgetState::Reserved { amount });
         Ok(amount)
     }
 
-    fn commit(&mut self, request_id: &str, actual_cost: u64) {
-        if let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() {
-            self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_sub(amount);
-            self.spent_units = self.spent_units.saturating_add(actual_cost);
-            self.requests.insert(request_id.to_owned(), RequestBudgetState::Committed { actual_cost });
+    /// Commits verified `actual_cost` strictly using checked arithmetic.
+    /// If `actual_cost > reserved` or any checked operation overflows/exceeds `total_units`,
+    /// NEVER truncates or violates conservation: locks `reserved` into `locked_unknown_units`,
+    /// records `BudgetOverflowPendingReconciliation`, freezes the attempt, and returns `Err`.
+    fn commit(&mut self, request_id: &str, actual_cost: u64) -> Result<()> {
+        let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() else {
+            return Err(ProxyError::InvalidConfig(format!(
+                "cannot commit request '{request_id}' not in Reserved state"
+            )));
+        };
+        let next_reserved = self
+            .reserved_in_flight_units
+            .checked_sub(amount)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reserved_in_flight underflow".into()))?;
+
+        let overflow_reason = if actual_cost > amount {
+            Some(format!("reported actual cost {actual_cost} exceeds pre-reserved upper bound {amount}"))
+        } else {
+            match self
+                .spent_units
+                .checked_add(actual_cost)
+                .and_then(|s| s.checked_add(next_reserved))
+                .and_then(|a| a.checked_add(self.locked_unknown_units))
+            {
+                Some(total_after) if total_after <= self.config.total_units => None,
+                Some(total_after) => Some(format!(
+                    "commit would exceed total sub-allowance ({total_after} > {})",
+                    self.config.total_units
+                )),
+                None => Some("checked arithmetic overflow committing actual cost".into()),
+            }
+        };
+
+        if let Some(reason) = overflow_reason {
+            let next_locked = self
+                .locked_unknown_units
+                .checked_add(amount)
+                .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("locked_unknown overflow".into()))?;
+            self.reserved_in_flight_units = next_reserved;
+            self.locked_unknown_units = next_locked;
+            self.frozen_reason = Some(reason.clone());
+            self.requests.insert(
+                request_id.to_owned(),
+                RequestBudgetState::BudgetOverflowPendingReconciliation {
+                    reserved: amount,
+                    reported_actual: actual_cost,
+                    reason,
+                },
+            );
+            self.accounted_total()?;
+            return Err(ProxyError::BudgetOverflowPendingReconciliation {
+                request_id: request_id.to_owned(),
+                reserved: amount,
+                reported_actual: actual_cost,
+            });
         }
+
+        self.reserved_in_flight_units = next_reserved;
+        self.spent_units = self
+            .spent_units
+            .checked_add(actual_cost)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("spent_units overflow".into()))?;
+        self.requests.insert(request_id.to_owned(), RequestBudgetState::Committed { actual_cost });
+        self.accounted_total()?;
+        Ok(())
     }
 
-    fn release(&mut self, request_id: &str) {
+    fn release(&mut self, request_id: &str) -> Result<()> {
         if let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() {
-            self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_sub(amount);
+            self.reserved_in_flight_units = self
+                .reserved_in_flight_units
+                .checked_sub(amount)
+                .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("release underflow".into()))?;
             self.requests.insert(request_id.to_owned(), RequestBudgetState::Released);
+            self.accounted_total()?;
         }
+        Ok(())
     }
 
-    fn mark_cost_unknown(&mut self, request_id: &str, reason: impl Into<String>) {
+    fn mark_cost_unknown(&mut self, request_id: &str, reason: impl Into<String>) -> Result<()> {
         if let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() {
-            self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_sub(amount);
-            self.locked_unknown_units = self.locked_unknown_units.saturating_add(amount);
+            let next_reserved = self
+                .reserved_in_flight_units
+                .checked_sub(amount)
+                .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("cost_unknown underflow".into()))?;
+            let next_locked = self
+                .locked_unknown_units
+                .checked_add(amount)
+                .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("cost_unknown lock overflow".into()))?;
+            self.reserved_in_flight_units = next_reserved;
+            self.locked_unknown_units = next_locked;
             self.requests.insert(
                 request_id.to_owned(),
                 RequestBudgetState::CostUnknown { reserved: amount, reason: reason.into() },
             );
+            self.accounted_total()?;
         }
+        Ok(())
+    }
+
+    /// Explicitly settles a `CostUnknown` entry once verified upstream billing arrives.
+    fn reconcile_cost_unknown(&mut self, request_id: &str, verified_actual_cost: u64) -> Result<()> {
+        let Some(RequestBudgetState::CostUnknown { reserved, .. }) = self.requests.get(request_id).cloned()
+        else {
+            return Err(ProxyError::InvalidConfig(format!(
+                "request '{request_id}' is not in CostUnknown state"
+            )));
+        };
+        if verified_actual_cost > reserved {
+            let reason = format!(
+                "reconciled actual cost {verified_actual_cost} exceeds locked reservation {reserved}"
+            );
+            self.frozen_reason = Some(reason.clone());
+            self.requests.insert(
+                request_id.to_owned(),
+                RequestBudgetState::BudgetOverflowPendingReconciliation {
+                    reserved,
+                    reported_actual: verified_actual_cost,
+                    reason,
+                },
+            );
+            return Err(ProxyError::BudgetOverflowPendingReconciliation {
+                request_id: request_id.to_owned(),
+                reserved,
+                reported_actual: verified_actual_cost,
+            });
+        }
+        let next_locked = self
+            .locked_unknown_units
+            .checked_sub(reserved)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile lock underflow".into()))?;
+        let next_spent = self
+            .spent_units
+            .checked_add(verified_actual_cost)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile spent overflow".into()))?;
+        self.locked_unknown_units = next_locked;
+        self.spent_units = next_spent;
+        self.requests.insert(
+            request_id.to_owned(),
+            RequestBudgetState::Committed { actual_cost: verified_actual_cost },
+        );
+        self.accounted_total()?;
+        Ok(())
     }
 
     fn snapshot(&self) -> BudgetSnapshot {
         BudgetSnapshot {
             total_units: self.config.total_units,
+            pricing_version: self.config.pricing_version.clone(),
             spent_units: self.spent_units,
             reserved_in_flight_units: self.reserved_in_flight_units,
             locked_unknown_units: self.locked_unknown_units,
-            remaining_units: self.remaining(),
+            remaining_units: self.remaining().unwrap_or(0),
+            frozen_reason: self.frozen_reason.clone(),
             requests: self.requests.clone(),
         }
     }
@@ -564,12 +1190,6 @@ fn generate_ephemeral_token() -> Result<SecretString> {
     raw.zeroize();
     let secret = SecretString::new(std::mem::take(&mut encoded));
     Ok(secret)
-}
-
-fn generate_request_id() -> String {
-    let mut raw = [0u8; 16];
-    rand::rng().fill_bytes(&mut raw);
-    format!("req_{}", URL_SAFE_NO_PAD.encode(raw))
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +1284,7 @@ pub struct StrictBrokerConfig {
     pub vault: CredentialVault,
     pub upstream: UpstreamTarget,
     pub allowed_routes: Vec<AllowedRoute>,
+    pub pricing_schedule: PricingSchedule,
     pub initial_policy_generation: u64,
     pub mcp_policy: McpToolPolicy,
     pub upstream_connect_timeout: Duration,
@@ -676,6 +1297,7 @@ impl StrictBrokerConfig {
             vault,
             upstream,
             allowed_routes: default_official_routes(),
+            pricing_schedule: PricingSchedule::default_frozen(),
             initial_policy_generation: 1,
             mcp_policy: McpToolPolicy::new(),
             upstream_connect_timeout: Duration::from_secs(10),
@@ -736,6 +1358,7 @@ struct BrokerInner {
     mcp_policy: RwLock<McpToolPolicy>,
     upstream: UpstreamTarget,
     allowed_routes: Vec<AllowedRoute>,
+    pricing_schedule: PricingSchedule,
     upstream_connect_timeout: Duration,
     upstream_io_timeout: Duration,
     policy_gen_tx: watch::Sender<u64>,
@@ -801,9 +1424,20 @@ impl StrictBrokerHandle {
     }
 
     /// Registers a new attempt and mints its ephemeral channel token.
+    /// Enforces that `sub_allowance.pricing_version` matches the broker's frozen `PricingSchedule`
+    /// and every allowed model has frozen pricing rates.
     pub fn register_attempt(&self, reg: AttemptRegistration) -> Result<AttemptChannelToken> {
         if reg.attempt_id.trim().is_empty() {
             return Err(ProxyError::InvalidConfig("attempt_id cannot be empty".into()));
+        }
+        if reg.sub_allowance.pricing_version != self.inner.pricing_schedule.pricing_version {
+            return Err(ProxyError::MissingModelPricing(format!(
+                "attempt pricing_version '{}' does not match broker frozen pricing '{}'",
+                reg.sub_allowance.pricing_version, self.inner.pricing_schedule.pricing_version
+            )));
+        }
+        for model in &reg.allowed_models {
+            self.inner.pricing_schedule.model_pricing(model)?;
         }
         {
             let vault = self
@@ -911,6 +1545,30 @@ impl StrictBrokerHandle {
         Some(ledger.snapshot())
     }
 
+    /// Explicitly reconciles a `CostUnknown` request once verified upstream billing arrives.
+    pub fn reconcile_cost_unknown(
+        &self,
+        attempt_id: &str,
+        request_id: &str,
+        verified_actual_cost: u64,
+    ) -> Result<()> {
+        let attempts = self
+            .inner
+            .attempts
+            .lock()
+            .map_err(|_| ProxyError::InvalidConfig("attempts lock poisoned".into()))?;
+        let rt = attempts
+            .get(attempt_id)
+            .ok_or_else(|| ProxyError::AttemptInactive { attempt_id: attempt_id.to_owned() })?;
+        let mut ledger =
+            rt.ledger.lock().map_err(|_| ProxyError::InvalidConfig("budget lock poisoned".into()))?;
+        let res = ledger.reconcile_cost_unknown(request_id, verified_actual_cost);
+        if matches!(res, Err(ProxyError::BudgetOverflowPendingReconciliation { .. })) {
+            rt.abort_all_streams();
+        }
+        res
+    }
+
     /// Redacts all vault secrets from `text`.
     pub fn redact_text(&self, text: &str) -> String {
         self.inner.vault.read().map(|v| v.redact_text(text)).unwrap_or_else(|_| redact_secrets(text, &[]))
@@ -933,6 +1591,7 @@ pub struct StrictBrokerProxy;
 impl StrictBrokerProxy {
     fn build_inner(config: StrictBrokerConfig) -> Result<Arc<BrokerInner>> {
         config.upstream.validate()?;
+        config.pricing_schedule.validate()?;
         if config.allowed_routes.is_empty() {
             return Err(ProxyError::InvalidConfig("allowed_routes must not be empty".into()));
         }
@@ -943,6 +1602,7 @@ impl StrictBrokerProxy {
             mcp_policy: RwLock::new(config.mcp_policy),
             upstream: config.upstream,
             allowed_routes: config.allowed_routes,
+            pricing_schedule: config.pricing_schedule,
             upstream_connect_timeout: config.upstream_connect_timeout,
             upstream_io_timeout: config.upstream_io_timeout,
             policy_gen_tx,
@@ -1240,31 +1900,63 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
         return;
     }
 
-    // 6. Parse JSON body & enforce allowed_models.
-    let json_body: Value = match serde_json::from_slice::<Value>(&req.body) {
-        Ok(v) if v.is_object() => v,
-        _ => {
-            write_json_error(
-                &mut client,
-                400,
-                "invalid_json_body",
-                "request body must be a valid JSON object",
-            )
-            .await;
-            return;
-        }
-    };
-    let Some(model) = json_body.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty()) else {
+    // 6. Require caller-supplied stable X-Wovra-Request-Id (NEVER synthesize a random ID per retry!).
+    let Some(request_id) = req
+        .header("x-wovra-request-id")
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes().all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+        })
+        .map(str::to_owned)
+    else {
         write_json_error(
             &mut client,
             400,
-            "missing_model",
-            "request JSON body must specify a non-empty 'model' field",
+            "missing_request_id",
+            "stable non-empty X-Wovra-Request-Id header is required",
         )
         .await;
         return;
     };
-    if !attempt.allowed_models.contains(model) {
+
+    // 7. Parse & strictly validate incoming JSON into the route's typed schema
+    //    (rejecting unknown fields / missing required fields / out-of-range bounds),
+    //    check allowed_models, and compute the verifiable budget upper bound from the
+    //    validated struct + frozen PricingSchedule!
+    let validated_req =
+        match ValidatedRouteRequest::parse_and_validate(&req.path, &req.body, &inner.pricing_schedule) {
+            Ok(v) => v,
+            Err(ProxyError::MissingModelPricing(msg)) => {
+                // Distinguish disallowed model vs missing pricing cleanly.
+                if let Ok(raw_val) = serde_json::from_slice::<Value>(&req.body)
+                    && let Some(model) = raw_val.get("model").and_then(Value::as_str)
+                    && !attempt.allowed_models.contains(model)
+                {
+                    write_json_error(
+                        &mut client,
+                        403,
+                        "disallowed_model",
+                        &format!("model '{model}' is not permitted for this attempt"),
+                    )
+                    .await;
+                    return;
+                }
+                write_json_error(&mut client, 403, "missing_model_pricing", &msg).await;
+                return;
+            }
+            Err(ProxyError::InvalidRequestBody(msg)) => {
+                write_json_error(&mut client, 400, "invalid_request_schema", &msg).await;
+                return;
+            }
+            Err(e) => {
+                write_json_error(&mut client, 400, "invalid_request_schema", &e.to_string()).await;
+                return;
+            }
+        };
+
+    let model = validated_req.model().to_owned();
+    if !attempt.allowed_models.contains(&model) {
         write_json_error(
             &mut client,
             403,
@@ -1275,36 +1967,50 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
         return;
     }
 
-    // 7. Per-request request_id + bounded sub-allowance pre-reservation.
-    let request_id = req
-        .header("x-wovra-request-id")
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(generate_request_id);
+    // Re-serialize ONLY the validated typed request struct for upstream transmission.
+    let canonical_body = match validated_req.to_canonical_json_bytes() {
+        Ok(b) => b,
+        Err(e) => {
+            write_json_error(&mut client, 400, "invalid_request_schema", &e.to_string()).await;
+            return;
+        }
+    };
 
-    let reserve_units = match req.header("x-wovra-reserve-units") {
-        Some(raw) => match raw.parse::<u64>() {
-            Ok(v) => v,
-            Err(_) => {
-                write_json_error(
-                    &mut client,
-                    400,
-                    "invalid_reserve_units",
-                    "X-Wovra-Reserve-Units must be an unsigned integer",
-                )
-                .await;
-                return;
-            }
-        },
-        None => attempt.ledger.lock().map(|l| l.config.default_request_reserve).unwrap_or(1),
+    // Compute verifiable worst-case budget upper bound strictly from frozen pricing + validated request.
+    let reserve_units = match inner.pricing_schedule.compute_upper_bound_cost(&validated_req) {
+        Ok(u) => u,
+        Err(e) => {
+            write_json_error(&mut client, 402, "budget_calculation_failed", &e.to_string()).await;
+            return;
+        }
     };
 
     let reserve_result: Result<u64> = match attempt.ledger.lock() {
         Ok(mut ledger) => ledger.reserve(&request_id, reserve_units),
         Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
     };
-    let reserved_amount = match reserve_result {
+    let _reserved_amount = match reserve_result {
         Ok(amt) => amt,
+        Err(ProxyError::AttemptBudgetFrozen { reason }) => {
+            write_json_error(
+                &mut client,
+                409,
+                "budget_overflow_frozen",
+                &format!("attempt budget is frozen pending reconciliation: {reason}"),
+            )
+            .await;
+            return;
+        }
+        Err(ProxyError::BudgetOverflowPendingReconciliation { .. }) => {
+            write_json_error(
+                &mut client,
+                409,
+                "budget_overflow_pending_reconciliation",
+                "request is in BudgetOverflowPendingReconciliation state",
+            )
+            .await;
+            return;
+        }
         Err(ProxyError::CostUnknownRetryRefused { .. }) => {
             write_json_error(
                 &mut client,
@@ -1372,14 +2078,14 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
         }
     };
 
-    // Build sanitized outbound HTTP/1.1 request bytes (NEVER forwarding client auth/proxy headers!).
-    let mut outbound_req = Zeroizing::new(Vec::with_capacity(512 + req.body.len()));
+    // Build sanitized outbound HTTP/1.1 request bytes using ONLY the re-serialized validated struct!
+    let mut outbound_req = Zeroizing::new(Vec::with_capacity(512 + canonical_body.len()));
     let head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         req.method,
         req.path,
         inner.upstream.host_header(),
-        req.body.len()
+        canonical_body.len()
     );
     outbound_req.extend_from_slice(head.as_bytes());
     // Inject real API key ONLY on outbound upstream leg.
@@ -1398,7 +2104,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
         }
     }
     outbound_req.extend_from_slice(b"\r\n");
-    outbound_req.extend_from_slice(&req.body);
+    outbound_req.extend_from_slice(&canonical_body);
 
     // 9. Connect to pinned upstream & stream with instant cutoff supervision.
     let mut cancel_rx = attempt.cancel_tx.subscribe();
@@ -1480,17 +2186,79 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
     .await;
 
     match outcome {
-        RelayOutcome::Completed { status, actual_cost_hint } => {
-            let actual_cost = match actual_cost_hint {
-                Some(cost) => cost,
-                None if (400..500).contains(&status) => 0,
-                None => reserved_amount,
+        RelayOutcome::Completed { status, reported_usage, verified_zero_bill, buffered_response } => {
+            // Determine verifiable actual cost; NEVER fabricate `Committed(reserved)` or assume `0`!
+            let settle_result: Result<bool> = if verified_zero_bill && reported_usage.is_none() {
+                match attempt.ledger.lock() {
+                    Ok(mut ledger) => ledger.commit(&request_id, 0).map(|()| true),
+                    Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
+                }
+            } else if let Some(usage) = reported_usage {
+                match inner.pricing_schedule.compute_actual_cost(&model, &usage) {
+                    Ok(actual_cost) => match attempt.ledger.lock() {
+                        Ok(mut ledger) => ledger.commit(&request_id, actual_cost).map(|()| true),
+                        Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
+                    },
+                    Err(e) => {
+                        mark_cost_unknown(
+                            &attempt,
+                            &request_id,
+                            format!("actual cost computation failed: {e}"),
+                        );
+                        Ok(false)
+                    }
+                }
+            } else {
+                // Missing verifiable usage accounting (2xx OR 4xx without explicit zero-bill proof):
+                // lock reservation in CostUnknown until explicit reconciliation!
+                mark_cost_unknown(
+                    &attempt,
+                    &request_id,
+                    format!(
+                        "upstream HTTP {status} completed without verifiable usage accounting or zero-bill proof"
+                    ),
+                );
+                Ok(false)
             };
-            if let Ok(mut ledger) = attempt.ledger.lock() {
-                ledger.commit(&request_id, actual_cost);
+
+            match settle_result {
+                Ok(_) => {
+                    if let Some(raw_resp) = buffered_response {
+                        let _ = client.write_all(&raw_resp).await;
+                    }
+                    let _ = client.flush().await;
+                    let _ = client.shutdown().await;
+                }
+                Err(ProxyError::BudgetOverflowPendingReconciliation {
+                    request_id: req_id,
+                    reserved,
+                    reported_actual,
+                }) => {
+                    // Freeze attempt immediately from further activity!
+                    attempt.abort_all_streams();
+                    if buffered_response.is_some() {
+                        write_json_error(
+                            &mut client,
+                            409,
+                            "budget_overflow_pending_reconciliation",
+                            &format!(
+                                "request '{req_id}' reported actual cost {reported_actual} exceeding reserved bound {reserved}; attempt frozen pending reconciliation"
+                            ),
+                        )
+                        .await;
+                    } else {
+                        let _ = client.shutdown().await;
+                    }
+                }
+                Err(e) => {
+                    mark_cost_unknown(&attempt, &request_id, format!("ledger settlement failed: {e}"));
+                    if buffered_response.is_some() {
+                        write_json_error(&mut client, 500, "budget_settlement_error", &e.to_string()).await;
+                    } else {
+                        let _ = client.shutdown().await;
+                    }
+                }
             }
-            let _ = client.flush().await;
-            let _ = client.shutdown().await;
         }
         RelayOutcome::RedirectBlocked { status } => {
             // Redirect blocked before model execution -> release reservation cleanly.
@@ -1545,13 +2313,13 @@ fn is_safe_forward_response_header(name: &str) -> bool {
 
 fn release_reservation(attempt: &AttemptRuntime, request_id: &str) {
     if let Ok(mut ledger) = attempt.ledger.lock() {
-        ledger.release(request_id);
+        let _ = ledger.release(request_id);
     }
 }
 
 fn mark_cost_unknown(attempt: &AttemptRuntime, request_id: &str, reason: impl Into<String>) {
     if let Ok(mut ledger) = attempt.ledger.lock() {
-        ledger.mark_cost_unknown(request_id, reason);
+        let _ = ledger.mark_cost_unknown(request_id, reason);
     }
 }
 
@@ -1686,11 +2454,27 @@ async fn connect_upstream(
     }
 }
 
+enum ReportedUsage {
+    DirectUnits(u64),
+    Split { input_tokens: u64, output_tokens: u64 },
+    TotalTokens(u64),
+}
+
 enum RelayOutcome {
-    Completed { status: u16, actual_cost_hint: Option<u64> },
-    RedirectBlocked { status: u16 },
+    Completed {
+        status: u16,
+        reported_usage: Option<ReportedUsage>,
+        verified_zero_bill: bool,
+        buffered_response: Option<Vec<u8>>,
+    },
+    RedirectBlocked {
+        status: u16,
+    },
     Cancelled,
-    AmbiguousUpstreamFailure { reason: String, headers_sent_to_client: bool },
+    AmbiguousUpstreamFailure {
+        reason: String,
+        headers_sent_to_client: bool,
+    },
 }
 
 enum ResponseFraming {
@@ -1781,7 +2565,9 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut is_sse = false;
     let mut actual_cost_header: Option<u64> = None;
+    let mut zero_bill_proof_header = false;
     let mut forwarded_headers = String::new();
     forwarded_headers.push_str(&format!("HTTP/1.1 {status} {reason}\r\n"));
 
@@ -1797,8 +2583,14 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
             && val.to_ascii_lowercase().contains("chunked")
         {
             is_chunked = true;
+        } else if name.eq_ignore_ascii_case("content-type")
+            && val.to_ascii_lowercase().contains("text/event-stream")
+        {
+            is_sse = true;
         } else if name.eq_ignore_ascii_case("x-wovra-actual-cost") {
             actual_cost_header = val.parse::<u64>().ok();
+        } else if name.eq_ignore_ascii_case("x-wovra-zero-bill-proof") && val == "pre_billing_rejected" {
+            zero_bill_proof_header = true;
         }
         if is_safe_forward_response_header(name) {
             forwarded_headers.push_str(name);
@@ -1817,8 +2609,15 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
         ResponseFraming::UntilEof
     };
 
-    // Write status + headers to downstream client.
-    if client.write_all(forwarded_headers.as_bytes()).await.is_err() {
+    // Explicit zero-bill classification ONLY for verified pre-billing rejections (400/401/403)
+    // carrying the explicit proof header.
+    let verified_zero_bill = matches!(status, 400 | 401 | 403) && zero_bill_proof_header;
+
+    // For bounded non-streaming Content-Length responses, buffer body before committing/sending so
+    // an actual_cost > reserved overflow can return a clear 409 error immediately to the caller.
+    let buffer_before_send = matches!(framing, ResponseFraming::ContentLength(len) if !is_sse && len <= MAX_BUFFERED_USAGE_BODY_BYTES);
+
+    if !buffer_before_send && client.write_all(forwarded_headers.as_bytes()).await.is_err() {
         return RelayOutcome::AmbiguousUpstreamFailure {
             reason: "downstream write failed sending response headers".into(),
             headers_sent_to_client: true,
@@ -1827,14 +2626,14 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
 
     let leftover = &buf[header_end..];
     let mut usage_capture = Vec::new();
-    let capture_usage = actual_cost_header.is_none();
+    let capture_usage = actual_cost_header.is_none() || buffer_before_send;
 
     match framing {
         ResponseFraming::ContentLength(total) => {
             let mut forwarded = 0usize;
             if !leftover.is_empty() {
                 let take = leftover.len().min(total);
-                if client.write_all(&leftover[..take]).await.is_err() {
+                if !buffer_before_send && client.write_all(&leftover[..take]).await.is_err() {
                     return RelayOutcome::AmbiguousUpstreamFailure {
                         reason: "downstream write failed during body".into(),
                         headers_sent_to_client: true,
@@ -1859,17 +2658,19 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                     Ok(Ok(0)) => {
                         return RelayOutcome::AmbiguousUpstreamFailure {
                             reason: format!("upstream truncated response body ({forwarded}/{total} bytes)"),
-                            headers_sent_to_client: true,
+                            headers_sent_to_client: !buffer_before_send,
                         };
                     }
                     Ok(Ok(n)) => {
-                        if client.write_all(&tmp[..n]).await.is_err() {
-                            return RelayOutcome::AmbiguousUpstreamFailure {
-                                reason: "downstream write failed during body".into(),
-                                headers_sent_to_client: true,
-                            };
+                        if !buffer_before_send {
+                            if client.write_all(&tmp[..n]).await.is_err() {
+                                return RelayOutcome::AmbiguousUpstreamFailure {
+                                    reason: "downstream write failed during body".into(),
+                                    headers_sent_to_client: true,
+                                };
+                            }
+                            let _ = client.flush().await;
                         }
-                        let _ = client.flush().await;
                         if capture_usage && usage_capture.len() + n <= MAX_BUFFERED_USAGE_BODY_BYTES {
                             usage_capture.extend_from_slice(&tmp[..n]);
                         }
@@ -1878,13 +2679,13 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                     Ok(Err(e)) => {
                         return RelayOutcome::AmbiguousUpstreamFailure {
                             reason: format!("upstream read error mid-body: {e}"),
-                            headers_sent_to_client: true,
+                            headers_sent_to_client: !buffer_before_send,
                         };
                     }
                     Err(_) => {
                         return RelayOutcome::AmbiguousUpstreamFailure {
                             reason: "upstream read timed out mid-body".into(),
-                            headers_sent_to_client: true,
+                            headers_sent_to_client: !buffer_before_send,
                         };
                     }
                 }
@@ -2029,27 +2830,40 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
         }
     }
 
-    // If upstream returned a 5xx server error after accepting the request, usage may be ambiguous
-    // unless upstream explicitly signaled actual cost.
+    // If upstream returned a 5xx server error after accepting the request, usage is ambiguous
+    // unless upstream explicitly signaled verified actual cost.
     if status >= 500 && actual_cost_header.is_none() {
         return RelayOutcome::AmbiguousUpstreamFailure {
             reason: format!("upstream returned ambiguous HTTP {status}"),
-            headers_sent_to_client: true,
+            headers_sent_to_client: !buffer_before_send,
         };
     }
 
-    let actual_cost_hint = actual_cost_header.or_else(|| extract_usage_units(&usage_capture));
-    RelayOutcome::Completed { status, actual_cost_hint }
+    let reported_usage =
+        actual_cost_header.map(ReportedUsage::DirectUnits).or_else(|| extract_reported_usage(&usage_capture));
+    let buffered_response = if buffer_before_send {
+        let mut full = Vec::with_capacity(forwarded_headers.len() + usage_capture.len());
+        full.extend_from_slice(forwarded_headers.as_bytes());
+        full.extend_from_slice(&usage_capture);
+        Some(full)
+    } else {
+        None
+    };
+
+    RelayOutcome::Completed { status, reported_usage, verified_zero_bill, buffered_response }
 }
 
-fn extract_usage_units(body: &[u8]) -> Option<u64> {
+fn extract_reported_usage(body: &[u8]) -> Option<ReportedUsage> {
     let val: Value = serde_json::from_slice(body).ok()?;
     let usage = val.get("usage")?;
-    if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
-        return Some(total);
-    }
-    let input = usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")).and_then(Value::as_u64)?;
+    let input = usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")).and_then(Value::as_u64);
     let output =
-        usage.get("output_tokens").or_else(|| usage.get("completion_tokens")).and_then(Value::as_u64)?;
-    Some(input.saturating_add(output))
+        usage.get("output_tokens").or_else(|| usage.get("completion_tokens")).and_then(Value::as_u64);
+    if let (Some(input_tokens), Some(output_tokens)) = (input, output) {
+        return Some(ReportedUsage::Split { input_tokens, output_tokens });
+    }
+    if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
+        return Some(ReportedUsage::TotalTokens(total));
+    }
+    None
 }

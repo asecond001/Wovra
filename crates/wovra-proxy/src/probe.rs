@@ -247,7 +247,7 @@ pub async fn run_strict_broker_bridge_probe() -> Result<BridgeProbeReport> {
                     }
                 }
             }
-            let body = r#"{"id":"probe_ok","usage":{"total_tokens":5}}"#;
+            let body = r#"{"id":"probe_ok","usage":{"input_tokens":4,"output_tokens":5}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -285,13 +285,13 @@ pub async fn run_strict_broker_bridge_probe() -> Result<BridgeProbeReport> {
         fence: 1,
         policy_generation: 1,
         allowed_models,
-        sub_allowance: BudgetSubAllowance::new(100, 10, 50)?,
+        sub_allowance: BudgetSubAllowance::new(100_000, 50_000, "pricing-v1")?,
     })?;
     let token_debug = format!("{token:?}");
     let raw_ephemeral = token.expose_channel_token().to_owned();
 
     // 3. Send a valid request through the bridge using ONLY the ephemeral token.
-    let body = r#"{"model":"gpt-5.4","input":"ping"}"#;
+    let body = r#"{"model":"gpt-5.4","input":"ping","max_output_tokens":16}"#;
     let http_req = format!(
         "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nX-Wovra-Attempt-Token: {raw_ephemeral}\r\nX-Wovra-Fence: 1\r\nX-Wovra-Request-Id: probe-req-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
