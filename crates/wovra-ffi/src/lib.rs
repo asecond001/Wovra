@@ -1046,14 +1046,54 @@ impl PendingDbDrainSlot {
         Some((s.wal_truncated, s.reason.clone(), s.completed_at.unwrap_or_else(Instant::now)))
     }
 
-    fn join_if_done(&self) {
-        if !self.is_done() {
-            return;
-        }
-        let handle = self.join.lock().ok().and_then(|mut g| g.take());
-        if let Some(h) = handle {
+    /// Joins the worker thread ONLY if `JoinHandle::is_finished()` is already true (non-blocking),
+    /// retaining ownership of the `JoinHandle` otherwise so `quiesce`/`resume` NEVER block
+    /// unboundedly on thread exit (Astra Round-3 P1 #2).
+    fn try_join_nonblocking(&self) -> bool {
+        let finished_handle = {
+            let Ok(mut g) = self.join.lock() else {
+                return false;
+            };
+            match g.as_ref() {
+                None => return true,
+                Some(h) if h.is_finished() => g.take(),
+                Some(_) => return false,
+            }
+        };
+        if let Some(h) = finished_handle {
             let _ = h.join();
         }
+        true
+    }
+
+    /// Boundedly waits for `JoinHandle::is_finished()` within `deadline`, then joins non-blockingly.
+    /// Retains the `JoinHandle` and returns `false` if the thread has not exited by `deadline`
+    /// (Astra Round-3 P1 #2).
+    fn try_join_until(&self, deadline: Instant) -> bool {
+        if self.try_join_nonblocking() {
+            return true;
+        }
+        let mut spins = 0u32;
+        while Instant::now() < deadline {
+            if self.try_join_nonblocking() {
+                return true;
+            }
+            if spins < 8 {
+                spins += 1;
+                std::thread::yield_now();
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+        }
+        self.try_join_nonblocking()
+    }
+
+    fn is_fully_finished(&self) -> bool {
+        self.is_done() && self.try_join_nonblocking()
     }
 }
 
@@ -1267,6 +1307,10 @@ impl LifecycleCoordinator {
             *list = still_running;
         }
         count
+    }
+
+    fn pending_sync_shutdown_len_locked(&self) -> usize {
+        self.pending_sync_shutdowns.lock().map(|list| list.len()).unwrap_or(1)
     }
 }
 
@@ -1659,11 +1703,32 @@ impl WovraReplicaHandle {
         live
     }
 
-    fn clear_quiesced_and_bump_gen(&self) {
-        if let Ok(mut reg) = self.sync_registry.lock() {
-            reg.lifecycle_gen = reg.lifecycle_gen.wrapping_add(1);
-            reg.quiesced = false;
+    fn clear_quiesced_and_bump_gen_if_no_pending_shutdowns(&self) -> Result<(), FfiError> {
+        let mut reg = self
+            .sync_registry
+            .lock()
+            .map_err(|_| FfiError::Storage { message: "sync registry lock poisoned".into() })?;
+        // Double-check admission-closed invariants atomically under `sync_registry` before opening
+        // admission: zero active op/lock guards AND zero pending sync shutdowns (Astra Round-3 P1 #3).
+        if self.gate.has_active_work() {
+            let (ops, locks) = self.gate.active_counts();
+            return Err(FfiError::Invalid {
+                message: format!(
+                    "cannot resume from quiesce while drain/locks are still active (ops={ops}, locks={locks})"
+                ),
+            });
         }
+        let pending_shutdowns = self.lifecycle.pending_sync_shutdown_len_locked();
+        if pending_shutdowns > 0 {
+            return Err(FfiError::Invalid {
+                message: format!(
+                    "cannot resume from quiesce while {pending_shutdowns} sync shutdown task(s) are still active"
+                ),
+            });
+        }
+        reg.lifecycle_gen = reg.lifecycle_gen.wrapping_add(1);
+        reg.quiesced = false;
+        Ok(())
     }
 
     fn retain_sync_shutdown(&self, sync: Arc<SyncClient>) {
@@ -1829,7 +1894,7 @@ impl WovraReplicaHandle {
         self.gate.flip_quiesced();
 
         // Step 1: Wait (strictly bounded by `deadline`) for any retained DB close/checkpoint worker
-        // from a prior timed-out quiesce (Astra P1 #4).
+        // from a prior timed-out quiesce, joining ONLY once `is_finished()` is true (Astra Round-3 P1 #2).
         if let Some(prev_db_drain) = self.lifecycle.peek_pending_db_drain() {
             match prev_db_drain.wait_until(deadline) {
                 None => {
@@ -1845,7 +1910,18 @@ impl WovraReplicaHandle {
                     });
                 }
                 Some((prev_wal_ok, _prev_reason, _completed_at)) => {
-                    prev_db_drain.join_if_done();
+                    if !prev_db_drain.try_join_until(deadline) {
+                        return Ok(QuiesceReport {
+                            drained_cleanly: false,
+                            wal_truncated: false,
+                            cancelled_tasks: 0,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            reason: Some(
+                                "previous background DB drain thread did not finish before quiesce deadline"
+                                    .into(),
+                            ),
+                        });
+                    }
                     self.lifecycle.set_pending_db_drain(None);
                     // Only carry forward `wal_truncated_cleanly = true` if the retained worker truncated cleanly.
                     self.lifecycle.set_wal_truncated(prev_wal_ok);
@@ -1916,6 +1992,16 @@ impl WovraReplicaHandle {
 
         let already_closed = self.client.read().map(|g| g.is_none()).unwrap_or(false);
         if already_closed && self.lifecycle.is_wal_truncated() && cancelled_tasks == 0 {
+            // Astra Round-3 P1 #2: Enforce deadline check on ALL clean return paths, including cached clean quiesce!
+            if deadline_ms == 0 || Instant::now() > deadline {
+                return Ok(QuiesceReport {
+                    drained_cleanly: false,
+                    wal_truncated: false,
+                    cancelled_tasks: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    reason: Some("quiesce deadline expired before confirming clean drain".into()),
+                });
+            }
             return Ok(QuiesceReport {
                 drained_cleanly: true,
                 wal_truncated: true,
@@ -1939,8 +2025,8 @@ impl WovraReplicaHandle {
             });
         }
 
-        // Step 5 (Astra P1 #4): Run `WovraClient` close + bounded `PRAGMA wal_checkpoint(TRUNCATE)`
-        // on a retained background worker thread with caller wait strictly bounded by `deadline`!
+        // Step 5 (Astra P1 #4, Round-3 P1 #2): Run `WovraClient` close + bounded `PRAGMA wal_checkpoint(TRUNCATE)`
+        // on a retained background worker thread with caller wait & thread join strictly bounded by `deadline`!
         let old_client = self.client.write().ok().and_then(|mut g| g.take());
         let db_drain =
             PendingDbDrainSlot::spawn(old_client, self.open_params.path().to_path_buf(), deadline)?;
@@ -1960,11 +2046,24 @@ impl WovraReplicaHandle {
                 })
             }
             Some((worker_wal_ok, worker_reason, completed_at)) => {
-                db_drain.join_if_done();
+                if !db_drain.try_join_until(deadline) {
+                    // Thread has not finished exiting before deadline: keep `db_drain` retained (NEVER unbounded join!).
+                    self.lifecycle.set_wal_truncated(false);
+                    reasons.push(
+                        "DB drain worker thread did not exit before quiesce deadline (drain retained)".into(),
+                    );
+                    return Ok(QuiesceReport {
+                        drained_cleanly: false,
+                        wal_truncated: false,
+                        cancelled_tasks,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        reason: Some(reasons.join("; ")),
+                    });
+                }
                 self.lifecycle.set_pending_db_drain(None);
                 let exceeded_deadline = completed_at > deadline || Instant::now() > deadline;
                 if exceeded_deadline {
-                    // Never report `drained_cleanly: true` if completion crossed `deadline` (Astra P1 #4).
+                    // Never report `drained_cleanly: true` if completion crossed `deadline` (Astra Round-3 P1 #2).
                     self.lifecycle.set_wal_truncated(false);
                     reasons.push("DB close/WAL checkpoint completed after quiesce deadline expired".into());
                     return Ok(QuiesceReport {
@@ -2098,34 +2197,37 @@ impl WovraReplicaHandle {
     pub fn resume_from_quiesce(&self) -> Result<(), FfiError> {
         let _lifecycle = self.lifecycle.acquire_blocking()?;
 
-        // Refuse reopening if a retained background DB close/checkpoint worker is still running (Astra P1 #4).
+        // Refuse reopening if a retained background DB close/checkpoint worker has not fully exited
+        // (never unboundedly `join()` inside resume, Astra Round-3 P1 #2).
         if let Some(prev_db_drain) = self.lifecycle.peek_pending_db_drain() {
-            if !prev_db_drain.is_done() {
+            if !prev_db_drain.is_fully_finished() {
                 return Err(FfiError::Invalid {
                     message:
                         "cannot resume from quiesce while background DB close/WAL checkpoint is still active"
                             .into(),
                 });
             }
-            prev_db_drain.join_if_done();
             self.lifecycle.set_pending_db_drain(None);
         }
 
-        // Refuse reopening until ALL retained SyncClient shutdown handles have finished & joined (Astra P1 #5).
-        let active_sync_shutdowns = self.lifecycle.reap_finished_sync_shutdowns_nonblocking();
-        if active_sync_shutdowns > 0 {
-            return Err(FfiError::Invalid {
-                message: format!(
-                    "cannot resume from quiesce while {active_sync_shutdowns} sync shutdown task(s) are still active"
-                ),
-            });
-        }
-
+        // Astra Round-3 P1 #3: While admission remains closed (`gate.quiesced == true` & `sync_registry.quiesced == true`),
+        // check `active_ops == 0 && active_locks == 0` FIRST so no stale dial can still be holding an op guard
+        // ready to enqueue a late `PendingSyncShutdown` AFTER we check pending shutdowns!
         if self.gate.has_active_work() {
             let (ops, locks) = self.gate.active_counts();
             return Err(FfiError::Invalid {
                 message: format!(
                     "cannot resume from quiesce while drain/locks are still active (ops={ops}, locks={locks})"
+                ),
+            });
+        }
+
+        // THEN reap & verify zero retained `SyncClient::shutdown()` tasks remain!
+        let active_sync_shutdowns = self.lifecycle.reap_finished_sync_shutdowns_nonblocking();
+        if active_sync_shutdowns > 0 {
+            return Err(FfiError::Invalid {
+                message: format!(
+                    "cannot resume from quiesce while {active_sync_shutdowns} sync shutdown task(s) are still active"
                 ),
             });
         }
@@ -2154,7 +2256,8 @@ impl WovraReplicaHandle {
             }
         };
 
-        self.clear_quiesced_and_bump_gen();
+        // Atomically verify zero active work & zero pending shutdowns under `sync_registry` before opening admission.
+        self.clear_quiesced_and_bump_gen_if_no_pending_shutdowns()?;
         self.gate.clear_quiesced();
         self.verify_post_resume_authorization(&client)
     }

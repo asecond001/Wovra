@@ -553,10 +553,10 @@ final class SyncCoordinator {
         let remainingSec = sharedDeadline.timeIntervalSinceNow
         let remainingMs: UInt64 = remainingSec > 0 ? max(1, UInt64(remainingSec * 1000.0)) : 0
 
-        let hadTransport = isConnectedToTransport
+        let useTransportQuiesce = isConnectedToTransport || quiescedViaTransport
         do {
             let report: QuiesceReportSnapshot
-            if hadTransport {
+            if useTransportQuiesce {
                 report = try await transport.quiesce(deadlineMs: remainingMs)
                 // Ensure local ReplicaService is also quiesced when running under a mock transport.
                 if !replicaService.isQuiesced {
@@ -567,14 +567,16 @@ final class SyncCoordinator {
             } else {
                 report = try await replicaService.quiesce(deadlineMs: remainingMs)
             }
-            quiescedViaTransport = hadTransport
+            // Astra Round-3 P1 #4: Preserve `quiescedViaTransport = true` across repeated background
+            // callbacks until transport resume actually succeeds or explicit teardown occurs!
+            quiescedViaTransport = quiescedViaTransport || useTransportQuiesce
             isQuiescedBacking = true
             isConnectedToTransport = false
             lastQuiesceReport = report
             quiesceCount += 1
             return report
         } catch {
-            quiescedViaTransport = hadTransport
+            quiescedViaTransport = quiescedViaTransport || useTransportQuiesce
             isQuiescedBacking = true
             isConnectedToTransport = false
             let fallback = QuiesceReportSnapshot(
@@ -903,6 +905,7 @@ final class SyncCoordinator {
         stopOfflineGrantTimer()
         await transport.disconnect()
         isConnectedToTransport = false
+        quiescedViaTransport = false
 
         diffCache.removeAll()
         pendingApprovals.removeAll()
@@ -1650,6 +1653,13 @@ final class SyncCoordinator {
         guard !isRevoked else {
             throw SyncTransportError.deviceRevoked(message: "设备已撤权，禁止审批操作")
         }
+        // Astra Round-3 P0 #1: Fail closed on missing/blank bound `session_id` for BOTH approve & deny
+        // directly in SyncCoordinator BEFORE invoking transport submission!
+        guard let boundSessionId = approval.boundSessionId else {
+            throw SyncTransportError.invalid(
+                message: "审批记录缺失绑定的 session_id，拒绝提交 Decide（禁止使用当前会话兜底）。"
+            )
+        }
         guard isOnline, isConnectedToTransport else {
             throw SyncTransportError.onlineOnly
         }
@@ -1663,7 +1673,7 @@ final class SyncCoordinator {
             onApprovalsUpdated?(pendingApprovals)
             return updated
         } catch {
-            let mapped = LiveFfiErrorMapper.map(error, defaultSession: activeSession)
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: boundSessionId)
             switch mapped {
             case .deviceRevoked(let msg):
                 await handleDeviceRevocation(reason: msg)
@@ -2451,6 +2461,7 @@ final class SyncCoordinator {
 
         await transport.disconnect()
         isConnectedToTransport = false
+        quiescedViaTransport = false
         identity = nil
         activeOwner = nil
         pendingApprovals = []

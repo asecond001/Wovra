@@ -331,7 +331,14 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     }
 
     func decideApproval(approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem {
-        try await withCheckedThrowingContinuation { cont in
+        // Astra Round-3 P0 #1: Fail closed on missing/blank bound `session_id` for BOTH approve & deny
+        // directly in LiveFfiSyncTransport BEFORE invoking FFI Decide!
+        guard let boundSessionId = approval.boundSessionId else {
+            throw SyncTransportError.invalid(
+                message: "审批记录缺失绑定的 session_id，拒绝调用 FFI Decide。"
+            )
+        }
+        return try await withCheckedThrowingContinuation { cont in
             queue.async {
                 let snap = self.snapshotHandles()
                 guard let handle = snap.sync else {
@@ -349,7 +356,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                     )
                     cont.resume(returning: Self.mapApproval(updated))
                 } catch {
-                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: boundSessionId))
                 }
             }
         }

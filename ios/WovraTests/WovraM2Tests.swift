@@ -3456,6 +3456,33 @@ final class WovraM2Tests: XCTestCase {
         }
         XCTAssertEqual(auth.promptCount, 0, "Blank session_id must fail BEFORE LAContext")
         XCTAssertEqual(transport.decideCallCount, 0, "Zero Decide requests may be sent for blank session_id")
+
+        // Astra Round-3 P0 #1: Calling `SyncCoordinator.decideApproval` DIRECTLY (bypassing ApprovalSheetViewController)
+        // with whitespace-only sessionId MUST fail closed for BOTH approve and deny with ZERO transport calls!
+        for verdict in [ApprovalVerdict.approve, ApprovalVerdict.deny] {
+            do {
+                _ = try await coordinator.decideApproval(blankSessionApproval, verdict: verdict)
+                XCTFail("coordinator.decideApproval(\(verdict)) MUST reject whitespace-only sessionId")
+            } catch let err as SyncTransportError {
+                if case .invalid = err { /* expected */ } else {
+                    XCTFail("Expected .invalid error from coordinator.decideApproval, got \(err)")
+                }
+            }
+        }
+        XCTAssertEqual(transport.decideCallCount, 0, "Direct coordinator.decideApproval MUST send ZERO Decide calls for blank session_id")
+
+        // Also verify `LiveFfiSyncTransport.decideApproval` fails closed with `.invalid` (BEFORE checking sync handle)!
+        let liveTransport = LiveFfiSyncTransport()
+        for verdict in [ApprovalVerdict.approve, ApprovalVerdict.deny] {
+            do {
+                _ = try await liveTransport.decideApproval(approval: blankSessionApproval, verdict: verdict)
+                XCTFail("LiveFfiSyncTransport.decideApproval(\(verdict)) MUST reject whitespace-only sessionId")
+            } catch let err as SyncTransportError {
+                if case .invalid = err { /* expected */ } else {
+                    XCTFail("Expected .invalid error from LiveFfiSyncTransport.decideApproval, got \(err)")
+                }
+            }
+        }
     }
 
     // MARK: - 45. Astra Round-2 P0 #2: Offscreen/Unpresented Sheet Without NavigationController/Window NEVER Credits U4 Inspection
@@ -3593,7 +3620,14 @@ final class WovraM2Tests: XCTestCase {
         XCTAssertEqual(transport.resumeFromQuiesceCount, 1)
         XCTAssertNotNil(coord.lastResumeFromQuiesceError)
 
-        // 3. Release drain guard -> next foreground/active callback cleanly retries resumeFromQuiesce() & re-verifies!
+        // 2b. Astra Round-3 P1 #4: An extra background callback while still quiesced (when `isConnectedToTransport == false`)
+        //     MUST preserve `quiescedViaTransport = true` so the next foreground/active STILL retries transport resume!
+        coord.handleSceneDidEnterBackground()
+        await coord.waitForPendingLifecycleTransitions()
+        XCTAssertTrue(coord.isQuiesced)
+        XCTAssertEqual(transport.quiesceCount, 2, "Repeated background while quiescedViaTransport=true must continue routing through transport")
+
+        // 3. Release drain guard -> next foreground/active callback cleanly retries transport.resumeFromQuiesce() & re-verifies!
         transport.failResumeFromQuiesceError = nil
         coord.handleSceneDidBecomeActive()
         await coord.waitForPendingLifecycleTransitions()
@@ -3601,7 +3635,7 @@ final class WovraM2Tests: XCTestCase {
         XCTAssertFalse(coord.isQuiesced, "Retry on next foreground/active must un-quiesce coordinator")
         XCTAssertFalse(service.isQuiesced, "Retry on next foreground/active must reopen Rust replica")
         XCTAssertEqual(coord.resumeFromQuiesceCount, 1)
-        XCTAssertEqual(transport.resumeFromQuiesceCount, 2)
+        XCTAssertEqual(transport.resumeFromQuiesceCount, 2, "Must execute TWO transport resume attempts across failed fg + extra bg + retry active")
         XCTAssertNil(coord.lastResumeFromQuiesceError)
         XCTAssertFalse(coord.isOfflineGrantLocked)
 

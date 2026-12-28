@@ -1140,6 +1140,14 @@ fn ffi_quiesce_heavy_wal_1ms_deadline_never_reports_clean_after_exceeding_deadli
     assert!(clean.drained_cleanly && clean.wal_truncated, "got {clean:?}");
     let wal_len = std::fs::metadata(format!("{db_path_str}-wal")).map(|m| m.len()).unwrap_or(0);
     assert_eq!(wal_len, 0, "WAL must be truncated to 0 bytes after clean drain");
+
+    // Astra Round-3 P1 #2: Even on an already-clean cached quiesce, quiesce(0) MUST check deadline and NOT return clean!
+    let cached_zero = replica.quiesce(0).unwrap();
+    assert!(
+        !cached_zero.drained_cleanly && !cached_zero.wal_truncated,
+        "cached clean quiesce(0) MUST NOT report drained_cleanly=true past 0ms deadline: {cached_zero:?}"
+    );
+
     replica.resume_from_quiesce().unwrap();
     assert!(replica.draft("session-79".into()).unwrap().as_deref().unwrap_or_default().starts_with("79:WWW"));
 }
@@ -1295,6 +1303,96 @@ fn ffi_quiesce_atomically_fences_connect_at_publication_barrier() {
     assert_eq!(replica.pending_sync_shutdown_count_for_test(), 0);
 
     // Clear test hooks, resume, and verify fresh connect works cleanly.
+    replica.set_connect_publish_barrier_for_test(None);
+    replica.set_sync_shutdown_delay_for_test(0);
+    replica.resume_from_quiesce().unwrap();
+    let sync = FfiSyncHandle::connect(replica, identity, "main".into(), staging).unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+    sync.disconnect();
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn ffi_resume_blocks_until_late_connect_publication_shutdown_joins_after_timed_out_quiesce() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
+    let home_rt = srv.runtime();
+
+    let invite = home_rt.create_invite(Some(120)).unwrap();
+    let session = ffi_pair_begin(invite.qr_payload, "iPhone LatePubResume".into()).unwrap();
+    home_rt
+        .approve_pairing(
+            &session.pairing_id,
+            &session.short_code,
+            Some("iphone-late-pub-resume"),
+            vec![Role::Read, Role::Submit],
+            SessionAccessSpec::All,
+        )
+        .unwrap();
+    let identity = ffi_pair_finish(session).unwrap();
+
+    let db_path = dir.path().join("late-pub-resume.db").display().to_string();
+    let staging = dir.path().join("staging-late-pub-resume").display().to_string();
+    let replica = WovraReplicaHandle::open_with_owner(
+        db_path,
+        "default".into(),
+        "w1".into(),
+        identity.home_cert_fp.clone(),
+        identity.device_id.clone(),
+    )
+    .unwrap();
+
+    // Astra Round-3 P1 #3: Park `FfiSyncHandle::connect` right before atomic publication while
+    // `quiesce(30)` times out, then interleave `resume_from_quiesce()` before and right after
+    // late publication enqueues a delayed `PendingSyncShutdown`!
+    let enter_b = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let release_b = std::sync::Arc::new(std::sync::Barrier::new(2));
+    replica.set_connect_publish_barrier_for_test(Some((enter_b.clone(), release_b.clone())));
+    replica.set_sync_shutdown_delay_for_test(180);
+
+    let rep_connect = replica.clone();
+    let id_connect = identity.clone();
+    let staging_connect = staging.clone();
+    let connect_thread = std::thread::spawn(move || {
+        FfiSyncHandle::connect(rep_connect, id_connect, "main".into(), staging_connect)
+    });
+
+    // Wait until `connect` has dialed and is parked holding its `InFlightOpGuard`.
+    enter_b.wait();
+
+    // 1. Timed-out quiesce leaves admission closed & lifecycle_gen bumped while `connect` still holds op guard.
+    let timed_out = replica.quiesce(30).unwrap();
+    assert!(!timed_out.drained_cleanly && !timed_out.wal_truncated, "got {timed_out:?}");
+    assert!(replica.is_quiesced());
+
+    // 2. Resume while `connect` still holds op guard MUST fail (active_ops checked FIRST!).
+    let resume_while_op_held = replica.resume_from_quiesce();
+    assert!(
+        matches!(resume_while_op_held, Err(FfiError::Invalid { .. })),
+        "resume must refuse while stale connect holds op guard: {resume_while_op_held:?}"
+    );
+
+    // 3. Release `connect` -> fails atomic publication, enqueues 180ms retained shutdown, drops op guard!
+    release_b.wait();
+    let connect_res = connect_thread.join().unwrap();
+    assert!(matches!(connect_res, Err(FfiError::Quiesced)));
+
+    // 4. Immediately call `resume_from_quiesce()` right after op guard dropped (active_ops == 0)
+    //    while the late-enqueued 180ms sync shutdown is STILL running -> MUST refuse reopening!
+    let resume_while_shutdown_active = replica.resume_from_quiesce();
+    assert!(
+        matches!(resume_while_shutdown_active, Err(FfiError::Invalid { .. })),
+        "resume must refuse while late-enqueued sync shutdown is still active: {resume_while_shutdown_active:?}"
+    );
+    assert!(replica.is_quiesced(), "replica must remain quiesced after refused resume");
+
+    // 5. Generous quiesce joins the late-enqueued shutdown and truncates WAL cleanly.
+    let clean = replica.quiesce(2_000).unwrap();
+    assert!(clean.drained_cleanly && clean.wal_truncated, "got {clean:?}");
+    assert_eq!(replica.pending_sync_shutdown_count_for_test(), 0);
+
+    // 6. Resume now succeeds and a fresh connection works cleanly!
     replica.set_connect_publish_barrier_for_test(None);
     replica.set_sync_shutdown_delay_for_test(0);
     replica.resume_from_quiesce().unwrap();
