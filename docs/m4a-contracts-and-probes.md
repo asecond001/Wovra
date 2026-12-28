@@ -1,6 +1,6 @@
 # M4a：冻结契约与双机前置可行性探针
 
-- **状态**：契约修订 r2，**待复审**。r1（`7aa33b6`）经 Astra 对抗审查判 `FAIL`（7 P0 / 7 P1），逐项处置见 §11；§8 的补充裁决待 Lead 复核。复审通过前不得据此开始 M4 编码。
+- **状态**：契约修订 r3，**待复审**。r1（`7aa33b6`）经 Astra 对抗审查判 `FAIL`（7 P0 / 7 P1）；r2（`dc21a08`）复审仍为 `FAIL`（2 P0 / 7 P1）。两轮逐项处置见 §11；§8 的补充裁决待 Lead 复核。复审通过前不得据此开始 M4 编码。
 - **探针状态**：macOS 已完成（§9）；Windows PC `Columbula` 已采样（§10），其中 **WSL2 三项为 BLOCKER**，Windows 双壳 G5、代码签名、跨用户与远程拒访均未验证。
 - **日期**：2026-12-28
 - **依据**：[ADR-002](adr-002-unified-core-acp-relay.md)；源码基线 `363dc48`，文中行号均指该提交。
@@ -184,14 +184,25 @@ interface EffectResolveInput {
 
 interface InputView {
   taskId: string; inputNo: U64; logicalInputId: string; attemptId: string | null;
+  deliveryNo: U64 | null; // 迁移来的旧输入没有投递记录，为 null
+  resolution: InputResolution | null; replacedByInputNo: U64 | null; // 仅用户裁决过的输入
   state: "pending" | "delivered" | "assigned" | "applied" | "rejected_not_executed"
     | "uncertain" | "cancelled" | "user_skipped" | "carried_over";
+}
+type InputResolution = "mark_user_skipped" | "mark_confirmed_applied" | "replace_with_new_input";
+interface ResolveInputInput {
+  commandId: string; taskId: string; logicalInputId: string;
+  expectedDeliveryNo: U64 | null; // 原样回传 InputView.deliveryNo
+  choice: InputResolution;
+  replacementText: string | null; // 仅 replace_with_new_input 非空
+  evidence: string;               // 用户看到的依据或说明
 }
 // 读取对象必须说明归属，不能只凭会话与摘要
 type ObjectOwner =
   | { kind: "approval"; approvalId: string }
   | { kind: "graph_plan"; graphId: string; graphVersion: U64 }
-  | { kind: "task_artifact"; taskId: string };
+  | { kind: "task_artifact"; taskId: string }
+  | { kind: "feed_object"; feed: string; generation: U64; grantId: string }; // 快照或批次外置的正文（§4.4 (e)）
 
 interface WovraBridgeV2 {
   status(): Promise<BridgeStatus>;
@@ -205,6 +216,7 @@ interface WovraBridgeV2 {
   getGraph(graphId: string): Promise<GraphView>;
   reviewGraphPlan(graphId: string, graphVersion: U64, cursor: string | null): Promise<GraphPlanReviewPage>;
   listInputs(taskId: string): Promise<InputView[]>;
+  resolveUncertainInput(input: ResolveInputInput): Promise<CommandAck>;     // 仅在线
 
   proposeMemory(input: ProposeMemoryInput): Promise<CommandAck>;                                   // 可离线
   deleteMemory(commandId: string, memoryId: string, version: U64): Promise<CommandAck>;            // 可离线
@@ -234,15 +246,16 @@ interface WovraBridgeV2 {
 | --- | --- | --- | --- |
 | 状态 | `core.status` | `status_v2()` | `m2.home.status` 保留；`ping` 不变 |
 | 图 | `core.graph.{create,cancel,decide,replan,list,get,review_plan,resolve_conflict}` | `graph_*` | `m1.graph.*` 在 M4 末移除；`m1.graph.integrate` 由发布审批替代 |
-| 输入账 | `core.input.list` | `list_inputs` | `InputProgress` 仅供旧端显示 |
+| 输入账 | `core.input.{list,resolve}` | `list_inputs`、`resolve_uncertain_input` | `InputProgress` 仅供旧端显示 |
 | 共享记忆 | `core.memory.{propose,decide,delete,list,list_proposals,get_proposal}` | `memory_*` | `m1.memory.*` 的非私密部分移除 |
 | 私密记忆 | `private.memory.*`，仅限本机 IPC | 设备本地 API，不产生网络帧 | `m1.memory.*` 的 `buddy_private` 部分移入 |
 | 作用审批 | `core.effect.{list,get,decide,resolve}` | `effect_*` | `m2.approval.decide` 改走此路；`m3.task.merge` **停用**，不做兼容转发（§4.6） |
 | 对象 | `core.object.read` | `fetch_object_chunk` | `fetch_object_diff` 保留到 iOS 切换完成，但只能读取审批或任务具名引用的对象（§4.4） |
+| 旧库迁移 | `migration.m1.{preflight,run,status}`，仅限本机 IPC | **不暴露** | 远端 Home 时由 `wovrad` 发送 `ImportM1NonPrivateBatch`（§5.4） |
 | 恢复 | `home.restore.{record_isolation,reconcile,resolve,activate}`，仅限本机管理员 | **不暴露** | `m3.home.confirm_isolation` 移除 |
 | 更新 | `daemon.update.preflight`、`daemon.shutdown` | 不适用 | 不变 |
 
-`private.memory.*` 与 `home.restore.*` 不得加入 `WovraBridgeV2`。桌面界面需要它们时，使用独立的、按窗口授权的桥对象。iOS 使用与上表同名同义的 UniFFI 记录：`FfiGraphView`、`FfiGraphPlanReviewPage`、`FfiMemoryProposalView`、`FfiEffectApprovalView` 与 `FfiInputView`，字段一项不少，`U64` 映射为 Swift `UInt64`，可空字段映射为 Optional，联合类型映射为枚举。`FfiCreateGraphInput` 同样携带 `buddyId`、`projectId`、`repoId`，`FfiCancelGraphInput` 携带 `createCommandId`。现有 `FfiApproval`（`wovra-ffi/src/lib.rs:658`）只服务旧审批，不能用于 V2 作用。
+`private.memory.*`、`migration.m1.*` 与 `home.restore.*` 不得加入 `WovraBridgeV2`。桌面界面需要它们时，使用独立的、按窗口授权的桥对象。iOS 使用与上表同名同义的 UniFFI 记录：`FfiGraphView`、`FfiGraphPlanReviewPage`、`FfiMemoryProposalView`、`FfiEffectApprovalView` 与 `FfiInputView`，字段一项不少，`U64` 映射为 Swift `UInt64`，可空字段映射为 Optional，联合类型映射为枚举。`FfiCreateGraphInput` 同样携带 `buddyId`、`projectId`、`repoId`，`FfiCancelGraphInput` 携带 `createCommandId`。现有 `FfiApproval`（`wovra-ffi/src/lib.rs:658`）只服务旧审批，不能用于 V2 作用。
 
 `LAContext` 返回后，iOS 重新调用 `getEffectApproval`、`getMemoryProposal` 或 `reviewGraphPlan`，逐项比对即将提交的全部绑定字段；任一项变化就作废本次确认并重新展示。
 
@@ -321,17 +334,29 @@ Runner 是独立进程和独立设备证书，不属于这三种角色，可与�
 3. 指纹**只用于发现同机，不能证明异机**。它可被同机任意进程读取（实测），也可由恶意 Runner 伪造。指纹相同必归为同一 `host_id`；指纹不同时，须由管理员在配对时确认「这是另一台物理机器」。
 4. WSL2、虚拟机、容器与宿主同属一个 `host_id`，由管理员在配对时归并。
 5. 未绑定 `host_id` 的设备**既不能作独立验证者，也不能使用 U4**，须先由管理员绑定。
-6. 判定函数全仓唯一，三处强制点都调用它，不再各自比较 `device_id`：
+6. 判定函数全仓唯一，三处强制点都调用它，不再各自比较 `device_id`。**「有几台合规 Mac 在线」与「谁能独立验证」是两个不同的问题，分开计算：**
 
    ```text
+   online_macs      = { host(d) | d 为 Mac，已绑定 host_id、未撤权、有 Execute 角色与会话授权、
+                                  can_verify、工具链满足要求、心跳有效 }      # 按 host_id 去重；不排除上游主机
+   independent(job) = { h ∈ 在线合规验证主机 | h ∉ upstream_hosts }          # 只用于选独立验证者
+
    eligibility(verifier, upstream_hosts, grant?) =
-     verifier 或任一上游执行设备未绑定         → Reject(host_unbound)
-     host(verifier) ∉ upstream_hosts           → Independent
-     grant 有效且满足下表全部条件              → SelfVerifySingleHost
-     其他                                      → Reject(same_host)
+     verifier 或任一上游执行设备未绑定                       → Reject(host_unbound)
+     host(verifier) ∉ upstream_hosts                         → Independent
+     independent(job) 非空                                   → Reject(same_host)，改派给独立主机
+     online_macs == { host(verifier) }，且下表其余条件全满足  → SelfVerifySingleHost
+     其他（含在线合规 Mac >= 2 但全部参与过上游）             → Wait(NO_INDEPENDENT_VERIFIER)
    ```
 
-   **同一张设备证书也按此判定。** 只有一张证书的 MBP 完成绑定后，走第三行；现有三处 `device_id` 硬拒由本函数取代，不得叠加保留，否则合法 U4 会被挡住。没有有效许可时，同设备与同主机一样被拒。
+   | 在线合规 Mac | 其中未参与上游 | 结果 |
+   | --- | --- | --- |
+   | 1 台，即执行机自己 | 0 | 满足其余条件时可用 U4 |
+   | 2 台 | 1 | 派给未参与的那台 |
+   | 2 台，均参与过上游 | 0 | **等待，不启用 U4** |
+   | 1 台，未参与上游 | 1 | 普通独立验证，不需要 U4 |
+
+   **同一张设备证书也按此判定。** 只有一张证书的 MBP 完成绑定后，走 `SelfVerifySingleHost` 分支；现有三处 `device_id` 硬拒由本函数取代，不得叠加保留，否则合法 U4 会被挡住。没有有效许可时，同设备与同主机一样被拒。
 7. `upstream_hosts` 是该作业全部上游执行主机的集合，而不只是最后一个。
 
 **U4 三处强制。** 与 ADR-002 §1.6 一致，派发、执行前确认、首报接纳**各自重新核验全部条件**，不以早先结论代替：
@@ -340,14 +365,14 @@ Runner 是独立进程和独立设备证书，不属于这三种角色，可与�
 | --- | --- | --- | --- | --- |
 | 1 | `HomeDb.workspace_policy.allow_single_host_self_verify = true` | 同事务查 | 同事务重查 | 同事务重查 |
 | 2 | 作业属于 Mac 专属工具链，由受信模板登记，不采信计划自述 | 查并冻结 `toolchain_digest` | 核对 Runner 实报与冻结值 | 核对冻结值 |
-| 3 | **此刻没有第二台合规 Mac 在线** | 查 | **重查** | **重查** |
+| 3 | **此刻在线的合规物理 Mac 恰为一台**（`online_macs` 按 `host_id` 去重后数量为 1，且就是本机） | 查 | **重查** | **重查** |
 | 4 | 许可有效且逐字段匹配 | 签发 | 核对 | 核对并消费 |
 | 5 | 执行目录与验证目录不同且全新 | Home 签发两个不同 `workdir_nonce` | 核对回报值 | 再次核对 |
 | 6 | `policy_generation` 与全部主机绑定代次未变 | 冻结 | 重查 | 重查 |
 | 7 | 结果固定标为 `SelfVerifiedSingleHost` | 不适用 | 不适用 | 由 Home 写入 |
 
-- **「第二台合规 Mac」**：已绑定且 `host_id` 不在 `upstream_hosts` 内、未撤权、有 `Execute` 角色与会话授权、`can_verify`、工具链满足要求、心跳有效。忙碌也算在线，应当等它。未绑定的 Mac 不算，但界面提示去绑定。
-- 条件在 ② 失效：Home 拒绝确认，作业从未开工，直接改派。条件在 ③ 失效：不接纳结果，封死指派并改派给独立主机。宁可重跑一次，也不把降级结果当成合法。
+- **计数不看是否参与上游**：第二台合规 Mac 只要在线，哪怕它也是上游执行者、不能充当独立验证者，U4 仍不成立，作业停在 `WAIT_REASON_NO_INDEPENDENT_VERIFIER`。忙碌也算在线，应当等它。同一主机上的多张证书只算一台。未绑定的 Mac 不计入，但界面提示去绑定。
+- 条件在 ② 失效：Home 拒绝确认，返回 `SELF_VERIFY_FORBIDDEN`；Runner 回 `never_started` 后重新排队。条件在 ③ 失效：不接纳结果，封死指派并写入停机待证，收到 `verification_job_release` 证实退出后，再改派给独立主机；没有独立主机就等待。宁可重跑一次，也不把降级结果当成合法。
 - **许可不可变**，保存于 `self_verify_grant`，绑定 `(grant_id, assignment_id, job_kind, toolchain_digest, verifier_device_id, host_id, host_binding_gen, upstream_hosts, execution_workdir_nonces, verification_workdir_nonce, policy_generation)`。每个许可只对应一个指派，消费一次；重派须重新签发。
 - 执行目录 nonce 由 Home 随 `Lease.workdir_nonce` 下发，Runner 在 `Started` 中回报；验证目录 nonce 随作业租约下发，在 claim 与 report 中回报。目录名包含 nonce，须以「不存在才创建」方式建立。旧尝试没有 nonce，不能作为 U4 的上游。nonce 是 Runner 自报的执行凭据，能防误用旧目录，**不能证明恶意 Runner 确实隔离**，所以 U4 结果始终不可无人值守发布。
 - **换绑**：`device_host` 的任何变更都在同一事务内递增 `binding_gen` 与 `policy_generation`，撤销涉及该设备或主机的全部未消费许可，并把在途 U4 作业转入停机待证。若换绑发现两台「独立」设备其实同机，相关未发布结果的信任值按新归属重算，**只降不升**，并作废其未消费的发布审批。
@@ -393,6 +418,7 @@ Runner 是独立进程和独立设备证书，不属于这三种角色，可与�
 | `snapshot_pages_v1` | 不可变分页快照 | `compacted-batch` | 仅可用旧 `Snapshot`；超过单帧上限则拒绝 |
 | `verification_job_v2` | Runner JSON v2（§4） | — | 禁派内部作业 |
 | `task_payload_v2` | 任务载荷 JSON v2（§3.10） | `task_kind_v1`、`verification_job_v2` | 禁派 |
+| `m1_import_v1` | 旧 `m1.db` 非私密数据导入（§5.4） | `memory_sync_v1` | 不迁移，旧库保持只读 |
 | `private_derived_v1` | 私密派生预标记与持有租约 | — | 拒绝注入任何 `BuddyPrivate` 内容 |
 
 ### 3.3 字段号区间
@@ -403,7 +429,7 @@ Runner 是独立进程和独立设备证书，不属于这三种角色，可与�
 | `Envelope.body` Home → 客户端 | 30–35 | 36–38 | 39 |
 | `Envelope.body` Runner → Home | 40–49 | 50–54 | 55–59 |
 | `Envelope.body` Home → Runner | 60–67 | 68–72 | 73–79 |
-| `Command.kind` | 1–12 | 13–22 | 23–39 |
+| `Command.kind` | 1–12 | 13–24 | 25–39 |
 | `Event.kind` | 10–15 | 16–25 | 26–39 |
 | `ErrorCode` 状态类 / 请求类 | 1–6 / 100–105 | 7–11 / 106–111 | 12–99 / 112–199 |
 
@@ -437,6 +463,8 @@ Runner 是独立进程和独立设备证书，不属于这三种角色，可与�
 | `Command.kind` | `DecideV2 decide_v2 = 20;` | `effect_v2` |
 | `Command.kind` | `ResolveGraphConflict resolve_graph_conflict = 21;` | `unified_graph_v1`、`effect_v2` |
 | `Command.kind` | `ResolveEffectV2 resolve_effect_v2 = 22;` | `effect_v2` |
+| `Command.kind` | `ResolveUncertainInput resolve_uncertain_input = 23;` | `input_ledger_v1`；仅在线（§3.8） |
+| `Command.kind` | `ImportM1NonPrivateBatch import_m1_non_private_batch = 24;` | `m1_import_v1`；仅在线，需 `Manage` 角色（§5.4） |
 | `Event.kind` | `GraphChanged graph_changed = 16;` | `unified_graph_v1` |
 | `Event.kind` | `GraphNodeChanged graph_node_changed = 17;` | `unified_graph_v1` |
 | `Event.kind` | `GraphNodeDeleted graph_node_deleted = 18;` | `unified_graph_v1`；墓碑 |
@@ -455,14 +483,15 @@ Runner 是独立进程和独立设备证书，不属于这三种角色，可与�
 | `Lease` | `uint64 sub_allowance_units = 14;` | 与上一字段同时出现 |
 | `Lease` | `EgressProfile egress_profile = 15;` | 与 `resume` 绑定键一致 |
 | `Lease` | `uint64 policy_generation = 16;` | 代理逐请求复验 |
-| `Lease` | `uint64 task_rev = 17;` | `task_kind_v1`；签发时的任务版本，`LeadOutcome` 必须原样带回 |
+| `Lease` | `uint64 launch_task_rev = 17;` | `task_kind_v1`；签发时的任务版本，不可变，**只作审计**，不参与结果接纳 |
 | `Lease` | `string workdir_nonce = 18;` | Home 生成的执行目录 nonce（§2.3） |
-| `LeaseAck` | `uint64 task_rev = 5;` | `CLAIMED` / `STARTED` 阶段变化会推进版本，Runner 以最新 ACK 为准 |
+| `LeaseAck` | `uint64 task_rev = 5;` | 每个 ACK（`CLAIMED` / `STARTED` / `RENEWED`）都带提交后的当前任务版本；`LeadOutcome` 只用这个值（§3.11） |
 | `Started` | `string workdir_nonce = 3;` | 回报实际使用的目录 nonce，不符即拒绝 |
 | `InputDelivery` | `string logical_input_id = 4;` | `input_ledger_v1`；必填，跨尝试不变 |
 | `InputDelivery` | `uint64 delivery_no = 5;` | 该逻辑输入的第几次投递，从 1 起 |
 | `CompactedBatch` | `repeated SnapshotBlockRef block_refs = 8;` | `snapshot_pages_v1`；超限正文走对象引用 |
 | `CompactedBatch` | `repeated SnapshotItem item_refs = 9;` | 同上 |
+| `CompactedBatch` | `FeedObjectGrant object_grant = 10;` | 含 `block_refs` 或 `item_refs` 时必填 |
 | `Wait` | `ProcessEvidence exit_evidence = 5;` | 缺失按 `INDETERMINATE` 处理 |
 | `Complete` | `ProcessEvidence exit_evidence = 5;` | 同上，进入 `UnprovenStop` |
 | `Complete` | `bool cost_unknown = 6;` | 为真时冻结余额，不释放 |
@@ -731,6 +760,72 @@ message MemoryProposalChanged {
   uint64 policy_generation = 7;
 }
 
+// 旧 m1.db 的非私密导入（§5.4）；没有 BuddyPrivate 的任何表示
+message M1MemoryEntry {
+  string memory_id = 1;
+  uint64 version = 2;     // 原版本
+  bool tombstoned = 3;    // 为真时 body 只含 scope
+  MemoryBody body = 4;
+  uint64 scrub_gen = 5;
+  uint64 updated_at_ms = 6;
+}
+message M1ProposalEntry {
+  string proposal_id = 1;
+  uint64 version = 2;     // 原版本
+  MemoryProposalState state = 3;
+  MemoryBody body = 4;    // 非 PENDING 时只含 scope
+  string linked_memory_id = 5;
+  uint64 created_at_ms = 6;
+}
+message M1PolicyEntry {
+  string grant_kind = 1;  // buddy_reads_project / buddy_reads_user / plugin_shows_project
+  string subject = 2;
+  string object = 3;
+  bool revoked = 4;
+  string decided_by = 5;
+  uint64 decided_at_ms = 6;
+}
+message M1AuditEntry {
+  uint64 id = 1;
+  uint64 at_ms = 2;
+  string actor = 3;
+  string action = 4;
+  string target = 5;
+  bool allowed = 6;
+  string reason = 7;
+}
+message M1ProfileEntry {
+  bool persona = 1;       // 假为 Buddy
+  string id = 2;
+  uint64 version = 3;
+  string canonical_json = 4; // 严格解码；引用私密正文的字段已剥离
+}
+message M1ImportEntry {
+  string source_row_id = 1;
+  uint64 source_version = 2;
+  bytes entry_digest = 3; // 覆盖下方条目的确定性编码
+  oneof entry {
+    M1MemoryEntry memory = 10;
+    M1ProposalEntry proposal = 11;
+    M1PolicyEntry policy = 12;
+    M1AuditEntry audit = 13;
+    M1ProfileEntry profile = 14;
+  }
+}
+message M1TableCount {
+  string source_table = 1;
+  uint64 rows = 2;
+}
+message ImportM1NonPrivateBatch {
+  string source_binding_id = 1;
+  bytes shared_export_sha256 = 2;
+  uint64 batch_no = 3;    // 从 1 连续
+  repeated M1ImportEntry entries = 4;
+  bool last = 5;
+  repeated M1TableCount totals = 6;       // 仅末批；只计非私密行
+  bool policy_snapshot_complete = 7;      // 末批必须为真
+}
+
 enum InputState {
   INPUT_STATE_UNSPECIFIED = 0;
   INPUT_STATE_PENDING = 1;
@@ -779,6 +874,7 @@ message InputAssigned {
   string logical_input_id = 3;
   string attempt = 4;
   string turn_id = 5;
+  uint64 delivery_no = 6; // >= 1
 }
 message InputSettled {
   string task = 1;
@@ -787,7 +883,23 @@ message InputSettled {
   InputState state = 4;
   uint64 contiguous_settled = 5; // 零输入时为 0
   string carried_to_task = 6;  // 仅 CARRIED_OVER
-  uint64 delivery_no = 7;
+  uint64 delivery_no = 7;      // 0 = 迁移来的旧输入，没有投递记录
+  InputResolutionChoice resolution = 8;      // 仅用户裁决时出现
+  string replacement_logical_input_id = 9;   // 仅 REPLACE_WITH_NEW_INPUT
+}
+enum InputResolutionChoice {
+  INPUT_RESOLUTION_CHOICE_UNSPECIFIED = 0;
+  INPUT_RESOLUTION_CHOICE_MARK_USER_SKIPPED = 1;
+  INPUT_RESOLUTION_CHOICE_MARK_CONFIRMED_APPLIED = 2;
+  INPUT_RESOLUTION_CHOICE_REPLACE_WITH_NEW_INPUT = 3;
+}
+message ResolveUncertainInput {
+  string task = 1;
+  string logical_input_id = 2;
+  optional uint64 expected_delivery_no = 3; // 不出现 = 用户看到的是没有投递记录的旧输入
+  InputResolutionChoice choice = 4;
+  string replacement_text = 5; // 仅 REPLACE_WITH_NEW_INPUT 非空，限制同 FollowUp.text
+  string evidence = 6;
 }
 
 message LeadDirectReply { string text = 1; }
@@ -803,8 +915,8 @@ message LeadProposeGraph {
 message LeadOutcome {
   LeaseRef ref = 1;
   string turn_id = 2;
-  uint64 task_rev = 3;
-  bytes outcome_digest = 4;
+  uint64 task_rev = 3;      // 本尝试最近收到的 LeaseAck.task_rev，不是 Lease.launch_task_rev
+  bytes outcome_digest = 4; // 只覆盖 outcome，不含 task_rev
   oneof outcome {
     LeadDirectReply direct_reply = 10;
     LeadAskUser ask_user = 11;
@@ -1039,6 +1151,13 @@ message SnapshotPage {
   uint64 total_items = 18;     // 仅末页
   bytes snapshot_sha256 = 19;  // 仅末页：按页号拼接全部 page_sha256 后取 SHA-256
   repeated SnapshotBlockRef block_refs = 20;
+  FeedObjectGrant object_grant = 21; // 含对象引用时必填；grant_id 等于 snapshot_id
+}
+// 外置正文的读取许可（§4.4 (e)）；只说明归属与期限，不是可转发令牌
+message FeedObjectGrant {
+  string grant_id = 1;
+  bytes projection_digest = 2;
+  uint64 expires_in_ms = 3;
 }
 ```
 
@@ -1046,9 +1165,9 @@ message SnapshotPage {
 
 | 字段 | 范围 |
 | --- | --- |
-| `graph_id`、`node_id`、`memory_id`、`proposal_id`、`effect_id`、`approval_id`、`turn_id`、`snapshot_id`、`logical_input_id`、`steer_id`、`mark_id`、`task_publish_key`、`project_id`、`workdir_nonce` | **`key_id`**：1–64 字节，仅 `[A-Za-z0-9_.-]` |
+| `graph_id`、`node_id`、`memory_id`、`proposal_id`、`effect_id`、`approval_id`、`turn_id`、`snapshot_id`、`grant_id`、`logical_input_id`、`steer_id`、`mark_id`、`task_publish_key`、`project_id`、`workdir_nonce` | **`key_id`**：1–64 字节，仅 `[A-Za-z0-9_.-]` |
 | `task`、`session`、`buddy_id`、`persona_id`、`repo_id`、设备 ID | 沿用 `short_id`：1–64 字节 |
-| `*_version`、`execution_generation`、`integration_gen`、`policy_generation`、`rev`、`task_rev`、`delivery_no` | `>= 1` |
+| `*_version`、`execution_generation`、`integration_gen`、`policy_generation`、`rev`、`task_rev`、`launch_task_rev`、`delivery_no`、`allowance_gen` | `>= 1`；唯一例外是 `InputSettled.delivery_no`，`0` 表示旧输入没有投递记录 |
 | `send_gen` | 按状态取值：`PROPOSED` / `AUTHORIZED` / `DENIED` 时**不出现**（SQL 为 `NULL`）；`SENDING` 及以后 `>= 1`。`PublishAuthorization`、`PublishReceipt`、`ResolveEffectV2` 只在发送后存在，因此恒 `>= 1`；收到 `0` 一律拒绝 |
 | `plan_digest`、`content_digest`、`params_digest`、`binding_digest`、`*_sha256` | 恰好 32 字节；仅标注「可空」处允许 0 字节 |
 | `candidate_sha`、`*_target_sha`、`*_ref_sha` | 小写十六进制，40（SHA-1）或 64（SHA-256）位，与仓库对象格式一致 |
@@ -1078,7 +1197,10 @@ message SnapshotPage {
 
 - 现有 ID 允许包含 `:`，会使 `gnode:<gid>:v<ver>:<nid>` 产生歧义，因此新 ID 使用更严格的 `key_id`。旧 `tid` 可能含 `:`；解析 `input:` 与 `lead:` 键时从最右侧分割。
 - 副本收到 `graph_version` 低于当前版本的节点事件时不得覆盖或复活节点；墓碑以相同键保存，保留到该 feed 换代。
-- 同一输入的 `InputSettled` 覆盖 `InputAssigned`；反向不允许。
+- 输入条目按 `(delivery_no, 阶段)` 比较，两类事件共用同一个 `item_key`：
+  - **`delivery_no` 较大者覆盖较小者**，不论类型。A 尝试的 `InputSettled(CARRIED_OVER, delivery_no = 1)` 之后，B 尝试的 `InputAssigned(delivery_no = 2)` 必须显示为当前状态；
+  - `delivery_no` 相同时，`InputSettled` 覆盖 `InputAssigned`，反向不允许；同为 `InputSettled` 时按事件序号取后者（`UNCERTAIN` 之后由用户裁决）；
+  - `delivery_no` 较小的迟到事件忽略。旧输入的 `0` 小于任何真实投递。
 
 | 命令 | 离线 | 冲突与恢复 |
 | --- | --- | --- |
@@ -1089,6 +1211,8 @@ message SnapshotPage {
 | `Submit`（携带 `spec`） | 可排队 | 同 `CreateGraph` |
 | `DecideGraphPlan`、`DecideMemoryProposal`、`DecideV2` | **仅在线** | 摘要或代次不符返回 `VERSION_CONFLICT` |
 | `TriggerReplan`、`ResolveGraphConflict`、`ResolveEffectV2` | **仅在线** | 同上 |
+| `ResolveUncertainInput` | **仅在线** | 投递号或状态已变返回 `VERSION_CONFLICT`，刷新后重选 |
+| `ImportM1NonPrivateBatch` | **仅在线** | 每行按来源键幂等；同键不同内容返回 `ID_REUSED` |
 | `BuddyPrivate` 的任何操作 | **不生成网络命令** | 只在本机加密域处理 |
 
 `outbox.rs::target()` 必须显式列出可排队命令；未列出的一律视为仅在线。
@@ -1118,18 +1242,34 @@ message SnapshotPage {
 其他规则：
 
 - **选取下一条**：取 `input_no` 最小的未结输入；若它是 `ASSIGNED` 或 `UNCERTAIN`，后面的也不投。替换 `core/home/exec.rs:22,31-35,294` 中以 `inputs_read + 1` 决定投递的逻辑；`Lease.first_input` 仅供显示。
-- **断线、取消、超时、断电**：无法证明未消费的 `ASSIGNED` 转 `UNCERTAIN`，**不自动重发**。用户只能选择跳过（`USER_SKIPPED`），或以新 `command_id` 作为新输入发送。
-- 只有匹配 `(sessionId, steerId)` 的 `steer_applied` 才能进入 `APPLIED`；只有协议明确拒收才能进入 `REJECTED_NOT_EXECUTED`。
+- **断线、取消、超时、断电**：无法证明未消费的 `ASSIGNED` 转 `UNCERTAIN`，**不自动重发**，由用户用 `ResolveUncertainInput` 裁决（见下）。单独发送新的 `FollowUp` 只会排在后面，不能解除阻塞。
+- 由引擎证明的 `APPLIED` 只有一种来源：匹配 `(sessionId, steerId)` 的 `steer_applied`；唯一的例外是用户明确选择 `MARK_CONFIRMED_APPLIED`，该条目另带 `resolution` 标记，界面显示为「由用户确认」。只有协议明确拒收才能进入 `REJECTED_NOT_EXECUTED`。
 - 取消任务：`PENDING` / `DELIVERED` / `REJECTED_NOT_EXECUTED` 转 `CANCELLED`；`ASSIGNED` 先转 `UNCERTAIN`。
 - `contiguous_settled` 是从 1 起连续处于已结状态的最大序号，零输入时为 0。旧 `InputRead` 只映射连续 `APPLIED` 前缀，不驱动投递。
 - `InputAssign`、`InputSettle` 及其 ACK 都按 `(logical_input_id, delivery_no)` 匹配；重复发送返回当前状态，迟到的旧投递不改动新投递。
+
+**用户裁决 `ResolveUncertainInput`。** 仅在线；要求发起方对该会话有 `Submit` 权限。Home 在一个 `BEGIN IMMEDIATE` 事务内依次执行：
+
+1. 按 `(device, command_id)` 去重：相同载荷重放原回执，不同载荷返回 `ID_REUSED`（§3.1 #8）。
+2. 任务未到终态；`(task_id, logical_input_id)` 存在且当前为 `UNCERTAIN`。`expected_delivery_no` 必须等于该输入最大的 `delivery_no`；**不出现时，要求该输入确实没有任何投递行**，这是迁移来的旧输入。不符返回 `VERSION_CONFLICT`。
+3. **先结清旧输入**：写入 `input_resolution`（触发器在此时核对状态与投递号），再更新逻辑行与当前投递行（若有）并发出 `InputSettled`，最后才追加替换输入：
+
+   | 选择 | 旧输入终态 | 附加动作 |
+   | --- | --- | --- |
+   | `MARK_USER_SKIPPED` | `USER_SKIPPED` | 无 |
+   | `MARK_CONFIRMED_APPLIED` | `APPLIED`，带用户确认标记 | 无；不重发正文 |
+   | `REPLACE_WITH_NEW_INPUT` | `USER_SKIPPED` | 同一事务内追加新输入：`input_no = next_input`，`logical_input_id` 由本命令的 `(来源设备, command_id)` 导出，状态 `PENDING` |
+
+4. 重新计算 `contiguous_settled` 与下一条待投输入。任务若只因输入未结而停在 `RECONCILING`，按 §4.5 `resume_gate` 继续；停机、费用或作用仍未核清时，保持原等待原因。**裁决输入不等于证明旧进程已停。**
+
+裁决后迟到的 `InputSettle` 只返回当前状态，不改写用户结论。每条输入最多裁决一次；多条 `UNCERTAIN` 逐条处理，不提供「全部跳过」的线上命令。
 
 ### 3.9 快照与补拉
 
 1. **保留窗口**：`snapshot_id` 存续期间，Home 不得裁剪该 feed 中 `seq > H` 的事件；`feed.trimmed` 的上限取全部有效快照水位的最小值。单设备单 feed 至多一份有效快照，保留量超过 64 MiB 时作废最旧快照，而不是悄悄裁剪。
 2. **补拉**：客户端须在快照到期前切换并以 `Subscribe(after = (generation, H))` 从 `H+1` 续传。Home 发现 `H+1` 已不可用时返回 `CURSOR_EXPIRED`；客户端将该 feed 置为未就绪并整批重取，不得接着使用有断档的投影。
 3. **失效条件**：到期、`home_epoch` / `generation` / `policy_generation` / 特性集变化、权限缩窄、暂存写入失败。任一发生即丢弃全部暂存页，旧投影与游标不变。权限缩窄还须先锁定旧投影。
-4. **超限内容**：单帧上限为 `min(协商上限, 512 KiB)`。单个尾块改用 `block_refs`，单个事件改用 `SnapshotItem.object_sha256`；`CompactedBatch` 先按序号拆分，拆到单条仍超限时用 `block_refs` / `item_refs`；`GET /v1/approvals` 等 HTTP 列表改为游标分页，超限详情只返回对象引用。引用对象按 §4.4 审阅授权读取。对端未协商 `snapshot_pages_v1` 时返回 `UNSUPPORTED`，不截断内容。
+4. **超限内容**：单帧上限为 `min(协商上限, 512 KiB)`。单个尾块改用 `block_refs`，单个事件改用 `SnapshotItem.object_sha256`；`CompactedBatch` 先按序号拆分，拆到单条仍超限时用 `block_refs` / `item_refs`；`GET /v1/approvals` 等 HTTP 列表改为游标分页，超限详情只返回对象引用。引用对象按 §4.4 (e) 的 feed 对象许可读取，**不走 (d) 审阅授权**；客户端核对字节摘要、解码并确认 `key` / `block_id`、`seq` / `rev` 与引用一致后才入库。快照的全部外置正文未取齐前不得切换投影；许可到期即丢弃暂存并重取。对端未协商 `snapshot_pages_v1` 时返回 `UNSUPPORTED`，不截断内容。
 5. **规范校验**：`page_sha256` 覆盖清空 `page_sha256` 与 `snapshot_sha256` 后的确定性编码。客户端重新编码并比对，同时检查：页号从 1 连续；全部页的身份字段一致；条目按键严格递增且跨页不重复；仅末页带 `last`、`total_items` 与 `snapshot_sha256`，且总数相符。任何一项不符即整批作废。
 6. **暂存到期**：以收到首页的本机单调时钟加 `expires_in_ms` 为界。进程重启后不续用旧暂存，启动时清除。
 
@@ -1141,7 +1281,8 @@ message SnapshotPage {
 | --- | --- | --- |
 | `schema_version` | integer | 恒为 `2` |
 | `required_capabilities` | string[] | 含未知项即拒绝 |
-| `task_id` / `session` / `task_rev` | string / string / `u64s` | 与租约一致 |
+| `task_id` / `session` | string / string | 与租约一致 |
+| `launch_task_rev` | `u64s` | 等于 `Lease.launch_task_rev`；载荷冻结后不可变，只作审计 |
 | `task_kind` / `write_policy` / `result_kind` | enum / object / enum | 与 `Lease.spec` 相同；搭配规则见 §3.6 |
 | `write_policy` | tagged object | `deny_all`；`read_only_snapshot{allowed_read_paths}`；`write_subset{allowed_paths(1..=256), allowed_read_paths}` |
 | `prompt` | string | 1 B–256 KiB |
@@ -1177,7 +1318,7 @@ HTTP 提交改为 `POST /v2/admin/tasks/submit`，结构 `M3TaskSubmitSpecV2` �
 
 同一 `BEGIN IMMEDIATE` 内固定执行：
 
-1. 回执去重（§3.1 #8）、发起方权限；重规划另核对当前 `graph_version`。`LeadOutcome` 还须匹配 `(turn_id, attempt_id, epoch, fence, task_rev)`。
+1. 回执去重（§3.1 #8）、发起方权限；重规划另核对当前 `graph_version`。`LeadOutcome` 还须通过下文的版本规则。
 2. `GraphPlan` 结构、无环、深度、并发与路径校验（§3.6）。
 3. **冻结根**：`repo_id`、`trusted_root_oid`、`BaselineManifest`、目标分支与预期 SHA、唯一发布设备。重规划沿用原根，换根须新建图。
 4. **策略交集**：每节点计算 `plan ∩ persona ∩ workspace ∩ device ∩ engine`，写入 `effective_policy_digest`；计划要求超出交集即拒绝，不静默缩减。
@@ -1185,6 +1326,18 @@ HTTP 提交改为 `POST /v2/admin/tasks/submit`，结构 `M3TaskSubmitSpecV2` �
 6. **预算**：节点之和不超过图预算，图预算不超过父额度余额；重规划只能使用未花费部分，费用未知的部分继续冻结。
 7. **旧版本作废**：作废旧计划审批、未消费的发布审批与 U4 许可；向在途尝试和作业下发取消并转停机待证；已进入 `Sending` 的发布不受影响，且在其核清前禁止集成新版本。
 8. 写入新版本、节点映射与 `AwaitingPlanApproval` 或 `Running`。任一步失败则整体回滚。
+
+**`LeadOutcome` 的版本规则只有一条：** Home 在接纳事务内要求 `LeadOutcome.task_rev == task.rev`，且 `(turn_id, attempt_id, epoch, fence)` 等于任务当前活跃尝试、任务处于 `RUNNING`。Runner 填写该尝试**最近收到的 `LeaseAck.task_rev`**。`Lease.launch_task_rev` 与载荷中的同名字段不参与比较。
+
+| 情形 | `task.rev` | `LeadOutcome.task_rev` | 结果 |
+| --- | --- | --- | --- |
+| 正常推进：签发（`launch_task_rev = 5`）→ `CLAIMED` ACK 6 → `STARTED` ACK 7 → 提交 | 7 | 7 | 接纳 |
+| 误填签发版本 | 7 | 5 | 拒绝，`VERSION_CONFLICT`，ACK 带当前版本 7 |
+| 启动后用户请求暂停或取消，版本升到 8 | 8 | 7 | 拒绝，不建图；任务已不是 `RUNNING`，刷新版本后重交仍被拒 |
+| 旧尝试迟到，任务已由新尝试接手 | 任意 | 任意 | `STALE_LEASE`；`(attempt, epoch, fence)` 先于版本核对 |
+| 已接纳后重发，`(turn_id, attempt_id, outcome_digest)` 相同 | 任意 | 原值 | 返回 `accepted = true, replayed = true`，不重复建图 |
+
+版本不符但任务仍为 `RUNNING` 时，Runner 须先续期取得新 ACK，再决定是否重交；不得直接采用 `LeadOutcomeAck.task_rev`。
 
 节点映射按 `(graph_id, graph_version, node_id, execution_generation)` 分代保留；重试新增一代，不覆盖旧代。重规划复用成功节点时不重复占用 `task_id`，而是记录 `reused_from_task_id`，并沿用原信任值。
 
@@ -1220,7 +1373,8 @@ HTTP 提交改为 `POST /v2/admin/tasks/submit`，结构 `M3TaskSubmitSpecV2` �
 | `verification_job_renew` | R→H | `identity`、`echo_mono_ms: u64s` | 与首报使用同一事务条件（§4.4）；过期返回 `ASSIGNMENT_STALE` 并发送定向 `verification_job_cancel` |
 | `verification_job_renew_ack` | H→R | `assignment_id`、`job_gen`、`echo_mono_ms`、`ttl_ms` | Runner 停机线为 `echo + ttl_ms`；没有 ACK 则停机线不前移 |
 | `verification_job_cancel` | H→R | `assignment_id`、`job_gen`、`reason` | 先写墓碑再查运行表；空 `assignment_id` 拒绝 |
-| `verification_job_release` | R→H | `identity`、`evidence`、`reason` | 仅交回占用与退出证据；旧 `home_epoch` 或已封死的指派也接受，但不推进业务状态（§4.5） |
+| `verification_job_release` | R→H | `identity`、`evidence`、`reason` | **封死后唯一可改变停机证据的 Runner 帧**；旧 `home_epoch` 或已封死的指派也接受，但不推进业务状态（§4.5） |
+| `verification_job_release_ack` | H→R | `assignment_id`、`job_gen`、`evidence`、`accepted`、`error_code?` | 返回 Home 当前记录的证据；Runner 在收到它之前保留 `job_run` 并重发 `release` |
 | `verification_job_report` | R→H | `identity`、`result`、`result_digest`、`exit_evidence`、`workdir_nonce` | 首次接纳按 §4.4 同事务条件；已有回执的重发走幂等例外 |
 | `verification_job_report_ack` | H→R | `assignment_id`、`job_gen`、`result_digest`、`accepted`、`replayed`、`error_code?`、`message` | `accepted=false` 且为终局错误时，Runner 停止重发 |
 | `frame_rejected` | 双向 | `rejected_frame_id`、`error_code`、`message` | 不携带原帧正文 |
@@ -1229,12 +1383,12 @@ HTTP 提交改为 `POST /v2/admin/tasks/submit`，结构 `M3TaskSubmitSpecV2` �
 
 | 字段 | 类型 | 规则 |
 | --- | --- | --- |
-| `home_id` / `home_epoch` | string / `u64s` | 与当前 Home 不符即 `ASSIGNMENT_STALE`；仅 §4.5 列出的两种幂等例外除外 |
+| `home_id` / `home_epoch` | string / `u64s` | 与当前 Home 不符即 `ASSIGNMENT_STALE`；仅 §4.5 列出的两种例外除外 |
 | `job_id` / `job_gen` | `key_id` / `u64s` | 同一逻辑作业重派时 `job_gen + 1` |
 | `assignment_id` | `key_id` | 每次签发全新，永不复用 |
 | `job_kind` | enum | `node_verify`、`compose_baseline`、`build_candidate`、`integrate_graph` |
 | `graph_id` / `graph_version` / `node_id` | string? / `u64s`? / string? | 无图任务三者均为 `null`；不得用空字符串代替 |
-| `task_publish_key` | string? | 无图 `build_candidate` 必填，且此时图字段为 `null`；其余情况为 `null`。**图身份与发布键不得同时为空** |
+| `task_publish_key` | string? | 仅无图 `build_candidate` 必填，其余情况为 `null` |
 | `task_id` / `attempt_id` / `task_rev` / `manifest_digest` | string? / string? / `u64s`? / hex64? | `node_verify` 必填；无图 `build_candidate` 须填 `task_id`；其余为 `null` |
 | `verifier_device_id` | string | 必须等于 mTLS 身份 |
 | `policy_generation` | `u64s` | 撤权或策略变化后旧值失效 |
@@ -1245,12 +1399,29 @@ HTTP 提交改为 `POST /v2/admin/tasks/submit`，结构 `M3TaskSubmitSpecV2` �
 | `job_kind` | `input` 必填 | `result` 必填 | 禁止 |
 | --- | --- | --- | --- |
 | `node_verify` | `artifact_manifest_sha256`、`baseline_manifest_sha256`、`verify_template`、`verify_cmd`、`allowed_paths[]`、`history_access` | `passed`、`exit_code`、`result_commit`、`log_object_sha256`、`tree_sha` | 修改产物、联网 |
-| `compose_baseline` | `baseline_manifest_sha256`、`ordered_parents[]`、`toolchain_lock` | `composed_commit`、`tree_sha`、`bundle_sha256`、`conflict` | 多公共祖先时自行选择 |
+| `compose_baseline` | `baseline_manifest_sha256`、`ordered_parents[]`、`toolchain_lock` | `outcome`（`composed` / `merge_conflict` / `failed`）；其余字段按下文搭配，不适用者显式为 `null`：`composed_commit`、`tree_sha`、`composed_bundle_sha256`、`conflict_manifest_sha256`、`failure_code` | 多公共祖先时自行选择 |
 | `build_candidate` | `target_branch`、`expected_target_sha`、`write_set_sha256`、`ordered_parents[]`、`combo_test_cmd` | `candidate_sha`、`tree_sha`、`candidate_bundle_sha256`、`diff_object_sha256`、`diff_complete`、`test_digest`、`exit_code`、`log_object_sha256`、`passed` | **更新任何 Git ref** |
 | `integrate_graph` | `candidate_sha`、`candidate_bundle_sha256`、`expected_target_sha`、`combo_test_cmd`、`upstream_receipts[]` | `candidate_sha`、`passed`、`exit_code`、`test_digest`、`log_object_sha256` | 重新生成候选；更新 ref |
 
+- **身份组合按 `job_kind` 判定**，与 §5.2 的 `CHECK` 一致。「图身份与发布键恰有其一」只适用于 `build_candidate`：
+
+  | `job_kind` | 图字段 | `task_publish_key` | 说明 |
+  | --- | --- | --- | --- |
+  | `node_verify` | 图节点必填，无图任务为 `null` | 恒为 `null` | 无图任务两者都为 `null` 是合法的，身份由 `task_id`、`attempt_id`、`task_rev`、`manifest_digest` 确定 |
+  | `compose_baseline`、`integrate_graph` | 必填 | 恒为 `null` | 只属于图 |
+  | `build_candidate` | 与发布键**恰有其一** | 与图字段**恰有其一** | 无图时另须填 `task_id`；两者都空或都填均为 `INVALID_MESSAGE` |
+
 - `self_verify_grant` 携带 §2.3 列出的全部绑定字段。`verifier_host_id` 与任一上游执行主机相同时必填，否则必须省略。
 - 无图任务没有 `integrate_graph`；其组合测试在 `build_candidate` 内、对最终候选执行。构造主机须独立于执行主机，否则按 §2.3 处理。
+- `build_candidate` 与 `integrate_graph` 的 `input` 另含 `integration_gen`，回执据此匹配发布。
+- **`compose_baseline` 没有 `passed`、`exit_code` 与日志**，结论只看 `outcome`：
+
+  | `outcome` | 必须非空 | 必须为 `null` | 图的去向 |
+  | --- | --- | --- | --- |
+  | `composed` | `composed_commit`、`tree_sha`、`composed_bundle_sha256` | 冲突清单、`failure_code` | 冻结 `BaselineManifest`，继续派发 |
+  | `merge_conflict` | `conflict_manifest_sha256`（冲突路径与各父提交） | 合成结果、`failure_code` | 转 `GRAPH_STATE_CONFLICT`，等待用户 |
+  | `failed` | `failure_code`（如 `multiple_merge_bases`、`object_unavailable`、`tool_error`） | 合成结果、冲突清单 | 转 `GRAPH_STATE_PAUSED` 并显示原因，不当作冲突 |
+
 - `object_reads[] = {name, kind, sha256}`，只列摘要已知的输入；`upload_slots[]` 见 §4.4。
 - `evidence` / `exit_evidence` 取值 `never_started`、`stopped`、`indeterminate`。无法核验全部后代时必须用 `indeterminate`。
 - `result_digest = SHA256("wovra/job-result/v2\0" || RFC 8785 规范 JSON(result))`。
@@ -1264,9 +1435,10 @@ queued → assigned ─ claim 确认 → claimed ─ 首报接纳 → reported �
              ├─ 到期 / 取消 / 换代 / 断线 / Home 重启 ─────────────────────→ stop_pending
              └─ release(never_started | stopped) → released
 
-stop_pending ─ never_started | stopped | 人工隔离确认 ─→ 有回执 → settled
+stop_pending ─ release(never_started | stopped) | 人工隔离确认 ─→ 有回执 → settled
                                                     └→ 无回执 → released → queued（job_gen + 1）
-stop_pending ─ indeterminate ─→ 留在 stop_pending
+stop_pending ─ release(indeterminate) ─→ 留在 stop_pending
+stop_pending ─ 迟到的首报、续期、claim ─→ 拒绝，状态与证据都不变
 ```
 
 1. 到期判断只用同一 `home_epoch` 的单调时钟，边界为 `now_mono < expires_at_mono`；等于即过期。
@@ -1274,14 +1446,16 @@ stop_pending ─ indeterminate ─→ 留在 stop_pending
 3. 收到已提交的相同 `result_digest` 时补发 `replayed=true`；摘要不同返回 `ID_REUSED`。
 4. 作业实例从 `assigned` 到 `released` / `settled` 只占一个物理槽位；对应的 `Verifying` 任务不重复计数。
 5. Home 重启在同一 `Restarted` 事务内把旧代 `assigned` / `claimed` 作业转为 `stop_pending`，还原槽位与路径锁，之后才允许派发。
-6. **证据与结论不得矛盾：**
+6. **证据与结论不得矛盾。** 本表只适用于通过 `check_job_authority` 的首报；未通过的首报一律按 §4.5 拒绝。「成功结论」指 `compose_baseline` 的 `composed` / `merge_conflict`，以及其余三类作业的 `passed = true`：
 
    | 首报内容 | 处理 |
    | --- | --- |
    | `never_started` 且带任何结果 | 拒绝，`INVALID_MESSAGE`；没有开工就不可能有结果 |
-   | `passed = true` 且 `indeterminate` | 不写回执，返回 `STOP_UNPROVEN`；继续占槽。租约有效期内补到 `stopped` 后可用相同摘要重报，到期则按 `stop_pending` 重派 |
-   | `passed = false` 且 `indeterminate` | 接纳失败结论并写回执，但进入 `stop_pending`，槽位与路径锁不释放 |
-   | `stopped` | 正常进入 `reported → settled` |
+   | 成功结论且 `indeterminate` | 不写回执，返回 `STOP_UNPROVEN`；继续占槽。租约有效期内可用相同摘要与 `stopped` 重报；到期后重报按迟报拒绝，只能由 `release` 交回证据 |
+   | 失败结论（`passed = false` 或 `outcome = failed`）且 `indeterminate` | 接纳失败结论并写回执，但进入 `stop_pending`，槽位与路径锁不释放 |
+   | 任一结论且 `stopped` | 正常进入 `reported → settled` |
+
+   四类作业都必须取得 `stopped` 或操作者隔离确认，才能进入 `settled`；**失败作业结算只说明它已结束，不代表通过**，凡需要通过结论之处一律查回执的 `outcome`。
 
    任务的业务推进（离开 `VERIFYING`、触发集成或发布）以 `settled` 为准，不以 `reported` 为准。
 
@@ -1294,18 +1468,36 @@ stop_pending ─ indeterminate ─→ 留在 stop_pending
 3. `node_verify`：任务仍为 `TaskState::Verifying`，且 `task.rev == task_rev`、`attempt_id` 与 `manifest_digest` 相符。图作业：`graph_version` 仍为当前版本，且图未取消。无图 `build_candidate`：`task_publish_key` 有效且候选代次未变。
 4. 严格 `now_mono < expires_at_mono`。不满足时返回 `ASSIGNMENT_STALE`，同事务转入停机待证，并发送定向 `verification_job_cancel`；迟到的续期不能复活指派。
 
-首报另须满足 §4.3 #6，并保留 `store/home.rs:1230-1346` 的全部非空证据检查：通过时 `exit_code = 0`、结果提交非空且等于清单中的提交、日志对象存在且摘要正确、模板与基线相符。清单声明的产物必须已提交并绑定到本指派的上传槽。
+首报另须满足 §4.3 #6，并**按 `job_kind` 检查证据**；不适用的字段不得要求，也不得出现：
 
-**四类凭证互不通用。** 凭证是 Home 的数据库状态，不是可转发的令牌：
+| `job_kind` | 接纳成功结论的证据 | 不适用 |
+| --- | --- | --- |
+| `node_verify` | `passed = true`、`exit_code = 0`；`result_commit` 非空且等于清单中的提交；`log_object_sha256` 已提交；`tree_sha`、模板与基线相符（保留 `store/home.rs:1230-1346` 的全部非空检查） | 候选包、Diff |
+| `compose_baseline` | `composed`：合成提交、树与 `composed_bundle` 已提交，且父提交顺序等于 `ordered_parents`；`merge_conflict`：`conflict_manifest` 已提交 | `passed`、`exit_code`、`result_commit`、`log_object_sha256` |
+| `build_candidate` | `passed = true`、`exit_code = 0`；`candidate_bundle` 含且恰以 `candidate_sha` 为头；`integration_diff`、`verify_log` 已提交；`diff_complete` 如实填写（为假可入账，但不能发布） | `result_commit` |
+| `integrate_graph` | `passed = true`、`exit_code = 0`；`candidate_sha` 等于输入中的冻结候选；`verify_log` 已提交；`test_digest` 可重算 | `result_commit`、新候选包、新 Diff |
+
+首报引用的产物必须已提交并绑定到本指派的上传槽。`passed = false` 时仍须有退出码与日志；`failed` 的合成须有 `failure_code`。
+
+**五类凭证互不通用。** 凭证是 Home 的数据库状态，不是可转发的令牌：
 
 | 类别 | 持有者与有效条件 | 可读闭包（具名边，见 §5.6） | 可写 |
 | --- | --- | --- | --- |
 | (a) 执行尝试 | 活跃 `LeaseRef(attempt, epoch, fence)` 的 Runner 设备；租约未到期 | 本任务 `M3TaskPayloadV2` 及其 `baseline_manifest`、`root_bundle`、`input_objects`、检查点 | 槽：`artifact_manifest`、`artifact_bundle`、`snapshot_manifest`、`snapshot_entry`、`checkpoint`、`exec_log`、`effect_diff`、`effect_params` |
-| (b) 内部作业 | `check_job_authority` 通过的验证机 | 本作业 `VerificationJobInput` 及其具名边 | 槽：`verify_log`、`candidate_bundle`、`integration_diff`、`composed_bundle`，按 `job_kind` 限定 |
+| (b) 内部作业 | `check_job_authority` 通过的验证机 | 本作业 `VerificationJobInput` 及其具名边 | 槽：`verify_log`、`candidate_bundle`、`integration_diff`、`composed_bundle`，`conflict_manifest`，按 `job_kind` 限定 |
 | (c) 发布者 | 冻结的发布设备；`PublishAuthorization` 已消费、`outcome` 为空、`send_gen` 相符 | 仅 `candidate_bundle` | 无 |
 | (d) 审阅读取 | 有会话授权的客户端设备；审批与计划另需 `Approve` 角色 | 指定审批、计划或任务具名引用的 Diff、测试日志、计划全文、请求参数、产物 | 无 |
+| (e) feed 外置正文 | 收到该快照或批次的客户端设备；`feed_object_grant` 与 `(device_id, feed, snapshot_id 或批次区间, generation, projection_digest)` 全部一致，`now_mono < expires_at_mono`，且该设备**当前**仍有此 feed 的授权 | 仅该许可在 `feed_object_ref` 中列出的 `snapshot_event`、`snapshot_block` | 无 |
 
 `node_verify` 只读产物与基线；`build_candidate` 才有完整仓与上游写集闭包；`integrate_graph` 只读已冻结候选。请求的摘要不在对应闭包内时返回统一的 `PERMISSION_DENIED`，不区分「不存在」与「无权」。
+
+**feed 外置正文许可。** Home 生成含外置正文的快照页或 `CompactedBatch` 时，在同一事务内写入对象、`feed_object_grant` 与逐条 `feed_object_ref`。
+
+- 快照许可的 `grant_id` 等于 `snapshot_id`，有效期与快照相同；批次许可另取新 ID，绑定 `(feed, generation, from_seq, to_seq)`，有效期 300 秒。
+- `projection_digest` 覆盖协商特性集、会话授权范围与 `policy_generation`。任一变化、`home_epoch` 变化、换代、撤权或 feed 退订都使许可立即失效；每个 1 MiB 分段都重新核验。
+- 不匹配统一返回 `PERMISSION_DENIED`；仅过期或换代返回 `SNAPSHOT_EXPIRED`，客户端重取整批。
+- 许可只放行外置正文本身。正文里引用的 Diff、日志或计划**不随之放行**，仍须按 (d) 单独授权。
+- 用例：同一对象由另一设备、另一 feed、旧 `generation`、旧投影、过期许可或未列入许可的摘要读取，均被拒；超限尾块与超限事件可由正确许可完整读回。
 
 **输出用上传槽。** 日志、包和 Diff 的摘要在完成前未知，因此不能预先按摘要授权。签发租约时 Home 预分配有限的槽：
 
@@ -1316,6 +1508,16 @@ upload_slot = (slot_id, holder = attempt_id | assignment_id, slot_kind, ordinal,
 - 槽只属于一个尝试或指派；同类多件用 `ordinal` 区分，数量与字节上限在签发时固定（`snapshot_entry` 至多 4096 个且合计受限）。`expires_at_mono` 随租约续期一同更新，永不晚于租约。
 - 流程：分块上传（每块至多 1 MiB，带偏移与块摘要）→ 断点查询 → 提交。提交时 Home **对暂存的完整字节自行计算 SHA-256**，与声明值比对，并校验大小与种类；文件先 `fsync` 并放入对象库，再在事务内登记 `object`、`object_kind` 与槽摘要。事务失败留下的文件由 GC 回收。
 - 每个分块、断点查询和最终提交都重新执行 (a) 或 (b) 的核验。到期后已传部分作废，不能提交。
+- **槽种类与 `ObjectKind` 的唯一对应**，其他组合拒绝提交：
+
+  | 持有者 | 槽种类 → `ObjectKind` |
+  | --- | --- |
+  | 执行尝试 | `artifact_manifest`、`checkpoint`、`effect_diff`、`effect_params` → 同名；`artifact_bundle`、`snapshot_entry`、`exec_log` → `raw_blob`；`snapshot_manifest` → `restricted_snapshot_manifest` |
+  | `node_verify` | `verify_log` → 同名 |
+  | `compose_baseline` | `composed_bundle`、`conflict_manifest` → 同名 |
+  | `build_candidate` | `candidate_bundle`、`integration_diff`、`verify_log` → 同名 |
+  | `integrate_graph` | `verify_log` → 同名 |
+
 - 首报与 `Complete` 只能引用本持有者已提交的槽，且种类与摘要一致；接纳时把槽标为 `bound`。引用其他会话、其他指派或未提交的摘要一律拒绝。
 
 | HTTP | 用途 |
@@ -1334,14 +1536,32 @@ upload_slot = (slot_id, holder = attempt_id | assignment_id, slot_kind, ordinal,
 
 **证据只收紧结论，不放宽。** `never_started` 与 `indeterminate` 都不能让任务或作业直接变为已结算。全部后代未证实退出时，持续保留：物理 Runner 槽位、路径锁、`UnprovenStop` 记录。`core/home/tx.rs:210-220` 把 `Waited` / `Completed` 自动当成已停，须改为读取 `exit_evidence`。已有 `Started`、续期或结果的实例再报 `never_started`，视为矛盾，按 `indeterminate` 处理并记审计。
 
-**跨 `home_epoch` 的幂等例外。** 旧代消息默认返回 `ASSIGNMENT_STALE` / `STALE_LEASE`，只有下列两类例外，且都**不推进新的业务状态**：
+**迟到消息的唯一规则。** 指派已封死、到期、换代，或 `home_epoch` 不是当前代时，消息按下表处理，**都不推进业务状态**：
 
-| 例外 | 匹配条件 | 效果 |
+| 消息 | 匹配条件 | 效果 |
 | --- | --- | --- |
-| 退出证据：`verification_job_release` 与 `AttemptReport`，证据为 `never_started`、`stopped` 或 `indeterminate` | 认证设备等于原指派设备；`(assignment_id, job_gen)` 或 `(attempt, fence)` 与停机待证记录一致 | 更新该记录的证据；证实退出时释放该实例自己的槽位与锁；不触碰已签发的新指派 |
-| 已提交结果的重发：`verification_job_report` 与 `Complete` | `(assignment_id, authenticated_device, 完整 result_digest)` 与已存回执全部相同；`Complete` 用 `(attempt, device, manifest)` | 补发 `report_ack(replayed=true)`；没有回执的旧代结果不接纳，只取其退出证据 |
+| `verification_job_release`；尝试侧对应消息是 `AttemptReport` | 认证设备等于停机记录中的原设备，且 `(assignment_id, job_gen)` 或 `(attempt, fence)` 与该记录一致 | **唯一能更新停机证据的 Runner 消息。** `never_started` / `stopped` 释放该实例自己的槽位与锁；`indeterminate` 只留档；不触碰已签发的新指派 |
+| 已有回执的重发：`verification_job_report`、`Complete` | `(assignment_id, 认证设备, 完整 result_digest)` 与已存回执全部相同；`Complete` 用 `(attempt, device, manifest)` | 只补发 `replayed = true` 的 ACK；**帧内 `exit_evidence` 忽略**，不改变停机记录 |
+| 没有回执的迟到 `verification_job_report`、`Complete`、`Wait`、续期、claim | — | 返回 `ASSIGNMENT_STALE` / `STALE_LEASE`。**结果与其中的退出证据都不采信**，不写回执，不改 `verification_job_stop`、`unproven`、槽位或路径锁；只记审计 |
 
-证据更新只允许 `indeterminate → stopped | never_started`；已证实的结论不能改写。
+- Runner 收到 `ASSIGNMENT_STALE` 后，丢弃该结果，核验后代并另发 `verification_job_release`（尝试侧发 `AttemptReport`）。迟报声称 `stopped` 也不能代替这一步：迟报与停机记录没有绑定关系，采信它就等于让已封死的授权继续产生效果。
+- Runner 侧始终收不到或拿不到证据时，只有操作者隔离确认可以解除，证据记为 `operator_isolated`。
+- 数据库触发器同样把守：存在未解除的停机记录时，作业不能转为 `settled` / `released` / `queued`，对应的 `runner_slot` 与 `path_lock` 行不能删除；停机记录只能经 `release` 或 `operator` 解除，解除后不可改写。
+
+**崩溃与重启用例（M4 必须自动化）：**
+
+| 步骤 | 操作 | 必须成立 |
+| --- | --- | --- |
+| 1 | 作业 `claimed`，Runner 跑完但首报未送达；Home 被强杀后重启，`home_epoch + 1` | 作业为 `stop_pending`，证据 `indeterminate`，槽位与路径锁都在 |
+| 2 | Runner 重连，补发旧代首报：`passed = true`、`exit_evidence = stopped`，Home 无回执 | 返回 `ASSIGNMENT_STALE`；无回执；**停机记录、槽位与路径锁逐字段不变**；不重派；任务状态不变 |
+| 3 | 其他设备，或 `job_gen` 不符，发送 `release(stopped)` | 拒绝，状态不变 |
+| 4 | 原设备发送匹配的 `release(indeterminate)` | 仍为 `stop_pending`，槽位与锁不释放 |
+| 5 | 原设备发送匹配的 `release(stopped)`；再重发一次 | 首次释放槽位与锁，`job_gen + 1` 重新排队；重发幂等 |
+| 6 | 对照：首报已写回执、ACK 丢失后 Home 重启，Runner 以相同摘要重发 | `replayed = true`；停机记录不因重发改变 |
+
+`Complete` 与 `AttemptReport` 按同一组步骤各测一遍，`compose_baseline` 的三种 `outcome` 也须覆盖第 2 步。
+
+证据更新只允许 `indeterminate → stopped | never_started | operator_isolated`；已证实的结论不能改写。
 
 **统一复工门禁 `resume_gate`。** 任何会产生新租约或新指派的路径都在签发事务内调用它，没有例外：首次派发、`requeue`、`Decide` 批准后续跑、`Resume`、`ResolveTask(RETRY)`、`retry_safe` 自动重试、`never_started` 后重排、输入到达后续跑、输入转交、内部作业重派、图节点调度。逐项检查：
 
@@ -1373,7 +1593,8 @@ upload_slot = (slot_id, holder = attempt_id | assignment_id, slot_kind, ordinal,
 | 库函数 `safe_cas_publish_bundle` / `safe_cas_publish_restricted_snapshot`（`runner/handoff.rs`） | 公开；前者还允许发布分支等于目标分支 | 前者改为发布执行器私有，只接受已消费的授权，并禁止两者相同；后者拆出候选构造部分供 `build_candidate` 使用，**写 ref 的部分删除** |
 
 - 旧 `m3_verify_receipt`、旧 `Approval` 与 M3 `verified` 标记**一律不能换取发布授权**。旧任务要发布，须按新契约重新提交并验证。
-- `task_id` 出现在任何 `graph_node` 中的任务**不得单独发布**，由准入事务与数据库触发器双重拒绝。
+- `task_id` 出现在任何 `graph_node`（含 `reused_from_task_id`）中的任务**不得单独发布**：准入事务、消费事务与数据库触发器都检查。
+- **发布主体不可改写。** `task_publish` 只服务无图任务，**没有 `graph_id` / `graph_version` 列**；其 `task_publish_key`、`task_id`、`repo_id`、`publisher_device_id`、`target_branch` 由 `BEFORE UPDATE` 触发器锁定，不能把已有行改指图任务。图主体由 `(graph_id, graph_version)` 表示，冻结在 `publish_authorization.subject_id / subject_version`；该行除 `outcome`、`receipt_json` 外全部不可改，`graph_plan` 的主键与摘要、`task_graph.graph_id` 同样锁定。`task_graph.graph_version` 只在重规划时递增，旧授权不随之迁移。
 - CI 增加静态检查：除发布执行器外，非测试代码不得以 `refs/heads/` 为目标调用 `update-ref`。
 
 **冻结内容**（图与无图相同，缺一不可）：
@@ -1386,10 +1607,21 @@ upload_slot = (slot_id, holder = attempt_id | assignment_id, slot_kind, ordinal,
 
 客户端与命令行都不能指定或覆盖这些值。目标分支前移后须以新的 `expected_target_sha` 和 `integration_gen + 1` 重新构造、测试并审批。
 
+**可发布条件。** 审批单只能在下列条件全部成立时生成，消费时在同一事务内**从当前行重新核对**，不沿用审批时的结论：
+
+| 主体 | 当前状态 | 必须匹配的已结算、已通过回执 |
+| --- | --- | --- |
+| 无图任务 | `task.state = SUCCEEDED`；`task_publish.integration_gen` 等于待发布代次；`task_id` 不在任何 `graph_node` 中 | ① 使该任务成功的 `node_verify` 回执，`(task_id, attempt_id, manifest_digest)` 等于候选的来源产物；② `build_candidate` 回执，`(task_publish_key, integration_gen, candidate_sha)` 全部相同 |
+| 图 | `task_graph.graph_version` 为当前版本，状态为 `AWAITING_PUBLISH_APPROVAL`；该版本全部必需节点已接受；`integration_gen` 相同 | ① `build_candidate` 回执，`(graph_id, graph_version, integration_gen, candidate_sha)` 相同；② 同一组身份的 `integrate_graph` 回执 |
+
+- 「已通过」指回执 `outcome = 'passed'` 且作业 `state = 'settled'`。**`settled` 本身不够**：失败作业同样会结算。旧代次、其他候选或其他图版本的通过回执不能替代。
+- 发布的 `verification_trust` 不得高于任一匹配回执；图主体还不得高于 `task_graph.trust`。
+- 回执入库后不可改写，不能把 `failed` 改成 `passed`。`publish_authorization_ready` 触发器对上述可由 SQL 表达的部分再查一次；「全部必需节点已接受」与来源产物比对由事务代码执行。
+
 **事务顺序：**
 
 1. **审批**：`DecideV2(APPROVE)` 核对 `binding_digest` 等全部字段，只把作用推进到 `AUTHORIZED`；`send_gen` 仍为 `NULL`。
-2. **消费**：单个 `BEGIN IMMEDIATE` 内重查审批为 `APPROVED` 且未过期、审批人仍有权、策略代次与图版本未变、未取消、从冻结行重算的 `binding_digest` 相同、`diff_complete = true`、Diff / 日志 / 候选包均存在且摘要正确、信任规则（§2.3）、停机与费用无未决项、发布设备有效。随后审批置 `CONSUMED`，写入 `publish_authorization`，作用置 `SENDING`，并取得 `send_gen = last_send_gen + 1`。**提交之后**才发出 `PublishAuthorization`。
+2. **消费**：单个 `BEGIN IMMEDIATE` 内重查**上表全部可发布条件**（无图任务须再次确认不属于任何图）、审批为 `APPROVED` 且未过期、审批人仍有权、策略代次与图版本未变、未取消、从冻结行重算的 `binding_digest` 相同、`diff_complete = true`、Diff / 日志 / 候选包均存在且摘要正确、信任规则（§2.3）、停机与费用无未决项、发布设备有效。随后审批置 `CONSUMED`，写入 `publish_authorization`，作用置 `SENDING`，并取得 `send_gen = last_send_gen + 1`。**提交之后**才发出 `PublishAuthorization`。
 3. **执行**：发布者核对授权与本机仓库身份，下载 `candidate_bundle`，确认其中提交**恰为** `candidate_sha` 且是预期目标的后代；先把 `publish_intent` 落盘，再执行唯一一次原子事务：
 
    ```text
@@ -1461,6 +1693,14 @@ CREATE TABLE plan_approval (graph_id TEXT NOT NULL, graph_version INTEGER NOT NU
 CREATE TABLE task_publish (task_publish_key TEXT PRIMARY KEY CHECK (task_publish_key <> ''), task_id TEXT NOT NULL UNIQUE REFERENCES task(id),
   repo_id TEXT NOT NULL, publisher_device_id TEXT NOT NULL, target_branch TEXT NOT NULL, expected_target_sha TEXT NOT NULL,
   integration_gen INTEGER CHECK (integration_gen >= 1)) WITHOUT ROWID;
+CREATE TRIGGER task_publish_identity BEFORE UPDATE OF task_publish_key, task_id, repo_id, publisher_device_id, target_branch ON task_publish
+  BEGIN SELECT RAISE(ABORT, 'task_publish identity cannot change'); END;
+CREATE TRIGGER task_graph_identity BEFORE UPDATE OF graph_id ON task_graph
+  BEGIN SELECT RAISE(ABORT, 'graph identity cannot change'); END;
+CREATE TRIGGER task_graph_version_forward BEFORE UPDATE OF graph_version ON task_graph WHEN NEW.graph_version < OLD.graph_version
+  BEGIN SELECT RAISE(ABORT, 'graph version cannot go back'); END;
+CREATE TRIGGER graph_plan_identity BEFORE UPDATE ON graph_plan
+  BEGIN SELECT RAISE(ABORT, 'graph plan cannot change'); END;
 CREATE TRIGGER task_publish_not_graph BEFORE INSERT ON task_publish
   WHEN EXISTS (SELECT 1 FROM graph_node WHERE task_id = NEW.task_id OR reused_from_task_id = NEW.task_id)
   BEGIN SELECT RAISE(ABORT, 'graph task cannot publish alone'); END;
@@ -1485,11 +1725,13 @@ CREATE TABLE verification_job (job_id TEXT PRIMARY KEY,
   state TEXT NOT NULL CHECK (state IN ('queued', 'assigned', 'claimed', 'reported', 'stop_pending', 'released', 'settled')),
   graph_id TEXT CHECK (graph_id <> ''), graph_version INTEGER, node_id TEXT CHECK (node_id <> ''),
   task_publish_key TEXT REFERENCES task_publish(task_publish_key), task_id TEXT REFERENCES task(id),
-  attempt_id TEXT CHECK (attempt_id <> ''), task_rev INTEGER, manifest_digest TEXT,
+  attempt_id TEXT CHECK (attempt_id <> ''), task_rev INTEGER, manifest_digest TEXT, integration_gen INTEGER CHECK (integration_gen >= 1),
   input_digest BLOB NOT NULL, input_object TEXT NOT NULL, policy_generation INTEGER NOT NULL,
   assignment_id TEXT UNIQUE CHECK (assignment_id <> ''), verifier_device_id TEXT CHECK (verifier_device_id <> ''),
   home_epoch INTEGER, expires_at_mono INTEGER, workdir_nonce TEXT UNIQUE,
   CHECK ((graph_id IS NULL) = (graph_version IS NULL)),
+  CHECK ((job_kind IN ('build_candidate', 'integrate_graph')) = (integration_gen IS NOT NULL)),
+  -- 图身份与发布键「恰有其一」只约束 build_candidate；无图 node_verify 两者都为空
   CHECK (job_kind <> 'node_verify' OR (task_id IS NOT NULL AND attempt_id IS NOT NULL AND task_rev IS NOT NULL
     AND manifest_digest IS NOT NULL AND task_publish_key IS NULL)),
   CHECK (job_kind NOT IN ('compose_baseline', 'integrate_graph') OR (graph_id IS NOT NULL AND task_publish_key IS NULL)),
@@ -1502,11 +1744,38 @@ CREATE INDEX verification_job_state ON verification_job (state, verifier_device_
 CREATE TABLE verification_job_stop (assignment_id TEXT PRIMARY KEY CHECK (assignment_id <> ''), job_id TEXT NOT NULL, job_gen INTEGER NOT NULL,
   verifier_device_id TEXT NOT NULL CHECK (verifier_device_id <> ''), home_epoch INTEGER, cause TEXT NOT NULL,
   evidence TEXT NOT NULL DEFAULT 'indeterminate' CHECK (evidence IN ('never_started', 'stopped', 'indeterminate', 'operator_isolated')),
-  sealed_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER,
-  CHECK (resolved_at_ms IS NULL OR evidence <> 'indeterminate')) WITHOUT ROWID;
-CREATE TABLE verification_job_receipt (assignment_id TEXT PRIMARY KEY CHECK (assignment_id <> ''), job_id TEXT NOT NULL, job_gen INTEGER NOT NULL,
+  sealed_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER, resolved_via TEXT CHECK (resolved_via IN ('release', 'operator')),
+  CHECK ((evidence = 'indeterminate') = (resolved_at_ms IS NULL)), CHECK ((resolved_at_ms IS NULL) = (resolved_via IS NULL)),
+  CHECK (resolved_via IS NULL OR (resolved_via = 'operator') = (evidence = 'operator_isolated'))) WITHOUT ROWID;
+CREATE TRIGGER job_stop_final BEFORE UPDATE ON verification_job_stop WHEN OLD.resolved_at_ms IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'resolved stop record cannot change'); END;
+CREATE TRIGGER job_needs_stop BEFORE UPDATE OF state ON verification_job WHEN NEW.state IN ('settled', 'released', 'queued')
+    AND EXISTS (SELECT 1 FROM verification_job_stop s WHERE s.assignment_id = OLD.assignment_id AND s.resolved_at_ms IS NULL)
+  BEGIN SELECT RAISE(ABORT, 'job cannot settle: stop unproven'); END;
+CREATE TRIGGER slot_needs_stop BEFORE DELETE ON runner_slot WHEN OLD.instance_kind = 'job'
+    AND EXISTS (SELECT 1 FROM verification_job_stop s WHERE s.assignment_id = OLD.instance_id AND s.resolved_at_ms IS NULL)
+  BEGIN SELECT RAISE(ABORT, 'slot cannot be freed: stop unproven'); END;
+-- path_lock.holder_id：task 为任务 ID，job 为 job_id
+CREATE TRIGGER lock_needs_stop BEFORE DELETE ON path_lock
+  WHEN EXISTS (SELECT 1 FROM verification_job_stop s LEFT JOIN verification_job j ON j.job_id = s.job_id WHERE s.resolved_at_ms IS NULL
+    AND ((OLD.holder_kind = 'job' AND s.job_id = OLD.holder_id) OR (OLD.holder_kind = 'task' AND j.task_id = OLD.holder_id)))
+  BEGIN SELECT RAISE(ABORT, 'path lock cannot be freed: stop unproven'); END;
+CREATE TABLE verification_job_receipt (assignment_id TEXT PRIMARY KEY CHECK (assignment_id <> ''), job_id TEXT NOT NULL REFERENCES verification_job(job_id),
+  job_gen INTEGER NOT NULL, job_kind TEXT NOT NULL CHECK (job_kind IN ('node_verify', 'compose_baseline', 'build_candidate', 'integrate_graph')),
+  outcome TEXT NOT NULL, exit_evidence TEXT NOT NULL CHECK (exit_evidence IN ('stopped', 'indeterminate')),
+  graph_id TEXT, graph_version INTEGER, task_publish_key TEXT, task_id TEXT, attempt_id TEXT, manifest_digest TEXT, integration_gen INTEGER, candidate_sha TEXT,
   verifier_device_id TEXT NOT NULL, home_epoch INTEGER NOT NULL, verifier_host_id TEXT NOT NULL, upstream_hosts_json TEXT NOT NULL,
-  result_digest BLOB NOT NULL, result_object TEXT NOT NULL, trust INTEGER NOT NULL, committed_at_ms INTEGER NOT NULL) WITHOUT ROWID;
+  result_digest BLOB NOT NULL, result_object TEXT NOT NULL, trust INTEGER NOT NULL CHECK (trust IN (1, 2)), committed_at_ms INTEGER NOT NULL,
+  CHECK ((job_kind = 'compose_baseline' AND outcome IN ('composed', 'merge_conflict', 'failed'))
+    OR (job_kind <> 'compose_baseline' AND outcome IN ('passed', 'failed'))),
+  CHECK (outcome = 'failed' OR exit_evidence = 'stopped'),
+  CHECK (outcome <> 'passed' OR job_kind = 'node_verify' OR (integration_gen IS NOT NULL AND candidate_sha IS NOT NULL))) WITHOUT ROWID;
+CREATE INDEX job_receipt_job ON verification_job_receipt (job_id);
+CREATE TRIGGER job_receipt_final BEFORE UPDATE ON verification_job_receipt
+  BEGIN SELECT RAISE(ABORT, 'receipt cannot change'); END;
+-- 已结算且通过的回执；发布与图推进只认本视图，不直接看 state = 'settled'
+CREATE VIEW passed_receipt AS SELECT r.* FROM verification_job_receipt r JOIN verification_job j
+  ON j.job_id = r.job_id AND j.job_gen = r.job_gen AND j.assignment_id = r.assignment_id WHERE j.state = 'settled' AND r.outcome = 'passed';
 CREATE TABLE workdir_nonce (nonce TEXT PRIMARY KEY, holder_kind TEXT NOT NULL CHECK (holder_kind IN ('attempt', 'job')),
   holder_id TEXT NOT NULL, echoed_at_ms INTEGER, UNIQUE (holder_kind, holder_id)) WITHOUT ROWID;
 CREATE TABLE self_verify_grant (grant_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE, job_kind TEXT NOT NULL,
@@ -1526,8 +1795,10 @@ CREATE TABLE budget_account (parent_budget_id TEXT PRIMARY KEY, device TEXT NOT 
   used_units INTEGER NOT NULL DEFAULT 0, UNIQUE (device, command_id),
   CHECK (limit_units >= 0 AND reserved_units >= 0 AND used_units >= 0 AND reserved_units + used_units <= limit_units)) WITHOUT ROWID;
 CREATE TABLE budget_allowance (sub_allowance_id TEXT PRIMARY KEY, parent_budget_id TEXT NOT NULL REFERENCES budget_account(parent_budget_id),
-  owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, granted_units INTEGER NOT NULL, used_units INTEGER NOT NULL DEFAULT 0,
-  state TEXT NOT NULL CHECK (state IN ('open', 'settled', 'cost_unknown')), CHECK (used_units BETWEEN 0 AND granted_units)) WITHOUT ROWID;
+  attempt_id TEXT NOT NULL CHECK (attempt_id <> ''), allowance_gen INTEGER NOT NULL CHECK (allowance_gen >= 1),
+  granted_units INTEGER NOT NULL, used_units INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL CHECK (state IN ('open', 'settled', 'cost_unknown')), UNIQUE (attempt_id, allowance_gen),
+  CHECK (used_units BETWEEN 0 AND granted_units)) WITHOUT ROWID;
 CREATE TABLE budget_request (sub_allowance_id TEXT NOT NULL REFERENCES budget_allowance(sub_allowance_id), request_id TEXT NOT NULL,
   held_units INTEGER NOT NULL, final_units INTEGER, state TEXT NOT NULL CHECK (state IN ('held', 'settled', 'unknown')),
   PRIMARY KEY (sub_allowance_id, request_id)) WITHOUT ROWID;
@@ -1552,6 +1823,20 @@ CREATE TABLE input_delivery_attempt (task_id TEXT NOT NULL, logical_input_id TEX
 -- 未结投递：PENDING 1、DELIVERED 2、ASSIGNED 3、REJECTED_NOT_EXECUTED 5、UNCERTAIN 6；跨任务也至多一条
 CREATE UNIQUE INDEX input_delivery_active ON input_delivery_attempt (logical_input_id) WHERE state IN (1, 2, 3, 5, 6);
 CREATE UNIQUE INDEX input_delivery_steer ON input_delivery_attempt (attempt_id, steer_id) WHERE steer_id IS NOT NULL;
+-- delivery_no 为空：迁移来的旧输入，没有投递行
+CREATE TABLE input_resolution (task_id TEXT NOT NULL, logical_input_id TEXT NOT NULL, delivery_no INTEGER CHECK (delivery_no >= 1),
+  device_id TEXT NOT NULL, command_id TEXT NOT NULL, choice INTEGER NOT NULL CHECK (choice BETWEEN 1 AND 3), replacement_logical_input_id TEXT,
+  evidence TEXT NOT NULL CHECK (evidence <> ''), at_ms INTEGER NOT NULL,
+  PRIMARY KEY (task_id, logical_input_id), UNIQUE (device_id, command_id), CHECK ((choice = 3) = (replacement_logical_input_id IS NOT NULL)),
+  CHECK (replacement_logical_input_id <> logical_input_id),
+  FOREIGN KEY (task_id, logical_input_id) REFERENCES logical_input(task_id, logical_input_id),
+  FOREIGN KEY (task_id, replacement_logical_input_id) REFERENCES logical_input(task_id, logical_input_id) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (task_id, logical_input_id, delivery_no) REFERENCES input_delivery_attempt(task_id, logical_input_id, delivery_no)) WITHOUT ROWID;
+CREATE TRIGGER input_resolution_current BEFORE INSERT ON input_resolution
+  WHEN NOT EXISTS (SELECT 1 FROM logical_input l WHERE l.task_id = NEW.task_id AND l.logical_input_id = NEW.logical_input_id AND l.state = 6)
+    OR NEW.delivery_no IS NOT (SELECT max(d.delivery_no) FROM input_delivery_attempt d
+      WHERE d.task_id = NEW.task_id AND d.logical_input_id = NEW.logical_input_id)
+  BEGIN SELECT RAISE(ABORT, 'input cannot be resolved: not current'); END;
 
 CREATE TABLE effect_v2 (effect_id TEXT PRIMARY KEY, intent_key TEXT NOT NULL UNIQUE, session TEXT NOT NULL, task_id TEXT,
   kind INTEGER NOT NULL, state INTEGER NOT NULL, send_gen INTEGER, last_send_gen INTEGER NOT NULL DEFAULT 0, params_digest BLOB NOT NULL,
@@ -1566,14 +1851,37 @@ CREATE TABLE approval_v2 (approval_id TEXT PRIMARY KEY, effect_id TEXT NOT NULL 
 CREATE UNIQUE INDEX approval_v2_open ON approval_v2 (effect_id) WHERE state IN (1, 2);
 CREATE TABLE publish_authorization (effect_id TEXT NOT NULL REFERENCES effect_v2(effect_id), send_gen INTEGER NOT NULL CHECK (send_gen >= 1),
   subject_kind TEXT NOT NULL CHECK (subject_kind IN ('graph', 'task')), subject_id TEXT NOT NULL CHECK (subject_id <> ''),
-  subject_version INTEGER NOT NULL, integration_gen INTEGER NOT NULL, repo_id TEXT NOT NULL, publisher_device_id TEXT NOT NULL,
+  subject_version INTEGER NOT NULL CHECK (subject_version >= 1), integration_gen INTEGER NOT NULL, repo_id TEXT NOT NULL, publisher_device_id TEXT NOT NULL,
   target_branch TEXT NOT NULL, expected_target_sha TEXT NOT NULL, new_ref TEXT NOT NULL, candidate_sha TEXT NOT NULL,
   candidate_bundle_sha256 TEXT NOT NULL, diff_object_sha256 TEXT NOT NULL, diff_complete INTEGER NOT NULL CHECK (diff_complete = 1),
   test_digest BLOB NOT NULL, test_log_object TEXT NOT NULL, verification_trust INTEGER NOT NULL CHECK (verification_trust IN (1, 2)),
   policy_generation INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, binding_digest BLOB NOT NULL, outcome INTEGER, receipt_json TEXT, PRIMARY KEY (effect_id, send_gen),
+  CHECK (subject_kind <> 'task' OR subject_version = 1), -- 无图任务没有版本，恒为 1
   CHECK (new_ref LIKE 'refs/heads/wovra/%' AND new_ref <> 'refs/heads/' || target_branch)) WITHOUT ROWID;
 CREATE UNIQUE INDEX publish_once ON publish_authorization (subject_kind, subject_id, subject_version, integration_gen)
   WHERE outcome IS NULL OR outcome IN (1, 4);
+-- 8 = TASK_STATE SUCCEEDED；6 = GRAPH_STATE_AWAITING_PUBLISH_APPROVAL。审批消费与状态切到 PUBLISHING 在本插入之后、同一事务内完成
+CREATE TRIGGER publish_authorization_ready BEFORE INSERT ON publish_authorization WHEN NOT CASE NEW.subject_kind
+  WHEN 'task' THEN EXISTS (SELECT 1 FROM task_publish p JOIN task t ON t.id = p.task_id
+      JOIN passed_receipt v ON v.job_kind = 'node_verify' AND v.task_id = p.task_id AND v.trust >= NEW.verification_trust
+      JOIN passed_receipt b ON b.job_kind = 'build_candidate' AND b.task_publish_key = p.task_publish_key
+        AND b.integration_gen = NEW.integration_gen AND b.candidate_sha = NEW.candidate_sha AND b.trust >= NEW.verification_trust
+    WHERE p.task_publish_key = NEW.subject_id AND t.state = 8 AND p.integration_gen = NEW.integration_gen AND p.repo_id = NEW.repo_id
+      AND p.publisher_device_id = NEW.publisher_device_id AND p.target_branch = NEW.target_branch AND p.expected_target_sha = NEW.expected_target_sha
+      AND NOT EXISTS (SELECT 1 FROM graph_node n WHERE n.task_id = p.task_id OR n.reused_from_task_id = p.task_id))
+  ELSE EXISTS (SELECT 1 FROM task_graph g
+      JOIN passed_receipt b ON b.job_kind = 'build_candidate' AND b.graph_id = g.graph_id AND b.graph_version = g.graph_version
+        AND b.integration_gen = NEW.integration_gen AND b.candidate_sha = NEW.candidate_sha AND b.trust >= NEW.verification_trust
+      JOIN passed_receipt i ON i.job_kind = 'integrate_graph' AND i.graph_id = g.graph_id AND i.graph_version = g.graph_version
+        AND i.integration_gen = NEW.integration_gen AND i.candidate_sha = NEW.candidate_sha AND i.trust >= NEW.verification_trust
+    WHERE g.graph_id = NEW.subject_id AND g.graph_version = NEW.subject_version AND g.state = 6 AND g.integration_gen = NEW.integration_gen
+      AND g.trust >= NEW.verification_trust AND g.repo_id = NEW.repo_id AND g.publisher_device_id = NEW.publisher_device_id
+      AND g.target_branch = NEW.target_branch AND g.expected_target_sha = NEW.expected_target_sha) END
+  BEGIN SELECT RAISE(ABORT, 'subject cannot publish: not verified'); END;
+CREATE TRIGGER publish_authorization_identity BEFORE UPDATE OF effect_id, send_gen, subject_kind, subject_id, subject_version, integration_gen, repo_id,
+    publisher_device_id, target_branch, expected_target_sha, new_ref, candidate_sha, candidate_bundle_sha256, diff_object_sha256, diff_complete,
+    test_digest, test_log_object, verification_trust, policy_generation, expires_at_ms, binding_digest ON publish_authorization
+  BEGIN SELECT RAISE(ABORT, 'publish authorization cannot change'); END;
 
 CREATE TABLE memory (memory_id TEXT PRIMARY KEY, scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user', 'project', 'task')),
   scope_id TEXT NOT NULL, dedup_key TEXT NOT NULL, version INTEGER NOT NULL, tombstoned INTEGER NOT NULL DEFAULT 0,
@@ -1585,6 +1893,13 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, title, content);
 INSERT INTO memory_fts (memory_fts, rank) VALUES ('secure-delete', 1);
 CREATE TABLE memory_grant (grant_kind TEXT NOT NULL, subject TEXT NOT NULL, object TEXT NOT NULL, granted_by TEXT NOT NULL,
   granted_at_ms INTEGER NOT NULL, PRIMARY KEY (grant_kind, subject, object)) WITHOUT ROWID;
+CREATE TABLE memory_grant_revocation (grant_kind TEXT NOT NULL, subject TEXT NOT NULL, object TEXT NOT NULL, revoked_by TEXT NOT NULL,
+  revoked_at_ms INTEGER NOT NULL, origin TEXT NOT NULL CHECK (origin IN ('home', 'm1')), PRIMARY KEY (grant_kind, subject, object)) WITHOUT ROWID;
+CREATE TRIGGER memory_grant_not_revoked BEFORE INSERT ON memory_grant
+  WHEN EXISTS (SELECT 1 FROM memory_grant_revocation r WHERE r.grant_kind = NEW.grant_kind AND r.subject = NEW.subject AND r.object = NEW.object)
+  BEGIN SELECT RAISE(ABORT, 'grant cannot be restored: revoked'); END; -- 管理员重新授权时，同一事务内先删除撤权行
+CREATE TRIGGER memory_no_revive BEFORE UPDATE ON memory WHEN NEW.version < OLD.version OR (OLD.tombstoned = 1 AND NEW.tombstoned = 0)
+  BEGIN SELECT RAISE(ABORT, 'memory cannot go back'); END;
 CREATE TABLE private_holder (buddy_id TEXT NOT NULL, device_id TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('authorized', 'revoked')),
   policy_generation INTEGER NOT NULL, erase_confirmed_at_ms INTEGER, PRIMARY KEY (buddy_id, device_id)) WITHOUT ROWID;
 CREATE TABLE private_derived_mark (mark_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, session TEXT NOT NULL, task_id TEXT NOT NULL,
@@ -1602,29 +1917,60 @@ CREATE TABLE feed_snapshot (snapshot_id TEXT PRIMARY KEY, device_id TEXT NOT NUL
 CREATE TABLE feed_snapshot_page (snapshot_id TEXT NOT NULL REFERENCES feed_snapshot(snapshot_id) ON DELETE CASCADE,
   page_no INTEGER NOT NULL, page_sha256 BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY (snapshot_id, page_no)) WITHOUT ROWID;
 
-CREATE TABLE restore_stage (id INTEGER PRIMARY KEY CHECK (id = 1), restore_instance_id TEXT NOT NULL,
+-- 快照：grant_id = snapshot_id，from_seq / to_seq 为空；批次：两者必填
+CREATE TABLE feed_object_grant (grant_id TEXT PRIMARY KEY, source_kind TEXT NOT NULL CHECK (source_kind IN ('snapshot', 'batch')),
+  snapshot_id TEXT REFERENCES feed_snapshot(snapshot_id) ON DELETE CASCADE, device_id TEXT NOT NULL, feed TEXT NOT NULL, generation INTEGER NOT NULL,
+  from_seq INTEGER, to_seq INTEGER, projection_digest BLOB NOT NULL CHECK (length(projection_digest) = 32), policy_generation INTEGER NOT NULL,
+  home_epoch INTEGER NOT NULL, expires_at_mono INTEGER NOT NULL,
+  CHECK ((source_kind = 'snapshot' AND snapshot_id IS NOT NULL AND snapshot_id = grant_id AND from_seq IS NULL AND to_seq IS NULL)
+    OR (source_kind = 'batch' AND snapshot_id IS NULL AND from_seq IS NOT NULL AND to_seq IS NOT NULL AND from_seq <= to_seq))) WITHOUT ROWID;
+CREATE TABLE feed_object_ref (grant_id TEXT NOT NULL REFERENCES feed_object_grant(grant_id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL CHECK (length(sha256) = 64), kind TEXT NOT NULL CHECK (kind IN ('snapshot_event', 'snapshot_block')),
+  item_key TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (grant_id, kind, item_key, seq)) WITHOUT ROWID;
+CREATE INDEX feed_object_ref_sha ON feed_object_ref (sha256);
+
+CREATE TABLE restore_stage (id INTEGER PRIMARY KEY CHECK (id = 1), restore_instance_id TEXT NOT NULL CHECK (restore_instance_id <> ''),
   stage TEXT NOT NULL CHECK (stage IN ('restored_read_only', 'restored_isolated', 'reconciled', 'active')),
   revocations_applied INTEGER NOT NULL DEFAULT 0, invites_cleared INTEGER NOT NULL DEFAULT 0,
-  erasure_checked INTEGER NOT NULL DEFAULT 0, closure_checked INTEGER NOT NULL DEFAULT 0);
+  erasure_checked INTEGER NOT NULL DEFAULT 0, closure_checked INTEGER NOT NULL DEFAULT 0,
+  stops_rebuilt INTEGER NOT NULL DEFAULT 0, items_scanned INTEGER NOT NULL DEFAULT 0, revocation_watermark INTEGER, erasure_watermark INTEGER,
+  reconcile_stage_committed INTEGER NOT NULL DEFAULT 0 CHECK (reconcile_stage_committed IN (0, 1)),
+  reconciled_instance_id TEXT, reconciled_by TEXT, reconciled_at_ms INTEGER,
+  CHECK (reconcile_stage_committed = 0 OR (reconciled_instance_id IS restore_instance_id AND reconciled_by IS NOT NULL AND reconciled_at_ms IS NOT NULL
+    AND revocations_applied = 1 AND invites_cleared = 1 AND erasure_checked = 1 AND closure_checked = 1 AND stops_rebuilt = 1 AND items_scanned = 1
+    AND revocation_watermark IS NOT NULL AND erasure_watermark IS NOT NULL)),
+  CHECK (stage NOT IN ('reconciled', 'active') OR reconcile_stage_committed = 1));
 CREATE TABLE restore_isolation_proof (restore_instance_id TEXT PRIMARY KEY, old_home_id TEXT NOT NULL, old_home_epoch INTEGER NOT NULL,
   proof_kind TEXT NOT NULL, proof_json TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE restore_item (restore_instance_id TEXT NOT NULL CHECK (restore_instance_id <> ''), item_kind TEXT NOT NULL, item_id TEXT NOT NULL,
   generation_key TEXT NOT NULL CHECK (generation_key <> ''), blocking INTEGER NOT NULL DEFAULT 1 CHECK (blocking IN (0, 1)),
-  detail_json TEXT NOT NULL, PRIMARY KEY (restore_instance_id, item_kind, item_id, generation_key),
+  max_units INTEGER CHECK (max_units >= 0), detail_json TEXT NOT NULL, PRIMARY KEY (restore_instance_id, item_kind, item_id, generation_key),
+  CHECK ((item_kind IN ('billing', 'billing_allowance')) = (max_units IS NOT NULL)),
   CHECK (blocking = 1 OR item_kind IN ('draft_command', 'expired_approval', 'feed_snapshot', 'isolated_memory'))) WITHOUT ROWID;
 CREATE TABLE restore_resolution (restore_instance_id TEXT NOT NULL, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, generation_key TEXT NOT NULL,
   resolution TEXT NOT NULL CHECK (resolution IN ('happened', 'absent', 'charged_max')), evidence TEXT NOT NULL CHECK (evidence <> ''),
-  operator_uid TEXT NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY (restore_instance_id, item_kind, item_id, generation_key),
-  CHECK (resolution <> 'charged_max' OR item_kind = 'billing'),
+  charged_units INTEGER CHECK (charged_units >= 0), operator_uid TEXT NOT NULL, at_ms INTEGER NOT NULL,
+  PRIMARY KEY (restore_instance_id, item_kind, item_id, generation_key),
+  CHECK (resolution <> 'charged_max' OR item_kind IN ('billing', 'billing_allowance')),
+  CHECK ((item_kind IN ('billing', 'billing_allowance')) = (charged_units IS NOT NULL)), CHECK (resolution <> 'absent' OR coalesce(charged_units, 0) = 0),
   FOREIGN KEY (restore_instance_id, item_kind, item_id, generation_key)
     REFERENCES restore_item(restore_instance_id, item_kind, item_id, generation_key)) WITHOUT ROWID;
+CREATE TRIGGER restore_charge_bound BEFORE INSERT ON restore_resolution WHEN NEW.charged_units IS NOT NULL
+    AND EXISTS (SELECT 1 FROM restore_item i WHERE i.restore_instance_id = NEW.restore_instance_id AND i.item_kind = NEW.item_kind
+      AND i.item_id = NEW.item_id AND i.generation_key = NEW.generation_key
+      AND (NEW.charged_units > i.max_units OR (NEW.resolution = 'charged_max' AND NEW.charged_units <> i.max_units)))
+  BEGIN SELECT RAISE(ABORT, 'charge cannot exceed the unaccounted units'); END;
+CREATE TRIGGER restore_reconcile_ready BEFORE UPDATE ON restore_stage WHEN NEW.reconcile_stage_committed = 1 AND OLD.reconcile_stage_committed = 0
+    AND EXISTS (SELECT 1 FROM restore_item i LEFT JOIN restore_resolution r USING (restore_instance_id, item_kind, item_id, generation_key)
+      WHERE i.restore_instance_id = NEW.restore_instance_id AND i.blocking = 1 AND r.resolution IS NULL)
+  BEGIN SELECT RAISE(ABORT, 'reconcile cannot commit: unresolved items'); END;
 
 -- 只覆盖非私密数据；私密迁移的摘要、计数与逐行记录只在 private.db
-CREATE TABLE import_run (source_binding_id TEXT PRIMARY KEY, shared_export_sha256 TEXT NOT NULL,
+CREATE TABLE import_run (source_binding_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, shared_export_sha256 TEXT NOT NULL, last_batch_no INTEGER NOT NULL DEFAULT 0,
   stage TEXT NOT NULL CHECK (stage IN ('frozen', 'private_done', 'home_copied', 'verified', 'switched', 'erased')), shared_counts_json TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE import_row (source_binding_id TEXT NOT NULL REFERENCES import_run(source_binding_id),
   source_table TEXT NOT NULL CHECK (source_table IN ('m1_memory', 'm1_memory_proposal', 'm1_policy', 'm1_audit', 'm1_buddy', 'm1_persona', 'm1_binding', 'm1_graph', 'm1_merge_ledger', 'm1_budget_ledger')),
-  source_row_id TEXT NOT NULL, source_version INTEGER NOT NULL, disposition TEXT NOT NULL, target_id TEXT,
+  source_row_id TEXT NOT NULL, source_version INTEGER NOT NULL, entry_digest BLOB NOT NULL, disposition TEXT NOT NULL, target_id TEXT,
   PRIMARY KEY (source_binding_id, source_table, source_row_id, source_version)) WITHOUT ROWID;
 CREATE TABLE migration_quarantine (item_kind TEXT NOT NULL, source_key TEXT NOT NULL, reason TEXT NOT NULL, payload_json TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL, resolution TEXT, resolved_by TEXT, resolved_at_ms INTEGER, PRIMARY KEY (item_kind, source_key),
@@ -1689,7 +2035,7 @@ INSERT INTO migration_quarantine (item_kind, source_key, reason, payload_json, c
 | `m3_verification_assignment` | 按上文三类迁移；随后停写，M5 删除 |
 | `m3_verify_receipt` | 保留只读，仅用于旧结果幂等查询；旧结果没有 `host_id` 证明，显示时按 `SelfVerifiedSingleHost` 从严标注。**这只是历史降级，不授予 U4 资格**：不能作为图上游、不能复用、不能申请发布 |
 | `effect`、`approval` | 终态保留只读；`PROPOSED` 作废；`AUTHORIZED` 作废并要求重批；`SENDING` / `UNKNOWN` 转入 `effect_v2` 并冻结为 `UNKNOWN`，`send_gen = last_send_gen = max(sends, 1)` |
-| `input` | 正文不动，逐条写入 `logical_input`。旧 `InputItem` 只有 `task`、`no`、`command_id`、`text`（`core/home/model.rs:279-284`），**没有投递标记**：只有该任务从无尝试、或全部尝试均证实 `NEVER_STARTED` 时，才算证明未投，迁为 `PENDING`；**其余非终态任务的输入一律迁为 `UNCERTAIN`**。`no <= inputs_read` 也不例外，因为 `InputRead` 不是 `(sessionId, steerId)` 匹配的消费证明。终态任务只留历史，不建投递记录 |
+| `input` | 正文不动，逐条写入 `logical_input`。旧 `InputItem` 只有 `task`、`no`、`command_id`、`text`（`core/home/model.rs:279-284`），**没有投递标记**：只有该任务从无尝试、或全部尝试均证实 `NEVER_STARTED` 时，才算证明未投，迁为 `PENDING`；**其余非终态任务的输入一律迁为 `UNCERTAIN`**。`no <= inputs_read` 也不例外，因为 `InputRead` 不是 `(sessionId, steerId)` 匹配的消费证明。终态任务只留历史，不建投递记录。`UNCERTAIN` 的旧输入没有投递行，由用户以不带 `expected_delivery_no` 的 `ResolveUncertainInput` 逐条裁决，裁决后任务即可继续 |
 | `task.body` | 新增 `task_kind`、`write_policy`、`result_kind`、`graph_ref`、`trust`；旧终态任务标为只读历史；旧非终态任务的 `allowed_paths` 为空时转 `RECONCILING`，不推断权限 |
 | `object_kind` | 种类与边见 §5.6；**未知种类不再回落为 `raw_blob`**（`store/home.rs:161-168`），备份、GC 与恢复遇到时失败关闭 |
 | `home_isolation_proof` | 只读历史；新证明写入 `restore_isolation_proof`，按 `restore_instance_id` 隔离，写入后不激活 Home |
@@ -1700,7 +2046,7 @@ INSERT INTO migration_quarantine (item_kind, source_key, reason, payload_json, c
 | --- | --- | --- |
 | Runner | `job_run` | `assignment_id` 主键、`job_gen`、`state`、`workdir_nonce`、`claim_echo`、`stop_deadline`、`pid`、`pid_start`；收到 claim ACK 后、启动进程前提交 |
 | Runner | `job_tombstone` | `assignment_id` 主键、`at_ms`；容量 2048，持久化，重启后继续拦截晚到租约 |
-| Runner | `job_report` | `assignment_id` 主键、`result_digest`、`body`；收到 ACK 才删除 |
+| Runner | `job_report` | `assignment_id` 主键、`result_digest`、`body`；收到接纳或终局拒绝的 ACK 才删除。被判 `ASSIGNMENT_STALE` 时，`job_run` 保留到 `release_ack` |
 | Runner | `publish_intent` | `(effect_id, send_gen)` 主键、`binding_json`、`state`；执行 `git update-ref` 前先提交 |
 | Replica | `item` | 新增 `tombstone INTEGER NOT NULL DEFAULT 0` |
 | Replica | `snapshot_stage` | `feed` 主键、`snapshot_id`、`home_id`、`home_epoch`、`generation`、`subscription`、`watermark`、`policy_generation`、`next_page`、`next_cursor` |
@@ -1713,31 +2059,53 @@ INSERT INTO migration_quarantine (item_kind, source_key, reason, payload_json, c
 
 ```sql
 -- PrivateMemoryDb：<state_root>/private/<account+workspace 摘要>/private.db
-CREATE TABLE private_meta (id INTEGER PRIMARY KEY CHECK (id = 1), device_id TEXT NOT NULL, key_id TEXT NOT NULL,
-  wrapped_dek BLOB NOT NULL, erased_through_gen INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE private_memory (memory_id TEXT PRIMARY KEY, buddy_id TEXT NOT NULL, version INTEGER NOT NULL,
-  tombstoned INTEGER NOT NULL DEFAULT 0, expires_at_ms INTEGER, dedup_mac BLOB NOT NULL, nonce BLOB, ciphertext BLOB,
-  CHECK (tombstoned = 1 OR (length(nonce) = 12 AND ciphertext IS NOT NULL))) WITHOUT ROWID;
+CREATE TABLE private_meta (id INTEGER PRIMARY KEY CHECK (id = 1), device_id TEXT NOT NULL, master_key_id TEXT NOT NULL,
+  retiring_master_key_id TEXT, wrapped_ledger_key BLOB NOT NULL, erased_through_gen INTEGER NOT NULL DEFAULT 0,
+  CHECK (retiring_master_key_id <> master_key_id)); -- 库内不存主密钥，只存钥匙串条目 ID
+CREATE TABLE private_buddy_key (buddy_id TEXT NOT NULL CHECK (buddy_id <> ''), key_gen INTEGER NOT NULL CHECK (key_gen >= 1),
+  state TEXT NOT NULL CHECK (state IN ('active', 'destroying', 'destroyed')), master_key_id TEXT, wrapped_dek BLOB,
+  revoke_policy_generation INTEGER, destroyed_at_ms INTEGER, PRIMARY KEY (buddy_id, key_gen),
+  CHECK ((state = 'active') = (wrapped_dek IS NOT NULL)), CHECK ((wrapped_dek IS NULL) = (master_key_id IS NULL)),
+  CHECK (state = 'active' OR revoke_policy_generation IS NOT NULL), CHECK ((state = 'destroyed') = (destroyed_at_ms IS NOT NULL))) WITHOUT ROWID;
+CREATE UNIQUE INDEX private_buddy_key_live ON private_buddy_key (buddy_id) WHERE state <> 'destroyed';
+CREATE TABLE private_memory (memory_id TEXT PRIMARY KEY, buddy_id TEXT NOT NULL, key_gen INTEGER NOT NULL, version INTEGER NOT NULL,
+  tombstoned INTEGER NOT NULL DEFAULT 0, expires_at_ms INTEGER, dedup_mac BLOB, nonce BLOB, ciphertext BLOB,
+  CHECK (tombstoned = 1 OR (dedup_mac IS NOT NULL AND length(nonce) = 12 AND ciphertext IS NOT NULL)),
+  FOREIGN KEY (buddy_id, key_gen) REFERENCES private_buddy_key(buddy_id, key_gen)) WITHOUT ROWID;
 CREATE UNIQUE INDEX private_memory_live ON private_memory (buddy_id, dedup_mac) WHERE tombstoned = 0;
-CREATE TABLE private_proposal (proposal_id TEXT PRIMARY KEY, buddy_id TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL,
-  memory_id TEXT, nonce BLOB, ciphertext BLOB) WITHOUT ROWID;
+CREATE TABLE private_proposal (proposal_id TEXT PRIMARY KEY, buddy_id TEXT NOT NULL, key_gen INTEGER NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL,
+  memory_id TEXT, nonce BLOB, ciphertext BLOB, FOREIGN KEY (buddy_id, key_gen) REFERENCES private_buddy_key(buddy_id, key_gen)) WITHOUT ROWID;
 CREATE TABLE private_grant (buddy_id TEXT NOT NULL, device_id TEXT NOT NULL, granted_by TEXT NOT NULL, granted_at_ms INTEGER NOT NULL,
   lease_expires_at_ms INTEGER NOT NULL, policy_generation INTEGER NOT NULL, revoked_at_ms INTEGER, PRIMARY KEY (buddy_id, device_id)) WITHOUT ROWID;
 CREATE TABLE private_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, action TEXT NOT NULL,
   target TEXT NOT NULL, allowed INTEGER NOT NULL, reason TEXT NOT NULL);
 CREATE TABLE private_import_run (source_binding_id TEXT PRIMARY KEY, stage TEXT NOT NULL CHECK (stage IN ('frozen', 'copied', 'verified', 'erased')),
-  nonce BLOB NOT NULL, ciphertext BLOB NOT NULL) WITHOUT ROWID; -- 源库摘要与计数在密文内
+  nonce BLOB NOT NULL, ciphertext BLOB NOT NULL) WITHOUT ROWID; -- 以账本密钥加密；只含整库摘要与总数，不含任何 Buddy 的 ID、正文或逐条摘要
 CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES private_import_run(source_binding_id), source_row_mac BLOB NOT NULL,
-  nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, PRIMARY KEY (source_binding_id, source_row_mac)) WITHOUT ROWID;
+  buddy_id TEXT NOT NULL, key_gen INTEGER NOT NULL, nonce BLOB, ciphertext BLOB, PRIMARY KEY (source_binding_id, source_row_mac),
+  FOREIGN KEY (buddy_id, key_gen) REFERENCES private_buddy_key(buddy_id, key_gen)) WITHOUT ROWID; -- 以所属 Buddy 的密钥加密
 ```
 
 `PrivateMemoryDb` 规则：
 
-1. 正文逐行使用 AES-256-GCM（仓库已有 `ring`）。随机 96 位 nonce 不得复用；AAD 为 `(表名, 行 ID, buddy_id, device_id, version, key_id)`。标题、标签、`allowed_models` 与来源都在密文内。
-2. 数据密钥由系统钥匙串保护：macOS / iOS Keychain 使用 `ThisDeviceOnly`，Windows 使用当前用户 DPAPI。取不到密钥时锁定，不得新建密钥覆盖旧库。
+1. **每个 Buddy 有自己的数据密钥（DEK）。** 正文逐行使用 AES-256-GCM（仓库已有 `ring`），密钥取该行 `(buddy_id, key_gen)` 的 DEK。随机 96 位 nonce 不得复用；AAD 为 `(表名, 行 ID, buddy_id, device_id, version, key_gen)`。标题、标签、`allowed_models` 与来源都在密文内；`dedup_mac` 的密钥也由该 DEK 派生，不得跨 Buddy 共用。
+2. DEK 由**设备主密钥**包裹后存入 `private_buddy_key.wrapped_dek`。主密钥只在系统钥匙串中：macOS / iOS Keychain 使用 `ThisDeviceOnly`，Windows 使用当前用户 DPAPI 保护的独立文件。取不到主密钥时锁定，不得新建密钥覆盖旧库。迁移账本使用另一把账本密钥，其中不含单个 Buddy 的信息。
 3. **不建 FTS 或明文索引**；检索时在内存中解密，进程退出即失效。
 4. 不进入 Home 备份、同步、Outbox、遥测或崩溃报告。迁移备份采用同样的加密，且只留在原设备。
-5. 注入、撤权与迁移记账见 §5.5。
+5. 注入与撤权见 §5.5，迁移记账见 §5.4。
+6. **销毁一个 Buddy 的密钥**按下列步骤执行，可从任一步崩溃后续做，启动时先完成未尽的销毁，再开放任何私密读取。仅删除 `wrapped_dek` 不够：旧副本可能残留在 WAL、空闲页或文件系统快照里，仍能被原主密钥解开，因此须同时更换主密钥。
+
+   | 步骤 | 动作 | 崩溃后 |
+   | --- | --- | --- |
+   | ① | 停止该 Buddy 的注入与代理流，清零内存中的 DEK；事务内把密钥行置 `destroying`、`wrapped_dek` 置空，该 Buddy 的记忆转墓碑并清空 `dedup_mac` / `nonce` / `ciphertext`，提案与迁移行同样清空 | 未提交则重做 |
+   | ② | 在钥匙串生成新主密钥；一个事务内用它重新包裹**其余全部 Buddy 的 DEK** 与账本密钥，`master_key_id` 指向新条目，旧条目记入 `retiring_master_key_id` | 未提交则删除孤立的新条目后重做；**其余 Buddy 的 DEK 与正文都不变，无须重新加密** |
+   | ③ | `secure_delete = ON` 下执行 `wal_checkpoint(TRUNCATE)` 与 `VACUUM`，`fsync` | 重做，幂等 |
+   | ④ | 从钥匙串删除旧主密钥，并读取一次确认已不存在 | 重做，幂等 |
+   | ⑤ | 事务内清空 `retiring_master_key_id`，密钥行置 `destroyed` | 重做，幂等 |
+   | ⑥ | 发送 `PrivateHolderRenew(erase_confirmed = true)` | 重发；`destroyed` 是唯一允许发送的依据 |
+
+   任何一步失败都不得回报 `erase_confirmed`。以后重新授权同一 Buddy 时使用 `key_gen + 1` 的新密钥，旧正文不恢复。
+7. 用例：同机持有 Buddy A、B，撤销 A 并在 ①–⑥ 每一步后强杀；重启后 A 的正文与旧 WAL 副本均不可解密，**B 的读取与注入不受影响**，Home 只在 ⑤ 之后收到确认。
 
 ### 5.4 `m1.db` 迁移矩阵
 
@@ -1755,7 +2123,7 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | `m1_memory_proposal` | `user` / `project`，`pending` | `HomeDb.memory_proposal` | 重算摘要，版本加一，须重新审批 |
 | `m1_memory_proposal` | `user` / `project`，已决 | `HomeDb.memory_proposal` 终态 | 不触发再次写入 |
 | `m1_policy` | `device_holds_buddy` | `private_grant` | 本地 `dev-…` 经受信映射表转换；无法映射则不授予 |
-| `m1_policy` | `buddy_reads_project`、`buddy_reads_user`、`plugin_shows_project` | `memory_grant` | 只迁现存行。**缺失行表示已撤权，禁止由默认种子补回** |
+| `m1_policy` | `buddy_reads_project`、`buddy_reads_user`、`plugin_shows_project` | `memory_grant` | 只迁现存行。**缺失行表示已撤权，禁止由默认种子补回**；审计中可查到的撤权另写入 `memory_grant_revocation` |
 | `m1_audit` | 目标属于私密域或无法判断 | `private_audit` | 不上传 |
 | `m1_audit` | 其他 | `audit`，`origin='m1'` | 只作记录，不据此恢复授权 |
 | `m1_scrub`、`m1_memory_revision` | 全部 | 两侧擦除水位与修订起点 | `pending_gen > done_gen` 时先完成擦除 |
@@ -1775,7 +2143,23 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 
 **记账隔离。** `HomeDb.import_run` 只记非私密导出集的摘要与计数，`import_row` 只记非私密行。整库摘要、`buddy_private` 行的 ID、数量、版本、去向以及隔离区条目，一律只写入原设备 `private.db` 的加密字段；Home 只看到 `private_done` 阶段，不含条数。
 
-**远端 Home。** 旧库所在机器是 `PairedRemoteReplica` 时，不能直接写 `HomeDb`：私密部分照常留在本机；非私密条目以稳定 `command_id` 提交为 `ProposeMemory` 并重新审批；`m1_policy`、`m1_buddy`、`m1_persona` 由 Home 管理员导入。
+**远端 Home。** 旧库所在机器是 `PairedRemoteReplica` 时，不能直接写 `HomeDb`：私密部分照常留在本机；非私密条目用专用命令 `ImportM1NonPrivateBatch` 导入。**不得改用 `ProposeMemory`**：它不能携带墓碑水位、原版本、撤权与已决提案，改用它会让已删除的内容重新成为待批提案。`EmbeddedHome` 的本机导入调用同一个 Home 函数，规则相同。
+
+1. **授权与顺序**：仅在线；设备须有 `Manage` 角色，用户在本机看到各表条数与 `shared_export_sha256` 并确认后才发送。首批建立 `import_run`，绑定 `(source_binding_id, shared_export_sha256, 设备)`；之后任一项不同即拒绝。批次从 1 连续编号，每批不超过 256 条且编码后不超过 512 KiB，整批一个事务，任一条非法则全批拒绝。
+2. **逐行幂等**：键为 `(source_binding_id, source_table, source_row_id, source_version)`，另存 `entry_digest`。相同键与摘要返回原处置，不重复写；相同键而摘要不同返回 `ID_REUSED`。因此断线后用新 `command_id` 重发也安全。
+3. **保真规则：**
+
+   | 来源 | 保留 | 冲突处理 |
+   | --- | --- | --- |
+   | 有效记忆 | 原 ID、**原版本**、来源、模型限制、过期时间 | Home 已有同 ID 且版本不低，或已有墓碑：不覆盖。同一去重键已有其他有效条目：保留 Home 的，导入项转为待批提案 |
+   | 墓碑 | 原 ID、版本水位、擦除代次；**不得带正文** | 水位高于 Home 当前版本时把 Home 条目转墓碑；**较低版本永远不能复活** |
+   | 待批提案 | 原 ID；版本加一，摘要重算，须重新审批 | 同 ID 已存在则不覆盖 |
+   | 已决提案 | 原状态、原版本、`linked_memory_id`；不带正文 | 只写历史，**不触发审批，也不写入记忆** |
+   | 现行授权 | 授权种类、主体、对象、授权人、时间 | Home 已有撤权记录时**撤权优先** |
+   | 撤权 | 来自审计 `policy_revoke` 且当前无对应行的条目 | 写入 `memory_grant_revocation`；默认种子与以后的导入都不得补回，只有管理员新授权可以解除 |
+
+4. **末批**（`last = true`）附各表总数，以及 `policy_snapshot_complete = true`：列出的授权就是全部现行授权，未列出者一律视为未授予。Home 将总数与 `import_row` 核对，一致才把阶段推进到 `verified`；不一致则停在原阶段并返回 `INVALID_MESSAGE`。
+5. **私密内容不得进入该命令。** 线上类型没有 `BuddyPrivate` 取值；发送端先按 `scope` 分流，并对无法判断的行整行隔离。发送端只向本机界面报告「有条目留在本机」，不向 Home 发送其数量。
 
 切换流程：取得 `engine.lock` 并停止旧写者 → 检查阻止项 → 生成一致副本（加密、只留本机）→ 写 `private.db`、校验并在其中记账 → 写 `HomeDb` 并校验 → 核对各表计数、摘要与墓碑 → 提交 `switched` → 安全擦除旧库、WAL 与临时副本 → 提交 `erased`。每步以 `import_run.stage` 续跑；`import_row` 主键防止重复导入。提交 `switched` 后禁止回到旧库写入。
 
@@ -1789,7 +2173,7 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
    - `EmbeddedHome` 走同一函数，不走捷径。标记只能置真，不能清除；多标记一次无害，漏标记不可接受。
    - 消息不含记忆 ID、标题、条数或摘要。
 4. **每次模型复用都重新授权。** 会话续接、检查点加载、子代理、重试、上下文压缩与工具实参回填，只要上下文带有派生标记，就按第 2 条重新核验；会话换用其他出口档时必须新开上下文。
-5. **撤权与离线**：`PrivateHolderRenew` / `PrivateHolderLease` 维护短期持有租约，默认 24 小时，由 Home 的 `private_holder` 控制。租约到期即锁定读取；收到 `REVOKED` 立即停止注入、关闭相关代理流、销毁数据密钥并清除内存缓存，再以 `erase_confirmed = true` 回报。设备被整体撤销、无法回连时，Home 显示「销毁未确认」，不得显示为已清除。Home 因此会知道哪台设备持有哪个 Buddy 的私密域，但不知道内容与数量。
+5. **撤权与离线**：`PrivateHolderRenew` / `PrivateHolderLease` 维护短期持有租约，默认 24 小时，由 Home 的 `private_holder` 控制。租约到期即锁定读取；收到 `REVOKED` 立即停止注入、关闭相关代理流并清除内存缓存，**只销毁该 Buddy 的密钥**（§5.3 规则 6），完成后才以 `erase_confirmed = true` 回报。同机其他 Buddy 不受影响。设备被整体撤销、无法回连时，Home 显示「销毁未确认」，不得显示为已清除。Home 因此会知道哪台设备持有哪个 Buddy 的私密域，但不知道内容与数量。
 6. **来源规则保持不变**（`m1/memory.rs:224-251`、`:342`），迁移后在 Home 与本机两侧执行：Worker 每次调用都核对活跃尝试，只能访问自己的 Buddy、获授权的项目和本次任务笔记；网页与仓库文本**只能提议 `Project` 事实**，且不得携带 `allowed_models`、过期时间等策略字段；Worker 自称来自用户的来源改记为 `WORKER_PROPOSAL`；任何记忆或提案都不能修改策略与授权表。
 
 ### 5.6 对象图、保留与摘要域
@@ -1817,7 +2201,7 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | `approval_v2.body` | `review_object` → `effect_approval` | 同上 |
 | `publish_authorization` | `candidate_bundle_sha256`、`diff_object_sha256`、`test_log_object` | 同上 |
 | `object_upload_slot` | 已提交的 `sha256` → 槽种类 | 绑定前保留到租约到期后 24 小时 |
-| `feed_snapshot_page`、`event`、`item` | `object_sha256`、`block_refs` | 快照或事件存续期 |
+| `feed_object_ref` | `sha256` → `snapshot_event` / `snapshot_block`，种类取自 `kind` 列；`feed_snapshot_page` 与批次中的摘要必须全部在此登记 | 许可到期前不得回收，到期后删行并回收。**不进入备份**：快照与许可在恢复时一律作废，正文可由 `event`、`item`、`block` 重新生成 |
 | 旧 `m3_verification_assignment`、`m3_verify_receipt`、`object_session_ref`、`migration_quarantine` | 沿用现有字段 | 旧表删除前 |
 
 **递归边：**
@@ -1826,15 +2210,17 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | --- | --- |
 | `m3_task_payload_v2` | `baseline_manifest_sha256` → `baseline_manifest`；`input_objects[]` → 各自声明的种类。**不再是叶节点**（现状见 `store/backup.rs:171-176`） |
 | `m3_task_payload`（v1） | 没有对象字段，保持叶节点；其余字段不扫描 |
-| `baseline_manifest` | `root_bundle_sha256` → `root_bundle`；`upstream_artifacts[]` → `artifact_manifest`；`composed_bundle_sha256` → `candidate_bundle` |
+| `baseline_manifest` | `root_bundle_sha256` → `root_bundle`；`upstream_artifacts[]` → `artifact_manifest`；`composed_bundle_sha256` → `composed_bundle` |
 | `artifact_manifest` | 沿用现有边：包、补丁、日志、`restricted_snapshot_manifest` |
 | `restricted_snapshot_manifest` | 沿用现有边：外置条目 → `raw_blob` |
 | `verification_job_input` | `artifact_manifest_sha256`、`baseline_manifest_sha256`、`ordered_parents[].artifact_manifest_sha256`、`write_set_sha256` → `raw_blob`、`candidate_bundle_sha256`、`upstream_receipts[]` → `verification_job_result` |
-| `verification_job_result` | `log_object_sha256` → `verify_log`；`candidate_bundle_sha256` / `bundle_sha256` → `candidate_bundle`；`diff_object_sha256` → `integration_diff` |
+| `verification_job_result` | `log_object_sha256` → `verify_log`；`candidate_bundle_sha256` → `candidate_bundle`；`diff_object_sha256` → `integration_diff`；`composed_bundle_sha256` → `composed_bundle`；`conflict_manifest_sha256` → `conflict_manifest` |
 | `effect_request` | `params_object_sha256` → `effect_params`；`diff_object_sha256` → `effect_diff` |
 | `effect_approval` | 所展示的 `effect_request`、`integration_diff` / `effect_diff`、`verify_log`、`candidate_bundle` |
 | `graph_plan` | 叶节点：`GraphPlan` 不含对象字段，其基线由 `task_graph.body` 直接作根 |
-| `root_bundle`、`candidate_bundle`、`integration_diff`、`verify_log`、`checkpoint`、`effect_params`、`effect_diff`、`raw_blob` | 叶节点 |
+| `root_bundle`、`composed_bundle`、`candidate_bundle`、`conflict_manifest`、`snapshot_event`、`snapshot_block`、`integration_diff`、`verify_log`、`checkpoint`、`effect_params`、`effect_diff`、`raw_blob` | 叶节点 |
+
+**两种包不可互换：** `composed_bundle` 是多个父节点合成的**执行基线**，只由 `compose_baseline` 产出，只被 `baseline_manifest` 引用；`candidate_bundle` 是**待发布候选**，只由 `build_candidate` 产出，是发布者唯一可读的对象。槽、作业结果、边表与对象登记使用同一名称。`snapshot_event` / `snapshot_block` 是可重建的 feed 正文，按叶节点处理；其中的业务对象由各自的业务根保留。
 
 规则：
 
@@ -1850,7 +2236,7 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 
 | 编号 | 名称 | 触发 | 接收方动作 | 旧端映射 |
 | --- | --- | --- | --- | --- |
-| 7 | `ASSIGNMENT_STALE` | 作业到期、被替代或任务已离开对应状态 | 停止作业，上报退出证据；不重试结果 | `STALE_LEASE` |
+| 7 | `ASSIGNMENT_STALE` | 作业到期、被替代或任务已离开对应状态 | 停止作业，丢弃结果，另发 `verification_job_release` 交回退出证据（§4.5） | `STALE_LEASE` |
 | 8 | `SNAPSHOT_EXPIRED` | 快照过期、增量断档或权限代次变化 | 丢弃整批暂存，重新申请 | `CURSOR_EXPIRED` |
 | 9 | `INPUT_UNSETTLED` | `Complete` 时仍有 `ASSIGNED` / `UNCERTAIN` 输入（其他未结状态按 §3.8 转交） | 保持任务打开，进入核查 | `RESULT_UNKNOWN` |
 | 10 | `STOP_UNPROVEN` | 旧实例退出未证实时要求复工或重派，或成功结果附带 `indeterminate` | 等待证据或人工隔离 | `RESULT_UNKNOWN` |
@@ -1872,7 +2258,7 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | `VERSION_CONFLICT` | 否 | 展示当前状态，由用户重新决定 |
 | `ID_REUSED` | 否 | 视为程序错误或攻击，记审计 |
 | `ASSIGNMENT_STALE` | 结果否；作业可由 Home 重派 | 先证明停止，再签发新 `assignment_id` |
-| `UNCERTAIN` 输入 | 否 | 用户选择跳过或作为新输入重发 |
+| `UNCERTAIN` 输入 | 否 | 用户以 `ResolveUncertainInput` 选择跳过、确认已生效，或以新输入替换 |
 | 作用 `SENDING` 无响应 | 否，只查询 | 转 `UNKNOWN`；弱一致 `404` 不算未发生 |
 | 发布失联 | 否 | 依次核对新 ref、候选 SHA、发布者凭证；都无法核对则冻结 |
 
@@ -1899,27 +2285,46 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | 4 | 全量递归对象闭包校验通过 | 同上 |
 | 5 | **当前恢复实例的每个阻断项都有对应核销记录，且逐项匹配发送或预算代次** | 同上；没有「冻结后激活」这一选项 |
 | 6 | 恢复前全部 `attempt` 与作业已转停止待证，槽位与路径锁已还原 | 同上 |
+| 7 | **本实例的核销阶段已提交**：`stage = 'reconciled'`、`reconcile_stage_committed = 1`，且 `reconciled_instance_id` 等于当前 `restore_instance_id` | 同上；**没有未核销项不等于核销已执行** |
+
+**核销阶段必须单独提交。** `home.restore.reconcile` 依次应用撤权日志、清空旧邀请、核对删除水位、校验对象闭包、还原停机待证，再扫描生成 `restore_item`；每步完成才置对应标记，并记下所用的撤权与删除水位。全部标记为 1 且没有未核销的阻断项时，才在一个事务内写入 `reconcile_stage_committed = 1` 与实例 ID。它是 `RESTORED_ISOLATED` 内的 Home 内部阶段，不改变线上 `HomeMode`。扫描未执行、中途崩溃或标记来自上一次恢复，都不能激活；重新恢复会生成新的 `restore_stage` 行，全部标记归零。
 
 **阻断与非阻断。** 恢复完成时，由 Home 扫描全库生成 `restore_item`，操作者不能删除条目或修改分类：
 
 | 类别 | 条目 | 是否阻断激活 |
 | --- | --- | --- |
 | 外部作用 | `effect`：`SENDING`、`UNKNOWN` | **阻断** |
-| 费用 | `billing`：`held` / `unknown` 请求，`cost_unknown` 子额度 | **阻断** |
+| 费用（请求） | `billing`：每个 `held` / `unknown` 请求一项 | **阻断** |
+| 费用（子额度） | `billing_allowance`：`cost_unknown` 子额度中**没有任何请求能解释的剩余部分**，每个子额度一项 | **阻断** |
 | 发布 | `publish`：`outcome` 为空或 `INDETERMINATE` | **阻断** |
 | 意图 | `intent`：已消费许可但没有结果、已提交但未确认执行的动作 | **阻断** |
 | 未登记的种类、无法解析的条目 | 任意 | **阻断**（默认值） |
 | 待发命令草稿、已过期审批、分页快照、已隔离的旧记忆域 | `draft_command`、`expired_approval`、`feed_snapshot`、`isolated_memory` | 不阻断；分别转待复核、作废、丢弃、保持隔离 |
 
-- 阻断项只能以 `happened` 或 `absent` 加证据核销；费用另可选 `charged_max`，即按冻结上限全额计入已用。核销按实际状态写入终态：`absent` 的作用也不自动重发，须重新审批。
+- 阻断项只能以 `happened` 或 `absent` 加证据核销；两种费用项另可选 `charged_max`，即按该项的 `max_units` 计入已用（规则见下）。核销按实际状态写入终态：`absent` 的作用也不自动重发，须重新审批。
 - **不能核清就不能激活。** 冻结只是在 `RESTORED_ISOLATED` 中的停留状态，不是核销结果。界面显示阻断清单；用户可以继续取证，或放弃本次恢复并新建 Home。
-- **按恢复实例隔离**：`generation_key` 对作用与发布取 `send:<send_gen>`，对费用取 `<sub_allowance_id>:<request_id>`，对意图取其持久代次；v1 作用取 `v1-send:<sends>`。同一备份再次恢复会得到新的 `restore_instance_id`，旧证明与旧核销只作历史，不参与新一次激活判断。
-- 激活检查即下列查询结果为 0，与状态切换在同一事务内：
+- **按恢复实例隔离**：`generation_key` 对作用与发布取 `send:<send_gen>`，对 `billing` 取 `<sub_allowance_id>:<request_id>`，对 `billing_allowance` 取 `<attempt_id>:<allowance_gen>`（从最右侧冒号分割），对意图取其持久代次；v1 作用取 `v1-send:<sends>`。同一备份再次恢复会得到新的 `restore_instance_id`，旧证明与旧核销只作历史，不参与新一次激活判断。
+- **父额度与请求不得重复计费。** 扫描时按下式冻结剩余部分，写入 `billing_allowance` 项的 `max_units`：
+
+  ```text
+  remainder = granted_units − Σ(已结算请求的 final_units) − Σ(held / unknown 请求的 held_units)
+  ```
+
+  | 例：`granted = 100`，已结算 30，一个未知请求占用 50 | `max_units` | 全部选 `charged_max` 后 |
+  | --- | --- | --- |
+  | `billing`（该请求） | 50 | 计 50 |
+  | `billing_allowance`（该子额度） | 100 − 30 − 50 = 20 | 计 20；合计 30 + 50 + 20 = 100，**恰为上限，不超出** |
+
+  `remainder = 0` 时不生成子额度项，子额度随最后一个请求核销而结清；为负视为数据损坏，拒绝恢复。`cost_unknown` 且从未登记请求时，剩余部分即全部未用额度。
+- **核销与记账同一事务**：写入证据、`charged_units`、请求终态、子额度 `used_units`、父账户 `reserved_units → used_units`；`restore_resolution` 主键保证每项只计一次，重放返回原结果。`happened` 填实际金额，`absent` 填 0，都不得超过 `max_units`。该子额度全部项目核销后置 `settled`，余款才释放。
+- 激活检查即下列查询结果为 0，与状态切换在同一事务内。第一部分统计未核销的阻断项，第二部分在核销阶段未为**当前实例**提交时加 1：
 
 ```sql
-SELECT count(*) FROM restore_item i JOIN restore_stage s ON s.id = 1 AND s.restore_instance_id = i.restore_instance_id
-  LEFT JOIN restore_resolution r USING (restore_instance_id, item_kind, item_id, generation_key)
-  WHERE i.blocking = 1 AND r.resolution IS NULL;
+SELECT (SELECT count(*) FROM restore_item i JOIN restore_stage s ON s.id = 1 AND s.restore_instance_id = i.restore_instance_id
+    LEFT JOIN restore_resolution r USING (restore_instance_id, item_kind, item_id, generation_key)
+    WHERE i.blocking = 1 AND r.resolution IS NULL)
+  + (SELECT NOT EXISTS (SELECT 1 FROM restore_stage s JOIN restore_isolation_proof p USING (restore_instance_id)
+    WHERE s.id = 1 AND s.stage = 'reconciled' AND s.reconcile_stage_committed = 1 AND s.reconciled_instance_id = s.restore_instance_id));
 ```
 
 **`RestrictedReenrollStage`** 只在 `RESTORED_ISOLATED` 内可用，只允许：生成新邀请、批准设备重新配对、签发新设备证书、轮换 Home 注册凭证与 `device_route_ticket`、撤销设备。**不允许**读取或同步任何会话与记忆、提交命令、派单、审批、发布、修改策略，也不允许打开 U4 或订阅出口开关。重新注册的设备在激活前只能得到 `Welcome(mode = RESTORED_ISOLATED)`。
@@ -1955,7 +2360,7 @@ SELECT count(*) FROM restore_item i JOIN restore_stage s ON s.id = 1 AND s.resto
 | --- | --- | --- |
 | S1 | `host_id` 由 Home 签发，指纹只用于归并同机 | 自报值可伪造，不能作为独立性的依据 |
 | S2 | U4 开关只存 `HomeDb`，不进仓库策略文件 | 仓库内容不得自授权限 |
-| S3 | **撤回 r1 的「只看派发时」**。第二台合规 Mac 是否在线，在派发、执行前确认、首报接纳三处都重查 | 与 ADR-002 §1.6 一致；代价是条件变化时要重跑一次 |
+| S3 | **撤回 r1 的「只看派发时」**。第二台合规 Mac 是否在线，在派发、执行前确认、首报接纳三处都重查。r3 补充：在线 Mac 按 `host_id` 单独计数，不排除上游主机；多台在线但都参与过上游时只能等待 | 与 ADR-002 §1.6 一致；代价是条件变化时要重跑一次 |
 | S4 | 旧 `m3_verify_receipt` 降为只读历史，显示时从严标为 `SelfVerifiedSingleHost`；**不授予 U4 资格，不能复用或发布** | 旧数据没有主机证明，降级不能变成授权 |
 | S5 | 新 ID 使用不含 `:` 的 `key_id` | 消除 `item_key` 歧义 |
 | S6 | **撤回 r1 的「用 `CompactedBatch` 跳过」**。旧端在同一序号收到等价旧事件；协商特性集变化必须重取快照 | 跳过会让旧端升级后永久漏掉内容 |
@@ -1964,18 +2369,23 @@ SELECT count(*) FROM restore_item i JOIN restore_stage s ON s.id = 1 AND s.resto
 | S9 | 新增 `LeadOutcomeRecorded`，键为 `lead:<tid>:<turn_id>` | ADR 指定了 feed，但未给出条目键 |
 | S10 | `TriggerReplan` 仅在线 | 它绑定当前 `graph_version`，离线排队几乎必然冲突 |
 | S11 | 恢复三阶段只走本机管理 RPC，不新增线上命令 | ADR 要求仅本机受控入口 |
-| S12 | 私密库采用行级 AES-256-GCM，且不建全文索引 | 当前 SQLite 构建不含库级加密；明文索引会泄漏正文 |
+| S12 | 私密库采用行级 AES-256-GCM，每个 Buddy 一把数据密钥，且不建全文索引；撤权时同时更换设备主密钥 | 当前 SQLite 构建不含库级加密；明文索引会泄漏正文；共用一把密钥就无法只擦除一个 Buddy |
 | S13 | `m1` 历史图归档留在原设备，Home 只存非私密索引与摘要 | 旧 Prompt 与日志可能含私密派生内容 |
 | S14 | 工作区默认按高敏处理（`high_sensitivity = 1`） | 订阅档须由用户显式放开 |
-| S15 | 未知输出使用预分配上传槽，凭证分四类 | 输出摘要无法预知，按会话授权又过宽 |
-| S16 | 成功结论必须附 `stopped`；`indeterminate` 时不写成功回执 | ADR 要求退出证明，但未规定作业首报的矛盾处理 |
+| S15 | 未知输出使用预分配上传槽，凭证分五类（r3 新增 feed 外置正文） | 输出摘要无法预知，按会话授权又过宽；快照正文不属于审批、计划或任务产物，须有自己的归属 |
+| S16 | 成功结论（含 `composed` 与 `merge_conflict`）必须附 `stopped`，`indeterminate` 时不写成功回执；**撤回 r2 的「旧代迟报可取其退出证据」**，封死后只认 `release` / `AttemptReport` 与操作者隔离 | ADR-002 §1.6 只允许 `Release` 回传旧指派的退出证据；矛盾首报的处理 ADR 未规定 |
 | S17 | 执行与验证目录 nonce 都由 Home 签发 | 需要可比较的值；自行生成无法保证不重复 |
 | S18 | 新增 `MarkPrivateDerived`、`PrivateHolderRenew` 及其响应 | 远端副本没有 `HomeDb`，需要仅含元数据的注入前确认与撤权回执。Home 因此知道哪台设备持有哪个 Buddy 的私密域 |
 | S19 | 角色按 `(account, workspace, binding)` 记录，缺失时一律要求显式登记 | 全局角色文件与现有目录分区不符，且会误升为本机 Home |
-| S20 | 恢复阻断项不能以冻结代替核销；费用允许按上限计入 | ADR §3.3 要求全部结清；费用按上限计入只会多算 |
+| S20 | 恢复阻断项不能以冻结代替核销；费用允许按上限计入 | ADR §3.3 要求全部结清；费用按上限计入只会多算。子额度只核销请求无法解释的剩余部分，避免重复计费；核销阶段单独落盘，激活时必查 |
 | S21 | 无法证明从未派发的 v1 验证行进入隔离 | 新建行与重置行逐列相同，不能猜测 |
-| S22 | `InputRead` 覆盖的旧输入也迁为 `UNCERTAIN` | 它不是引擎消费证明；宁可请用户核对 |
+| S22 | `InputRead` 覆盖的旧输入也迁为 `UNCERTAIN` | 它不是引擎消费证明；宁可请用户核对。核对入口为 `ResolveUncertainInput`，含没有投递行的旧输入 |
 | S23 | 旧任务载荷与旧提交端点直接停用，不做兼容补全 | 缺省值会放宽路径与历史访问权限 |
+| S24 | 无图任务须 `SUCCEEDED` 且有匹配的 `node_verify` 与 `build_candidate` 通过回执；图须处于待发布审批且有匹配的 `build_candidate` 与 `integrate_graph` 通过回执 | ADR 要求「已完成」的主体；`settled` 含失败，须另定可判定的条件 |
+| S25 | 用户可把 `UNCERTAIN` 输入确认为已生效，并永久标记为用户确认 | 否则迁移来的输入只能跳过或重发，后者可能重复执行 |
+| S26 | 撤销一个 Buddy 时同时更换设备主密钥并重新包裹其余密钥 | 仅删行无法保证旧的包裹副本不可用；其余 Buddy 的正文不必重写 |
+| S27 | 远端迁移使用需 `Manage` 角色的专用导入命令，已生效的共享记忆保留原版本，不重新审批 | 重新提案会丢失墓碑、撤权与已决状态；导入前由用户在本机确认清单 |
+| S28 | `LeadOutcome` 只以最近 `LeaseAck.task_rev` 接纳，签发版本改名 `launch_task_rev` 仅作审计 | 签发后版本必然推进，同一字段不能同时表示两者 |
 
 ## 9. macOS MBP 原始探针样本与结论
 
@@ -2276,7 +2686,15 @@ WKWebView 探针（Swift 小程序，非 Tauri 应用）：
 - 睡眠唤醒、断电、磁盘写满、真实 `m1.db` 迁移。
 - Tauri 应用构建、公证、自动更新，以及 G1–G4、G6。
 
-契约文本另经机器检查（r2）：§3 增量合入现有 proto 后可由仓库所用的 `protox` 0.10 编译；§1.2 通过 `tsc --noEmit --strict`；§5 与 §6.3 的全部 SQL 在 v1 表结构之上执行通过（SQLite 3.54.0，仓库内置为 3.55.0），外键与完整性检查无异常，并实测：同一逻辑输入由尝试 A 转交 B；同一恢复项在两个恢复实例下分别核销且互不影响；`verifier = NULL, assignment_id = ''` 的 v1 行按三类迁移且无 `NOT NULL` 错误；重复活跃投递、图节点单独发布、缺身份的 `build_candidate`、`frozen` 核销等均被拒绝。这些检查只说明文本自洽，不代表功能已实现。
+契约文本另经机器检查（r3）：§3 增量合入现有 proto 后可由仓库所用的 `protox` 0.10 编译；§1.2 通过 `tsc --noEmit --strict`；§5 与 §6.3 的四个 SQL 块在 v1 表结构之上、`foreign_keys = ON` 时执行通过（SQLite 3.54.0，仓库内置为 3.55.0），外键与完整性检查无异常。用内存库实测的约束包括：
+
+- 把已有 `task_publish` 行的 `task_id` 改指图任务被拒，`UPDATE`、`INSERT OR REPLACE` 与 `UPSERT` 三种写法均如此；没有回执、回执失败、作业未结算、代次或候选不符、任务未成功、图已重规划时，写入发布授权均被拒；
+- 停机未证实时，释放槽位、释放路径锁、结算与重派均被拒；只有以 `release` 或 `operator` 解除后才可继续；
+- 没有投递行的旧输入可裁决并替换；过期投递号与重复裁决被拒；同一输入由尝试 A 转交 B；
+- 未提交核销阶段、标记来自旧恢复实例或仍有未核销项时，激活查询不为 0；父额度只计剩余部分，超额与重复计费被拒；
+- 撤销 Buddy A 的密钥后，B 的密钥与密文仍在；v1 验证行按三类迁移且无 `NOT NULL` 错误。
+
+这些检查只说明文本自洽，**不代表功能已实现**；§4.5 的崩溃重启用例、§5.3 的密钥销毁与钥匙串操作、`task_rev` 与 U4 的三处判定都没有可运行的实现，须在 M4 编码时自动化。
 
 ## 10. Windows PC（Columbula）实机探针样本
 
@@ -2347,7 +2765,11 @@ Summary Verdicts:
 
 ## 11. Astra 审查闭合对照
 
-审查对象为 r1（`7aa33b6`）。「处置」指契约文本已修订，**不代表功能已实现**；是否闭合由复审判定。
+「处置」指契约文本已修订，**不代表功能已实现**；是否闭合由复审判定。
+
+### 11.1 第一轮：r1（`7aa33b6`），`FAIL`（7 P0 / 7 P1）
+
+第二轮复审确认其中 5 项完全闭合，其余在 §11.2 继续处置；两表不一致时以 §11.2 为准。
 
 | # | 级别 | 问题 | 处置位置 | M4 起须有的验收用例 |
 | --- | --- | --- | --- | --- |
@@ -2365,3 +2787,17 @@ Summary Verdicts:
 | 12 | P1 | v1 空验证行迁移 | §5.2 迁移脚本、S21 | 三类行各自去向正确，无 `NOT NULL` 错误，无编造身份 |
 | 13 | P1 | 备份与 GC 对象边、`send_gen` | §3.6、§5.2 `effect_v2`、§5.6 | 每条边缺对象时恢复被拒；GC 不删未结作业与上传中对象；`send_gen` 各状态取值 |
 | 14 | P1 | 证据夸大 | 文首、§0、§7 #4 / #8、§9.3、§10 | 不适用（文档修订） |
+
+### 11.2 第二轮：r2（`dc21a08`），`FAIL`（2 P0 / 7 P1）
+
+| # | 级别 | 问题（对应第一轮编号） | 处置位置 | M4 起须有的验收用例 |
+| --- | --- | --- | --- | --- |
+| 1 | P0 | 发布未要求主体成功与匹配的通过回执；`task_publish.task_id` 可改指图任务（#1） | §4.6 可发布条件、§5.2 `passed_receipt` / `publish_authorization_ready` / `task_publish_identity`、S24 | 失败但已结算、旧代次、其他候选、已重规划均不能发布；消费时重查无图归属；改写主体被拒 |
+| 2 | P0 | 迟报可提供退出证据；`compose_baseline` 没有结论定义（#3） | §4.2 `outcome`、§4.3 #6、§4.5 迟到消息规则与崩溃用例、S16 | 无回执的旧代首报声称 `stopped`，槽位与路径锁仍不释放；仅匹配的 `Release` 或人工隔离可解除 |
+| 3 | P1 | 无图 `node_verify` 无法满足身份约束；证据检查未分作业种类（#2） | §4.2 身份组合表、§4.4 证据表 | 无图验证两类身份均为 `null` 时接纳；`compose_baseline` 不要求退出码与日志 |
+| 4 | P1 | 「第二台合规 Mac」混同于独立验证者（#4） | §2.3 `online_macs` / `independent`、S3 | 两台在线 Mac 均参与过上游时，在派发、claim、首报三处分别等待或拒绝 |
+| 5 | P1 | `UNCERTAIN` 没有用户裁决入口；重派后的分配不可见（#5、#8） | §3.8 `ResolveUncertainInput`、§3.7 覆盖规则、§3.5 `InputAssigned.delivery_no`、S25 | 无投递行的旧输入三种选择；重复与过期裁决；`CARRIED_OVER` 后 B 的分配可见 |
+| 6 | P1 | 私密密钥不能按 Buddy 擦除；远端迁移丢失墓碑与撤权（#6） | §5.3 规则 1、2、6、7；§5.4 `ImportM1NonPrivateBatch`；S12、S26、S27 | 撤销 A 时每步强杀，B 不受影响；重复批次幂等；墓碑、撤权、已决提案不复活 |
+| 7 | P1 | 子额度没有代次标识且可能重复计费；核销阶段未落盘（#7） | §6.3 `billing_allowance` / 剩余部分公式 / 核销阶段、§5.2 `restore_stage`、S20 | 父子两项都按上限计入时总额恰为额度；没有未核销项但未执行核销时不能激活 |
+| 8 | P1 | 外置快照正文没有读取归属；两种包名称不一致（#10、#13） | §4.4 (e) 与槽对应表、§3.5 `FeedObjectGrant`、§5.2 `feed_object_grant`、§5.6 | 跨设备、跨 feed、旧代次、过期许可读取被拒；超限尾块可完整读回；槽、结果与边表种类一致 |
+| 9 | P1 | `LeadOutcome.task_rev` 含义矛盾（#11） | §3.4 `launch_task_rev`、§3.11 版本规则、S28 | 5 → 6 → 7 正常推进后以 7 接纳；以 5 提交、暂停后以旧值提交均被拒 |
