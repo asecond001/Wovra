@@ -482,6 +482,10 @@ impl PrivateMemoryDb {
         &self.device_id
     }
 
+    pub fn db_path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.conn
     }

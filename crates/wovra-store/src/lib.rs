@@ -59,7 +59,10 @@ pub use restore::{
 };
 pub use runner::RunnerDb;
 pub use serve::{HomeReader, serve, window_digest};
-pub use snapshot::{SnapshotManifest, SnapshotPage, SnapshotRefusal, StageDiscard, StageOutcome};
+pub use snapshot::{
+    SNAPSHOT_MAX_PAGE_BYTES, SnapshotExternalItemRef, SnapshotManifest, SnapshotPage, SnapshotRefusal,
+    StageDiscard, StageOutcome,
+};
 
 use rusqlite::Connection;
 use std::path::Path;

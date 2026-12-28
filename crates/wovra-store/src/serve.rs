@@ -63,6 +63,26 @@ fn device(tx: &Transaction<'_>, who: &Identity) -> Result<Option<Device>> {
     Ok(body.map(|b| serde_json::from_str::<Device>(&b)).transpose()?.filter(|d| !d.revoked))
 }
 
+pub(crate) fn feed_memory_scope_isolated(tx: &Connection, feed: &Feed) -> Result<bool> {
+    let (kind, scope_id) = match feed {
+        Feed::MemoryUser => ("user", ""),
+        Feed::MemoryProject(p) => ("project", p.as_str()),
+        Feed::MemoryTask(t) => ("task", t.as_str()),
+        _ => return Ok(false),
+    };
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'isolated_memory_scope')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    Ok(tx
+        .prepare_cached("SELECT 1 FROM isolated_memory_scope WHERE scope_kind = ?1 AND scope_id = ?2")?
+        .exists([kind, scope_id])?)
+}
+
 pub(crate) fn feed_state(tx: &Connection, name: &str) -> Result<FeedState> {
     let body: Option<String> = tx
         .prepare_cached("SELECT body FROM feed WHERE name = ?1")?
@@ -90,6 +110,13 @@ pub fn serve(conn: &Connection, who: &Identity, request: &Body) -> Result<Vec<Bo
     };
     if !can_read(&device, &feed) {
         return Ok(error(ErrorCode::Revoked, name, "feed is not authorised"));
+    }
+    if feed_memory_scope_isolated(&tx, &feed)? {
+        return Ok(error(
+            ErrorCode::PermissionDenied,
+            name,
+            "memory scope is isolated pending post-restore deletion watermark verification",
+        ));
     }
     let f = feed_state(&tx, name)?;
     match request {

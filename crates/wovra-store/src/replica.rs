@@ -607,6 +607,7 @@ impl ReplicaDb {
                   + (SELECT COUNT(*) FROM item WHERE feed = ?2)
                   + (SELECT COUNT(*) FROM stash WHERE feed = ?2)
                   + (SELECT COUNT(*) FROM snapshot_stage_page WHERE feed = ?2)
+                  + (SELECT COUNT(*) FROM snapshot_stage_external WHERE feed = ?2)
                   + (SELECT COUNT(*) FROM intent WHERE json_extract(body, '$.session') = ?1)
                   + (SELECT COUNT(*) FROM object_cache WHERE session_id = ?1)
                   + (SELECT COUNT(*) FROM approval_cache WHERE session_id = ?1)",
@@ -627,6 +628,7 @@ impl ReplicaDb {
                       + (SELECT COUNT(*) FROM item)
                       + (SELECT COUNT(*) FROM stash)
                       + (SELECT COUNT(*) FROM snapshot_stage_page)
+                      + (SELECT COUNT(*) FROM snapshot_stage_external)
                       + (SELECT COUNT(*) FROM memory_fts)
                       + (SELECT COUNT(*) FROM intent)
                       + (SELECT COUNT(*) FROM object_cache)

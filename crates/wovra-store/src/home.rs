@@ -1068,10 +1068,14 @@ impl HomeDb {
             .map_err(StoreError::from)
     }
 
-    /// Confirms isolation with one command. For a Home restored from a recorded origin this runs
-    /// the three steps described in the `restore` module one after the other, and the last of
-    /// them activates it. If a step is refused, the Home stays read-only and the answer says why;
-    /// the open items then have to be resolved with [`Self::reconcile_restored_state_tx`].
+    /// Legacy one-step confirmation path.
+    ///
+    /// For any restored Home (`home_restore_origin` present), one-step activation is **disabled**
+    /// (returns `ErrorCode::Unsupported` and keeps `HomeMode::RestoredReadOnly`) so restored Homes
+    /// MUST complete the explicit 3-phase flow:
+    /// 1. [`Self::record_isolation_proof_tx`]
+    /// 2. [`Self::reconcile_restored_state_tx`]
+    /// 3. [`Self::activate_restored_home_tx`]
     pub fn confirm_isolation_tx(
         &mut self,
         input: &Input,
@@ -1086,26 +1090,24 @@ impl HomeDb {
         let became_active =
             d.changes.iter().any(|c| matches!(c, Change::Workspace(w) if w.mode == HomeMode::Active));
         if became_active && self.get_restore_origin()?.is_some() {
-            let Input::Message { from, body: Body::Command(f) } = input else {
-                return Err(StoreError::Corrupt("activation without a command".into()));
+            let (device, ref_id) = match input {
+                Input::Message { from, body: Body::Command(f) } => {
+                    (from.device.clone(), f.command_id.clone())
+                }
+                _ => return Err(StoreError::Corrupt("activation without a command".into())),
             };
-            return Ok(
-                match self.confirm_isolation_steps(input, &from.device, proof, mark_old_sealed, now)? {
-                    Ok(d) => d,
-                    Err(refusal) => Decision {
-                        send: vec![(
-                            from.device.clone(),
-                            Body::Error(v1::Error {
-                                code: ErrorCode::HomeReadOnly as i32,
-                                ref_id: f.command_id.clone(),
-                                message: refusal.to_string(),
-                                ..Default::default()
-                            }),
-                        )],
+            return Ok(Decision {
+                send: vec![(
+                    device,
+                    Body::Error(v1::Error {
+                        code: ErrorCode::Unsupported as i32,
+                        ref_id,
+                        message: "legacy one-step ConfirmIsolation is disabled for restored Homes; complete record_isolation_proof_tx, reconcile_restored_state_tx, and activate_restored_home_tx".into(),
                         ..Default::default()
-                    },
-                },
-            );
+                    }),
+                )],
+                ..Default::default()
+            });
         }
         if d.changes.iter().any(|c| !matches!(c, Change::Liveness(..))) {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1797,15 +1799,90 @@ impl HomeDb {
     }
 
     /// Searches shared memories via FTS5 (which runs with `secure-delete` enabled).
+    /// Excludes tombstoned rows and any scope isolated due to missing post-backup deletion watermarks.
     pub fn search_memory(&self, words: &str, limit: usize) -> Result<Vec<String>> {
-        crate::fts::search(&self.conn, words, limit)
+        crate::fts::search_home_live(&self.conn, words, limit)
     }
 
-    /// Rebuilds and optimizes the FTS5 index over live shared memories with `secure-delete` enabled.
+    /// Rebuilds and optimizes the FTS5 index over live, non-isolated shared memories with
+    /// `secure-delete` enabled.
     pub fn rebuild_memory_index(&mut self) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_run_gen(&tx, self.run_gen)?;
-        crate::fts::rebuild(&tx)?;
+        crate::fts::rebuild_home_live(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns whether a shared memory scope is currently isolated (e.g. missing deletion watermark after restore).
+    pub fn is_memory_scope_isolated(&self, scope_kind: &str, scope_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM isolated_memory_scope WHERE scope_kind = ?1 AND scope_id = ?2")?
+            .exists([scope_kind, scope_id])?)
+    }
+
+    /// Lists live, non-isolated shared memories for model injection in `(scope_kind, scope_id)`.
+    /// Returns empty when the scope is isolated.
+    pub fn list_injectable_shared_memories(
+        &self,
+        scope_kind: &str,
+        scope_id: &str,
+    ) -> Result<Vec<(String, String)>> {
+        if self.is_memory_scope_isolated(scope_kind, scope_id)? {
+            return Ok(vec![]);
+        }
+        let mut st = self.conn.prepare_cached(
+            "SELECT m.memory_id, m.body FROM memory m
+             WHERE m.scope_kind = ?1 AND m.scope_id = ?2 AND m.tombstoned = 0 AND m.isolated = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM isolated_memory_scope s
+                 WHERE s.scope_kind = m.scope_kind AND s.scope_id = m.scope_id
+               )
+             ORDER BY m.memory_id",
+        )?;
+        let rows = st.query_map([scope_kind, scope_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Explicitly clears an isolated memory scope after verifying its post-backup deletion watermark,
+    /// re-indexing its live rows into `memory_fts`.
+    pub fn clear_isolated_memory_scope(
+        &mut self,
+        scope_kind: &str,
+        scope_id: &str,
+        deletion_watermark: u64,
+        operator: &str,
+        now: Now,
+    ) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        tx.execute(
+            "INSERT INTO memory_scope_state (scope_kind, scope_id, deletion_watermark, revision)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT (scope_kind, scope_id) DO UPDATE SET
+               deletion_watermark = max(memory_scope_state.deletion_watermark, excluded.deletion_watermark),
+               revision = memory_scope_state.revision + 1",
+            params![scope_kind, scope_id, deletion_watermark as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM isolated_memory_scope WHERE scope_kind = ?1 AND scope_id = ?2",
+            [scope_kind, scope_id],
+        )?;
+        tx.execute(
+            "UPDATE memory SET isolated = 0 WHERE scope_kind = ?1 AND scope_id = ?2",
+            [scope_kind, scope_id],
+        )?;
+        crate::fts::rebuild_home_live(&tx)?;
+        crate::jobs::audit(
+            &tx,
+            now,
+            operator,
+            "clear_isolated_memory_scope",
+            &format!("{scope_kind}:{scope_id}"),
+            true,
+            &format!("deletion_watermark={deletion_watermark}"),
+        )?;
         tx.commit()?;
         Ok(())
     }

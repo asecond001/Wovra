@@ -144,21 +144,57 @@ pub fn migrate_m1_db_scope_first_with_fault(
         return Err(StoreError::Corrupt("binding_id cannot be empty".into()));
     }
     let m1_path = m1_db_path.as_ref();
+    let frozen_path = frozen_snapshot_path(private_db.db_path(), binding_id);
+    let existing_private_run = private_db.load_import_run(binding_id)?;
+
+    // 1. Freeze a WAL-consistent snapshot of m1.db using SQLite Online Backup API BEFORE
+    //    starting migration, or verify and reuse the frozen snapshot on crash-resume.
+    if let Some((_, ref recorded)) = existing_private_run {
+        if !frozen_path.exists() {
+            return Err(StoreError::Corrupt(format!(
+                "frozen m1 snapshot '{}' missing on migration resume for '{binding_id}'",
+                frozen_path.display()
+            )));
+        }
+        let actual_digest = hex(&sha256(&fs::read(&frozen_path)?));
+        if actual_digest != recorded.whole_db_digest {
+            return Err(StoreError::Corrupt(format!(
+                "frozen m1 snapshot digest mismatch on resume: expected {}, got {actual_digest}",
+                recorded.whole_db_digest
+            )));
+        }
+    } else {
+        // Pre-check live source (including WAL) before freezing so blocked migrations never leave
+        // behind a frozen copy.
+        {
+            let live_conn = Connection::open_with_flags(
+                m1_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            live_conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+            let blockers = check_blockers(&live_conn)?;
+            if !blockers.is_empty() {
+                return Ok(M1MigrationOutcome::Blocked(blockers));
+            }
+        }
+        freeze_m1_snapshot(m1_path, &frozen_path)?;
+    }
+
     let m1 = Connection::open_with_flags(
-        m1_path,
+        &frozen_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     m1.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
 
-    // 1. Pre-check blockers before touching either target DB.
+    // Re-check blockers on the frozen WAL-consistent snapshot itself.
     let blockers = check_blockers(&m1)?;
     if !blockers.is_empty() {
         return Ok(M1MigrationOutcome::Blocked(blockers));
     }
 
-    // 2. Read and classify the entire m1.db strictly scope-first.
+    // 2. Read and classify the frozen m1 snapshot strictly scope-first.
     let now_ms = wall_ms();
-    let plan = build_migration_plan(&m1, m1_path, private_db.device_id(), device_map, now_ms)?;
+    let plan = build_migration_plan(&m1, &frozen_path, private_db.device_id(), device_map, now_ms)?;
 
     // 3. Stage: frozen
     let private_summary = PrivateImportLedgerSummary {
@@ -216,8 +252,10 @@ pub fn migrate_m1_db_scope_first_with_fault(
         finalize_home_verification(home_db, binding_id, &plan)?;
     }
 
-    // Verify private side counts match expected totals before switching.
-    verify_private_totals(private_db, &plan)?;
+    // Verify per-row (id, version, content_hash) integrity on BOTH PrivateMemoryDb and HomeDb
+    // BEFORE marking migration verified or switched!
+    verify_private_rows_exact(private_db, &plan)?;
+    verify_home_rows_exact(home_db.connection(), binding_id, &plan)?;
     if stage_rank_private(&private_db.load_import_run(binding_id)?.map(|(s, _)| s).unwrap_or_default())
         < stage_rank_private("verified")
     {
@@ -588,9 +626,11 @@ fn build_migration_plan(
 
     // Track per-scope distinct deleted non-private memory IDs to compute split deletion_watermark.
     let mut scope_deleted_ids: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    // Track memory_id -> (scope_kind, scope_id) for shared memories and private memory IDs for audit classification.
+    // Track memory_id / proposal_id -> scope for shared items and private item IDs for audit classification.
     let mut shared_memory_scopes: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut shared_proposal_scopes: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut private_memory_ids: BTreeSet<String> = BTreeSet::new();
+    let mut private_proposal_ids: BTreeSet<String> = BTreeSet::new();
 
     let mut shared_live_count = 0u64;
     let mut shared_tombstone_count = 0u64;
@@ -810,6 +850,7 @@ fn build_migration_plan(
             let (id, scope_key, status, version, linked_memory_id, created_at_ms, body) = row?;
             match parse_scope_key(&scope_key) {
                 ParsedScope::BuddyPrivate { buddy_id, device_id } => {
+                    private_proposal_ids.insert(id.clone());
                     let mapped_dev = resolve_device_id(&device_id, device_map);
                     if mapped_dev.as_deref() != Some(local_device_id) {
                         local_quarantine.push(LocalQuarantineItem {
@@ -833,6 +874,7 @@ fn build_migration_plan(
                 }
                 ParsedScope::User => {
                     let sk = ("user".to_owned(), String::new());
+                    shared_proposal_scopes.insert(id.clone(), sk.clone());
                     scope_counts.entry(sk).or_default().proposal_count += 1;
                     shared_proposal_count += 1;
                     shared_entries.push(build_shared_proposal(
@@ -847,6 +889,7 @@ fn build_migration_plan(
                 }
                 ParsedScope::Project(project_id) => {
                     let sk = ("project".to_owned(), project_id.clone());
+                    shared_proposal_scopes.insert(id.clone(), sk.clone());
                     scope_counts.entry(sk).or_default().proposal_count += 1;
                     shared_proposal_count += 1;
                     shared_entries.push(build_shared_proposal(
@@ -862,6 +905,7 @@ fn build_migration_plan(
                 ParsedScope::TaskNote { attempt_id } => {
                     if let Some(archived_tid) = task_note_map.get(&attempt_id) {
                         let sk = ("task".to_owned(), archived_tid.clone());
+                        shared_proposal_scopes.insert(id.clone(), sk.clone());
                         scope_counts.entry(sk).or_default().proposal_count += 1;
                         shared_proposal_count += 1;
                         task_notes_count += 1;
@@ -996,9 +1040,17 @@ fn build_migration_plan(
                 }
             }
 
-            // Route audit row by domain: private or indeterminate stays strictly in private_db!
-            if is_private_or_indeterminate_audit(&action, &target, &private_memory_ids, &shared_memory_scopes)
-            {
+            // Route audit row by resolved target scope FIRST: any BuddyPrivate target or
+            // unresolved/ambiguous audit row stays 100% in private_db (NEVER enters HomeDb)!
+            if is_private_or_indeterminate_audit(
+                &action,
+                &target,
+                &reason,
+                &private_memory_ids,
+                &private_proposal_ids,
+                &shared_memory_scopes,
+                &shared_proposal_scopes,
+            ) {
                 private_audits.push(PrivateAuditPlan { at_ms, action, target, allowed, reason });
             } else {
                 // Determinably shared memory_delete contributes to that scope's deletion watermark.
@@ -1362,19 +1414,221 @@ fn apply_private_plan(
     Ok(())
 }
 
-fn verify_private_totals(private_db: &PrivateMemoryDb, plan: &MigrationPlan) -> Result<()> {
-    let actual_mems: i64 =
-        private_db.connection().query_row("SELECT COUNT(*) FROM private_memory", [], |r| r.get(0))?;
-    let actual_props: i64 =
-        private_db.connection().query_row("SELECT COUNT(*) FROM private_proposal", [], |r| r.get(0))?;
-    if (actual_mems as usize) < plan.private_memories.len()
-        || (actual_props as usize) < plan.private_proposals.len()
+fn frozen_snapshot_path(private_db_path: &Path, binding_id: &str) -> std::path::PathBuf {
+    let dir = private_db_path.parent().unwrap_or_else(|| Path::new("."));
+    let digest = hex(&framed_digest("wovra/m1-freeze-path/v1", &[binding_id.as_bytes()]));
+    dir.join(format!(".m1-frozen-{}.db", &digest[..24]))
+}
+
+/// Freezes a WAL-consistent snapshot of `m1_path` into `frozen_path` using the SQLite Online Backup API.
+fn freeze_m1_snapshot(m1_path: &Path, frozen_path: &Path) -> Result<()> {
+    if let Some(parent) = frozen_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = frozen_path.with_extension("db.tmp");
+    if tmp.try_exists()? {
+        fs::remove_file(&tmp)?;
+    }
     {
-        return Err(StoreError::Corrupt(format!(
-            "private migration verification failed: memories {actual_mems} < {}, proposals {actual_props} < {}",
-            plan.private_memories.len(),
-            plan.private_proposals.len()
-        )));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp)?;
+    }
+    let src = Connection::open_with_flags(
+        m1_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    src.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    src.backup("main", &tmp, None::<fn(rusqlite::backup::Progress)>)?;
+    {
+        let copy = Connection::open(&tmp)?;
+        let ok: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if ok != "ok" {
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::Corrupt(format!("frozen m1 snapshot failed integrity_check: {ok}")));
+        }
+    }
+    fs::OpenOptions::new().read(true).write(true).open(&tmp)?.sync_all()?;
+    fs::rename(&tmp, frozen_path)?;
+    Ok(())
+}
+
+fn canonical_payload_hash<T: Serialize>(v: &T) -> Result<[u8; 32]> {
+    let val = serde_json::to_value(v)?;
+    let canon = canonical_json(&val)?;
+    Ok(framed_digest("wovra/m1-row-verify/v1", &[canon.as_bytes()]))
+}
+
+/// Verifies per-row `(id, version, tombstoned/state, content_hash)` for every migrated private
+/// memory and proposal in `PrivateMemoryDb` before switching!
+fn verify_private_rows_exact(private_db: &PrivateMemoryDb, plan: &MigrationPlan) -> Result<()> {
+    type PrivateProposalSnapshot = (String, u64, Option<String>, Option<[u8; 32]>);
+    let mut live_by_buddy: BTreeMap<&str, BTreeMap<String, (u64, [u8; 32])>> = BTreeMap::new();
+    let mut props_by_buddy: BTreeMap<&str, BTreeMap<String, PrivateProposalSnapshot>> = BTreeMap::new();
+
+    for m in &plan.private_memories {
+        let row: Option<(i64, i64)> = private_db
+            .connection()
+            .prepare_cached(
+                "SELECT version, tombstoned FROM private_memory WHERE memory_id = ?1 AND buddy_id = ?2",
+            )?
+            .query_row([&m.memory_id, &m.buddy_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((actual_ver, actual_tomb)) = row else {
+            return Err(StoreError::Corrupt(format!(
+                "private migration verify failed: missing private_memory '{}'",
+                m.memory_id
+            )));
+        };
+        if actual_ver as u64 != m.version || (actual_tomb != 0) != m.tombstoned {
+            return Err(StoreError::Corrupt(format!(
+                "private migration verify failed: private_memory '{}' mismatch (expected v{}/tomb={}, got v{}/tomb={})",
+                m.memory_id,
+                m.version,
+                m.tombstoned,
+                actual_ver,
+                actual_tomb != 0
+            )));
+        }
+        if let Some(expected_payload) = &m.payload {
+            let buddy_map = match live_by_buddy.get(m.buddy_id.as_str()) {
+                Some(map) => map,
+                None => {
+                    let mut map = BTreeMap::new();
+                    for rec in private_db.list_memories_local(&m.buddy_id)? {
+                        let hash = canonical_payload_hash(&rec.payload)?;
+                        map.insert(rec.memory_id, (rec.version, hash));
+                    }
+                    live_by_buddy.insert(m.buddy_id.as_str(), map);
+                    live_by_buddy.get(m.buddy_id.as_str()).expect("inserted")
+                }
+            };
+            let expected_hash = canonical_payload_hash(expected_payload)?;
+            match buddy_map.get(&m.memory_id) {
+                Some((v, h)) if *v == m.version && *h == expected_hash => {}
+                _ => {
+                    return Err(StoreError::Corrupt(format!(
+                        "private migration verify failed: content hash or version mismatch on private_memory '{}'",
+                        m.memory_id
+                    )));
+                }
+            }
+        }
+    }
+
+    for p in &plan.private_proposals {
+        let buddy_map = match props_by_buddy.get(p.buddy_id.as_str()) {
+            Some(map) => map,
+            None => {
+                let mut map = BTreeMap::new();
+                for rec in private_db.list_proposals_local(&p.buddy_id)? {
+                    let h = rec.payload.as_ref().map(canonical_payload_hash).transpose()?;
+                    map.insert(rec.proposal_id, (rec.state, rec.version, rec.memory_id, h));
+                }
+                props_by_buddy.insert(p.buddy_id.as_str(), map);
+                props_by_buddy.get(p.buddy_id.as_str()).expect("inserted")
+            }
+        };
+        let expected_hash = p.payload.as_ref().map(canonical_payload_hash).transpose()?;
+        match buddy_map.get(&p.proposal_id) {
+            Some((st, ver, mem_id, h))
+                if *st == p.state && *ver == p.version && *mem_id == p.memory_id && *h == expected_hash => {}
+            _ => {
+                return Err(StoreError::Corrupt(format!(
+                    "private migration verify failed: private_proposal '{}' mismatch",
+                    p.proposal_id
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies per-row `(id, version, tombstoned/state, content_hash)` for migrated shared memories
+/// and proposals in `HomeDb` before switching!
+fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationPlan) -> Result<()> {
+    for batch in &plan.batches {
+        for (entry, _) in &batch.entries {
+            match entry {
+                SharedEntry::MemoryLive { memory_id, version, body_json, .. } => {
+                    let disp: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT disposition FROM import_row
+                             WHERE source_binding_id = ?1 AND source_table = 'm1_memory' AND source_row_id = ?2 AND source_version = ?3",
+                        )?
+                        .query_row(params![binding_id, memory_id, *version as i64], |r| r.get(0))
+                        .optional()?;
+                    if disp.as_deref() != Some("inserted") {
+                        continue;
+                    }
+                    let row: Option<(i64, i64, String)> = conn
+                        .prepare_cached("SELECT version, tombstoned, body FROM memory WHERE memory_id = ?1")?
+                        .query_row([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .optional()?;
+                    let Some((actual_ver, actual_tomb, actual_body)) = row else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing memory '{memory_id}'"
+                        )));
+                    };
+                    if actual_ver as u64 != *version || actual_tomb != 0 || actual_body != *body_json {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: memory '{memory_id}' version/body mismatch"
+                        )));
+                    }
+                }
+                SharedEntry::MemoryTombstone { memory_id, version, .. } => {
+                    let row: Option<(i64, i64)> = conn
+                        .prepare_cached("SELECT version, tombstoned FROM memory WHERE memory_id = ?1")?
+                        .query_row([memory_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    let Some((actual_ver, actual_tomb)) = row else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing tombstone '{memory_id}'"
+                        )));
+                    };
+                    if actual_tomb != 1 || (actual_ver as u64) < *version {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: tombstone '{memory_id}' mismatch"
+                        )));
+                    }
+                }
+                SharedEntry::Proposal { proposal_id, state, target_version, content_digest, .. } => {
+                    let disp: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT disposition FROM import_row
+                             WHERE source_binding_id = ?1 AND source_table = 'm1_memory_proposal' AND source_row_id = ?2",
+                        )?
+                        .query_row([binding_id, proposal_id], |r| r.get(0))
+                        .optional()?;
+                    if disp.as_deref() != Some("inserted") {
+                        continue;
+                    }
+                    let row: Option<(i64, i64, Vec<u8>)> = conn
+                        .prepare_cached(
+                            "SELECT state, version, content_digest FROM memory_proposal WHERE proposal_id = ?1",
+                        )?
+                        .query_row([proposal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .optional()?;
+                    let Some((st, ver, digest)) = row else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing proposal '{proposal_id}'"
+                        )));
+                    };
+                    if st as i32 != *state || ver as u64 != *target_version || digest != *content_digest {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: proposal '{proposal_id}' mismatch"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     Ok(())
 }
@@ -2179,22 +2433,41 @@ fn parse_policy_revoke_target(target: &str, reason: &str) -> Option<(String, Str
 fn is_private_or_indeterminate_audit(
     action: &str,
     target: &str,
+    reason: &str,
     private_memory_ids: &BTreeSet<String>,
+    private_proposal_ids: &BTreeSet<String>,
     shared_memory_scopes: &BTreeMap<String, (String, String)>,
+    shared_proposal_scopes: &BTreeMap<String, (String, String)>,
 ) -> bool {
-    if target.contains("buddy_private") || target.starts_with("dev-") || action.contains("private") {
+    // 1. Any explicit private marker or private memory/proposal ID goes strictly to PrivateMemoryDb!
+    if target.contains("buddy_private")
+        || target.starts_with("dev-")
+        || action.contains("private")
+        || private_memory_ids.contains(target)
+        || private_proposal_ids.contains(target)
+    {
         return true;
     }
-    if private_memory_ids.contains(target) {
-        return true;
+    // 2. Policy actions: only determinably shared grant kinds may enter HomeDb.
+    if matches!(action, "policy_grant" | "policy_revoke") {
+        return match parse_policy_revoke_target(target, reason) {
+            Some((kind, _, _)) => kind == "device_holds_buddy",
+            None => true,
+        };
     }
-    if matches!(action, "memory_delete" | "memory_read" | "memory_write" | "memory_propose") {
-        // If we cannot prove the memory belongs to a shared scope, treat as indeterminate -> local private_audit!
+    // 3. Any memory or proposal operation (including memory_approve, memory_reject, memory_propose,
+    //    memory_delete, memory_read, memory_write, etc.) MUST resolve to a known shared scope!
+    if action.starts_with("memory_") || action.starts_with("proposal_") {
         return !shared_memory_scopes.contains_key(target)
-            && !target.starts_with("user")
+            && !shared_proposal_scopes.contains_key(target)
+            && target != "user"
             && !target.starts_with("project/");
     }
-    false
+    // 4. Fail closed: any unknown/ambiguous audit target stays device-local unless explicitly shared.
+    !shared_memory_scopes.contains_key(target)
+        && !shared_proposal_scopes.contains_key(target)
+        && target != "user"
+        && !target.starts_with("project/")
 }
 
 fn strip_private_refs(body: &str) -> Result<String> {

@@ -728,9 +728,11 @@ fn device_may_execute(state: &HomeState, device: &str, session: Option<&str>) ->
 /// Whether what the job is about is still what the workspace waits for.
 fn subject_is_current(conn: &Connection, state: &HomeState, job: &VerificationJob) -> Result<bool> {
     if let (Some(graph), Some(version)) = (&job.graph_id, job.graph_version) {
-        let row: Option<(i64, i64)> = conn
-            .prepare_cached("SELECT graph_version, state FROM task_graph WHERE graph_id = ?1")?
-            .query_row([graph], |r| Ok((r.get(0)?, r.get(1)?)))
+        let row: Option<(i64, i64, Option<i64>)> = conn
+            .prepare_cached(
+                "SELECT graph_version, state, integration_gen FROM task_graph WHERE graph_id = ?1",
+            )?
+            .query_row([graph], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         let over = [
             GraphStatusProto::CancelRequested,
@@ -738,7 +740,15 @@ fn subject_is_current(conn: &Connection, state: &HomeState, job: &VerificationJo
             GraphStatusProto::Failed,
             GraphStatusProto::Published,
         ];
-        if !row.is_some_and(|(v, s)| v as u64 == version && !over.iter().any(|o| *o as i64 == s)) {
+        if !row.is_some_and(|(v, s, igen)| {
+            let gen_ok = match job.job_kind {
+                VerificationJobKind::BuildCandidate | VerificationJobKind::IntegrateGraph => {
+                    igen.map(|g| g as u64) == job.integration_gen
+                }
+                VerificationJobKind::NodeVerify | VerificationJobKind::ComposeBaseline => true,
+            };
+            v as u64 == version && !over.iter().any(|o| *o as i64 == s) && gen_ok
+        }) {
             return Ok(false);
         }
     }
@@ -1033,17 +1043,24 @@ fn recheck_grant(
     Ok(Ok(VerificationTrust::SelfVerifiedSingleHost))
 }
 
-/// What a receipt is worth today. Bindings may since have shown that two devices share a
-/// machine, which lowers it; nothing raises it.
+/// What a receipt is worth today. Persisted monotonic downgrades (`verification_receipt_trust`)
+/// are irreversible: once lowered to `SelfVerifiedSingleHost`, trust can never increase back even
+/// if hosts are rebound away later.
 fn receipt_trust(conn: &Connection, assignment_id: &str) -> Result<Option<VerificationTrust>> {
-    let row: Option<(i64, String, String)> = conn
+    let row: Option<(i64, Option<i64>, String, String)> = conn
         .prepare_cached(
-            "SELECT trust, verifier_device_id, job_id FROM verification_job_receipt WHERE assignment_id = ?1",
+            "SELECT r.trust, t.effective_trust, r.verifier_device_id, r.job_id
+             FROM verification_job_receipt r
+             LEFT JOIN verification_receipt_trust t ON t.assignment_id = r.assignment_id
+             WHERE r.assignment_id = ?1",
         )?
-        .query_row([assignment_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row([assignment_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
-    let Some((stored, verifier, job_id)) = row else { return Ok(None) };
+    let Some((stored, effective, verifier, job_id)) = row else { return Ok(None) };
     let mut trust = VerificationTrust::from_stored(stored);
+    if let Some(eff) = effective {
+        trust = trust.min(VerificationTrust::from_stored(eff));
+    }
     let independent = match (host_of(conn, &verifier)?, upstream_hosts(conn, &job_id)?) {
         (Some((host, _)), Some(upstream)) => !upstream.contains(&host),
         _ => false,
@@ -1052,6 +1069,140 @@ fn receipt_trust(conn: &Connection, assignment_id: &str) -> Result<Option<Verifi
         trust = trust.min(VerificationTrust::SelfVerifiedSingleHost);
     }
     Ok(Some(trust))
+}
+
+/// Persists irreversible monotonic trust downgrades to `SelfVerifiedSingleHost` whenever a host
+/// rebinding reveals host overlap with an upstream executor, and propagates that downgrade to all
+/// derived downstream receipts, `graph_node.trust`, and `task_graph.trust`.
+fn downgrade_receipts_after_host_rebind(tx: &Transaction<'_>, device_id: &str, now: Now) -> Result<()> {
+    let candidates: Vec<(String, String, String)> = {
+        let mut st = tx.prepare(
+            "SELECT r.assignment_id, r.verifier_device_id, r.job_id
+             FROM verification_job_receipt r
+             WHERE r.verifier_device_id = ?1
+                OR EXISTS (SELECT 1 FROM verification_job_upstream u WHERE u.job_id = r.job_id AND u.device_id = ?1)",
+        )?;
+        let rows = st.query_map([device_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+
+    let mut downgraded_any = false;
+    for (assignment_id, verifier, job_id) in candidates {
+        let independent = match (host_of(tx, &verifier)?, upstream_hosts(tx, &job_id)?) {
+            (Some((host, _)), Some(upstream)) => !upstream.contains(&host),
+            _ => false,
+        };
+        if !independent {
+            downgrade_one_receipt(tx, &assignment_id, "host_rebound_overlap", now)?;
+            downgraded_any = true;
+        }
+    }
+
+    if downgraded_any {
+        propagate_trust_downgrades(tx, now)?;
+    }
+    Ok(())
+}
+
+fn downgrade_one_receipt(tx: &Transaction<'_>, assignment_id: &str, reason: &str, now: Now) -> Result<bool> {
+    let self_trust = VerificationTrust::SelfVerifiedSingleHost.stored();
+    let changed = tx.execute(
+        "INSERT INTO verification_receipt_trust (assignment_id, effective_trust, downgraded_at_ms, downgrade_reason)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (assignment_id) DO UPDATE SET
+           effective_trust = min(verification_receipt_trust.effective_trust, excluded.effective_trust),
+           downgraded_at_ms = COALESCE(verification_receipt_trust.downgraded_at_ms, excluded.downgraded_at_ms),
+           downgrade_reason = CASE WHEN verification_receipt_trust.downgrade_reason = '' THEN excluded.downgrade_reason ELSE verification_receipt_trust.downgrade_reason END
+         WHERE verification_receipt_trust.effective_trust > excluded.effective_trust",
+        params![assignment_id, self_trust, now.wall_ms as i64, reason],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Propagates any `effective_trust == SelfVerifiedSingleHost` receipt downgrade transitively to
+/// downstream `build_candidate` / `integrate_graph` receipts, `graph_node.trust`, and `task_graph.trust`.
+fn propagate_trust_downgrades(tx: &Transaction<'_>, now: Now) -> Result<()> {
+    let self_trust = VerificationTrust::SelfVerifiedSingleHost.stored();
+    loop {
+        let mut changed = false;
+        // 1. Downgrade graph_node.trust where the node's task has a downgraded node_verify receipt.
+        changed |= tx.execute(
+            "UPDATE graph_node SET trust = ?1
+             WHERE trust > ?1
+               AND EXISTS (
+                 SELECT 1 FROM verification_job_receipt r
+                 JOIN verification_receipt_trust t USING (assignment_id)
+                 WHERE t.effective_trust <= ?1
+                   AND r.task_id IN (graph_node.task_id, graph_node.reused_from_task_id)
+               )",
+            [self_trust],
+        )? > 0;
+
+        // 2. Downgrade task_graph.trust where any node or receipt for (graph_id, graph_version) is downgraded.
+        changed |= tx.execute(
+            "UPDATE task_graph SET trust = ?1
+             WHERE trust > ?1
+               AND (
+                 EXISTS (
+                   SELECT 1 FROM graph_node n
+                   WHERE n.graph_id = task_graph.graph_id AND n.graph_version = task_graph.graph_version
+                     AND n.is_current = 1 AND n.trust = ?1
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM verification_job_receipt r
+                   JOIN verification_receipt_trust t USING (assignment_id)
+                   WHERE t.effective_trust <= ?1
+                     AND r.graph_id = task_graph.graph_id AND r.graph_version = task_graph.graph_version
+                 )
+               )",
+            [self_trust],
+        )? > 0;
+
+        // 3. Downgrade downstream receipts sharing (graph_id, graph_version) or task_publish_key/task_id
+        //    with an already-downgraded upstream receipt or graph_node.
+        let downstream: Vec<String> = {
+            let mut st = tx.prepare(
+                "SELECT r.assignment_id
+                 FROM verification_job_receipt r
+                 LEFT JOIN verification_receipt_trust t ON t.assignment_id = r.assignment_id
+                 WHERE min(r.trust, coalesce(t.effective_trust, r.trust)) > ?1
+                   AND (
+                     (r.graph_id IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM task_graph g
+                       WHERE g.graph_id = r.graph_id AND g.graph_version = r.graph_version AND g.trust = ?1
+                     ))
+                     OR (r.graph_id IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM verification_job_receipt u
+                       JOIN verification_receipt_trust ut USING (assignment_id)
+                       WHERE ut.effective_trust <= ?1
+                         AND u.graph_id = r.graph_id AND u.graph_version = r.graph_version
+                     ))
+                     OR (r.task_publish_key IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM task_publish p
+                       JOIN verification_job_receipt u ON u.task_id = p.task_id
+                       JOIN verification_receipt_trust ut USING (assignment_id)
+                       WHERE p.task_publish_key = r.task_publish_key AND ut.effective_trust <= ?1
+                     ))
+                     OR (r.task_id IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM verification_job_receipt u
+                       JOIN verification_receipt_trust ut USING (assignment_id)
+                       WHERE u.task_id = r.task_id AND ut.effective_trust <= ?1
+                     ))
+                   )",
+            )?;
+            let rows = st.query_map([self_trust], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for assignment_id in downstream {
+            if downgrade_one_receipt(tx, &assignment_id, "upstream_trust_downgraded", now)? {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The weakest link among everything the job builds on.
@@ -1131,9 +1282,16 @@ fn check_result(
 ) -> Result<std::result::Result<Verdict, String>> {
     let Some(map) = result.as_object() else { return Ok(Err("the result is not an object".into())) };
     let allowed: &[&str] = match job.job_kind {
-        VerificationJobKind::NodeVerify => {
-            &["passed", "exit_code", "result_commit", "log_object_sha256", "tree_sha", "summary"]
-        }
+        VerificationJobKind::NodeVerify => &[
+            "passed",
+            "exit_code",
+            "result_commit",
+            "log_object_sha256",
+            "tree_sha",
+            "baseline_commit",
+            "template_digest",
+            "summary",
+        ],
         VerificationJobKind::ComposeBaseline => &[
             "outcome",
             "composed_commit",
@@ -1154,9 +1312,16 @@ fn check_result(
             "passed",
             "summary",
         ],
-        VerificationJobKind::IntegrateGraph => {
-            &["candidate_sha", "passed", "exit_code", "test_digest", "log_object_sha256", "summary"]
-        }
+        VerificationJobKind::IntegrateGraph => &[
+            "candidate_sha",
+            "passed",
+            "exit_code",
+            "test_digest",
+            "log_object_sha256",
+            "diff_object_sha256",
+            "diff_complete",
+            "summary",
+        ],
     };
     if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Ok(Err(format!("{extra} does not belong to a {} result", job.job_kind.as_str())));
@@ -1192,15 +1357,60 @@ fn check_result(
     }
     let absent = |fields: &[&str]| fields.iter().all(|f| result.get(f).is_none_or(Value::is_null));
 
+    let verify_input_closure = || -> Result<std::result::Result<Value, String>> {
+        let walk =
+            crate::objects::walk([(job.input_object.clone(), ObjectKind::VerificationJobInput)], |d| {
+                objects.fetch(d)
+            })?;
+        if !walk.missing.is_empty() || !walk.tampered.is_empty() || !walk.problems.is_empty() {
+            return Ok(Err("frozen job input object closure is missing or damaged".into()));
+        }
+        let bytes = match objects.get(&job.input_object) {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(format!("frozen input object unavailable: {e}"))),
+        };
+        let input: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(format!("frozen input object unreadable: {e}"))),
+        };
+        Ok(Ok(input))
+    };
+
     if job.job_kind == VerificationJobKind::ComposeBaseline {
         let (outcome, conclusive) = match text(result, "outcome") {
             Some("composed") => {
+                let input = match verify_input_closure()? {
+                    Ok(v) => v,
+                    Err(why) => return Ok(Err(why)),
+                };
+                // Verify ordered_parents is present, non-empty, and every parent's artifact_manifest_sha256 is committed.
+                let parents = input.get("ordered_parents").and_then(Value::as_array);
                 need!(
-                    text(result, "composed_commit").is_some_and(is_commit),
-                    "composed_commit is not a commit"
+                    parents.is_some_and(|p| !p.is_empty()),
+                    "ordered_parents is missing or empty in frozen input"
                 );
+                for parent in parents.unwrap() {
+                    let Some(m_sha) =
+                        text(parent, "artifact_manifest_sha256").filter(|s| is_object_digest(s))
+                    else {
+                        return Ok(
+                            Err("ordered_parents entry missing valid artifact_manifest_sha256".into()),
+                        );
+                    };
+                    if objects.verify_existing(m_sha).is_err() {
+                        return Ok(Err(format!("ordered_parents artifact_manifest {m_sha} missing")));
+                    }
+                }
+                let Some(composed_commit) = text(result, "composed_commit").filter(|s| is_commit(s)) else {
+                    return Ok(Err("composed_commit is not a commit".into()));
+                };
                 need!(text(result, "tree_sha").is_some_and(is_commit), "tree_sha is not a tree");
-                object!("composed_bundle_sha256", ComposedBundle);
+                let bundle = object!("composed_bundle_sha256", ComposedBundle);
+                need!(
+                    bundle_heads(&objects.get(&bundle)?)
+                        .is_some_and(|h| h.iter().any(|c| c == composed_commit)),
+                    "composed_bundle does not contain composed_commit"
+                );
                 need!(
                     absent(&["conflict_manifest_sha256", "failure_code"]),
                     "composed, yet something failed"
@@ -1243,29 +1453,69 @@ fn check_result(
     need!(!passed || exit_code == 0, "passed with a failing exit code");
     let mut candidate_sha = None;
     if passed {
-        let input: Value = serde_json::from_slice(&objects.get(&job.input_object)?)?;
+        let input = match verify_input_closure()? {
+            Ok(v) => v,
+            Err(why) => return Ok(Err(why)),
+        };
         match job.job_kind {
             VerificationJobKind::NodeVerify => {
                 let digest = job.manifest_digest.as_deref().unwrap_or_default();
+                need!(
+                    text(&input, "artifact_manifest_sha256") == Some(digest),
+                    "frozen input artifact_manifest_sha256 differs from job manifest_digest"
+                );
                 let manifest: Value = match objects.get(digest) {
                     Ok(bytes) => serde_json::from_slice(&bytes)?,
                     Err(_) => return Ok(Err("the manifest is not available".into())),
                 };
-                let commit = text(&manifest, "result_commit_or_patch").or(text(&manifest, "result_commit"));
+                let commit = text(&manifest, "result_commit_or_patch")
+                    .or(text(&manifest, "result_commit"))
+                    .filter(|s| is_commit(s));
                 need!(
                     commit.is_some() && text(result, "result_commit") == commit,
                     "result_commit differs from the manifest"
                 );
-                if let Some(tree) = text(&manifest, "tree_sha") {
-                    need!(text(result, "tree_sha") == Some(tree), "tree_sha differs from the manifest");
+                let Some(res_tree) = text(result, "tree_sha").filter(|s| is_commit(s)) else {
+                    return Ok(Err("tree_sha is missing or invalid".into()));
+                };
+                if let Some(m_tree) = text(&manifest, "tree_sha") {
+                    need!(res_tree == m_tree, "tree_sha differs from the manifest");
                 }
+                // Verify frozen baseline_commit (from frozen input or baseline_manifest object).
+                let frozen_baseline = text(&input, "baseline_commit").map(str::to_owned).or_else(|| {
+                    let bm_sha = text(&input, "baseline_manifest_sha256")?;
+                    let bm_bytes = objects.get(bm_sha).ok()?;
+                    let bm_val: Value = serde_json::from_slice(&bm_bytes).ok()?;
+                    text(&bm_val, "baseline_commit").map(str::to_owned)
+                });
+                let Some(expected_baseline) = frozen_baseline.as_deref().filter(|s| is_commit(s)) else {
+                    return Ok(Err("frozen baseline_commit is missing or invalid".into()));
+                };
+                need!(
+                    text(result, "baseline_commit") == Some(expected_baseline),
+                    "baseline_commit differs from frozen baseline"
+                );
+                // Verify frozen template_digest.
+                let frozen_template = text(&input, "template_digest")
+                    .or(text(&input, "verify_template_digest"))
+                    .filter(|s| is_object_digest(s));
+                let Some(expected_template) = frozen_template else {
+                    return Ok(Err("frozen template_digest is missing or invalid".into()));
+                };
+                need!(
+                    text(result, "template_digest") == Some(expected_template),
+                    "template_digest differs from frozen template"
+                );
             }
             VerificationJobKind::BuildCandidate => {
                 let Some(sha) = text(result, "candidate_sha").filter(|s| is_commit(s)) else {
                     return Ok(Err("candidate_sha is not a commit".into()));
                 };
                 need!(text(result, "tree_sha").is_some_and(is_commit), "tree_sha is not a tree");
-                need!(result.get("diff_complete").is_some_and(Value::is_boolean), "diff_complete is missing");
+                need!(
+                    result.get("diff_complete").and_then(Value::as_bool) == Some(true),
+                    "diff_complete must be true for a passing candidate"
+                );
                 need!(text(result, "test_digest").is_some_and(is_object_digest), "test_digest is missing");
                 let bundle = object!("candidate_bundle_sha256", CandidateBundle);
                 object!("diff_object_sha256", IntegrationDiff);
@@ -1281,8 +1531,33 @@ fn check_result(
                     sha.is_some() && sha == text(&input, "candidate_sha"),
                     "candidate_sha is not the frozen candidate"
                 );
+                let sha = sha.unwrap();
                 need!(text(result, "test_digest").is_some_and(is_object_digest), "test_digest is missing");
-                candidate_sha = sha.map(str::to_owned);
+                need!(
+                    result.get("diff_complete").and_then(Value::as_bool) == Some(true),
+                    "diff_complete must be true for a passing integration"
+                );
+                // Verify candidate_bundle_sha256 from frozen input holds candidate_sha.
+                let Some(bundle_sha) =
+                    text(&input, "candidate_bundle_sha256").filter(|s| is_object_digest(s))
+                else {
+                    return Ok(Err("frozen input candidate_bundle_sha256 is missing".into()));
+                };
+                need!(
+                    bundle_heads(&objects.get(bundle_sha)?).is_some_and(|h| h == [sha]),
+                    "frozen candidate_bundle does not hold exactly the candidate"
+                );
+                // Verify diff_object_sha256 is present and committed in ObjectStore.
+                let Some(diff_sha) = text(result, "diff_object_sha256")
+                    .or(text(&input, "diff_object_sha256"))
+                    .filter(|s| is_object_digest(s))
+                else {
+                    return Ok(Err("diff_object_sha256 is missing".into()));
+                };
+                if objects.verify_existing(diff_sha).is_err() {
+                    return Ok(Err("diff_object_sha256 is missing or corrupt in ObjectStore".into()));
+                }
+                candidate_sha = Some(sha.to_owned());
             }
             VerificationJobKind::ComposeBaseline => {}
         }
@@ -1447,6 +1722,7 @@ impl HomeDb {
             "UPDATE self_verify_grant SET state = 'revoked' WHERE state IN ('issued', 'claimed')",
             [],
         )?;
+        downgrade_receipts_after_host_rebind(&tx, device_id, now)?;
         let change = Self::bump_policy(&tx, &self.state, now)?;
         audit(&tx, now, operator, "bind_device_host", device_id, true, &host_id)?;
         commit(tx, self.fault)?;
@@ -2031,6 +2307,14 @@ impl HomeDb {
             ],
         )?;
         tx.execute(
+            "INSERT INTO verification_receipt_trust (assignment_id, effective_trust, downgraded_at_ms, downgrade_reason)
+             VALUES (?1, ?2, NULL, '')",
+            params![id.assignment_id, trust.stored()],
+        )?;
+        if trust == VerificationTrust::SelfVerifiedSingleHost {
+            propagate_trust_downgrades(&tx, now)?;
+        }
+        tx.execute(
             "UPDATE object_upload_slot SET state = CASE WHEN instr(?2, sha256) > 0 THEN 'bound' ELSE 'revoked' END
              WHERE holder_kind = 'job' AND holder_id = ?1",
             [&id.assignment_id, &body],
@@ -2185,6 +2469,44 @@ impl HomeDb {
         )?;
         commit(tx, self.fault)?;
         Ok(Ok(job.job_gen + 1))
+    }
+
+    /// Advances `task_graph.integration_gen` at a fixed `graph_version` and seals all live
+    /// `BuildCandidate` / `IntegrateGraph` assignments belonging to superseded `integration_gen`s.
+    pub fn advance_graph_integration_gen(
+        &mut self,
+        graph_id: &str,
+        expected_graph_version: u64,
+        new_integration_gen: u64,
+        now: Now,
+    ) -> Result<Vec<CancelTarget>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let updated = tx.execute(
+            "UPDATE task_graph
+             SET integration_gen = ?3, rev = rev + 1
+             WHERE graph_id = ?1 AND graph_version = ?2
+               AND (?3 > coalesce(integration_gen, 0))",
+            params![graph_id, expected_graph_version as i64, new_integration_gen as i64],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::Corrupt(format!(
+                "cannot advance integration_gen for ({graph_id}, v{expected_graph_version}) to {new_integration_gen}"
+            )));
+        }
+        let mut cancels = vec![];
+        for job in jobs_where(
+            &tx,
+            "graph_id = ?1 AND graph_version = ?2 AND job_kind IN ('build_candidate', 'integrate_graph')
+               AND state IN ('assigned', 'claimed') AND coalesce(integration_gen, 0) < ?3",
+            params![graph_id, expected_graph_version as i64, new_integration_gen as i64],
+        )? {
+            if let Some(c) = seal(&tx, &job, "superseded_integration_gen", now)? {
+                cancels.push(c);
+            }
+        }
+        commit(tx, self.fault)?;
+        Ok(cancels)
     }
 
     /// Withdraws a job, for example because its plan was replaced.

@@ -3,14 +3,21 @@
 //! Home writes all pages of a snapshot at once and never changes them, so what a device puts
 //! together is the state at one position `H`, however long it takes. Until the snapshot ends,
 //! the events after `H` stay available. The replica collects the pages out of sight and
-//! exchanges the projection of that one feed only when all of them are there and check out.
+//! exchanges the projection of that one feed only when all of them — plus any externalized
+//! oversized entries — are present and verified.
+//!
+//! Every encoded snapshot page strictly respects `min(negotiated_max_frame, 512 KiB)`. Any
+//! individual entry too large to fit inside that cap is externalized into `ObjectStore` under a
+//! scoped `feed_object_grant` / `feed_object_ref` bound to `(snapshot_id, device_id, feed,
+//! generation, expires_at_mono)` and must be retrieved and verified before projection swap.
 
 use crate::{
-    HomeDb, ReplicaDb, Result, StoreError,
-    home::verify_run_gen,
+    HomeDb, ObjectKind, ReplicaDb, Result, StoreError,
+    home::{register_object, verify_run_gen},
     util::{framed_digest, random_id},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use wovra_core::{
     Now,
@@ -18,17 +25,35 @@ use wovra_core::{
     replica::{Applied, ReplicaTx, apply_snapshot},
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, Digest32, Feed, decode, encode, envelope, item_key,
+    DEFAULT_MAX_FRAME, Digest32, Feed, decode, decode_event, encode, encode_event, envelope, hex, item_key,
+    raw_bytes, sha256,
     v1::{self, HomeMode, envelope::Body},
 };
 
-/// Content per page. Leaves room under the frame limit for what surrounds it.
-const PAGE_BYTES: usize = 384 * 1024;
+/// Hard per-page encoded wire cap (512 KiB, contracts §3.9 rule 4).
+pub const SNAPSHOT_MAX_PAGE_BYTES: usize = 512 * 1024;
 const PAGE_ENTRIES: usize = 256;
 /// All snapshots together. Beyond this the oldest go first.
 const RETAINED_BYTES: u64 = 64 << 20;
 /// Blocks beyond this are left to the history requests that exist for them.
 const SNAPSHOT_BYTES: usize = 32 << 20;
+
+/// Scoped external object reference for a single snapshot entry whose encoded representation
+/// exceeds `min(negotiated_max_frame, 512 KiB)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotExternalItemRef {
+    pub snapshot_id: String,
+    pub device_id: String,
+    pub feed: String,
+    pub generation: u64,
+    pub item_key: String,
+    pub seq: u64,
+    /// `"snapshot_event"` or `"snapshot_block"`.
+    pub kind: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    pub expires_at_mono: u64,
+}
 
 /// What a snapshot is bound to. Every field is covered by the digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +74,8 @@ pub struct SnapshotManifest {
     pub page_count: u64,
     pub total_items: u64,
     pub snapshot_sha256: Digest32,
+    /// Oversized entries externalized into `ObjectStore` under this snapshot's scoped grant.
+    pub external_refs: Vec<SnapshotExternalItemRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +89,7 @@ pub struct SnapshotPage {
     pub last_key: String,
     pub last: bool,
     pub page_sha256: Digest32,
-    /// An encoded envelope with a `Snapshot` that holds the entries of this page.
+    /// An encoded envelope with a `Snapshot` that holds the inline entries of this page.
     pub body: Vec<u8>,
 }
 
@@ -94,6 +121,8 @@ pub enum StageDiscard {
 pub enum StageOutcome {
     /// Ask for the page after this cursor.
     Need { snapshot_id: String, page_no: u64, after_key: String },
+    /// All pages received; fetch and stage these verified externalized objects before swap.
+    NeedExternal { snapshot_id: String, missing: Vec<SnapshotExternalItemRef> },
     /// The projection was exchanged; go on with the events after this position.
     Applied { watermark: u64 },
     /// All pages are gone. Projection, readiness and position are as before.
@@ -125,6 +154,24 @@ impl SnapshotManifest {
         let mut parts: Vec<&[u8]> = names.iter().map(|s| s.as_bytes()).collect();
         parts.push(&numbers);
         parts.extend(pages.iter().map(|p| &p[..]));
+        let ext_encoded: Vec<Vec<u8>> = self
+            .external_refs
+            .iter()
+            .map(|r| {
+                framed_digest(
+                    "wovra/snapshot-ext/v1",
+                    &[
+                        r.kind.as_bytes(),
+                        r.item_key.as_bytes(),
+                        &r.seq.to_be_bytes(),
+                        r.sha256.as_bytes(),
+                        &r.byte_len.to_be_bytes(),
+                    ],
+                )
+                .to_vec()
+            })
+            .collect();
+        parts.extend(ext_encoded.iter().map(Vec::as_slice));
         framed_digest("wovra/snapshot/v1", &parts)
     }
 }
@@ -141,6 +188,16 @@ fn keys(s: &v1::Snapshot) -> Option<Vec<String>> {
 
 fn digest32(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Digest32> {
     r.get::<_, [u8; 32]>(i)
+}
+
+fn encode_chunk_within(
+    workspace: &str,
+    msg_id: &str,
+    chunk: &v1::Snapshot,
+    frame_cap: usize,
+) -> Option<Vec<u8>> {
+    let body = encode(&envelope(workspace, msg_id, Body::Snapshot(chunk.clone()))).ok()?;
+    (body.len() <= frame_cap).then_some(body)
 }
 
 // ------------------------------------------------------------------------ Home
@@ -166,7 +223,33 @@ fn manifest_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotManifest> {
         page_count: num(10)?,
         total_items: num(11)?,
         snapshot_sha256: digest32(r, 12)?,
+        external_refs: vec![],
     })
+}
+
+fn load_external_refs(conn: &Connection, m: &SnapshotManifest) -> Result<Vec<SnapshotExternalItemRef>> {
+    let mut st = conn.prepare_cached(
+        "SELECT r.kind, r.item_key, r.seq, r.sha256, coalesce(o.size, 0)
+         FROM feed_object_ref r
+         LEFT JOIN object o ON o.digest = r.sha256
+         WHERE r.grant_id = ?1
+         ORDER BY r.kind, r.item_key, r.seq",
+    )?;
+    let rows = st.query_map([&m.snapshot_id], |r| {
+        Ok(SnapshotExternalItemRef {
+            snapshot_id: m.snapshot_id.clone(),
+            device_id: m.device_id.clone(),
+            feed: m.feed.clone(),
+            generation: m.generation,
+            kind: r.get(0)?,
+            item_key: r.get(1)?,
+            seq: r.get::<_, i64>(2)? as u64,
+            sha256: r.get(3)?,
+            byte_len: r.get::<_, i64>(4)? as u64,
+            expires_at_mono: m.expires_at_mono,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// Up to where the events of a feed may be dropped while snapshots of it are being fetched.
@@ -186,8 +269,9 @@ pub(crate) fn drop_for_feed(tx: &Transaction<'_>, feed: &str) -> Result<()> {
 }
 
 impl HomeDb {
-    /// Takes a snapshot of a feed for one device and keeps it until it expires. An earlier
-    /// snapshot of the same feed for that device ends.
+    /// Takes a snapshot of a feed for one device using the default `min(DEFAULT_MAX_FRAME, 512 KiB)`
+    /// page cap. If an unexpired matching snapshot already exists for `(device, feed, generation,
+    /// subscription)`, reuses it without breaking earlier cursors or `H+1` retention.
     pub fn open_feed_snapshot(
         &mut self,
         who: &Identity,
@@ -195,6 +279,31 @@ impl HomeDb {
         subscription: u64,
         tail_blocks: usize,
         ttl_ms: u64,
+        now: Now,
+    ) -> Result<std::result::Result<SnapshotManifest, SnapshotRefusal>> {
+        self.open_feed_snapshot_with_max_frame(
+            who,
+            feed,
+            subscription,
+            tail_blocks,
+            ttl_ms,
+            DEFAULT_MAX_FRAME,
+            now,
+        )
+    }
+
+    /// Takes a snapshot of a feed for one device enforcing `encoded_page_bytes <=
+    /// min(negotiated_max_frame, 512 KiB)` and externalizing any single oversized entry into a
+    /// scoped `ObjectStore` reference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_feed_snapshot_with_max_frame(
+        &mut self,
+        who: &Identity,
+        feed: &Feed,
+        subscription: u64,
+        tail_blocks: usize,
+        ttl_ms: u64,
+        negotiated_max_frame: usize,
         now: Now,
     ) -> Result<std::result::Result<SnapshotManifest, SnapshotRefusal>> {
         let Some(ws) = self.state.workspace.as_ref().filter(|w| w.id == who.workspace) else {
@@ -206,27 +315,62 @@ impl HomeDb {
         if ws.mode == HomeMode::RestoredReadOnly {
             return Ok(Err(SnapshotRefusal::HomeReadOnly));
         }
+        let frame_cap = negotiated_max_frame.min(SNAPSHOT_MAX_PAGE_BYTES);
+        if frame_cap < 1024 {
+            return Ok(Err(SnapshotRefusal::TooLarge));
+        }
+
         let name = feed.to_string();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        if crate::serve::feed_memory_scope_isolated(&tx, feed)? {
+            return Ok(Err(SnapshotRefusal::NotAuthorised));
+        }
+        let f = crate::serve::feed_state(&tx, &name)?;
+
+        // Drop only expired snapshots first.
+        tx.execute("DELETE FROM feed_snapshot WHERE expires_at_mono <= ?1", [now.mono_ms as i64])?;
+
+        // Reuse an unexpired matching snapshot for (device_id, feed, generation, subscription,
+        // policy_generation) without invalidating its earlier cursor or H+1 retention!
+        let existing_snap = tx
+            .prepare_cached(&format!("{MANIFEST} WHERE device_id = ?1 AND feed = ?2"))?
+            .query_row([&who.device, &name], manifest_row)
+            .optional()?;
+        if let Some(mut existing) = existing_snap {
+            let matches = existing.home_id == ws.home_id
+                && existing.home_epoch == ws.epoch
+                && existing.generation == f.generation
+                && existing.subscription == subscription
+                && existing.policy_generation == ws.policy_generation
+                && f.trimmed <= existing.watermark_h
+                && now.mono_ms < existing.expires_at_mono;
+            if matches {
+                existing.expires_in_ms = existing.expires_at_mono.saturating_sub(now.mono_ms);
+                existing.external_refs = load_external_refs(&tx, &existing)?;
+                tx.commit()?;
+                return Ok(Ok(existing));
+            }
+        }
+
         let mut m = SnapshotManifest {
             snapshot_id: random_id("fs-")?,
             home_id: ws.home_id.clone(),
             home_epoch: ws.epoch,
             device_id: who.device.clone(),
             feed: name.clone(),
-            generation: 0,
+            generation: f.generation,
             subscription,
-            watermark_h: 0,
+            watermark_h: f.seq,
             policy_generation: ws.policy_generation,
             expires_at_mono: now.mono_ms.saturating_add(ttl_ms).min(i64::MAX as u64),
             expires_in_ms: ttl_ms,
             page_count: 0,
             total_items: 0,
             snapshot_sha256: [0; 32],
+            external_refs: vec![],
         };
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_run_gen(&tx, self.run_gen)?;
-        let f = crate::serve::feed_state(&tx, &name)?;
-        (m.generation, m.watermark_h) = (f.generation, f.seq);
+
         let blocks = crate::serve::tail(&tx, feed, tail_blocks.max(1), SNAPSHOT_BYTES)?;
         let mut items: Vec<(String, v1::Event)> = crate::serve::items(&tx, &name, f.generation, 0)?
             .into_iter()
@@ -245,37 +389,107 @@ impl HomeDb {
             covers_to: to,
             ..Default::default()
         };
+
         let mut chunks: Vec<v1::Snapshot> = vec![empty()];
-        let mut fill = (0, 0);
-        let mut room = |chunks: &mut Vec<v1::Snapshot>, size: usize| {
-            if fill.0 >= PAGE_ENTRIES || (fill.0 > 0 && fill.1 + size > PAGE_BYTES) {
-                chunks.push(empty());
-                fill = (0, 0);
-            }
-            fill = (fill.0 + 1, fill.1 + size);
-        };
+        let mut external_refs: Vec<SnapshotExternalItemRef> = vec![];
+        // Measure encoded page size strictly against `frame_cap` using a generous placeholder id.
+        let probe_id = format!("{}/999999", m.snapshot_id);
+
         for b in blocks {
-            room(&mut chunks, b.text.len() + b.block_id.len() + 64);
-            chunks.last_mut().expect("never empty").blocks.push(b);
+            let cur = chunks.last_mut().expect("never empty");
+            let cur_count = cur.blocks.len() + cur.items.len();
+            let mut single = empty();
+            single.blocks.push(b.clone());
+            let single_raw = raw_bytes(&envelope(&who.workspace, &probe_id, Body::Snapshot(single.clone())));
+            if single_raw.len() > frame_cap {
+                // Single block exceeds frame_cap -> externalize into ObjectStore!
+                let sha = self.objects.put(&single_raw)?;
+                register_object(&tx, &sha, single_raw.len() as u64, ObjectKind::SnapshotBlock)?;
+                external_refs.push(SnapshotExternalItemRef {
+                    snapshot_id: m.snapshot_id.clone(),
+                    device_id: m.device_id.clone(),
+                    feed: m.feed.clone(),
+                    generation: m.generation,
+                    item_key: block_key(&b),
+                    seq: b.ord,
+                    kind: "snapshot_block".into(),
+                    sha256: sha,
+                    byte_len: single_raw.len() as u64,
+                    expires_at_mono: m.expires_at_mono,
+                });
+                continue;
+            }
+            if cur_count >= PAGE_ENTRIES {
+                chunks.push(single);
+            } else {
+                cur.blocks.push(b);
+                if raw_bytes(&envelope(&who.workspace, &probe_id, Body::Snapshot(cur.clone()))).len()
+                    > frame_cap
+                {
+                    let popped = cur.blocks.pop().expect("just pushed");
+                    let mut next_chunk = empty();
+                    next_chunk.blocks.push(popped);
+                    chunks.push(next_chunk);
+                }
+            }
         }
+
         for (key, e) in items {
-            room(&mut chunks, wovra_protocol::encode_event(&e).len() + key.len());
-            chunks.last_mut().expect("never empty").items.push(e);
+            let cur = chunks.last_mut().expect("never empty");
+            let cur_count = cur.blocks.len() + cur.items.len();
+            let mut single = empty();
+            single.items.push(e.clone());
+            let single_env_len =
+                raw_bytes(&envelope(&who.workspace, &probe_id, Body::Snapshot(single.clone()))).len();
+            if single_env_len > frame_cap {
+                // Single event exceeds frame_cap -> externalize into ObjectStore!
+                let raw = encode_event(&e);
+                let sha = self.objects.put(&raw)?;
+                register_object(&tx, &sha, raw.len() as u64, ObjectKind::SnapshotEvent)?;
+                external_refs.push(SnapshotExternalItemRef {
+                    snapshot_id: m.snapshot_id.clone(),
+                    device_id: m.device_id.clone(),
+                    feed: m.feed.clone(),
+                    generation: m.generation,
+                    item_key: key,
+                    seq: e.seq,
+                    kind: "snapshot_event".into(),
+                    sha256: sha,
+                    byte_len: raw.len() as u64,
+                    expires_at_mono: m.expires_at_mono,
+                });
+                continue;
+            }
+            if cur_count >= PAGE_ENTRIES {
+                chunks.push(single);
+            } else {
+                cur.items.push(e);
+                if raw_bytes(&envelope(&who.workspace, &probe_id, Body::Snapshot(cur.clone()))).len()
+                    > frame_cap
+                {
+                    let popped = cur.items.pop().expect("just pushed");
+                    let mut next_chunk = empty();
+                    next_chunk.items.push(popped);
+                    chunks.push(next_chunk);
+                }
+            }
         }
 
         let mut after = String::new();
         let mut pages: Vec<(String, String, Digest32, Vec<u8>)> = vec![];
         for (i, chunk) in chunks.into_iter().enumerate() {
-            let last = keys(&chunk).and_then(|k| k.last().cloned()).unwrap_or_default();
+            let last = keys(&chunk).and_then(|k| k.last().cloned()).unwrap_or_else(|| after.clone());
             let id = format!("{}/{}", m.snapshot_id, i + 1);
-            // A single entry can exceed a frame; the wire has no way to split one.
-            let Ok(body) = encode(&envelope(&who.workspace, id, Body::Snapshot(chunk))) else {
+            let Some(body) = encode_chunk_within(&who.workspace, &id, &chunk, frame_cap) else {
                 return Ok(Err(SnapshotRefusal::TooLarge));
             };
             let digest = page_digest((&m.snapshot_id, i as u64 + 1), &after, &last, &body);
             pages.push((std::mem::replace(&mut after, last.clone()), last, digest, body));
         }
+        external_refs
+            .sort_by(|a, b| a.kind.cmp(&b.kind).then(a.item_key.cmp(&b.item_key)).then(a.seq.cmp(&b.seq)));
         m.page_count = pages.len() as u64;
+        m.external_refs = external_refs;
         m.snapshot_sha256 = m.digest(&pages.iter().map(|p| p.2).collect::<Vec<_>>());
         let bytes: u64 = pages.iter().map(|p| p.3.len() as u64).sum();
         if bytes > RETAINED_BYTES {
@@ -283,8 +497,8 @@ impl HomeDb {
         }
 
         tx.execute(
-            "DELETE FROM feed_snapshot WHERE expires_at_mono <= ?1 OR (device_id = ?2 AND feed = ?3)",
-            params![now.mono_ms as i64, m.device_id, m.feed],
+            "DELETE FROM feed_snapshot WHERE device_id = ?1 AND feed = ?2",
+            params![m.device_id, m.feed],
         )?;
         loop {
             let held: i64 =
@@ -326,6 +540,30 @@ impl HomeDb {
                 params![m.snapshot_id, i as i64 + 1, after, last, &digest[..], body],
             )?;
         }
+        if !m.external_refs.is_empty() {
+            tx.execute(
+                "INSERT INTO feed_object_grant (grant_id, source_kind, snapshot_id, device_id, feed, generation,
+                   from_seq, to_seq, projection_digest, policy_generation, home_epoch, expires_at_mono)
+                 VALUES (?1, 'snapshot', ?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8)",
+                params![
+                    m.snapshot_id,
+                    m.device_id,
+                    m.feed,
+                    m.generation as i64,
+                    &m.snapshot_sha256[..],
+                    m.policy_generation as i64,
+                    m.home_epoch as i64,
+                    m.expires_at_mono as i64,
+                ],
+            )?;
+            for ext in &m.external_refs {
+                tx.execute(
+                    "INSERT INTO feed_object_ref (grant_id, sha256, kind, item_key, seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![m.snapshot_id, ext.sha256, ext.kind, ext.item_key, ext.seq as i64],
+                )?;
+            }
+        }
         crate::jobs::commit(tx, self.fault)?;
         Ok(Ok(m))
     }
@@ -343,13 +581,15 @@ impl HomeDb {
             .prepare_cached(&format!("{MANIFEST} WHERE snapshot_id = ?1"))?
             .query_row([snapshot_id], manifest_row)
             .optional()?;
-        let Some(m) = found else { return Ok(Err(SnapshotRefusal::CursorExpired)) };
+        let Some(mut m) = found else { return Ok(Err(SnapshotRefusal::CursorExpired)) };
         let device = self.state.active_device(who).filter(|d| d.id == m.device_id);
         let feed = m
             .feed
             .parse::<Feed>()
             .map_err(|()| StoreError::Corrupt(format!("invalid feed name in snapshot: {}", m.feed)))?;
-        if !device.is_some_and(|d| can_read(d, &feed)) {
+        if !device.is_some_and(|d| can_read(d, &feed))
+            || crate::serve::feed_memory_scope_isolated(&self.conn, &feed)?
+        {
             return Ok(Err(SnapshotRefusal::NotAuthorised));
         }
         let ws = self.state.ws();
@@ -359,7 +599,11 @@ impl HomeDb {
                 == (&m.home_id, m.home_epoch, m.policy_generation)
             && f.generation == m.generation
             && f.trimmed <= m.watermark_h;
-        Ok(if valid { Ok(m) } else { Err(SnapshotRefusal::CursorExpired) })
+        if !valid {
+            return Ok(Err(SnapshotRefusal::CursorExpired));
+        }
+        m.external_refs = load_external_refs(&self.conn, &m)?;
+        Ok(Ok(m))
     }
 
     /// The page after a cursor. Asking again gives the same bytes.
@@ -400,6 +644,50 @@ impl HomeDb {
         Ok(page.ok_or(SnapshotRefusal::CursorExpired))
     }
 
+    /// Fetches a verified externalized entry bound to an active `snapshot_id` via its scoped
+    /// `feed_object_grant` / `feed_object_ref` (never uses review authorization).
+    pub fn fetch_snapshot_external_object(
+        &self,
+        who: &Identity,
+        snapshot_id: &str,
+        object_sha256: &str,
+        now: Now,
+    ) -> Result<std::result::Result<Vec<u8>, SnapshotRefusal>> {
+        let m = match self.check_snapshot(who, snapshot_id, now)? {
+            Ok(m) => m,
+            Err(r) => return Ok(Err(r)),
+        };
+        let granted: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1 FROM feed_object_grant g
+                   JOIN feed_object_ref r USING (grant_id)
+                   WHERE g.grant_id = ?1 AND g.device_id = ?2 AND g.feed = ?3
+                     AND g.generation = ?4 AND g.policy_generation = ?5
+                     AND g.home_epoch = ?6 AND g.expires_at_mono > ?7
+                     AND r.sha256 = ?8
+                 )",
+            )?
+            .query_row(
+                params![
+                    m.snapshot_id,
+                    who.device,
+                    m.feed,
+                    m.generation as i64,
+                    m.policy_generation as i64,
+                    m.home_epoch as i64,
+                    now.mono_ms as i64,
+                    object_sha256,
+                ],
+                |r| r.get(0),
+            )?;
+        if !granted {
+            return Ok(Err(SnapshotRefusal::NotAuthorised));
+        }
+        Ok(Ok(self.objects.get(object_sha256)?))
+    }
+
     /// Ends a snapshot, normally because the device has all of it.
     pub fn close_feed_snapshot(&mut self, snapshot_id: &str) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -419,6 +707,9 @@ CREATE TABLE IF NOT EXISTS snapshot_stage (feed TEXT PRIMARY KEY, snapshot_id TE
   deadline_mono INTEGER NOT NULL, boot TEXT NOT NULL, feature_digest BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS snapshot_stage_page (feed TEXT NOT NULL, page_no INTEGER NOT NULL, after_key TEXT NOT NULL,
   last_key TEXT NOT NULL, page_sha256 BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY (feed, page_no)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS snapshot_stage_external (feed TEXT NOT NULL, sha256 TEXT NOT NULL, kind TEXT NOT NULL,
+  item_key TEXT NOT NULL, seq INTEGER NOT NULL, byte_len INTEGER NOT NULL, verified_body BLOB,
+  PRIMARY KEY (feed, sha256)) WITHOUT ROWID;
 ";
 
 /// Deadlines are on the clock of one process, so pages from another one are worth nothing.
@@ -432,6 +723,7 @@ fn boot() -> Result<&'static str> {
 
 pub(crate) fn drop_stage(tx: &Connection, feed: &str) -> Result<()> {
     tx.prepare_cached("DELETE FROM snapshot_stage_page WHERE feed = ?1")?.execute([feed])?;
+    tx.prepare_cached("DELETE FROM snapshot_stage_external WHERE feed = ?1")?.execute([feed])?;
     tx.prepare_cached("DELETE FROM snapshot_stage WHERE feed = ?1")?.execute([feed])?;
     Ok(())
 }
@@ -445,8 +737,57 @@ struct Stage {
     features: Vec<u8>,
 }
 
+fn load_stage_external_refs(tx: &Connection, m: &SnapshotManifest) -> Result<Vec<SnapshotExternalItemRef>> {
+    let mut st = tx.prepare_cached(
+        "SELECT kind, item_key, seq, sha256, byte_len
+         FROM snapshot_stage_external WHERE feed = ?1
+         ORDER BY kind, item_key, seq",
+    )?;
+    let rows = st.query_map([&m.feed], |r| {
+        Ok(SnapshotExternalItemRef {
+            snapshot_id: m.snapshot_id.clone(),
+            device_id: m.device_id.clone(),
+            feed: m.feed.clone(),
+            generation: m.generation,
+            kind: r.get(0)?,
+            item_key: r.get(1)?,
+            seq: r.get::<_, i64>(2)? as u64,
+            sha256: r.get(3)?,
+            byte_len: r.get::<_, i64>(4)? as u64,
+            expires_at_mono: m.expires_at_mono,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+fn missing_stage_external_refs(
+    tx: &Connection,
+    m: &SnapshotManifest,
+) -> Result<Vec<SnapshotExternalItemRef>> {
+    let mut st = tx.prepare_cached(
+        "SELECT kind, item_key, seq, sha256, byte_len
+         FROM snapshot_stage_external WHERE feed = ?1 AND verified_body IS NULL
+         ORDER BY kind, item_key, seq",
+    )?;
+    let rows = st.query_map([&m.feed], |r| {
+        Ok(SnapshotExternalItemRef {
+            snapshot_id: m.snapshot_id.clone(),
+            device_id: m.device_id.clone(),
+            feed: m.feed.clone(),
+            generation: m.generation,
+            kind: r.get(0)?,
+            item_key: r.get(1)?,
+            seq: r.get::<_, i64>(2)? as u64,
+            sha256: r.get(3)?,
+            byte_len: r.get::<_, i64>(4)? as u64,
+            expires_at_mono: m.expires_at_mono,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 fn load_stage(tx: &Connection, column: &str, value: &str) -> Result<Option<Stage>> {
-    Ok(tx
+    let row = tx
         .prepare_cached(&format!(
             "SELECT snapshot_id, home_id, home_epoch, device_id, feed, generation, subscription, watermark, policy_generation,
                expires_at_mono, page_count, total_items, snapshot_sha256, next_page, next_cursor, deadline_mono, boot, feature_digest
@@ -462,7 +803,10 @@ fn load_stage(tx: &Connection, column: &str, value: &str) -> Result<Option<Stage
                 features: r.get(17)?,
             })
         })
-        .optional()?)
+        .optional()?;
+    let Some(mut stage) = row else { return Ok(None) };
+    stage.manifest.external_refs = load_stage_external_refs(tx, &stage.manifest)?;
+    Ok(Some(stage))
 }
 
 fn feature_digest(tx: &impl ReplicaTx<Error = StoreError>) -> Result<Vec<u8>> {
@@ -471,8 +815,8 @@ fn feature_digest(tx: &impl ReplicaTx<Error = StoreError>) -> Result<Vec<u8>> {
     Ok(framed_digest("wovra/feature-set/v1", &parts).to_vec())
 }
 
-/// Whether the feed may still be replaced by this snapshot. Asked for every page, and once more
-/// in the transaction that does it.
+/// Whether the feed may still be replaced by this snapshot. Asked for every page, external
+/// object, and once more in the transaction that swaps the projection.
 fn still_wanted(tx: &crate::SqlTx<'_>, m: &SnapshotManifest) -> Result<Option<StageDiscard>> {
     let Some(p) = tx.pos(&m.feed)? else { return Ok(Some(StageDiscard::Superseded)) };
     if p.locked || tx.device_state()?.device_revoked {
@@ -489,6 +833,30 @@ fn still_wanted(tx: &crate::SqlTx<'_>, m: &SnapshotManifest) -> Result<Option<St
         return Ok(Some(StageDiscard::Superseded));
     }
     Ok(None)
+}
+
+fn try_finalize_stage(tx: &mut crate::SqlTx<'_>, stage: &Stage) -> Result<StageOutcome> {
+    let m = &stage.manifest;
+    let missing = missing_stage_external_refs(tx.raw(), m)?;
+    if !missing.is_empty() {
+        return Ok(StageOutcome::NeedExternal { snapshot_id: m.snapshot_id.clone(), missing });
+    }
+    let Some(snapshot) = assemble(tx.raw(), m)? else {
+        drop_stage(tx.raw(), &m.feed)?;
+        return Ok(StageOutcome::Discarded(StageDiscard::Invalid));
+    };
+    let applied = apply_snapshot(tx, &snapshot)?;
+    drop_stage(tx.raw(), &m.feed)?;
+    Ok(match applied {
+        Applied::Advanced(_) => {
+            tx.raw().execute(
+                "UPDATE feed SET feature_digest = ?2 WHERE name = ?1",
+                params![m.feed, stage.features],
+            )?;
+            StageOutcome::Applied { watermark: m.watermark_h }
+        }
+        _ => StageOutcome::Discarded(StageDiscard::Superseded),
+    })
 }
 
 impl ReplicaDb {
@@ -513,6 +881,13 @@ impl ReplicaDb {
                     && old.features == features
                     && still_wanted(tx, &old.manifest)?.is_none();
                 if good {
+                    if old.next_page > old.manifest.page_count {
+                        let missing = missing_stage_external_refs(tx.raw(), &old.manifest)?;
+                        return Ok(StageOutcome::NeedExternal {
+                            snapshot_id: old.manifest.snapshot_id,
+                            missing,
+                        });
+                    }
                     return Ok(StageOutcome::Need {
                         snapshot_id: old.manifest.snapshot_id,
                         page_no: old.next_page,
@@ -545,6 +920,21 @@ impl ReplicaDb {
                     features
                 ],
             )?;
+            for ext in &m.external_refs {
+                if ext.snapshot_id != m.snapshot_id
+                    || ext.device_id != m.device_id
+                    || ext.feed != m.feed
+                    || ext.generation != m.generation
+                {
+                    drop_stage(tx.raw(), &m.feed)?;
+                    return Ok(StageOutcome::Discarded(StageDiscard::Invalid));
+                }
+                tx.raw().execute(
+                    "INSERT INTO snapshot_stage_external (feed, sha256, kind, item_key, seq, byte_len, verified_body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    params![m.feed, ext.sha256, ext.kind, ext.item_key, ext.seq as i64, ext.byte_len as i64],
+                )?;
+            }
             Ok(StageOutcome::Need {
                 snapshot_id: m.snapshot_id.clone(),
                 page_no: 1,
@@ -553,8 +943,8 @@ impl ReplicaDb {
         })
     }
 
-    /// Adds a page. With the last one the projection of this feed, and of no other, is
-    /// exchanged in the same transaction. Until then nothing of it can be seen.
+    /// Adds a page. With the last page (and once all externalized objects are verified), the
+    /// projection of this feed — and of no other — is exchanged in the same transaction.
     pub fn stage_snapshot_page(&mut self, page: &SnapshotPage, now_mono: u64) -> Result<StageOutcome> {
         let boot = boot()?;
         let stage = self.read(|t| load_stage(t.raw(), "snapshot_id", &page.snapshot_id))?;
@@ -580,6 +970,9 @@ impl ReplicaDb {
             if feature_digest(tx)? != stage.features {
                 return discard(tx, StageDiscard::FeaturesChanged);
             }
+            if page.body.len() > SNAPSHOT_MAX_PAGE_BYTES {
+                return discard(tx, StageDiscard::Invalid);
+            }
             let digest =
                 page_digest((&m.snapshot_id, page.page_no), &page.after_key, &page.last_key, &page.body);
             if digest != page.page_sha256 {
@@ -601,7 +994,12 @@ impl ReplicaDb {
                     )?
                     .exists(params![m.feed, page.page_no as i64, &digest[..]])?;
                 return if known {
-                    need(stage.next_page, &stage.next_cursor)
+                    if stage.next_page > m.page_count {
+                        let missing = missing_stage_external_refs(tx.raw(), m)?;
+                        Ok(StageOutcome::NeedExternal { snapshot_id: m.snapshot_id.clone(), missing })
+                    } else {
+                        need(stage.next_page, &stage.next_cursor)
+                    }
                 } else {
                     discard(tx, StageDiscard::Invalid)
                 };
@@ -616,27 +1014,108 @@ impl ReplicaDb {
                 "INSERT INTO snapshot_stage_page (feed, page_no, after_key, last_key, page_sha256, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![m.feed, page.page_no as i64, page.after_key, page.last_key, &digest[..], page.body],
             )?;
+            tx.raw().execute(
+                "UPDATE snapshot_stage SET next_page = next_page + 1, next_cursor = ?2 WHERE feed = ?1",
+                [&m.feed, &page.last_key],
+            )?;
             if !page.last {
-                tx.raw().execute(
-                    "UPDATE snapshot_stage SET next_page = next_page + 1, next_cursor = ?2 WHERE feed = ?1",
-                    [&m.feed, &page.last_key],
-                )?;
                 return need(page.page_no + 1, &page.last_key);
             }
+            try_finalize_stage(tx, &stage)
+        })
+    }
 
-            let Some(snapshot) = assemble(tx.raw(), m)? else { return discard(tx, StageDiscard::Invalid) };
-            let applied = apply_snapshot(tx, &snapshot)?;
-            drop_stage(tx.raw(), &m.feed)?;
-            Ok(match applied {
-                Applied::Advanced(_) => {
-                    tx.raw().execute(
-                        "UPDATE feed SET feature_digest = ?2 WHERE name = ?1",
-                        params![m.feed, stage.features],
-                    )?;
-                    StageOutcome::Applied { watermark: m.watermark_h }
+    /// Stages and verifies an externalized oversized entry for an in-progress snapshot.
+    /// Verifies exact SHA-256, byte length, and decoded `item_key` / `seq` before storing; swaps
+    /// the target feed's projection atomically once all pages and external objects are verified.
+    pub fn stage_snapshot_external_object(
+        &mut self,
+        snapshot_id: &str,
+        object_sha256: &str,
+        bytes: &[u8],
+        now_mono: u64,
+    ) -> Result<StageOutcome> {
+        let boot = boot()?;
+        let stage = self.read(|t| load_stage(t.raw(), "snapshot_id", snapshot_id))?;
+        let Some(feed) = stage.map(|s| s.manifest.feed) else { return Ok(StageOutcome::Unknown) };
+        self.staged(&feed, |tx| {
+            let Some(stage) = load_stage(tx.raw(), "snapshot_id", snapshot_id)? else {
+                return Ok(StageOutcome::Unknown);
+            };
+            let m = &stage.manifest;
+            let discard = |tx: &crate::SqlTx<'_>, why| {
+                drop_stage(tx.raw(), &m.feed)?;
+                Ok(StageOutcome::Discarded(why))
+            };
+            if stage.boot != boot {
+                return discard(tx, StageDiscard::Restarted);
+            }
+            if now_mono >= stage.deadline {
+                return discard(tx, StageDiscard::Expired);
+            }
+            if let Some(why) = still_wanted(tx, m)? {
+                return discard(tx, why);
+            }
+            if feature_digest(tx)? != stage.features {
+                return discard(tx, StageDiscard::FeaturesChanged);
+            }
+            let expected: Option<(String, String, i64, i64)> = tx
+                .raw()
+                .prepare_cached(
+                    "SELECT kind, item_key, seq, byte_len FROM snapshot_stage_external
+                     WHERE feed = ?1 AND sha256 = ?2",
+                )?
+                .query_row([&m.feed, object_sha256], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()?;
+            let Some((kind, exp_key, exp_seq, exp_len)) = expected else {
+                return discard(tx, StageDiscard::Invalid);
+            };
+            if bytes.len() as i64 != exp_len || hex(&sha256(bytes)) != object_sha256 {
+                return discard(tx, StageDiscard::Invalid);
+            }
+            // Verify decoded payload matches the referenced key and seq.
+            match kind.as_str() {
+                "snapshot_event" => {
+                    let Ok(ev) = decode_event(bytes) else {
+                        return discard(tx, StageDiscard::Invalid);
+                    };
+                    let got_key = item_key(&ev).map(|k| format!("i/{k}"));
+                    if got_key.as_deref() != Some(exp_key.as_str())
+                        || ev.seq as i64 != exp_seq
+                        || ev.feed != m.feed
+                        || ev.generation != m.generation
+                    {
+                        return discard(tx, StageDiscard::Invalid);
+                    }
                 }
-                _ => StageOutcome::Discarded(StageDiscard::Superseded),
-            })
+                "snapshot_block" => {
+                    let Ok(v1::Envelope { body: Some(Body::Snapshot(part)), .. }) =
+                        decode(bytes, bytes.len())
+                    else {
+                        return discard(tx, StageDiscard::Invalid);
+                    };
+                    if part.blocks.len() != 1
+                        || block_key(&part.blocks[0]) != exp_key
+                        || part.blocks[0].ord as i64 != exp_seq
+                        || part.feed != m.feed
+                    {
+                        return discard(tx, StageDiscard::Invalid);
+                    }
+                }
+                _ => return discard(tx, StageDiscard::Invalid),
+            }
+            tx.raw().execute(
+                "UPDATE snapshot_stage_external SET verified_body = ?3 WHERE feed = ?1 AND sha256 = ?2",
+                params![m.feed, object_sha256, bytes],
+            )?;
+            if stage.next_page <= m.page_count {
+                return Ok(StageOutcome::Need {
+                    snapshot_id: m.snapshot_id.clone(),
+                    page_no: stage.next_page,
+                    after_key: stage.next_cursor,
+                });
+            }
+            try_finalize_stage(tx, &stage)
         })
     }
 
@@ -662,7 +1141,8 @@ impl ReplicaDb {
     }
 }
 
-/// Puts the pages together. `None` if anything about them is not as announced.
+/// Puts the pages and verified externalized objects together. `None` if anything about them is
+/// not as announced.
 fn assemble(tx: &Connection, m: &SnapshotManifest) -> Result<Option<v1::Snapshot>> {
     let mut st = tx.prepare_cached(
         "SELECT page_no, after_key, last_key, page_sha256, body FROM snapshot_stage_page WHERE feed = ?1 ORDER BY page_no",
@@ -675,6 +1155,7 @@ fn assemble(tx: &Connection, m: &SnapshotManifest) -> Result<Option<v1::Snapshot
         digests.push(digest);
         if no as usize != digests.len()
             || after != cursor
+            || body.len() > SNAPSHOT_MAX_PAGE_BYTES
             || digest != page_digest((&m.snapshot_id, no as u64), &after, &last, &body)
         {
             return Ok(None);
@@ -688,7 +1169,7 @@ fn assemble(tx: &Connection, m: &SnapshotManifest) -> Result<Option<v1::Snapshot
         {
             return Ok(None);
         }
-        // Strictly ascending over all pages: nothing twice, nothing out of place.
+        // Strictly ascending over all inline pages: nothing twice, nothing out of place.
         let Some(keys) = keys(&part) else { return Ok(None) };
         for key in keys {
             if key <= cursor {
@@ -707,8 +1188,36 @@ fn assemble(tx: &Connection, m: &SnapshotManifest) -> Result<Option<v1::Snapshot
             }
         }
     }
+
+    // Merge verified externalized entries into `whole`.
+    if let Some(w) = &mut whole {
+        let mut ext_st = tx.prepare_cached(
+            "SELECT kind, verified_body FROM snapshot_stage_external WHERE feed = ?1 ORDER BY kind, item_key, seq",
+        )?;
+        let mut ext_rows = ext_st.query([&m.feed])?;
+        while let Some(r) = ext_rows.next()? {
+            let kind: String = r.get(0)?;
+            let Some(bytes): Option<Vec<u8>> = r.get(1)? else { return Ok(None) };
+            match kind.as_str() {
+                "snapshot_event" => {
+                    let Ok(ev) = decode_event(&bytes) else { return Ok(None) };
+                    w.items.push(ev);
+                }
+                "snapshot_block" => {
+                    let Ok(v1::Envelope { body: Some(Body::Snapshot(part)), .. }) =
+                        decode(&bytes, bytes.len())
+                    else {
+                        return Ok(None);
+                    };
+                    w.blocks.extend(part.blocks);
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
     let complete = whole.as_ref().is_some_and(|w| (w.blocks.len() + w.items.len()) as u64 == m.total_items)
         && digests.len() as u64 == m.page_count
         && m.digest(&digests) == m.snapshot_sha256;
-    Ok(whole.filter(|_| complete))
+    Ok(complete.then_some(whole).flatten())
 }

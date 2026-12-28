@@ -109,8 +109,20 @@ CREATE TABLE verification_job_receipt (assignment_id TEXT PRIMARY KEY CHECK (ass
 CREATE INDEX job_receipt_job ON verification_job_receipt (job_id);
 CREATE TRIGGER job_receipt_final BEFORE UPDATE ON verification_job_receipt
   BEGIN SELECT RAISE(ABORT, 'receipt cannot change'); END;
-CREATE VIEW passed_receipt AS SELECT r.* FROM verification_job_receipt r JOIN verification_job j
-  ON j.job_id = r.job_id AND j.job_gen = r.job_gen AND j.assignment_id = r.assignment_id WHERE j.state = 'settled' AND r.outcome = 'passed';
+CREATE TABLE verification_receipt_trust (assignment_id TEXT PRIMARY KEY REFERENCES verification_job_receipt(assignment_id),
+  effective_trust INTEGER NOT NULL CHECK (effective_trust IN (1, 2)), downgraded_at_ms INTEGER,
+  downgrade_reason TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
+CREATE TRIGGER verification_receipt_trust_monotonic BEFORE UPDATE OF effective_trust ON verification_receipt_trust
+  WHEN NEW.effective_trust > OLD.effective_trust
+  BEGIN SELECT RAISE(ABORT, 'effective_trust cannot increase'); END;
+CREATE VIEW passed_receipt AS SELECT r.assignment_id, r.job_id, r.job_gen, r.job_kind, r.outcome, r.exit_evidence,
+    r.graph_id, r.graph_version, r.task_publish_key, r.task_id, r.attempt_id, r.manifest_digest, r.integration_gen,
+    r.candidate_sha, r.verifier_device_id, r.home_epoch, r.verifier_host_id, r.upstream_hosts_json, r.result_digest,
+    r.result_object, min(r.trust, coalesce(t.effective_trust, r.trust)) AS trust, r.committed_at_ms
+  FROM verification_job_receipt r
+  JOIN verification_job j ON j.job_id = r.job_id AND j.job_gen = r.job_gen AND j.assignment_id = r.assignment_id
+  LEFT JOIN verification_receipt_trust t ON t.assignment_id = r.assignment_id
+  WHERE j.state = 'settled' AND r.outcome = 'passed';
 CREATE TABLE workdir_nonce (nonce TEXT PRIMARY KEY, holder_kind TEXT NOT NULL CHECK (holder_kind IN ('attempt', 'job')),
   holder_id TEXT NOT NULL, echoed_at_ms INTEGER, UNIQUE (holder_kind, holder_id)) WITHOUT ROWID;
 CREATE TABLE self_verify_grant (grant_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE, job_kind TEXT NOT NULL,
@@ -218,8 +230,12 @@ CREATE TRIGGER publish_authorization_identity BEFORE UPDATE OF effect_id, send_g
   BEGIN SELECT RAISE(ABORT, 'publish authorization cannot change'); END;
 CREATE TABLE memory (memory_id TEXT PRIMARY KEY, scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user', 'project', 'task')),
   scope_id TEXT NOT NULL, dedup_key TEXT NOT NULL, version INTEGER NOT NULL, tombstoned INTEGER NOT NULL DEFAULT 0,
+  isolated INTEGER NOT NULL DEFAULT 0 CHECK (isolated IN (0, 1)),
   expires_at_ms INTEGER, scrub_gen INTEGER, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE UNIQUE INDEX memory_live ON memory (scope_kind, scope_id, dedup_key) WHERE tombstoned = 0;
+CREATE TABLE isolated_memory_scope (scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user', 'project', 'task')),
+  scope_id TEXT NOT NULL, restore_instance_id TEXT NOT NULL, reason TEXT NOT NULL, isolated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (scope_kind, scope_id), CHECK ((scope_kind = 'user') = (scope_id = ''))) WITHOUT ROWID;
 CREATE TABLE memory_proposal (proposal_id TEXT PRIMARY KEY, scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user', 'project', 'task')),
   scope_id TEXT NOT NULL, state INTEGER NOT NULL, version INTEGER NOT NULL, content_digest BLOB NOT NULL, memory_id TEXT, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, title, content);

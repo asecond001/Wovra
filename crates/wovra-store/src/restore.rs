@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::collections::BTreeSet;
 use wovra_core::{
     Now,
-    home::{Change, Decision, Input, ProbeOutcome},
+    home::{Change, Input, ProbeOutcome},
 };
 use wovra_protocol::v1::{EffectState, HomeMode};
 
@@ -89,6 +89,11 @@ pub struct RestoreReconcile {
 pub enum RestoreRefusal {
     /// This Home is not waiting to be activated.
     NotRestored,
+    /// Caller or proof named a different `restore_instance_id` than the live restore.
+    InstanceMismatch {
+        expected: String,
+        actual: String,
+    },
     /// The proof is about another Home, or is no proof.
     InvalidProof(String),
     /// An earlier step is missing.
@@ -104,6 +109,9 @@ impl std::fmt::Display for RestoreRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotRestored => f.write_str("this Home is not awaiting activation"),
+            Self::InstanceMismatch { expected, actual } => {
+                write!(f, "restore_instance_id mismatch: expected '{expected}', live is '{actual}'")
+            }
             Self::InvalidProof(why) => write!(f, "invalid isolation proof: {why}"),
             Self::OutOfOrder(stage) => write!(f, "an earlier step is missing, stage is {}", stage.as_str()),
             Self::ObjectsMissing(m) => write!(f, "{} referenced objects are missing or damaged", m.len()),
@@ -202,7 +210,7 @@ fn items(conn: &Connection, filter: &str, args: impl rusqlite::Params) -> Result
 }
 
 /// Freezes budgets and lists everything whose outcome the backup does not show.
-fn scan(tx: &Transaction<'_>, instance: &str) -> Result<()> {
+fn scan(tx: &Transaction<'_>, instance: &str, now_wall_ms: u64) -> Result<()> {
     // An allowance without any request may still have been spent: the report can be lost.
     tx.execute("UPDATE budget_request SET state = 'unknown' WHERE state = 'held'", [])?;
     tx.execute("UPDATE budget_allowance SET state = 'cost_unknown' WHERE state = 'open'", [])?;
@@ -248,9 +256,43 @@ fn scan(tx: &Transaction<'_>, instance: &str) -> Result<()> {
     add("SELECT ?1, 'expired_approval', approval_id, 'policy:' || policy_generation, 0, NULL, '{}'
          FROM approval_v2 WHERE state IN (1, 2)")?;
     tx.execute("UPDATE approval_v2 SET state = 5 WHERE state IN (1, 2)", [])?;
-    add("SELECT ?1, 'isolated_memory', m.scope_kind || ':' || m.scope_id, 'scope', 0, NULL, '{}'
-         FROM (SELECT DISTINCT scope_kind, scope_id FROM memory) m
-         WHERE NOT EXISTS (SELECT 1 FROM memory_scope_state s WHERE s.scope_kind = m.scope_kind AND s.scope_id = m.scope_id)")?;
+    // Isolate any memory scope lacking a verified post-backup deletion watermark:
+    // persist in `isolated_memory_scope`, mark `memory.isolated = 1`, and remove from `memory_fts`
+    // so search, sync, and injection all exclude it until explicitly cleared.
+    let missing_scopes: Vec<(String, String)> = {
+        let mut st = tx.prepare(
+            "SELECT DISTINCT m.scope_kind, m.scope_id FROM memory m
+             WHERE NOT EXISTS (
+               SELECT 1 FROM memory_scope_state s
+               WHERE s.scope_kind = m.scope_kind AND s.scope_id = m.scope_id
+             )",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (scope_kind, scope_id) in missing_scopes {
+        tx.execute(
+            "INSERT OR REPLACE INTO isolated_memory_scope
+               (scope_kind, scope_id, restore_instance_id, reason, isolated_at_ms)
+             VALUES (?1, ?2, ?3, 'missing_deletion_watermark', ?4)",
+            params![scope_kind, scope_id, instance, now_wall_ms as i64],
+        )?;
+        tx.execute(
+            "UPDATE memory SET isolated = 1 WHERE scope_kind = ?1 AND scope_id = ?2",
+            [&scope_kind, &scope_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_fts WHERE memory_id IN
+               (SELECT memory_id FROM memory WHERE scope_kind = ?1 AND scope_id = ?2)",
+            [&scope_kind, &scope_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO restore_item
+               (restore_instance_id, item_kind, item_id, generation_key, blocking, max_units, detail_json)
+             VALUES (?1, 'isolated_memory', ?2, 'scope', 0, NULL, '{}')",
+            params![instance, format!("{scope_kind}:{scope_id}")],
+        )?;
+    }
     Ok(())
 }
 
@@ -288,10 +330,68 @@ fn settle_allowance(tx: &Transaction<'_>, allowance: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verifies transactionally that `expected_restore_instance_id` is non-empty and matches
+/// BOTH the live `home_restore_origin.restore_instance_id` and `restore_reconcile_stage.restore_instance_id`.
+fn verify_live_restore_instance(
+    tx: &Transaction<'_>,
+    expected_restore_instance_id: &str,
+) -> Result<RestoreResult<(String, RestoreStage, String, u64)>> {
+    let origin: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT old_home_id, old_home_epoch, restore_instance_id FROM home_restore_origin WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((old_home_id, old_home_epoch, recorded)) = origin else {
+        return Ok(Err(RestoreRefusal::NotRestored));
+    };
+    let live_instance = instance_id(&recorded, &old_home_id, old_home_epoch as u64);
+    if expected_restore_instance_id.trim().is_empty() || expected_restore_instance_id != live_instance {
+        return Ok(Err(RestoreRefusal::InstanceMismatch {
+            expected: expected_restore_instance_id.to_owned(),
+            actual: live_instance,
+        }));
+    }
+    ensure_stage(tx)?;
+    let Some((stage_instance, stage)) = stage_of(tx)? else {
+        return Ok(Err(RestoreRefusal::NotRestored));
+    };
+    if stage_instance != live_instance {
+        return Ok(Err(RestoreRefusal::InstanceMismatch {
+            expected: expected_restore_instance_id.to_owned(),
+            actual: stage_instance,
+        }));
+    }
+    Ok(Ok((live_instance, stage, old_home_id, old_home_epoch as u64)))
+}
+
+/// Extracts the bound restore instance ID from `proof_json`.
+/// Accepts `"restore_instance_id"` or `"successor_restore_instance_id"`.
+fn proof_bound_instance_id(proof_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(proof_json).ok()?;
+    let obj = v.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    obj.get("restore_instance_id")
+        .or_else(|| obj.get("successor_restore_instance_id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
 impl HomeDb {
     /// Where the current restore stands; `None` if this Home is not a restored one.
     pub fn restore_stage(&self) -> Result<Option<RestoreStage>> {
         Ok(stage_of(&self.conn)?.map(|(_, s)| s))
+    }
+
+    /// Returns the live `restore_instance_id` for a restored Home, if present.
+    pub fn restore_instance_id(&self) -> Result<Option<String>> {
+        Ok(self
+            .get_restore_origin()?
+            .map(|o| instance_id(&o.restore_instance_id, &o.old_home_id, o.old_home_epoch)))
     }
 
     /// Everything the scan of the current restore listed, resolved or not.
@@ -310,31 +410,40 @@ impl HomeDb {
         }
     }
 
-    /// First step. The caller has verified the proof itself; this checks whom it is about.
+    /// First step. Verifies transactionally that BOTH `expected_restore_instance_id` AND the
+    /// cryptographically bound `restore_instance_id` inside `proof.proof_json` match the live
+    /// `home_restore_origin.restore_instance_id`.
     pub fn record_isolation_proof_tx(
         &mut self,
+        expected_restore_instance_id: &str,
         proof: &IsolationProofRecord,
         mark_old_sealed: bool,
         now: Now,
     ) -> Result<RestoreResult<()>> {
-        let origin = self.get_restore_origin()?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_run_gen(&tx, self.run_gen)?;
-        let read_only = self.state.workspace.as_ref().is_some_and(|w| w.mode == HomeMode::RestoredReadOnly);
-        let Some(origin) = origin.filter(|_| read_only) else { return Ok(Err(RestoreRefusal::NotRestored)) };
-        if proof.old_home_id != origin.old_home_id || proof.old_home_epoch != origin.old_home_epoch {
+        if self.state.workspace.as_ref().is_none_or(|w| w.mode != HomeMode::RestoredReadOnly) {
+            return Ok(Err(RestoreRefusal::NotRestored));
+        }
+        let (instance, stage, old_home_id, old_home_epoch) =
+            match verify_live_restore_instance(&tx, expected_restore_instance_id)? {
+                Ok(v) => v,
+                Err(r) => return Ok(Err(r)),
+            };
+        if proof.old_home_id != old_home_id || proof.old_home_epoch != old_home_epoch {
             return Ok(Err(RestoreRefusal::InvalidProof("it is about another Home".into())));
         }
-        if !matches!(proof.proof_kind.as_str(), "sealed_receipt" | "external_attestation")
-            || serde_json::from_str::<serde_json::Value>(&proof.proof_json)
-                .ok()
-                .and_then(|v| v.as_object().map(|o| o.is_empty()))
-                != Some(false)
-        {
-            return Ok(Err(RestoreRefusal::InvalidProof("unknown kind or no content".into())));
+        if !matches!(proof.proof_kind.as_str(), "sealed_receipt" | "external_attestation") {
+            return Ok(Err(RestoreRefusal::InvalidProof("unknown proof kind".into())));
         }
-        ensure_stage(&tx)?;
-        let Some((instance, stage)) = stage_of(&tx)? else { return Ok(Err(RestoreRefusal::NotRestored)) };
+        let Some(bound_instance) = proof_bound_instance_id(&proof.proof_json) else {
+            return Ok(Err(RestoreRefusal::InvalidProof(
+                "proof_json must bind restore_instance_id or successor_restore_instance_id".into(),
+            )));
+        };
+        if bound_instance != instance {
+            return Ok(Err(RestoreRefusal::InstanceMismatch { expected: bound_instance, actual: instance }));
+        }
         if stage != RestoreStage::RestoredReadOnly {
             return Ok(Ok(()));
         }
@@ -371,10 +480,59 @@ impl HomeDb {
         Ok(Ok(()))
     }
 
+    /// Records a single operator resolution bound strictly to `expected_restore_instance_id`.
+    /// Must run after the restore scan in `RestoredIsolated`.
+    pub fn record_restore_resolution_tx(
+        &mut self,
+        expected_restore_instance_id: &str,
+        operator: &str,
+        resolution: &RestoreResolution,
+        now: Now,
+    ) -> Result<RestoreResult<()>> {
+        if operator.trim().is_empty() {
+            return Ok(Err(RestoreRefusal::InvalidResolution("needs a named operator".into())));
+        }
+        let mut state = self.state.clone();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        if state.workspace.as_ref().is_none_or(|w| w.mode != HomeMode::RestoredReadOnly) {
+            return Ok(Err(RestoreRefusal::NotRestored));
+        }
+        let (instance, stage, _, _) = match verify_live_restore_instance(&tx, expected_restore_instance_id)? {
+            Ok(v) => v,
+            Err(r) => return Ok(Err(r)),
+        };
+        if stage != RestoreStage::RestoredIsolated {
+            return Ok(Err(RestoreRefusal::OutOfOrder(stage)));
+        }
+        let scanned: bool =
+            tx.query_row("SELECT items_scanned FROM restore_reconcile_stage WHERE id = 1", [], |r| r.get(0))?;
+        if !scanned {
+            return Ok(Err(RestoreRefusal::OutOfOrder(stage)));
+        }
+        match resolve(&tx, &state, &instance, resolution, operator, now)? {
+            Ok(more) => {
+                for c in &more {
+                    state.apply(c);
+                }
+            }
+            Err(why) => {
+                return Ok(Err(RestoreRefusal::InvalidResolution(format!(
+                    "{} {} {}: {why}",
+                    resolution.item_kind, resolution.item_id, resolution.generation_key
+                ))));
+            }
+        }
+        crate::jobs::commit(tx, self.fault)?;
+        self.state = state;
+        Ok(Ok(()))
+    }
+
     /// Second step. May be called again with more resolutions until nothing is left open; the
-    /// scan and the freezing happen once.
+    /// scan and the freezing happen once. Strictly bound to `expected_restore_instance_id`.
     pub fn reconcile_restored_state_tx(
         &mut self,
+        expected_restore_instance_id: &str,
         req: &RestoreReconcile,
         now: Now,
     ) -> Result<RestoreResult<RestoreReconciled>> {
@@ -387,7 +545,10 @@ impl HomeDb {
         if state.workspace.as_ref().is_none_or(|w| w.mode != HomeMode::RestoredReadOnly) {
             return Ok(Err(RestoreRefusal::NotRestored));
         }
-        let Some((instance, stage)) = stage_of(&tx)? else { return Ok(Err(RestoreRefusal::NotRestored)) };
+        let (instance, stage, _, _) = match verify_live_restore_instance(&tx, expected_restore_instance_id)? {
+            Ok(v) => v,
+            Err(r) => return Ok(Err(r)),
+        };
         match stage {
             RestoreStage::RestoredIsolated => {}
             RestoreStage::Reconciled if req.resolutions.is_empty() => {
@@ -430,7 +591,7 @@ impl HomeDb {
         let scanned: bool =
             tx.query_row("SELECT items_scanned FROM restore_reconcile_stage WHERE id = 1", [], |r| r.get(0))?;
         if !scanned {
-            scan(&tx, &instance)?;
+            scan(&tx, &instance, now.wall_ms)?;
         }
         tx.execute(
             "UPDATE restore_reconcile_stage SET revocations_applied = 1, invites_cleared = 1, erasure_checked = 1,
@@ -470,22 +631,23 @@ impl HomeDb {
         Ok(Ok(RestoreReconciled { unresolved: left, committed }))
     }
 
-    /// Third step. Trusts nothing that the first two found out but looks at all of it again.
-    pub fn activate_restored_home_tx(&mut self, operator: &str, now: Now) -> Result<RestoreResult<()>> {
-        self.activate(operator, None, now)
-    }
-
-    fn activate(
+    /// Third step. Trusts nothing that the first two found out but re-verifies `expected_restore_instance_id`,
+    /// proof, reconcile commit, all blocking items, deliveries, budgets, effects, and full object closure.
+    pub fn activate_restored_home_tx(
         &mut self,
+        expected_restore_instance_id: &str,
         operator: &str,
-        decision: Option<&Decision>,
         now: Now,
     ) -> Result<RestoreResult<()>> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_run_gen(&tx, self.run_gen)?;
-        let ws = self.state.workspace.clone().filter(|w| w.mode == HomeMode::RestoredReadOnly);
-        let (Some(mut ws), Some((instance, stage))) = (ws, stage_of(&tx)?) else {
+        let Some(mut ws) = self.state.workspace.clone().filter(|w| w.mode == HomeMode::RestoredReadOnly)
+        else {
             return Ok(Err(RestoreRefusal::NotRestored));
+        };
+        let (instance, stage, _, _) = match verify_live_restore_instance(&tx, expected_restore_instance_id)? {
+            Ok(v) => v,
+            Err(r) => return Ok(Err(r)),
         };
         let left = unresolved(&tx, &instance)?;
         if !left.is_empty() {
@@ -493,12 +655,14 @@ impl HomeDb {
         }
         let ready: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM restore_reconcile_stage s JOIN restore_isolation_proof p USING (restore_instance_id)
-                 WHERE s.id = 1 AND s.stage = 'reconciled' AND s.committed = 1 AND s.reconciled_instance_id = s.restore_instance_id)
+                 WHERE s.id = 1 AND s.restore_instance_id = ?1 AND s.stage = 'reconciled' AND s.committed = 1 AND s.reconciled_instance_id = ?1)
                AND NOT EXISTS (SELECT 1 FROM budget_allowance WHERE state <> 'settled')
                AND NOT EXISTS (SELECT 1 FROM budget_request WHERE state <> 'settled')
                AND NOT EXISTS (SELECT 1 FROM effect_v2 WHERE state IN (3, 4))
+               AND NOT EXISTS (SELECT 1 FROM input_delivery_attempt WHERE state IN (2, 3, 6))
+               AND NOT EXISTS (SELECT 1 FROM logical_input WHERE state = 6)
                AND NOT EXISTS (SELECT 1 FROM verification_job WHERE state IN ('assigned', 'claimed'))",
-            [],
+            [&instance],
             |r| r.get(0),
         )?;
         if !ready {
@@ -511,49 +675,12 @@ impl HomeDb {
         }
         tx.execute("UPDATE restore_reconcile_stage SET stage = 'active' WHERE id = 1", [])?;
         ws.mode = HomeMode::Active;
-        let own = [Change::Workspace(ws)];
-        let changes = decision.map_or(&own[..], |d| &d.changes[..]);
-        for c in changes {
-            persist(&tx, c, now)?;
-        }
+        let change = Change::Workspace(ws);
+        persist(&tx, &change, now)?;
         audit(&tx, now, operator, "restore_activate", &instance, true, "")?;
         crate::jobs::commit(tx, self.fault)?;
-        changes.iter().for_each(|c| self.state.apply(c));
+        self.state.apply(&change);
         Ok(Ok(()))
-    }
-
-    /// The three steps for a confirmation that arrives as one command. It carries no logs and no
-    /// resolutions, so it succeeds only if there is nothing to resolve. What it completed stays.
-    pub(crate) fn confirm_isolation_steps(
-        &mut self,
-        input: &Input,
-        operator: &str,
-        proof: &IsolationProofRecord,
-        mark_old_sealed: bool,
-        now: Now,
-    ) -> Result<RestoreResult<Decision>> {
-        if let Err(r) = self.record_isolation_proof_tx(proof, mark_old_sealed, now)? {
-            return Ok(Err(r));
-        }
-        let erasure: i64 = self.conn.query_row(
-            "SELECT coalesce(max(deletion_watermark), 0) FROM memory_scope_state",
-            [],
-            |r| r.get(0),
-        )?;
-        let req = RestoreReconcile {
-            operator: operator.to_owned(),
-            // No log was supplied, so the backup itself is as far as anyone looked.
-            revocation_watermark: self.state.ws().policy_generation,
-            erasure_watermark: erasure as u64,
-            ..Default::default()
-        };
-        match self.reconcile_restored_state_tx(&req, now)? {
-            Err(r) => return Ok(Err(r)),
-            Ok(done) if !done.committed => return Ok(Err(RestoreRefusal::Unresolved(done.unresolved))),
-            Ok(_) => {}
-        }
-        let d = self.state.decide(input, now);
-        Ok(self.activate(operator, Some(&d), now)?.map(|()| d))
     }
 }
 
@@ -701,8 +828,60 @@ fn resolve(
                 settle_allowance(tx, &r.item_id)?;
             }
         }
-        // The record is the result: nothing here repeats an input or a permission by itself.
-        _ => {}
+        "intent" => {
+            if let Some(rest) = r.generation_key.strip_prefix("delivery:") {
+                let Some((task_id, delivery_str)) = rest.rsplit_once(':') else {
+                    return Ok(Err("malformed delivery generation_key".into()));
+                };
+                let Ok(delivery_no) = delivery_str.parse::<i64>() else {
+                    return Ok(Err("non-numeric delivery_no in generation_key".into()));
+                };
+                // INPUT_STATE_APPLIED = 4, INPUT_STATE_USER_SKIPPED = 8 (never auto-re-executes).
+                let to_state: i64 = if happened { 4 } else { 8 };
+                let updated_del = tx.execute(
+                    "UPDATE input_delivery_attempt SET state = ?4, updated_at_ms = ?5
+                     WHERE task_id = ?1 AND logical_input_id = ?2 AND delivery_no = ?3 AND state IN (2, 3, 6)",
+                    params![task_id, r.item_id, delivery_no, to_state, now.wall_ms as i64],
+                )?;
+                if updated_del == 0 {
+                    return Ok(Err("no matching open input_delivery_attempt for intent resolution".into()));
+                }
+                let updated_inp = tx.execute(
+                    "UPDATE logical_input SET state = ?3, updated_at_ms = ?4
+                     WHERE task_id = ?1 AND logical_input_id = ?2",
+                    params![task_id, r.item_id, to_state, now.wall_ms as i64],
+                )?;
+                if updated_inp == 0 {
+                    return Ok(Err("no matching logical_input for intent resolution".into()));
+                }
+            } else if let Some(send_str) = r.generation_key.strip_prefix("send:") {
+                let Ok(send_gen) = send_str.parse::<i64>() else {
+                    return Ok(Err("non-numeric send_gen in intent generation_key".into()));
+                };
+                let effect_id: Option<String> = tx
+                    .query_row(
+                        "SELECT effect_id FROM approval_v2 WHERE approval_id = ?1 AND consumed_send_gen = ?2",
+                        params![r.item_id, send_gen],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(effect_id) = effect_id else {
+                    return Ok(Err("no matching consumed approval_v2 for intent resolution".into()));
+                };
+                let to = if happened { EffectState::Done } else { EffectState::RejectedByRemote };
+                tx.execute(
+                    "UPDATE effect_v2
+                     SET state = ?2, send_gen = ?3, last_send_gen = max(last_send_gen, ?3), receipt = ?4, rev = rev + 1
+                     WHERE effect_id = ?1",
+                    params![effect_id, to as i32, send_gen, r.evidence],
+                )?;
+            } else {
+                return Ok(Err(format!("unsupported intent generation_key '{}'", r.generation_key)));
+            }
+        }
+        other => {
+            return Ok(Err(format!("unsupported restore item_kind '{other}'")));
+        }
     }
     Ok(Ok(changes))
 }
