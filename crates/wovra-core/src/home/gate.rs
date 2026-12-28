@@ -68,6 +68,14 @@ fn task_ready(tx: &Tx<'_>, t: &Task) -> Result<u64, WaitReason> {
     }
     let u = tx.u();
     let Some(x) = u.tasks.get(&t.id) else { return Ok(0) };
+    // P0 #5: Block dispatch when ANY allowance under this command's parent budget is CostUnknown/overrun.
+    if u.budget.parent_has_cost_unknown(&x.parent_budget) {
+        return Err(WaitReason::CostUnknown);
+    }
+    // P1 #10: Refuse downstream dispatch/restarts once the command duration deadline has elapsed.
+    if graph::remaining_command_ms(tx, &t.id) == Some(0) {
+        return Err(WaitReason::Budget);
+    }
     if let Some(n) = &x.node {
         if !graph::node_may_run(tx, n) {
             return Err(WaitReason::GraphNotRunning);
@@ -215,6 +223,8 @@ pub(super) fn submit(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &TaskSpec) -> Re
     };
     let policy_digest = graph::effective(&policy, "task", &a)?;
     let parent = graph::open_budget(tx, &d.id, "", cmd, &policy.pricing_version, m.budget_units)?;
+    // P1 #10: Record durable CommandControlState for standalone commands so duration bounds apply.
+    graph::ensure_control(tx, &parent, cmd);
     let ext = TaskExt {
         task: m.task.clone(),
         kind: TaskKind::CodeEdit,

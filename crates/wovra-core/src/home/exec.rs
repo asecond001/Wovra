@@ -112,6 +112,23 @@ fn heartbeat(tx: &mut Tx<'_>, d: &Device, m: &v1::Heartbeat) -> Result<(), Rejec
     Ok(())
 }
 
+/// P1 #10: If this live attempt's command has reached or passed its hard duration deadline,
+/// emit `StopOrder` and refuse with `BudgetExceeded` (even if the capped lease TTL also expired).
+pub(super) fn check_command_deadline(tx: &mut Tx<'_>, d: &Device, r: &v1::LeaseRef) -> Result<(), Reject> {
+    let Some(a) = known_attempt(tx, d, r) else { return Ok(()) };
+    let Some(t) = tx.task(&a.task) else { return Ok(()) };
+    let live = tx.active_mode()
+        && a.phase != Phase::Closed
+        && t.active_attempt.as_ref() == Some(&a.id)
+        && a.epoch == tx.ws().epoch
+        && a.fence == t.fence;
+    if live && graph::remaining_command_ms(tx, &t.id) == Some(0) {
+        lifecycle::order_stop(tx, &t);
+        return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+    }
+    Ok(())
+}
+
 fn phase(
     tx: &mut Tx<'_>,
     d: &Device,
@@ -119,7 +136,9 @@ fn phase(
     echo: u64,
     kind: v1::LeasePhase,
 ) -> Result<(), Reject> {
-    let (mut t, mut a) = active(tx, d, need(r)?)?;
+    let r = need(r)?;
+    check_command_deadline(tx, d, r)?;
+    let (mut t, mut a) = active(tx, d, r)?;
     let ttl = tx.ws().limits.lease_ttl_ms;
     let extend = match (kind, a.phase) {
         (v1::LeasePhase::Claimed, Phase::Leased) => {
@@ -137,7 +156,17 @@ fn phase(
         _ => return Err(Reject::new(ErrorCode::StaleLease, "lease was not claimed")),
     };
     if extend {
-        a.expires_at = tx.now.mono_ms + ttl;
+        // P1 #10: Hard command duration cap on Claimed/Started/Renewed! Once `now >= deadline`,
+        // refuse renewal, emit StopOrder, and prevent any extension beyond `deadline`.
+        let eff_ttl = match graph::remaining_command_ms(tx, &t.id) {
+            Some(0) => {
+                lifecycle::order_stop(tx, &t);
+                return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+            }
+            Some(rem) => ttl.min(rem),
+            None => ttl,
+        };
+        a.expires_at = tx.now.mono_ms + eff_ttl;
     }
     let left = a.expires_at - tx.now.mono_ms;
     tx.put_attempt(a.clone());

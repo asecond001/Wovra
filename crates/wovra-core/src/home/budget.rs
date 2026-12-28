@@ -457,7 +457,31 @@ impl BudgetLedger {
     }
 
     pub fn cost_unknown(&self, task: &str) -> bool {
-        self.allowances.values().any(|a| a.task == task && a.state == AllowanceState::CostUnknown)
+        self.allowances.values().any(|a| {
+            a.task == task
+                && (a.state == AllowanceState::CostUnknown
+                    || (a.overrun_detected && a.state != AllowanceState::Settled))
+        })
+    }
+
+    /// P0 #5: True if ANY allowance under `parent` (task attempt, NodeVerify, BuildCandidate,
+    /// IntegrateGraph, or prior assignment) is `CostUnknown` or has an unresolved overrun.
+    pub fn parent_has_cost_unknown(&self, parent: &str) -> bool {
+        !parent.is_empty()
+            && self.allowances.values().any(|a| {
+                a.parent == parent
+                    && (a.state == AllowanceState::CostUnknown
+                        || (a.overrun_detected && a.state != AllowanceState::Settled))
+            })
+    }
+
+    /// True if one specific holder's allowance (attempt or job assignment) is `CostUnknown` or
+    /// has an unresolved overrun.
+    pub fn holder_cost_unknown(&self, holder: &str) -> bool {
+        self.allowances.get(holder).is_some_and(|a| {
+            a.state == AllowanceState::CostUnknown
+                || (a.overrun_detected && a.state != AllowanceState::Settled)
+        })
     }
 
     /// Units a task used or still has locked, over all of its attempts.

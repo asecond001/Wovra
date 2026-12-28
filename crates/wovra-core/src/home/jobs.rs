@@ -51,9 +51,11 @@ fn self_verify_allowed(tx: &Tx<'_>, j: &VerificationJob, host: &str) -> bool {
             && (!j.requires_history_access || h.history_access)
             && !j.upstream_hosts.contains(&h.host_id)
     });
+    let known = !j.upstream_hosts.contains("")
+        && (j.kind == JobKind::ComposeBaseline || !j.upstream_hosts.is_empty());
     u.policy.as_ref().is_some_and(|p| p.allow_single_host_self_verify)
         && j.mac_only
-        && !j.upstream_hosts.contains("")
+        && known
         && !independent
         && only_online_mac(tx, &j.session, &j.needs, j.requires_history_access).as_deref() == Some(host)
 }
@@ -122,24 +124,19 @@ fn blank(kind: JobKind, session: &str, repo_id: &str, id: Canon) -> Verification
     }
 }
 
-/// Hosts of every attempt that may have contributed, using the `host_id` FROZEN at lease time
-/// (P0 #9: re-binding a device later NEVER retroactively alters recorded execution hosts!).
+/// Hosts of every attempt that may have contributed, using ONLY the `(host_id, binding_gen)`
+/// FROZEN at lease time (R2 P0 #9: NEVER reconstruct missing frozen historical `host_id` from
+/// current device bindings; return `""` sentinel so verifier eligibility fails closed!).
 fn executors(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
     tx.attempts_of(task)
         .into_iter()
         .filter(|a| a.evidence != ProcessEvidence::NeverStarted)
-        .map(|a| {
-            if !a.host_id.is_empty() {
-                a.host_id
-            } else {
-                tx.u().host_of(&a.runner).unwrap_or_default().to_owned()
-            }
-        })
+        .map(|a| if !a.host_id.is_empty() && a.host_binding_gen > 0 { a.host_id } else { String::new() })
         .collect()
 }
 
 /// Complete set of frozen execution hosts for `task` plus all of its transitive upstream graph
-/// dependencies (P0 #9: retained across retries and replan reuse!).
+/// dependencies (R2 P0 #9: retained across retries and replan reuse; missing host -> `""` sentinel!).
 pub(super) fn all_upstream_hosts(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
     let mut hosts = executors(tx, task);
     let u = tx.u();
@@ -151,9 +148,7 @@ pub(super) fn all_upstream_hosts(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
         for dep in &spec.deps {
             if let Some(acc) = nodes.get(dep).and_then(|n| n.accepted.as_ref()) {
                 if acc.executor_hosts.is_empty() {
-                    if !acc.executor_host.is_empty() {
-                        hosts.insert(acc.executor_host.clone());
-                    }
+                    hosts.insert(String::new());
                 } else {
                     hosts.extend(acc.executor_hosts.iter().cloned());
                 }
@@ -215,40 +210,39 @@ pub(super) fn queue_for_graph(
     kind: JobKind,
     candidate: Option<Candidate>,
 ) {
+    // R2 P0 #3: NEVER fall back to raw plan text! Require an authoritative trusted workspace
+    // verification template at queue time.
+    let Some(policy) = tx.u().policy.as_ref().cloned() else { return };
+    let Ok(combo_tmpl) = graph::resolve_verify_template(&policy, &g.plan.combo_test_cmd) else {
+        return;
+    };
     let accepted = || nodes.values().filter_map(|n| n.accepted.as_ref());
     let id =
         Canon::new("wovra/graph-job/v1").num(kind as u64).str(&g.id).num(g.version).num(g.integration_gen);
-    let policy = tx.u().policy.as_ref();
-    let combo_tmpl = policy.and_then(|p| graph::resolve_verify_template(p, &g.plan.combo_test_cmd).ok());
     let mut needs: BTreeSet<String> = g.plan.nodes.iter().flat_map(|n| n.needs.iter().cloned()).collect();
-    if let Some(t) = &combo_tmpl {
-        needs.extend(t.required_needs.iter().cloned());
-    }
+    needs.extend(combo_tmpl.required_needs.iter().cloned());
     let mut upstream_hosts: BTreeSet<String> = BTreeSet::new();
     for a in accepted() {
         if a.executor_hosts.is_empty() {
-            if !a.executor_host.is_empty() {
-                upstream_hosts.insert(a.executor_host.clone());
-            }
+            upstream_hosts.insert(String::new());
         } else {
             upstream_hosts.extend(a.executor_hosts.iter().cloned());
         }
     }
-    let job_budget = policy.map_or(0, |p| p.verify_job_budget_units);
     let j = VerificationJob {
         graph: Some((g.id.clone(), g.version)),
         integration_gen: g.integration_gen,
         needs,
-        verify_cmd: combo_tmpl.as_ref().map_or_else(|| g.plan.combo_test_cmd.clone(), |t| t.command.clone()),
-        verify_template_id: combo_tmpl.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+        verify_cmd: combo_tmpl.command,
+        verify_template_id: combo_tmpl.id,
         requires_history_access: true,
-        mac_only: combo_tmpl.as_ref().is_some_and(|t| t.mac_only),
+        mac_only: combo_tmpl.mac_only,
         upstream_hosts,
         upstream_trust: accepted().fold(VerificationTrust::Unspecified, |t, a| weaker(t, a.trust)),
         paths: nodes.values().flat_map(|n| n.write_paths.iter().cloned()).collect(),
         candidate,
         parent_budget: g.parent_budget.clone(),
-        budget_units: job_budget,
+        budget_units: policy.verify_job_budget_units,
         ..blank(kind, &g.session, &g.root.repo_id, id)
     };
     queue(tx, j);
@@ -365,6 +359,33 @@ pub(super) fn expire(tx: &mut Tx<'_>) {
     }
 }
 
+/// R2 P0 #3: Revalidates that the job's bound verification template, command, toolchain needs,
+/// `mac_only`, and `requires_history_access` are STILL authorized under current workspace policy.
+fn template_still_valid(tx: &Tx<'_>, j: &VerificationJob) -> bool {
+    let Some(policy) = tx.u().policy.as_ref() else { return false };
+    if j.verify_template_id.is_empty() {
+        return false;
+    }
+    let Some(tmpl) = policy.verify_templates.get(&j.verify_template_id) else {
+        return false;
+    };
+    let history_ok = if j.kind == JobKind::NodeVerify {
+        j.requires_history_access == tmpl.requires_history_access
+    } else {
+        j.requires_history_access
+    };
+    let layer_ok = |l: &PolicyLayer| {
+        l.needs.as_ref().is_none_or(|allowed| j.needs.iter().all(|need| allowed.contains(need)))
+    };
+    tmpl.id == j.verify_template_id
+        && tmpl.command == j.verify_cmd
+        && tmpl.mac_only == j.mac_only
+        && history_ok
+        && tmpl.required_needs.iter().all(|need| j.needs.contains(need))
+        && layer_ok(&policy.workspace)
+        && layer_ok(&policy.persona)
+}
+
 fn current(tx: &Tx<'_>, j: &VerificationJob) -> bool {
     let w = tx.ws();
     let verifier = tx.device(&j.verifier_device);
@@ -374,18 +395,26 @@ fn current(tx: &Tx<'_>, j: &VerificationJob) -> bool {
             && h.can_verify
             && (!j.requires_history_access || h.history_access)
     });
+    let caps_ok = tx.online(&j.verifier_device).is_none_or(|l| j.needs.is_subset(&l.capabilities));
     j.home_epoch == w.epoch
         && j.policy_generation == w.policy_generation
         && tx.now.mono_ms < j.expires_at
         && verifier
             .is_some_and(|d| !d.revoked && d.roles.contains(&Role::Execute) && d.access.covers(&j.session))
         && host_ok
+        && caps_ok
+        && template_still_valid(tx, j)
         && wanted(tx, j)
 }
 
-/// P0 #4: Shared stop/cost/effect gate checked BEFORE assigning any verification/build/integration job.
+/// R2 P0 #4 & #5: Shared stop/cost/effect/repo-path conflict gate checked BEFORE assigning ANY
+/// verification/build/integration job (`NodeVerify`, `ComposeBaseline`, `BuildCandidate`,
+/// `IntegrateGraph`).
 fn job_ready(tx: &Tx<'_>, j: &VerificationJob) -> bool {
     let u = tx.u();
+    if !j.parent_budget.is_empty() && u.budget.parent_has_cost_unknown(&j.parent_budget) {
+        return false;
+    }
     if let Some(tid) = &j.task {
         let Some(t) = tx.task(tid) else { return false };
         if !t.unproven.is_empty() || u.budget.cost_unknown(tid) || tx.has_unresolved_effects(tid) {
@@ -404,7 +433,8 @@ fn job_ready(tx: &Tx<'_>, j: &VerificationJob) -> bool {
             return false;
         }
     }
-    true
+    // R2 P0 #4: Atomically check repo/path conflicts (excluding ONLY this job's own subject).
+    graph::job_path_conflict(tx, j).is_none()
 }
 
 /// Issues queued jobs. Independence is judged by physical host, never by certificate.
@@ -415,6 +445,30 @@ pub(super) fn assign(tx: &mut Tx<'_>) {
     let queued: Vec<_> =
         tx.u().jobs.values().filter(|j| j.state == JobState::Queued && wanted(tx, j)).cloned().collect();
     for mut j in queued {
+        // R2 P0 #3: Revalidate current trusted verification template at dispatch; if removed or
+        // changed via SetPolicy, pause cleanly instead of assigning!
+        if !template_still_valid(tx, &j) {
+            if let Some((gid, ver)) = &j.graph
+                && let Some(mut g) = tx.u().graphs.get(gid).cloned()
+                && g.version == *ver
+                && matches!(g.status, GraphStatus::Running | GraphStatus::Integrating)
+            {
+                graph::set(
+                    tx,
+                    &mut g,
+                    GraphStatus::Paused,
+                    Some(GraphWait::NoIndependentVerifierAvailable),
+                    "",
+                );
+            } else if let Some(mut t) = j.task.as_ref().and_then(|t| tx.task(t)).filter(|t| {
+                t.state == TaskState::Verifying
+                    && t.reason != GraphWait::NoIndependentVerifierAvailable.text()
+            }) {
+                t.reason = GraphWait::NoIndependentVerifierAvailable.text().to_owned();
+                tx.announce(&t, "");
+            }
+            continue;
+        }
         if !job_ready(tx, &j) {
             continue;
         }
@@ -430,7 +484,8 @@ pub(super) fn assign(tx: &mut Tx<'_>) {
                 && (!j.requires_history_access || h.history_access)
                 && tx.online(&h.device).is_some_and(|l| tx.occupied_slots(&h.device) < l.slots as usize)
         };
-        let known = !j.upstream_hosts.contains("");
+        let known = !j.upstream_hosts.contains("")
+            && (j.kind == JobKind::ComposeBaseline || !j.upstream_hosts.is_empty());
         let independent = hosts
             .iter()
             .filter(free)
@@ -619,7 +674,9 @@ fn check_result(tx: &Tx<'_>, j: &VerificationJob, r: &JobResult) -> Result<(), R
                 .unwrap_or_default();
             let target_ref = format!("refs/heads/{target_branch}");
             if c.integration_gen != j.integration_gen
+                || c.candidate_kind.trim().is_empty()
                 || c.candidate_sha.is_empty()
+                || r.result_commit != c.candidate_sha
                 || c.bundle_sha256 == [0; 32]
                 || c.diff_object_sha256 == [0; 32]
                 || !c.diff_complete

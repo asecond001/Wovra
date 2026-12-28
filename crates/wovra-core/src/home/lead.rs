@@ -126,6 +126,7 @@ pub(super) fn outcome(tx: &mut Tx<'_>, d: &Device, m: &v1::LeadOutcomeReport) ->
         acknowledge(tx, &a);
         return Ok(());
     }
+    exec::check_command_deadline(tx, d, lease)?;
     let (mut t, a) = exec::active(tx, d, lease)?;
     let x =
         tx.u().tasks.get(&t.id).cloned().filter(is_lead).ok_or_else(|| {

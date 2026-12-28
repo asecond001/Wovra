@@ -163,10 +163,10 @@ impl Harness {
             message: JobMessage::Claim,
         });
         assert!(d.refused.is_none(), "{d:?}");
-        let result_commit = j
-            .candidate
+        let result_commit = candidate
             .as_ref()
             .map(|c| c.candidate_sha.clone())
+            .or_else(|| j.candidate.as_ref().map(|c| c.candidate_sha.clone()))
             .unwrap_or_else(|| format!("commit-{assignment_id}"));
         let d = self.apply_input(Input::Job {
             from,
@@ -858,6 +858,7 @@ fn u4_single_mac_self_verify_propagates_monotonically_across_replan_and_integrat
         .clone();
     let cand = Candidate {
         integration_gen: h.state.unified.graphs["g-u4"].integration_gen,
+        candidate_kind: "graph_integration".into(),
         candidate_sha: "cand-sha-1".into(),
         bundle_sha256: sha256(b"bundle"),
         diff_object_sha256: sha256(b"diff"),
@@ -1057,23 +1058,24 @@ fn approval_before_exit_race_and_same_path_wait_without_deadlock() {
     assert_eq!(h.state.tasks["tp2"].state, TaskState::Queued);
     assert_eq!(h.state.tasks["tp2"].reason, WaitReason::PathLock.text());
 
-    // tp1 requests external effect -> suspended to WaitingApproval while a1 is still unproven
+    // tp1 requests typed canonical external effect -> suspended to WaitingApproval while a1 is still unproven
     let runner1 = h.state.attempts[&a1.attempt].runner.clone();
-    let d_eff = h.msg(
-        &runner1,
-        Body::EffectRequestV2(v1::EffectRequestV2 {
-            r#ref: Some(a1.clone()),
-            action_id: "act-1".into(),
-            kind: EffectKindV2::ExternalRemote as i32,
+    let d_eff = h.apply_input(Input::RequestEffectV2 {
+        from: Harness::id(&runner1),
+        lease: a1.clone(),
+        request: CanonicalEffectRequest {
+            kind: EffectKind::ExternalRemote,
             target: "https://api.example.com/hook".into(),
             expected_old: String::new(),
-            params_digest: sha256(b"payload").to_vec(),
-            checkpoint: "cp1".into(),
-            last_chunk: 0,
-            verification_trust: VerificationTrust::IndependentVerified as i32,
-        }),
-    );
-    assert!(error_of(&d_eff).is_none(), "{d_eff:?}");
+            canonical_payload: br#"{"op":"notify"}"#.to_vec(),
+            origin_call_id: "call-tp1".into(),
+            durable_call_seq: 1,
+        },
+        checkpoint: "cp1".into(),
+        last_chunk: 0,
+        verification_trust: VerificationTrust::IndependentVerified,
+    });
+    assert!(d_eff.refused.is_none(), "{d_eff:?}");
     assert_eq!(h.state.tasks["tp1"].state, TaskState::WaitingApproval);
     assert!(!h.state.tasks["tp1"].unproven.is_empty());
 
@@ -1138,6 +1140,7 @@ fn approval_before_exit_race_and_same_path_wait_without_deadlock() {
         .clone();
     let cand = Candidate {
         integration_gen: 1,
+        candidate_kind: "standalone_task".into(),
         candidate_sha: "sha-tp1".into(),
         bundle_sha256: sha256(b"b"),
         diff_object_sha256: sha256(b"d"),
@@ -1449,6 +1452,7 @@ fn two_phase_effect_v2_forbids_reuse_and_separates_publish_gate() {
         .clone();
     let cand = Candidate {
         integration_gen: 1,
+        candidate_kind: "standalone_task".into(),
         candidate_sha: "sha-cand-pub".into(),
         bundle_sha256: sha256(b"bundle"),
         diff_object_sha256: sha256(b"diff"),
@@ -1503,7 +1507,7 @@ fn two_phase_effect_v2_forbids_reuse_and_separates_publish_gate() {
     });
     assert_eq!(d_gen_rem.refused.as_ref().map(|r| r.code), Some(ErrorCode::PermissionDenied));
 
-    // Bound PublishReceipt(NoResponse) -> Unknown -> ProbeV2(ProvenAbsent): consumed authorization CANNOT be reused!
+    // Bound PublishReceipt(NoResponse) -> Unknown -> PublishProbe(ProvenAbsent): consumed authorization CANNOT be reused!
     let digest1 = binding_digest(&h.state.unified.effects[&eff.action_id]);
     let d_nr = h.apply_input(Input::PublishReceipt {
         from: Harness::id("r2"),
@@ -1514,11 +1518,16 @@ fn two_phase_effect_v2_forbids_reuse_and_separates_publish_gate() {
     });
     assert!(d_nr.refused.is_none());
     assert_eq!(h.state.unified.effects[&eff.action_id].state, EffectState::Unknown);
-    h.apply_input(Input::ProbeV2 {
+    let d_probe = h.apply_input(Input::PublishProbe {
+        from: Harness::id("r2"),
         action_id: eff.action_id.clone(),
         send_gen: 1,
+        binding_digest: digest1,
+        publish_ref: "refs/heads/wovra/tpub".into(),
+        candidate_sha: "sha-cand-pub".into(),
         outcome: ProbeOutcome::ProvenAbsent,
     });
+    assert!(d_probe.refused.is_none());
     // Re-proposed with a NEW Pending approval; ConsumeAuthorization without new DecideV2 fails!
     assert_eq!(h.state.unified.effects[&eff.action_id].state, EffectState::Proposed);
     let d_no_reuse = h.apply_input(Input::ConsumeAuthorization { action_id: eff.action_id.clone() });
@@ -2290,6 +2299,7 @@ fn astra_p0_5_job_evidence_validation_and_full_publish_binding() {
     // Reject BuildCandidate when publish_ref targets `refs/heads/main` or test_log_object_sha256 is zero!
     let bad_cand = Candidate {
         integration_gen: 1,
+        candidate_kind: "standalone_task".into(),
         candidate_sha: "sha-5".into(),
         bundle_sha256: sha256(b"b"),
         diff_object_sha256: sha256(b"d"),
@@ -2321,6 +2331,7 @@ fn astra_p0_5_job_evidence_validation_and_full_publish_binding() {
     // Verify publish binding digest changes when test_log_object_sha256 or publish_ref changes!
     let mut c1 = Candidate {
         integration_gen: 1,
+        candidate_kind: "standalone_task".into(),
         candidate_sha: "sha-5".into(),
         bundle_sha256: sha256(b"b"),
         diff_object_sha256: sha256(b"d"),
@@ -2396,6 +2407,7 @@ fn astra_p0_6_standalone_publish_identity_frozen_at_admission_and_requires_publi
         &bj,
         Some(Candidate {
             integration_gen: 1,
+            candidate_kind: "standalone_task".into(),
             candidate_sha: "sha-p06".into(),
             bundle_sha256: sha256(b"b"),
             diff_object_sha256: sha256(b"d"),
@@ -2582,6 +2594,7 @@ fn astra_p0_8_input_read_decoupled_and_legacy_no_delivery_uncertain_resolvable()
         command_id: "f1".into(),
         text: "legacy input".into(),
         logical_input_id: "li-legacy-1".into(),
+        tracked_by_ledger: false,
     }));
     let led = legacy.input_ledger("t-leg");
     assert_eq!(led.len(), 1);
@@ -3079,4 +3092,1179 @@ fn astra_p1_13_durable_lead_bounds_and_replan_convergence() {
         }),
     );
     assert_eq!(error_of(&d_late), Some(ErrorCode::BudgetExceeded));
+}
+
+// ============================================================================
+// 8. Astra Round-2 Compliance Regression Tests (9 P0 + 1 P1)
+// ============================================================================
+
+#[test]
+fn astra_r2_p0_1_receipt_lookup_and_replay_gated_behind_active_mode() {
+    let mut h = Harness::new(vec![dev("op", &all_roles()), dev("r1", &[Role::Read, Role::Execute])]);
+    h.configure_policy_and_repo(default_policy(&["r1"]), "r1");
+    h.bind_host("r1", "h1", false, true);
+    h.heartbeat("r1", &[], 2);
+
+    // 1. Create receipts via all three command paths while HomeMode::Active:
+    //    (a) Body::Command
+    let cmd_frame = freeze_command(
+        "r2-cmd-1",
+        Kind::Submit(v1::Submit {
+            task: "t-leg-1".into(),
+            session: SESSION.into(),
+            text: "hi".into(),
+            input: "i1".into(),
+            base: "b0".into(),
+            needs: vec![],
+            pinned_runner: String::new(),
+            retry_safe: false,
+            budget_units: 1,
+        }),
+    )
+    .unwrap();
+    let d_cmd = h.msg("op", Body::Command(cmd_frame.clone()));
+    assert!(error_of(&d_cmd).is_none());
+
+    //    (b) Input::SubmitEnriched
+    let enr_sub = v1::Submit {
+        task: "t-enr-1".into(),
+        session: SESSION.into(),
+        text: "enr".into(),
+        input: "i2".into(),
+        base: "b0".into(),
+        needs: vec![],
+        pinned_runner: String::new(),
+        retry_safe: false,
+        budget_units: 1,
+    };
+    let enr_digest = sha256(b"enr-orig");
+    let d_enr = h.apply_input(Input::SubmitEnriched {
+        from: Harness::id("op"),
+        command_id: "r2-enr-1".into(),
+        original_digest: enr_digest,
+        submit: Box::new(enr_sub.clone()),
+    });
+    assert!(error_of(&d_enr).is_none());
+
+    //    (c) local_input via Input::SubmitTask
+    let spec = standalone_spec("t-loc-1", "src/loc.rs", 10, false);
+    let d_loc = h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-loc-1".into(),
+        spec: Box::new(spec.clone()),
+    });
+    assert!(d_loc.refused.is_none());
+
+    // 2. Restore Home -> RestoredReadOnly. EVERY receipt replay AND digest-mismatch probe MUST
+    //    return HomeReadOnly (never Accepted(duplicate=true) or IdReused)!
+    let old_home = h.state.ws().home_id.clone();
+    let old_epoch = h.state.ws().epoch;
+    h.apply_input(Input::RestoredAs { home_id: "h-restored".into(), restore_instance_id: "ri-r2-1".into() });
+    assert_eq!(h.state.ws().mode, HomeMode::RestoredReadOnly);
+
+    let cmd_frame_diff = freeze_command(
+        "r2-cmd-1",
+        Kind::Submit(v1::Submit {
+            task: "t-other".into(),
+            session: SESSION.into(),
+            text: "diff".into(),
+            input: "i9".into(),
+            base: "b0".into(),
+            needs: vec![],
+            pinned_runner: String::new(),
+            retry_safe: false,
+            budget_units: 1,
+        }),
+    )
+    .unwrap();
+    let spec_diff = standalone_spec("t-loc-diff", "src/diff.rs", 10, false);
+
+    for stage in ["read-only", "isolated"] {
+        if stage == "isolated" {
+            let d_iso = h.apply_input(Input::RecordIsolationProof(IsolationProof {
+                restore_instance_id: "ri-r2-1".into(),
+                old_home_id: old_home.clone(),
+                old_home_epoch: old_epoch,
+                evidence: "signed-receipt".into(),
+            }));
+            assert!(d_iso.refused.is_none());
+            assert_eq!(h.state.ws().mode, HomeMode::RestoredReadOnly);
+        }
+        assert_eq!(error_of(&h.msg("op", Body::Command(cmd_frame.clone()))), Some(ErrorCode::HomeReadOnly));
+        assert_eq!(
+            error_of(&h.msg("op", Body::Command(cmd_frame_diff.clone()))),
+            Some(ErrorCode::HomeReadOnly)
+        );
+        assert_eq!(
+            error_of(&h.apply_input(Input::SubmitEnriched {
+                from: Harness::id("op"),
+                command_id: "r2-enr-1".into(),
+                original_digest: enr_digest,
+                submit: Box::new(enr_sub.clone()),
+            })),
+            Some(ErrorCode::HomeReadOnly)
+        );
+        assert_eq!(
+            error_of(&h.apply_input(Input::SubmitEnriched {
+                from: Harness::id("op"),
+                command_id: "r2-enr-1".into(),
+                original_digest: sha256(b"different"),
+                submit: Box::new(enr_sub.clone()),
+            })),
+            Some(ErrorCode::HomeReadOnly)
+        );
+        assert_eq!(
+            h.apply_input(Input::SubmitTask {
+                from: Harness::id("op"),
+                command_id: "r2-loc-1".into(),
+                spec: Box::new(spec.clone()),
+            })
+            .refused
+            .as_ref()
+            .map(|r| r.code),
+            Some(ErrorCode::HomeReadOnly)
+        );
+        assert_eq!(
+            h.apply_input(Input::SubmitTask {
+                from: Harness::id("op"),
+                command_id: "r2-loc-1".into(),
+                spec: Box::new(spec_diff.clone()),
+            })
+            .refused
+            .as_ref()
+            .map(|r| r.code),
+            Some(ErrorCode::HomeReadOnly)
+        );
+    }
+}
+
+#[test]
+fn astra_r2_p0_2_digest_only_wire_effect_and_zero_durable_call_seq_refused() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    h.configure_policy_and_repo(default_policy(&["r1", "r2"]), "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.heartbeat("r1", &[], 2);
+
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-2-sub".into(),
+        spec: Box::new(standalone_spec("t-r2-2", "src/e2.rs", 20, false)),
+    });
+    let a1 = h.start_active_attempt("t-r2-2");
+    let runner = h.state.attempts[&a1.attempt].runner.clone();
+
+    // 1. Digest-only wire Body::EffectRequestV2 MUST be refused with InvalidMessage!
+    let d_wire = h.msg(
+        &runner,
+        Body::EffectRequestV2(v1::EffectRequestV2 {
+            r#ref: Some(a1.clone()),
+            action_id: "caller-supplied".into(),
+            kind: EffectKindV2::ExternalRemote as i32,
+            target: "https://api.example.com/v2".into(),
+            expected_old: String::new(),
+            params_digest: sha256(b"opaque-digest-only").to_vec(),
+            checkpoint: "cp1".into(),
+            last_chunk: 0,
+            verification_trust: VerificationTrust::IndependentVerified as i32,
+        }),
+    );
+    assert_eq!(error_of(&d_wire), Some(ErrorCode::InvalidMessage));
+    assert!(h.state.unified.effects.is_empty());
+
+    // 2. RequestEffectV2 with durable_call_seq == 0 MUST be refused!
+    let d_zero = h.apply_input(Input::RequestEffectV2 {
+        from: Harness::id(&runner),
+        lease: a1.clone(),
+        request: CanonicalEffectRequest {
+            kind: EffectKind::ExternalRemote,
+            target: "https://api.example.com/v2".into(),
+            expected_old: String::new(),
+            canonical_payload: br#"{"k":"v"}"#.to_vec(),
+            origin_call_id: "call-1".into(),
+            durable_call_seq: 0,
+        },
+        checkpoint: "cp1".into(),
+        last_chunk: 0,
+        verification_trust: VerificationTrust::IndependentVerified,
+    });
+    assert_eq!(d_zero.refused.as_ref().map(|r| r.code), Some(ErrorCode::InvalidMessage));
+
+    // 3. RequestEffectV2 with empty canonical_payload MUST be refused!
+    let d_empty = h.apply_input(Input::RequestEffectV2 {
+        from: Harness::id(&runner),
+        lease: a1.clone(),
+        request: CanonicalEffectRequest {
+            kind: EffectKind::ExternalRemote,
+            target: "https://api.example.com/v2".into(),
+            expected_old: String::new(),
+            canonical_payload: vec![],
+            origin_call_id: "call-1".into(),
+            durable_call_seq: 1,
+        },
+        checkpoint: "cp1".into(),
+        last_chunk: 0,
+        verification_trust: VerificationTrust::IndependentVerified,
+    });
+    assert_eq!(d_empty.refused.as_ref().map(|r| r.code), Some(ErrorCode::InvalidMessage));
+
+    // 4. Typed canonical payload with non-zero durable_call_seq succeeds and computes digest in Home!
+    let req = CanonicalEffectRequest {
+        kind: EffectKind::ExternalRemote,
+        target: "https://api.example.com/v2".into(),
+        expected_old: String::new(),
+        canonical_payload: br#"{"action":"deploy","id":42}"#.to_vec(),
+        origin_call_id: "call-1".into(),
+        durable_call_seq: 1,
+    };
+    let d_ok = h.apply_input(Input::RequestEffectV2 {
+        from: Harness::id(&runner),
+        lease: a1,
+        request: req.clone(),
+        checkpoint: "cp1".into(),
+        last_chunk: 0,
+        verification_trust: VerificationTrust::IndependentVerified,
+    });
+    assert!(d_ok.refused.is_none());
+    let eff = h.state.unified.effects.values().next().unwrap();
+    assert_eq!(eff.canonical_request.as_ref(), Some(&req));
+    assert_eq!(eff.params_digest, req.canonical_params_digest());
+    assert_eq!(eff.intent_key, req.intent_key(&EffectSubject::Task("t-r2-2".into())));
+}
+
+#[test]
+fn astra_r2_p0_3_verify_template_revalidated_at_dispatch_claim_and_report() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    h.configure_policy_and_repo(default_policy(&["r1", "r2"]), "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+
+    // Part A: Dispatch revalidation — remove template before NodeVerify can be assigned!
+    let p = plan(vec![node_spec("a", &[], &["src/a.rs"], "cargo-test", 20, &[])], 20, "cargo-test");
+    h.cmd(
+        "op",
+        Kind::CreateGraph(v1::CreateGraph {
+            graph_id: "g-r2-3".into(),
+            session: SESSION.into(),
+            plan: Some(p),
+        }),
+    );
+    let tid = h.state.unified.nodes_of("g-r2-3", 1)["a"].task.clone().unwrap();
+    let a1 = h.start_active_attempt(&tid);
+    // Take the other runner offline by advancing past runner_online_ms while keeping exec_runner renewed
+    let exec_runner = h.state.attempts[&a1.attempt].runner.clone();
+    let other_runner = if exec_runner == "r1" { "r2" } else { "r1" };
+    h.advance_ms(h.state.ws().limits.lease_ttl_ms / 2);
+    h.msg(&exec_runner, Body::Renew(v1::Renew { r#ref: Some(a1.clone()), echo: 1 }));
+    h.heartbeat(&exec_runner, &[], 2);
+    h.advance_ms(h.state.ws().limits.heartbeat_timeout_ms + 1);
+    h.heartbeat(&exec_runner, &[], 2);
+    h.complete_and_stop(&a1, "man-r2-3", 2);
+    // NodeVerify is now Queued (waiting for other_runner to come online).
+    let qj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some(&tid))
+        .unwrap()
+        .clone();
+    assert_eq!(qj.state, JobState::Queued);
+
+    // Mutate workspace policy to REMOVE "cargo-test" template, then bring other_runner online!
+    let mut stripped = default_policy(&["r1", "r2"]);
+    stripped.verify_templates.remove("cargo-test");
+    h.apply_input(Input::SetPolicy(Box::new(stripped)));
+    h.heartbeat(other_runner, &[], 2);
+
+    // Queued NodeVerify MUST NOT be assigned (no fallback to raw plan text!), graph pauses cleanly,
+    // and the unneeded queued job is cleanly released!
+    assert_eq!(h.state.unified.jobs[&qj.assignment_id].state, JobState::Released);
+    assert!(h.state.unified.jobs[&qj.assignment_id].verifier_device.is_empty());
+    assert_eq!(h.state.unified.graphs["g-r2-3"].status, GraphStatusProto::Paused);
+
+    // Part B: Claim & Report revalidation on standalone task when template is mutated via SetPolicy!
+    h.apply_input(Input::SetPolicy(Box::new(default_policy(&["r1", "r2"]))));
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-3-t".into(),
+        spec: Box::new(standalone_spec("t-r2-3", "src/v3.rs", 20, false)),
+    });
+    let sa = h.start_active_attempt("t-r2-3");
+    h.complete_and_stop(&sa, "man-s3", 2);
+    let vj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r2-3"))
+        .unwrap()
+        .clone();
+    assert_eq!(vj.state, JobState::Assigned);
+
+    // Claim succeeds while template is valid
+    let d_claim = h.apply_input(Input::Job {
+        from: Harness::id(&vj.verifier_device),
+        assignment_id: vj.assignment_id.clone(),
+        job_gen: vj.job_gen,
+        message: JobMessage::Claim,
+    });
+    assert!(d_claim.refused.is_none());
+
+    // Mutate "cargo-test" command via SetPolicy -> seals in-flight job AND rejects Report with StaleLease!
+    let mut mutated = default_policy(&["r1", "r2"]);
+    mutated.verify_templates.get_mut("cargo-test").unwrap().command = "cargo test --locked".into();
+    h.apply_input(Input::SetPolicy(Box::new(mutated)));
+    assert_eq!(h.state.unified.jobs[&vj.assignment_id].state, JobState::StopPending);
+
+    let d_rep = h.apply_input(Input::Job {
+        from: Harness::id(&vj.verifier_device),
+        assignment_id: vj.assignment_id.clone(),
+        job_gen: vj.job_gen,
+        message: JobMessage::Report {
+            result: Box::new(JobResult {
+                passed: true,
+                exit_code: 0,
+                result_digest: sha256(b"r"),
+                log_object_sha256: sha256(b"l"),
+                result_commit: "sha-s3".into(),
+                composed_bundle_sha256: [0; 32],
+                candidate: None,
+                cost_units: 0,
+            }),
+            evidence: ProcessEvidence::Stopped,
+        },
+    });
+    assert_eq!(d_rep.refused.as_ref().map(|r| r.code), Some(ErrorCode::StaleLease));
+}
+
+#[test]
+fn astra_r2_p0_4_shared_path_conflict_gate_blocks_build_candidate_while_other_task_running() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    h.configure_policy_and_repo(default_policy(&["r1", "r2"]), "r2");
+    h.bind_host("r1", "h1", false, true);
+    // r2 can verify, initially WITHOUT history_access so NodeVerify runs on r2 while BuildCandidate stays Queued!
+    h.apply_input(Input::BindHost(HostBinding {
+        device: "r2".into(),
+        host_id: "h2".into(),
+        binding_gen: 1,
+        is_mac: false,
+        can_verify: true,
+        history_access: false,
+    }));
+    h.heartbeat("r1", &[], 4);
+    h.heartbeat("r2", &[], 4);
+
+    // Submit Task A on src/p6.rs, run on r1, pass NodeVerify on r2 -> Task A is Succeeded and its
+    // BuildCandidate is Queued (waiting for a verifier with history_access).
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-4-a".into(),
+        spec: Box::new(standalone_spec("t-p4-a", "src/p6.rs", 20, false)),
+    });
+    let aa = h.start_active_attempt("t-p4-a");
+    let exec_a = h.state.attempts[&aa.attempt].runner.clone();
+    // Ensure Task A ran on r1 so r2 is independent verifier
+    assert_eq!(exec_a, "r1");
+    h.complete_and_stop(&aa, "man-a", 2);
+    let vj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-p4-a"))
+        .unwrap()
+        .assignment_id
+        .clone();
+    h.pass_job(&vj, None);
+    let bj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::BuildCandidate && j.task.as_deref() == Some("t-p4-a"))
+        .unwrap()
+        .assignment_id
+        .clone();
+    assert_eq!(h.state.unified.jobs[&bj].state, JobState::Queued);
+
+    // Submit Task B on the SAME overlapping path `src/p6.rs` -> Task B gets leased & starts Running!
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-4-b".into(),
+        spec: Box::new(standalone_spec("t-p4-b", "src/p6.rs", 20, false)),
+    });
+    let ab = h.start_active_attempt("t-p4-b");
+    assert_eq!(h.state.tasks["t-p4-b"].state, TaskState::Running);
+
+    // Now grant r2 `history_access: true` (gen 2) and send heartbeat!
+    // Task A's queued BuildCandidate MUST NOT be assigned while Task B is Running on `src/p6.rs`!
+    h.apply_input(Input::BindHost(HostBinding {
+        device: "r2".into(),
+        host_id: "h2".into(),
+        is_mac: false,
+        can_verify: true,
+        history_access: true,
+        binding_gen: 2,
+    }));
+    h.heartbeat("r2", &[], 4);
+    assert_eq!(
+        h.state.unified.jobs[&bj].state,
+        JobState::Queued,
+        "BuildCandidate MUST NOT be assigned while Task B is Running on overlapping path src/p6.rs"
+    );
+
+    // Once Task B finishes & verifies cleanly, Task A's BuildCandidate IS assigned!
+    h.complete_and_stop(&ab, "man-b", 2);
+    let vj_b = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-p4-b"))
+        .unwrap()
+        .assignment_id
+        .clone();
+    h.pass_job(&vj_b, None);
+    assert_eq!(h.state.unified.jobs[&bj].state, JobState::Assigned);
+}
+
+#[test]
+fn astra_r2_p0_5_parent_job_cost_unknown_blocks_graph_jobs_approval_publish_and_retains_path_locks() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+        dev("r3", &[Role::Read, Role::Execute]),
+    ]);
+    let mut pol = default_policy(&["r1", "r2", "r3"]);
+    pol.verify_job_budget_units = 5;
+    h.configure_policy_and_repo(pol, "r3");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.bind_host("r3", "h3", false, true);
+    h.heartbeat("r1", &[], 4);
+    h.heartbeat("r2", &[], 4);
+    h.heartbeat("r3", &[], 4);
+
+    // 2-node graph a -> b, budget = 60 (room for node tasks + verify jobs)
+    let p = plan(
+        vec![
+            node_spec("a", &[], &["src/a.rs"], "cargo-test", 20, &[]),
+            node_spec("b", &["a"], &["src/b.rs"], "cargo-test", 20, &[]),
+        ],
+        60,
+        "cargo-test",
+    );
+    h.cmd(
+        "op",
+        Kind::CreateGraph(v1::CreateGraph {
+            graph_id: "g-r2-5".into(),
+            session: SESSION.into(),
+            plan: Some(p),
+        }),
+    );
+    let ta = h.state.unified.nodes_of("g-r2-5", 1)["a"].task.clone().unwrap();
+    let aa = h.start_active_attempt(&ta);
+    h.complete_and_stop(&aa, "man-a", 2);
+
+    // NodeVerify for `a` is assigned with a 5-unit job allowance under g-r2-5's parent budget.
+    let vj1 = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some(&ta))
+        .unwrap()
+        .clone();
+    assert_eq!(vj1.state, JobState::Assigned);
+    let parent_budget = h.state.unified.graphs["g-r2-5"].parent_budget.clone();
+
+    // Job expires -> StopPending -> verifier releases Stopped with NO receipt -> job allowance
+    // enters CostUnknown (even though task `ta` itself has NO CostUnknown attempt)!
+    h.advance_ms(h.state.ws().limits.lease_ttl_ms + 1);
+    h.apply_input(Input::Tick);
+    h.heartbeat("r1", &[], 4);
+    h.heartbeat("r2", &[], 4);
+    h.heartbeat("r3", &[], 4);
+    let d_rel = h.apply_input(Input::Job {
+        from: Harness::id(&vj1.verifier_device),
+        assignment_id: vj1.assignment_id.clone(),
+        job_gen: vj1.job_gen,
+        message: JobMessage::Release { evidence: ProcessEvidence::Stopped },
+    });
+    assert!(d_rel.refused.is_none());
+    assert!(h.state.unified.budget.parent_has_cost_unknown(&parent_budget));
+    assert!(h.state.unified.budget.holder_cost_unknown(&vj1.assignment_id));
+
+    // 1. Re-queued NodeVerify (job_gen == 2) MUST NOT be assigned while parent job allowance is CostUnknown!
+    let vj2 = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some(&ta) && j.job_gen == 2)
+        .unwrap()
+        .clone();
+    assert_eq!(vj2.state, JobState::Queued);
+
+    // 2. Path lock on `src/a.rs` is RETAINED while parent job allowance is CostUnknown!
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-5-other".into(),
+        spec: Box::new(standalone_spec("t-other-a", "src/a.rs", 10, false)),
+    });
+    assert_eq!(h.state.tasks["t-other-a"].state, TaskState::Queued);
+    assert_eq!(h.state.tasks["t-other-a"].reason, WaitReason::PathLock.text());
+
+    // 3. Reconcile the CostUnknown job allowance -> NodeVerify assigns cleanly & t-other-a unblocks!
+    let d_rc = h.apply_input(Input::ResolveCost {
+        from: Harness::id("op"),
+        command_id: "rc-vj1".into(),
+        attempt: vj1.assignment_id.clone(),
+        request_id: String::new(),
+        units: 2,
+    });
+    assert!(d_rc.refused.is_none());
+    assert!(!h.state.unified.budget.parent_has_cost_unknown(&parent_budget));
+    assert_eq!(h.state.unified.jobs[&vj2.assignment_id].state, JobState::Assigned);
+
+    // Finish `a`, let `t-other-a` complete/cancel cleanly so `src/a.rs` is free for BuildCandidate
+    h.pass_job(&vj2.assignment_id, None);
+    let rev_other = h.state.tasks["t-other-a"].rev;
+    h.cmd(
+        "op",
+        Kind::Cancel(v1::Cancel {
+            task: "t-other-a".into(),
+            expected_rev: rev_other,
+            submit_command: String::new(),
+        }),
+    );
+    if let Some(a_other) = h.state.tasks["t-other-a"].active_attempt.clone() {
+        let att = h.state.attempts[&a_other].clone();
+        let lref = v1::LeaseRef { task: att.task, attempt: att.id, epoch: att.epoch, fence: att.fence };
+        h.msg(
+            &att.runner,
+            Body::AttemptReport(v1::AttemptReport {
+                r#ref: Some(lref),
+                evidence: ProcessEvidence::NeverStarted as i32,
+            }),
+        );
+    }
+    assert_eq!(h.state.tasks["t-other-a"].state, TaskState::Cancelled);
+
+    // Complete `b` -> BuildCandidate is assigned; report overrun cost_units = 9 > 5!
+    let tb = h.state.unified.nodes_of("g-r2-5", 1)["b"].task.clone().unwrap();
+    let ab = h.start_active_attempt(&tb);
+    h.complete_and_stop(&ab, "man-b", 2);
+    let vjb = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some(&tb))
+        .unwrap()
+        .assignment_id
+        .clone();
+    h.pass_job(&vjb, None);
+    let bj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::BuildCandidate && j.graph == Some(("g-r2-5".into(), 1)))
+        .unwrap()
+        .clone();
+    // Claim and report BuildCandidate with cost_units = 9 > budget_units (5) -> OVERRUN!
+    assert_eq!(bj.state, JobState::Assigned);
+    let d_bc_claim = h.apply_input(Input::Job {
+        from: Harness::id(&bj.verifier_device),
+        assignment_id: bj.assignment_id.clone(),
+        job_gen: bj.job_gen,
+        message: JobMessage::Claim,
+    });
+    assert!(d_bc_claim.refused.is_none());
+    let cand = Candidate {
+        integration_gen: 1,
+        candidate_kind: "graph_integration".into(),
+        candidate_sha: "sha-g5".into(),
+        bundle_sha256: sha256(b"b"),
+        diff_object_sha256: sha256(b"d"),
+        diff_complete: true,
+        test_digest: sha256(b"t"),
+        test_log_object_sha256: sha256(b"tl"),
+        publish_ref: "refs/heads/wovra/g-r2-5".into(),
+    };
+    let d_bc_rep = h.apply_input(Input::Job {
+        from: Harness::id(&bj.verifier_device),
+        assignment_id: bj.assignment_id.clone(),
+        job_gen: bj.job_gen,
+        message: JobMessage::Report {
+            result: Box::new(JobResult {
+                passed: true,
+                exit_code: 0,
+                result_digest: sha256(b"rb"),
+                log_object_sha256: sha256(b"lb"),
+                result_commit: "sha-g5".into(),
+                composed_bundle_sha256: [0; 32],
+                candidate: Some(cand),
+                cost_units: 9,
+            }),
+            evidence: ProcessEvidence::Stopped,
+        },
+    });
+    assert!(d_bc_rep.refused.is_none());
+    // Overrun locked BuildCandidate allowance -> IntegrateGraph MUST NOT be queued/assigned!
+    assert!(h.state.unified.budget.parent_has_cost_unknown(&parent_budget));
+    assert!(
+        !h.state.unified.jobs.values().any(|j| j.kind == JobKind::IntegrateGraph),
+        "IntegrateGraph must be blocked while BuildCandidate allowance has overrun/CostUnknown"
+    );
+}
+
+#[test]
+fn astra_r2_p0_6_publish_rebinds_receipts_and_complete_binding_digest() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    h.configure_policy_and_repo(default_policy(&["r1", "r2"]), "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.heartbeat("r1", &[], 4);
+    h.heartbeat("r2", &[], 4);
+
+    let p = plan(vec![node_spec("a", &[], &["src/a.rs"], "cargo-test", 20, &[])], 20, "cargo-test");
+    h.cmd(
+        "op",
+        Kind::CreateGraph(v1::CreateGraph {
+            graph_id: "g-r2-6".into(),
+            session: SESSION.into(),
+            plan: Some(p),
+        }),
+    );
+    let ta = h.state.unified.nodes_of("g-r2-6", 1)["a"].task.clone().unwrap();
+    let aa = h.start_active_attempt(&ta);
+    h.complete_and_stop(&aa, "man-6", 2);
+    let vj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some(&ta))
+        .unwrap()
+        .assignment_id
+        .clone();
+    h.pass_job(&vj, None);
+    let bj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::BuildCandidate && j.graph == Some(("g-r2-6".into(), 1)))
+        .unwrap()
+        .assignment_id
+        .clone();
+    let cand = Candidate {
+        integration_gen: 1,
+        candidate_kind: "graph_integration".into(),
+        candidate_sha: "sha-g6".into(),
+        bundle_sha256: sha256(b"b6"),
+        diff_object_sha256: sha256(b"d6"),
+        diff_complete: true,
+        test_digest: sha256(b"t6"),
+        test_log_object_sha256: sha256(b"tl6"),
+        publish_ref: "refs/heads/wovra/g-r2-6".into(),
+    };
+    h.pass_job(&bj, Some(cand));
+    let ij = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::IntegrateGraph && j.graph == Some(("g-r2-6".into(), 1)))
+        .unwrap()
+        .assignment_id
+        .clone();
+    h.pass_job(&ij, None);
+
+    assert_eq!(h.state.unified.graphs["g-r2-6"].status, GraphStatusProto::AwaitingPublishApproval);
+    let eff = h.state.unified.effects.values().find(|e| e.kind == EffectKind::GitPublish).unwrap().clone();
+    let ap = h.state.unified.approvals[eff.approval.as_ref().unwrap()].clone();
+
+    // 1. Complete binding_digest MUST depend on candidate_kind, integration_gen, policy_generation, expires_at_ms!
+    let base_digest = binding_digest(&eff);
+    let mut mod_kind = eff.clone();
+    mod_kind.publish.as_mut().unwrap().candidate.candidate_kind = "standalone_task".into();
+    assert_ne!(binding_digest(&mod_kind), base_digest);
+
+    let mut mod_igen = eff.clone();
+    mod_igen.publish.as_mut().unwrap().candidate.integration_gen = 99;
+    assert_ne!(binding_digest(&mod_igen), base_digest);
+
+    let mut mod_pol = eff.clone();
+    mod_pol.bound_policy_generation += 1;
+    assert_ne!(binding_digest(&mod_pol), base_digest);
+
+    let mut mod_exp = eff.clone();
+    mod_exp.bound_expires_at_ms += 1;
+    assert_ne!(binding_digest(&mod_exp), base_digest);
+
+    // Approve GitPublish
+    let d_ap = h.cmd(
+        "op",
+        Kind::DecideV2(v1::DecideV2 {
+            approval: ap.id.clone(),
+            action_id: eff.action_id.clone(),
+            kind: EffectKindV2::GitPublish as i32,
+            params_digest: eff.params_digest.to_vec(),
+            policy_generation: ap.policy_generation,
+            expires_at_ms: ap.expires_at_ms,
+            verification_trust: eff.trust as i32,
+            verdict: Verdict::Approve as i32,
+        }),
+    );
+    assert!(error_of(&d_ap).is_none());
+
+    // 2. Tampering IntegrateGraph receipt log_object_sha256 MUST fail ConsumeAuthorization rebinding!
+    let mut tampered_integ = h.state.clone();
+    tampered_integ.unified.jobs.get_mut(&ij).unwrap().receipt.as_mut().unwrap().log_object_sha256 =
+        sha256(b"tampered-log");
+    let d_t1 =
+        tampered_integ.decide(&Input::ConsumeAuthorization { action_id: eff.action_id.clone() }, h.now);
+    assert_eq!(d_t1.refused.as_ref().map(|r| r.code), Some(ErrorCode::VersionConflict));
+
+    // 3. Tampering BuildCandidate diff_object_sha256 MUST fail ConsumeAuthorization rebinding!
+    let mut tampered_build = h.state.clone();
+    tampered_build
+        .unified
+        .jobs
+        .get_mut(&bj)
+        .unwrap()
+        .receipt
+        .as_mut()
+        .unwrap()
+        .candidate
+        .as_mut()
+        .unwrap()
+        .diff_object_sha256 = sha256(b"tampered-diff");
+    let d_t2 =
+        tampered_build.decide(&Input::ConsumeAuthorization { action_id: eff.action_id.clone() }, h.now);
+    assert_eq!(d_t2.refused.as_ref().map(|r| r.code), Some(ErrorCode::VersionConflict));
+
+    // 4. Tampering NodeVerify receipt result_commit to empty MUST fail ConsumeAuthorization rebinding!
+    let mut tampered_nv = h.state.clone();
+    tampered_nv.unified.jobs.get_mut(&vj).unwrap().receipt.as_mut().unwrap().result_commit.clear();
+    let d_t3 = tampered_nv.decide(&Input::ConsumeAuthorization { action_id: eff.action_id.clone() }, h.now);
+    assert_eq!(d_t3.refused.as_ref().map(|r| r.code), Some(ErrorCode::VersionConflict));
+
+    // 5. Untampered state succeeds cleanly!
+    let d_ok = h.apply_input(Input::ConsumeAuthorization { action_id: eff.action_id.clone() });
+    assert!(d_ok.refused.is_none());
+    assert_eq!(h.state.unified.effects[&eff.action_id].state, EffectState::Sending);
+}
+
+#[test]
+fn astra_r2_p0_7_generic_probe_v2_rejected_for_git_publish_requires_bound_publish_probe() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    h.configure_policy_and_repo(default_policy(&["r1", "r2"]), "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-7-sub".into(),
+        spec: Box::new(standalone_spec("t-r2-7", "src/p7.rs", 20, false)),
+    });
+    let a1 = h.start_active_attempt("t-r2-7");
+    h.complete_and_stop(&a1, "man-7", 2);
+    let vj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r2-7"))
+        .unwrap()
+        .assignment_id
+        .clone();
+    h.pass_job(&vj, None);
+    let bj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::BuildCandidate && j.task.as_deref() == Some("t-r2-7"))
+        .unwrap()
+        .assignment_id
+        .clone();
+    h.pass_job(
+        &bj,
+        Some(Candidate {
+            integration_gen: 1,
+            candidate_kind: "standalone_task".into(),
+            candidate_sha: "sha-r2-7".into(),
+            bundle_sha256: sha256(b"b7"),
+            diff_object_sha256: sha256(b"d7"),
+            diff_complete: true,
+            test_digest: sha256(b"t7"),
+            test_log_object_sha256: sha256(b"tl7"),
+            publish_ref: "refs/heads/wovra/t-r2-7".into(),
+        }),
+    );
+
+    let eff = h.state.unified.effects.values().find(|e| e.kind == EffectKind::GitPublish).unwrap().clone();
+    let ap = h.state.unified.approvals[eff.approval.as_ref().unwrap()].clone();
+    h.cmd(
+        "op",
+        Kind::DecideV2(v1::DecideV2 {
+            approval: ap.id.clone(),
+            action_id: eff.action_id.clone(),
+            kind: EffectKindV2::GitPublish as i32,
+            params_digest: eff.params_digest.to_vec(),
+            policy_generation: ap.policy_generation,
+            expires_at_ms: ap.expires_at_ms,
+            verification_trust: eff.trust as i32,
+            verdict: Verdict::Approve as i32,
+        }),
+    );
+    h.apply_input(Input::ConsumeAuthorization { action_id: eff.action_id.clone() });
+    let digest = binding_digest(&h.state.unified.effects[&eff.action_id]);
+
+    // Move GitPublish to Unknown via NoResponse from frozen publisher r2
+    h.apply_input(Input::PublishReceipt {
+        from: Harness::id("r2"),
+        action_id: eff.action_id.clone(),
+        send_gen: 1,
+        binding_digest: digest,
+        outcome: RemoteOutcome::NoResponse,
+    });
+    assert_eq!(h.state.unified.effects[&eff.action_id].state, EffectState::Unknown);
+
+    // 1. Generic ProbeV2(Found) MUST be rejected with PermissionDenied, keeping state Unknown!
+    let d_gen = h.apply_input(Input::ProbeV2 {
+        action_id: eff.action_id.clone(),
+        send_gen: 1,
+        outcome: ProbeOutcome::Found { receipt: "forged-generic".into() },
+    });
+    assert_eq!(d_gen.refused.as_ref().map(|r| r.code), Some(ErrorCode::PermissionDenied));
+    assert_eq!(h.state.unified.effects[&eff.action_id].state, EffectState::Unknown);
+
+    // 2. PublishProbe from wrong device (r1), wrong ref, wrong sha, or empty receipt MUST all fail!
+    let d_wrong_dev = h.apply_input(Input::PublishProbe {
+        from: Harness::id("r1"),
+        action_id: eff.action_id.clone(),
+        send_gen: 1,
+        binding_digest: digest,
+        publish_ref: "refs/heads/wovra/t-r2-7".into(),
+        candidate_sha: "sha-r2-7".into(),
+        outcome: ProbeOutcome::Found { receipt: "durable-rcpt".into() },
+    });
+    assert_eq!(d_wrong_dev.refused.as_ref().map(|r| r.code), Some(ErrorCode::PermissionDenied));
+
+    let d_wrong_ref = h.apply_input(Input::PublishProbe {
+        from: Harness::id("r2"),
+        action_id: eff.action_id.clone(),
+        send_gen: 1,
+        binding_digest: digest,
+        publish_ref: "refs/heads/wovra/wrong".into(),
+        candidate_sha: "sha-r2-7".into(),
+        outcome: ProbeOutcome::Found { receipt: "durable-rcpt".into() },
+    });
+    assert_eq!(d_wrong_ref.refused.as_ref().map(|r| r.code), Some(ErrorCode::PermissionDenied));
+
+    let d_empty_rcpt = h.apply_input(Input::PublishProbe {
+        from: Harness::id("r2"),
+        action_id: eff.action_id.clone(),
+        send_gen: 1,
+        binding_digest: digest,
+        publish_ref: "refs/heads/wovra/t-r2-7".into(),
+        candidate_sha: "sha-r2-7".into(),
+        outcome: ProbeOutcome::Found { receipt: String::new() },
+    });
+    assert_eq!(d_empty_rcpt.refused.as_ref().map(|r| r.code), Some(ErrorCode::InvalidMessage));
+    assert_eq!(h.state.unified.effects[&eff.action_id].state, EffectState::Unknown);
+
+    // 3. Exact bound PublishProbe from frozen publisher r2 settles to Done!
+    let d_ok = h.apply_input(Input::PublishProbe {
+        from: Harness::id("r2"),
+        action_id: eff.action_id.clone(),
+        send_gen: 1,
+        binding_digest: digest,
+        publish_ref: "refs/heads/wovra/t-r2-7".into(),
+        candidate_sha: "sha-r2-7".into(),
+        outcome: ProbeOutcome::Found { receipt: "refs/heads/wovra/t-r2-7@sha-r2-7".into() },
+    });
+    assert!(d_ok.refused.is_none());
+    assert_eq!(h.state.unified.effects[&eff.action_id].state, EffectState::Done);
+}
+
+#[test]
+fn astra_r2_p0_8_migrated_legacy_input_above_inputs_read_is_uncertain_not_pending() {
+    let h = Harness::new(vec![dev("op", &all_roles())]);
+    let mut legacy = h.state.clone();
+    let t_leg = wovra_core::home::Task {
+        id: "t-leg-above".into(),
+        session: SESSION.into(),
+        state: TaskState::Running,
+        rev: 2,
+        reason: String::new(),
+        creator: "op".into(),
+        submit_command: "c0".into(),
+        input: String::new(),
+        base: "b0".into(),
+        needs: vec![],
+        pinned_runner: None,
+        retry_safe: false,
+        reserved: 0,
+        fence: 1,
+        active_attempt: None,
+        last_attempt: None,
+        unproven: BTreeSet::new(),
+        auto_retries: 0,
+        cancel_requested: false,
+        pause_requested: false,
+        needs_review: false,
+        checkpoint: String::new(),
+        manifest: String::new(),
+        queue_no: 1,
+        barrier: 0,
+        next_input: 3,
+        inputs_read: 0, // Both no=1 and no=2 are ABOVE inputs_read!
+    };
+    legacy.apply(&wovra_core::home::Change::Task(t_leg));
+    for no in [1u64, 2] {
+        legacy.apply(&wovra_core::home::Change::Input(wovra_core::home::InputItem {
+            task: "t-leg-above".into(),
+            no,
+            command_id: format!("f{no}"),
+            text: format!("legacy-{no}"),
+            logical_input_id: format!("li-leg-{no}"),
+            tracked_by_ledger: false,
+        }));
+    }
+
+    // BOTH migrated legacy inputs MUST be Uncertain (NEVER Pending, even with no > inputs_read)!
+    let led = legacy.input_ledger("t-leg-above");
+    assert_eq!(led.len(), 2);
+    for entry in &led {
+        assert_eq!(entry.state, InputDeliveryState::Uncertain);
+        assert_eq!(entry.delivery_no, 0);
+        assert!(entry.attempt.is_none());
+    }
+
+    // Both resolve cleanly via delivery-0 ResolveUncertainInput without an Attempt record!
+    let d1 = legacy.decide(
+        &Input::ResolveUncertainInput {
+            from: Harness::id("op"),
+            command_id: "res-1".into(),
+            resolution: ResolveUncertainInput {
+                task: "t-leg-above".into(),
+                logical_input_id: "li-leg-1".into(),
+                expected_delivery_no: 0,
+                choice: InputResolution::MarkConfirmedApplied,
+            },
+        },
+        h.now,
+    );
+    assert!(d1.refused.is_none(), "{d1:?}");
+    apply(&mut legacy, &d1);
+    let d2 = legacy.decide(
+        &Input::ResolveUncertainInput {
+            from: Harness::id("op"),
+            command_id: "res-2".into(),
+            resolution: ResolveUncertainInput {
+                task: "t-leg-above".into(),
+                logical_input_id: "li-leg-2".into(),
+                expected_delivery_no: 0,
+                choice: InputResolution::MarkUserSkipped,
+            },
+        },
+        h.now,
+    );
+    assert!(d2.refused.is_none(), "{d2:?}");
+    apply(&mut legacy, &d2);
+    let led_after = legacy.input_ledger("t-leg-above");
+    assert_eq!(led_after[0].state, InputDeliveryState::Applied);
+    assert_eq!(led_after[1].state, InputDeliveryState::UserSkipped);
+}
+
+#[test]
+fn astra_r2_p0_9_missing_frozen_host_id_not_reconstructed_from_current_binding() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    let mut pol = default_policy(&["r1", "r2"]);
+    pol.allow_single_host_self_verify = true;
+    h.configure_policy_and_repo(pol, "r2");
+    h.bind_host("r1", "host-1", true, true);
+    h.bind_host("r2", "host-2", false, true);
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r2-9-sub".into(),
+        spec: Box::new(standalone_spec("t-r2-9", "src/h9b.rs", 20, false)),
+    });
+    let a1 = h.start_active_attempt("t-r2-9");
+
+    // Simulate legacy attempt lacking frozen `(host_id, host_binding_gen)` WHILE r1 STILL has a
+    // current valid HostBinding("host-1")!
+    let att = h.state.attempts.get_mut(&a1.attempt).unwrap();
+    att.host_id.clear();
+    att.host_binding_gen = 0;
+
+    h.complete_and_stop(&a1, "man-9b", 2);
+
+    // NodeVerify MUST contain "" sentinel (NEVER reconstructed from current r1 -> host-1 binding!)
+    // and MUST remain Queued (neither r2 nor self-verify may run)!
+    let vj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r2-9"))
+        .unwrap();
+    assert!(vj.upstream_hosts.contains(""));
+    assert!(!vj.upstream_hosts.contains("host-1"));
+    assert_eq!(vj.state, JobState::Queued);
+    assert_eq!(h.state.tasks["t-r2-9"].reason, GraphWait::NoIndependentVerifierAvailable.text());
+}
+
+#[test]
+fn astra_r2_p1_10_hard_command_duration_cap_on_initial_ttl_renew_and_dispatch() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    let mut pol = default_policy(&["r1", "r2"]);
+    pol.lead_bounds.max_duration_ms = 500;
+    h.configure_policy_and_repo(pol, "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.heartbeat("r1", &[], 2);
+
+    let t0 = h.now.mono_ms;
+    let d_start = h.apply_input(Input::StartLeadTurn {
+        from: Harness::id("op"),
+        command_id: "r2-10-lead".into(),
+        turn: Box::new(LeadTurn {
+            task: "t-r2-10".into(),
+            turn_id: "turn-10".into(),
+            session: SESSION.into(),
+            buddy_id: "buddy-10".into(),
+            replan: false,
+            input: "plan".into(),
+            base: "base-sha-0".into(),
+            needs: vec![],
+            read_paths: vec![],
+            engine: "codex".into(),
+            model: "m1".into(),
+            command_units: 30,
+            turn_units: 10,
+        }),
+    });
+    assert!(d_start.refused.is_none());
+
+    // 1. Initial lease TTL MUST be strictly capped at 500 ms (NOT 30_000 ms)!
+    let lease_offer = d_start
+        .send
+        .iter()
+        .find_map(|(_, b)| match b {
+            Body::Lease(l) => Some(l.clone()),
+            _ => None,
+        })
+        .expect("lease offer");
+    assert_eq!(lease_offer.ttl_ms, 500);
+    let lref = lease_offer.r#ref.clone().unwrap();
+    let runner = lease_offer.runner.clone();
+    assert_eq!(h.state.attempts[&lref.attempt].expires_at, t0 + 500);
+
+    // 2. Claim & Start at t0 + 200 -> ttl_ms capped at remaining 300 ms!
+    h.advance_ms(200);
+    let d_claim = h.msg(&runner, Body::Claimed(v1::Claimed { r#ref: Some(lref.clone()), echo: 1 }));
+    let claim_ttl = d_claim
+        .send
+        .iter()
+        .find_map(|(_, b)| match b {
+            Body::LeaseAck(a) => Some(a.ttl_ms),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(claim_ttl, 300);
+    h.msg(&runner, Body::Started(v1::Started { r#ref: Some(lref.clone()), echo: 2 }));
+    assert_eq!(h.state.attempts[&lref.attempt].expires_at, t0 + 500);
+
+    // 3. Renew at t0 + 350 -> ttl_ms capped at remaining 150 ms!
+    h.advance_ms(150);
+    let d_ren_ok = h.msg(&runner, Body::Renew(v1::Renew { r#ref: Some(lref.clone()), echo: 3 }));
+    let ren_ttl = d_ren_ok
+        .send
+        .iter()
+        .find_map(|(_, b)| match b {
+            Body::LeaseAck(a) => Some(a.ttl_ms),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(ren_ttl, 150);
+
+    // 4. Advance to t0 + 501 (past 500 ms command deadline) and send Renew:
+    //    MUST refuse with BudgetExceeded AND emit StopOrder!
+    h.advance_ms(151);
+    let d_ren_late = h.msg(&runner, Body::Renew(v1::Renew { r#ref: Some(lref.clone()), echo: 4 }));
+    assert_eq!(error_of(&d_ren_late), Some(ErrorCode::BudgetExceeded));
+    assert!(
+        d_ren_late.send.iter().any(|(_, b)| matches!(b, Body::StopOrder(_))),
+        "late Renew past command deadline must emit StopOrder: {d_ren_late:?}"
+    );
+
+    // 5. After Tick + cost settlement + Stopped proof, downstream dispatch/restart MUST remain refused!
+    h.apply_input(Input::Tick);
+    h.apply_input(Input::ResolveCost {
+        from: Harness::id("op"),
+        command_id: "rc-10".into(),
+        attempt: lref.attempt.clone(),
+        request_id: String::new(),
+        units: 1,
+    });
+    h.report_stopped(&lref);
+    let rev = h.state.tasks["t-r2-10"].rev;
+    h.cmd(
+        "op",
+        Kind::ResolveTask(v1::ResolveTask {
+            task: "t-r2-10".into(),
+            expected_rev: rev,
+            resolution: v1::Resolution::Retry as i32,
+        }),
+    );
+    h.heartbeat("r1", &[], 2);
+    assert_eq!(
+        h.state.tasks["t-r2-10"].state,
+        TaskState::Queued,
+        "expired command must NOT be re-dispatched past command duration cap"
+    );
 }

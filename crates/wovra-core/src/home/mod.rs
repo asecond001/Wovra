@@ -239,6 +239,16 @@ pub enum Input {
         binding_digest: Digest32,
         outcome: RemoteOutcome,
     },
+    /// Publisher-authenticated reconciliation probe for an `Unknown` `GitPublish` (P0 #7).
+    PublishProbe {
+        from: Identity,
+        action_id: String,
+        send_gen: u64,
+        binding_digest: Digest32,
+        publish_ref: String,
+        candidate_sha: String,
+        outcome: ProbeOutcome,
+    },
     /// Drop events up to `through`; state tables already hold their final values.
     Compact {
         feed: Feed,
@@ -433,7 +443,11 @@ impl HomeState {
                 let digest =
                     Canon::new("wovra/resolve-cost/v1").str(attempt).str(request_id).num(*units).finish();
                 let task = tx.attempt(attempt).map(|a| a.task);
-                let session = task.as_ref().and_then(|t| tx.task(t)).map(|t| t.session);
+                let session = task
+                    .as_ref()
+                    .and_then(|t| tx.task(t))
+                    .map(|t| t.session)
+                    .or_else(|| tx.u().jobs.get(attempt).map(|j| j.session.clone()));
                 let run = |tx: &mut Tx<'a>, _: &Device| {
                     tx.budget(|b| {
                         if request_id.is_empty() {
@@ -538,6 +552,26 @@ impl HomeState {
                     effects_v2::published(&mut tx, d, action_id, *send_gen, binding_digest, outcome)
                 })
             }
+            Input::PublishProbe {
+                from,
+                action_id,
+                send_gen,
+                binding_digest,
+                publish_ref,
+                candidate_sha,
+                outcome,
+            } => self.runner(from).and_then(|d| {
+                effects_v2::publish_probed(
+                    &mut tx,
+                    d,
+                    action_id,
+                    *send_gen,
+                    binding_digest,
+                    publish_ref,
+                    candidate_sha,
+                    outcome,
+                )
+            }),
             _ => Err(Reject::new(ErrorCode::InvalidMessage, "unexpected input")),
         };
         match done {

@@ -208,6 +208,9 @@ impl GraphWait {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     pub integration_gen: u64,
+    /// Authoritative candidate kind (e.g. `"graph_integration"` or `"standalone_task"`).
+    #[serde(default)]
+    pub candidate_kind: String,
     pub candidate_sha: String,
     pub bundle_sha256: Digest32,
     pub diff_object_sha256: Digest32,
@@ -524,6 +527,12 @@ pub struct EffectV2 {
     #[serde(with = "proto_enum")]
     pub state: EffectState,
     pub approval: Option<String>,
+    /// Policy generation frozen into the active approval's `binding_digest` (P0 #6).
+    #[serde(default)]
+    pub bound_policy_generation: u64,
+    /// Expiry wall timestamp frozen into the active approval's `binding_digest` (P0 #6).
+    #[serde(default)]
+    pub bound_expires_at_ms: u64,
     /// Zero until it was sent; every send gets its own number.
     pub send_gen: u64,
     pub receipt: String,

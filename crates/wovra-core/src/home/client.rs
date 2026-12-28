@@ -59,6 +59,25 @@ pub(super) fn command<'a>(
     frame: &v1::CommandFrame,
 ) -> Decision {
     let id = &frame.command_id;
+    // Refusals below this line until `execute` leave no receipt: they say
+    // nothing about the command itself and may legitimately change later.
+    let refuse = |code, msg: String| {
+        let mut tx = Tx::new(s, Now::default());
+        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
+        tx.finish()
+    };
+    // P0 #1: Gate ALL command handling, receipt lookups, digest comparisons, and replays behind
+    // `HomeMode::Active`. During restore/sealed modes no ordinary client command or receipt replay
+    // is served — only instance-bound local restore operations are permitted.
+    if !tx.active_mode() {
+        if matches!(thaw_command(&frame.payload), Ok(Kind::ConfirmIsolation(_))) {
+            return refuse(
+                ErrorCode::Unsupported,
+                "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
+            );
+        }
+        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
+    }
     let digest = sha256(&frame.payload);
     if let Some(r) = s.receipts.get(&(d.id.clone(), id.clone())) {
         let body = if r.digest != digest {
@@ -73,13 +92,6 @@ pub(super) fn command<'a>(
         tx.reply(&d.id, body);
         return tx.finish();
     }
-    // Refusals below this line until `execute` leave no receipt: they say
-    // nothing about the command itself and may legitimately change later.
-    let refuse = |code, msg: String| {
-        let mut tx = Tx::new(s, Now::default());
-        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
-        tx.finish()
-    };
     let kind = match thaw_command(&frame.payload) {
         Ok(k) => k,
         Err(e @ ProtocolError::NotCanonical) => return refuse(ErrorCode::Unsupported, e.to_string()),
@@ -93,9 +105,6 @@ pub(super) fn command<'a>(
             ErrorCode::Unsupported,
             "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
         );
-    }
-    if !tx.active_mode() {
-        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
     }
     // Known on the wire, but nothing here executes them yet. No receipt is kept, so the same
     // command can still succeed once this Home was updated.
@@ -159,6 +168,15 @@ pub(super) fn command_enriched<'a>(
     digest: Digest32,
     submit: &v1::Submit,
 ) -> Decision {
+    let refuse = |code, msg: String| {
+        let mut tx = Tx::new(s, Now::default());
+        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
+        tx.finish()
+    };
+    // P0 #1: Refuse BEFORE any receipt lookup or replay whenever Home mode is not Active.
+    if !tx.active_mode() {
+        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
+    }
     if let Some(r) = s.receipts.get(&(d.id.clone(), id.to_owned())) {
         let body = if r.digest != digest {
             Body::Error(
@@ -171,14 +189,6 @@ pub(super) fn command_enriched<'a>(
         };
         tx.reply(&d.id, body);
         return tx.finish();
-    }
-    let refuse = |code, msg: String| {
-        let mut tx = Tx::new(s, Now::default());
-        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
-        tx.finish()
-    };
-    if !tx.active_mode() {
-        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
     }
     let kind = Kind::Submit(submit.clone());
     let session = Some(submit.session.clone());
@@ -667,6 +677,10 @@ pub(super) fn local_input<'a>(
     let Some(d) = s.active_device(from) else {
         return refuse(ErrorCode::Revoked, "device is not authorised");
     };
+    // P0 #1: Refuse BEFORE any receipt lookup or replay whenever Home mode is not Active.
+    if !tx.active_mode() {
+        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work");
+    }
     if let Some(r) = s.receipts.get(&(d.id.clone(), cmd.to_owned())) {
         if r.digest != digest {
             return refuse(ErrorCode::IdReused, "command id was used for different content");
@@ -679,9 +693,6 @@ pub(super) fn local_input<'a>(
             tx.refused = Some(r.clone());
         }
         return tx.finish();
-    }
-    if !tx.active_mode() {
-        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work");
     }
     if !d.roles.contains(&role) || session.as_ref().is_some_and(|x| !d.access.covers(x)) {
         return refuse(ErrorCode::PermissionDenied, "not permitted for this device");

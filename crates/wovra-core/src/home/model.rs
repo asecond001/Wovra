@@ -402,6 +402,10 @@ pub struct InputItem {
     /// Stable across attempts. Empty in rows written before inputs were tracked one by one.
     #[serde(default)]
     pub logical_input_id: String,
+    /// True for inputs created under the per-input ledger (`inputs::accept`). Pre-M4 migrated rows
+    /// default to `false` and are conservatively treated as `Uncertain` regardless of `inputs_read`.
+    #[serde(default)]
+    pub tracked_by_ledger: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

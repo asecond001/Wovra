@@ -92,11 +92,9 @@ pub(super) fn lease_lost(tx: &mut Tx<'_>, t: &mut Task, reason: CloseReason, tex
 
 pub(super) fn expire(tx: &mut Tx<'_>) {
     for mut t in tx.live_tasks() {
-        let expired = t
-            .active_attempt
-            .as_ref()
-            .and_then(|a| tx.attempt(a))
-            .is_some_and(|a| tx.now.mono_ms >= a.expires_at);
+        let expired = t.active_attempt.as_ref().and_then(|a| tx.attempt(a)).is_some_and(|a| {
+            tx.now.mono_ms >= a.expires_at || graph::remaining_command_ms(tx, &t.id) == Some(0)
+        });
         if expired {
             lease_lost(tx, &mut t, CloseReason::Expired, "lost contact with the runner");
         }
@@ -136,6 +134,12 @@ pub(super) fn dispatch(tx: &mut Tx<'_>) {
                 continue;
             }
         };
+        // P1 #10: Cap initial lease TTL strictly by remaining command duration (`deadline - now`).
+        let ttl = match graph::remaining_command_ms(tx, &t.id) {
+            Some(0) => continue,
+            Some(rem) => limits.lease_ttl_ms.min(rem),
+            None => limits.lease_ttl_ms,
+        };
         let w = tx.ws().clone();
         t.fence += 1;
         // P0 #9: Freeze the runner's physical host_id and binding_gen at lease time so a later
@@ -152,7 +156,7 @@ pub(super) fn dispatch(tx: &mut Tx<'_>) {
             fence: t.fence,
             phase: Phase::Leased,
             closed: None,
-            expires_at: tx.now.mono_ms + limits.lease_ttl_ms,
+            expires_at: tx.now.mono_ms + ttl,
             through_chunk: 0,
             evidence: ProcessEvidence::Unspecified,
             manifest: String::new(),
@@ -167,7 +171,7 @@ pub(super) fn dispatch(tx: &mut Tx<'_>) {
         {
             continue;
         }
-        let offer = Body::Lease(exec::lease_offer(tx, &t, &a, limits.lease_ttl_ms));
+        let offer = Body::Lease(exec::lease_offer(tx, &t, &a, ttl));
         tx.reply(&a.runner, offer);
         t.active_attempt = Some(a.id.clone());
         t.last_attempt = Some(a.id.clone());

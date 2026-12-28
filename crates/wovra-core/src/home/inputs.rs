@@ -30,15 +30,20 @@ fn ledger_of(t: &Task, attempts: &[Attempt], item: impl Fn(u64) -> Option<InputI
                     delivery_no: r.delivery_no,
                     attempt: (a.fence > 0).then(|| a.id.clone()),
                 },
-                None => InputEntry {
-                    no,
-                    logical_input_id: named(item(no)),
-                    // Legacy rows with `no <= inputs_read` and no per-attempt delivery record
-                    // migrate conservatively to `Uncertain` (never blindly `Applied` or `Pending`).
-                    state: if no <= t.inputs_read { State::Uncertain } else { State::Pending },
-                    delivery_no: 0,
-                    attempt: None,
-                },
+                None => {
+                    let it = item(no);
+                    // P0 #8: Distinguish freshly ledger-tracked inputs explicitly from legacy
+                    // migrated inputs (NEVER derive `Pending` from `no > inputs_read` on legacy
+                    // rows without delivery metadata!). Any non-terminal migrated legacy row
+                    // without proven non-delivery MUST be `Uncertain` and resolvable via
+                    // delivery-0 `ResolveUncertainInput`.
+                    let state = if it.as_ref().is_some_and(|i| i.tracked_by_ledger) {
+                        State::Pending
+                    } else {
+                        State::Uncertain
+                    };
+                    InputEntry { no, logical_input_id: named(it), state, delivery_no: 0, attempt: None }
+                }
             };
             if t.state == TaskState::Cancelled && !e.state.settled() && !e.state.undecided() {
                 e.state = State::Cancelled;
@@ -402,6 +407,7 @@ pub(super) fn accept(tx: &mut Tx<'_>, t: &mut Task, d: &Device, cmd: &str, text:
         command_id: cmd.to_owned(),
         text: text.to_owned(),
         logical_input_id: logical_id(&d.id, cmd),
+        tracked_by_ledger: true,
     };
     t.next_input += 1;
     tx.emit(

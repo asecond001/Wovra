@@ -320,10 +320,27 @@ pub(super) fn check_duration(tx: &Tx<'_>, ctrl: &CommandControlState) -> Result<
         .policy
         .as_ref()
         .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
-    if max_ms > 0 && tx.now.mono_ms.saturating_sub(ctrl.started_at_mono_ms) > max_ms {
+    if max_ms > 0 && tx.now.mono_ms.saturating_sub(ctrl.started_at_mono_ms) >= max_ms {
         return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
     }
     Ok(())
+}
+
+/// P1 #10: Remaining duration in milliseconds for the command owning `task_id`.
+/// Returns `Some(0)` once `now >= command_deadline`, `None` when the task has no duration cap.
+pub(super) fn remaining_command_ms(tx: &Tx<'_>, task_id: &str) -> Option<u64> {
+    let ext = tx.u().tasks.get(task_id)?;
+    let ctrl = tx.u().command_controls.get(&ext.parent_budget)?;
+    let max_ms = tx
+        .u()
+        .policy
+        .as_ref()
+        .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
+    if max_ms == 0 {
+        return None;
+    }
+    let deadline = ctrl.started_at_mono_ms.saturating_add(max_ms);
+    Some(deadline.saturating_sub(tx.now.mono_ms))
 }
 
 /// Creates a graph, or the next version of one. Every way to a plan ends here, and either all
@@ -556,13 +573,12 @@ fn verifier_check(tx: &Tx<'_>, g: &Graph, nodes: &BTreeMap<String, GraphNode>) -
         all_needs.extend(node_needs.iter().cloned());
         if let Some(a) = &n.accepted {
             // P0 #9: Retain the complete set of all upstream + own execution host_ids!
-            if a.executor_hosts.is_empty() {
-                if !a.executor_host.is_empty() {
-                    done.insert(a.executor_host.clone());
-                }
-            } else {
-                done.extend(a.executor_hosts.iter().cloned());
+            // If an accepted node lacks frozen host proof (empty or contains unknown sentinel ""),
+            // verifier_check MUST fail-closed (never reconstruct from current device bindings!).
+            if a.executor_hosts.is_empty() || a.executor_hosts.contains("") {
+                return Err(());
             }
+            done.extend(a.executor_hosts.iter().cloned());
             continue;
         }
         let needs_vec: Vec<String> = node_needs.iter().cloned().collect();
@@ -764,12 +780,15 @@ pub(super) fn cancel(tx: &mut Tx<'_>, mut g: Graph, cause: &str) {
 }
 
 /// Nothing of the graph runs, may run, or has an unknown cost or outcome.
+/// P0 #5: Checks ALL allowances under `g.parent_budget` (including job allowances), not only tasks!
 fn all_settled(tx: &Tx<'_>, g: &Graph) -> bool {
     let u = tx.u();
-    u.tasks_of(&g.id).iter().all(|id| {
-        tx.task(id).is_none_or(|t| is_terminal(t.state) && t.unproven.is_empty())
-            && !u.budget.cost_unknown(id)
-    }) && !u.jobs.values().any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(id, _)| *id == g.id))
+    !u.budget.parent_has_cost_unknown(&g.parent_budget)
+        && u.tasks_of(&g.id).iter().all(|id| {
+            tx.task(id).is_none_or(|t| is_terminal(t.state) && t.unproven.is_empty())
+                && !u.budget.cost_unknown(id)
+        })
+        && !u.jobs.values().any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(id, _)| *id == g.id))
         && !effects_v2::unresolved_for_graph(tx, &g.id)
 }
 
@@ -819,6 +838,10 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
     if tx.base.dispatch_paused {
         return;
     }
+    // P0 #5: Block graph advancement while ANY allowance under the parent budget is CostUnknown/overrun!
+    if tx.u().budget.parent_has_cost_unknown(&g.parent_budget) {
+        return;
+    }
     let mut nodes = tx.u().nodes_of(&g.id, g.version);
     let (mut failed, mut live) = (false, false);
     for id in nodes.keys().cloned().collect::<Vec<_>>() {
@@ -827,27 +850,34 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
             continue;
         };
         if t.state == TaskState::Succeeded {
-            // P0 #4: Only accept a node once stop proof, billing, and effects are settled AND
-            // this version's verification job passed!
-            if !t.unproven.is_empty() || tx.u().budget.cost_unknown(&t.id) || tx.has_unresolved_effects(&t.id)
+            // P0 #4 & #5: Only accept a node once stop proof, ALL parent/task billing, and effects
+            // are settled AND this version's verification job passed!
+            if !t.unproven.is_empty()
+                || tx.u().budget.cost_unknown(&t.id)
+                || tx.u().budget.parent_has_cost_unknown(&g.parent_budget)
+                || tx.has_unresolved_effects(&t.id)
             {
                 live = true;
                 continue;
             }
             let Some(job) = jobs::passed_verification(tx, &t, Some((&g.id, g.version))) else { continue };
             let executor_hosts = jobs::all_upstream_hosts(tx, &t.id);
+            // P0 #9: Never accept a node with missing frozen historical host_id!
+            if executor_hosts.is_empty() || executor_hosts.contains("") {
+                live = true;
+                continue;
+            }
             let executor = t
                 .last_attempt
                 .as_ref()
                 .and_then(|a| tx.attempt(a))
-                .map(|a| {
-                    if !a.host_id.is_empty() {
-                        a.host_id
-                    } else {
-                        tx.u().host_of(&a.runner).unwrap_or_default().to_owned()
-                    }
-                })
+                .filter(|a| !a.host_id.is_empty() && a.host_binding_gen > 0)
+                .map(|a| a.host_id)
                 .unwrap_or_default();
+            if executor.is_empty() {
+                live = true;
+                continue;
+            }
             n.accepted = Some(NodeAcceptance {
                 task: t.id.clone(),
                 manifest: t.manifest.clone(),
@@ -877,12 +907,25 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
     if failed {
         return;
     }
+    // P1 #10: Refuse launching new downstream nodes once the command duration cap has elapsed!
+    if let Some(ctrl) = tx.u().command_controls.get(&g.parent_budget)
+        && check_duration(tx, ctrl).is_err()
+    {
+        return;
+    }
     let specs = g.plan.nodes.clone();
     for spec in &specs {
         let Some(n) = nodes.get(&spec.node_id) else { continue };
         if n.task.is_some() || n.accepted.is_some() || !ready(g, n, &nodes) {
             continue;
         }
+        // P0 #3: Revalidate current trusted verification template BEFORE creating a node task;
+        // NEVER fall back to raw plan text if the template was removed or changed via SetPolicy!
+        let Some(tmpl) =
+            tx.u().policy.as_ref().and_then(|p| resolve_verify_template(p, &spec.verify_cmd).ok())
+        else {
+            return set(tx, g, GraphStatus::Paused, Some(GraphWait::NoIndependentVerifierAvailable), "");
+        };
         // Set 1 to set 2: the node gets a task, and with it its paths, only when they are free.
         if path_holder(tx, "", &g.root.repo_id, &n.write_paths).is_some() {
             if !n.waiting_path {
@@ -902,7 +945,7 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
         {
             continue;
         }
-        let n = start_node(tx, g, spec, n.clone(), &nodes);
+        let n = start_node(tx, g, spec, &tmpl, n.clone(), &nodes);
         nodes.insert(spec.node_id.clone(), n);
     }
 }
@@ -911,6 +954,7 @@ fn start_node(
     tx: &mut Tx<'_>,
     g: &Graph,
     spec: &v1::GraphNodeSpec,
+    tmpl: &VerifyTemplate,
     mut n: GraphNode,
     nodes: &BTreeMap<String, GraphNode>,
 ) -> GraphNode {
@@ -918,13 +962,10 @@ fn start_node(
         ctrl.subagents_spawned += 1;
         tx.put_u(UnifiedChange::CommandControl(ctrl));
     }
-    let tmpl = tx.u().policy.as_ref().and_then(|p| resolve_verify_template(p, &spec.verify_cmd).ok());
     let mut needs = spec.needs.clone();
-    if let Some(t) = &tmpl {
-        for req in &t.required_needs {
-            if !needs.contains(req) {
-                needs.push(req.clone());
-            }
+    for req in &tmpl.required_needs {
+        if !needs.contains(req) {
+            needs.push(req.clone());
         }
     }
     let mut salt = 0;
@@ -952,10 +993,10 @@ fn start_node(
         repo_id: g.root.repo_id.clone(),
         write_paths: n.write_paths.clone(),
         read_paths: n.read_paths.clone(),
-        verify_cmd: tmpl.as_ref().map_or_else(|| spec.verify_cmd.clone(), |t| t.command.clone()),
-        verify_template_id: tmpl.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
-        requires_history_access: tmpl.as_ref().is_some_and(|t| t.requires_history_access),
-        mac_only_verify: tmpl.as_ref().is_some_and(|t| t.mac_only),
+        verify_cmd: tmpl.command.clone(),
+        verify_template_id: tmpl.id.clone(),
+        requires_history_access: tmpl.requires_history_access,
+        mac_only_verify: tmpl.mac_only,
         engine: spec.engine.clone(),
         model: spec.model.clone(),
         policy_digest: n.policy_digest,
@@ -977,8 +1018,9 @@ fn start_node(
 }
 
 /// Set 2: the task or job whose paths would collide, other than `me`.
-/// P0 #4: Retains path locks while ANY task on that path is non-terminal, has unproven stop,
-/// has `CostUnknown`, or has unresolved effects!
+/// P0 #4 & #5: Retains path locks while ANY task on that path is non-terminal, has unproven stop,
+/// has task or parent-level `CostUnknown`/overrun, or has unresolved effects, AND while ANY job
+/// occupies a slot OR has a `CostUnknown`/overrun allowance on overlapping paths!
 pub(super) fn path_holder(tx: &Tx<'_>, me: &str, repo: &str, paths: &[String]) -> Option<String> {
     let u = tx.u();
     let task = u.tasks.values().find(|x| {
@@ -993,18 +1035,80 @@ pub(super) fn path_holder(tx: &Tx<'_>, me: &str, repo: &str, paths: &[String]) -
                     && (!is_terminal(t.state)
                         || !t.unproven.is_empty()
                         || u.budget.cost_unknown(&x.task)
+                        || u.budget.parent_has_cost_unknown(&x.parent_budget)
                         || tx.has_unresolved_effects(&x.task))
             })
     });
     let job = || {
         u.jobs.values().find(|j| {
-            j.occupies_slot()
+            let locked_cost = u.budget.holder_cost_unknown(&j.assignment_id)
+                || u.budget.parent_has_cost_unknown(&j.parent_budget);
+            (j.occupies_slot() || locked_cost)
                 && j.task.as_deref() != Some(me)
                 && j.repo_id == repo
                 && paths_overlap(&j.paths, paths)
         })
     };
     task.map(|t| t.task.clone()).or_else(|| job().map(|j| j.assignment_id.clone()))
+}
+
+/// P0 #4: Shared repo/path conflict gate checked BEFORE assigning ANY verification/build/integration
+/// job (`NodeVerify`, `ComposeBaseline`, `BuildCandidate`, `IntegrateGraph`), excluding ONLY the
+/// job's own subject!
+pub(super) fn job_path_conflict(tx: &Tx<'_>, j: &VerificationJob) -> Option<String> {
+    if j.paths.is_empty() {
+        return None;
+    }
+    let u = tx.u();
+    let own_task = j.task.as_deref();
+    let own_graph = j.graph.as_ref().map(|(gid, _)| gid.as_str());
+    let task_conflict = u.tasks.values().find(|x| {
+        if own_task == Some(x.task.as_str()) {
+            return false;
+        }
+        if own_task.is_none()
+            && own_graph.is_some()
+            && x.node.as_ref().is_some_and(|n| Some(n.graph_id.as_str()) == own_graph)
+        {
+            return false;
+        }
+        x.repo_id == j.repo_id
+            && paths_overlap(&x.write_paths, &j.paths)
+            && tx.task(&x.task).is_some_and(|t| {
+                let admitted = x.node.is_some() || t.last_attempt.is_some();
+                admitted
+                    && (!is_terminal(t.state)
+                        || !t.unproven.is_empty()
+                        || u.budget.cost_unknown(&x.task)
+                        || u.budget.parent_has_cost_unknown(&x.parent_budget)
+                        || tx.has_unresolved_effects(&x.task))
+            })
+    });
+    if let Some(t) = task_conflict {
+        return Some(t.task.clone());
+    }
+    u.jobs
+        .values()
+        .find(|other| {
+            if other.assignment_id == j.assignment_id {
+                return false;
+            }
+            if own_task.is_some() && other.task.as_deref() == own_task {
+                return false;
+            }
+            if own_task.is_none()
+                && own_graph.is_some()
+                && other.graph.as_ref().is_some_and(|(gid, _)| Some(gid.as_str()) == own_graph)
+            {
+                return false;
+            }
+            let locked_cost = u.budget.holder_cost_unknown(&other.assignment_id)
+                || u.budget.parent_has_cost_unknown(&other.parent_budget);
+            (other.occupies_slot() || locked_cost)
+                && other.repo_id == j.repo_id
+                && paths_overlap(&other.paths, &j.paths)
+        })
+        .map(|other| other.assignment_id.clone())
 }
 
 /// Physical instances of a graph, over all versions: what counts against its concurrency.
@@ -1046,7 +1150,7 @@ pub(super) fn node_may_run(tx: &Tx<'_>, key: &NodeRef) -> bool {
 // -------------------------------------------------------------- integration
 
 /// Requires a passing verification of every node under the current version, plus settled
-/// stop proofs, billing, and effects across all graph tasks (P0 #4).
+/// stop proofs, ALL parent/graph billing, and effects (P0 #4 & #5).
 fn integrate(tx: &mut Tx<'_>, g: &mut Graph) {
     let nodes = tx.u().nodes_of(&g.id, g.version);
     let complete = g.plan.nodes.iter().all(|s| nodes.get(&s.node_id).is_some_and(|n| n.accepted.is_some()));
@@ -1056,17 +1160,24 @@ fn integrate(tx: &mut Tx<'_>, g: &mut Graph) {
     if effects_v2::unresolved_for_graph(tx, &g.id) {
         return set(tx, g, GraphStatus::ReadyToIntegrate, Some(GraphWait::PublishUnknown), "");
     }
-    let clean = tx.u().tasks_of(&g.id).iter().all(|tid| {
-        tx.task(tid).is_none_or(|t| t.unproven.is_empty())
-            && !tx.u().budget.cost_unknown(tid)
-            && !tx.has_unresolved_effects(tid)
-    }) && !tx
-        .u()
-        .jobs
-        .values()
-        .any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(gid, _)| gid == &g.id));
+    let clean = !tx.u().budget.parent_has_cost_unknown(&g.parent_budget)
+        && tx.u().tasks_of(&g.id).iter().all(|tid| {
+            tx.task(tid).is_none_or(|t| t.unproven.is_empty())
+                && !tx.u().budget.cost_unknown(tid)
+                && !tx.has_unresolved_effects(tid)
+        })
+        && !tx
+            .u()
+            .jobs
+            .values()
+            .any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(gid, _)| gid == &g.id));
     if !clean {
         return set(tx, g, GraphStatus::ReadyToIntegrate, Some(GraphWait::StopProof), "");
+    }
+    // P0 #3: Revalidate combo_test_cmd template BEFORE starting integration (never fall back to raw text!).
+    if tx.u().policy.as_ref().and_then(|p| resolve_verify_template(p, &g.plan.combo_test_cmd).ok()).is_none()
+    {
+        return set(tx, g, GraphStatus::Paused, Some(GraphWait::NoIndependentVerifierAvailable), "");
     }
     g.integration_gen += 1;
     g.candidate = None;
@@ -1075,6 +1186,10 @@ fn integrate(tx: &mut Tx<'_>, g: &mut Graph) {
 }
 
 fn integration_result(tx: &mut Tx<'_>, g: &mut Graph) {
+    // P0 #5: Block integration progression if ANY allowance under the parent budget is CostUnknown/overrun!
+    if tx.u().budget.parent_has_cost_unknown(&g.parent_budget) {
+        return;
+    }
     let mine = |kind| {
         tx.u()
             .jobs

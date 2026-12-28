@@ -28,6 +28,8 @@ fn wire_kind(k: EffectKind) -> EffectKindV2 {
 }
 
 /// Everything the person agreed to. Computed again from the ledger at the moment of use.
+/// P0 #6: Includes `candidate_kind`, `integration_gen`, `policy_generation`, `expires_at_ms`,
+/// `test_log_object_sha256`, and `publish_ref` (per `m4a-contracts-and-probes.md:1645-1666`).
 pub fn binding_digest(e: &EffectV2) -> Digest32 {
     let c = Canon::new("wovra/effect-binding/v2").str(&e.action_id).num(wire_kind(e.kind) as u64);
     let c = match &e.subject {
@@ -35,7 +37,14 @@ pub fn binding_digest(e: &EffectV2) -> Digest32 {
         EffectSubject::Graph(g, v) => c.str("graph").str(g).num(*v),
         EffectSubject::TaskPublish(k) => c.str("task-publish").str(k),
     };
-    let c = c.str(&e.session).str(&e.target).str(&e.expected_old).bytes(&e.params_digest).num(e.trust as u64);
+    let c = c
+        .str(&e.session)
+        .str(&e.target)
+        .str(&e.expected_old)
+        .bytes(&e.params_digest)
+        .num(e.trust as u64)
+        .num(e.bound_policy_generation)
+        .num(e.bound_expires_at_ms);
     match &e.publish {
         Some(b) => c.bytes(&publish_digest(b)),
         None => c.str(""),
@@ -52,6 +61,7 @@ fn publish_digest(b: &PublishBinding) -> Digest32 {
         .str(&r.target_branch)
         .str(&r.expected_target_sha)
         .num(c.integration_gen)
+        .str(&c.candidate_kind)
         .str(&c.candidate_sha)
         .bytes(&c.bundle_sha256)
         .bytes(&c.diff_object_sha256)
@@ -115,12 +125,15 @@ fn put_approval(tx: &mut Tx<'_>, a: ApprovalV2, e: &EffectV2, cause: &str) {
 fn ask(tx: &mut Tx<'_>, e: &mut EffectV2, cause: &str) {
     let w = tx.ws().clone();
     tx.edit_ws(|w| w.next_approval_no += 1);
+    let expires_at_ms = tx.now.wall_ms + w.limits.approval_ttl_ms;
+    e.bound_policy_generation = w.policy_generation;
+    e.bound_expires_at_ms = expires_at_ms;
     let a = ApprovalV2 {
         id: format!("ap/{}.{}", incarnation(w.epoch), w.next_approval_no),
         action_id: e.action_id.clone(),
         binding_digest: binding_digest(e),
         policy_generation: w.policy_generation,
-        expires_at_ms: tx.now.wall_ms + w.limits.approval_ttl_ms,
+        expires_at_ms,
         state: ApprovalState::Pending,
         decided_by: None,
     };
@@ -248,32 +261,25 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
         }
         EffectSubject::Graph(id, version) => {
             let g = u.graphs.get(id).ok_or_else(|| Reject::new(ErrorCode::NotFound, "no such graph"))?;
-            let passed = |kind| {
-                u.jobs.values().any(|j| {
-                    j.kind == kind
-                        && j.passed()
-                        && j.graph == Some((id.clone(), *version))
-                        && j.integration_gen == g.integration_gen
-                })
-            };
             let nodes = u.nodes_of(id, *version);
             let complete = nodes.len() == g.plan.nodes.len() && nodes.values().all(|n| n.accepted.is_some());
-            // P0 #4: Every task and job of this graph (across all versions) must have settled stop
-            // proof, settled billing (no CostUnknown / overrun), and no unresolved task effects.
-            let graph_clean = u.tasks_of(id).iter().all(|tid| {
-                tx.task(tid).is_none_or(|t| t.unproven.is_empty())
-                    && !u.budget.cost_unknown(tid)
-                    && !tx.has_unresolved_effects(tid)
-            }) && !u
-                .jobs
-                .values()
-                .any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(gid, _)| gid == id));
+            // P0 #4 & #5: Every task, job, AND parent-budget allowance of this graph (across all
+            // versions, including BuildCandidate/NodeVerify/IntegrateGraph allowances!) must be
+            // settled with zero CostUnknown / overrun / unproven stop / unresolved task effects.
+            let graph_clean = !u.budget.parent_has_cost_unknown(&g.parent_budget)
+                && u.tasks_of(id).iter().all(|tid| {
+                    tx.task(tid).is_none_or(|t| t.unproven.is_empty())
+                        && !u.budget.cost_unknown(tid)
+                        && !tx.has_unresolved_effects(tid)
+                })
+                && !u
+                    .jobs
+                    .values()
+                    .any(|j| j.occupies_slot() && j.graph.as_ref().is_some_and(|(gid, _)| gid == id));
             if g.version != *version
                 || g.status != GraphStatus::AwaitingPublishApproval
                 || !complete
                 || !graph_clean
-                || !passed(JobKind::BuildCandidate)
-                || !passed(JobKind::IntegrateGraph)
             {
                 return Err(conflict("the graph is not ready to be published"));
             }
@@ -281,9 +287,66 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
             if candidate.integration_gen != g.integration_gen {
                 return Err(conflict("the candidate is out of date"));
             }
+            // P0 #6: Full rebinding of NodeVerify, BuildCandidate, and IntegrateGraph receipts!
+            let all_node_receipts_ok = nodes.values().all(|n| {
+                n.accepted.as_ref().is_some_and(|acc| {
+                    u.jobs.values().any(|j| {
+                        j.kind == JobKind::NodeVerify
+                            && j.passed()
+                            && j.task.as_ref() == Some(&acc.task)
+                            && j.manifest == acc.manifest
+                            && j.graph.as_ref().is_some_and(|(gid, v)| gid == id && *v <= *version)
+                            && j.receipt.as_ref().is_some_and(|r| {
+                                !r.result_commit.is_empty() && r.log_object_sha256 != [0; 32]
+                            })
+                    })
+                })
+            });
+            if !all_node_receipts_ok {
+                return Err(conflict("matching NodeVerify receipt is missing"));
+            }
+            let build = u
+                .jobs
+                .values()
+                .find(|j| {
+                    j.kind == JobKind::BuildCandidate
+                        && j.passed()
+                        && j.graph == Some((id.clone(), *version))
+                        && j.integration_gen == g.integration_gen
+                        && j.receipt.as_ref().is_some_and(|r| {
+                            r.result_commit == candidate.candidate_sha
+                                && r.log_object_sha256 != [0; 32]
+                                && r.candidate.as_ref().is_some_and(|bc| {
+                                    bc.integration_gen == candidate.integration_gen
+                                        && bc.candidate_kind == candidate.candidate_kind
+                                        && bc.candidate_sha == candidate.candidate_sha
+                                        && bc.bundle_sha256 == candidate.bundle_sha256
+                                        && bc.diff_object_sha256 == candidate.diff_object_sha256
+                                        && bc.diff_complete
+                                        && bc.publish_ref == candidate.publish_ref
+                                })
+                        })
+                })
+                .ok_or_else(|| conflict("matching BuildCandidate receipt is missing"))?;
+            let integ = u
+                .jobs
+                .values()
+                .find(|j| {
+                    j.kind == JobKind::IntegrateGraph
+                        && j.passed()
+                        && j.graph == Some((id.clone(), *version))
+                        && j.integration_gen == g.integration_gen
+                        && j.receipt.as_ref().is_some_and(|r| {
+                            r.result_commit == candidate.candidate_sha
+                                && r.result_digest == candidate.test_digest
+                                && r.log_object_sha256 == candidate.test_log_object_sha256
+                        })
+                })
+                .ok_or_else(|| conflict("matching IntegrateGraph receipt is missing"))?;
+            let trust = weaker(g.trust, weaker(build.trust(), integ.trust()));
             Publishable {
                 session: g.session.clone(),
-                trust: g.trust,
+                trust,
                 binding: PublishBinding { root: g.root.clone(), candidate },
             }
         }
@@ -295,6 +358,10 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
                     "a node is only published with its graph",
                 ));
             }
+            let ext = u.tasks.get(&p.task).ok_or_else(|| conflict("missing task metadata"))?;
+            if u.budget.parent_has_cost_unknown(&ext.parent_budget) {
+                return Err(conflict("command budget has unresolved unknown cost or overrun"));
+            }
             let t = tx
                 .task(&p.task)
                 .filter(|t| {
@@ -305,7 +372,16 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
                 })
                 .ok_or_else(|| conflict("the task has not succeeded or has unsettled stop/cost/effects"))?;
             let check = jobs::passed_verification(tx, &t, None)
-                .ok_or_else(|| conflict("the result was not verified"))?;
+                .filter(|j| {
+                    j.receipt
+                        .as_ref()
+                        .is_some_and(|r| !r.result_commit.is_empty() && r.log_object_sha256 != [0; 32])
+                })
+                .ok_or_else(|| conflict("the result was not verified with complete evidence"))?;
+            let candidate = p.candidate.clone().ok_or_else(|| conflict("there is no candidate"))?;
+            if candidate.integration_gen != p.integration_gen {
+                return Err(conflict("the candidate is out of date"));
+            }
             let build = u
                 .jobs
                 .values()
@@ -315,9 +391,13 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
                         && j.publish_key.as_ref() == Some(key)
                         && j.integration_gen == p.integration_gen
                         && j.manifest == t.manifest
+                        && j.receipt.as_ref().is_some_and(|r| {
+                            r.candidate.as_ref() == Some(&candidate)
+                                && r.result_commit == candidate.candidate_sha
+                                && r.log_object_sha256 != [0; 32]
+                        })
                 })
-                .ok_or_else(|| conflict("the candidate was not built"))?;
-            let candidate = p.candidate.clone().ok_or_else(|| conflict("there is no candidate"))?;
+                .ok_or_else(|| conflict("matching BuildCandidate receipt is missing"))?;
             Publishable {
                 session: t.session,
                 trust: weaker(check.trust(), build.trust()),
@@ -328,6 +408,7 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
     let c = &ready.binding.candidate;
     let target_ref = format!("refs/heads/{}", ready.binding.root.target_branch);
     if !c.diff_complete
+        || c.candidate_kind.trim().is_empty()
         || c.candidate_sha.is_empty()
         || c.bundle_sha256 == [0; 32]
         || c.diff_object_sha256 == [0; 32]
@@ -378,6 +459,8 @@ pub(super) fn propose_publish(tx: &mut Tx<'_>, s: EffectSubject, cause: &str) ->
             publish: Some(p.binding),
             state: EffectState::Proposed,
             approval: None,
+            bound_policy_generation: 0,
+            bound_expires_at_ms: 0,
             send_gen: 0,
             receipt: String::new(),
         },
@@ -419,6 +502,15 @@ pub(super) fn decide(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::DecideV2) -
         return Err(conflict("approval expired"));
     }
     let approve = m.verdict == Verdict::Approve as i32;
+    // P0 #5: Refuse approving a GitPublish whose parent/graph has any CostUnknown/overrun allowance!
+    // (For Task ExternalRemote, approval-before-exit is allowed to transition to Authorized while
+    // resume & ConsumeAuthorization strictly enforce stop-proof and settled billing.)
+    if approve && e.kind == EffectKind::GitPublish {
+        let p = publishable(tx, &e.subject)?;
+        if e.publish.as_ref() != Some(&p.binding) || e.trust != p.trust {
+            return Err(conflict("the result changed since it was shown"));
+        }
+    }
     a.state = if approve { ApprovalState::Approved } else { ApprovalState::Refused };
     a.decided_by = Some(d.id.clone());
     e.state = if approve { EffectState::Authorized } else { EffectState::Denied };
@@ -462,7 +554,10 @@ pub(super) fn consume(tx: &mut Tx<'_>, action_id: &str, cause: &str) -> Result<E
     }
     match &e.subject {
         EffectSubject::Task(t) => {
-            if tx.u().tasks.get(t).is_some_and(lead::is_lead) {
+            let Some(ext) = tx.u().tasks.get(t) else {
+                return Err(conflict("missing task metadata"));
+            };
+            if lead::is_lead(ext) {
                 return Err(Reject::new(
                     ErrorCode::PermissionDenied,
                     "lead turns may not consume external effect authorizations",
@@ -474,6 +569,7 @@ pub(super) fn consume(tx: &mut Tx<'_>, action_id: &str, cause: &str) -> Result<E
                     && !t.pause_requested
                     && t.unproven.is_empty()
                     && !tx.u().budget.cost_unknown(&t.id)
+                    && !tx.u().budget.parent_has_cost_unknown(&ext.parent_budget)
             });
             if !running {
                 return Err(conflict("the task is not running or has unsettled stop/cost"));
@@ -527,28 +623,23 @@ fn status(e: &EffectV2) -> Body {
     })
 }
 
-/// A runner asks for an external action via the wire message. Home persists the canonical
-/// request and derives both `params_digest` and durable `intent_key` authoritatively (P0 #2).
-pub(super) fn request(tx: &mut Tx<'_>, t: Task, a: Attempt, m: &v1::EffectRequestV2) -> Result<(), Reject> {
+/// P0 #2: Refuse digest-only wire `EffectRequestV2` requests! Wire `v1::EffectRequestV2` carries
+/// only a caller-supplied `params_digest` without a typed canonical request payload or non-zero
+/// `durable_call_seq`. Callers MUST submit typed canonical requests via `Input::RequestEffectV2`.
+pub(super) fn request(tx: &mut Tx<'_>, t: Task, _a: Attempt, m: &v1::EffectRequestV2) -> Result<(), Reject> {
+    if tx.u().tasks.get(&t.id).is_some_and(lead::is_lead) {
+        return Err(Reject::new(ErrorCode::PermissionDenied, "lead turns may not request external effects"));
+    }
     if m.kind != EffectKindV2::ExternalRemote as i32 {
         return Err(Reject::new(
             ErrorCode::PermissionDenied,
             "publishing needs a completed graph or task, not a running one",
         ));
     }
-    if m.action_id.is_empty() || m.target.is_empty() || m.params_digest.is_empty() {
-        return Err(Reject::new(ErrorCode::InvalidMessage, "effect request missing canonical fields"));
-    }
-    let req = CanonicalEffectRequest {
-        kind: EffectKind::ExternalRemote,
-        target: m.target.clone(),
-        expected_old: m.expected_old.clone(),
-        canonical_payload: m.params_digest.clone(),
-        origin_call_id: m.action_id.clone(),
-        durable_call_seq: 0,
-    };
-    let claimed = VerificationTrust::try_from(m.verification_trust).unwrap_or_default();
-    request_canonical(tx, t, a, req, &m.checkpoint, m.last_chunk, claimed)
+    Err(Reject::new(
+        ErrorCode::InvalidMessage,
+        "digest-only wire EffectRequestV2 is refused; submit a typed CanonicalEffectRequest with non-zero durable_call_seq",
+    ))
 }
 
 /// Authoritative typed external effect entry point: rejects lead turns, persists the canonical
@@ -577,11 +668,12 @@ pub(super) fn request_canonical(
     }
     if req.target.is_empty()
         || req.canonical_payload.is_empty()
-        || (req.origin_call_id.is_empty() && req.durable_call_seq == 0)
+        || req.origin_call_id.is_empty()
+        || req.durable_call_seq == 0
     {
         return Err(Reject::new(
             ErrorCode::InvalidMessage,
-            "canonical effect request requires target, payload, and call identity",
+            "canonical effect request requires target, non-empty payload, origin_call_id, and non-zero durable_call_seq",
         ));
     }
     if t.cancel_requested || t.pause_requested {
@@ -641,6 +733,8 @@ pub(super) fn request_canonical(
             publish: None,
             state: EffectState::Proposed,
             approval: None,
+            bound_policy_generation: 0,
+            bound_expires_at_ms: 0,
             send_gen: 0,
             receipt: String::new(),
         },
@@ -744,16 +838,69 @@ pub(super) fn published(
     if !mine || *binding != binding_digest(&e) {
         return Err(Reject::new(ErrorCode::PermissionDenied, "not the publisher of this action"));
     }
+    if let RemoteOutcome::Done { receipt } = outcome
+        && receipt.trim().is_empty()
+    {
+        return Err(Reject::new(ErrorCode::InvalidMessage, "publish receipt must be non-empty"));
+    }
     apply_remote_outcome(tx, e, send_gen, outcome)
 }
 
+/// Generic probe handler for `EffectKind::ExternalRemote` only.
+/// P0 #7: `EffectKind::GitPublish` MUST NOT be settled by generic `ProbeV2`; it must go through
+/// `publish_probed` (`Input::PublishProbe`) authenticated by the frozen authoritative publisher!
 pub(super) fn probed(
     tx: &mut Tx<'_>,
     action_id: &str,
     send_gen: u64,
     outcome: &ProbeOutcome,
 ) -> Result<(), Reject> {
-    let mut e = sent(tx, action_id, send_gen)?;
+    let e = sent(tx, action_id, send_gen)?;
+    if e.kind == EffectKind::GitPublish {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "GitPublish reconciliation must come from the frozen authoritative publisher via PublishProbe",
+        ));
+    }
+    apply_probe_outcome(tx, e, outcome)
+}
+
+/// P0 #7: Publisher-authenticated reconciliation probe for `EffectKind::GitPublish`, verifying
+/// `(publisher_device, send_gen, binding_digest, publish_ref, candidate_sha, durable_receipt)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_probed(
+    tx: &mut Tx<'_>,
+    d: &Device,
+    action_id: &str,
+    send_gen: u64,
+    binding: &Digest32,
+    publish_ref: &str,
+    candidate_sha: &str,
+    outcome: &ProbeOutcome,
+) -> Result<(), Reject> {
+    let e = sent(tx, action_id, send_gen)?;
+    let Some(p) = e.publish.as_ref().filter(|_| e.kind == EffectKind::GitPublish) else {
+        return Err(Reject::new(ErrorCode::PermissionDenied, "not a git publish effect"));
+    };
+    if p.root.publisher_device != d.id
+        || *binding != binding_digest(&e)
+        || publish_ref != p.candidate.publish_ref
+        || candidate_sha != p.candidate.candidate_sha
+    {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "publish probe does not match frozen publisher, binding, ref, or candidate SHA",
+        ));
+    }
+    if let ProbeOutcome::Found { receipt } = outcome
+        && receipt.trim().is_empty()
+    {
+        return Err(Reject::new(ErrorCode::InvalidMessage, "publish probe Found requires durable receipt"));
+    }
+    apply_probe_outcome(tx, e, outcome)
+}
+
+fn apply_probe_outcome(tx: &mut Tx<'_>, mut e: EffectV2, outcome: &ProbeOutcome) -> Result<(), Reject> {
     if e.state != EffectState::Unknown {
         return Err(conflict("the outcome is not in question"));
     }
