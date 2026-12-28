@@ -1,3 +1,4 @@
+use prost::Message;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -7,7 +8,6 @@ use std::{
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
-use prost::Message;
 use wovrad::local_v1::{
     LocalRequest, LocalResponse, M1CallRequest, local_request::Body as Req, local_response::Body as Res,
 };
@@ -29,7 +29,8 @@ impl Env {
         let repo = dir.join("repo");
         fs::create_dir(&repo).unwrap();
         fs::create_dir(dir.join("home")).unwrap();
-        let env = Self { sock: dir.join("run/d.sock"), db: dir.join("data/replica.db"), repo, dir, _tmp: tmp };
+        let env =
+            Self { sock: dir.join("run/d.sock"), db: dir.join("data/replica.db"), repo, dir, _tmp: tmp };
         env.git(&["init", "-q", "-b", "main"]);
         fs::write(env.repo.join("a.txt"), "a\n").unwrap();
         env.git(&["add", "-A"]);
@@ -59,11 +60,17 @@ impl Env {
     /// Installs a fake Codex and a login for it.
     pub fn fake_codex(&self, body: &str) {
         let bin = self.dir.join("codex");
-        fs::write(&bin, format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo fake; exit 0; }}\ncat >/dev/null\n{body}\n"))
-            .unwrap();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo fake; exit 0; }}\ncat >/dev/null\n{body}\n"
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir_all(self.dir.join("home/.codex")).unwrap();
-        fs::write(self.dir.join("home/.codex/auth.json"), r#"{"OPENAI_API_KEY":"sk-test-0123456789abcdef"}"#).unwrap();
+        fs::write(self.dir.join("home/.codex/auth.json"), r#"{"OPENAI_API_KEY":"sk-test-0123456789abcdef"}"#)
+            .unwrap();
     }
 
     pub fn connect(&self) -> Client {
@@ -138,7 +145,16 @@ impl Client {
     pub fn send(&mut self, body: Req) -> u64 {
         let id = self.next;
         self.next += 1;
-        self.stream.write_all(&wovrad::encode_frame(&LocalRequest { request_id: id, auth_token: String::new(), body: Some(body) }).unwrap()).unwrap();
+        self.stream
+            .write_all(
+                &wovrad::encode_frame(&LocalRequest {
+                    request_id: id,
+                    auth_token: String::new(),
+                    body: Some(body),
+                })
+                .unwrap(),
+            )
+            .unwrap();
         id
     }
 
@@ -172,7 +188,12 @@ impl Client {
     }
 
     pub fn m1(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        m1_result(self.request(Req::M1Call(M1CallRequest { method: method.into(), params_json: params.to_string() })))
+        m1_result(
+            self.request(Req::M1Call(M1CallRequest {
+                method: method.into(),
+                params_json: params.to_string(),
+            })),
+        )
     }
 
     #[track_caller]

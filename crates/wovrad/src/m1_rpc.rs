@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use wovra_m1::{
     ApprovalBinding, AuthenticatedSession, DemoMode, ErrorCode, LayoutConfig, M1Engine, M1Error, MemoryScope,
-    MemorySource, NewProposal, NewTask, PluginManifest, Result, views::{DiffQuery, memory_views},
+    MemorySource, NewProposal, NewTask, PluginManifest, Result,
+    views::{DiffQuery, memory_views},
 };
 
 /// Methods that may run processes or wait for workers. Each gets its own task, so it never
@@ -31,7 +32,8 @@ pub fn is_slow(method: &str) -> bool {
 
 fn args<T: DeserializeOwned>(params: &str) -> Result<T> {
     let text = if params.trim().is_empty() { "{}" } else { params };
-    serde_json::from_str(text).map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))
+    serde_json::from_str(text)
+        .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T> {
@@ -189,7 +191,8 @@ impl Query {
             MemoryScope::BuddyPrivate { buddy_id, .. } => (None, Some(buddy_id)),
             _ => (None, None),
         };
-        let agrees = |given: &Option<String>, scope: Option<&String>| given.is_none() || given.as_ref() == scope;
+        let agrees =
+            |given: &Option<String>, scope: Option<&String>| given.is_none() || given.as_ref() == scope;
         if agrees(&self.project_id, project) && agrees(&self.buddy_id, buddy) {
             return Ok(());
         }
@@ -235,7 +238,12 @@ struct Exec {
 }
 
 /// Runs one method. Blocking; call it from a blocking thread.
-pub fn call(engine: &Arc<M1Engine>, session: &AuthenticatedSession, method: &str, params: &str) -> Result<Value> {
+pub fn call(
+    engine: &Arc<M1Engine>,
+    session: &AuthenticatedSession,
+    method: &str,
+    params: &str,
+) -> Result<Value> {
     // Every method here is a user action. Workers have no transport to reach it.
     session.require_user()?;
     match method {
@@ -366,7 +374,9 @@ pub fn call(engine: &Arc<M1Engine>, session: &AuthenticatedSession, method: &str
             let (g, _) = engine.integrate_graph(&a.graph_id, a.approve_merge, a.approval_binding.as_ref())?;
             let mut detail = engine.detail_of(&g)?;
             let mut reply = detail["integration"].take();
-            for (name, field) in [("graph_id", "id"), ("graph_status", "status"), ("graph_version", "version")] {
+            for (name, field) in
+                [("graph_id", "id"), ("graph_status", "status"), ("graph_version", "version")]
+            {
                 reply[name] = detail[field].take();
             }
             Ok(reply)
@@ -406,7 +416,9 @@ fn sample_diff(target_lines: usize) -> String {
         for i in 1..=per_file {
             out.push_str(&match i % 5 {
                 0 => format!("-    // 旧实现行 {i}: 同步阻塞检查（待替换为隔离队列）\n"),
-                1 => format!("+    // 新实现行 {i}: 通过 WriteQueue 与隔离副本提交，支持中文与长 diff 虚拟滚动\n"),
+                1 => format!(
+                    "+    // 新实现行 {i}: 通过 WriteQueue 与隔离副本提交，支持中文与长 diff 虚拟滚动\n"
+                ),
                 _ => format!("     let step_{fi}_{i} = verify_invariant({i});\n"),
             });
         }

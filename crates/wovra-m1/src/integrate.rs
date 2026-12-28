@@ -18,7 +18,9 @@ use crate::{
     codex::{MAX_LOG_BYTES, redact},
     engine::M1Engine,
     error::{ErrorCode, M1Error, Result, fail},
-    git_iso::{BranchState, Composition, GraphRepo, IntegrationOutcome, MANAGED_PREFIX, SourceRepo, zero_oid},
+    git_iso::{
+        BranchState, Composition, GraphRepo, IntegrationOutcome, MANAGED_PREFIX, SourceRepo, zero_oid,
+    },
     graph::{ApprovalBinding, GraphStatus, IntegrationRecord, TaskGraph},
     isolation::{CommandOutput, ISOLATION_LABEL, Isolated},
     memory,
@@ -68,7 +70,9 @@ fn test_digest(generation: u64, candidate: &str, command: &str, out: &CommandOut
 
 impl M1Engine {
     fn repo_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        Arc::clone(self.repo_locks.lock().unwrap_or_else(PoisonError::into_inner).entry(key.into()).or_default())
+        Arc::clone(
+            self.repo_locks.lock().unwrap_or_else(PoisonError::into_inner).entry(key.into()).or_default(),
+        )
     }
 
     /// `approve == false` builds and tests a candidate. `approve == true` publishes the
@@ -101,14 +105,17 @@ impl M1Engine {
             if approve { self.approve(&g, &source, binding)? } else { self.verify(&g, &source)? }
         };
         let outcome = graph.integration.as_ref().map(|r| r.outcome.clone());
-        let outcome = outcome.ok_or_else(|| M1Error::new(ErrorCode::Internal, "integration left no record"))?;
+        let outcome =
+            outcome.ok_or_else(|| M1Error::new(ErrorCode::Internal, "integration left no record"))?;
         Ok((graph, outcome))
     }
 
     /// Whether the branch the work was based on, or the name to publish under, changed.
     fn target_moved(&self, g: &TaskGraph, source: &SourceRepo) -> Result<Option<IntegrationOutcome>> {
         let absent = zero_oid(&g.base_commit);
-        for (branch, expected) in [(&g.target_branch, g.expected_target()), (&g.publish_branch(), absent.clone())] {
+        for (branch, expected) in
+            [(&g.target_branch, g.expected_target()), (&g.publish_branch(), absent.clone())]
+        {
             let actual = match source.branch(branch)? {
                 BranchState::At(sha) => sha,
                 BranchState::Missing => absent.clone(),
@@ -181,7 +188,11 @@ impl M1Engine {
             Composition::Conflict { node_id, files, message } => {
                 let mut r = record(
                     g,
-                    IntegrationOutcome::TextConflict { node_id, conflicting_files: files, message: message.clone() },
+                    IntegrationOutcome::TextConflict {
+                        node_id,
+                        conflicting_files: files,
+                        message: message.clone(),
+                    },
                 );
                 r.message = message;
                 return self.store_record(g, GraphStatus::Conflict, r, &empty());
@@ -200,7 +211,10 @@ impl M1Engine {
             message: message.into(),
             ..record(
                 g,
-                IntegrationOutcome::Unverified { candidate_sha: candidate.clone(), merged_nodes: merged_nodes.clone() },
+                IntegrationOutcome::Unverified {
+                    candidate_sha: candidate.clone(),
+                    merged_nodes: merged_nodes.clone(),
+                },
             )
         };
         let Some(command) = g.combo_test_cmd.as_deref() else {
@@ -250,7 +264,13 @@ impl M1Engine {
         self.store_record(&seen, status, r, &diff)
     }
 
-    fn run_combo_test(&self, g: &TaskGraph, repo: &GraphRepo, candidate: &str, command: &str) -> Result<CommandOutput> {
+    fn run_combo_test(
+        &self,
+        g: &TaskGraph,
+        repo: &GraphRepo,
+        candidate: &str,
+        command: &str,
+    ) -> Result<CommandOutput> {
         let dir = self.work.create(&self.db(), WorkdirKind::Integration, &g.id)?;
         let running = self.enlist(&dir.id);
         let result = (|| {
@@ -290,7 +310,10 @@ impl M1Engine {
         let (graph, ()) = store::mutate(&mut self.db(), &seen.id, |tx, g| {
             binding::require(tx, g)?;
             if g.version != seen.version {
-                return fail(ErrorCode::VersionConflict, "the graph changed during verification; verify again");
+                return fail(
+                    ErrorCode::VersionConflict,
+                    "the graph changed during verification; verify again",
+                );
             }
             g.status = status;
             g.last_error = None;
@@ -303,14 +326,23 @@ impl M1Engine {
         Ok(graph)
     }
 
-    fn approve(&self, g: &TaskGraph, source: &SourceRepo, binding: Option<&ApprovalBinding>) -> Result<TaskGraph> {
+    fn approve(
+        &self,
+        g: &TaskGraph,
+        source: &SourceRepo,
+        binding: Option<&ApprovalBinding>,
+    ) -> Result<TaskGraph> {
         if let Some(r) = &g.integration {
             let passed = matches!(
                 r.outcome,
                 IntegrationOutcome::VerifiedCandidate { .. } | IntegrationOutcome::TargetCheckedOut { .. }
             );
             if matches!(r.outcome, IntegrationOutcome::Unverified { .. }) || (passed && !r.tests_run) {
-                let why = if r.message.is_empty() { "no combo test was run for this candidate" } else { &r.message };
+                let why = if r.message.is_empty() {
+                    "no combo test was run for this candidate"
+                } else {
+                    &r.message
+                };
                 return self.refuse_approval(g, ErrorCode::ComboTestRequired, why);
             }
             if passed && !r.diff_complete {
@@ -323,13 +355,24 @@ impl M1Engine {
         let mismatch = ErrorCode::ApprovalBindingMismatch;
         let bound = match (pending, binding) {
             (Some(p), Some(b)) if p == *b => p,
-            (None, _) => return self.refuse_approval(g, mismatch, "there is no verified candidate to approve"),
+            (None, _) => {
+                return self.refuse_approval(g, mismatch, "there is no verified candidate to approve");
+            }
             (_, None) => return self.refuse_approval(g, mismatch, "the approval names no candidate"),
-            _ => return self.refuse_approval(g, mismatch, "the approval does not match the verified candidate"),
+            _ => {
+                return self.refuse_approval(
+                    g,
+                    mismatch,
+                    "the approval does not match the verified candidate",
+                );
+            }
         };
         let repo = self.graph_repo(g)?;
         if !repo.has_commit(&bound.candidate_sha)? {
-            return fail(ErrorCode::UpstreamUnavailable, "the verified candidate is no longer available; verify again");
+            return fail(
+                ErrorCode::UpstreamUnavailable,
+                "the verified candidate is no longer available; verify again",
+            );
         }
         let set_outcome = |outcome: IntegrationOutcome, status: GraphStatus| {
             store::mutate(&mut self.db(), &g.id, |tx, g| {
@@ -362,7 +405,10 @@ impl M1Engine {
         let (_, id) = store::mutate(&mut self.db(), &g.id, |tx, now| {
             binding::require(tx, now)?;
             if now.version != g.version {
-                return fail(ErrorCode::VersionConflict, "the graph changed before the merge; review it again");
+                return fail(
+                    ErrorCode::VersionConflict,
+                    "the graph changed before the merge; review it again",
+                );
             }
             now.status = GraphStatus::Merging;
             let target = format!("{}@{}", intent.target_ref, intent.candidate);
@@ -423,8 +469,12 @@ impl M1Engine {
         if m.repo_key != source.identity().id() {
             return fail(ErrorCode::RepoIdentityMismatch, "the merge was approved for another repository");
         }
-        let Some(branch) = m.target_ref.strip_prefix("refs/heads/").filter(|b| b.starts_with(MANAGED_PREFIX)) else {
-            return fail(ErrorCode::MergeIndeterminate, format!("{:?} is not a branch of this engine", m.target_ref));
+        let Some(branch) = m.target_ref.strip_prefix("refs/heads/").filter(|b| b.starts_with(MANAGED_PREFIX))
+        else {
+            return fail(
+                ErrorCode::MergeIndeterminate,
+                format!("{:?} is not a branch of this engine", m.target_ref),
+            );
         };
         source.verify()?;
         let actual = source.branch(branch)?;
@@ -435,10 +485,14 @@ impl M1Engine {
         };
         if applied {
             let base = self.get_graph(&m.graph_id)?.base_commit;
-            let intact = self.with_scratch(&m.graph_id, |scratch| source.verify_complete(&base, &m.candidate, scratch));
+            let intact = self
+                .with_scratch(&m.graph_id, |scratch| source.verify_complete(&base, &m.candidate, scratch));
             intact.map_err(|e| match e.code() {
                 ErrorCode::Git => {
-                    let what = format!("{branch} was created, but the repository cannot deliver all of it: {}", e.message());
+                    let what = format!(
+                        "{branch} was created, but the repository cannot deliver all of it: {}",
+                        e.message()
+                    );
                     M1Error::new(ErrorCode::MergeIndeterminate, what)
                 }
                 _ => e,
@@ -451,7 +505,8 @@ impl M1Engine {
             let (ledger, status, outcome) = match &actual {
                 _ if applied && g.hands_off() => {
                     let (published_ref, target_branch) = (m.target_ref.clone(), g.target_branch.clone());
-                    let outcome = IntegrationOutcome::HandOffRequired { candidate_sha, published_ref, target_branch };
+                    let outcome =
+                        IntegrationOutcome::HandOffRequired { candidate_sha, published_ref, target_branch };
                     ("applied", GraphStatus::HandedOff, outcome)
                 }
                 _ if applied => {
@@ -469,7 +524,8 @@ impl M1Engine {
                     ("failed", GraphStatus::ReadyToIntegrate, outcome)
                 }
                 BranchState::At(sha) => {
-                    let outcome = IntegrationOutcome::BaseMoved { expected: m.expected.clone(), actual: sha.clone() };
+                    let outcome =
+                        IntegrationOutcome::BaseMoved { expected: m.expected.clone(), actual: sha.clone() };
                     ("failed", GraphStatus::Conflict, outcome)
                 }
             };

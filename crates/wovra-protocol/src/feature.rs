@@ -46,8 +46,9 @@ pub fn command_feature(kind: &command::Kind) -> Option<&'static str> {
     use command::Kind::*;
     match kind {
         Submit(_) | FollowUp(_) | Pause(_) | Resume(_) | Cancel(_) | Decide(_) | DeleteBlock(_)
-        | ResolveTask(_) | ResolveEffect(_) | RevokeDevice(_) | SetSessionAccess(_)
-        | ConfirmIsolation(_) => None,
+        | ResolveTask(_) | ResolveEffect(_) | RevokeDevice(_) | SetSessionAccess(_) | ConfirmIsolation(_) => {
+            None
+        }
         CreateGraph(_) | DecideGraphPlan(_) | CancelGraph(_) | TriggerReplan(_) => {
             Some(FEATURE_UNIFIED_GRAPH_V1)
         }

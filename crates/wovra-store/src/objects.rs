@@ -31,10 +31,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 fn verify_existing_regular_object(dest: &Path, expected_digest: &str) -> Result<u64> {
     let meta = fs::symlink_metadata(dest)?;
     if !meta.file_type().is_file() {
-        return Err(StoreError::Corrupt(format!(
-            "object path {} is not a regular file",
-            dest.display()
-        )));
+        return Err(StoreError::Corrupt(format!("object path {} is not a regular file", dest.display())));
     }
     let mut f = File::open(dest)?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);

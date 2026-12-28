@@ -80,7 +80,8 @@ fn commands_it_cannot_execute_leave_no_trace() {
 
 #[test]
 fn new_feeds_follow_session_access_and_memory_needs_all_of_it() {
-    let reads = |access: &Access, feed: &str| can_read(&device(access.clone()), &feed.parse::<Feed>().unwrap());
+    let reads =
+        |access: &Access, feed: &str| can_read(&device(access.clone()), &feed.parse::<Feed>().unwrap());
     let only = Access::Only(BTreeSet::from(["s1".to_owned()]));
     for feed in ["graph:s1", "approvals:s1", "graph:s2", "approvals:s2"] {
         assert!(reads(&Access::All, feed), "{feed}");

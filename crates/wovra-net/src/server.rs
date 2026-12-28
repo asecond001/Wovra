@@ -13,15 +13,14 @@ use crate::{
     error::{NetError, Result},
     http1::{
         MAX_OBJECT_BYTES, MAX_PAIRING_BODY_BYTES, OBJECT_CHUNK_BYTES, PrefixedStream,
-        parse_content_range_span, read_body, read_request_head, write_head_response,
-        write_json_response, write_json_response_with_headers, write_response,
+        parse_content_range_span, read_body, read_request_head, write_head_response, write_json_response,
+        write_json_response_with_headers, write_response,
     },
     pairing::{
-        CreatedInvite, DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS,
-        PairBeginRequest, PairBeginResponse, PairFinishRequest, PairFinishResponse,
-        PairedIdentity, PendingPairingSummary, QrPairingPayload, RateLimitConfig, RateLimiter,
-        compute_short_code, generate_invite_token, hash_invite_token, now_wall_ms,
-        pop_begin_message, pop_finish_message,
+        CreatedInvite, DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS, PairBeginRequest,
+        PairBeginResponse, PairFinishRequest, PairFinishResponse, PairedIdentity, PendingPairingSummary,
+        QrPairingPayload, RateLimitConfig, RateLimiter, compute_short_code, generate_invite_token,
+        hash_invite_token, now_wall_ms, pop_begin_message, pop_finish_message,
     },
     pki::{
         HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, constant_time_eq,
@@ -29,8 +28,8 @@ use crate::{
     },
     runner_job::{RunnerControlMessage, RunnerFrameError, decode_runner_control},
     runner_proto::{
-        IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView,
-        NetworkMode, ProjectTaskDefaults, RunnerCapabilities, RunnerControlFrame, RunnerSummary,
+        IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, NetworkMode,
+        ProjectTaskDefaults, RunnerCapabilities, RunnerControlFrame, RunnerSummary,
     },
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -59,22 +58,17 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wovra_core::{
     Now,
-    home::{
-        Access, Action, Change, Device, Identity, Input, Limits, Role, Workspace, can_read,
-    },
+    home::{Access, Action, Change, Device, Identity, Input, Limits, Role, Workspace, can_read},
 };
 use wovra_protocol::{
     DEFAULT_MAX_FRAME, Feed, check_negotiated, decode, encode, envelope, freeze_command, hex,
     negotiated_features, sha256, thaw_command,
-    v1::{
-        self, ApprovalState, ErrorCode, HomeMode, TaskState, Verdict, command::Kind,
-        envelope::Body,
-    },
+    v1::{self, ApprovalState, ErrorCode, HomeMode, TaskState, Verdict, command::Kind, envelope::Body},
 };
 use wovra_store::{
-    BackupCreateSummary, CachedApproval, CommitVerificationOutcome, CommitVerificationParams,
-    Durability, HomeDb, IsolationProofRecord, M3TaskMeta, ObjectKind, RestoreOrigin,
-    SealSuccessorOutcome, VerificationAssignment, VerifyRenewOutcome, create_encrypted_backup,
+    BackupCreateSummary, CachedApproval, CommitVerificationOutcome, CommitVerificationParams, Durability,
+    HomeDb, IsolationProofRecord, M3TaskMeta, ObjectKind, RestoreOrigin, SealSuccessorOutcome,
+    VerificationAssignment, VerifyRenewOutcome, create_encrypted_backup,
 };
 
 pub const LOCAL_OPERATOR_DEVICE: &str = "home-local";
@@ -100,9 +94,7 @@ impl SessionAccessSpec {
     pub fn from_access(access: &Access) -> Self {
         match access {
             Access::All => SessionAccessSpec::All,
-            Access::Only(set) => SessionAccessSpec::Only {
-                sessions: set.iter().cloned().collect(),
-            },
+            Access::Only(set) => SessionAccessSpec::Only { sessions: set.iter().cloned().collect() },
         }
     }
 }
@@ -263,12 +255,7 @@ struct PersistedPorts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum PairingOutcome {
     Pending,
-    Approved {
-        device_id: String,
-        client_cert_pem: String,
-        home_cert_pem: String,
-        sync_addr: String,
-    },
+    Approved { device_id: String, client_cert_pem: String, home_cert_pem: String, sync_addr: String },
     Rejected(String),
 }
 
@@ -410,10 +397,7 @@ impl HomeRuntime {
     }
 
     fn now(&self) -> Now {
-        Now {
-            mono_ms: self.started_mono.elapsed().as_millis() as u64,
-            wall_ms: self.wall_ms(),
-        }
+        Now { mono_ms: self.started_mono.elapsed().as_millis() as u64, wall_ms: self.wall_ms() }
     }
 
     /// Test-only helper to advance or rewind Home's server clock deterministically.
@@ -433,16 +417,12 @@ impl HomeRuntime {
 
     /// Test-only: hold outgoing session-revocation WSS frames instead of delivering them immediately.
     pub fn hold_session_revoke_frames_for_test(&self, hold: bool) {
-        self.hold_session_revokes_for_test
-            .store(hold, Ordering::SeqCst);
+        self.hold_session_revokes_for_test.store(hold, Ordering::SeqCst);
     }
 
     /// Test-only: drain held `(device_id, raw_ws_frame)` pairs captured while holding was enabled.
     pub fn take_held_session_revoke_frames_for_test(&self) -> Vec<(String, Vec<u8>)> {
-        self.held_session_revokes_for_test
-            .lock()
-            .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default()
+        self.held_session_revokes_for_test.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
     }
 
     /// Test-only: deliver a raw WSS frame to all live connections of `device_id` (e.g. delayed old frame).
@@ -465,10 +445,7 @@ impl HomeRuntime {
     pub fn is_device_active(&self, device_id: &str) -> bool {
         let Ok(db) = self.db.lock() else { return false };
         db.state()
-            .active_device(&Identity {
-                workspace: self.workspace.clone(),
-                device: device_id.to_owned(),
-            })
+            .active_device(&Identity { workspace: self.workspace.clone(), device: device_id.to_owned() })
             .is_some()
     }
 
@@ -586,10 +563,7 @@ impl HomeRuntime {
 
         // Pre-validate CSR and issue certificate before acquiring DB lock (re-verified inside tx!).
         let csr_pem_preview = {
-            let db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let rows = db.load_pairing_sessions()?;
             let raw = rows
                 .into_iter()
@@ -598,9 +572,7 @@ impl HomeRuntime {
                 .ok_or_else(|| NetError::NotFound(format!("pairing {pairing_id}")))?;
             let rec: PairingRecord = serde_json::from_str(&raw)?;
             if !matches!(rec.outcome, PairingOutcome::Pending) {
-                return Err(NetError::PairingFailed(
-                    "pairing request is no longer pending".into(),
-                ));
+                return Err(NetError::PairingFailed("pairing request is no longer pending".into()));
             }
             if !constant_time_eq(rec.short_code.as_bytes(), short_code.trim().as_bytes()) {
                 return Err(NetError::PairingFailed(
@@ -613,22 +585,14 @@ impl HomeRuntime {
         let home_cert_pem = self.pki.home_cert_pem().to_owned();
         let sync_addr = self.sync_addr.clone();
         let short_code_trimmed = short_code.trim().to_owned();
-        let device = Device {
-            id: device_id.clone(),
-            user: "owner".into(),
-            roles: role_set,
-            access,
-            revoked: false,
-        };
+        let device =
+            Device { id: device_id.clone(), user: "owner".into(), roles: role_set, access, revoked: false };
 
         // Single atomic BEGIN IMMEDIATE SQLite transaction: re-check target is STILL Pending,
         // re-check short code & expiry, consume invite conditionally, commit Input::AddDevice,
         // and atomically write Approved target + Rejected siblings from live DB rows!
         let updated_records = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let now = self.now();
             let now_ms = now.wall_ms;
             let device_for_tx = device.clone();
@@ -640,9 +604,7 @@ impl HomeRuntime {
                     ));
                 }
                 if now_ms >= target.expires_at_ms {
-                    return Err(wovra_store::StoreError::Corrupt(
-                        "pairing request expired".into(),
-                    ));
+                    return Err(wovra_store::StoreError::Corrupt("pairing request expired".into()));
                 }
                 if !constant_time_eq(target.short_code.as_bytes(), short_code_trimmed.as_bytes()) {
                     return Err(wovra_store::StoreError::Corrupt(
@@ -650,9 +612,7 @@ impl HomeRuntime {
                     ));
                 }
                 if target.csr_pem != csr_pem_preview {
-                    return Err(wovra_store::StoreError::Corrupt(
-                        "pairing CSR changed concurrently".into(),
-                    ));
+                    return Err(wovra_store::StoreError::Corrupt("pairing CSR changed concurrently".into()));
                 }
                 let invite_id = target.invite_id.clone();
                 let mut updates = Vec::new();
@@ -671,9 +631,7 @@ impl HomeRuntime {
                         let body = serde_json::to_string(&rec)?;
                         updates.push((pid.clone(), body));
                         records.push(rec);
-                    } else if rec.invite_id == invite_id
-                        && matches!(rec.outcome, PairingOutcome::Pending)
-                    {
+                    } else if rec.invite_id == invite_id && matches!(rec.outcome, PairingOutcome::Pending) {
                         rec.outcome = PairingOutcome::Rejected("invite already consumed".into());
                         let body = serde_json::to_string(&rec)?;
                         updates.push((pid.clone(), body));
@@ -690,10 +648,8 @@ impl HomeRuntime {
 
         // Only update in-memory mirror after the single SQLite transaction succeeded.
         {
-            let mut pairings = self
-                .pairings
-                .lock()
-                .map_err(|_| NetError::Storage("pairings poisoned".into()))?;
+            let mut pairings =
+                self.pairings.lock().map_err(|_| NetError::Storage("pairings poisoned".into()))?;
             for rec in updated_records {
                 pairings.insert(rec.pairing_id.clone(), rec);
             }
@@ -703,10 +659,7 @@ impl HomeRuntime {
 
     pub fn reject_pairing(&self, pairing_id: &str) -> Result<()> {
         let updated = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let now_ms = self.wall_ms();
             db.reject_pairing_tx(pairing_id, now_ms, |raw| {
                 let mut rec: PairingRecord = serde_json::from_str(raw)?;
@@ -716,9 +669,7 @@ impl HomeRuntime {
                     ));
                 }
                 if now_ms >= rec.expires_at_ms {
-                    return Err(wovra_store::StoreError::Corrupt(
-                        "pairing request expired".into(),
-                    ));
+                    return Err(wovra_store::StoreError::Corrupt("pairing request expired".into()));
                 }
                 let invite_id = rec.invite_id.clone();
                 rec.outcome = PairingOutcome::Rejected("rejected by operator".into());
@@ -746,11 +697,9 @@ impl HomeRuntime {
             ));
         }
         let cmd_id = format!("revoke-{}", hex(&random_bytes(8)?));
-        let frame = freeze_command(
-            &cmd_id,
-            Kind::RevokeDevice(v1::RevokeDevice { device: device_id.to_owned() }),
-        )
-        .map_err(|e| NetError::Invalid(e.to_string()))?;
+        let frame =
+            freeze_command(&cmd_id, Kind::RevokeDevice(v1::RevokeDevice { device: device_id.to_owned() }))
+                .map_err(|e| NetError::Invalid(e.to_string()))?;
         let res = self.handle_operator_command(frame)?;
         match res {
             Body::Accepted(_) => Ok(()),
@@ -762,11 +711,7 @@ impl HomeRuntime {
     /// Updates a device's allowed sessions via Home state machine (bumping feed generations
     /// and `policy_generation`) and immediately sends high-priority session-revocation frames
     /// to live WSS connections for any removed sessions.
-    pub fn set_device_sessions(
-        &self,
-        device_id: &str,
-        session_access: SessionAccessSpec,
-    ) -> Result<()> {
+    pub fn set_device_sessions(&self, device_id: &str, session_access: SessionAccessSpec) -> Result<()> {
         let (all_sessions, sessions) = match session_access {
             SessionAccessSpec::All => (true, vec![]),
             SessionAccessSpec::Only { sessions } => (false, sessions),
@@ -804,10 +749,7 @@ impl HomeRuntime {
     ) -> Result<CachedApproval> {
         let ttl_ms = ttl_secs.unwrap_or(15 * 60).max(1) * 1000;
         let (approval, events) = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let now = self.now();
             db.create_pending_approval(
                 task_id,
@@ -857,11 +799,7 @@ impl HomeRuntime {
                 action_id: action_id.to_owned(),
                 params_digest: digest_bytes.to_vec(),
                 policy_generation,
-                verdict: if approve {
-                    Verdict::Approve as i32
-                } else {
-                    Verdict::Deny as i32
-                },
+                verdict: if approve { Verdict::Approve as i32 } else { Verdict::Deny as i32 },
             }),
         )
         .map_err(|e| NetError::Invalid(e.to_string()))?;
@@ -906,12 +844,7 @@ impl HomeRuntime {
         }
         let mut out = Vec::new();
         for a in db.state().approvals.values() {
-            let task_session = db
-                .state()
-                .tasks
-                .get(&a.task)
-                .map(|t| t.session.as_str())
-                .unwrap_or("main");
+            let task_session = db.state().tasks.get(&a.task).map(|t| t.session.as_str()).unwrap_or("main");
             if !dev.access.covers(task_session) {
                 continue;
             }
@@ -1013,14 +946,8 @@ impl HomeRuntime {
                     .state()
                     .feeds
                     .get(&feed_name)
-                    .map(|f| FeedHead {
-                        generation: f.generation,
-                        seq: f.seq,
-                    })
-                    .unwrap_or(FeedHead {
-                        generation: 1,
-                        seq: 0,
-                    });
+                    .map(|f| FeedHead { generation: f.generation, seq: f.seq })
+                    .unwrap_or(FeedHead { generation: 1, seq: 0 });
                 let slen = json_str_len(s);
                 // Cost in `sessions` array (`"<s_json>",`) + `session_heads` object (`"<s_json>":{"generation":...,"seq":...},`).
                 let item_bytes = (slen + 2) + (slen + 48);
@@ -1054,19 +981,12 @@ impl HomeRuntime {
                     kept_idx = 0;
                 } else {
                     let ks = &kept[kept_idx];
-                    let wrapper = if page_narrow_by_gen.contains_key(&policy_gen) {
-                        0
-                    } else {
-                        56
-                    };
+                    let wrapper = if page_narrow_by_gen.contains_key(&policy_gen) { 0 } else { 56 };
                     let item_bytes = wrapper + json_str_len(ks) + 2;
                     if added > 0 && used_bytes + item_bytes > MAX_DIRECTORY_PAGE_BYTES {
                         break;
                     }
-                    page_narrow_by_gen
-                        .entry(policy_gen)
-                        .or_default()
-                        .push(ks.clone());
+                    page_narrow_by_gen.entry(policy_gen).or_default().push(ks.clone());
                     used_bytes += item_bytes;
                     kept_idx += 1;
                     if kept_idx >= kept.len() {
@@ -1083,17 +1003,12 @@ impl HomeRuntime {
         let next_cursor = has_more.then_some(idx);
         let page_narrow_events = page_narrow_by_gen
             .into_iter()
-            .map(|(policy_gen, kept_sessions)| NarrowedFromAllEvent {
-                policy_gen,
-                kept_sessions,
-            })
+            .map(|(policy_gen, kept_sessions)| NarrowedFromAllEvent { policy_gen, kept_sessions })
             .collect();
         let page_access = if all_sessions_mode {
             SessionAccessSpec::All
         } else {
-            SessionAccessSpec::Only {
-                sessions: page_sessions.clone(),
-            }
+            SessionAccessSpec::Only { sessions: page_sessions.clone() }
         };
 
         Ok(AuthorizedSessionsReply {
@@ -1124,11 +1039,8 @@ impl HomeRuntime {
     }
 
     pub fn connected_device_ids(&self) -> BTreeSet<String> {
-        let mut set: BTreeSet<String> = self
-            .conns
-            .lock()
-            .map(|c| c.iter().map(|x| x.device_id.clone()).collect())
-            .unwrap_or_default();
+        let mut set: BTreeSet<String> =
+            self.conns.lock().map(|c| c.iter().map(|x| x.device_id.clone()).collect()).unwrap_or_default();
         if let Ok(rc) = self.runner_conns.lock() {
             set.extend(rc.iter().map(|x| x.device_id.clone()));
         }
@@ -1155,29 +1067,20 @@ impl HomeRuntime {
     }
 
     pub fn home_mode(&self) -> Result<HomeMode> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         Ok(db.state().ws().mode)
     }
 
     /// Returns persisted restore origin `(old_home_id, old_home_epoch, old_home_sealed)` if this Home
     /// was restored from an encrypted backup (P0-8).
     pub fn restore_origin(&self) -> Result<Option<RestoreOrigin>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         Ok(db.get_restore_origin()?)
     }
 
     /// Returns persisted isolation proof record (`home_isolation_proof`) after activation (P0-7).
     pub fn isolation_proof(&self) -> Result<Option<IsolationProofRecord>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         Ok(db.get_isolation_proof()?)
     }
 
@@ -1188,10 +1091,7 @@ impl HomeRuntime {
         attempt_id: &str,
         verifier_device_id: &str,
     ) -> Result<Option<(bool, String)>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         Ok(db.get_verify_receipt(task_id, attempt_id, verifier_device_id)?)
     }
 
@@ -1202,19 +1102,13 @@ impl HomeRuntime {
         session: &str,
         kind: ObjectKind,
     ) -> Result<(String, u64)> {
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         Ok(db.put_object_with_kind(bytes, session, kind)?)
     }
 
     /// Reads the frozen [`M3TaskPayload`] stored in `task.input` for `task_id` (P1-9).
     pub fn get_task_payload(&self, task_id: &str) -> Result<Option<M3TaskPayload>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         let Some(task) = db.state().tasks.get(task_id) else {
             return Ok(None);
         };
@@ -1227,8 +1121,7 @@ impl HomeRuntime {
 
     /// Test-only switch to return HTTP 503 on `/v1/objects/*` while keeping WSS alive (P1-8).
     pub fn set_object_http_unavailable_for_test(&self, unavailable: bool) {
-        self.object_http_unavailable_for_test
-            .store(unavailable, Ordering::SeqCst);
+        self.object_http_unavailable_for_test.store(unavailable, Ordering::SeqCst);
     }
 
     /// Test-only switch to simulate a transient I/O error when verifying a recoverable `.stage` file (P1-2).
@@ -1237,20 +1130,13 @@ impl HomeRuntime {
     }
 
     /// Reads the persisted verification assignment row for a task (used in audit/tests, P1-5).
-    pub fn get_verification_assignment(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<VerificationAssignment>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+    pub fn get_verification_assignment(&self, task_id: &str) -> Result<Option<VerificationAssignment>> {
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         Ok(db.get_verification_assignment(task_id)?)
     }
 
     fn is_immutable_git_oid(s: &str) -> bool {
-        (s.len() == 40 || s.len() == 64)
-            && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
     /// Resolves a baseline ref/OID into a full lowercase immutable 40/64-char hex commit OID (P0-1):
@@ -1270,9 +1156,7 @@ impl HomeRuntime {
                 .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
                 .output()
                 .map_err(|e| {
-                    NetError::Invalid(format!(
-                        "ERR_INVALID_BASELINE: git rev-parse failed for '{rev}': {e}"
-                    ))
+                    NetError::Invalid(format!("ERR_INVALID_BASELINE: git rev-parse failed for '{rev}': {e}"))
                 })?;
             if !out.status.success() {
                 return Err(NetError::Invalid(format!(
@@ -1280,9 +1164,7 @@ impl HomeRuntime {
                     String::from_utf8_lossy(&out.stderr).trim()
                 )));
             }
-            let sha = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .to_ascii_lowercase();
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
             if !Self::is_immutable_git_oid(&sha) {
                 return Err(NetError::Invalid(format!(
                     "ERR_INVALID_BASELINE: resolved baseline '{sha}' is not a full immutable commit OID"
@@ -1328,10 +1210,7 @@ impl HomeRuntime {
     /// Pre-checks on a `RestoredReadOnly` Home that `home_restore_origin` matches `(old_home_id, old_home_epoch)`
     /// AND the full typed recursive object closure is 100% intact BEFORE sealing the old Home (P0-2).
     pub fn precheck_isolation(&self, old_home_id: &str, old_home_epoch: u64) -> Result<()> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         if db.state().ws().mode != HomeMode::RestoredReadOnly {
             return Err(NetError::VersionConflict {
                 current_rev: db.state().ws().epoch,
@@ -1371,14 +1250,9 @@ impl HomeRuntime {
 
     /// Reads an object bound to `session` from Home's verified ObjectStore (used by desktop `m3.task.merge`).
     pub fn read_object_for_session(&self, digest: &str, session: &str) -> Result<Vec<u8>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         if db.object_session_generation(digest, session)?.is_none() {
-            return Err(NetError::NotFound(format!(
-                "object {digest} is not bound to session {session}"
-            )));
+            return Err(NetError::NotFound(format!("object {digest} is not bound to session {session}")));
         }
         Ok(db.objects.get(digest)?)
     }
@@ -1386,19 +1260,12 @@ impl HomeRuntime {
     /// Issues a Workspace-CA-signed declaration of this Home's `(workspace, home_id, epoch, restore_instance_id)` (P0-2).
     pub fn issue_signed_home_declaration(&self) -> Result<SignedHomeDeclaration> {
         let (home_id, epoch, restore_instance_id) = {
-            let db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let w = db.state().ws();
-            let rid = db
-                .get_restore_origin()?
-                .map(|o| o.restore_instance_id)
-                .unwrap_or_default();
+            let rid = db.get_restore_origin()?.map(|o| o.restore_instance_id).unwrap_or_default();
             (w.home_id.clone(), w.epoch, rid)
         };
-        self.pki
-            .sign_home_declaration(&home_id, epoch, &restore_instance_id)
+        self.pki.sign_home_declaration(&home_id, epoch, &restore_instance_id)
     }
 
     /// Cryptographically verifies a peer's `SignedHomeDeclaration` using the Workspace CA and
@@ -1414,16 +1281,11 @@ impl HomeRuntime {
         decl: &SignedHomeDeclaration,
     ) -> Result<(HomeMode, Option<SignedSealedReceipt>)> {
         if decl.workspace != self.workspace {
-            return Err(NetError::PermissionDenied(
-                "signed home declaration workspace mismatch".into(),
-            ));
+            return Err(NetError::PermissionDenied("signed home declaration workspace mismatch".into()));
         }
         self.pki.verify_home_declaration(decl)?;
         let outcome = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let now = self.now();
             let pki = Arc::clone(&self.pki);
             let succ_id = decl.home_id.clone();
@@ -1449,10 +1311,7 @@ impl HomeRuntime {
             )?
         };
         match outcome {
-            SealSuccessorOutcome::SealedNewly {
-                decision,
-                receipt_json,
-            } => {
+            SealSuccessorOutcome::SealedNewly { decision, receipt_json } => {
                 let events: Vec<v1::Event> = decision
                     .changes
                     .iter()
@@ -1508,24 +1367,17 @@ impl HomeRuntime {
         old_home_epoch: u64,
         proof: Option<IsolationProof>,
     ) -> Result<HomeMode> {
-        let from = Identity {
-            workspace: self.workspace.clone(),
-            device: LOCAL_OPERATOR_DEVICE.to_owned(),
-        };
+        let from = Identity { workspace: self.workspace.clone(), device: LOCAL_OPERATOR_DEVICE.to_owned() };
         let cmd_id = format!("confirm-iso-{}", hex(&random_bytes(8)?));
-        let dispatch = self.confirm_isolation_for_device(&from, &cmd_id, old_home_id, old_home_epoch, proof)?;
-        let reply_opt = dispatch
-            .replies
-            .iter()
-            .find(|(to, _)| to == LOCAL_OPERATOR_DEVICE)
-            .map(|(_, b)| b.clone());
+        let dispatch =
+            self.confirm_isolation_for_device(&from, &cmd_id, old_home_id, old_home_epoch, proof)?;
+        let reply_opt =
+            dispatch.replies.iter().find(|(to, _)| to == LOCAL_OPERATOR_DEVICE).map(|(_, b)| b.clone());
         self.apply_post_dispatch(dispatch);
         match reply_opt {
             Some(Body::Accepted(_)) => self.home_mode(),
             Some(Body::Error(e)) => Err(error_from_proto(&e)),
-            other => Err(NetError::Invalid(format!(
-                "unexpected confirm_isolation reply: {other:?}"
-            ))),
+            other => Err(NetError::Invalid(format!("unexpected confirm_isolation reply: {other:?}"))),
         }
     }
 
@@ -1546,21 +1398,13 @@ impl HomeRuntime {
         };
 
         let (cur_home_id, cur_epoch, origin, has_manage) = {
-            let db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let ws = db.state().ws();
-            let has_manage = db
-                .state()
-                .active_device(from)
-                .is_some_and(|d| d.roles.contains(&Role::Manage));
+            let has_manage = db.state().active_device(from).is_some_and(|d| d.roles.contains(&Role::Manage));
             (ws.home_id.clone(), ws.epoch, db.get_restore_origin()?, has_manage)
         };
         if !has_manage {
-            return Err(NetError::PermissionDenied(
-                "Manage role required for ConfirmIsolation".into(),
-            ));
+            return Err(NetError::PermissionDenied("Manage role required for ConfirmIsolation".into()));
         }
         let Some(origin) = origin else {
             return Err(NetError::VersionConflict {
@@ -1617,7 +1461,8 @@ impl HomeRuntime {
                 let reason = operator_reason.trim();
                 if reason.len() < 8 {
                     return Err(NetError::PermissionDenied(
-                        "external_attestation requires an auditable operator_reason of at least 8 characters".into(),
+                        "external_attestation requires an auditable operator_reason of at least 8 characters"
+                            .into(),
                     ));
                 }
                 let digest = hex(&sha256(reason.as_bytes()));
@@ -1631,16 +1476,10 @@ impl HomeRuntime {
         };
 
         let evidence = format!("old_home={old_home_id};epoch={old_home_epoch};proof={proof_tag}");
-        let frame = freeze_command(
-            cmd_id,
-            Kind::ConfirmIsolation(v1::ConfirmIsolation { evidence }),
-        )
-        .map_err(|e| NetError::Invalid(e.to_string()))?;
+        let frame = freeze_command(cmd_id, Kind::ConfirmIsolation(v1::ConfirmIsolation { evidence }))
+            .map_err(|e| NetError::Invalid(e.to_string()))?;
 
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         let now = self.now();
         let proof_rec = IsolationProofRecord {
             old_home_id: old_home_id.to_owned(),
@@ -1650,10 +1489,7 @@ impl HomeRuntime {
             confirmed_at_ms: now.wall_ms,
         };
         let d = db.confirm_isolation_tx(
-            &Input::Message {
-                from: from.clone(),
-                body: Body::Command(frame),
-            },
+            &Input::Message { from: from.clone(), body: Body::Command(frame) },
             &proof_rec,
             mark_old_sealed,
             now,
@@ -1685,15 +1521,8 @@ impl HomeRuntime {
 
     /// Creates an online consistent encrypted backup of this Home DB + complete object closure.
     /// Passphrase is never logged or persisted.
-    pub fn create_encrypted_backup(
-        &self,
-        out_path: &Path,
-        passphrase: &str,
-    ) -> Result<BackupCreateSummary> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+    pub fn create_encrypted_backup(&self, out_path: &Path, passphrase: &str) -> Result<BackupCreateSummary> {
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         Ok(create_encrypted_backup(&db, out_path, passphrase)?)
     }
 
@@ -1706,10 +1535,7 @@ impl HomeRuntime {
             .map(|c| c.iter().map(|x| x.device_id.clone()).collect())
             .unwrap_or_default();
         let dispatch = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             db.set_dispatch_paused(self.is_draining_for_update());
             let d = db.handle(&Input::Tick, now)?;
             // P0-5: Reset any pending verification whose assigned verifier disconnected or timed out!
@@ -1757,14 +1583,8 @@ impl HomeRuntime {
     /// Lists registered `Execute` Runners with live heartbeat freshness (`30s` timeout by default).
     pub fn list_runners(&self) -> Result<Vec<RunnerSummary>> {
         let now = self.now();
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        let regs = self
-            .runner_caps
-            .lock()
-            .map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let regs = self.runner_caps.lock().map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
         let mut out = Vec::new();
         for (dev_id, reg) in regs.iter() {
             let active_dev = db
@@ -1772,10 +1592,7 @@ impl HomeRuntime {
                 .devices
                 .get(dev_id)
                 .is_some_and(|d| !d.revoked && d.roles.contains(&Role::Execute));
-            let hb_fresh = now.mono_ms
-                < reg
-                    .last_hb_mono_ms
-                    .saturating_add(self.heartbeat_timeout_ms);
+            let hb_fresh = now.mono_ms < reg.last_hb_mono_ms.saturating_add(self.heartbeat_timeout_ms);
             out.push(RunnerSummary {
                 device_id: dev_id.clone(),
                 os: reg.caps.os.clone(),
@@ -1808,19 +1625,10 @@ impl HomeRuntime {
     /// -> required model -> isolation level & `needs` labels -> liveness/capacity, then ranks by
     /// `(repo_cache_hit DESC, active_load ASC, cost_tier ASC, on_ac_power DESC, device_id ASC)`.
     /// Pinned offline runners or missing required models NEVER silently fall back!
-    pub fn route_task_decision(
-        &self,
-        spec: &M3TaskSubmitSpec,
-    ) -> Result<(Option<String>, String)> {
+    pub fn route_task_decision(&self, spec: &M3TaskSubmitSpec) -> Result<(Option<String>, String)> {
         let now = self.now();
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        let regs = self
-            .runner_caps
-            .lock()
-            .map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let regs = self.runner_caps.lock().map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
 
         let mut load: BTreeMap<String, u32> = BTreeMap::new();
         for t in db.state().tasks.values() {
@@ -1831,85 +1639,76 @@ impl HomeRuntime {
             }
         }
 
-        let check_runner = |dev_id: &str| -> std::result::Result<(bool, u32, u32, bool, &RunnerCapabilities), String> {
-            let Some(dev) = db.state().devices.get(dev_id) else {
-                return Err("unknown runner device".into());
-            };
-            if dev.revoked || !dev.roles.contains(&Role::Execute) {
-                return Err("runner is revoked or lacks Execute role".into());
-            }
-            if !dev.access.covers(&spec.session) {
-                return Err(format!("runner is not authorized for session '{}'", spec.session));
-            }
-            let Some(reg) = regs.get(dev_id) else {
-                return Err("runner offline (no heartbeat received)".into());
-            };
-            let online = now.mono_ms
-                < reg
-                    .last_hb_mono_ms
-                    .saturating_add(self.heartbeat_timeout_ms);
-            if !online {
-                return Err("runner heartbeat timed out (>30s)".into());
-            }
-            if !reg.caps.healthy {
-                return Err("runner reported unhealthy".into());
-            }
-            if !reg.caps.can_execute {
-                return Err("runner is verifier-only (can_execute = false)".into());
-            }
-            if !spec.engine.trim().is_empty()
-                && !reg
-                    .caps
-                    .supported_engines
-                    .iter()
-                    .any(|e| e.eq_ignore_ascii_case(spec.engine.trim()))
-            {
-                return Err(format!(
-                    "required engine '{}' not configured on runner (silent engine swap forbidden)",
-                    spec.engine
-                ));
-            }
-            if let Some(ref req_res) = spec.residency
-                && reg.caps.residency.as_deref() != Some(req_res.as_str())
-            {
-                return Err(format!("data residency mismatch (requires '{req_res}')"));
-            }
-            if let Some(ref req_model) = spec.required_model
-                && !reg.caps.supports_engine_model(&spec.engine, req_model)
-            {
-                return Err(format!(
-                    "required model '{req_model}' unavailable for engine '{}' (silent model/engine swap forbidden)",
-                    spec.engine
-                ));
-            }
-            if let Some(min_iso) = spec.min_isolation_level
-                && reg.caps.isolation_level < min_iso
-            {
-                return Err(format!(
-                    "isolation level {} below required {}",
-                    reg.caps.isolation_level.as_str(),
-                    min_iso.as_str()
-                ));
-            }
-            let tags = reg.caps.capability_tags();
-            for need in &spec.needs {
-                if !tags.iter().any(|t| t == need) {
-                    return Err(format!("missing required capability '{need}'"));
+        let check_runner =
+            |dev_id: &str| -> std::result::Result<(bool, u32, u32, bool, &RunnerCapabilities), String> {
+                let Some(dev) = db.state().devices.get(dev_id) else {
+                    return Err("unknown runner device".into());
+                };
+                if dev.revoked || !dev.roles.contains(&Role::Execute) {
+                    return Err("runner is revoked or lacks Execute role".into());
                 }
-            }
-            let used = load.get(dev_id).copied().unwrap_or(0);
-            if used >= reg.caps.free_slots {
-                return Err(format!(
-                    "no free slots ({used}/{})",
-                    reg.caps.free_slots
-                ));
-            }
-            let cache_hit = spec
-                .repo_baseline
-                .as_deref()
-                .is_some_and(|b| reg.caps.repo_baselines.iter().any(|r| r == b));
-            Ok((cache_hit, used, reg.caps.cost_tier, reg.caps.on_ac_power, &reg.caps))
-        };
+                if !dev.access.covers(&spec.session) {
+                    return Err(format!("runner is not authorized for session '{}'", spec.session));
+                }
+                let Some(reg) = regs.get(dev_id) else {
+                    return Err("runner offline (no heartbeat received)".into());
+                };
+                let online = now.mono_ms < reg.last_hb_mono_ms.saturating_add(self.heartbeat_timeout_ms);
+                if !online {
+                    return Err("runner heartbeat timed out (>30s)".into());
+                }
+                if !reg.caps.healthy {
+                    return Err("runner reported unhealthy".into());
+                }
+                if !reg.caps.can_execute {
+                    return Err("runner is verifier-only (can_execute = false)".into());
+                }
+                if !spec.engine.trim().is_empty()
+                    && !reg.caps.supported_engines.iter().any(|e| e.eq_ignore_ascii_case(spec.engine.trim()))
+                {
+                    return Err(format!(
+                        "required engine '{}' not configured on runner (silent engine swap forbidden)",
+                        spec.engine
+                    ));
+                }
+                if let Some(ref req_res) = spec.residency
+                    && reg.caps.residency.as_deref() != Some(req_res.as_str())
+                {
+                    return Err(format!("data residency mismatch (requires '{req_res}')"));
+                }
+                if let Some(ref req_model) = spec.required_model
+                    && !reg.caps.supports_engine_model(&spec.engine, req_model)
+                {
+                    return Err(format!(
+                        "required model '{req_model}' unavailable for engine '{}' (silent model/engine swap forbidden)",
+                        spec.engine
+                    ));
+                }
+                if let Some(min_iso) = spec.min_isolation_level
+                    && reg.caps.isolation_level < min_iso
+                {
+                    return Err(format!(
+                        "isolation level {} below required {}",
+                        reg.caps.isolation_level.as_str(),
+                        min_iso.as_str()
+                    ));
+                }
+                let tags = reg.caps.capability_tags();
+                for need in &spec.needs {
+                    if !tags.iter().any(|t| t == need) {
+                        return Err(format!("missing required capability '{need}'"));
+                    }
+                }
+                let used = load.get(dev_id).copied().unwrap_or(0);
+                if used >= reg.caps.free_slots {
+                    return Err(format!("no free slots ({used}/{})", reg.caps.free_slots));
+                }
+                let cache_hit = spec
+                    .repo_baseline
+                    .as_deref()
+                    .is_some_and(|b| reg.caps.repo_baselines.iter().any(|r| r == b));
+                Ok((cache_hit, used, reg.caps.cost_tier, reg.caps.on_ac_power, &reg.caps))
+            };
 
         if let Some(ref pinned) = spec.pinned_runner {
             return match check_runner(pinned) {
@@ -1950,9 +1749,7 @@ impl HomeRuntime {
                 .then_with(|| a.4.cmp(&b.4))
         });
 
-        if let Some((cache_hit, used, cost_tier, on_ac, winner, slots, iso)) =
-            candidates.into_iter().next()
-        {
+        if let Some((cache_hit, used, cost_tier, on_ac, winner, slots, iso)) = candidates.into_iter().next() {
             Ok((
                 Some(winner.clone()),
                 format!(
@@ -1991,32 +1788,20 @@ impl HomeRuntime {
     pub fn submit_m3_task(&self, spec: M3TaskSubmitSpec) -> Result<M3TaskSubmitResult> {
         if self.is_draining_for_update() {
             return Err(NetError::Invalid(
-                "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation"
-                    .into(),
+                "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation".into(),
             ));
         }
         // 1. P0-3 & P1-4: Read and validate live `.wovra/verify.json` + `.wovra/m3-policy.json`
         //    fresh from disk on every new submit (single consistent snapshot, fail-closed)!
-        let live_policy = self
-            .project_defaults
-            .load_live_policy_snapshot()
-            .map_err(NetError::Invalid)?;
+        let live_policy = self.project_defaults.load_live_policy_snapshot().map_err(NetError::Invalid)?;
 
         // 2. P1-1: Compute ALL effective constraints BEFORE routing!
-        let resolved_engine = if spec.engine.trim().is_empty() {
-            live_policy.default_engine
-        } else {
-            spec.engine.clone()
-        };
-        let min_iso = spec
-            .min_isolation_level
-            .unwrap_or(live_policy.default_min_isolation);
+        let resolved_engine =
+            if spec.engine.trim().is_empty() { live_policy.default_engine } else { spec.engine.clone() };
+        let min_iso = spec.min_isolation_level.unwrap_or(live_policy.default_min_isolation);
         let resolved_baseline = self.resolve_immutable_baseline(spec.repo_baseline.as_deref())?;
-        let resolved_verify_cmd = spec
-            .verify_cmd
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or(live_policy.verify_cmd);
+        let resolved_verify_cmd =
+            spec.verify_cmd.clone().filter(|s| !s.trim().is_empty()).or(live_policy.verify_cmd);
         if self.project_defaults.enforce_frozen_baseline_and_verify {
             if resolved_baseline.is_none() {
                 return Err(NetError::Invalid(
@@ -2045,14 +1830,10 @@ impl HomeRuntime {
             ..spec
         };
         let (assigned_runner, routing_reason) = self.route_task_decision(&effective_spec)?;
-        let task_id = effective_spec
-            .task_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                let rand = random_bytes(6).unwrap_or_else(|_| vec![0; 6]);
-                format!("t-{}", hex(&rand))
-            });
+        let task_id = effective_spec.task_id.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+            let rand = random_bytes(6).unwrap_or_else(|_| vec![0; 6]);
+            format!("t-{}", hex(&rand))
+        });
         let cmd_id = format!("m3-sub-{}", hex(&random_bytes(8)?));
 
         let mut core_needs = effective_spec.needs.clone();
@@ -2082,11 +1863,8 @@ impl HomeRuntime {
                 core_needs.push(iso_tag);
             }
         }
-        let core_pin = effective_spec
-            .pinned_runner
-            .clone()
-            .or_else(|| assigned_runner.clone())
-            .unwrap_or_default();
+        let core_pin =
+            effective_spec.pinned_runner.clone().or_else(|| assigned_runner.clone()).unwrap_or_default();
 
         let payload = M3TaskPayload {
             task_id: task_id.clone(),
@@ -2135,31 +1913,21 @@ impl HomeRuntime {
         )
         .map_err(|e| NetError::Invalid(e.to_string()))?;
 
-        let from = Identity {
-            workspace: self.workspace.clone(),
-            device: LOCAL_OPERATOR_DEVICE.to_owned(),
-        };
+        let from = Identity { workspace: self.workspace.clone(), device: LOCAL_OPERATOR_DEVICE.to_owned() };
         let spec = effective_spec;
         let dispatch = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             // P0-2: Re-check draining flag INSIDE the DB lock so an in-flight submit can never
             // commit after preflight/shutdown toggled draining + synchronized on the DB lock!
             if self.is_draining_for_update() {
                 return Err(NetError::Invalid(
-                    "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation"
-                        .into(),
+                    "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation".into(),
                 ));
             }
             db.set_dispatch_paused(false);
             let now = self.now();
             let d = db.handle_submit_tx(
-                &Input::Message {
-                    from,
-                    body: Body::Command(frame),
-                },
+                &Input::Message { from, body: Body::Command(frame) },
                 Some((task_id.as_str(), spec.session.as_str(), payload_bytes.as_slice())),
                 Some(&initial_meta),
                 now,
@@ -2199,10 +1967,7 @@ impl HomeRuntime {
         match operator_reply {
             Body::Accepted(_) => {
                 let (state_str, actual_assigned) = {
-                    let db = self
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     if let Some(t) = db.state().tasks.get(&task_id) {
                         let runner = t
                             .active_attempt
@@ -2231,23 +1996,15 @@ impl HomeRuntime {
                 })
             }
             Body::Error(e) => Err(error_from_proto(&e)),
-            other => Err(NetError::Invalid(format!(
-                "unexpected submit_m3_task reply: {other:?}"
-            ))),
+            other => Err(NetError::Invalid(format!("unexpected submit_m3_task reply: {other:?}"))),
         }
     }
 
     /// Lists all Home tasks enriched with M3 routing, artifact manifest, and verification status.
     pub fn list_m3_tasks(&self, session: Option<&str>) -> Result<Vec<M3TaskView>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        let metas: BTreeMap<String, M3TaskMeta> = db
-            .list_m3_task_meta()?
-            .into_iter()
-            .map(|m| (m.task_id.clone(), m))
-            .collect();
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let metas: BTreeMap<String, M3TaskMeta> =
+            db.list_m3_task_meta()?.into_iter().map(|m| (m.task_id.clone(), m)).collect();
         let mut out = Vec::new();
         for t in db.state().tasks.values() {
             if let Some(filter) = session
@@ -2265,11 +2022,10 @@ impl HomeRuntime {
             let manifest_raw = meta
                 .and_then(|m| m.artifact_manifest_json.as_deref())
                 .or_else(|| (!t.manifest.is_empty()).then_some(t.manifest.as_str()));
-            let artifact_manifest = manifest_raw
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-            let verification_status = meta
-                .map(|m| m.verification_status.clone())
-                .unwrap_or_else(|| match t.state {
+            let artifact_manifest =
+                manifest_raw.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let verification_status =
+                meta.map(|m| m.verification_status.clone()).unwrap_or_else(|| match t.state {
                     TaskState::Verifying => "verifying".into(),
                     TaskState::Succeeded => "verified".into(),
                     TaskState::Failed => "failed".into(),
@@ -2281,25 +2037,16 @@ impl HomeRuntime {
                 rev: t.rev,
                 state: task_state_str(t.state).to_owned(),
                 has_active_attempt: t.active_attempt.is_some(),
-                engine: meta
-                    .map(|m| m.engine.clone())
-                    .unwrap_or_else(|| "codex".into()),
-                assigned_runner: runner_from_attempt
-                    .or_else(|| meta.and_then(|m| m.assigned_runner.clone())),
+                engine: meta.map(|m| m.engine.clone()).unwrap_or_else(|| "codex".into()),
+                assigned_runner: runner_from_attempt.or_else(|| meta.and_then(|m| m.assigned_runner.clone())),
                 verifier_runner: meta.and_then(|m| m.verifier_runner.clone()),
-                routing_reason: meta
-                    .map(|m| m.routing_reason.clone())
-                    .unwrap_or_else(|| t.reason.clone()),
+                routing_reason: meta.map(|m| m.routing_reason.clone()).unwrap_or_else(|| t.reason.clone()),
                 artifact_manifest,
                 verification_status,
                 created_at_ms: meta.map(|m| m.created_at_ms).unwrap_or(0),
             });
         }
-        out.sort_by(|a, b| {
-            b.created_at_ms
-                .cmp(&a.created_at_ms)
-                .then_with(|| b.task_id.cmp(&a.task_id))
-        });
+        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| b.task_id.cmp(&a.task_id)));
         Ok(out)
     }
 
@@ -2331,10 +2078,7 @@ impl HomeRuntime {
             (ws, devices, pending, decided, origin)
         };
         let pending_pairings = {
-            let pairings = self
-                .pairings
-                .lock()
-                .map_err(|_| NetError::Storage("pairings poisoned".into()))?;
+            let pairings = self.pairings.lock().map_err(|_| NetError::Storage("pairings poisoned".into()))?;
             pairings
                 .values()
                 .filter(|p| matches!(p.outcome, PairingOutcome::Pending) && now_ms < p.expires_at_ms)
@@ -2371,29 +2115,16 @@ impl HomeRuntime {
     }
 
     fn handle_operator_command(&self, frame: v1::CommandFrame) -> Result<Body> {
-        let from = Identity {
-            workspace: self.workspace.clone(),
-            device: LOCAL_OPERATOR_DEVICE.to_owned(),
-        };
+        let from = Identity { workspace: self.workspace.clone(), device: LOCAL_OPERATOR_DEVICE.to_owned() };
         let dispatch = self.process_home_message(&from, Body::Command(frame))?;
-        let operator_reply = dispatch
-            .replies
-            .iter()
-            .find(|(to, _)| to == LOCAL_OPERATOR_DEVICE)
-            .map(|(_, b)| b.clone());
+        let operator_reply =
+            dispatch.replies.iter().find(|(to, _)| to == LOCAL_OPERATOR_DEVICE).map(|(_, b)| b.clone());
         self.apply_post_dispatch(dispatch);
-        operator_reply
-            .ok_or_else(|| NetError::Invalid("operator command produced no reply".into()))
+        operator_reply.ok_or_else(|| NetError::Invalid("operator command produced no reply".into()))
     }
 
     fn apply_post_dispatch(&self, dispatch: HomeDispatch) {
-        let HomeDispatch {
-            replies,
-            events,
-            actions,
-            disconnects,
-            narrowed_sessions,
-        } = dispatch;
+        let HomeDispatch { replies, events, actions, disconnects, narrowed_sessions } = dispatch;
         self.broadcast_events(&events);
         self.notify_narrowed_sessions(&narrowed_sessions);
         self.disconnect_devices(&disconnects);
@@ -2445,12 +2176,7 @@ impl HomeRuntime {
     /// re-checks `HomeDb` that `(task_id, assignment_id, verifier_id)` is STILL active, and only
     /// then pushes `VerifyLease` onto the verifier connection!
     fn enqueue_verify_lease_checked(&self, verifier_id: &str, frame: &RunnerControlFrame) {
-        let RunnerControlFrame::VerifyLease {
-            ref task_id,
-            ref assignment_id,
-            ..
-        } = *frame
-        else {
+        let RunnerControlFrame::VerifyLease { ref task_id, ref assignment_id, .. } = *frame else {
             return;
         };
         let _guard = self.verify_dispatch_lock.lock();
@@ -2474,28 +2200,20 @@ impl HomeRuntime {
     /// Test-only switch (R7 P1-3): pause `VerifyLease` sending right AFTER `db.assign_verifier`
     /// so tests can deterministically interleave `Cancel` before resuming production enqueue.
     pub fn set_hold_verify_leases_for_test(&self, hold: bool) {
-        self.hold_verify_leases_for_test
-            .store(hold, Ordering::SeqCst);
+        self.hold_verify_leases_for_test.store(hold, Ordering::SeqCst);
     }
 
     /// Test-only helper (R7 P1-3): returns number of `VerifyLease` frames currently held after
     /// `db.assign_verifier` and before serialized enqueue.
     pub fn held_verify_lease_count_for_test(&self) -> usize {
-        self.held_verify_leases_for_test
-            .lock()
-            .map(|v| v.len())
-            .unwrap_or(0)
+        self.held_verify_leases_for_test.lock().map(|v| v.len()).unwrap_or(0)
     }
 
     /// Test-only helper (R7 P1-3): resume production serialized enqueue for all held `VerifyLease` frames.
     pub fn flush_held_verify_leases_for_test(&self) {
-        self.hold_verify_leases_for_test
-            .store(false, Ordering::SeqCst);
-        let held = self
-            .held_verify_leases_for_test
-            .lock()
-            .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default();
+        self.hold_verify_leases_for_test.store(false, Ordering::SeqCst);
+        let held =
+            self.held_verify_leases_for_test.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
         for (verifier_id, frame) in held {
             self.enqueue_verify_lease_checked(&verifier_id, &frame);
         }
@@ -2513,12 +2231,7 @@ impl HomeRuntime {
     fn record_verify_actions(&self, actions: &[Action]) {
         let mut added = false;
         for a in actions {
-            if let Action::Verify {
-                task,
-                rev,
-                manifest,
-            } = a
-            {
+            if let Action::Verify { task, rev, manifest } = a {
                 let Ok(db) = self.db.lock() else { continue };
                 let Some(t) = db.state().tasks.get(task) else {
                     continue;
@@ -2530,33 +2243,28 @@ impl HomeRuntime {
                     .map(|att| (att.id.clone(), att.epoch, att.runner.clone()))
                     .unwrap_or_else(|| (String::new(), db.state().ws().epoch, String::new()));
                 // `Complete.manifest` is a content-addressed SHA-256 object digest in `HomeDb::objects`.
-                let (manifest_digest, resolved_manifest) = if manifest.len() == 64
-                    && manifest.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    let resolved = db
-                        .objects
-                        .get(manifest)
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .unwrap_or_else(|| manifest.clone());
-                    (manifest.to_ascii_lowercase(), resolved)
-                } else {
-                    (hex(&sha256(manifest.as_bytes())), manifest.clone())
-                };
-                let mut meta = db
-                    .get_m3_task_meta(task)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| M3TaskMeta {
-                        task_id: task.clone(),
-                        engine: "codex".into(),
-                        assigned_runner: (!executor.is_empty()).then_some(executor.clone()),
-                        verifier_runner: None,
-                        routing_reason: t.reason.clone(),
-                        artifact_manifest_json: None,
-                        verification_status: "verifying".into(),
-                        created_at_ms: self.wall_ms(),
-                    });
+                let (manifest_digest, resolved_manifest) =
+                    if manifest.len() == 64 && manifest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        let resolved = db
+                            .objects
+                            .get(manifest)
+                            .ok()
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .unwrap_or_else(|| manifest.clone());
+                        (manifest.to_ascii_lowercase(), resolved)
+                    } else {
+                        (hex(&sha256(manifest.as_bytes())), manifest.clone())
+                    };
+                let mut meta = db.get_m3_task_meta(task).ok().flatten().unwrap_or_else(|| M3TaskMeta {
+                    task_id: task.clone(),
+                    engine: "codex".into(),
+                    assigned_runner: (!executor.is_empty()).then_some(executor.clone()),
+                    verifier_runner: None,
+                    routing_reason: t.reason.clone(),
+                    artifact_manifest_json: None,
+                    verification_status: "verifying".into(),
+                    created_at_ms: self.wall_ms(),
+                });
                 meta.artifact_manifest_json = Some(resolved_manifest.clone());
                 meta.verification_status = "verifying".into();
                 let _ = db.put_m3_task_meta(&meta);
@@ -2609,12 +2317,7 @@ impl HomeRuntime {
             if t.state != TaskState::Verifying {
                 continue;
             }
-            if db
-                .get_verification_assignment(&t.id)
-                .ok()
-                .flatten()
-                .is_some()
-            {
+            if db.get_verification_assignment(&t.id).ok().flatten().is_some() {
                 continue;
             }
             let (attempt_id, epoch, executor) = t
@@ -2623,24 +2326,19 @@ impl HomeRuntime {
                 .and_then(|aid| db.state().attempts.get(aid))
                 .map(|att| (att.id.clone(), att.epoch, att.runner.clone()))
                 .unwrap_or_else(|| (String::new(), db.state().ws().epoch, String::new()));
-            let manifest_digest = if t.manifest.len() == 64
-                && t.manifest.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                t.manifest.to_ascii_lowercase()
-            } else {
-                hex(&sha256(t.manifest.as_bytes()))
-            };
+            let manifest_digest =
+                if t.manifest.len() == 64 && t.manifest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    t.manifest.to_ascii_lowercase()
+                } else {
+                    hex(&sha256(t.manifest.as_bytes()))
+                };
             let manifest_json = db
                 .objects
                 .get(&t.manifest)
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
                 .unwrap_or_else(|| t.manifest.clone());
-            let verifier_pinned = db
-                .get_m3_task_meta(&t.id)
-                .ok()
-                .flatten()
-                .and_then(|m| m.verifier_runner);
+            let verifier_pinned = db.get_m3_task_meta(&t.id).ok().flatten().and_then(|m| m.verifier_runner);
             let _ = db.upsert_verification_assignment(&VerificationAssignment {
                 task_id: t.id.clone(),
                 attempt_id,
@@ -2715,29 +2413,20 @@ impl HomeRuntime {
                     let Some(dev) = db.state().devices.get(dev_id) else {
                         return false;
                     };
-                    if dev.revoked
-                        || !dev.roles.contains(&Role::Execute)
-                        || !dev.access.covers(&session)
-                    {
+                    if dev.revoked || !dev.roles.contains(&Role::Execute) || !dev.access.covers(&session) {
                         return false;
                     }
                     let Some(reg) = regs.get(dev_id) else {
                         return false;
                     };
-                    let online = now.mono_ms
-                        < reg
-                            .last_hb_mono_ms
-                            .saturating_add(self.heartbeat_timeout_ms);
+                    let online = now.mono_ms < reg.last_hb_mono_ms.saturating_add(self.heartbeat_timeout_ms);
                     online && reg.caps.healthy && reg.caps.can_verify
                 };
 
                 let chosen = if let Some(ref pinned) = pv.verifier_pinned {
                     candidate_ok(pinned).then(|| pinned.clone())
                 } else {
-                    connected_runners
-                        .iter()
-                        .find(|id| candidate_ok(id))
-                        .cloned()
+                    connected_runners.iter().find(|id| candidate_ok(id)).cloned()
                 };
 
                 if let Some(verifier_id) = chosen {
@@ -2745,9 +2434,7 @@ impl HomeRuntime {
                     // from Home's immutable `task.input` (`M3TaskPayload`). If `task.input` is non-empty
                     // and missing or corrupt, FAIL CLOSED — NEVER dispatch verification with empty constraints!
                     let frozen_payload: Option<M3TaskPayload> = if !task.input.is_empty() {
-                        if task.input.len() != 64
-                            || !task.input.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
+                        if task.input.len() != 64 || !task.input.bytes().all(|b| b.is_ascii_hexdigit()) {
                             continue;
                         }
                         let Ok(raw) = db.objects.get(&task.input) else {
@@ -2760,31 +2447,20 @@ impl HomeRuntime {
                     } else {
                         None
                     };
-                    let assignment_id = format!(
-                        "va-{}",
-                        hex(&random_bytes(8).unwrap_or_else(|_| vec![0; 8]))
-                    );
-                    if db
-                        .assign_verifier(&pv.task_id, &verifier_id, &assignment_id, now.mono_ms)
-                        .is_err()
-                    {
+                    let assignment_id =
+                        format!("va-{}", hex(&random_bytes(8).unwrap_or_else(|_| vec![0; 8])));
+                    if db.assign_verifier(&pv.task_id, &verifier_id, &assignment_id, now.mono_ms).is_err() {
                         continue;
                     }
                     let expected_baseline_commit = frozen_payload
                         .as_ref()
                         .and_then(|p| p.baseline_commit.clone())
                         .or_else(|| (!task.base.is_empty()).then_some(task.base.clone()));
-                    let expected_verify_cmd = frozen_payload
-                        .as_ref()
-                        .and_then(|p| p.verify_cmd.clone());
-                    let expected_allowed_paths = frozen_payload
-                        .as_ref()
-                        .map(|p| p.write_paths().to_vec())
-                        .unwrap_or_default();
-                    let expected_history_access = frozen_payload
-                        .as_ref()
-                        .map(|p| p.history_access)
-                        .unwrap_or(true);
+                    let expected_verify_cmd = frozen_payload.as_ref().and_then(|p| p.verify_cmd.clone());
+                    let expected_allowed_paths =
+                        frozen_payload.as_ref().map(|p| p.write_paths().to_vec()).unwrap_or_default();
+                    let expected_history_access =
+                        frozen_payload.as_ref().map(|p| p.history_access).unwrap_or(true);
                     to_send.push((
                         verifier_id,
                         RunnerControlFrame::VerifyLease {
@@ -2823,11 +2499,7 @@ impl HomeRuntime {
         }
     }
 
-    fn handle_runner_control_frame(
-        &self,
-        identity: &Identity,
-        frame: RunnerControlFrame,
-    ) -> Result<()> {
+    fn handle_runner_control_frame(&self, identity: &Identity, frame: RunnerControlFrame) -> Result<()> {
         match frame {
             RunnerControlFrame::RegisterCapabilities(caps) => {
                 let now = self.now();
@@ -2835,11 +2507,7 @@ impl HomeRuntime {
                 // to `wovra-core` so ordinary untagged execution tasks are NEVER dispatched to them!
                 let hb = v1::Heartbeat {
                     capabilities: caps.capability_tags(),
-                    slots: if caps.healthy && caps.can_execute {
-                        caps.free_slots
-                    } else {
-                        0
-                    },
+                    slots: if caps.healthy && caps.can_execute { caps.free_slots } else { 0 },
                 };
                 if let Ok(mut regs) = self.runner_caps.lock() {
                     regs.insert(
@@ -2885,24 +2553,19 @@ impl HomeRuntime {
                     summary,
                 };
                 let outcome = {
-                    let mut db = self
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     let now = self.now();
                     db.commit_verification_tx(&params, now)?
                 };
                 match outcome {
                     Ok(CommitVerificationOutcome::AlreadyCommitted) => {
-                        if let Ok(ack_txt) =
-                            serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
-                                task_id,
-                                attempt_id,
-                                assignment_id,
-                                accepted: true,
-                                message: "verification already committed (idempotent)".into(),
-                            })
-                        {
+                        if let Ok(ack_txt) = serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
+                            task_id,
+                            attempt_id,
+                            assignment_id,
+                            accepted: true,
+                            message: "verification already committed (idempotent)".into(),
+                        }) {
                             self.send_to_runner(&identity.device, RunnerWsOut::Text(ack_txt));
                         }
                         Ok(())
@@ -2931,61 +2594,46 @@ impl HomeRuntime {
                             disconnects,
                             narrowed_sessions: Vec::new(),
                         });
-                        if let Ok(ack_txt) =
-                            serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
-                                task_id,
-                                attempt_id,
-                                assignment_id,
-                                accepted: true,
-                                message: "verification committed".into(),
-                            })
-                        {
+                        if let Ok(ack_txt) = serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
+                            task_id,
+                            attempt_id,
+                            assignment_id,
+                            accepted: true,
+                            message: "verification committed".into(),
+                        }) {
                             self.send_to_runner(&identity.device, RunnerWsOut::Text(ack_txt));
                         }
                         Ok(())
                     }
                     Err((code, cur_rev, msg)) => {
-                        if let Ok(ack_txt) =
-                            serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
-                                task_id,
-                                attempt_id,
-                                assignment_id,
-                                accepted: false,
-                                message: msg.clone(),
-                            })
-                        {
+                        if let Ok(ack_txt) = serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
+                            task_id,
+                            attempt_id,
+                            assignment_id,
+                            accepted: false,
+                            message: msg.clone(),
+                        }) {
                             self.send_to_runner(&identity.device, RunnerWsOut::Text(ack_txt));
                         }
                         match code {
                             ErrorCode::PermissionDenied => Err(NetError::PermissionDenied(msg)),
-                            ErrorCode::VersionConflict => Err(NetError::VersionConflict {
-                                current_rev: cur_rev,
-                                message: msg,
-                            }),
+                            ErrorCode::VersionConflict => {
+                                Err(NetError::VersionConflict { current_rev: cur_rev, message: msg })
+                            }
                             _ => Err(NetError::Invalid(msg)),
                         }
                     }
                 }
             }
-            RunnerControlFrame::VerifyRelease {
-                task_id,
-                attempt_id,
-                rev,
-                assignment_id,
-                reason: _,
-            } => {
+            RunnerControlFrame::VerifyRelease { task_id, attempt_id, rev, assignment_id, reason: _ } => {
                 // P1-4 & P1-8: Verifier hit a transient infrastructure/transfer error (NOT a test failure!).
                 // Release assignment ONLY if exact `(assigned_verifier, attempt_id, rev, assignment_id)`
                 // matches the currently active assignment — stale late releases NEVER reset a newer assignment!
                 let released = {
-                    let db = self
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     if !assignment_id.is_empty()
                         && let Some(assign) = db.get_verification_assignment(&task_id)?
-                        && assign.assigned_verifier_device_id.as_deref()
-                            == Some(identity.device.as_str())
+                        && assign.assigned_verifier_device_id.as_deref() == Some(identity.device.as_str())
                         && assign.attempt_id == attempt_id
                         && assign.rev == rev
                         && assign.assignment_id == assignment_id
@@ -3009,12 +2657,7 @@ impl HomeRuntime {
                 }
                 Ok(())
             }
-            RunnerControlFrame::VerifyRenew {
-                task_id,
-                attempt_id,
-                rev,
-                assignment_id,
-            } => {
+            RunnerControlFrame::VerifyRenew { task_id, attempt_id, rev, assignment_id } => {
                 // P1-2, P1-3, P1-5 & R8 P1: Renew active verification lease ONLY when task is still
                 // `Verifying` and `(task_id, attempt_id, rev, verifier_device_id, assignment_id)`
                 // all match. Push targeted `VerifyCancel` ONLY on `AssignmentStale` (with non-empty
@@ -3022,10 +2665,7 @@ impl HomeRuntime {
                 // live matching assignment) rejects the frame WITHOUT cancelling live work!
                 let outcome = {
                     let now = self.now();
-                    let db = self
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     db.renew_verifier_assignment(
                         &task_id,
                         &attempt_id,
@@ -3048,12 +2688,9 @@ impl HomeRuntime {
             }
             RunnerControlFrame::VerifyLease { .. }
             | RunnerControlFrame::VerifyReportAck { .. }
-            | RunnerControlFrame::VerifyCancel { .. } => {
-                Err(NetError::Invalid(
-                    "VerifyLease/VerifyReportAck/VerifyCancel are Home->Runner messages only"
-                        .into(),
-                ))
-            }
+            | RunnerControlFrame::VerifyCancel { .. } => Err(NetError::Invalid(
+                "VerifyLease/VerifyReportAck/VerifyCancel are Home->Runner messages only".into(),
+            )),
         }
     }
 
@@ -3130,22 +2767,14 @@ impl HomeRuntime {
             && !s.text.is_empty()
         {
             let should_enrich = {
-                let db = self
-                    .db
-                    .lock()
-                    .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-                let is_active = db
+                let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                let is_active = db.state().workspace.as_ref().is_some_and(|w| w.mode == v1::HomeMode::Active);
+                let authorized = db
                     .state()
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|w| w.mode == v1::HomeMode::Active);
-                let authorized = db.state().active_device(from).is_some_and(|d| {
-                    d.roles.contains(&Role::Submit) && d.access.covers(&s.session)
-                });
-                let has_receipt = db
-                    .state()
-                    .receipts
-                    .contains_key(&(from.device.clone(), frame.command_id.clone()));
+                    .active_device(from)
+                    .is_some_and(|d| d.roles.contains(&Role::Submit) && d.access.covers(&s.session));
+                let has_receipt =
+                    db.state().receipts.contains_key(&(from.device.clone(), frame.command_id.clone()));
                 if !has_receipt && self.is_draining_for_update() {
                     return Ok(HomeDispatch {
                         replies: vec![(
@@ -3182,13 +2811,9 @@ impl HomeRuntime {
                         // Re-check under DB lock in case a concurrent duplicate commit just wrote
                         // the receipt before returning policy/baseline error!
                         let raced_receipt = {
-                            let db = self
-                                .db
-                                .lock()
-                                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-                            db.state()
-                                .receipts
-                                .contains_key(&(from.device.clone(), frame.command_id.clone()))
+                            let db =
+                                self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                            db.state().receipts.contains_key(&(from.device.clone(), frame.command_id.clone()))
                         };
                         if raced_receipt {
                             None
@@ -3220,10 +2845,7 @@ impl HomeRuntime {
 
         // Acquire DB lock BEFORE reading clock so expiration/decision ordering is strictly serialized.
         let (d, before_access, known_sessions, policy_gen_after, cancelled_verifications) = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let draining = self.is_draining_for_update();
             db.set_dispatch_paused(draining);
             // P0-2: Re-check draining flag INSIDE the DB lock for ANY new Submit command
@@ -3232,10 +2854,7 @@ impl HomeRuntime {
             if draining
                 && let Body::Command(ref frame) = body
                 && let Ok(Kind::Submit(_)) = thaw_command(&frame.payload)
-                && !db
-                    .state()
-                    .receipts
-                    .contains_key(&(from.device.clone(), frame.command_id.clone()))
+                && !db.state().receipts.contains_key(&(from.device.clone(), frame.command_id.clone()))
             {
                 return Ok(HomeDispatch {
                     replies: vec![(
@@ -3254,12 +2873,8 @@ impl HomeRuntime {
                 });
             }
             let now = self.now();
-            let before_access: BTreeMap<String, Access> = db
-                .state()
-                .devices
-                .iter()
-                .map(|(id, d)| (id.clone(), d.access.clone()))
-                .collect();
+            let before_access: BTreeMap<String, Access> =
+                db.state().devices.iter().map(|(id, d)| (id.clone(), d.access.clone())).collect();
             let known_sessions: BTreeSet<String> = {
                 let mut s = BTreeSet::new();
                 s.insert("main".to_owned());
@@ -3305,9 +2920,7 @@ impl HomeRuntime {
                     .find_map(|n| n.strip_prefix("model:"))
                     .or_else(|| {
                         s.needs.iter().find_map(|n| {
-                            n.strip_prefix("engine_model:")
-                                .and_then(|r| r.split_once(':'))
-                                .map(|(_, m)| m)
+                            n.strip_prefix("engine_model:").and_then(|r| r.split_once(':')).map(|(_, m)| m)
                         })
                     })
                     .map(str::to_owned);
@@ -3360,13 +2973,11 @@ impl HomeRuntime {
                 let mut blocked_reasons: Vec<&'static str> = Vec::new();
                 if self.project_defaults.enforce_frozen_baseline_and_verify {
                     if frozen_base.is_none() {
-                        s.needs
-                            .push("wovra:blocked:missing_frozen_baseline".to_owned());
+                        s.needs.push("wovra:blocked:missing_frozen_baseline".to_owned());
                         blocked_reasons.push("missing frozen baseline_commit");
                     }
                     if frozen_verify_cmd.is_none() {
-                        s.needs
-                            .push("wovra:blocked:missing_frozen_verify_cmd".to_owned());
+                        s.needs.push("wovra:blocked:missing_frozen_verify_cmd".to_owned());
                         blocked_reasons.push("missing frozen verify_cmd (.wovra/verify.json)");
                     }
                 }
@@ -3442,13 +3053,7 @@ impl HomeRuntime {
                 }
             }
             let policy_gen_after = db.state().ws().policy_generation;
-            (
-                d,
-                before_access,
-                known_sessions,
-                policy_gen_after,
-                cancelled_verifications,
-            )
+            (d, before_access, known_sessions, policy_gen_after, cancelled_verifications)
         };
 
         // P1-3: Notify assigned verifier runners immediately (outside DB lock, serialized with
@@ -3510,13 +3115,7 @@ impl HomeRuntime {
             }
         }
 
-        Ok(HomeDispatch {
-            replies: d.send,
-            events,
-            actions: d.actions,
-            disconnects,
-            narrowed_sessions,
-        })
+        Ok(HomeDispatch { replies: d.send, events, actions: d.actions, disconnects, narrowed_sessions })
     }
 
     fn send_data_to_device(&self, device_id: &str, frame: Vec<u8>) {
@@ -3562,11 +3161,7 @@ impl HomeRuntime {
         if devices.is_empty() {
             return;
         }
-        let policy_gen = self
-            .db
-            .lock()
-            .map(|db| db.state().ws().policy_generation)
-            .unwrap_or(0);
+        let policy_gen = self.db.lock().map(|db| db.state().ws().policy_generation).unwrap_or(0);
         let Ok(conns) = self.conns.lock() else { return };
         for dev in devices {
             let revoked_body = Body::Error(v1::Error {
@@ -3633,10 +3228,7 @@ impl HomeRuntime {
 
     fn upload_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.upload_locks.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(key.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        Arc::clone(map.entry(key.to_owned()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
     }
 
     fn handle_pair_begin(
@@ -3652,49 +3244,33 @@ impl HomeRuntime {
         let pubkey_raw = URL_SAFE_NO_PAD
             .decode(&req.client_pubkey_b64)
             .map_err(|_| (400, "invalid client_pubkey_b64".to_owned()))?;
-        let pop_sig = URL_SAFE_NO_PAD
-            .decode(&req.pop_sig_b64)
-            .map_err(|_| (400, "invalid pop_sig_b64".to_owned()))?;
+        let pop_sig =
+            URL_SAFE_NO_PAD.decode(&req.pop_sig_b64).map_err(|_| (400, "invalid pop_sig_b64".to_owned()))?;
         if pubkey_raw.len() != 32 {
             return Err((400, "client public key must be 32-byte Ed25519 key".into()));
         }
 
         // Verify Proof-of-Possession signature AND ensure CSR carries the exact same public key
         // BEFORE entering the DB write transaction.
-        let pop_msg = pop_begin_message(
-            &self.workspace,
-            &req.token,
-            self.pki.home_cert_fp(),
-            &pubkey_raw,
-        );
+        let pop_msg = pop_begin_message(&self.workspace, &req.token, self.pki.home_cert_fp(), &pubkey_raw);
         ed25519_verify(&pubkey_raw, &pop_msg, &pop_sig)
             .map_err(|_| (403, "invalid proof-of-possession signature".to_owned()))?;
-        let csr_pk = csr_public_key_raw(&req.csr_pem)
-            .map_err(|_| (400, "invalid client CSR".to_owned()))?;
+        let csr_pk = csr_public_key_raw(&req.csr_pem).map_err(|_| (400, "invalid client CSR".to_owned()))?;
         if !constant_time_eq(&csr_pk, &pubkey_raw) {
             return Err((403, "CSR public key does not match client_pubkey".into()));
         }
 
         let pairing_nonce = hex(&random_bytes(16).map_err(|_| (500, "rng failed".to_owned()))?);
-        let pairing_id = format!(
-            "pair-{}",
-            hex(&random_bytes(8).map_err(|_| (500, "rng failed".to_owned()))?)
-        );
-        let short_code = compute_short_code(
-            &self.workspace,
-            self.pki.home_cert_fp(),
-            &pubkey_raw,
-            &pairing_nonce,
-        );
+        let pairing_id =
+            format!("pair-{}", hex(&random_bytes(8).map_err(|_| (500, "rng failed".to_owned()))?));
+        let short_code =
+            compute_short_code(&self.workspace, self.pki.home_cert_fp(), &pubkey_raw, &pairing_nonce);
 
         // Single atomic BEGIN IMMEDIATE SQLite transaction: verify invite is STILL unconsumed
         // and unexpired, then insert pairing_session in the same transaction (P1-4).
         let token_hash = hash_invite_token(&req.token);
         let (record, now_ms) = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| (500, "home db unavailable".to_owned()))?;
+            let mut db = self.db.lock().map_err(|_| (500, "home db unavailable".to_owned()))?;
             let now_ms = self.wall_ms();
             let dev_name = req.device_name.trim().to_owned();
             let csr_pem = req.csr_pem;
@@ -3726,18 +3302,11 @@ impl HomeRuntime {
         };
         let expires_at_ms = record.expires_at_ms;
         {
-            let mut pairings = self
-                .pairings
-                .lock()
-                .map_err(|_| (500, "pairings poisoned".to_owned()))?;
+            let mut pairings = self.pairings.lock().map_err(|_| (500, "pairings poisoned".to_owned()))?;
             pairings.retain(|_, p| now_ms < p.expires_at_ms + 60_000);
             pairings.insert(pairing_id.clone(), record);
         }
-        Ok(PairBeginResponse {
-            pairing_id,
-            pairing_nonce,
-            expires_at_ms,
-        })
+        Ok(PairBeginResponse { pairing_id, pairing_nonce, expires_at_ms })
     }
 
     fn handle_pair_finish(
@@ -3751,10 +3320,7 @@ impl HomeRuntime {
         // Run validation, expiry check, and pickup_count increment inside ONE SQLite transaction
         // so concurrent pickups and restarts are strictly consistent and persistence errors never swallow.
         let tx_out: std::result::Result<(PairFinishResponse, Option<PairingRecord>), (u16, String)> = {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| (500, "home db unavailable".to_owned()))?;
+            let mut db = self.db.lock().map_err(|_| (500, "home db unavailable".to_owned()))?;
             let now_ms = self.wall_ms();
             let workspace = self.workspace.clone();
             let home_fp = self.pki.home_cert_fp().to_owned();
@@ -3826,12 +3392,7 @@ impl HomeRuntime {
                             None,
                         )),
                     )),
-                    PairingOutcome::Approved {
-                        device_id,
-                        client_cert_pem,
-                        home_cert_pem,
-                        sync_addr,
-                    } => {
+                    PairingOutcome::Approved { device_id, client_cert_pem, home_cert_pem, sync_addr } => {
                         if rec.pickup_count >= 2 {
                             outcome_err = Some((403, "pairing credentials already collected".into()));
                             return Ok((None, None));
@@ -3905,24 +3466,16 @@ impl HomeServer {
         {
             sans.push(lan_ip);
         }
-        let pki = Arc::new(HomePki::load_or_create(
-            cfg.home_dir.join("pki"),
-            &cfg.workspace,
-            &sans,
-        )?);
+        let pki = Arc::new(HomePki::load_or_create(cfg.home_dir.join("pki"), &cfg.workspace, &sans)?);
         let pairing_acceptor = TlsAcceptor::from(pki.pairing_server_config()?);
 
         let ports_path = cfg.home_dir.join("ports.json");
-        let saved_ports: Option<PersistedPorts> = if cfg.persist_ports
-            && cfg.pairing_port == 0
-            && cfg.sync_port == 0
-        {
-            fs::read_to_string(&ports_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-        } else {
-            None
-        };
+        let saved_ports: Option<PersistedPorts> =
+            if cfg.persist_ports && cfg.pairing_port == 0 && cfg.sync_port == 0 {
+                fs::read_to_string(&ports_path).ok().and_then(|s| serde_json::from_str(&s).ok())
+            } else {
+                None
+            };
 
         let pairing_listener = match saved_ports.as_ref() {
             Some(sp) if sp.pairing_port > 0 => {
@@ -3969,11 +3522,7 @@ impl HomeServer {
                     budget_spent: 0,
                     next_queue_no: 1,
                     next_approval_no: 1,
-                    limits: Limits {
-                        heartbeat_timeout_ms: hb_timeout_ms,
-                        lease_ttl_ms,
-                        ..Limits::default()
-                    },
+                    limits: Limits { heartbeat_timeout_ms: hb_timeout_ms, lease_ttl_ms, ..Limits::default() },
                 };
                 let operator = Device {
                     id: LOCAL_OPERATOR_DEVICE.to_owned(),
@@ -3990,10 +3539,7 @@ impl HomeServer {
         )?;
 
         if cfg.persist_ports {
-            let persisted = PersistedPorts {
-                pairing_port: p_local.port(),
-                sync_port: s_local.port(),
-            };
+            let persisted = PersistedPorts { pairing_port: p_local.port(), sync_port: s_local.port() };
             if let Ok(json_str) = serde_json::to_string(&persisted) {
                 let _ = fs::write(&ports_path, json_str);
             }
@@ -4080,9 +3626,9 @@ impl HomeServer {
         }
 
         let rt_check = Arc::clone(&runtime);
-        let business_acceptor = TlsAcceptor::from(pki.business_server_config(Arc::new(
-            move |dev| rt_check.is_device_active(dev),
-        ))?);
+        let business_acceptor = TlsAcceptor::from(
+            pki.business_server_config(Arc::new(move |dev| rt_check.is_device_active(dev)))?,
+        );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let conn_tasks = Arc::new(tokio::sync::Mutex::new(JoinSet::<()>::new()));
@@ -4207,10 +3753,9 @@ impl HomeServer {
             let _ = t.await;
         }
         let mut set = self.conn_tasks.lock().await;
-        let drain = tokio::time::timeout(Duration::from_secs(5), async {
-            while set.join_next().await.is_some() {}
-        })
-        .await;
+        let drain =
+            tokio::time::timeout(Duration::from_secs(5), async { while set.join_next().await.is_some() {} })
+                .await;
         if drain.is_err() {
             set.abort_all();
             while set.join_next().await.is_some() {}
@@ -4242,11 +3787,7 @@ async fn serve_pairing_conn(
         .map_err(|_| NetError::Network("pairing TLS timeout".into()))?
         .map_err(|e| NetError::Network(format!("pairing TLS error: {e}")))?;
 
-    let allowed = rt
-        .rate_limiter
-        .lock()
-        .map(|mut rl| rl.allow(peer.ip()))
-        .unwrap_or(false);
+    let allowed = rt.rate_limiter.lock().map(|mut rl| rl.allow(peer.ip())).unwrap_or(false);
     let head = read_request_head(&mut tls).await?;
 
     if !allowed {
@@ -4285,43 +3826,30 @@ async fn serve_pairing_conn(
     match path {
         "/v1/pair/begin" => match serde_json::from_slice::<PairBeginRequest>(&body) {
             Ok(req) => match rt.handle_pair_begin(req) {
-                Ok(resp) => {
-                    write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?
-                }
+                Ok(resp) => write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?,
                 Err((status, msg)) => {
-                    write_json_response(&mut tls, status, "Forbidden", &json!({ "error": msg }))
-                        .await?
+                    write_json_response(&mut tls, status, "Forbidden", &json!({ "error": msg })).await?
                 }
             },
             Err(e) => {
-                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
-                    .await?
+                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
             }
         },
         "/v1/pair/finish" => match serde_json::from_slice::<PairFinishRequest>(&body) {
             Ok(req) => match rt.handle_pair_finish(req) {
-                Ok(resp) => {
-                    write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?
-                }
+                Ok(resp) => write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?,
                 Err((status, msg)) => {
-                    write_json_response(&mut tls, status, "Forbidden", &json!({ "error": msg }))
-                        .await?
+                    write_json_response(&mut tls, status, "Forbidden", &json!({ "error": msg })).await?
                 }
             },
             Err(e) => {
-                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
-                    .await?
+                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
             }
         },
         // Pairing port exposes ZERO business routes.
         _ => {
-            write_json_response(
-                &mut tls,
-                404,
-                "Not Found",
-                &json!({ "error": "not a pairing endpoint" }),
-            )
-            .await?
+            write_json_response(&mut tls, 404, "Not Found", &json!({ "error": "not a pairing endpoint" }))
+                .await?
         }
     }
     Ok(())
@@ -4354,9 +3882,7 @@ async fn serve_business_conn(
     };
 
     if identity.workspace != rt.workspace || !rt.is_device_active(&identity.device) {
-        return Err(NetError::DeviceRevoked(
-            "device revoked or wrong workspace".into(),
-        ));
+        return Err(NetError::DeviceRevoked("device revoked or wrong workspace".into()));
     }
 
     let head = tokio::select! {
@@ -4407,13 +3933,8 @@ async fn serve_business_conn(
 
     if path == "/v1/runner" && head.is_websocket_upgrade() {
         let has_execute = {
-            let db = rt
-                .db
-                .lock()
-                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-            db.state()
-                .active_device(&identity)
-                .is_some_and(|d| d.roles.contains(&Role::Execute))
+            let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            db.state().active_device(&identity).is_some_and(|d| d.roles.contains(&Role::Execute))
         };
         if !has_execute {
             write_json_response_with_headers(
@@ -4486,13 +4007,7 @@ async fn serve_business_conn(
                 }
             },
             Err(e) => {
-                write_json_response(
-                    &mut tls,
-                    400,
-                    "Bad Request",
-                    &json!({ "error": e.to_string() }),
-                )
-                .await?;
+                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?;
             }
         }
         return Ok(());
@@ -4501,11 +4016,7 @@ async fn serve_business_conn(
     if path == "/v1/approvals" && head.method == "GET" {
         match rt.list_approvals_for(&identity) {
             Ok(list) => {
-                let policy_generation = rt
-                    .db
-                    .lock()
-                    .map(|db| db.state().ws().policy_generation)
-                    .unwrap_or(0);
+                let policy_generation = rt.db.lock().map(|db| db.state().ws().policy_generation).unwrap_or(0);
                 write_json_response(
                     &mut tls,
                     200,
@@ -4538,18 +4049,9 @@ async fn serve_business_conn(
     }
 
     if path == "/v1/sessions" && head.method == "GET" {
-        let since_gen = query
-            .get("since_gen")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let cursor = query
-            .get("cursor")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        let limit = query
-            .get("limit")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1024);
+        let since_gen = query.get("since_gen").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let cursor = query.get("cursor").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let limit = query.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024);
         match rt.authorized_sessions_for_page(&identity, since_gen, cursor, limit) {
             Ok(reply) => {
                 let mode = if reply.all_sessions { "all" } else { "only" };
@@ -4606,13 +4108,7 @@ async fn serve_business_conn(
         return serve_object_http(&mut tls, &head, rest, &query, &identity, &rt).await;
     }
 
-    write_json_response(
-        &mut tls,
-        404,
-        "Not Found",
-        &json!({ "error": "unknown business route" }),
-    )
-    .await?;
+    write_json_response(&mut tls, 404, "Not Found", &json!({ "error": "unknown business route" })).await?;
     Ok(())
 }
 
@@ -4813,10 +4309,7 @@ async fn serve_wss_sync(
                     _ => None,
                 };
                 let (mut replies, policy_gen) = {
-                    let db = rt
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     (db.serve(&identity, &body)?, db.state().ws().policy_generation)
                 };
                 // Stamp authoritative policy_generation on any REVOKED error returned by db.serve (R5 P1-1).
@@ -4850,13 +4343,7 @@ async fn serve_wss_sync(
                     }
                     Err(e) => return Err(e),
                 };
-                let HomeDispatch {
-                    replies,
-                    events,
-                    actions,
-                    disconnects,
-                    narrowed_sessions,
-                } = dispatch;
+                let HomeDispatch { replies, events, actions, disconnects, narrowed_sessions } = dispatch;
                 for (target, reply) in replies {
                     if let Ok(frame) = rt.encode_body(reply) {
                         if target == identity.device {
@@ -5107,13 +4594,7 @@ async fn serve_wss_runner(
                     }
                     Err(e) => return Err(e),
                 };
-                let HomeDispatch {
-                    replies,
-                    events,
-                    actions,
-                    disconnects,
-                    narrowed_sessions,
-                } = dispatch;
+                let HomeDispatch { replies, events, actions, disconnects, narrowed_sessions } = dispatch;
                 for (target, reply) in replies {
                     if let Ok(frame) = rt.encode_body(reply) {
                         if target == identity.device {
@@ -5161,13 +4642,8 @@ async fn serve_admin_http(
     rt: &Arc<HomeRuntime>,
 ) -> Result<()> {
     let is_manager = {
-        let db = rt
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        db.state()
-            .active_device(identity)
-            .is_some_and(|d| d.roles.contains(&Role::Manage))
+        let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        db.state().active_device(identity).is_some_and(|d| d.roles.contains(&Role::Manage))
     };
     if !is_manager {
         write_json_response_with_headers(
@@ -5184,11 +4660,20 @@ async fn serve_admin_http(
     match (head.method.as_str(), path) {
         ("GET", "/v1/admin/status") => match rt.status(true) {
             Ok(st) => write_json_response(tls, 200, "OK", &serde_json::to_value(st)?).await?,
-            Err(e) => write_json_response(tls, 500, "Internal Server Error", &json!({ "error": e.to_string() })).await?,
+            Err(e) => {
+                write_json_response(tls, 500, "Internal Server Error", &json!({ "error": e.to_string() }))
+                    .await?
+            }
         },
         ("GET", "/v1/admin/pair/pending") => match rt.status(true) {
-            Ok(st) => write_json_response(tls, 200, "OK", &json!({ "pending_pairings": st.pending_pairings })).await?,
-            Err(e) => write_json_response(tls, 500, "Internal Server Error", &json!({ "error": e.to_string() })).await?,
+            Ok(st) => {
+                write_json_response(tls, 200, "OK", &json!({ "pending_pairings": st.pending_pairings }))
+                    .await?
+            }
+            Err(e) => {
+                write_json_response(tls, 500, "Internal Server Error", &json!({ "error": e.to_string() }))
+                    .await?
+            }
         },
         ("POST", "/v1/admin/pair/invite") => {
             let body = read_body(tls, head, 16 * 1024).await?;
@@ -5196,7 +4681,9 @@ async fn serve_admin_http(
             let ttl = v.get("ttl_secs").and_then(|x| x.as_u64());
             match rt.create_invite(ttl) {
                 Ok(inv) => write_json_response(tls, 200, "OK", &serde_json::to_value(inv)?).await?,
-                Err(e) => write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?,
+                Err(e) => {
+                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
+                }
             }
         }
         ("POST", "/v1/admin/pair/approve") => {
@@ -5212,8 +4699,7 @@ async fn serve_admin_http(
             let body = read_body(tls, head, 32 * 1024).await?;
             match serde_json::from_slice::<ApproveBody>(&body) {
                 Ok(req) => {
-                    let parsed_roles: Result<Vec<Role>> =
-                        req.roles.iter().map(|s| parse_role(s)).collect();
+                    let parsed_roles: Result<Vec<Role>> = req.roles.iter().map(|s| parse_role(s)).collect();
                     match parsed_roles.and_then(|roles| {
                         rt.approve_pairing(
                             &req.pairing_id,
@@ -5223,9 +4709,7 @@ async fn serve_admin_http(
                             req.session_access,
                         )
                     }) {
-                        Ok(dev) => {
-                            write_json_response(tls, 200, "OK", &serde_json::to_value(dev)?).await?
-                        }
+                        Ok(dev) => write_json_response(tls, 200, "OK", &serde_json::to_value(dev)?).await?,
                         Err(e) => {
                             write_json_response(tls, 403, "Forbidden", &json!({ "error": e.to_string() }))
                                 .await?
@@ -5233,8 +4717,7 @@ async fn serve_admin_http(
                     }
                 }
                 Err(e) => {
-                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
-                        .await?
+                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
                 }
             }
         }
@@ -5247,17 +4730,13 @@ async fn serve_admin_http(
             let body = read_body(tls, head, 16 * 1024).await?;
             match serde_json::from_slice::<PrecheckBody>(&body) {
                 Ok(req) => match rt.precheck_isolation(&req.old_home_id, req.old_home_epoch) {
-                    Ok(()) => {
-                        write_json_response(tls, 200, "OK", &json!({ "ok": true })).await?
-                    }
+                    Ok(()) => write_json_response(tls, 200, "OK", &json!({ "ok": true })).await?,
                     Err(e) => {
-                        write_json_response(tls, 409, "Conflict", &json!({ "error": e.to_string() }))
-                            .await?
+                        write_json_response(tls, 409, "Conflict", &json!({ "error": e.to_string() })).await?
                     }
                 },
                 Err(e) => {
-                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
-                        .await?
+                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
                 }
             }
         }
@@ -5277,13 +4756,13 @@ async fn serve_admin_http(
             match serde_json::from_slice::<IsoBody>(&body) {
                 Ok(req) => {
                     let proof = req.proof.or_else(|| {
-                        req.sealed_receipt
-                            .map(|receipt| IsolationProof::SealedReceipt { receipt })
-                            .or_else(|| {
+                        req.sealed_receipt.map(|receipt| IsolationProof::SealedReceipt { receipt }).or_else(
+                            || {
                                 req.external_attestation.map(|operator_reason| {
                                     IsolationProof::ExternalAttestation { operator_reason }
                                 })
-                            })
+                            },
+                        )
                     });
                     match rt.confirm_isolation(&req.old_home_id, req.old_home_epoch, proof) {
                         Ok(mode) => {
@@ -5307,8 +4786,7 @@ async fn serve_admin_http(
                     }
                 }
                 Err(e) => {
-                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
-                        .await?
+                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
                 }
             }
         }
@@ -5316,17 +4794,14 @@ async fn serve_admin_http(
             let body = read_body(tls, head, 128 * 1024).await?;
             match serde_json::from_slice::<M3TaskSubmitSpec>(&body) {
                 Ok(spec) => match rt.submit_m3_task(spec) {
-                    Ok(res) => {
-                        write_json_response(tls, 200, "OK", &serde_json::to_value(res)?).await?
-                    }
+                    Ok(res) => write_json_response(tls, 200, "OK", &serde_json::to_value(res)?).await?,
                     Err(e) => {
                         write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
                             .await?
                     }
                 },
                 Err(e) => {
-                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() }))
-                        .await?
+                    write_json_response(tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?
                 }
             }
         }
@@ -5341,9 +4816,7 @@ async fn serve_admin_http(
             }
         }
         ("GET", "/v1/admin/runners") => match rt.list_runners() {
-            Ok(runners) => {
-                write_json_response(tls, 200, "OK", &json!({ "runners": runners })).await?
-            }
+            Ok(runners) => write_json_response(tls, 200, "OK", &json!({ "runners": runners })).await?,
             Err(e) => {
                 write_json_response(tls, 500, "Internal Server Error", &json!({ "error": e.to_string() }))
                     .await?
@@ -5366,8 +4839,7 @@ async fn serve_admin_http(
             }
         }
         _ => {
-            write_json_response(tls, 404, "Not Found", &json!({ "error": "unknown admin route" }))
-                .await?;
+            write_json_response(tls, 404, "Not Found", &json!({ "error": "unknown admin route" })).await?;
         }
     }
     Ok(())
@@ -5397,18 +4869,9 @@ async fn serve_object_upload_status(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            query
-                .get("session")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+        .or_else(|| query.get("session").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
     let auth_ok = {
-        let db = rt
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         db.state().active_device(identity).is_some_and(|dev| {
             let has_role = dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute);
             has_role && session.as_deref().is_some_and(|s| dev.access.covers(s))
@@ -5436,10 +4899,7 @@ async fn serve_object_upload_status(
     let _upload_guard = lock.lock().await;
 
     let complete_len = {
-        let db = rt
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         if db.object_session_generation(digest, &sess)?.is_some() {
             db.objects.verify_existing(digest).ok().map(|n| n as usize)
         } else {
@@ -5449,26 +4909,15 @@ async fn serve_object_upload_status(
     if let Some(total) = complete_len {
         let _ = fs::remove_file(&part_path);
         let _ = fs::remove_file(&stage_path);
-        write_json_response(
-            tls,
-            200,
-            "OK",
-            &json!({ "received_through": total, "complete": true }),
-        )
-        .await?;
+        write_json_response(tls, 200, "OK", &json!({ "received_through": total, "complete": true })).await?;
         return Ok(());
     }
     let received_through = fs::metadata(&stage_path)
         .or_else(|_| fs::metadata(&part_path))
         .map(|m| m.len() as usize)
         .unwrap_or(0);
-    write_json_response(
-        tls,
-        200,
-        "OK",
-        &json!({ "received_through": received_through, "complete": false }),
-    )
-    .await?;
+    write_json_response(tls, 200, "OK", &json!({ "received_through": received_through, "complete": false }))
+        .await?;
     Ok(())
 }
 
@@ -5544,20 +4993,11 @@ async fn serve_object_http(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            query
-                .get("session")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+        .or_else(|| query.get("session").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
 
     // 1. Check device + role + session authorization BEFORE touching the object store or DB!
     let auth_result: std::result::Result<String, (u16, &'static str, &'static str)> = {
-        let db = rt
-            .db
-            .lock()
-            .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         match db.state().active_device(identity) {
             None => Err((401, "REVOKED", "device revoked or unauthorized")),
             Some(dev) => match session.clone() {
@@ -5606,23 +5046,15 @@ async fn serve_object_http(
 
     // 2. Validate digest syntax only after authorization.
     if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        write_json_response(
-            tls,
-            400,
-            "Bad Request",
-            &json!({ "error": "invalid sha256 object digest" }),
-        )
-        .await?;
+        write_json_response(tls, 400, "Bad Request", &json!({ "error": "invalid sha256 object digest" }))
+            .await?;
         return Ok(());
     }
 
     match head.method.as_str() {
         "HEAD" => {
             let lookup: std::result::Result<(usize, u64), (u16, &'static str, String)> = {
-                let db = rt
-                    .db
-                    .lock()
-                    .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                 match db.object_session_generation(digest, &sess)? {
                     None => Err((404, "Not Found", "object not found in session".into())),
                     Some(obj_gen) => {
@@ -5664,10 +5096,7 @@ async fn serve_object_http(
         "GET" => {
             // Check session ownership in `object_session_ref` AND get object length without loading file!
             let lookup: std::result::Result<(usize, u64), (u16, &'static str, String)> = {
-                let db = rt
-                    .db
-                    .lock()
-                    .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                 match db.object_session_generation(digest, &sess)? {
                     None => Err((404, "Not Found", "object not found in session".into())),
                     Some(obj_gen) => {
@@ -5707,10 +5136,7 @@ async fn serve_object_http(
                 let capped_end = end_incl.min(start.saturating_add(OBJECT_CHUNK_BYTES - 1));
                 let slice_len = capped_end - start + 1;
                 let slice = {
-                    let db = rt
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     db.objects.read_range(digest, start as u64, slice_len)?
                 };
                 let chunk_sha = hex(&sha256(&slice));
@@ -5732,10 +5158,7 @@ async fn serve_object_http(
                 .await?;
             } else {
                 let bytes = {
-                    let db = rt
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     db.objects.get(digest)?
                 };
                 let chunk_sha = hex(&sha256(&bytes));
@@ -5829,10 +5252,7 @@ async fn serve_object_http(
                     Proceed,
                 }
                 let pre_check = {
-                    let db = rt
-                        .db
-                        .lock()
-                        .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                     let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
                         (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
                             && dev.access.covers(&sess)
@@ -5892,9 +5312,9 @@ async fn serve_object_http(
                 //   NEVER delete `<key>.stage` merely because `.part` exists, and return HTTP 503!
                 let stage_pre = match fs::symlink_metadata(&stage_path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => StageOutcome::NeedMore,
-                    Err(e) => StageOutcome::TransientIo(format!(
-                        "recoverable stage stat failed transiently: {e}"
-                    )),
+                    Err(e) => {
+                        StageOutcome::TransientIo(format!("recoverable stage stat failed transiently: {e}"))
+                    }
                     Ok(_) => {
                         let verify_res = if rt.fail_stage_read_for_test.load(Ordering::SeqCst) {
                             Err(std::io::Error::new(
@@ -6029,13 +5449,8 @@ async fn serve_object_http(
                         .await?;
                     }
                     StageOutcome::TransientIo(msg) => {
-                        write_json_response(
-                            tls,
-                            503,
-                            "Service Unavailable",
-                            &json!({ "error": msg }),
-                        )
-                        .await?;
+                        write_json_response(tls, 503, "Service Unavailable", &json!({ "error": msg }))
+                            .await?;
                     }
                     StageOutcome::ReadyToCommit => {
                         enum CommitReply {
@@ -6045,10 +5460,8 @@ async fn serve_object_http(
                             Corrupt(String),
                         }
                         let commit_res = {
-                            let mut db = rt
-                                .db
-                                .lock()
-                                .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                            let mut db =
+                                rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                             let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
                                 (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
                                     && dev.access.covers(&sess)
@@ -6149,10 +5562,7 @@ async fn serve_object_http(
                 Corrupt(String),
             }
             let commit_res = {
-                let mut db = rt
-                    .db
-                    .lock()
-                    .map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                let mut db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
                 let auth_ok = db.state().active_device(identity).is_some_and(|dev| {
                     (dev.roles.contains(&Role::Submit) || dev.roles.contains(&Role::Execute))
                         && dev.access.covers(&sess)
@@ -6168,9 +5578,7 @@ async fn serve_object_http(
                             let _ = fs::remove_file(&stage_path);
                             SingleCommitReply::Ok(stored, session_gen)
                         }
-                        Err(wovra_store::StoreError::Io(e)) => {
-                            SingleCommitReply::TransientIo(e.to_string())
-                        }
+                        Err(wovra_store::StoreError::Io(e)) => SingleCommitReply::TransientIo(e.to_string()),
                         Err(e) => SingleCommitReply::Corrupt(e.to_string()),
                     }
                 }
@@ -6229,11 +5637,7 @@ fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
     if start >= total {
         return None;
     }
-    let end = if e.trim().is_empty() {
-        total - 1
-    } else {
-        e.trim().parse::<usize>().ok()?.min(total - 1)
-    };
+    let end = if e.trim().is_empty() { total - 1 } else { e.trim().parse::<usize>().ok()?.min(total - 1) };
     if end < start {
         return None;
     }
@@ -6243,9 +5647,7 @@ fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
 fn validate_device_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(NetError::Invalid(format!("invalid device_id {id:?}")));
     }
@@ -6344,18 +5746,11 @@ fn approval_state_str(s: ApprovalState) -> &'static str {
     }
 }
 
-fn build_approval_view(
-    db: &HomeDb,
-    a: &wovra_core::home::Approval,
-) -> Result<CachedApproval> {
+fn build_approval_view(db: &HomeDb, a: &wovra_core::home::Approval) -> Result<CachedApproval> {
     let meta = db.get_approval_meta(&a.id)?;
     let eff = db.state().effects.get(&a.action_id);
-    let session = db
-        .state()
-        .tasks
-        .get(&a.task)
-        .map(|t| t.session.clone())
-        .unwrap_or_else(|| "main".to_owned());
+    let session =
+        db.state().tasks.get(&a.task).map(|t| t.session.clone()).unwrap_or_else(|| "main".to_owned());
     let title = meta
         .as_ref()
         .map(|m| m.title.clone())
@@ -6366,10 +5761,7 @@ fn build_approval_view(
         .map(|m| m.summary.clone())
         .or_else(|| eff.map(|e| e.target.clone()))
         .unwrap_or_default();
-    let diff_preview = meta
-        .as_ref()
-        .map(|m| m.diff_preview.clone())
-        .unwrap_or_default();
+    let diff_preview = meta.as_ref().map(|m| m.diff_preview.clone()).unwrap_or_default();
     Ok(CachedApproval {
         approval_id: a.id.clone(),
         task_id: a.task.clone(),
@@ -6388,16 +5780,12 @@ fn build_approval_view(
 
 fn error_from_proto(e: &v1::Error) -> NetError {
     match ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified) {
-        ErrorCode::VersionConflict => NetError::VersionConflict {
-            current_rev: e.current_rev,
-            message: e.message.clone(),
-        },
+        ErrorCode::VersionConflict => {
+            NetError::VersionConflict { current_rev: e.current_rev, message: e.message.clone() }
+        }
         ErrorCode::Revoked => {
             if let Ok(Feed::Session(s)) = e.ref_id.parse::<Feed>() {
-                NetError::SessionLocked {
-                    session: s,
-                    message: e.message.clone(),
-                }
+                NetError::SessionLocked { session: s, message: e.message.clone() }
             } else {
                 NetError::DeviceRevoked(e.message.clone())
             }

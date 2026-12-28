@@ -25,8 +25,8 @@ use std::{
 };
 use tokio::sync::watch;
 use wovra_net::{
-    NetError, PairedIdentity, fetch_object_chunked_with_meta, pki::random_bytes,
-    query_upload_status_mtls, upload_object_chunked_from, upload_object_chunked_from_cancellable,
+    NetError, PairedIdentity, fetch_object_chunked_with_meta, pki::random_bytes, query_upload_status_mtls,
+    upload_object_chunked_from, upload_object_chunked_from_cancellable,
 };
 use wovra_protocol::{hex, sha256};
 
@@ -67,9 +67,7 @@ pub struct GitHandoffSession {
 impl GitHandoffSession {
     /// Recycles the temporary ref in the sender repository ONLY after the verifier confirms receipt/verification.
     pub fn cleanup_after_verifier_ack(&self) -> Result<()> {
-        let out = git_safe(&self.sender_repo)
-            .args(["update-ref", "-d", &self.temp_ref])
-            .output()?;
+        let out = git_safe(&self.sender_repo).args(["update-ref", "-d", &self.temp_ref]).output()?;
         if !out.status.success() {
             return Err(RunnerError::Git(format!(
                 "failed to delete temp ref {}: {}",
@@ -128,10 +126,7 @@ pub fn git_safe(cwd: &Path) -> Command {
 fn git_output_ok(mut cmd: Command, ctx: &str) -> Result<String> {
     let out = cmd.output()?;
     if !out.status.success() {
-        return Err(RunnerError::Git(format!(
-            "{ctx}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+        return Err(RunnerError::Git(format!("{ctx}: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
@@ -139,13 +134,7 @@ fn git_output_ok(mut cmd: Command, ctx: &str) -> Result<String> {
 fn sanitize_ref_slug(s: &str) -> String {
     let mut out: String = s
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
         .collect();
     if out.is_empty() {
         out.push_str("attempt");
@@ -173,9 +162,7 @@ fn commit_and_bundle_with_private_index(
 
     // 1. Initialize private index strictly from `baseline_commit` (ignoring `.git/index`!).
     let mut rt_cmd = git_safe(iso_dir);
-    rt_cmd
-        .env("GIT_INDEX_FILE", &private_index)
-        .args(["read-tree", baseline_commit]);
+    rt_cmd.env("GIT_INDEX_FILE", &private_index).args(["read-tree", baseline_commit]);
     git_output_ok(rt_cmd, "git read-tree into private index")?;
 
     let allowed_set: Option<BTreeSet<String>> = if let Some(paths) = allowed_paths
@@ -252,14 +239,12 @@ fn commit_and_bundle_with_private_index(
         let full = iso_dir.join(rel);
         if fs::symlink_metadata(&full).is_ok() {
             let mut upd = git_safe(iso_dir);
-            upd.env("GIT_INDEX_FILE", &private_index)
-                .args(["update-index", "--add", "--", rel]);
+            upd.env("GIT_INDEX_FILE", &private_index).args(["update-index", "--add", "--", rel]);
             git_output_ok(upd, "git update-index --add into private index")?;
         } else {
             // Capture deletions within `allowed_paths` / worktree cleanly!
             let mut rm = git_safe(iso_dir);
-            rm.env("GIT_INDEX_FILE", &private_index)
-                .args(["update-index", "--force-remove", "--", rel]);
+            rm.env("GIT_INDEX_FILE", &private_index).args(["update-index", "--force-remove", "--", rel]);
             git_output_ok(rm, "git update-index --force-remove into private index")?;
         }
     }
@@ -269,14 +254,7 @@ fn commit_and_bundle_with_private_index(
     //    source paths are NEVER masked by rename detection!
     let cached_out = git_safe(iso_dir)
         .env("GIT_INDEX_FILE", &private_index)
-        .args([
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            baseline_commit,
-        ])
+        .args(["diff", "--cached", "--no-renames", "--name-only", "-z", baseline_commit])
         .output()?;
     if !cached_out.status.success() {
         return Err(RunnerError::Git(format!(
@@ -293,35 +271,22 @@ fn commit_and_bundle_with_private_index(
         let norm = normalize_relative_path(s)
             .map_err(|e| RunnerError::Git(format!("unsafe path in private index {s:?}: {e}")))?;
         if let Some(why) = is_excluded_path(&norm) {
-            return Err(RunnerError::Git(format!(
-                "excluded path {norm} detected in private index ({why})"
-            )));
+            return Err(RunnerError::Git(format!("excluded path {norm} detected in private index ({why})")));
         }
         if let Some(ref set) = allowed_set
             && !set.contains(&norm)
         {
-            return Err(RunnerError::Git(format!(
-                "out-of-scope path {norm} detected in private index"
-            )));
+            return Err(RunnerError::Git(format!("out-of-scope path {norm} detected in private index")));
         }
     }
 
     // 4. Write tree from private index & commit directly onto `baseline_commit` (`commit-tree`).
     let mut wt_cmd = git_safe(iso_dir);
-    wt_cmd
-        .env("GIT_INDEX_FILE", &private_index)
-        .arg("write-tree");
+    wt_cmd.env("GIT_INDEX_FILE", &private_index).arg("write-tree");
     let tree_sha = git_output_ok(wt_cmd, "git write-tree from private index")?;
 
     let mut ct_cmd = git_safe(iso_dir);
-    ct_cmd.args([
-        "commit-tree",
-        &tree_sha,
-        "-p",
-        baseline_commit,
-        "-m",
-        commit_message,
-    ]);
+    ct_cmd.args(["commit-tree", &tree_sha, "-p", baseline_commit, "-m", commit_message]);
     let result_commit = git_output_ok(ct_cmd, "git commit-tree")?;
 
     let mut head_cmd = git_safe(iso_dir);
@@ -331,10 +296,7 @@ fn commit_and_bundle_with_private_index(
     // 5. Create incremental Git bundle `baseline_commit..HEAD`.
     let range = format!("{baseline_commit}..HEAD");
     let mut bundle_cmd = git_safe(iso_dir);
-    bundle_cmd
-        .args(["bundle", "create"])
-        .arg(&bundle_path)
-        .arg(&range);
+    bundle_cmd.args(["bundle", "create"]).arg(&bundle_path).arg(&range);
     git_output_ok(bundle_cmd, "git bundle create")?;
     let bundle_bytes = fs::read(&bundle_path)?;
 
@@ -343,10 +305,7 @@ fn commit_and_bundle_with_private_index(
     let temp_ref = format!("refs/wovra/handoff/{}", sanitize_ref_slug(attempt_id));
     let refspec = format!("HEAD:{temp_ref}");
     let mut fetch_cmd = git_safe(sender_repo);
-    fetch_cmd
-        .args(["fetch", "--no-tags", "--quiet"])
-        .arg(iso_dir)
-        .arg(&refspec);
+    fetch_cmd.args(["fetch", "--no-tags", "--quiet"]).arg(iso_dir).arg(&refspec);
     git_output_ok(fetch_cmd, "pin temp handoff ref")?;
 
     Ok(GitHandoffSession {
@@ -376,10 +335,7 @@ where
     let iso_dir = tmp.path().join("iso-work");
 
     let mut clone_cmd = git_safe(tmp.path());
-    clone_cmd
-        .args(["clone", "--no-hardlinks", "--local"])
-        .arg(sender_repo)
-        .arg(&iso_dir);
+    clone_cmd.args(["clone", "--no-hardlinks", "--local"]).arg(sender_repo).arg(&iso_dir);
     git_output_ok(clone_cmd, "isolated clone")?;
 
     let mut co_cmd = git_safe(&iso_dir);
@@ -417,10 +373,7 @@ where
     let iso_dir = tmp.path().join("iso-work");
 
     let mut clone_cmd = git_safe(tmp.path());
-    clone_cmd
-        .args(["clone", "--no-hardlinks", "--local"])
-        .arg(sender_repo)
-        .arg(&iso_dir);
+    clone_cmd.args(["clone", "--no-hardlinks", "--local"]).arg(sender_repo).arg(&iso_dir);
     git_output_ok(clone_cmd, "isolated clone")?;
 
     let mut co_cmd = git_safe(&iso_dir);
@@ -482,7 +435,17 @@ fn parse_controlled_verify_cmd(cmd: &str) -> Result<(String, Vec<String>)> {
     };
     let allowed_prog = matches!(
         prog.as_str(),
-        "sh" | "/bin/sh" | "cargo" | "git" | "grep" | "test" | "python3" | "pytest" | "node" | "npm" | "true" | "false"
+        "sh" | "/bin/sh"
+            | "cargo"
+            | "git"
+            | "grep"
+            | "test"
+            | "python3"
+            | "pytest"
+            | "node"
+            | "npm"
+            | "true"
+            | "false"
     ) || prog.starts_with("./");
     if !allowed_prog {
         return Err(RunnerError::Invalid(format!(
@@ -508,9 +471,7 @@ pub fn is_immutable_git_oid(s: &str) -> bool {
 
 fn require_immutable_git_oid(s: &str, label: &str) -> Result<String> {
     let lc = s.trim().to_ascii_lowercase();
-    if (lc.len() == 40 || lc.len() == 64)
-        && lc.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if (lc.len() == 40 || lc.len() == 64) && lc.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(lc)
     } else {
         Err(RunnerError::CasConflict(format!(
@@ -533,10 +494,7 @@ fn prepare_and_check_git_bundle_for_verify(
     fs::write(&bundle_path, bundle_bytes)?;
 
     let mut clone_cmd = git_safe(tmp.path());
-    clone_cmd
-        .args(["clone", "--no-hardlinks", "--local"])
-        .arg(baseline_repo)
-        .arg(&verify_dir);
+    clone_cmd.args(["clone", "--no-hardlinks", "--local"]).arg(baseline_repo).arg(&verify_dir);
     git_output_ok(clone_cmd, "verifier isolated clone")?;
 
     let mut co_base = git_safe(&verify_dir);
@@ -548,10 +506,7 @@ fn prepare_and_check_git_bundle_for_verify(
     git_output_ok(verify_cmd, "git bundle verify")?;
 
     let mut fetch_cmd = git_safe(&verify_dir);
-    fetch_cmd
-        .args(["fetch", "--no-tags"])
-        .arg(&bundle_path)
-        .arg("HEAD");
+    fetch_cmd.args(["fetch", "--no-tags"]).arg(&bundle_path).arg("HEAD");
     git_output_ok(fetch_cmd, "git fetch bundle HEAD")?;
 
     let mut co_head = git_safe(&verify_dir);
@@ -589,14 +544,7 @@ fn prepare_and_check_git_bundle_for_verify(
             }
         }
         let diff_out = git_safe(&verify_dir)
-            .args([
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                &expected_base_full,
-                "HEAD",
-            ])
+            .args(["diff", "--no-renames", "--name-only", "-z", &expected_base_full, "HEAD"])
             .output()?;
         if !diff_out.status.success() {
             return Err(RunnerError::Git(format!(
@@ -615,9 +563,7 @@ fn prepare_and_check_git_bundle_for_verify(
                     tmp,
                     verify_dir,
                     result_commit,
-                    Some(format!(
-                        "bundle modifies out-of-scope path '{norm}' outside frozen allowed_paths"
-                    )),
+                    Some(format!("bundle modifies out-of-scope path '{norm}' outside frozen allowed_paths")),
                 ));
             }
         }
@@ -709,15 +655,9 @@ pub async fn verify_git_bundle_in_isolated_repo_async(
     }
 
     let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
-    let output = run_sandboxed_command_async(
-        &verify_dir,
-        &prog,
-        &arg_refs,
-        isolation,
-        cancel_rx,
-        stop_deadline_rx,
-    )
-    .await?;
+    let output =
+        run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
+            .await?;
     Ok(BundleVerificationResult {
         passed: output.status.success(),
         exit_code: output.status.code().unwrap_or(-1),
@@ -844,15 +784,9 @@ pub async fn verify_restricted_snapshot_in_isolated_dir_async(
     }
 
     let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
-    let output = run_sandboxed_command_async(
-        &verify_dir,
-        &prog,
-        &arg_refs,
-        isolation,
-        cancel_rx,
-        stop_deadline_rx,
-    )
-    .await?;
+    let output =
+        run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
+            .await?;
     Ok(BundleVerificationResult {
         passed: output.status.success(),
         exit_code: output.status.code().unwrap_or(-1),
@@ -880,10 +814,7 @@ pub fn create_restricted_snapshot_from_git_commit(
     let tmp = tempfile::tempdir()?;
     let iso_dir = tmp.path().join("baseline-checkout");
     let mut clone_cmd = git_safe(tmp.path());
-    clone_cmd
-        .args(["clone", "--no-hardlinks", "--local"])
-        .arg(repo_dir)
-        .arg(&iso_dir);
+    clone_cmd.args(["clone", "--no-hardlinks", "--local"]).arg(repo_dir).arg(&iso_dir);
     git_output_ok(clone_cmd, "isolated clone for restricted snapshot baseline")?;
 
     let mut co_cmd = git_safe(&iso_dir);
@@ -926,8 +857,7 @@ pub fn safe_cas_publish_restricted_snapshot(
         ));
     }
     let frozen_full = require_immutable_git_oid(frozen_baseline_commit, "frozen_baseline_commit")?;
-    let manifest_full =
-        require_immutable_git_oid(manifest_baseline_commit, "manifest_baseline_commit")?;
+    let manifest_full = require_immutable_git_oid(manifest_baseline_commit, "manifest_baseline_commit")?;
     let expected_full = require_immutable_git_oid(expected_target_head, "expected_target_head")?;
     if frozen_full != manifest_full {
         return Err(RunnerError::CasConflict(format!(
@@ -941,11 +871,7 @@ pub fn safe_cas_publish_restricted_snapshot(
     }
     let target_ref_full = {
         let mut c = git_safe(target_repo);
-        c.args([
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{target_branch}^{{commit}}"),
-        ]);
+        c.args(["rev-parse", "--verify", &format!("refs/heads/{target_branch}^{{commit}}")]);
         git_output_ok(c, "resolve target branch head")
             .map_err(|e| RunnerError::CasConflict(e.to_string()))?
             .to_ascii_lowercase()
@@ -1051,9 +977,7 @@ struct StagingRefGuard {
 
 impl Drop for StagingRefGuard {
     fn drop(&mut self) {
-        let _ = git_safe(&self.repo)
-            .args(["update-ref", "-d", &self.ref_name])
-            .output();
+        let _ = git_safe(&self.repo).args(["update-ref", "-d", &self.ref_name]).output();
     }
 }
 
@@ -1071,10 +995,8 @@ pub fn safe_cas_publish_bundle(
     expected_candidate_sha: &str,
     bundle_bytes: &[u8],
 ) -> Result<String> {
-    let expected_target_head =
-        require_immutable_git_oid(expected_target_head, "expected_target_head")?;
-    let expected_candidate_sha =
-        require_immutable_git_oid(expected_candidate_sha, "expected_candidate_sha")?;
+    let expected_target_head = require_immutable_git_oid(expected_target_head, "expected_target_head")?;
+    let expected_candidate_sha = require_immutable_git_oid(expected_candidate_sha, "expected_candidate_sha")?;
     let expected_target_head = expected_target_head.as_str();
     let expected_candidate_sha = expected_candidate_sha.as_str();
     let target_ref = format!("refs/heads/{target_branch}");
@@ -1105,20 +1027,12 @@ pub fn safe_cas_publish_bundle(
     git_output_ok(verify_cmd, "verify merge bundle")?;
 
     // P0-6: Fetch into a per-call private staging ref (NEVER shared FETCH_HEAD!).
-    let rand_id = random_bytes(12)
-        .map(|b| hex(&b))
-        .unwrap_or_else(|_| format!("{}", std::process::id()));
+    let rand_id = random_bytes(12).map(|b| hex(&b)).unwrap_or_else(|_| format!("{}", std::process::id()));
     let staging_ref = format!("refs/wovra-staging/{rand_id}");
-    let _staging_guard = StagingRefGuard {
-        repo: target_repo.to_path_buf(),
-        ref_name: staging_ref.clone(),
-    };
+    let _staging_guard = StagingRefGuard { repo: target_repo.to_path_buf(), ref_name: staging_ref.clone() };
     let fetch_spec = format!("HEAD:{staging_ref}");
     let mut fetch_cmd = git_safe(target_repo);
-    fetch_cmd
-        .args(["fetch", "--no-tags", "--quiet"])
-        .arg(&bundle_path)
-        .arg(&fetch_spec);
+    fetch_cmd.args(["fetch", "--no-tags", "--quiet"]).arg(&bundle_path).arg(&fetch_spec);
     git_output_ok(fetch_cmd, "fetch merge bundle into private staging ref")?;
 
     let mut rev_cmd = git_safe(target_repo);
@@ -1134,12 +1048,7 @@ pub fn safe_cas_publish_bundle(
 
     // Verify fast-forward ancestry from expected_target_head -> new_commit.
     let is_anc = git_safe(target_repo)
-        .args([
-            "merge-base",
-            "--is-ancestor",
-            expected_target_head,
-            &new_commit,
-        ])
+        .args(["merge-base", "--is-ancestor", expected_target_head, &new_commit])
         .status()?
         .success();
     if !is_anc {
@@ -1151,9 +1060,7 @@ pub fn safe_cas_publish_bundle(
     // P0-6: Single atomic `git update-ref --stdin` transaction verifying `target_ref` and
     // atomically creating `publish_ref` (or updating unchecked-out `target_ref`).
     let tx_script = if publish_ref == target_ref {
-        format!(
-            "start\nupdate {target_ref} {new_commit} {expected_target_head}\nprepare\ncommit\n"
-        )
+        format!("start\nupdate {target_ref} {new_commit} {expected_target_head}\nprepare\ncommit\n")
     } else {
         format!(
             "start\nverify {target_ref} {expected_target_head}\ncreate {publish_ref} {new_commit}\nprepare\ncommit\n"
@@ -1279,11 +1186,7 @@ enum IntermediateCheck {
 /// intermediate directory symlink escaping `root_dir` can NEVER smuggle outside files (P0-2, P1-11).
 /// Strictly distinguishes `io::ErrorKind::NotFound` (`Missing`) from `PermissionDenied` or other
 /// I/O errors (`IoError`), which MUST abort snapshot packing instead of falsely marking deletions!
-fn check_intermediate_components(
-    root_dir: &Path,
-    canonical_root: &Path,
-    rel: &str,
-) -> IntermediateCheck {
+fn check_intermediate_components(root_dir: &Path, canonical_root: &Path, rel: &str) -> IntermediateCheck {
     let segs: Vec<&str> = rel.split('/').collect();
     let mut cur = root_dir.to_path_buf();
     // Inspect all parent components strictly before the leaf.
@@ -1482,13 +1385,7 @@ pub fn create_restricted_snapshot_with_baseline(
     };
     let bytes = serde_json::to_vec(&payload)?;
     let digest = hex(&sha256(&bytes));
-    Ok(RestrictedSnapshotBundle {
-        bytes,
-        sha256: digest,
-        included_paths,
-        deleted_paths,
-        omitted_items,
-    })
+    Ok(RestrictedSnapshotBundle { bytes, sha256: digest, included_paths, deleted_paths, omitted_items })
 }
 
 /// Extracts a verified restricted snapshot into `dest_dir`, returning included paths.
@@ -1517,15 +1414,11 @@ pub fn extract_restricted_snapshot_full(
         let rel = normalize_relative_path(&entry.path)
             .map_err(|e| RunnerError::Snapshot(format!("unsafe path {}: {e}", entry.path)))?;
         if is_excluded_path(&rel).is_some() {
-            return Err(RunnerError::Snapshot(format!(
-                "snapshot contains excluded path {rel}"
-            )));
+            return Err(RunnerError::Snapshot(format!("snapshot contains excluded path {rel}")));
         }
         let lower = rel.to_ascii_lowercase();
         if !lower_seen.insert(lower) {
-            return Err(RunnerError::Snapshot(format!(
-                "case-insensitive path collision on extract: {rel}"
-            )));
+            return Err(RunnerError::Snapshot(format!("case-insensitive path collision on extract: {rel}")));
         }
         let target_path = dest_dir.join(&rel);
         if let Some(parent) = target_path.parent() {
@@ -1541,9 +1434,7 @@ pub fn extract_restricted_snapshot_full(
                     .map_err(|e| RunnerError::Snapshot(format!("bad base64 for {rel}: {e}")))?;
                 let actual = hex(&sha256(&data));
                 if actual != entry.sha256 {
-                    return Err(RunnerError::Snapshot(format!(
-                        "sha256 mismatch extracting {rel}"
-                    )));
+                    return Err(RunnerError::Snapshot(format!("sha256 mismatch extracting {rel}")));
                 }
                 fs::write(&target_path, &data)?;
                 #[cfg(unix)]
@@ -1555,19 +1446,15 @@ pub fn extract_restricted_snapshot_full(
                 extracted.push(rel);
             }
             "symlink" => {
-                let link_target = entry.symlink_target.ok_or_else(|| {
-                    RunnerError::Snapshot(format!("missing symlink target for {rel}"))
-                })?;
+                let link_target = entry
+                    .symlink_target
+                    .ok_or_else(|| RunnerError::Snapshot(format!("missing symlink target for {rel}")))?;
                 // P1-11: Verify symlink target digest!
                 let actual = hex(&sha256(link_target.as_bytes()));
                 if actual != entry.sha256 {
-                    return Err(RunnerError::Snapshot(format!(
-                        "symlink target sha256 mismatch for {rel}"
-                    )));
+                    return Err(RunnerError::Snapshot(format!("symlink target sha256 mismatch for {rel}")));
                 }
-                if Path::new(&link_target).is_absolute()
-                    || link_target.split('/').any(|s| s == "..")
-                {
+                if Path::new(&link_target).is_absolute() || link_target.split('/').any(|s| s == "..") {
                     return Err(RunnerError::Snapshot(format!(
                         "unsafe symlink target {link_target:?} for {rel}"
                     )));
@@ -1585,9 +1472,7 @@ pub fn extract_restricted_snapshot_full(
                 }
             }
             other => {
-                return Err(RunnerError::Snapshot(format!(
-                    "unsupported snapshot entry kind {other:?}"
-                )));
+                return Err(RunnerError::Snapshot(format!("unsupported snapshot entry kind {other:?}")));
             }
         }
     }
@@ -1631,11 +1516,7 @@ fn resume_offset_for_incomplete(received_through: usize, total_len: usize) -> us
 /// Uploads artifact bytes (Git bundle, restricted snapshot, or verification log) to Home's
 /// 1 MiB resumable chunked mTLS HTTPS object store, querying Home's exact server-confirmed
 /// offset before resuming so interrupted transfers never restart from byte 0 (P1-10).
-pub async fn upload_artifact_bytes(
-    identity: &PairedIdentity,
-    session: &str,
-    bytes: &[u8],
-) -> Result<String> {
+pub async fn upload_artifact_bytes(identity: &PairedIdentity, session: &str, bytes: &[u8]) -> Result<String> {
     let digest = hex(&sha256(bytes));
     let start_offset = match query_upload_status_mtls(identity, &digest, session).await {
         Ok(st) if st.complete => return Ok(digest),
@@ -1770,9 +1651,7 @@ pub async fn upload_artifact_with_resume_retry(
                 backoff_ms = (backoff_ms * 2).min(500);
                 continue;
             }
-            Err(NetError::Invalid(m))
-                if m.contains("cancelled") || m.contains("stop-line") =>
-            {
+            Err(NetError::Invalid(m)) if m.contains("cancelled") || m.contains("stop-line") => {
                 return Err(RunnerError::Cancelled(m));
             }
             Err(e) => return Err(RunnerError::Net(e)),
@@ -1788,8 +1667,7 @@ pub async fn download_artifact_bytes(
     digest: &str,
     staging_dir: &Path,
 ) -> Result<Vec<u8>> {
-    let fetched =
-        fetch_object_chunked_with_meta(identity, digest, Some(session), Some(staging_dir)).await?;
+    let fetched = fetch_object_chunked_with_meta(identity, digest, Some(session), Some(staging_dir)).await?;
     Ok(fetched.bytes)
 }
 
@@ -1807,16 +1685,12 @@ pub async fn download_artifact_with_retry(
     for attempt in 1..=attempts {
         match download_artifact_bytes(identity, session, digest, staging_dir).await {
             Ok(bytes) => return Ok(bytes),
-            Err(RunnerError::Net(NetError::Network(_) | NetError::Io(_)))
-                if attempt < attempts =>
-            {
+            Err(RunnerError::Net(NetError::Network(_) | NetError::Io(_))) if attempt < attempts => {
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(400);
             }
             Err(e) => return Err(e),
         }
     }
-    Err(RunnerError::Net(NetError::Network(
-        "artifact download retries exhausted".into(),
-    )))
+    Err(RunnerError::Net(NetError::Network("artifact download retries exhausted".into())))
 }

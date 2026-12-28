@@ -7,11 +7,16 @@ use std::{
 };
 use wovra_core::{
     Now,
-    home::{Access, Approval, Change, Decision, Device, Effect, HomeState, Identity, Input, Task, is_terminal},
+    home::{
+        Access, Approval, Change, Decision, Device, Effect, HomeState, Identity, Input, Task, is_terminal,
+    },
 };
 use wovra_protocol::{
     Feed, encode_event, item_key, sha256, thaw_command,
-    v1::{self, ApprovalState, EffectState, ErrorCode, HomeMode, TaskState, command, envelope::Body, event::Kind},
+    v1::{
+        self, ApprovalState, EffectState, ErrorCode, HomeMode, TaskState, command, envelope::Body,
+        event::Kind,
+    },
 };
 
 const M2_EXTRA_SCHEMA: &str = "
@@ -117,25 +122,13 @@ CREATE TABLE IF NOT EXISTS home_sealed_successor (
 #[derive(Debug)]
 pub enum SealSuccessorOutcome {
     /// Old Home just transitioned to `Sealed` and durably bound `(successor_home_id, successor_restore_instance_id)`.
-    SealedNewly {
-        decision: Decision,
-        receipt_json: String,
-    },
+    SealedNewly { decision: Decision, receipt_json: String },
     /// Old Home was already bound to this exact successor restore instance; idempotently returns the same receipt.
-    AlreadyBoundSameSuccessor {
-        receipt_json: String,
-    },
+    AlreadyBoundSameSuccessor { receipt_json: String },
     /// Old Home is already permanently bound to a DIFFERENT successor — refuses minting another receipt!
-    ConflictBoundOtherSuccessor {
-        bound_home_id: String,
-        bound_epoch: u64,
-        bound_restore_instance_id: String,
-    },
+    ConflictBoundOtherSuccessor { bound_home_id: String, bound_epoch: u64, bound_restore_instance_id: String },
     /// Declaration did not supersede this Home (remains in its current mode).
-    NotSealed {
-        mode: HomeMode,
-        decision: Decision,
-    },
+    NotSealed { mode: HomeMode, decision: Decision },
 }
 
 /// Explicit content-addressed object classification used for typed recursive backup closure (P1-9).
@@ -359,10 +352,7 @@ fn verify_run_gen(tx: &Transaction<'_>, expected: Option<u64>) -> Result<()> {
         .optional()?;
     let actual_gen = actual.unwrap_or(0) as u64;
     if actual_gen != expected_gen {
-        return Err(StoreError::StaleWriter {
-            expected: expected_gen,
-            actual: actual_gen,
-        });
+        return Err(StoreError::StaleWriter { expected: expected_gen, actual: actual_gen });
     }
     Ok(())
 }
@@ -370,9 +360,8 @@ fn verify_run_gen(tx: &Transaction<'_>, expected: Option<u64>) -> Result<()> {
 fn ensure_m2_migrations(conn: &Connection) -> Result<()> {
     let has_col = |table: &str, col: &str| -> Result<bool> {
         let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-        let names: Vec<String> = st
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<std::result::Result<_, _>>()?;
+        let names: Vec<String> =
+            st.query_map([], |r| r.get::<_, String>(1))?.collect::<std::result::Result<_, _>>()?;
         Ok(names.iter().any(|n| n == col))
     };
     if !has_col("home_restore_origin", "restore_instance_id")? {
@@ -394,10 +383,7 @@ fn ensure_m2_migrations(conn: &Connection) -> Result<()> {
         )?;
     }
     if !has_col("m3_verify_receipt", "assignment_id")? {
-        conn.execute(
-            "ALTER TABLE m3_verify_receipt ADD COLUMN assignment_id TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
+        conn.execute("ALTER TABLE m3_verify_receipt ADD COLUMN assignment_id TEXT NOT NULL DEFAULT ''", [])?;
     }
     Ok(())
 }
@@ -452,10 +438,7 @@ impl HomeDb {
         let mut state = load(&tx)?;
         let input = if state.workspace.is_none() {
             let (ws, devices) = init_if_empty();
-            Input::Init {
-                workspace: Box::new(ws),
-                devices,
-            }
+            Input::Init { workspace: Box::new(ws), devices }
         } else {
             Input::Restarted
         };
@@ -466,14 +449,7 @@ impl HomeDb {
         tx.commit()?;
         d.changes.iter().for_each(|c| state.apply(c));
 
-        Ok(Self {
-            home_dir: dir.to_path_buf(),
-            conn,
-            state,
-            objects,
-            fault: None,
-            run_gen: Some(next_gen),
-        })
+        Ok(Self { home_dir: dir.to_path_buf(), conn, state, objects, fault: None, run_gen: Some(next_gen) })
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -490,10 +466,7 @@ impl HomeDb {
             .query_row([], |r| r.get(0))
             .optional()?;
         let next = (prev.unwrap_or(0) as u64).saturating_add(1);
-        tx.execute(
-            "INSERT OR REPLACE INTO home_runtime_meta (id, run_gen) VALUES (1, ?1)",
-            [next as i64],
-        )?;
+        tx.execute("INSERT OR REPLACE INTO home_runtime_meta (id, run_gen) VALUES (1, ?1)", [next as i64])?;
         tx.commit()?;
         self.run_gen = Some(next);
         Ok(next)
@@ -589,9 +562,7 @@ impl HomeDb {
         // task (`!self.state.tasks.contains_key(&meta.task_id)` AND `Change::Task` emitted)!
         let meta_to_insert: Option<&M3TaskMeta> = initial_meta.filter(|m| {
             !self.state.tasks.contains_key(&m.task_id)
-                && d.changes
-                    .iter()
-                    .any(|c| matches!(c, Change::Task(t) if t.id == m.task_id))
+                && d.changes.iter().any(|c| matches!(c, Change::Task(t) if t.id == m.task_id))
         });
         if d.changes.iter().any(|c| !matches!(c, Change::Liveness(..))) {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -617,16 +588,9 @@ impl HomeDb {
                 // its pending `m3_verification_assignment` inside the SAME SQLite transaction!
                 if let Change::Task(t) = c
                     && t.state != TaskState::Verifying
-                    && self
-                        .state
-                        .tasks
-                        .get(&t.id)
-                        .is_some_and(|prev| prev.state == TaskState::Verifying)
+                    && self.state.tasks.get(&t.id).is_some_and(|prev| prev.state == TaskState::Verifying)
                 {
-                    tx.execute(
-                        "DELETE FROM m3_verification_assignment WHERE task_id = ?1",
-                        [&t.id],
-                    )?;
+                    tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&t.id])?;
                 }
             }
             if let Some(meta) = meta_to_insert {
@@ -708,10 +672,7 @@ impl HomeDb {
             }
             Ok(None) => {}
             Err(e) => {
-                return refuse(
-                    ErrorCode::HomeReadOnly,
-                    format!("failed to read restore origin: {e}"),
-                );
+                return refuse(ErrorCode::HomeReadOnly, format!("failed to read restore origin: {e}"));
             }
         }
         // 2. Unified recursive object closure check (fail-closed on any missing or tampered object).
@@ -744,11 +705,7 @@ impl HomeDb {
     /// Returns the current feed generation for a session (defaults to 1 if feed not created yet).
     pub fn session_feed_generation(&self, session: &str) -> u64 {
         let feed_name = Feed::session(session).to_string();
-        self.state
-            .feeds
-            .get(&feed_name)
-            .map(|f| f.generation)
-            .unwrap_or(1)
+        self.state.feeds.get(&feed_name).map(|f| f.generation).unwrap_or(1)
     }
 
     /// Stores an object durably and binds it to `(session, session_generation)` in `object_session_ref`.
@@ -773,12 +730,7 @@ impl HomeDb {
     /// Registers an already-stored content-addressed object into `object` and `object_session_ref`
     /// atomically under the current writer generation (defaulting its `object_kind` to `RawBlob`
     /// unless already classified more specifically).
-    pub fn register_object_for_session(
-        &mut self,
-        digest: &str,
-        size: u64,
-        session: &str,
-    ) -> Result<u64> {
+    pub fn register_object_for_session(&mut self, digest: &str, size: u64, session: &str) -> Result<u64> {
         self.register_object_for_session_with_kind(digest, size, session, ObjectKind::RawBlob)
     }
 
@@ -839,9 +791,7 @@ impl HomeDb {
     pub fn object_session_generation(&self, digest: &str, session: &str) -> Result<Option<u64>> {
         let generation: Option<i64> = self
             .conn
-            .prepare_cached(
-                "SELECT generation FROM object_session_ref WHERE sha256 = ?1 AND session = ?2",
-            )?
+            .prepare_cached("SELECT generation FROM object_session_ref WHERE sha256 = ?1 AND session = ?2")?
             .query_row(params![digest, session], |r| r.get(0))
             .optional()?;
         Ok(generation.map(|g| g as u64))
@@ -849,10 +799,7 @@ impl HomeDb {
 
     /// Returns the authoritative per-session `last_revoked_gen` map recorded for `device_id`.
     pub fn device_session_revocations(&self, device_id: &str) -> Result<BTreeMap<String, u64>> {
-        Ok(self
-            .device_session_revocations_since(device_id, 0)?
-            .into_iter()
-            .collect())
+        Ok(self.device_session_revocations_since(device_id, 0)?.into_iter().collect())
     }
 
     /// Returns authoritative `(session, last_revoked_gen)` pairs with `last_revoked_gen > since_gen`,
@@ -913,19 +860,14 @@ impl HomeDb {
 
     /// Loads all persisted pairing sessions.
     pub fn load_pairing_sessions(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT pairing_id, body FROM pairing_session")?;
+        let mut st = self.conn.prepare_cached("SELECT pairing_id, body FROM pairing_session")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Deletes a persisted pairing session record.
     pub fn delete_pairing_session(&self, pairing_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM pairing_session WHERE pairing_id = ?1",
-            [pairing_id],
-        )?;
+        self.conn.execute("DELETE FROM pairing_session WHERE pairing_id = ?1", [pairing_id])?;
         Ok(())
     }
 
@@ -977,10 +919,7 @@ impl HomeDb {
     }
 
     pub fn mark_old_home_sealed(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE home_restore_origin SET old_home_sealed = 1 WHERE id = 1",
-            [],
-        )?;
+        self.conn.execute("UPDATE home_restore_origin SET old_home_sealed = 1 WHERE id = 1", [])?;
         Ok(())
     }
 
@@ -1017,10 +956,8 @@ impl HomeDb {
             return Ok(refusal);
         }
         let d = self.state.decide(input, now);
-        let became_active = d
-            .changes
-            .iter()
-            .any(|c| matches!(c, Change::Workspace(w) if w.mode == HomeMode::Active));
+        let became_active =
+            d.changes.iter().any(|c| matches!(c, Change::Workspace(w) if w.mode == HomeMode::Active));
         if d.changes.iter().any(|c| !matches!(c, Change::Liveness(..))) {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             verify_run_gen(&tx, self.run_gen)?;
@@ -1030,16 +967,9 @@ impl HomeDb {
                 // its pending `m3_verification_assignment` inside the SAME SQLite transaction!
                 if let Change::Task(t) = c
                     && t.state != TaskState::Verifying
-                    && self
-                        .state
-                        .tasks
-                        .get(&t.id)
-                        .is_some_and(|prev| prev.state == TaskState::Verifying)
+                    && self.state.tasks.get(&t.id).is_some_and(|prev| prev.state == TaskState::Verifying)
                 {
-                    tx.execute(
-                        "DELETE FROM m3_verification_assignment WHERE task_id = ?1",
-                        [&t.id],
-                    )?;
+                    tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&t.id])?;
                 }
             }
             if became_active {
@@ -1056,10 +986,7 @@ impl HomeDb {
                     ],
                 )?;
                 if mark_old_sealed {
-                    tx.execute(
-                        "UPDATE home_restore_origin SET old_home_sealed = 1 WHERE id = 1",
-                        [],
-                    )?;
+                    tx.execute("UPDATE home_restore_origin SET old_home_sealed = 1 WHERE id = 1", [])?;
                 }
             }
             tx.commit()?;
@@ -1096,7 +1023,8 @@ impl HomeDb {
             .optional()?;
         if let Some((bound_id, bound_ep_i, bound_restore_id, receipt_json)) = existing {
             let bound_ep = bound_ep_i as u64;
-            let same_successor = if !bound_restore_id.is_empty() || !successor_restore_instance_id.is_empty() {
+            let same_successor = if !bound_restore_id.is_empty() || !successor_restore_instance_id.is_empty()
+            {
                 bound_id == successor_home_id
                     && !bound_restore_id.is_empty()
                     && bound_restore_id == successor_restore_instance_id
@@ -1115,10 +1043,7 @@ impl HomeDb {
 
         // 2. Run `ObservedHome` transition inside this same transaction.
         let d = self.state.decide(
-            &Input::ObservedHome {
-                home_id: successor_home_id.to_owned(),
-                epoch: successor_epoch,
-            },
+            &Input::ObservedHome { home_id: successor_home_id.to_owned(), epoch: successor_epoch },
             now,
         );
         let ws_after = d
@@ -1137,24 +1062,14 @@ impl HomeDb {
                 // its pending `m3_verification_assignment` inside the SAME SQLite transaction!
                 if let Change::Task(t) = c
                     && t.state != TaskState::Verifying
-                    && self
-                        .state
-                        .tasks
-                        .get(&t.id)
-                        .is_some_and(|prev| prev.state == TaskState::Verifying)
+                    && self.state.tasks.get(&t.id).is_some_and(|prev| prev.state == TaskState::Verifying)
                 {
-                    tx.execute(
-                        "DELETE FROM m3_verification_assignment WHERE task_id = ?1",
-                        [&t.id],
-                    )?;
+                    tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&t.id])?;
                 }
             }
             tx.commit()?;
             d.changes.iter().for_each(|c| self.state.apply(c));
-            return Ok(SealSuccessorOutcome::NotSealed {
-                mode: ws_after.mode,
-                decision: d,
-            });
+            return Ok(SealSuccessorOutcome::NotSealed { mode: ws_after.mode, decision: d });
         }
 
         // 3. Home is now Sealed -> mint receipt bound to `(old_home_id, sealed_at_epoch)` and
@@ -1180,10 +1095,7 @@ impl HomeDb {
         )?;
         tx.commit()?;
         d.changes.iter().for_each(|c| self.state.apply(c));
-        Ok(SealSuccessorOutcome::SealedNewly {
-            decision: d,
-            receipt_json,
-        })
+        Ok(SealSuccessorOutcome::SealedNewly { decision: d, receipt_json })
     }
 
     /// Atomically validates and commits an independent verification report inside ONE `BEGIN IMMEDIATE`
@@ -1210,10 +1122,7 @@ impl HomeDb {
                 "SELECT passed, assignment_id FROM m3_verify_receipt
                  WHERE task_id = ?1 AND attempt_id = ?2 AND verifier_device_id = ?3",
             )?
-            .query_row(
-                params![p.task_id, p.attempt_id, p.verifier_device_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row(params![p.task_id, p.attempt_id, p.verifier_device_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         if let Some((prev_passed, prev_asg)) = existing_receipt {
             let asg_matches = prev_asg.is_empty() || prev_asg == p.assignment_id;
@@ -1322,8 +1231,7 @@ impl HomeDb {
                 return Ok(Err((
                     ErrorCode::InvalidMessage,
                     assign.rev,
-                    "passed verification report must include non-empty result_commit_or_patch"
-                        .into(),
+                    "passed verification report must include non-empty result_commit_or_patch".into(),
                 )));
             }
             let Some(ref log_sha) = p.log_object else {
@@ -1341,29 +1249,20 @@ impl HomeDb {
                 )));
             }
             let mv: serde_json::Value = serde_json::from_str(&assign.manifest_json)?;
-            let expected_commit = mv
-                .get("result_commit_or_patch")
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
+            let expected_commit = mv.get("result_commit_or_patch").and_then(|x| x.as_str()).unwrap_or("");
             if expected_commit.is_empty() || expected_commit != p.result_commit_or_patch {
                 return Ok(Err((
                     ErrorCode::VersionConflict,
                     assign.rev,
-                    "verification report result_commit_or_patch does not match ArtifactManifest"
-                        .into(),
+                    "verification report result_commit_or_patch does not match ArtifactManifest".into(),
                 )));
             }
         }
 
         // 4. Decide `Input::Verified` and persist ALL changes + receipt + task meta atomically!
-        let d = self.state.decide(
-            &Input::Verified {
-                task: p.task_id.clone(),
-                rev: p.rev,
-                passed: p.passed,
-            },
-            now,
-        );
+        let d = self
+            .state
+            .decide(&Input::Verified { task: p.task_id.clone(), rev: p.rev, passed: p.passed }, now);
         let transitioned = d.changes.iter().any(|c| {
             matches!(
                 c,
@@ -1374,10 +1273,7 @@ impl HomeDb {
             return Ok(Err((
                 ErrorCode::VersionConflict,
                 cur_task.rev,
-                format!(
-                    "Input::Verified did not transition task {} out of Verifying",
-                    p.task_id
-                ),
+                format!("Input::Verified did not transition task {} out of Verifying", p.task_id),
             )));
         }
         for c in &d.changes {
@@ -1412,10 +1308,7 @@ impl HomeDb {
                 p.assignment_id,
             ],
         )?;
-        tx.execute(
-            "DELETE FROM m3_verification_assignment WHERE task_id = ?1",
-            [&p.task_id],
-        )?;
+        tx.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [&p.task_id])?;
 
         let existing_meta: Option<String> = tx
             .prepare_cached("SELECT body FROM m3_task_meta WHERE task_id = ?1")?
@@ -1435,11 +1328,7 @@ impl HomeDb {
             },
         };
         meta.verifier_runner = Some(p.verifier_device_id.clone());
-        meta.verification_status = if p.passed {
-            "verified".into()
-        } else {
-            "failed".into()
-        };
+        meta.verification_status = if p.passed { "verified".into() } else { "failed".into() };
         tx.execute(
             "INSERT OR REPLACE INTO m3_task_meta (task_id, body) VALUES (?1, ?2)",
             params![meta.task_id, serde_json::to_string(&meta)?],
@@ -1504,12 +1393,7 @@ impl HomeDb {
             "UPDATE m3_verification_assignment
              SET assigned_verifier_device_id = ?2, assignment_id = ?3, dispatched_at_ms = ?4
              WHERE task_id = ?1",
-            params![
-                task_id,
-                verifier_device_id,
-                assignment_id,
-                dispatched_at_ms as i64
-            ],
+            params![task_id, verifier_device_id, assignment_id, dispatched_at_ms as i64],
         )?;
         Ok(())
     }
@@ -1566,20 +1450,9 @@ impl HomeDb {
                AND rev = ?3
                AND assigned_verifier_device_id = ?4
                AND assignment_id = ?5",
-            params![
-                task_id,
-                attempt_id,
-                rev as i64,
-                verifier_device_id,
-                assignment_id,
-                now_mono_ms as i64,
-            ],
+            params![task_id, attempt_id, rev as i64, verifier_device_id, assignment_id, now_mono_ms as i64,],
         )?;
-        if updated > 0 {
-            Ok(VerifyRenewOutcome::Renewed)
-        } else {
-            Ok(VerifyRenewOutcome::AssignmentStale)
-        }
+        if updated > 0 { Ok(VerifyRenewOutcome::Renewed) } else { Ok(VerifyRenewOutcome::AssignmentStale) }
     }
 
     pub fn get_verification_assignment(&self, task_id: &str) -> Result<Option<VerificationAssignment>> {
@@ -1635,17 +1508,13 @@ impl HomeDb {
     }
 
     pub fn delete_verification_assignment(&self, task_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM m3_verification_assignment WHERE task_id = ?1",
-            [task_id],
-        )?;
+        self.conn.execute("DELETE FROM m3_verification_assignment WHERE task_id = ?1", [task_id])?;
         Ok(())
     }
 
     /// Takes an online consistent SQLite snapshot of `home.db` into `dest_file` using `rusqlite::backup`.
     pub fn snapshot_sqlite_to(&self, dest_file: impl AsRef<Path>) -> Result<()> {
-        self.conn
-            .backup("main", dest_file.as_ref(), None::<fn(rusqlite::backup::Progress)>)?;
+        self.conn.backup("main", dest_file.as_ref(), None::<fn(rusqlite::backup::Progress)>)?;
         Ok(())
     }
 
@@ -1667,9 +1536,7 @@ impl HomeDb {
     }
 
     pub fn list_m3_task_meta(&self) -> Result<Vec<M3TaskMeta>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT body FROM m3_task_meta ORDER BY task_id")?;
+        let mut st = self.conn.prepare_cached("SELECT body FROM m3_task_meta ORDER BY task_id")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1883,9 +1750,7 @@ impl HomeDb {
             params![invite_id, now.wall_ms as i64, device.id],
         )?;
         if changed != 1 {
-            return Err(StoreError::Corrupt(
-                "invite already consumed or expired".into(),
-            ));
+            return Err(StoreError::Corrupt("invite already consumed or expired".into()));
         }
         let d = self.state.decide(&Input::AddDevice(device.clone()), now);
         for c in &d.changes {
@@ -1917,13 +1782,10 @@ impl HomeDb {
             .prepare_cached("SELECT body FROM pairing_session WHERE pairing_id = ?1")?
             .query_row([pairing_id], |r| r.get(0))
             .optional()?;
-        let raw = existing
-            .ok_or_else(|| StoreError::Corrupt(format!("pairing {pairing_id} not found")))?;
+        let raw = existing.ok_or_else(|| StoreError::Corrupt(format!("pairing {pairing_id} not found")))?;
         let (invite_id, next_body, out) = plan(&raw)?;
         let inv_state: Option<(Option<i64>, i64)> = tx
-            .prepare_cached(
-                "SELECT consumed_at_ms, expires_at_ms FROM pairing_invite WHERE invite_id = ?1",
-            )?
+            .prepare_cached("SELECT consumed_at_ms, expires_at_ms FROM pairing_invite WHERE invite_id = ?1")?
             .query_row([invite_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let Some((consumed_at, expires_at)) = inv_state else {
@@ -2134,14 +1996,8 @@ impl HomeDb {
                         action_id: inv.action_id.clone(),
                         task: inv.task.clone(),
                         state: ApprovalState::Invalidated as i32,
-                        kind: prior_effect
-                            .as_ref()
-                            .map(|e| e.kind.clone())
-                            .unwrap_or_default(),
-                        target: prior_effect
-                            .as_ref()
-                            .map(|e| e.target.clone())
-                            .unwrap_or_default(),
+                        kind: prior_effect.as_ref().map(|e| e.kind.clone()).unwrap_or_default(),
+                        target: prior_effect.as_ref().map(|e| e.target.clone()).unwrap_or_default(),
                         expected_old: prior_effect
                             .as_ref()
                             .map(|e| e.expected_old.clone())
@@ -2263,11 +2119,7 @@ impl HomeDb {
     }
 }
 
-fn record_device_revocations(
-    tx: &Transaction<'_>,
-    prev_state: &HomeState,
-    changes: &[Change],
-) -> Result<()> {
+fn record_device_revocations(tx: &Transaction<'_>, prev_state: &HomeState, changes: &[Change]) -> Result<()> {
     let new_pg = changes
         .iter()
         .find_map(|c| match c {
@@ -2348,11 +2200,7 @@ fn record_device_revocations(
                 }
             }
             (Access::All, Access::Only(new_set)) => {
-                let mut kept: Vec<String> = new_set
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .collect();
+                let mut kept: Vec<String> = new_set.iter().filter(|s| !s.is_empty()).cloned().collect();
                 kept.sort();
                 let kept_json = serde_json::to_string(&kept)?;
                 tx.prepare_cached(
@@ -2386,22 +2234,15 @@ fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
             tx.prepare_cached("INSERT OR REPLACE INTO task (id, rev, state, body) VALUES (?1, ?2, ?3, ?4)")?
                 .execute(params![t.id, t.rev as i64, t.state as i32, json(t)?])?;
             if is_sha256_hex_str(&t.input) {
-                tx.prepare_cached(
-                    "INSERT OR IGNORE INTO object_kind (digest, kind) VALUES (?1, ?2)",
-                )?
-                .execute(params![
-                    t.input.to_ascii_lowercase(),
-                    ObjectKind::M3TaskPayload.as_str()
-                ])?;
+                tx.prepare_cached("INSERT OR IGNORE INTO object_kind (digest, kind) VALUES (?1, ?2)")?
+                    .execute(params![t.input.to_ascii_lowercase(), ObjectKind::M3TaskPayload.as_str()])?;
             }
             if is_sha256_hex_str(&t.manifest) {
-                tx.prepare_cached(
-                    "INSERT OR REPLACE INTO object_kind (digest, kind) VALUES (?1, ?2)",
-                )?
-                .execute(params![
-                    t.manifest.to_ascii_lowercase(),
-                    ObjectKind::ArtifactManifest.as_str()
-                ])?;
+                tx.prepare_cached("INSERT OR REPLACE INTO object_kind (digest, kind) VALUES (?1, ?2)")?
+                    .execute(params![
+                        t.manifest.to_ascii_lowercase(),
+                        ObjectKind::ArtifactManifest.as_str()
+                    ])?;
             }
             if is_terminal(t.state) {
                 tx.prepare_cached("DELETE FROM input WHERE task = ?1")?.execute([&t.id])?;
@@ -2411,13 +2252,11 @@ fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
             tx.prepare_cached("INSERT OR REPLACE INTO attempt (id, task, body) VALUES (?1, ?2, ?3)")?
                 .execute(params![a.id, a.task, json(a)?])?;
             if is_sha256_hex_str(&a.manifest) {
-                tx.prepare_cached(
-                    "INSERT OR REPLACE INTO object_kind (digest, kind) VALUES (?1, ?2)",
-                )?
-                .execute(params![
-                    a.manifest.to_ascii_lowercase(),
-                    ObjectKind::ArtifactManifest.as_str()
-                ])?;
+                tx.prepare_cached("INSERT OR REPLACE INTO object_kind (digest, kind) VALUES (?1, ?2)")?
+                    .execute(params![
+                        a.manifest.to_ascii_lowercase(),
+                        ObjectKind::ArtifactManifest.as_str()
+                    ])?;
             }
         }
         Change::Receipt(r) => {
@@ -2508,13 +2347,8 @@ fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> {
             tx.prepare_cached("INSERT OR IGNORE INTO quarantine (attempt, manifest) VALUES (?1, ?2)")?
                 .execute([attempt, manifest])?;
             if is_sha256_hex_str(manifest) {
-                tx.prepare_cached(
-                    "INSERT OR REPLACE INTO object_kind (digest, kind) VALUES (?1, ?2)",
-                )?
-                .execute(params![
-                    manifest.to_ascii_lowercase(),
-                    ObjectKind::ArtifactManifest.as_str()
-                ])?;
+                tx.prepare_cached("INSERT OR REPLACE INTO object_kind (digest, kind) VALUES (?1, ?2)")?
+                    .execute(params![manifest.to_ascii_lowercase(), ObjectKind::ArtifactManifest.as_str()])?;
             }
         }
         Change::Liveness(..) => {}

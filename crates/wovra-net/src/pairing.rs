@@ -14,8 +14,8 @@ use crate::{
     error::{NetError, Result},
     http1::{MAX_PAIRING_BODY_BYTES, send_http_request},
     pki::{
-        constant_time_eq, ed25519_pubkey_from_pem, ed25519_sign_pem,
-        generate_client_keypair_and_csr, pairing_client_config, random_bytes, server_name_for_addr,
+        constant_time_eq, ed25519_pubkey_from_pem, ed25519_sign_pem, generate_client_keypair_and_csr,
+        pairing_client_config, random_bytes, server_name_for_addr,
     },
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -35,9 +35,7 @@ pub const MAX_INVITE_TTL_SECS: u64 = 120;
 pub const MIN_INVITE_TTL_SECS: u64 = 10;
 
 pub fn now_wall_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// JSON payload encoded into Home's pairing QR code.
@@ -55,10 +53,7 @@ pub struct QrPairingPayload {
 impl QrPairingPayload {
     pub fn validate(&self, now_ms: u64) -> Result<()> {
         if self.v != 1 {
-            return Err(NetError::PairingFailed(format!(
-                "unsupported pairing QR version {}",
-                self.v
-            )));
+            return Err(NetError::PairingFailed(format!("unsupported pairing QR version {}", self.v)));
         }
         if self.workspace.trim().is_empty()
             || self.pairing_addr.trim().is_empty()
@@ -297,18 +292,13 @@ impl RateLimiter {
         let now = Instant::now();
         // Keep per-IP map bounded against source-IP exhaustion.
         if self.per_ip.len() > 4096 {
-            self.per_ip
-                .retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(300));
+            self.per_ip.retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(300));
         }
-        let ip_bucket = self
-            .per_ip
-            .entry(ip)
-            .or_insert_with(|| Bucket::new(self.cfg.per_ip_capacity, now));
+        let ip_bucket = self.per_ip.entry(ip).or_insert_with(|| Bucket::new(self.cfg.per_ip_capacity, now));
         if !ip_bucket.take(self.cfg.per_ip_capacity, self.cfg.per_ip_refill_per_sec, now) {
             return false;
         }
-        self.global
-            .take(self.cfg.global_capacity, self.cfg.global_refill_per_sec, now)
+        self.global.take(self.cfg.global_capacity, self.cfg.global_refill_per_sec, now)
     }
 }
 
@@ -318,9 +308,7 @@ impl RateLimiter {
 pub async fn pair_begin(qr_payload: &str, device_name: &str) -> Result<PairingSession> {
     let device_name = device_name.trim();
     if device_name.is_empty() || device_name.len() > 120 {
-        return Err(NetError::PairingFailed(
-            "device_name must be 1..=120 characters".into(),
-        ));
+        return Err(NetError::PairingFailed("device_name must be 1..=120 characters".into()));
     }
     let qr: QrPairingPayload = serde_json::from_str(qr_payload)
         .map_err(|e| NetError::PairingFailed(format!("invalid QR JSON: {e}")))?;
@@ -367,20 +355,12 @@ pub async fn pair_begin(qr_payload: &str, device_name: &str) -> Result<PairingSe
     }
     if resp.status != 200 {
         let msg = extract_error_msg(&resp.body);
-        return Err(NetError::PairingFailed(format!(
-            "pair_begin rejected (HTTP {}): {msg}",
-            resp.status
-        )));
+        return Err(NetError::PairingFailed(format!("pair_begin rejected (HTTP {}): {msg}", resp.status)));
     }
     let parsed: PairBeginResponse = serde_json::from_slice(&resp.body)
         .map_err(|e| NetError::PairingFailed(format!("invalid pair_begin response: {e}")))?;
 
-    let short_code = compute_short_code(
-        &qr.workspace,
-        &qr.home_cert_fp,
-        &pubkey_raw,
-        &parsed.pairing_nonce,
-    );
+    let short_code = compute_short_code(&qr.workspace, &qr.home_cert_fp, &pubkey_raw, &parsed.pairing_nonce);
 
     Ok(PairingSession {
         pairing_id: parsed.pairing_id,
@@ -427,25 +407,23 @@ pub async fn pair_finish_with_timeout(
         if now_wall_ms() >= session.expires_at_ms || Instant::now() >= deadline {
             return Err(NetError::PairingFailed("pairing timed out or expired".into()));
         }
-        let tcp = match tokio::time::timeout(
-            Duration::from_secs(10),
-            TcpStream::connect(&session.pairing_addr),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(_)) | Err(_) => {
-                // Transient disconnect (e.g. Home restarting): retry with backoff until deadline.
-                let sleep_dur = Duration::from_millis(backoff_ms)
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                if sleep_dur.is_zero() {
-                    return Err(NetError::Network("pairing finish connect timed out".into()));
+        let tcp =
+            match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&session.pairing_addr))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(_)) | Err(_) => {
+                    // Transient disconnect (e.g. Home restarting): retry with backoff until deadline.
+                    let sleep_dur = Duration::from_millis(backoff_ms)
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    if sleep_dur.is_zero() {
+                        return Err(NetError::Network("pairing finish connect timed out".into()));
+                    }
+                    tokio::time::sleep(sleep_dur).await;
+                    backoff_ms = (backoff_ms * 2).min(1500);
+                    continue;
                 }
-                tokio::time::sleep(sleep_dur).await;
-                backoff_ms = (backoff_ms * 2).min(1500);
-                continue;
-            }
-        };
+            };
         let mut tls = TlsConnector::from(tls_cfg.clone())
             .connect(sni.clone(), tcp)
             .await
@@ -465,8 +443,8 @@ pub async fn pair_finish_with_timeout(
             Ok(r) => r,
             Err(NetError::Network(_)) | Err(NetError::Io(_)) => {
                 // Lost response after approval: retry idempotently while unexpired.
-                let sleep_dur = Duration::from_millis(backoff_ms)
-                    .min(deadline.saturating_duration_since(Instant::now()));
+                let sleep_dur =
+                    Duration::from_millis(backoff_ms).min(deadline.saturating_duration_since(Instant::now()));
                 if sleep_dur.is_zero() {
                     return Err(NetError::Network("pairing finish timed out".into()));
                 }
@@ -483,8 +461,7 @@ pub async fn pair_finish_with_timeout(
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(1)
                 .clamp(1, 5);
-            let wait = Duration::from_secs(retry_after_secs)
-                .max(Duration::from_millis(backoff_ms));
+            let wait = Duration::from_secs(retry_after_secs).max(Duration::from_millis(backoff_ms));
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || now_wall_ms() >= session.expires_at_ms {
                 return Err(NetError::RateLimited("pairing rate limit exceeded".into()));
@@ -506,28 +483,21 @@ pub async fn pair_finish_with_timeout(
 
         match parsed.status.as_str() {
             "approved" => {
-                let device_id = parsed
-                    .device_id
-                    .ok_or_else(|| NetError::PairingFailed("missing device_id".into()))?;
+                let device_id =
+                    parsed.device_id.ok_or_else(|| NetError::PairingFailed("missing device_id".into()))?;
                 let home_cert_pem = parsed
                     .home_cert_pem
                     .ok_or_else(|| NetError::PairingFailed("missing home_cert_pem".into()))?;
                 let client_cert_pem = parsed
                     .client_cert_pem
                     .ok_or_else(|| NetError::PairingFailed("missing client_cert_pem".into()))?;
-                let sync_addr = parsed
-                    .sync_addr
-                    .unwrap_or_else(|| session.sync_addr.clone());
-                let home_cert_fp = parsed
-                    .home_cert_fp
-                    .unwrap_or_else(|| session.home_cert_fp.clone());
+                let sync_addr = parsed.sync_addr.unwrap_or_else(|| session.sync_addr.clone());
+                let home_cert_fp = parsed.home_cert_fp.unwrap_or_else(|| session.home_cert_fp.clone());
                 if !constant_time_eq(
                     home_cert_fp.to_ascii_lowercase().as_bytes(),
                     session.home_cert_fp.to_ascii_lowercase().as_bytes(),
                 ) {
-                    return Err(NetError::TlsUntrusted(
-                        "home_cert_fp mismatch in approved pairing".into(),
-                    ));
+                    return Err(NetError::TlsUntrusted("home_cert_fp mismatch in approved pairing".into()));
                 }
                 return Ok(PairedIdentity {
                     workspace: session.workspace.clone(),
@@ -556,9 +526,7 @@ pub async fn pair_finish_with_timeout(
                 return Err(NetError::PairingFailed("pairing expired".into()));
             }
             other => {
-                return Err(NetError::PairingFailed(format!(
-                    "unexpected pairing status {other}"
-                )));
+                return Err(NetError::PairingFailed(format!("unexpected pairing status {other}")));
             }
         }
     }

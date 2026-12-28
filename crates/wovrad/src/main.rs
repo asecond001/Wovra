@@ -1,10 +1,4 @@
-use std::{
-    env,
-    path::PathBuf,
-    process::ExitCode,
-    sync::Arc,
-    time::Duration,
-};
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use wovra_m1::CodexConfig;
 use wovrad::{
     DaemonConfig, DaemonRoleMode, DaemonState, LocalListener, default_replica_path, serve_listener,
@@ -43,9 +37,7 @@ fn default_base_dir() -> PathBuf {
             return PathBuf::from(dir).join("Wovra");
         }
     }
-    wovra_m1::util::user_home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".wovra")
+    wovra_m1::util::user_home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".wovra")
 }
 
 fn config(args: &[String]) -> Result<DaemonConfig, String> {

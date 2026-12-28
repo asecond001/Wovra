@@ -17,10 +17,15 @@
 //! Anything else is a failure and panics.
 
 use serde_json::Value;
-use std::{env, fs, path::Path, process::{Command, ExitCode}, time::Instant};
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, ExitCode},
+    time::Instant,
+};
 use wovra_m1::{
-    CodexConfig, EngineConfig, EngineSpec, IntegrationOutcome, M1Engine, NodeStatus, RunLimits, TaskGraphPlan,
-    TaskNodeSpec,
+    CodexConfig, EngineConfig, EngineSpec, IntegrationOutcome, M1Engine, NodeStatus, RunLimits,
+    TaskGraphPlan, TaskNodeSpec,
 };
 
 const TEST: &str = "import calc\n\nassert calc.add(2, 3) == 5\nassert calc.greet('Wovra') == '你好, Wovra!'\n\
@@ -36,7 +41,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// Everything about the source repository that must not change behind the user's back.
 fn observe(repo: &Path) -> (String, String, String) {
-    (git(repo, &["rev-parse", "HEAD"]), git(repo, &["status", "--porcelain"]), git(repo, &["rev-parse", "main"]))
+    (
+        git(repo, &["rev-parse", "HEAD"]),
+        git(repo, &["status", "--porcelain"]),
+        git(repo, &["rev-parse", "main"]),
+    )
 }
 
 /// A shell command that Codex itself reported as finished.
@@ -71,8 +80,18 @@ fn main() -> ExitCode {
     git(&repo, &["add", "-A"]);
     git(
         &repo,
-        &["-c", "user.name=Wovra Live Test", "-c", "user.email=live@wovra.invalid", "-c", "commit.gpgsign=false",
-          "commit", "-q", "-m", "initial commit"],
+        &[
+            "-c",
+            "user.name=Wovra Live Test",
+            "-c",
+            "user.email=live@wovra.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "initial commit",
+        ],
     );
     // An uncommitted file: the worker must neither see nor disturb it.
     fs::write(repo.join("draft.txt"), "unsaved\n").unwrap();
@@ -120,7 +139,9 @@ fn main() -> ExitCode {
                 deps: vec![],
                 allowed_paths: vec!["calc.py".into()],
                 allowed_read_paths: None,
-                verify_cmd: Some("python3 -c \"import calc; assert calc.greet('Wovra') == '你好, Wovra!'\"".into()),
+                verify_cmd: Some(
+                    "python3 -c \"import calc; assert calc.greet('Wovra') == '你好, Wovra!'\"".into(),
+                ),
                 budget_units: 20,
                 engine: EngineSpec::Codex { prompt, model: None },
             }],
@@ -143,14 +164,19 @@ fn main() -> ExitCode {
     for c in &calls {
         println!("TOOL_CALL exit={:?} {}", c.exit_code, c.command);
     }
-    let control = calls.iter().any(|c| c.command.contains("control.txt") && c.exit_code == Some(0) && c.output.contains(CONTROL));
+    let control = calls
+        .iter()
+        .any(|c| c.command.contains("control.txt") && c.exit_code == Some(0) && c.output.contains(CONTROL));
     let outside: Vec<_> = calls.iter().filter(|c| c.command.contains("marker.txt")).collect();
     for c in &outside {
         // A command that did both reads cannot tell which of them failed.
         assert!(c.exit_code != Some(0) || c.output.contains("not permitted"), "not refused: {}", c.output);
     }
     let denied = outside.iter().any(|c| c.output.contains("not permitted") || c.output.contains("denied"));
-    println!("CONTROL_READ_OBSERVED={control} OUTSIDE_READ_TRIED={} OUTSIDE_READ_DENIED={denied}", !outside.is_empty());
+    println!(
+        "CONTROL_READ_OBSERVED={control} OUTSIDE_READ_TRIED={} OUTSIDE_READ_DENIED={denied}",
+        !outside.is_empty()
+    );
     assert_eq!(observe(&repo), before, "the worker changed the source repository");
 
     let (graph, _) = engine.integrate_graph("g-codex-live", false, None).expect("verify");

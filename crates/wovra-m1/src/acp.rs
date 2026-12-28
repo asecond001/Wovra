@@ -94,7 +94,9 @@ impl AcpConfig {
     pub(crate) fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Self {
         let mut out = Self {
             binary: var("WOVRA_ACP_BIN").map(Into::into),
-            runtime_dirs: var("WOVRA_ACP_RUNTIME_DIRS").map(|v| env::split_paths(&v).collect()).unwrap_or_default(),
+            runtime_dirs: var("WOVRA_ACP_RUNTIME_DIRS")
+                .map(|v| env::split_paths(&v).collect())
+                .unwrap_or_default(),
             network: var("WOVRA_ACP_NETWORK").is_some_and(|v| v == "1"),
             ..Self::default()
         };
@@ -137,7 +139,10 @@ impl AcpAdapter {
     fn ready(&self) -> Result<()> {
         self.usable_binary()?;
         if !isolation::available() {
-            return fail(ErrorCode::IsolationUnavailable, "no verified sandbox for ACP agents on this platform");
+            return fail(
+                ErrorCode::IsolationUnavailable,
+                "no verified sandbox for ACP agents on this platform",
+            );
         }
         Ok(())
     }
@@ -149,7 +154,8 @@ impl AgentAdapter for AcpAdapter {
     }
 
     fn info(&self) -> AdapterInfo {
-        let unknown = EngineCapabilities { protocol_version: PROTOCOL_VERSION.to_string(), ..Default::default() };
+        let unknown =
+            EngineCapabilities { protocol_version: PROTOCOL_VERSION.to_string(), ..Default::default() };
         AdapterInfo {
             capabilities_known: false,
             ..adapter::describe(self.kind(), self.config.binary.as_deref(), None, unknown, self.ready())
@@ -176,7 +182,9 @@ impl AgentAdapter for AcpAdapter {
         }
         .command(&self.config.args)?;
         proxies.apply(&mut cmd);
-        cmd.envs(self.config.env.iter().filter(|(k, _)| !RESERVED.contains(&k.as_str())).map(|(k, v)| (k, v)));
+        cmd.envs(
+            self.config.env.iter().filter(|(k, _)| !RESERVED.contains(&k.as_str())).map(|(k, v)| (k, v)),
+        );
 
         let (tx, input) = mpsc::channel();
         let client = RefCell::new(Client {
@@ -252,7 +260,10 @@ impl AgentAdapter for AcpAdapter {
                 if exit_code == Some(0) {
                     return fail(ErrorCode::AcpProtocol, "the agent exited without completing the prompt");
                 }
-                fail(ErrorCode::AcpFailed, format!("the agent exited with {exit_code:?}: {}", clip(stderr.trim(), 600)))
+                fail(
+                    ErrorCode::AcpFailed,
+                    format!("the agent exited with {exit_code:?}: {}", clip(stderr.trim(), 600)),
+                )
             }
         }
     }
@@ -280,7 +291,12 @@ fn negotiate(answer: &Value) -> Result<EngineCapabilities> {
                 match name.as_str() {
                     Some(known) if CAPABILITIES.contains(&known) => {}
                     Some(unknown) => return Err(M1Error::capability_unsupported(clip(unknown, 80))),
-                    None => return fail(ErrorCode::AcpProtocol, "requiredCapabilities holds something else than names"),
+                    None => {
+                        return fail(
+                            ErrorCode::AcpProtocol,
+                            "requiredCapabilities holds something else than names",
+                        );
+                    }
                 }
             }
         }
@@ -481,7 +497,9 @@ impl Client<'_> {
             return;
         }
         let message = serde_json::from_slice::<Value>(raw).ok();
-        let shown = message.as_ref().map_or_else(|| String::from_utf8_lossy(raw).into_owned(), |m| self.clean(m).to_string());
+        let shown = message
+            .as_ref()
+            .map_or_else(|| String::from_utf8_lossy(raw).into_owned(), |m| self.clean(m).to_string());
         if !message.as_ref().is_some_and(is_text_piece) {
             self.flush();
             self.log.line(&shown);
@@ -492,7 +510,10 @@ impl Client<'_> {
         };
         if !understood {
             let shown = redact(&shown, self.secrets);
-            self.fail(ErrorCode::AcpProtocol, format!("not a valid JSON-RPC 2.0 message: {:?}", clip(&shown, 160)));
+            self.fail(
+                ErrorCode::AcpProtocol,
+                format!("not a valid JSON-RPC 2.0 message: {:?}", clip(&shown, 160)),
+            );
         }
     }
 
@@ -519,7 +540,9 @@ impl Client<'_> {
                 None => true,
             };
         }
-        let Some(call) = id.and_then(Value::as_u64).and_then(|id| self.pending.remove(&id)) else { return false };
+        let Some(call) = id.and_then(Value::as_u64).and_then(|id| self.pending.remove(&id)) else {
+            return false;
+        };
         match (m.get("result"), m.get("error")) {
             (Some(result), None) => self.answered(call, result),
             (None, Some(error)) => {
@@ -532,8 +555,11 @@ impl Client<'_> {
                 let why = clip(&why, 600);
                 match call {
                     Call::Steer => self.event("steer.rejected", why),
-                    _ if code == AUTH_REQUIRED => self.fail(ErrorCode::AcpAuth, format!("the agent is not logged in: {why}")),
-                    _ => self.fail(ErrorCode::AcpFailed, format!("{} failed with {code}: {why}", call.method())),
+                    _ if code == AUTH_REQUIRED => {
+                        self.fail(ErrorCode::AcpAuth, format!("the agent is not logged in: {why}"))
+                    }
+                    _ => self
+                        .fail(ErrorCode::AcpFailed, format!("{} failed with {code}: {why}", call.method())),
                 }
                 true
             }
@@ -567,7 +593,8 @@ impl Client<'_> {
 
     fn negotiated(&mut self, capabilities: EngineCapabilities) {
         let c = &capabilities;
-        let shown = format!("resume={} cancel={} steer={} streaming={}", c.resume, c.cancel, c.steer, c.streaming);
+        let shown =
+            format!("resume={} cancel={} steer={} streaming={}", c.resume, c.cancel, c.steer, c.streaming);
         self.event("session.negotiated", &shown);
         let can_resume = capabilities.resume;
         self.capabilities = capabilities;
@@ -585,7 +612,8 @@ impl Client<'_> {
     fn prompt(&mut self, session: String) {
         // From here on the turn may cost something.
         self.ran.set(true);
-        let params = json!({ "sessionId": session, "prompt": [{ "type": "text", "text": self.request.prompt }] });
+        let params =
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": self.request.prompt }] });
         self.event("session.ready", &session);
         self.session = Some(session);
         self.turn = Some(self.request.control.begin(self.capabilities.clone()));
@@ -598,7 +626,9 @@ impl Client<'_> {
         let outcome = match reason {
             "end_turn" => Ok(()),
             "cancelled" if self.cancelled => fail(ErrorCode::ProcessCancelled, "the turn was cancelled"),
-            "cancelled" if self.cancel_sent.is_some() => fail(ErrorCode::ProcessTimeout, "the turn ran out of time"),
+            "cancelled" if self.cancel_sent.is_some() => {
+                fail(ErrorCode::ProcessTimeout, "the turn ran out of time")
+            }
             "cancelled" | "max_tokens" | "max_turn_requests" | "refusal" => {
                 fail(ErrorCode::AcpFailed, format!("the agent stopped early: {reason}"))
             }
@@ -609,7 +639,9 @@ impl Client<'_> {
     }
 
     fn update(&mut self, params: &Value) -> bool {
-        let (Some(session), Some(update)) = (params.get("sessionId").and_then(Value::as_str), params.get("update")) else {
+        let (Some(session), Some(update)) =
+            (params.get("sessionId").and_then(Value::as_str), params.get("update"))
+        else {
             return false;
         };
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else { return false };
@@ -632,8 +664,10 @@ impl Client<'_> {
             self.note_tool(id, update);
         }
         let update = self.clean(update);
-        let shown: Vec<&str> =
-            ["title", "kind", "status"].iter().filter_map(|k| update.get(k).and_then(Value::as_str)).collect();
+        let shown: Vec<&str> = ["title", "kind", "status"]
+            .iter()
+            .filter_map(|k| update.get(k).and_then(Value::as_str))
+            .collect();
         self.event(kind, &shown.join(" "));
         true
     }
@@ -646,7 +680,10 @@ impl Client<'_> {
             kind.clone_into(&mut tool.0);
         }
         if let Some(places) = update.get("locations").and_then(Value::as_array) {
-            tool.1 = places.iter().map(|l| l.get("path").and_then(Value::as_str).unwrap_or("..").to_owned()).collect();
+            tool.1 = places
+                .iter()
+                .map(|l| l.get("path").and_then(Value::as_str).unwrap_or("..").to_owned())
+                .collect();
         }
     }
 
@@ -672,7 +709,8 @@ impl Client<'_> {
         let (kind, places) = self.tools[&id].clone();
         let inside = |p: &String| {
             let path = Path::new(p);
-            (path.is_relative() || path.starts_with(&self.work)) && !path.components().any(|c| c == Component::ParentDir)
+            (path.is_relative() || path.starts_with(&self.work))
+                && !path.components().any(|c| c == Component::ParentDir)
         };
         let allowed = matches!(kind.as_str(), "read" | "edit" | "delete" | "move" | "search" | "think")
             && places.iter().all(inside);
@@ -683,7 +721,10 @@ impl Client<'_> {
             .filter(|o| o.get("kind").is_some_and(|k| k == wanted))
             .find_map(|o| o.get("optionId").and_then(Value::as_str))
             .filter(|_| self.cancel_sent.is_none());
-        self.event(if allowed && option.is_some() { "permission.allowed" } else { "permission.refused" }, &shown);
+        self.event(
+            if allowed && option.is_some() { "permission.allowed" } else { "permission.refused" },
+            &shown,
+        );
         match option {
             Some(option) => json!({ "outcome": "selected", "optionId": option }),
             None => json!({ "outcome": "cancelled" }),
@@ -782,10 +823,19 @@ mod tests {
         // The standard: cancelling and streaming are part of every agent.
         assert_eq!(flags(json!({ "protocolVersion": 1 })), [false, true, false, true]);
         let standard = json!({ "sessionCapabilities": { "resume": {} } });
-        assert_eq!(flags(json!({ "protocolVersion": 1, "agentCapabilities": standard })), [true, true, false, true]);
+        assert_eq!(
+            flags(json!({ "protocolVersion": 1, "agentCapabilities": standard })),
+            [true, true, false, true]
+        );
         let without = json!({ "sessionCapabilities": { "resume": null } });
-        assert_eq!(flags(json!({ "protocolVersion": 1, "agentCapabilities": without })), [false, true, false, true]);
-        assert_eq!(flags(json!({ "protocolVersion": 1, "agentCapabilities": null, "capabilities": {} })), [false; 4]);
+        assert_eq!(
+            flags(json!({ "protocolVersion": 1, "agentCapabilities": without })),
+            [false, true, false, true]
+        );
+        assert_eq!(
+            flags(json!({ "protocolVersion": 1, "agentCapabilities": null, "capabilities": {} })),
+            [false; 4]
+        );
         // An explicit statement replaces the standard one.
         let own = json!({ "resume": false, "steer": true, "new-thing": 7 });
         assert_eq!(
@@ -829,9 +879,7 @@ mod tests {
         let vars = |list: &[(&str, &str)]| {
             let owned: Vec<(String, String)> =
                 list.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
-            move |name: &str| {
-                owned.iter().find(|(n, _)| n == name).map(|(_, v)| OsString::from(v))
-            }
+            move |name: &str| owned.iter().find(|(n, _)| n == name).map(|(_, v)| OsString::from(v))
         };
         let c = AcpConfig::from_vars(vars(&[
             ("WOVRA_ACP_BIN", existing_bin.as_str()),

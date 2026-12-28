@@ -125,7 +125,10 @@ fn a_paired_replica_never_becomes_a_home_not_even_while_its_own_is_offline() {
         })
     };
     let fleet = c.ok("m3.fleet.status", json!({}));
-    assert_eq!((&fleet["home_scope"], &fleet["daemon_role_mode"]), (&json!("remote"), &json!("paired-remote")));
+    assert_eq!(
+        (&fleet["home_scope"], &fleet["daemon_role_mode"]),
+        (&json!("remote"), &json!("paired-remote"))
+    );
     c.ok("m3.task.submit", submit("t1"));
     let status = c.ok("m2.home.status", json!({}));
     assert_eq!((&status["running"], &status["daemon_role_mode"]), (&json!(false), &json!("paired-remote")));

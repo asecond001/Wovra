@@ -1,3 +1,4 @@
+use std::process::Command;
 #[cfg(unix)]
 use std::{
     fs,
@@ -6,7 +7,6 @@ use std::{
     process::{Child, Stdio},
     time::{Duration, Instant},
 };
-use std::process::Command;
 use wovra_core::{
     Now,
     home::{Access, Device, Input, Limits, Role, Workspace},
@@ -51,31 +51,15 @@ fn init_test_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).unwrap();
     let ok = |args: &[&str]| {
         let out = git_safe(dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     ok(&["init", "-b", "main"]);
     fs::write(dir.join("hello.txt"), "baseline-multiprocess\n").unwrap();
-    fs::write(
-        dir.join("apply_fix.sh"),
-        "#!/bin/sh\nset -e\necho \"applied:$1\" >> hello.txt\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("apply_claude.sh"),
-        "#!/bin/sh\nset -e\necho \"claude-applied:$1\" >> hello.txt\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("check.sh"),
-        "#!/bin/sh\ngrep -q 'applied:fix-multiprocess-bug' hello.txt\n",
-    )
-    .unwrap();
+    fs::write(dir.join("apply_fix.sh"), "#!/bin/sh\nset -e\necho \"applied:$1\" >> hello.txt\n").unwrap();
+    fs::write(dir.join("apply_claude.sh"), "#!/bin/sh\nset -e\necho \"claude-applied:$1\" >> hello.txt\n")
+        .unwrap();
+    fs::write(dir.join("check.sh"), "#!/bin/sh\ngrep -q 'applied:fix-multiprocess-bug' hello.txt\n").unwrap();
     fs::write(
         dir.join("check_claude.sh"),
         "#!/bin/sh\ngrep -q 'claude-applied:fix-claude-engine' hello.txt\n",
@@ -91,10 +75,7 @@ fn wovra_cli_backup_verify_restore_and_drills_smoke() {
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("home");
     let mut db = HomeDb::open(&home_dir, Durability::Full).unwrap();
-    let now = Now {
-        mono_ms: 0,
-        wall_ms: 1_750_000_000_000,
-    };
+    let now = Now { mono_ms: 0, wall_ms: 1_750_000_000_000 };
     let ws = Workspace {
         id: "ws-cli".into(),
         home_id: "home-cli-1".into(),
@@ -111,23 +92,12 @@ fn wovra_cli_backup_verify_restore_and_drills_smoke() {
     let op = Device {
         id: "home-local".into(),
         user: "owner".into(),
-        roles: [Role::Read, Role::Submit, Role::Execute, Role::Approve, Role::Manage]
-            .into_iter()
-            .collect(),
+        roles: [Role::Read, Role::Submit, Role::Execute, Role::Approve, Role::Manage].into_iter().collect(),
         access: Access::All,
         revoked: false,
     };
-    db.handle(
-        &Input::Init {
-            workspace: Box::new(ws),
-            devices: vec![op],
-        },
-        now,
-    )
-    .unwrap();
-    let _ = db
-        .put_object_for_session(b"cli-backup-object-bytes", "main")
-        .unwrap();
+    db.handle(&Input::Init { workspace: Box::new(ws), devices: vec![op] }, now).unwrap();
+    let _ = db.put_object_for_session(b"cli-backup-object-bytes", "main").unwrap();
     drop(db);
 
     let pass = "Cli-Backup-Passphrase-98765!";
@@ -170,11 +140,7 @@ fn wovra_cli_backup_verify_restore_and_drills_smoke() {
         .env("WOVRA_TEST_BK_PASS", pass)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "backup create failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "backup create failed: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains(pass), "passphrase must never appear in stdout");
     let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -219,10 +185,7 @@ fn wovra_cli_backup_verify_restore_and_drills_smoke() {
     assert_eq!(restored["home_mode"], "restored_read_only");
     assert_eq!(restored["can_confirm_isolation"], true);
 
-    let out = Command::new(wovra_bin())
-        .args(["drills", "run", "--iterations", "5"])
-        .output()
-        .unwrap();
+    let out = Command::new(wovra_bin()).args(["drills", "run", "--iterations", "5"]).output().unwrap();
     assert!(out.status.success());
     let drills: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(drills["ok"], true);
@@ -284,11 +247,7 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
             .args(["pair", "invite", "--home-dir", home_dir.to_str().unwrap(), "--ttl", "120"])
             .output()
             .unwrap();
-        assert!(
-            inv_out.status.success(),
-            "pair invite failed: {}",
-            String::from_utf8_lossy(&inv_out.stderr)
-        );
+        assert!(inv_out.status.success(), "pair invite failed: {}", String::from_utf8_lossy(&inv_out.stderr));
         let inv: serde_json::Value = serde_json::from_slice(&inv_out.stdout).unwrap();
         let qr = inv["qr_payload"].as_str().unwrap().to_owned();
 
@@ -444,11 +403,7 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
         ])
         .output()
         .unwrap();
-    assert!(
-        sub_out.status.success(),
-        "task submit failed: {}",
-        String::from_utf8_lossy(&sub_out.stderr)
-    );
+    assert!(sub_out.status.success(), "task submit failed: {}", String::from_utf8_lossy(&sub_out.stderr));
     let sub: serde_json::Value = serde_json::from_slice(&sub_out.stdout).unwrap();
     let task_id = sub["task_id"].as_str().unwrap().to_owned();
     assert_eq!(sub["assigned_runner"].as_str(), Some("runner-exec"));
@@ -463,9 +418,8 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
             .unwrap();
         if list_out.status.success() {
             let v: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
-            if let Some(t) = v["tasks"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|x| x["task_id"] == task_id))
+            if let Some(t) =
+                v["tasks"].as_array().and_then(|arr| arr.iter().find(|x| x["task_id"] == task_id))
                 && t["state"] == "succeeded"
             {
                 verified_task = Some(t.clone());
@@ -474,7 +428,8 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let task_view = verified_task.expect("multi-process task must complete execution + independent verification");
+    let task_view =
+        verified_task.expect("multi-process task must complete execution + independent verification");
     assert_eq!(task_view["assigned_runner"], "runner-exec");
     assert_eq!(task_view["verifier_runner"], "runner-verify");
     assert_eq!(task_view["verification_status"], "verified");
@@ -507,16 +462,10 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
     let merge_res: serde_json::Value = serde_json::from_slice(&merge_out.stdout).unwrap();
     assert_eq!(merge_res["merged"], true);
     let publish_ref = merge_res["publish_ref"].as_str().unwrap();
-    assert_eq!(
-        fs::read_to_string(repo.join("wip-user.txt")).unwrap(),
-        "keep-my-uncommitted-work\n"
-    );
+    assert_eq!(fs::read_to_string(repo.join("wip-user.txt")).unwrap(), "keep-my-uncommitted-work\n");
 
     // Inspect the published commit in Git to confirm the real file change from runner-exec!
-    let show_out = git_safe(&repo)
-        .args(["show", &format!("{publish_ref}:hello.txt")])
-        .output()
-        .unwrap();
+    let show_out = git_safe(&repo).args(["show", &format!("{publish_ref}:hello.txt")]).output().unwrap();
     assert!(show_out.status.success());
     let file_text = String::from_utf8_lossy(&show_out.stdout);
     assert!(
@@ -569,9 +518,8 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
             .unwrap();
         if list_out.status.success() {
             let v: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
-            if let Some(t) = v["tasks"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|x| x["task_id"] == claude_task_id))
+            if let Some(t) =
+                v["tasks"].as_array().and_then(|arr| arr.iter().find(|x| x["task_id"] == claude_task_id))
                 && t["state"] == "succeeded"
                 && t["verification_status"] == "verified"
             {
@@ -603,35 +551,16 @@ fn wovra_multiprocess_per_engine_model_binding_and_adapter_model_arg() {
     let repo = dir.path().join("repo");
     let _base0 = init_test_repo(&repo);
     // Add an adapter script that records all received args (including `--model <id>`) into hello.txt!
-    fs::write(
-        repo.join("apply_model.sh"),
-        "#!/bin/sh\nset -e\necho \"args:$*\" >> hello.txt\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("check_alpha.sh"),
-        "#!/bin/sh\ngrep -q -- '--model model-alpha' hello.txt\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("check_beta.sh"),
-        "#!/bin/sh\ngrep -q -- '--model model-beta' hello.txt\n",
-    )
-    .unwrap();
-    let _ = git_safe(&repo).args(["add", "-A"]).output().unwrap();
-    let _ = git_safe(&repo)
-        .args(["commit", "-m", "add model adapter scripts"])
-        .output()
+    fs::write(repo.join("apply_model.sh"), "#!/bin/sh\nset -e\necho \"args:$*\" >> hello.txt\n").unwrap();
+    fs::write(repo.join("check_alpha.sh"), "#!/bin/sh\ngrep -q -- '--model model-alpha' hello.txt\n")
         .unwrap();
-    let baseline = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    fs::write(repo.join("check_beta.sh"), "#!/bin/sh\ngrep -q -- '--model model-beta' hello.txt\n").unwrap();
+    let _ = git_safe(&repo).args(["add", "-A"]).output().unwrap();
+    let _ = git_safe(&repo).args(["commit", "-m", "add model adapter scripts"]).output().unwrap();
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
     let home_dir = dir.path().join("home-p05");
     let home_ready = dir.path().join("home-p05-ready.json");
@@ -821,10 +750,7 @@ fn wovra_multiprocess_per_engine_model_binding_and_adapter_model_arg() {
 
     // 2. Submit two tasks with IDENTICAL prompt (`same-prompt`) on `codex` with `model-alpha` vs
     //    `model-beta` -> adapter subprocess MUST receive `--model model-alpha` and `--model model-beta`!
-    for (model, check_cmd) in [
-        ("model-alpha", "sh check_alpha.sh"),
-        ("model-beta", "sh check_beta.sh"),
-    ] {
+    for (model, check_cmd) in [("model-alpha", "sh check_alpha.sh"), ("model-beta", "sh check_beta.sh")] {
         let sub_out = Command::new(wovra_bin())
             .args([
                 "task",
@@ -870,9 +796,8 @@ fn wovra_multiprocess_per_engine_model_binding_and_adapter_model_arg() {
                 .unwrap();
             if list_out.status.success() {
                 let v: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
-                if let Some(t) = v["tasks"]
-                    .as_array()
-                    .and_then(|arr| arr.iter().find(|x| x["task_id"] == tid))
+                if let Some(t) =
+                    v["tasks"].as_array().and_then(|arr| arr.iter().find(|x| x["task_id"] == tid))
                     && t["state"] == "succeeded"
                     && t["verification_status"] == "verified"
                 {
@@ -916,19 +841,11 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
     )
     .unwrap();
     let _ = git_safe(&repo).args(["add", "-A"]).output().unwrap();
-    let _ = git_safe(&repo)
-        .args(["commit", "-m", "add slow verify scripts"])
-        .output()
-        .unwrap();
-    let baseline = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let _ = git_safe(&repo).args(["commit", "-m", "add slow verify scripts"]).output().unwrap();
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
     let home_dir = dir.path().join("home-p15");
     let home_ready = dir.path().join("home-p15-ready.json");
@@ -1103,8 +1020,7 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
         .output()
         .unwrap();
     assert!(sub_pass.status.success());
-    let pass_tid = serde_json::from_slice::<serde_json::Value>(&sub_pass.stdout).unwrap()
-        ["task_id"]
+    let pass_tid = serde_json::from_slice::<serde_json::Value>(&sub_pass.stdout).unwrap()["task_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1118,9 +1034,8 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
             .unwrap();
         if out.status.success() {
             let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            if let Some(t) = v["tasks"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|x| x["task_id"] == pass_tid))
+            if let Some(t) =
+                v["tasks"].as_array().and_then(|arr| arr.iter().find(|x| x["task_id"] == pass_tid))
                 && t["state"] == "succeeded"
                 && t["verification_status"] == "verified"
             {
@@ -1160,8 +1075,7 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
         .output()
         .unwrap();
     assert!(sub_fail.status.success());
-    let fail_tid = serde_json::from_slice::<serde_json::Value>(&sub_fail.stdout).unwrap()
-        ["task_id"]
+    let fail_tid = serde_json::from_slice::<serde_json::Value>(&sub_fail.stdout).unwrap()["task_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1175,9 +1089,8 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
             .unwrap();
         if out.status.success() {
             let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            if let Some(t) = v["tasks"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|x| x["task_id"] == fail_tid))
+            if let Some(t) =
+                v["tasks"].as_array().and_then(|arr| arr.iter().find(|x| x["task_id"] == fail_tid))
                 && t["state"] == "failed"
                 && t["verification_status"] == "failed"
             {
@@ -1205,13 +1118,11 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
 #[test]
 fn wovra_multiprocess_hanging_verify_times_out_kills_process_group_and_fails_cleanly() {
     use std::sync::Arc;
-    use wovra_net::{
-        IsolationLevel, PairedIdentity, RunnerCapabilities,
-    };
+    use wovra_net::{IsolationLevel, PairedIdentity, RunnerCapabilities};
     use wovra_runner::{
-        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent,
-        RunnerConfig, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
-        create_git_bundle_from_worktree, probe_platform_isolation, upload_artifact_bytes,
+        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
+        TaskExecutionContext, TaskExecutionOutput, TaskExecutor, create_git_bundle_from_worktree,
+        probe_platform_isolation, upload_artifact_bytes,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -1219,19 +1130,11 @@ fn wovra_multiprocess_hanging_verify_times_out_kills_process_group_and_fails_cle
     let _ = init_test_repo(&repo);
     fs::write(repo.join("hang_verify.sh"), "#!/bin/sh\nsleep 30\n").unwrap();
     let _ = git_safe(&repo).args(["add", "-A"]).output().unwrap();
-    let _ = git_safe(&repo)
-        .args(["commit", "-m", "add hanging verify script"])
-        .output()
-        .unwrap();
-    let baseline = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let _ = git_safe(&repo).args(["commit", "-m", "add hanging verify script"]).output().unwrap();
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
     let home_dir = dir.path().join("home-p15-hang");
     let home_ready = dir.path().join("home-p15-hang-ready.json");
@@ -1369,9 +1272,7 @@ fn wovra_multiprocess_hanging_verify_times_out_kills_process_group_and_fails_cle
                         Ok(())
                     },
                 )?;
-                let bsha =
-                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes)
-                        .await?;
+                let bsha = upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
                 let lsha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"ok\n").await?;
                 Ok(TaskExecutionOutput {
                     manifest: ArtifactManifest {
@@ -1467,9 +1368,7 @@ fn wovra_multiprocess_hanging_verify_times_out_kills_process_group_and_fails_cle
             .unwrap();
         if out.status.success() {
             let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            if let Some(t) = v["tasks"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|x| x["task_id"] == tid))
+            if let Some(t) = v["tasks"].as_array().and_then(|arr| arr.iter().find(|x| x["task_id"] == tid))
                 && t["state"] == "failed"
                 && t["verification_status"] == "failed"
             {

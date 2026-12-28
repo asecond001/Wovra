@@ -5,7 +5,8 @@ use std::{
     os::unix::{fs::PermissionsExt, net::UnixListener},
 };
 use wovrad::local_v1::{
-    BubblesRequest, DraftRequest, OpenRequest, PingRequest, SaveDraftRequest, SendRequest, local_request::Body as Req, local_response::Body as Res,
+    BubblesRequest, DraftRequest, OpenRequest, PingRequest, SaveDraftRequest, SendRequest,
+    local_request::Body as Req, local_response::Body as Res,
 };
 
 #[test]
@@ -70,7 +71,9 @@ fn a_daemon_serves_one_workspace_for_life() {
     let db = env.db.display().to_string();
     assert!(matches!(open(&db, "ws1"), Res::Ok(_)));
     let other = env.dir.join("data/other.db");
-    for (path, workspace) in [(db.as_str(), "ws2"), (other.to_str().unwrap(), "ws1"), (db.as_str(), ""), ("", "ws1")] {
+    for (path, workspace) in
+        [(db.as_str(), "ws2"), (other.to_str().unwrap(), "ws1"), (db.as_str(), ""), ("", "ws1")]
+    {
         let Res::Error(e) = open(path, workspace) else { panic!("{path} {workspace}") };
         assert!(e.message.starts_with("ERR_WORKSPACE_BINDING_MISMATCH"), "{}", e.message);
     }
@@ -127,11 +130,17 @@ fn work_survives_sigkill_and_completed_nodes_are_not_repeated() {
     let started = c.ok("m1.graph.start", json!({ "graph_id": id }));
     assert_eq!((started["started"].clone(), started["already_running"].clone()), (true.into(), false.into()));
     // Another graph finishes before the crash.
-    let done = c.ok("m1.demo.setup_dual_worker", json!({ "mode": "clean_merge" }))["id"].as_str().unwrap().to_owned();
+    let done = c.ok("m1.demo.setup_dual_worker", json!({ "mode": "clean_merge" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     c.ok("m1.graph.start", json!({ "graph_id": done }));
     c.wait_status(&done, "ready_to_integrate");
     // A third one was created but never started.
-    let idle = c.ok("m1.demo.setup_dual_worker", json!({ "mode": "clean_merge" }))["id"].as_str().unwrap().to_owned();
+    let idle = c.ok("m1.demo.setup_dual_worker", json!({ "mode": "clean_merge" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(c.ok("m1.graph.get", json!({ "graph_id": id }))["running_count"], 2);
     daemon.kill();
 
@@ -173,14 +182,20 @@ fn sigkill_during_a_codex_run_stops_the_orphan_and_asks_the_user() {
     }
     let mut c = env.connect();
     let g = c.ok("m1.graph.get", json!({ "graph_id": id }));
-    assert_eq!((g["status"].as_str(), g["nodes"][0]["status"].as_str()), (Some("paused"), Some("reconciling")));
+    assert_eq!(
+        (g["status"].as_str(), g["nodes"][0]["status"].as_str()),
+        (Some("paused"), Some("reconciling"))
+    );
     assert_eq!((g["budget_unknown"].as_u64(), g["nodes"][0]["run_count"].as_u64()), (Some(30), Some(1)));
 
     // The user decides to run it again; the engine now finishes.
     env.fake_codex("echo changed > a.txt\necho '{\"type\":\"turn.completed\"}'");
     c.ok("m1.graph.retry_node", json!({ "graph_id": id, "node_id": "worker-1" }));
     let g = c.wait_status(&id, "ready_to_integrate");
-    assert_eq!((g["nodes"][0]["run_count"].as_u64(), &g["nodes"][0]["changed_files"]), (Some(2), &json!(["a.txt"])));
+    assert_eq!(
+        (g["nodes"][0]["run_count"].as_u64(), &g["nodes"][0]["changed_files"]),
+        (Some(2), &json!(["a.txt"]))
+    );
 }
 
 /// The combo test runs outside any node, so only its own record leads back to it.
@@ -214,8 +229,14 @@ fn sigkill_during_a_combo_test_stops_the_orphan_and_allows_another_run() {
     let mut c = env.connect();
     let g = c.ok("m1.graph.get", json!({ "graph_id": id }));
     assert_eq!((&g["status"], &g["last_error"]), (&"ready_to_integrate".into(), &json!(null)));
-    assert_eq!((&g["integration"]["status"], &g["integration"]["test_digest"]), (&"unverified".into(), &json!(null)));
-    assert_eq!((&g["integration_generation"], &g["verifying"], &g["pending_approval_candidate_sha"]), (&1.into(), &false.into(), &json!(null)));
+    assert_eq!(
+        (&g["integration"]["status"], &g["integration"]["test_digest"]),
+        (&"unverified".into(), &json!(null))
+    );
+    assert_eq!(
+        (&g["integration_generation"], &g["verifying"], &g["pending_approval_candidate_sha"]),
+        (&1.into(), &false.into(), &json!(null))
+    );
     c.send_m1("m1.graph.integrate", json!({ "graph_id": id, "approve_merge": false }));
     wait_for("the second combo test", || (running(&seconds) > 0).then_some(()));
     daemon.stop();
@@ -229,7 +250,10 @@ fn sigterm_ends_running_workers() {
     env.fake_codex(&format!("sleep 300 &\necho \"$$ $!\" > '{}'\nwait", pids.display()));
     let daemon = env.start();
     let mut c = env.connect();
-    let g = c.ok("m1.graph.create", json!({ "title": "t", "prompt": "p", "allowed_paths": ["a.txt"], "engine": "codex" }));
+    let g = c.ok(
+        "m1.graph.create",
+        json!({ "title": "t", "prompt": "p", "allowed_paths": ["a.txt"], "engine": "codex" }),
+    );
     c.ok("m1.graph.start", json!({ "graph_id": g["id"] }));
     let text = wait_for("the engine", || fs::read_to_string(&pids).ok().filter(|t| t.ends_with('\n')));
     daemon.stop();
@@ -272,8 +296,12 @@ fn a_replica_is_refused_to_every_other_account_and_workspace() {
     let state = env.dir.join("data/wovra-state");
     let stores = || fs::read_dir(&state).unwrap().count();
     let before = stores();
-    let others: [&[&str]; 4] =
-        [&["--account", "b"], &["--workspace", "ws2"], &["--account", "b", "--claim-replica"], &["--account", "Local"]];
+    let others: [&[&str]; 4] = [
+        &["--account", "b"],
+        &["--workspace", "ws2"],
+        &["--account", "b", "--claim-replica"],
+        &["--account", "Local"],
+    ];
     for args in others {
         let message = refused(with(args));
         assert!(message.contains("ERR_REPLICA_OWNERSHIP_MISMATCH"), "{args:?}: {message}");
@@ -288,7 +316,9 @@ fn a_replica_is_refused_to_every_other_account_and_workspace() {
     let read = || {
         let mut c = env.connect();
         let Res::Draft(d) = c.request(Req::Draft(DraftRequest { session: "main".into() })) else { panic!() };
-        let Res::Bubbles(b) = c.request(Req::Bubbles(BubblesRequest { session: "main".into() })) else { panic!() };
+        let Res::Bubbles(b) = c.request(Req::Bubbles(BubblesRequest { session: "main".into() })) else {
+            panic!()
+        };
         (d.text, b.bubbles.into_iter().map(|b| b.text).collect::<Vec<_>>())
     };
     assert_eq!(read(), (String::new(), vec![]));
@@ -311,8 +341,12 @@ fn every_account_and_workspace_has_its_own_default_replica() {
         assert!(db.starts_with(env.dir.join("home/.wovra/replicas").to_str().unwrap()), "{db}");
         (db, device)
     };
-    let all: Vec<_> = [["--account", "a", "--workspace", "w1"], ["--account", "b", "--workspace", "w1"],
-        ["--account", "a", "--workspace", "w2"], ["--account", "A", "--workspace", "w1"]]
+    let all: Vec<_> = [
+        ["--account", "a", "--workspace", "w1"],
+        ["--account", "b", "--workspace", "w1"],
+        ["--account", "a", "--workspace", "w2"],
+        ["--account", "A", "--workspace", "w1"],
+    ]
     .iter()
     .map(|a| launch(a))
     .collect();

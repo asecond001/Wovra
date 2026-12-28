@@ -42,8 +42,8 @@ pub mod workdir;
 
 pub use acp::{AcpAdapter, AcpConfig};
 pub use adapter::{
-    AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent, AgentTurnRequest,
-    AgentTurnResult, EngineCapabilities, TurnControl, discover_all_adapters,
+    AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent,
+    AgentTurnRequest, AgentTurnResult, EngineCapabilities, TurnControl, discover_all_adapters,
 };
 pub use buddy::{Buddy, Persona};
 pub use claude::{ClaudeAdapter, ClaudeConfig};
@@ -54,11 +54,13 @@ pub use engine::{ActiveUpdateBlocker, EngineConfig, M1Engine, NewTask, PluginVie
 pub use error::{ErrorCode, M1Error, Result};
 pub use git_iso::{IntegrationOutcome, RepoIdentity};
 pub use graph::{
-    ApprovalBinding, GraphStatus, IntegrationRecord, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode, TaskNodeSpec,
+    ApprovalBinding, GraphStatus, IntegrationRecord, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode,
+    TaskNodeSpec,
 };
 pub use isolation::CommandOutput;
 pub use memory::{
-    AuditEvent, MemoryDeletion, MemoryEntry, MemoryProposal, MemoryScope, MemorySource, NewProposal, ProposalStatus,
+    AuditEvent, MemoryDeletion, MemoryEntry, MemoryProposal, MemoryScope, MemorySource, NewProposal,
+    ProposalStatus,
 };
 pub use sandbox::WorkspaceGuard;
 pub use scheduler::StartReceipt;

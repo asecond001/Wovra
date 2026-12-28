@@ -46,9 +46,10 @@ INSERT INTO m1_scrub VALUES (1, 0, 0);
 /// A counter raised in the same transaction as every change to memories, proposals or grants.
 /// Triggers do it, so no present or future statement can forget.
 pub(crate) fn revision_schema() -> String {
-    let mut sql = "CREATE TABLE m1_memory_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL);
+    let mut sql =
+        "CREATE TABLE m1_memory_revision (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL);
                    INSERT INTO m1_memory_revision VALUES (1, 1);\n"
-        .to_owned();
+            .to_owned();
     for table in ["m1_memory", "m1_memory_proposal", "m1_policy"] {
         for event in ["INSERT", "UPDATE", "DELETE"] {
             sql.push_str(&format!(
@@ -251,13 +252,26 @@ fn check_scope(conn: &Connection, caller: &MemoryCaller, scope: &MemoryScope) ->
 }
 
 /// Records a refusal. If that fails, the caller learns about both problems.
-fn refuse<T>(conn: &Connection, caller: &MemoryCaller, action: &str, target: &str, err: M1Error) -> Result<T> {
+fn refuse<T>(
+    conn: &Connection,
+    caller: &MemoryCaller,
+    action: &str,
+    target: &str,
+    err: M1Error,
+) -> Result<T> {
     audit(conn, &caller.session.actor(), action, target, false, err.code().as_str())?;
     Err(err)
 }
 
 /// Audit rows carry identifiers and error codes, never memory text or raw commands.
-pub(crate) fn audit(conn: &Connection, actor: &str, action: &str, target: &str, allowed: bool, reason: &str) -> Result<()> {
+pub(crate) fn audit(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    target: &str,
+    allowed: bool,
+    reason: &str,
+) -> Result<()> {
     conn.execute(
         "INSERT INTO m1_audit (at_ms, actor, action, target, allowed, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![now_wall_ms() as i64, actor, action, clip(target, 200), allowed, clip(reason, 200)],
@@ -319,7 +333,11 @@ fn live_duplicate(conn: &Connection, scope_key: &str, dedup: &str) -> Result<Opt
         .optional()?)
 }
 
-pub(crate) fn propose(conn: &mut Connection, caller: &MemoryCaller, new: NewProposal) -> Result<MemoryProposal> {
+pub(crate) fn propose(
+    conn: &mut Connection,
+    caller: &MemoryCaller,
+    new: NewProposal,
+) -> Result<MemoryProposal> {
     validate_id("proposal", &new.id)?;
     let target = new.scope.key();
     // A worker's words are never recorded as the user's, whatever source it names.
@@ -328,10 +346,15 @@ pub(crate) fn propose(conn: &mut Connection, caller: &MemoryCaller, new: NewProp
         (_, s) => s,
     };
     let checked = check_scope(conn, caller, &new.scope).and_then(|()| {
-        if new.content.trim().is_empty() || new.content.len() > MAX_CONTENT_BYTES || new.title.len() > MAX_TITLE_BYTES {
+        if new.content.trim().is_empty()
+            || new.content.len() > MAX_CONTENT_BYTES
+            || new.title.len() > MAX_TITLE_BYTES
+        {
             return fail(
                 ErrorCode::InvalidArgument,
-                format!("content must be 1..={MAX_CONTENT_BYTES} bytes and the title at most {MAX_TITLE_BYTES}"),
+                format!(
+                    "content must be 1..={MAX_CONTENT_BYTES} bytes and the title at most {MAX_TITLE_BYTES}"
+                ),
             );
         }
         if !new.confidence.is_finite() {
@@ -397,8 +420,9 @@ pub(crate) fn propose(conn: &mut Connection, caller: &MemoryCaller, new: NewProp
 
 /// Reads only the scope of a proposal and decides access from it. The text is not touched.
 fn check_proposal(conn: &Connection, caller: &MemoryCaller, id: &str) -> Result<()> {
-    let key: Option<String> =
-        conn.query_row("SELECT scope_key FROM m1_memory_proposal WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+    let key: Option<String> = conn
+        .query_row("SELECT scope_key FROM m1_memory_proposal WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
     match key {
         Some(k) => check_scope(conn, caller, &parse_scope_key(&k)?),
         None => fail(ErrorCode::NotFound, format!("proposal {:?}", clip(id, 80))),
@@ -438,7 +462,12 @@ pub(crate) fn get_proposal(conn: &Connection, caller: &MemoryCaller, id: &str) -
 }
 
 /// Moves a proposal out of `Pending`, conditioned on the version the caller saw.
-fn transition(tx: &Transaction<'_>, p: &mut MemoryProposal, to: ProposalStatus, linked: Option<String>) -> Result<()> {
+fn transition(
+    tx: &Transaction<'_>,
+    p: &mut MemoryProposal,
+    to: ProposalStatus,
+    linked: Option<String>,
+) -> Result<()> {
     let seen = p.version;
     p.status = to;
     p.version += 1;
@@ -448,7 +477,14 @@ fn transition(tx: &Transaction<'_>, p: &mut MemoryProposal, to: ProposalStatus, 
     let changed = tx.execute(
         "UPDATE m1_memory_proposal SET status = ?3, version = ?4, linked_memory_id = ?5, body = ?6
          WHERE id = ?1 AND version = ?2 AND status = 'pending'",
-        params![p.id, seen as i64, to.as_str(), p.version as i64, p.linked_memory_id, serde_json::to_string(p)?],
+        params![
+            p.id,
+            seen as i64,
+            to.as_str(),
+            p.version as i64,
+            p.linked_memory_id,
+            serde_json::to_string(p)?
+        ],
     )?;
     if changed != 1 {
         return fail(ErrorCode::ProposalVersionConflict, format!("proposal {} changed meanwhile", p.id));
@@ -457,12 +493,20 @@ fn transition(tx: &Transaction<'_>, p: &mut MemoryProposal, to: ProposalStatus, 
 }
 
 /// Access is decided before the state of the proposal is revealed or its text loaded.
-fn reviewable(conn: &Connection, caller: &MemoryCaller, id: &str, expected_version: u64) -> Result<MemoryProposal> {
+fn reviewable(
+    conn: &Connection,
+    caller: &MemoryCaller,
+    id: &str,
+    expected_version: u64,
+) -> Result<MemoryProposal> {
     caller.session.require_user()?;
     check_proposal(conn, caller, id)?;
     let p = load_proposal(conn, id)?;
     if p.status != ProposalStatus::Pending {
-        return fail(ErrorCode::ProposalNotPending, format!("proposal {id} is already {}", p.status.as_str()));
+        return fail(
+            ErrorCode::ProposalNotPending,
+            format!("proposal {id} is already {}", p.status.as_str()),
+        );
     }
     if p.version != expected_version {
         return fail(
@@ -486,7 +530,10 @@ pub(crate) fn approve(
     let checked = validate_id("memory", memory_id).and_then(|()| {
         let p = reviewable(conn, caller, id, expected_version)?;
         if p.content_digest != expected_digest {
-            return fail(ErrorCode::ProposalDigestMismatch, format!("proposal {id} is not the reviewed text"));
+            return fail(
+                ErrorCode::ProposalDigestMismatch,
+                format!("proposal {id} is not the reviewed text"),
+            );
         }
         Ok(())
     });
@@ -547,7 +594,12 @@ pub(crate) fn approve(
     Ok((entry, p))
 }
 
-pub(crate) fn reject(conn: &mut Connection, caller: &MemoryCaller, id: &str, expected_version: u64) -> Result<MemoryProposal> {
+pub(crate) fn reject(
+    conn: &mut Connection,
+    caller: &MemoryCaller,
+    id: &str,
+    expected_version: u64,
+) -> Result<MemoryProposal> {
     if let Err(e) = reviewable(conn, caller, id, expected_version) {
         return refuse(conn, caller, "memory_reject", clip(id, 80), e);
     }
@@ -603,19 +655,32 @@ pub(crate) fn query(
     };
     let args = params![key, caller.now_ms as i64, models];
     let withheld: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM m1_memory WHERE scope_key = ?1 AND tombstoned = 0 AND NOT ({VISIBLE})"),
+        &format!(
+            "SELECT COUNT(*) FROM m1_memory WHERE scope_key = ?1 AND tombstoned = 0 AND NOT ({VISIBLE})"
+        ),
         args,
         |r| r.get(0),
     )?;
     if withheld > 0 {
-        audit(conn, &caller.session.actor(), "memory_query", &key, false, &format!("{withheld} withheld by model or expiry"))?;
+        audit(
+            conn,
+            &caller.session.actor(),
+            "memory_query",
+            &key,
+            false,
+            &format!("{withheld} withheld by model or expiry"),
+        )?;
     }
     let needle = keyword.map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty());
-    let mut st = conn.prepare(&format!("SELECT body FROM m1_memory WHERE scope_key = ?1 AND {VISIBLE} ORDER BY id"))?;
+    let mut st =
+        conn.prepare(&format!("SELECT body FROM m1_memory WHERE scope_key = ?1 AND {VISIBLE} ORDER BY id"))?;
     let mut out = Vec::new();
     for body in st.query_map(args, |r| r.get::<_, String>(0))? {
         let entry: MemoryEntry = serde_json::from_str(&body?)?;
-        if needle.as_ref().is_none_or(|n| format!("{} {}", entry.title, entry.content).to_lowercase().contains(n)) {
+        if needle
+            .as_ref()
+            .is_none_or(|n| format!("{} {}", entry.title, entry.content).to_lowercase().contains(n))
+        {
             out.push(entry);
         }
     }
@@ -624,7 +689,9 @@ pub(crate) fn query(
 
 pub(crate) fn get(conn: &Connection, caller: &MemoryCaller, id: &str) -> Result<MemoryEntry> {
     let row: Option<(String, bool)> = conn
-        .query_row("SELECT scope_key, tombstoned FROM m1_memory WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT scope_key, tombstoned FROM m1_memory WHERE id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
     let Some((scope_key, false)) = row else {
         return fail(ErrorCode::NotFound, format!("memory {:?}", clip(id, 80)));
@@ -633,7 +700,11 @@ pub(crate) fn get(conn: &Connection, caller: &MemoryCaller, id: &str) -> Result<
         .and_then(|scope| check_scope(conn, caller, &scope))
         .and_then(|()| required_models(caller, None))
         .and_then(|models| {
-            if visible(conn, id, caller.now_ms, &models)? { Ok(()) } else { fail(ErrorCode::MemoryUnauthorized, "withheld by model or expiry") }
+            if visible(conn, id, caller.now_ms, &models)? {
+                Ok(())
+            } else {
+                fail(ErrorCode::MemoryUnauthorized, "withheld by model or expiry")
+            }
         });
     match allowed {
         Ok(()) => load_entry(conn, id),
@@ -654,7 +725,8 @@ fn parse_scope_key(key: &str) -> Result<MemoryScope> {
 
 /// Condition for rows the user may list on this device; `?1` holds [`private_scopes`]. It
 /// repeats [`check_scope`] for user sessions, so that no withheld text leaves the database.
-const LISTABLE: &str = "(scope_key NOT GLOB 'buddy_private/*' OR scope_key IN (SELECT value FROM json_each(?1)))";
+const LISTABLE: &str =
+    "(scope_key NOT GLOB 'buddy_private/*' OR scope_key IN (SELECT value FROM json_each(?1)))";
 
 /// Private scopes this device holds right now, as a JSON list of scope keys.
 fn private_scopes(conn: &Connection, caller: &MemoryCaller) -> Result<String> {
@@ -666,9 +738,16 @@ fn private_scopes(conn: &Connection, caller: &MemoryCaller) -> Result<String> {
 }
 
 /// Notes in the audit log which private scopes a listing left out.
-fn note_withheld(conn: &Connection, caller: &MemoryCaller, table: &str, action: &str, scopes: &str) -> Result<()> {
+fn note_withheld(
+    conn: &Connection,
+    caller: &MemoryCaller,
+    table: &str,
+    action: &str,
+    scopes: &str,
+) -> Result<()> {
     let mut st = conn.prepare(&format!("SELECT DISTINCT scope_key FROM {table} WHERE NOT {LISTABLE}"))?;
-    let keys = st.query_map([scopes], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let keys =
+        st.query_map([scopes], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
     keys.iter().try_for_each(|k| audit_withheld(conn, &caller.session.actor(), action, k))
 }
 
@@ -693,7 +772,11 @@ const UNEXPIRED: &str = "(expires_at_ms IS NULL OR expires_at_ms > ";
 
 /// Everything the user interface lists, newest first, tombstones included as empty rows. An
 /// expired memory is left out like in [`query`] and [`get`].
-pub(crate) fn list_for_user(conn: &Connection, caller: &MemoryCaller, limit: usize) -> Result<Vec<MemoryEntry>> {
+pub(crate) fn list_for_user(
+    conn: &Connection,
+    caller: &MemoryCaller,
+    limit: usize,
+) -> Result<Vec<MemoryEntry>> {
     caller.session.require_user()?;
     let scopes = private_scopes(conn, caller)?;
     note_withheld(conn, caller, "m1_memory", "memory_list", &scopes)?;
@@ -728,7 +811,11 @@ pub(crate) fn page(
            AND (?2 IS NULL OR scope_key = ?2) AND (updated_at_ms, id) < (?3, ?4)
          ORDER BY updated_at_ms DESC, id DESC LIMIT ?5"
     );
-    read_entries(conn, &sql, params![scopes, scope.map(MemoryScope::key), at, id, limit as i64, caller.now_ms as i64])
+    read_entries(
+        conn,
+        &sql,
+        params![scopes, scope.map(MemoryScope::key), at, id, limit as i64, caller.now_ms as i64],
+    )
 }
 
 /// Earlier of a proposal's own expiry and its linked memory's expiry (ignoring NULL).
@@ -742,7 +829,11 @@ END";
 /// Proposals, the undecided ones first. The text of one that became or was linked to a memory
 /// expires at the earlier of its own date and the linked memory's date; an undecided one stays
 /// until the user decides, whatever its date.
-pub(crate) fn list_proposals(conn: &Connection, caller: &MemoryCaller, limit: usize) -> Result<Vec<MemoryProposal>> {
+pub(crate) fn list_proposals(
+    conn: &Connection,
+    caller: &MemoryCaller,
+    limit: usize,
+) -> Result<Vec<MemoryProposal>> {
     caller.session.require_user()?;
     let scopes = private_scopes(conn, caller)?;
     note_withheld(conn, caller, "m1_memory_proposal", "memory_proposal_list", &scopes)?;
@@ -853,7 +944,8 @@ pub(crate) fn retry_scrub(conn: &Connection) -> Result<Option<u64>> {
         return Ok(None);
     }
     conn.busy_timeout(Duration::from_millis(50))?;
-    let result = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+    let result = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
     conn.busy_timeout(crate::engine::BUSY_TIMEOUT)?;
     match result {
         Ok((0, 0)) => {

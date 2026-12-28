@@ -237,7 +237,12 @@ impl M1Engine {
     }
 
     /// One page of all graphs, or of those waiting for the user, newest first.
-    pub fn list_graphs(&self, cursor: Option<&str>, limit: Option<usize>, pending_only: bool) -> Result<Value> {
+    pub fn list_graphs(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+        pending_only: bool,
+    ) -> Result<Value> {
         let limit = limit.unwrap_or(50).clamp(1, MAX_GRAPH_PAGE);
         let mut graphs = self.page_graphs(parse_cursor(cursor)?.as_ref(), limit + 1, pending_only)?;
         let next = next_cursor(&mut graphs, limit, |g| (g.created_at_ms, &g.id));
@@ -281,7 +286,8 @@ impl M1Engine {
         let mut v = summary(g, bound, &self.instance);
         let mut nodes = Vec::new();
         for n in &g.nodes {
-            let made = n.attempt_id.as_deref().map(|a| store::artifact(conn, &g.id, a)).transpose()?.flatten();
+            let made =
+                n.attempt_id.as_deref().map(|a| store::artifact(conn, &g.id, a)).transpose()?.flatten();
             nodes.push(node_view(n, made.as_ref(), cap));
         }
         v["goal"] = json!(g.goal);
@@ -293,7 +299,12 @@ impl M1Engine {
         v["integration"] = match settled(g, &self.instance) {
             None => Value::Null,
             Some(r) => {
-                let made = r.candidate_sha.as_deref().map(|c| store::artifact(conn, &g.id, c)).transpose()?.flatten();
+                let made = r
+                    .candidate_sha
+                    .as_deref()
+                    .map(|c| store::artifact(conn, &g.id, c))
+                    .transpose()?
+                    .flatten();
                 let diff = made.map_or(String::new(), |a| a.diff);
                 json!({
                     "status": outcome_name(r),
@@ -338,12 +349,15 @@ impl M1Engine {
         let mut attempt = q.attempt_id.clone();
         let mut candidate = q.candidate_id.clone();
         match (&attempt, &candidate) {
-            (Some(_), Some(_)) => return fail(ErrorCode::InvalidArgument, "name a candidate or an attempt, not both"),
+            (Some(_), Some(_)) => {
+                return fail(ErrorCode::InvalidArgument, "name a candidate or an attempt, not both");
+            }
             (None, None) if q.node_id.is_empty() => candidate = latest.cloned(),
             (None, None) => attempt = g.node(&q.node_id)?.attempt_id.clone(),
             (None, Some(c)) if latest != Some(c) => {
                 let node = g.nodes.iter().find(|n| n.candidate_commit.as_ref() == Some(c));
-                attempt = Some(node.and_then(|n| n.attempt_id.clone()).ok_or_else(|| not_here("candidate", c))?);
+                attempt =
+                    Some(node.and_then(|n| n.attempt_id.clone()).ok_or_else(|| not_here("candidate", c))?);
             }
             _ => {}
         }
@@ -381,7 +395,8 @@ impl M1Engine {
         }
 
         let file = match (&repo, &ends) {
-            (Some(repo), Some((from, to))) => match repo.diff_file(from, to).and_then(|p| Ok(File::open(p)?)) {
+            (Some(repo), Some((from, to))) => match repo.diff_file(from, to).and_then(|p| Ok(File::open(p)?))
+            {
                 Ok(f) => Some(f),
                 // Removed a moment ago, because the graph was finished meanwhile.
                 Err(_) if !repo.exists() => None,
@@ -447,7 +462,10 @@ impl M1Engine {
         let attempt = attempt_id.or(node.attempt_id.as_deref());
         let run = attempt.map(|id| store::attempt(&conn, graph_id, id)).transpose()?.flatten();
         if attempt_id.is_some() && run.as_ref().is_none_or(|r| r.node_id != node_id) {
-            return fail(ErrorCode::NotFound, format!("attempt {:?} of node {node_id}", attempt.map(|a| clip(a, 80))));
+            return fail(
+                ErrorCode::NotFound,
+                format!("attempt {:?} of node {node_id}", attempt.map(|a| clip(a, 80))),
+            );
         }
         let made = attempt.map(|id| store::artifact(&conn, graph_id, id)).transpose()?.flatten();
         let ready = made.is_some();

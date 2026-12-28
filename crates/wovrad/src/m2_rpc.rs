@@ -90,11 +90,7 @@ impl M2HomeManager {
         sync_pass_timeout: Duration,
     ) {
         if let Ok(mut g) = self.local_sync_overrides.lock() {
-            *g = Some(LocalSyncTestOverrides {
-                max_sync_passes,
-                max_commands_per_pass,
-                sync_pass_timeout,
-            });
+            *g = Some(LocalSyncTestOverrides { max_sync_passes, max_commands_per_pass, sync_pass_timeout });
         }
     }
 
@@ -127,16 +123,11 @@ impl M2HomeManager {
             if v == 0 {
                 break;
             }
-            if injected_failures
-                .compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
+            if injected_failures.compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                 return Err("injected transient local sync attach failure".to_owned());
             }
         }
-        let id = rt
-            .issue_local_operator_identity()
-            .map_err(|e| e.to_string())?;
+        let id = rt.issue_local_operator_identity().map_err(|e| e.to_string())?;
         let staging = home_dir.join("local-sync-staging");
         let mut opts = SyncClientOptions::local_operator(staging);
         if let Some(ov) = overrides {
@@ -144,14 +135,9 @@ impl M2HomeManager {
             opts.max_commands_per_pass = ov.max_commands_per_pass;
             opts.sync_pass_timeout = ov.sync_pass_timeout;
         }
-        SyncClient::connect_with_options(
-            Arc::clone(desktop_client),
-            id,
-            "main".to_owned(),
-            opts,
-        )
-        .await
-        .map_err(|e| e.to_string())
+        SyncClient::connect_with_options(Arc::clone(desktop_client), id, "main".to_owned(), opts)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn stop_running_home(mut r: RunningHome) {
@@ -266,14 +252,10 @@ impl M2HomeManager {
                     )
                     .await;
                     let sync_slot = Arc::new(Mutex::new(match initial {
-                        Ok(sync) => LocalSyncSlot {
-                            last_error: sync.status().last_error,
-                            client: Some(sync),
-                        },
-                        Err(e) => LocalSyncSlot {
-                            client: None,
-                            last_error: Some(e),
-                        },
+                        Ok(sync) => {
+                            LocalSyncSlot { last_error: sync.status().last_error, client: Some(sync) }
+                        }
+                        Err(e) => LocalSyncSlot { client: None, last_error: Some(e) },
                     }));
 
                     let (attach_stop, mut stop_rx) = watch::channel(false);
@@ -415,8 +397,7 @@ impl M2HomeManager {
                     .map(|r| parse_role(r))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(map_net_err)?;
-                let session_access =
-                    resolve_session_access(a.session_access, a.allowed_sessions)?;
+                let session_access = resolve_session_access(a.session_access, a.allowed_sessions)?;
                 let guard = self.running.lock().await;
                 let rt = running_runtime(&guard)?;
                 let dev = rt
@@ -460,12 +441,10 @@ impl M2HomeManager {
             }
             "m2.device.set_sessions" => {
                 let a: SetSessionsArgs = parse_args(params)?;
-                let session_access =
-                    resolve_session_access(a.session_access, a.allowed_sessions)?;
+                let session_access = resolve_session_access(a.session_access, a.allowed_sessions)?;
                 let guard = self.running.lock().await;
                 let rt = running_runtime(&guard)?;
-                rt.set_device_sessions(&a.device_id, session_access.clone())
-                    .map_err(map_net_err)?;
+                rt.set_device_sessions(&a.device_id, session_access.clone()).map_err(map_net_err)?;
                 let st = rt.status(true).map_err(map_net_err)?;
                 let legacy_allowed = match &session_access {
                     SessionAccessSpec::All => vec!["*".to_owned()],
@@ -529,10 +508,7 @@ impl M2HomeManager {
                     "decided_by": updated.decided_by,
                 }))
             }
-            _ => Err(M1Error::new(
-                ErrorCode::NotFound,
-                format!("unknown m2 method {method:?}"),
-            )),
+            _ => Err(M1Error::new(ErrorCode::NotFound, format!("unknown m2 method {method:?}"))),
         }
     }
 
@@ -635,18 +611,10 @@ fn resolve_session_access(
     }
 }
 
-fn running_runtime(
-    guard: &Option<RunningHome>,
-) -> Result<Arc<wovra_net::HomeRuntime>, M1Error> {
-    guard
-        .as_ref()
-        .map(|r| r.server.runtime())
-        .ok_or_else(|| {
-            M1Error::new(
-                ErrorCode::InvalidArgument,
-                "M2 Home server is not running; call m2.home.start first",
-            )
-        })
+fn running_runtime(guard: &Option<RunningHome>) -> Result<Arc<wovra_net::HomeRuntime>, M1Error> {
+    guard.as_ref().map(|r| r.server.runtime()).ok_or_else(|| {
+        M1Error::new(ErrorCode::InvalidArgument, "M2 Home server is not running; call m2.home.start first")
+    })
 }
 
 fn parse_args<T: serde::de::DeserializeOwned>(params: &str) -> Result<T, M1Error> {
@@ -661,10 +629,9 @@ fn map_net_err(e: NetError) -> M1Error {
             ErrorCode::InvalidArgument,
             format!("ERR_VERSION_CONFLICT (rev {current_rev}): {message}"),
         ),
-        NetError::PermissionDenied(m) => M1Error::new(
-            ErrorCode::InvalidArgument,
-            format!("ERR_PERMISSION_DENIED: {m}"),
-        ),
+        NetError::PermissionDenied(m) => {
+            M1Error::new(ErrorCode::InvalidArgument, format!("ERR_PERMISSION_DENIED: {m}"))
+        }
         NetError::NotFound(m) => M1Error::new(ErrorCode::NotFound, m),
         NetError::Storage(m) => M1Error::new(ErrorCode::Storage, m),
         other => M1Error::new(ErrorCode::InvalidArgument, other.to_string()),

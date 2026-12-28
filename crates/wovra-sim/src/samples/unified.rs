@@ -389,7 +389,8 @@ pub(super) fn bodies() -> Vec<(&'static str, Body, Option<Kind>)> {
 /// Name, frame and reason of messages that must be refused.
 pub(super) fn invalid() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     let raw = |body| raw_bytes(&envelope(WS, "bad", body));
-    let outcome = |payload| raw(Body::LeadOutcomeReport(v1::LeadOutcomeReport { binding: binding(), payload }));
+    let outcome =
+        |payload| raw(Body::LeadOutcomeReport(v1::LeadOutcomeReport { binding: binding(), payload }));
     let answer = v1::LeadOutcome {
         outcome: Some(lead_outcome::Outcome::DirectReply(v1::DirectReply { text: "done".into() })),
     };

@@ -93,7 +93,10 @@ pub(crate) fn developer_dir() -> PathBuf {
     fs::read_link("/var/db/xcode_select_link")
         .ok()
         .into_iter()
-        .chain(["/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"].map(PathBuf::from))
+        .chain(
+            ["/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
+                .map(PathBuf::from),
+        )
         .find(|p| p.join("usr/bin").is_dir())
         .unwrap_or_else(|| PathBuf::from("/usr"))
 }
@@ -107,7 +110,10 @@ pub(crate) fn minimal_path() -> String {
     }
     #[cfg(not(windows))]
     {
-        format!("{}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", developer_dir().display())
+        format!(
+            "{}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
+            developer_dir().display()
+        )
     }
 }
 
@@ -180,7 +186,8 @@ impl AgentBox<'_> {
             runtime.push(fs::canonicalize(dir)?);
         }
         // An npm installation loads its packages from the directories next to it.
-        runtime.extend(program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned));
+        runtime
+            .extend(program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned));
 
         let mut profile = PROFILE.to_owned();
         let mut params = vec![
@@ -253,7 +260,9 @@ impl<'a> Isolated<'a> {
 
         let mut cmd = Command::new(SANDBOX_EXEC);
         cmd.arg("-p").arg([PROFILE, DENIED_RULE].concat());
-        for (key, path) in [("WORK", &work), ("SCRATCH", &scratch), ("DENIED", &denied), ("DEV", &developer_dir())] {
+        for (key, path) in
+            [("WORK", &work), ("SCRATCH", &scratch), ("DENIED", &denied), ("DEV", &developer_dir())]
+        {
             cmd.arg("-D").arg(format!("{key}={}", path.display()));
         }
         // `eval` keeps this shell, and with it the tag in its arguments, alive until the end.
@@ -296,9 +305,16 @@ mod tests {
         let limits = Limits::new(Duration::from_secs(20), 65536, 65536);
         let cancel = AtomicBool::new(false);
         let sh = |c: &str| {
-            Isolated { work: &work, scratch: &scratch, denied: &engine, tag: "attempt-test", limits, cancel: &cancel }
-                .run(c, &mut |_| Ok(()))
-                .unwrap()
+            Isolated {
+                work: &work,
+                scratch: &scratch,
+                denied: &engine,
+                tag: "attempt-test",
+                limits,
+                cancel: &cancel,
+            }
+            .run(c, &mut |_| Ok(()))
+            .unwrap()
         };
 
         let ok = sh("echo hi > a.txt && cat a.txt && python3 -c 'print(6*7)'");
@@ -334,7 +350,8 @@ mod tests {
         assert_ne!(sh(&format!("ls '{home}'")).exit_code, 0);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let net = sh(&format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 2)'"));
+        let net =
+            sh(&format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 2)'"));
         assert_ne!(net.exit_code, 0);
         assert!(net.stderr.contains("Operation not permitted"), "{}", net.stderr);
 

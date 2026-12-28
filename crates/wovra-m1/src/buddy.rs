@@ -40,10 +40,16 @@ pub fn default_personas() -> Vec<Persona> {
             version: 1,
             name: "Lead 协调者".into(),
             role_summary: "拆解任务图、分配隔离 Worker 并主持集成测试".into(),
-            instructions: "将目标拆为无环任务图，为每个 Worker 限定允许写入路径与验收命令，合入前跑组合测试。".into(),
+            instructions:
+                "将目标拆为无环任务图，为每个 Worker 限定允许写入路径与验收命令，合入前跑组合测试。".into(),
             output_format: "structured-plan-and-diff".into(),
             model_preference: "codex".into(),
-            allowed_tools: vec!["plan_dag".into(), "spawn_worker".into(), "integrate".into(), "memory_propose".into()],
+            allowed_tools: vec![
+                "plan_dag".into(),
+                "spawn_worker".into(),
+                "integrate".into(),
+                "memory_propose".into(),
+            ],
             allowed_models: vec![],
             max_budget_units: 100,
         },
@@ -52,7 +58,9 @@ pub fn default_personas() -> Vec<Persona> {
             version: 1,
             name: "隔离编码 Worker".into(),
             role_summary: "在独立 Git 副本内按边界实现改动并自测".into(),
-            instructions: "仅修改允许路径内的文件，禁止访问宿主敏感目录或越权记忆，完成后提交候选改动并输出测试报告。".into(),
+            instructions:
+                "仅修改允许路径内的文件，禁止访问宿主敏感目录或越权记忆，完成后提交候选改动并输出测试报告。"
+                    .into(),
             output_format: "patch-and-test-summary".into(),
             model_preference: "codex".into(),
             allowed_tools: vec!["read_workspace".into(), "write_workspace".into(), "run_verify".into()],

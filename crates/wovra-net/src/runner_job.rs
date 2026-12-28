@@ -102,7 +102,9 @@ impl WritePolicySpec {
             WritePolicySpec::ReadOnlySnapshot { allowed_read_paths } => check(allowed_read_paths),
             WritePolicySpec::WriteSubset { allowed_paths, allowed_read_paths } => {
                 if allowed_paths.is_empty() {
-                    return Err(format!("{ERR_EMPTY_WRITE_SUBSET}: a write subset must name at least one path"));
+                    return Err(format!(
+                        "{ERR_EMPTY_WRITE_SUBSET}: a write subset must name at least one path"
+                    ));
                 }
                 check(allowed_paths)?;
                 check(allowed_read_paths)
@@ -347,9 +349,8 @@ pub fn decode_runner_control(
         let frame = serde_json::from_str(text).map_err(invalid)?;
         return Ok(RunnerControlMessage::V1(Box::new(frame)));
     };
-    let version = version
-        .as_u64()
-        .ok_or_else(|| RunnerFrameError::Invalid("schema_version is not a number".into()))?;
+    let version =
+        version.as_u64().ok_or_else(|| RunnerFrameError::Invalid("schema_version is not a number".into()))?;
     if version != u64::from(RUNNER_PROTO_SCHEMA_VERSION_V2) {
         return Err(RunnerFrameError::UnsupportedVersion(version));
     }
@@ -563,7 +564,9 @@ mod tests {
                 reason: VerificationJobReleaseReason::Indeterminate,
                 detail: String::new(),
             }),
-            RunnerControlFrameV2::VerificationJobReport(Box::new(report(VerificationJobKind::IntegrateGraph))),
+            RunnerControlFrameV2::VerificationJobReport(Box::new(report(
+                VerificationJobKind::IntegrateGraph,
+            ))),
             RunnerControlFrameV2::VerificationJobReportAck(VerificationJobReportAck {
                 schema_version: 2,
                 required_capabilities: required(),
@@ -658,8 +661,29 @@ mod tests {
         assert_eq!(WritePolicySpec::DenyAll {}.validate(), Ok(()));
         assert!(subset(&[], &["src"]).validate().unwrap_err().starts_with(ERR_EMPTY_WRITE_SUBSET));
         for bad in [
-            "", ".", "..", "../x", "a/../b", "a/..", "/etc/passwd", "~/x", "C:/x", "a\\b", "\\\\srv\\x", "a//b", "a/",
-            "./a", "*", "src/**", "a\u{0}b", ".git", "sub/.GIT/hooks", "GIT~1/config", "nul", "x/COM1.txt", "a. ",
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/../b",
+            "a/..",
+            "/etc/passwd",
+            "~/x",
+            "C:/x",
+            "a\\b",
+            "\\\\srv\\x",
+            "a//b",
+            "a/",
+            "./a",
+            "*",
+            "src/**",
+            "a\u{0}b",
+            ".git",
+            "sub/.GIT/hooks",
+            "GIT~1/config",
+            "nul",
+            "x/COM1.txt",
+            "a. ",
             "a\u{200b}b",
         ] {
             for policy in [
@@ -714,7 +738,8 @@ mod tests {
     fn kind_policy_and_result_belong_together() {
         use {ResultKindSpec as R, TaskKindSpec as T};
         let read = WritePolicySpec::ReadOnlySnapshot { allowed_read_paths: vec![] };
-        let write = WritePolicySpec::WriteSubset { allowed_paths: vec!["a".into()], allowed_read_paths: vec![] };
+        let write =
+            WritePolicySpec::WriteSubset { allowed_paths: vec!["a".into()], allowed_read_paths: vec![] };
         assert_eq!(T::CodeEdit.check(&write, R::GitArtifact), Ok(()));
         for planning in [T::LeadPlan, T::LeadReplan] {
             assert_eq!(planning.check(&read, R::StructuredLeadOutcome), Ok(()));
@@ -745,7 +770,9 @@ mod tests {
             ("zero task_rev", NodeVerify, |r| r.job.task_rev = Some(0)),
             ("manifest", NodeVerify, |r| r.job.manifest_digest = None),
             ("half a graph", NodeVerify, |r| r.job.graph_version = None),
-            ("no graph", IntegrateGraph, |r| (r.job.graph_id, r.job.graph_version, r.job.node_id) = (None, None, None)),
+            ("no graph", IntegrateGraph, |r| {
+                (r.job.graph_id, r.job.graph_version, r.job.node_id) = (None, None, None)
+            }),
             ("assignment", NodeVerify, |r| r.job.assignment_id.clear()),
             ("job_gen", NodeVerify, |r| r.job.job_gen = 0),
             ("input", NodeVerify, |r| r.job.input_digest = "B".repeat(64)),

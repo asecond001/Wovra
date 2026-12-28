@@ -6,12 +6,12 @@ use std::{
 };
 use wovra_client::{
     ApprovalView, BlockAuthor, BlockChange, BlockChangeKind, BlockView, BubbleState, CancelOutcome,
-    ClientError, ClientNext, ClientReplicaBinding, FollowUpRequest, OfflineGrantStatus, OpenConfig,
-    OrdRange, PageView, PendingBubble, ReplicaStats, SendRequest, TaskView, WovraClient,
+    ClientError, ClientNext, ClientReplicaBinding, FollowUpRequest, OfflineGrantStatus, OpenConfig, OrdRange,
+    PageView, PendingBubble, ReplicaStats, SendRequest, TaskView, WovraClient,
 };
 use wovra_net::{
-    NetError, PairedIdentity, PairingSession, SessionAccessSpec, SessionDirectory, SyncClient,
-    SyncEvent, SyncMetrics, SyncOutcome, SyncStatus, pair_begin, pair_finish,
+    NetError, PairedIdentity, PairingSession, SessionAccessSpec, SessionDirectory, SyncClient, SyncEvent,
+    SyncMetrics, SyncOutcome, SyncStatus, pair_begin, pair_finish,
 };
 
 uniffi::setup_scaffolding!();
@@ -76,9 +76,7 @@ impl From<ClientError> for FfiError {
     fn from(err: ClientError) -> Self {
         match err {
             ClientError::Corrupt(message) => FfiError::Corrupt { message },
-            ClientError::NewerVersion { found, supported } => {
-                FfiError::NewerVersion { found, supported }
-            }
+            ClientError::NewerVersion { found, supported } => FfiError::NewerVersion { found, supported },
             ClientError::Locked => FfiError::Locked,
             ClientError::OnlineOnly => FfiError::OnlineOnly,
             ClientError::IdReused => FfiError::IdReused,
@@ -86,14 +84,13 @@ impl From<ClientError> for FfiError {
             ClientError::PermissionDenied(message) => FfiError::PermissionDenied { message },
             ClientError::SessionLocked(session) => FfiError::SessionLocked { session },
             ClientError::TlsUntrusted(message) => FfiError::TlsUntrusted { message },
-            ClientError::OfflineGrantExpired {
-                expires_at_ms,
-                policy_generation,
-            } => FfiError::OfflineGrantExpired {
-                message: format!(
-                    "offline grant expired at {expires_at_ms} (policy_generation {policy_generation})"
-                ),
-            },
+            ClientError::OfflineGrantExpired { expires_at_ms, policy_generation } => {
+                FfiError::OfflineGrantExpired {
+                    message: format!(
+                        "offline grant expired at {expires_at_ms} (policy_generation {policy_generation})"
+                    ),
+                }
+            }
             ClientError::DeviceRevoked(message) => FfiError::DeviceRevoked { message },
             ClientError::ReverifyRequired(message) => FfiError::ReverifyRequired { message },
             ClientError::Network(message) => FfiError::Network { message },
@@ -104,9 +101,9 @@ impl From<ClientError> for FfiError {
             ClientError::NotCachedOffline => FfiError::NotCachedOffline,
             ClientError::Invalid(message) => FfiError::Invalid { message },
             ClientError::Storage(message) => FfiError::Storage { message },
-            e @ (ClientError::OwnershipMismatch(_)
-            | ClientError::Unclaimed(_)
-            | ClientError::Superseded) => FfiError::Invalid { message: e.to_string() },
+            e @ (ClientError::OwnershipMismatch(_) | ClientError::Unclaimed(_) | ClientError::Superseded) => {
+                FfiError::Invalid { message: e.to_string() }
+            }
             ClientError::Closed => FfiError::Closed,
         }
     }
@@ -522,49 +519,23 @@ impl From<SessionDirectory> for FfiSessionDirectory {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiSyncEvent {
-    BlocksChanged {
-        session: String,
-        max_ord: u64,
-        generation: u64,
-    },
-    SessionRevoked {
-        session: String,
-        reason: String,
-        policy_generation: u64,
-    },
-    DeviceRevoked {
-        reason: String,
-    },
-    Disconnected {
-        reason: String,
-    },
+    BlocksChanged { session: String, max_ord: u64, generation: u64 },
+    SessionRevoked { session: String, reason: String, policy_generation: u64 },
+    DeviceRevoked { reason: String },
+    Disconnected { reason: String },
     ApprovalsUpdated,
-    OutboxUpdated {
-        session: String,
-    },
+    OutboxUpdated { session: String },
 }
 
 impl From<SyncEvent> for FfiSyncEvent {
     fn from(ev: SyncEvent) -> Self {
         match ev {
-            SyncEvent::BlocksChanged {
-                session,
-                max_ord,
-                generation,
-            } => FfiSyncEvent::BlocksChanged {
-                session,
-                max_ord,
-                generation,
-            },
-            SyncEvent::SessionRevoked {
-                session,
-                reason,
-                policy_generation,
-            } => FfiSyncEvent::SessionRevoked {
-                session,
-                reason,
-                policy_generation,
-            },
+            SyncEvent::BlocksChanged { session, max_ord, generation } => {
+                FfiSyncEvent::BlocksChanged { session, max_ord, generation }
+            }
+            SyncEvent::SessionRevoked { session, reason, policy_generation } => {
+                FfiSyncEvent::SessionRevoked { session, reason, policy_generation }
+            }
             SyncEvent::DeviceRevoked { reason } => FfiSyncEvent::DeviceRevoked { reason },
             SyncEvent::Disconnected { reason } => FfiSyncEvent::Disconnected { reason },
             SyncEvent::ApprovalsUpdated => FfiSyncEvent::ApprovalsUpdated,
@@ -769,10 +740,7 @@ impl From<SyncMetrics> for FfiSyncMetrics {
 // ------------------------------------------------------------------ M2 Pairing Functions
 
 #[uniffi::export]
-pub fn ffi_pair_begin(
-    qr_payload: String,
-    device_name: String,
-) -> Result<FfiPairingSession, FfiError> {
+pub fn ffi_pair_begin(qr_payload: String, device_name: String) -> Result<FfiPairingSession, FfiError> {
     let rt = ffi_runtime()?;
     let session = rt.block_on(pair_begin(&qr_payload, &device_name))?;
     Ok(session.into())
@@ -832,12 +800,7 @@ impl WovraReplicaHandle {
         self.inner.set_viewport(&session, first_visible_ord);
     }
 
-    pub fn page(
-        &self,
-        session: String,
-        before: Option<u64>,
-        limit: u32,
-    ) -> Result<FfiPage, FfiError> {
+    pub fn page(&self, session: String, before: Option<u64>, limit: u32) -> Result<FfiPage, FfiError> {
         Ok(self.inner.page(&session, before, limit as usize)?.into())
     }
 
@@ -864,9 +827,7 @@ impl WovraReplicaHandle {
         text: Option<String>,
         expected_version: u64,
     ) -> Result<u64, FfiError> {
-        let saved =
-            self.inner
-                .save_draft_if(&session, text.as_deref(), Some(expected_version), None)?;
+        let saved = self.inner.save_draft_if(&session, text.as_deref(), Some(expected_version), None)?;
         if !saved.applied {
             return Err(FfiError::VersionConflict {
                 current_rev: saved.draft.version,
@@ -879,40 +840,24 @@ impl WovraReplicaHandle {
         Ok(saved.draft.version)
     }
 
-    pub fn save_offline_grant(
-        &self,
-        expires_at_ms: u64,
-        policy_generation: u64,
-    ) -> Result<(), FfiError> {
+    pub fn save_offline_grant(&self, expires_at_ms: u64, policy_generation: u64) -> Result<(), FfiError> {
         Ok(self.inner.save_offline_grant(expires_at_ms, policy_generation)?)
     }
 
     pub fn check_offline_grant(&self, now_ms: u64) -> Result<FfiOfflineGrantStatus, FfiError> {
         match self.inner.check_offline_grant(now_ms)? {
-            OfflineGrantStatus::Valid {
-                expires_at_ms,
-                policy_generation,
-            } => Ok(FfiOfflineGrantStatus {
-                valid: true,
-                expires_at_ms,
-                policy_generation,
-            }),
-            OfflineGrantStatus::Expired {
-                expires_at_ms,
-                policy_generation,
-            } => Ok(FfiOfflineGrantStatus {
-                valid: false,
-                expires_at_ms,
-                policy_generation,
-            }),
-            OfflineGrantStatus::Missing => Ok(FfiOfflineGrantStatus {
-                valid: false,
-                expires_at_ms: 0,
-                policy_generation: 0,
-            }),
-            OfflineGrantStatus::Revoked => Err(FfiError::DeviceRevoked {
-                message: "device has been revoked".into(),
-            }),
+            OfflineGrantStatus::Valid { expires_at_ms, policy_generation } => {
+                Ok(FfiOfflineGrantStatus { valid: true, expires_at_ms, policy_generation })
+            }
+            OfflineGrantStatus::Expired { expires_at_ms, policy_generation } => {
+                Ok(FfiOfflineGrantStatus { valid: false, expires_at_ms, policy_generation })
+            }
+            OfflineGrantStatus::Missing => {
+                Ok(FfiOfflineGrantStatus { valid: false, expires_at_ms: 0, policy_generation: 0 })
+            }
+            OfflineGrantStatus::Revoked => {
+                Err(FfiError::DeviceRevoked { message: "device has been revoked".into() })
+            }
         }
     }
 
@@ -928,10 +873,7 @@ impl WovraReplicaHandle {
             expected_draft_version: req.expected_draft_version,
             supersede_command_id: None,
         })?;
-        Ok(FfiQueuedBubble {
-            bubble: out.bubble.into(),
-            draft_version: out.draft.version,
-        })
+        Ok(FfiQueuedBubble { bubble: out.bubble.into(), draft_version: out.draft.version })
     }
 
     pub fn follow_up(&self, req: FfiFollowUpRequest) -> Result<FfiQueuedBubble, FfiError> {
@@ -944,10 +886,7 @@ impl WovraReplicaHandle {
             expected_draft_version: req.expected_draft_version,
             supersede_command_id: None,
         })?;
-        Ok(FfiQueuedBubble {
-            bubble: out.bubble.into(),
-            draft_version: out.draft.version,
-        })
+        Ok(FfiQueuedBubble { bubble: out.bubble.into(), draft_version: out.draft.version })
     }
 
     pub fn cancel(
@@ -964,10 +903,7 @@ impl WovraReplicaHandle {
         expected_rev: u64,
         cancel_command_id: String,
     ) -> Result<FfiCancelOutcome, FfiError> {
-        Ok(self
-            .inner
-            .cancel_task(&task_id, expected_rev, &cancel_command_id)?
-            .into())
+        Ok(self.inner.cancel_task(&task_id, expected_rev, &cancel_command_id)?.into())
     }
 
     pub fn connected(&self) -> Result<Vec<u8>, FfiError> {
@@ -1002,16 +938,9 @@ impl WovraReplicaHandle {
         Ok(self.inner.stats(&session)?.into())
     }
 
-    pub fn apply_revocation_wipe(
-        &self,
-        session: Option<String>,
-    ) -> Result<FfiWipeOutcome, FfiError> {
+    pub fn apply_revocation_wipe(&self, session: Option<String>) -> Result<FfiWipeOutcome, FfiError> {
         let res = self.inner.apply_revocation_wipe_detailed(session.as_deref())?;
-        Ok(FfiWipeOutcome {
-            wiped: res.wiped,
-            wal_scrubbed: res.wal_scrubbed,
-            stale_ignored: false,
-        })
+        Ok(FfiWipeOutcome { wiped: res.wiped, wal_scrubbed: res.wal_scrubbed, stale_ignored: false })
     }
 
     /// Generation-aware single-session revocation wipe (R7 P0-3):
@@ -1023,9 +952,7 @@ impl WovraReplicaHandle {
         session: String,
         policy_generation: u64,
     ) -> Result<FfiWipeOutcome, FfiError> {
-        let res = self
-            .inner
-            .apply_session_revocation_wipe_with_gen(&session, policy_generation)?;
+        let res = self.inner.apply_session_revocation_wipe_with_gen(&session, policy_generation)?;
         Ok(FfiWipeOutcome {
             wiped: res.wiped,
             wal_scrubbed: res.wal_scrubbed,
@@ -1034,12 +961,7 @@ impl WovraReplicaHandle {
     }
 
     pub fn list_session_tasks(&self, session: String) -> Result<Vec<FfiSessionTask>, FfiError> {
-        Ok(self
-            .inner
-            .list_session_tasks(&session)?
-            .into_iter()
-            .map(FfiSessionTask::from)
-            .collect())
+        Ok(self.inner.list_session_tasks(&session)?.into_iter().map(FfiSessionTask::from).collect())
     }
 
     pub fn simulate_disk_full_for_test(&self, enabled: bool) {
@@ -1071,11 +993,7 @@ impl WovraReplicaHandle {
         )?)
     }
 
-    pub fn get_cached_object_diff(
-        &self,
-        object_sha256: String,
-        session: String,
-    ) -> Result<String, FfiError> {
+    pub fn get_cached_object_diff(&self, object_sha256: String, session: String) -> Result<String, FfiError> {
         Ok(self.inner.get_cached_object_diff(&object_sha256, &session)?)
     }
 }
@@ -1144,11 +1062,7 @@ impl FfiSyncHandle {
     }
 
     pub fn poll_events(&self, max_events: u32) -> Vec<FfiSyncEvent> {
-        self.sync
-            .poll_events(max_events as usize)
-            .into_iter()
-            .map(FfiSyncEvent::from)
-            .collect()
+        self.sync.poll_events(max_events as usize).into_iter().map(FfiSyncEvent::from).collect()
     }
 
     pub fn list_session_tasks(&self, session: String) -> Vec<FfiSessionTask> {
@@ -1199,11 +1113,7 @@ impl FfiSyncHandle {
         Ok(updated.into())
     }
 
-    pub fn fetch_object_diff(
-        &self,
-        object_sha256: String,
-        session: String,
-    ) -> Result<String, FfiError> {
+    pub fn fetch_object_diff(&self, object_sha256: String, session: String) -> Result<String, FfiError> {
         let rt = ffi_runtime()?;
         let text = rt.block_on(self.sync.fetch_object_diff(&object_sha256, &session))?;
         Ok(text)

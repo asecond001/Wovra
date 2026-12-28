@@ -147,12 +147,7 @@ impl HomeState {
                 }
             }
             Input::Message { from, body } => return self.on_message(tx, from, body),
-            Input::SubmitEnriched {
-                from,
-                command_id,
-                original_digest,
-                submit,
-            } => {
+            Input::SubmitEnriched { from, command_id, original_digest, submit } => {
                 let Some(device) = self.active_device(from) else {
                     return Decision {
                         send: vec![(
@@ -165,14 +160,7 @@ impl HomeState {
                         ..Decision::default()
                     };
                 };
-                return client::command_enriched(
-                    self,
-                    tx,
-                    device,
-                    command_id,
-                    *original_digest,
-                    submit,
-                );
+                return client::command_enriched(self, tx, device, command_id, *original_digest, submit);
             }
             Input::Tick => {
                 lifecycle::expire(&mut tx);

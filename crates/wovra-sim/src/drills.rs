@@ -301,9 +301,5 @@ pub fn run_all_drills(iterations_per_drill: usize) -> DrillsReport {
         });
     }
 
-    DrillsReport {
-        ok: all_ok,
-        total_iterations,
-        drills: summaries,
-    }
+    DrillsReport { ok: all_ok, total_iterations, drills: summaries }
 }

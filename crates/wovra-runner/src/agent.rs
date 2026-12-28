@@ -9,9 +9,7 @@
 
 use crate::{
     Result, RunnerError,
-    handoff::{
-        ArtifactManifest, download_artifact_bytes, upload_artifact_with_resume_retry,
-    },
+    handoff::{ArtifactManifest, download_artifact_bytes, upload_artifact_with_resume_retry},
     isolation::PlatformIsolation,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -181,7 +179,10 @@ struct LeaseMeta {
 
 #[derive(Debug)]
 enum RunnerInternalEvent {
-    OutputChunk { attempt: String, text: String },
+    OutputChunk {
+        attempt: String,
+        text: String,
+    },
     ExecutionFinished {
         attempt: String,
         finish: Option<Finish>,
@@ -324,15 +325,10 @@ impl RunnerAgent {
         let (ws_stream, welcome_home) = connect_runner_ws(&cfg.identity).await?;
         let started_mono = Instant::now();
         {
-            let mut guard = db
-                .lock()
-                .map_err(|_| RunnerError::Invalid("runner db poisoned".into()))?;
+            let mut guard = db.lock().map_err(|_| RunnerError::Invalid("runner db poisoned".into()))?;
             let now_ms = started_mono.elapsed().as_millis() as u64;
             let _ = guard.step(
-                RunnerInput::TrustHome {
-                    home_id: welcome_home.home_id.clone(),
-                    epoch: welcome_home.epoch,
-                },
+                RunnerInput::TrustHome { home_id: welcome_home.home_id.clone(), epoch: welcome_home.epoch },
                 now_ms,
             )?;
         }
@@ -395,11 +391,8 @@ impl RunnerAgent {
 type RunnerWsStream = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
 async fn connect_runner_ws(identity: &PairedIdentity) -> Result<(RunnerWsStream, v1::HomeIdentity)> {
-    let tls_cfg = mtls_client_config(
-        &identity.home_cert_fp,
-        &identity.client_cert_pem,
-        &identity.client_key_pem,
-    )?;
+    let tls_cfg =
+        mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
     let connector = TlsConnector::from(tls_cfg);
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))
         .await
@@ -421,23 +414,18 @@ async fn connect_runner_ws(identity: &PairedIdentity) -> Result<(RunnerWsStream,
             .ok_or_else(|| RunnerError::Invalid("empty Home TLS certificate chain".into()))?;
         let actual_fp = wovra_net::cert_fingerprint_der(leaf.as_ref());
         if !wovra_net::pki::constant_time_eq(actual_fp.as_bytes(), identity.home_cert_fp.as_bytes()) {
-            return Err(RunnerError::Invalid(
-                "Home TLS certificate fingerprint mismatch".into(),
-            ));
+            return Err(RunnerError::Invalid("Home TLS certificate fingerprint mismatch".into()));
         }
     }
 
     let ws_url = format!("wss://{}/v1/runner", identity.sync_addr);
-    let req = ws_url
-        .into_client_request()
-        .map_err(|e| RunnerError::Invalid(format!("bad ws request: {e}")))?;
-    let (mut ws, _resp) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::client_async(req, tls),
-    )
-    .await
-    .map_err(|_| RunnerError::Invalid("runner WS upgrade timed out".into()))?
-    .map_err(|e| RunnerError::Invalid(format!("runner WS upgrade failed: {e}")))?;
+    let req =
+        ws_url.into_client_request().map_err(|e| RunnerError::Invalid(format!("bad ws request: {e}")))?;
+    let (mut ws, _resp) =
+        tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::client_async(req, tls))
+            .await
+            .map_err(|_| RunnerError::Invalid("runner WS upgrade timed out".into()))?
+            .map_err(|e| RunnerError::Invalid(format!("runner WS upgrade failed: {e}")))?;
 
     // Send Hello and await Welcome.
     let hello = Body::Hello(v1::Hello {
@@ -465,18 +453,13 @@ async fn connect_runner_ws(identity: &PairedIdentity) -> Result<(RunnerWsStream,
             match env.body {
                 Some(Body::Welcome(w)) => break w,
                 Some(Body::Error(e)) => {
-                    return Err(RunnerError::Invalid(format!(
-                        "Home rejected runner Hello: {}",
-                        e.message
-                    )));
+                    return Err(RunnerError::Invalid(format!("Home rejected runner Hello: {}", e.message)));
                 }
                 _ => continue,
             }
         }
     };
-    let home = welcome
-        .home
-        .ok_or_else(|| RunnerError::Invalid("Welcome missing home identity".into()))?;
+    let home = welcome.home.ok_or_else(|| RunnerError::Invalid("Welcome missing home identity".into()))?;
     Ok((ws, home))
 }
 
@@ -499,11 +482,7 @@ struct CancelledVerifyTombstones {
 
 impl CancelledVerifyTombstones {
     fn new(cap: usize) -> Self {
-        Self {
-            order: VecDeque::new(),
-            set: HashSet::new(),
-            cap: cap.max(16),
-        }
+        Self { order: VecDeque::new(), set: HashSet::new(), cap: cap.max(16) }
     }
 
     fn insert(&mut self, key: (String, String, String)) {
@@ -567,10 +546,8 @@ async fn run_runner_loop(
     let mut launched_attempts: HashSet<String> = HashSet::new();
     let mut chunk_seq_by_attempt: BTreeMap<String, u64> = BTreeMap::new();
     // P1-4: Key pending reports AND active verification cancel channels by `(task_id, attempt_id, assignment_id)`!
-    let mut pending_verify_reports: BTreeMap<(String, String, String), RunnerControlFrame> =
-        BTreeMap::new();
-    let mut verify_cancel_map: BTreeMap<(String, String, String), watch::Sender<bool>> =
-        BTreeMap::new();
+    let mut pending_verify_reports: BTreeMap<(String, String, String), RunnerControlFrame> = BTreeMap::new();
+    let mut verify_cancel_map: BTreeMap<(String, String, String), watch::Sender<bool>> = BTreeMap::new();
     // R7 P1-3: Bounded tombstone set for early-arriving `VerifyCancel` frames.
     let mut cancelled_verify_assignments = CancelledVerifyTombstones::new(2048);
     let mut reconnect_backoff_ms: u64 = 100;
@@ -583,11 +560,9 @@ async fn run_runner_loop(
         let _ = ws.send(WsMessage::Text(txt.into())).await;
     }
 
-    let mut hb_interval =
-        tokio::time::interval(cfg.heartbeat_interval.max(Duration::from_millis(50)));
+    let mut hb_interval = tokio::time::interval(cfg.heartbeat_interval.max(Duration::from_millis(50)));
     hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut tick_interval =
-        tokio::time::interval(cfg.tick_interval.max(Duration::from_millis(25)));
+    let mut tick_interval = tokio::time::interval(cfg.tick_interval.max(Duration::from_millis(25)));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -1273,16 +1248,12 @@ async fn download_and_decode_task_payload(
     stop_deadline_rx: &watch::Receiver<Option<Instant>>,
 ) -> Result<M3TaskPayload> {
     if input_digest.len() != 64 || !input_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(RunnerError::Invalid(format!(
-            "invalid Lease.input digest {input_digest:?}"
-        )));
+        return Err(RunnerError::Invalid(format!("invalid Lease.input digest {input_digest:?}")));
     }
     let mut backoff_ms = 80u64;
     loop {
         if *cancel_rx.borrow() {
-            return Err(RunnerError::Cancelled(
-                "cancelled while downloading frozen task payload".into(),
-            ));
+            return Err(RunnerError::Cancelled("cancelled while downloading frozen task payload".into()));
         }
         if let Some(dl) = *stop_deadline_rx.borrow()
             && Instant::now() >= dl
@@ -1355,16 +1326,7 @@ async fn handle_runner_out(
             let exit_send = db
                 .lock()
                 .ok()
-                .and_then(|mut g| {
-                    g.step(
-                        RunnerInput::Exited {
-                            attempt: att,
-                            finish: None,
-                        },
-                        now_ms,
-                    )
-                    .ok()
-                })
+                .and_then(|mut g| g.step(RunnerInput::Exited { attempt: att, finish: None }, now_ms).ok())
                 .map(|o| o.send)
                 .unwrap_or_default();
             if let Some(ws) = ws_opt.as_mut() {
@@ -1390,10 +1352,7 @@ async fn handle_runner_out(
         }
         launched_count.fetch_add(1, Ordering::SeqCst);
         let run_meta = db.lock().ok().and_then(|g| {
-            g.state()
-                .runs
-                .get(&att)
-                .map(|r| (r.task.clone(), r.session.clone(), r.stop_line_ms()))
+            g.state().runs.get(&att).map(|r| (r.task.clone(), r.session.clone(), r.stop_line_ms()))
         });
         let Some((task_id, session, initial_stop_at)) = run_meta else {
             continue;
@@ -1535,8 +1494,7 @@ async fn handle_runner_out(
             let precheck_res: Result<Option<M3TaskPayload>> = payload_res.and_then(|opt_p| {
                 if !runner_caps.can_execute {
                     return Err(RunnerError::Invalid(
-                        "runner is verifier-only (can_execute = false); refusing execution lease"
-                            .into(),
+                        "runner is verifier-only (can_execute = false); refusing execution lease".into(),
                     ));
                 }
                 if let Some(ref p) = opt_p {
@@ -1602,9 +1560,7 @@ async fn handle_runner_out(
                 Ok(out) => {
                     // P0-4: Never upload artifacts after cancellation or stop-line expiry!
                     let expired = *cancel_rx.borrow()
-                        || stop_deadline_rx
-                            .borrow()
-                            .is_some_and(|dl| Instant::now() >= dl);
+                        || stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() >= dl);
                     if expired {
                         None
                     } else if let Ok(manifest_bytes) = serde_json::to_vec(&out.manifest) {
@@ -1626,10 +1582,9 @@ async fn handle_runner_out(
                         )
                         .await
                         {
-                            Ok(manifest_sha) => Some(Finish::Complete {
-                                manifest: manifest_sha,
-                                cost_units: out.cost_units,
-                            }),
+                            Ok(manifest_sha) => {
+                                Some(Finish::Complete { manifest: manifest_sha, cost_units: out.cost_units })
+                            }
                             Err(_) => None,
                         }
                     } else {
@@ -1639,10 +1594,7 @@ async fn handle_runner_out(
                 Err(_) => None,
             };
             watchdog_handle.abort();
-            let _ = ev_tx_done.send(RunnerInternalEvent::ExecutionFinished {
-                attempt: att,
-                finish,
-            });
+            let _ = ev_tx_done.send(RunnerInternalEvent::ExecutionFinished { attempt: att, finish });
         });
     }
 }

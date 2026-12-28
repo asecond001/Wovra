@@ -198,7 +198,11 @@ pub fn save_draft<T: ReplicaTx>(
 /// Gives up a command whose request may still be on its way, so that it and its replacement
 /// cannot both go out. If it was queued already, it is returned and stays as it is; otherwise
 /// it can never be queued afterwards.
-pub fn supersede<T: ReplicaTx>(tx: &mut T, command_id: &str, session: &str) -> Result<Option<Intent>, T::Error> {
+pub fn supersede<T: ReplicaTx>(
+    tx: &mut T,
+    command_id: &str,
+    session: &str,
+) -> Result<Option<Intent>, T::Error> {
     let queued = tx.intent(command_id)?;
     if queued.is_none() {
         tx.set_superseded(command_id, session)?;
@@ -392,19 +396,12 @@ pub fn cancel_task<T: ReplicaTx>(
     cancel_id: &str,
 ) -> Result<LocalCancel, SaveError<T::Error>> {
     // Withdraw any unsent local follow-ups/commands still sitting in `Saved` for this task.
-    for mut i in tx
-        .intents_of_task(task_id)?
-        .into_iter()
-        .filter(|i| i.state == IntentState::Saved)
-    {
+    for mut i in tx.intents_of_task(task_id)?.into_iter().filter(|i| i.state == IntentState::Saved) {
         i.state = IntentState::Withdrawn;
         tx.put_intent(&i)?;
     }
-    let kind = Kind::Cancel(v1::Cancel {
-        task: task_id.to_owned(),
-        expected_rev,
-        submit_command: String::new(),
-    });
+    let kind =
+        Kind::Cancel(v1::Cancel { task: task_id.to_owned(), expected_rev, submit_command: String::new() });
     let mut cancel = save_intent(tx, cancel_id, session, kind)?;
     cancel.depends_on = None;
     tx.put_intent(&cancel)?;

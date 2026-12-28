@@ -55,11 +55,7 @@ pub struct DirectoryPagePauseHook {
 
 impl DirectoryPagePauseHook {
     pub fn new() -> Self {
-        Self {
-            entered: Notify::new(),
-            release: Notify::new(),
-            armed: AtomicBool::new(false),
-        }
+        Self { entered: Notify::new(), release: Notify::new(), armed: AtomicBool::new(false) }
     }
 
     pub fn arm(&self) {
@@ -227,26 +223,12 @@ impl SessionDirectory {
 /// high-priority queue that is NEVER evicted by normal data events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncEvent {
-    BlocksChanged {
-        session: String,
-        max_ord: u64,
-        generation: u64,
-    },
-    SessionRevoked {
-        session: String,
-        reason: String,
-        policy_generation: u64,
-    },
-    DeviceRevoked {
-        reason: String,
-    },
-    Disconnected {
-        reason: String,
-    },
+    BlocksChanged { session: String, max_ord: u64, generation: u64 },
+    SessionRevoked { session: String, reason: String, policy_generation: u64 },
+    DeviceRevoked { reason: String },
+    Disconnected { reason: String },
     ApprovalsUpdated,
-    OutboxUpdated {
-        session: String,
-    },
+    OutboxUpdated { session: String },
 }
 
 /// Verified object payload returned by [`fetch_object_chunked_with_meta`].
@@ -314,18 +296,12 @@ impl SyncInner {
     }
 
     fn bump_session_download_epoch(&mut self, session: &str) {
-        let entry = self
-            .session_download_epoch
-            .entry(session.to_owned())
-            .or_insert(0);
+        let entry = self.session_download_epoch.entry(session.to_owned()).or_insert(0);
         *entry = entry.saturating_add(1);
     }
 
     fn download_tokens(&self, session: &str) -> (u64, u64) {
-        (
-            self.global_download_epoch,
-            self.session_download_epoch.get(session).copied().unwrap_or(0),
-        )
+        (self.global_download_epoch, self.session_download_epoch.get(session).copied().unwrap_or(0))
     }
 }
 
@@ -401,18 +377,9 @@ impl SyncClient {
         identity: PairedIdentity,
         active_session: String,
     ) -> Result<Arc<Self>> {
-        let staging_dir = client
-            .path()
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("object-staging");
-        Self::connect_with_options(
-            client,
-            identity,
-            active_session,
-            SyncClientOptions::mobile(staging_dir),
-        )
-        .await
+        let staging_dir = client.path().parent().unwrap_or_else(|| Path::new(".")).join("object-staging");
+        Self::connect_with_options(client, identity, active_session, SyncClientOptions::mobile(staging_dir))
+            .await
     }
 
     /// Connects over mTLS 1.3 (TLS 1.3 only, 0-RTT disabled) with an explicit protected
@@ -423,13 +390,8 @@ impl SyncClient {
         active_session: String,
         staging_dir: PathBuf,
     ) -> Result<Arc<Self>> {
-        Self::connect_with_options(
-            client,
-            identity,
-            active_session,
-            SyncClientOptions::mobile(staging_dir),
-        )
-        .await
+        Self::connect_with_options(client, identity, active_session, SyncClientOptions::mobile(staging_dir))
+            .await
     }
 
     /// Connects with full [`SyncClientOptions`] (mobile vs `HomeLocal` operator, proactive grant
@@ -602,17 +564,11 @@ impl SyncClient {
     }
 
     fn current_policy_generation(&self) -> u64 {
-        self.inner
-            .lock()
-            .map(|g| g.status.policy_generation)
-            .unwrap_or(0)
+        self.inner.lock().map(|g| g.status.policy_generation).unwrap_or(0)
     }
 
     fn current_active_session(&self) -> String {
-        self.active_session
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| "main".to_owned())
+        self.active_session.read().map(|s| s.clone()).unwrap_or_else(|_| "main".to_owned())
     }
 
     /// Switches the active subscribed session dynamically and sends ONLY the session
@@ -629,11 +585,7 @@ impl SyncClient {
         if let Ok(mut guard) = self.active_session.write() {
             *guard = session.clone();
         }
-        let out_tx = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|g| g.link.as_ref().map(|l| l.out_tx.clone()));
+        let out_tx = self.inner.lock().ok().and_then(|g| g.link.as_ref().map(|l| l.out_tx.clone()));
         if let Some(tx) = out_tx {
             let frames = self.client.outgoing(Some(&session), &[], 40, 200, 0)?;
             for frame in frames {
@@ -655,16 +607,9 @@ impl SyncClient {
     ) -> Result<(DirectoryPage, usize)> {
         let mut tls = connect_mtls_http(&self.identity).await?;
         let req_path = format!("/v1/sessions?since_gen={since_gen}&cursor={cursor}&limit={limit}");
-        let resp = send_http_request(
-            &mut tls,
-            "GET",
-            &req_path,
-            &self.identity.sync_addr,
-            &[],
-            &[],
-            256 * 1024,
-        )
-        .await?;
+        let resp =
+            send_http_request(&mut tls, "GET", &req_path, &self.identity.sync_addr, &[], &[], 256 * 1024)
+                .await?;
         if resp.status == 401 {
             if is_confirmed_device_revoked_http(&resp) {
                 self.mark_revoked("device revoked");
@@ -676,10 +621,7 @@ impl SyncClient {
             return Err(NetError::PermissionDenied("read role required for /v1/sessions".into()));
         }
         if resp.status != 200 {
-            return Err(NetError::Network(format!(
-                "GET /v1/sessions failed (HTTP {})",
-                resp.status
-            )));
+            return Err(NetError::Network(format!("GET /v1/sessions failed (HTTP {})", resp.status)));
         }
         let body_len = resp.body.len();
         let v: serde_json::Value = serde_json::from_slice(&resp.body)?;
@@ -692,25 +634,17 @@ impl SyncClient {
             Some("all") => true,
             Some("only") => false,
             _ => match v.get("session_access") {
-                Some(sa) => matches!(
-                    serde_json::from_value::<SessionAccessSpec>(sa.clone())?,
-                    SessionAccessSpec::All
-                ),
+                Some(sa) => {
+                    matches!(serde_json::from_value::<SessionAccessSpec>(sa.clone())?, SessionAccessSpec::All)
+                }
                 None => v.get("all_sessions").and_then(|x| x.as_bool()) == Some(true),
             },
         };
-        let policy_generation = v
-            .get("policy_generation")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let snapshot_policy_gen = v
-            .get("snapshot_policy_gen")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(policy_generation);
-        let session_heads: BTreeMap<String, FeedHead> = v
-            .get("session_heads")
-            .and_then(|x| serde_json::from_value(x.clone()).ok())
-            .unwrap_or_default();
+        let policy_generation = v.get("policy_generation").and_then(|x| x.as_u64()).unwrap_or(0);
+        let snapshot_policy_gen =
+            v.get("snapshot_policy_gen").and_then(|x| x.as_u64()).unwrap_or(policy_generation);
+        let session_heads: BTreeMap<String, FeedHead> =
+            v.get("session_heads").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default();
         let session_revoked_gens: BTreeMap<String, u64> = v
             .get("session_revoked_gens")
             .and_then(|x| serde_json::from_value(x.clone()).ok())
@@ -720,10 +654,7 @@ impl SyncClient {
             .and_then(|x| serde_json::from_value(x.clone()).ok())
             .unwrap_or_default();
         let has_more = v.get("has_more").and_then(|x| x.as_bool()).unwrap_or(false);
-        let next_cursor = v
-            .get("next_cursor")
-            .and_then(|x| x.as_u64())
-            .map(|x| x as usize);
+        let next_cursor = v.get("next_cursor").and_then(|x| x.as_u64()).map(|x| x as usize);
         Ok((
             DirectoryPage {
                 all_sessions_mode,
@@ -744,16 +675,12 @@ impl SyncClient {
     /// `session_heads`, `session_revoked_gens`, and chunked `kept_sessions` of `All -> Only` events.
     /// Restarts from page 0 if Home's `snapshot_policy_gen` advances mid-pagination.
     /// Returns `(directory, pages_fetched, max_page_bytes)`.
-    pub async fn authorized_session_directory_with_stats(
-        &self,
-    ) -> Result<(SessionDirectory, usize, usize)> {
+    pub async fn authorized_session_directory_with_stats(&self) -> Result<(SessionDirectory, usize, usize)> {
         if self.revoked_flag.load(Ordering::SeqCst) {
             return Err(NetError::DeviceRevoked("device has been revoked".into()));
         }
         if self.fail_initial_dir_once.swap(false, Ordering::SeqCst) {
-            return Err(NetError::Network(
-                "injected post-Welcome initial directory failure".into(),
-            ));
+            return Err(NetError::Network("injected post-Welcome initial directory failure".into()));
         }
         const MAX_SNAPSHOT_RESTARTS: usize = 8;
         const PAGE_LIMIT: usize = 1024;
@@ -779,9 +706,8 @@ impl SyncClient {
                     hook.entered.notify_waiters();
                     hook.release.notified().await;
                 }
-                let (page, body_len) = self
-                    .fetch_session_directory_page(since_gen, cursor, PAGE_LIMIT)
-                    .await?;
+                let (page, body_len) =
+                    self.fetch_session_directory_page(since_gen, cursor, PAGE_LIMIT).await?;
                 pages_fetched += 1;
                 max_page_bytes = max_page_bytes.max(body_len);
                 if let Some(expected_gen) = snapshot_gen {
@@ -797,16 +723,10 @@ impl SyncClient {
                 all_sessions.extend(page.sessions);
                 all_heads.extend(page.session_heads);
                 for (s, g) in page.session_revoked_gens {
-                    all_revoked_gens
-                        .entry(s)
-                        .and_modify(|cur| *cur = (*cur).max(g))
-                        .or_insert(g);
+                    all_revoked_gens.entry(s).and_modify(|cur| *cur = (*cur).max(g)).or_insert(g);
                 }
                 for ev in page.narrowed_from_all_events {
-                    narrow_by_gen
-                        .entry(ev.policy_gen)
-                        .or_default()
-                        .extend(ev.kept_sessions);
+                    narrow_by_gen.entry(ev.policy_gen).or_default().extend(ev.kept_sessions);
                 }
 
                 if !page.has_more {
@@ -818,9 +738,7 @@ impl SyncClient {
                     ));
                 };
                 if next <= cursor {
-                    return Err(NetError::Invalid(
-                        "/v1/sessions pagination cursor did not advance".into(),
-                    ));
+                    return Err(NetError::Invalid("/v1/sessions pagination cursor did not advance".into()));
                 }
                 cursor = next;
             }
@@ -835,21 +753,16 @@ impl SyncClient {
                 continue;
             }
 
-            let is_all = all_sessions_mode
-                .ok_or_else(|| NetError::Invalid("empty /v1/sessions response".into()))?;
+            let is_all =
+                all_sessions_mode.ok_or_else(|| NetError::Invalid("empty /v1/sessions response".into()))?;
             let access = if is_all {
                 SessionAccessSpec::All
             } else {
-                SessionAccessSpec::Only {
-                    sessions: all_sessions.clone(),
-                }
+                SessionAccessSpec::Only { sessions: all_sessions.clone() }
             };
             let narrowed_from_all_events = narrow_by_gen
                 .into_iter()
-                .map(|(policy_gen, kept_sessions)| NarrowedFromAllEvent {
-                    policy_gen,
-                    kept_sessions,
-                })
+                .map(|(policy_gen, kept_sessions)| NarrowedFromAllEvent { policy_gen, kept_sessions })
                 .collect();
             let dir = SessionDirectory {
                 access,
@@ -869,9 +782,7 @@ impl SyncClient {
     /// `policy_generation`, and complete paginated revocation history. Empty sets stay empty;
     /// errors are NEVER masked as a fallback.
     pub async fn authorized_session_directory(&self) -> Result<SessionDirectory> {
-        self.authorized_session_directory_with_stats()
-            .await
-            .map(|(dir, _, _)| dir)
+        self.authorized_session_directory_with_stats().await.map(|(dir, _, _)| dir)
     }
 
     /// Queries Home over mTLS HTTPS for the directory of sessions authorized for this device.
@@ -959,20 +870,12 @@ impl SyncClient {
 
         // Filter stale older SessionRevoked control events for sessions re-authorized at `dir_gen`.
         if !outcome.reauthorized_sessions.is_empty() {
-            let unlock_set: std::collections::BTreeSet<&str> = outcome
-                .reauthorized_sessions
-                .iter()
-                .map(String::as_str)
-                .collect();
+            let unlock_set: std::collections::BTreeSet<&str> =
+                outcome.reauthorized_sessions.iter().map(String::as_str).collect();
             if let Ok(mut g) = self.inner.lock() {
                 g.control_events.retain(|ev| match ev {
-                    SyncEvent::SessionRevoked {
-                        session,
-                        policy_generation,
-                        ..
-                    } => {
-                        !unlock_set.contains(session.as_str())
-                            || *policy_generation >= dir.policy_generation
+                    SyncEvent::SessionRevoked { session, policy_generation, .. } => {
+                        !unlock_set.contains(session.as_str()) || *policy_generation >= dir.policy_generation
                     }
                     _ => true,
                 });
@@ -1045,28 +948,16 @@ impl SyncClient {
         policy_generation: u64,
         reason: &str,
     ) -> Result<bool> {
-        match self.client.apply_session_policy_tx(
-            session,
-            policy_generation,
-            SessionPolicyAction::Revoke,
-        ) {
+        match self.client.apply_session_policy_tx(session, policy_generation, SessionPolicyAction::Revoke) {
             Ok(SessionPolicyOutcome::StaleIgnored) => Ok(false),
             Ok(SessionPolicyOutcome::Revoked) => {
-                self.notify_and_clean_staging_for_revoked_session(
-                    session,
-                    policy_generation,
-                    reason,
-                );
+                self.notify_and_clean_staging_for_revoked_session(session, policy_generation, reason);
                 Ok(true)
             }
             Ok(SessionPolicyOutcome::Authorized { .. }) => Ok(false),
             Err(e) => {
                 if !matches!(e, ClientError::DeviceRevoked(_)) {
-                    self.notify_and_clean_staging_for_revoked_session(
-                        session,
-                        policy_generation,
-                        reason,
-                    );
+                    self.notify_and_clean_staging_for_revoked_session(session, policy_generation, reason);
                 }
                 Err(NetError::Client(e))
             }
@@ -1108,11 +999,7 @@ impl SyncClient {
         if self.revoked_flag.load(Ordering::SeqCst) {
             return Err(NetError::DeviceRevoked("device has been revoked".into()));
         }
-        let need_connect = self
-            .inner
-            .lock()
-            .map(|g| !g.status.connected || g.link.is_none())
-            .unwrap_or(true);
+        let need_connect = self.inner.lock().map(|g| !g.status.connected || g.link.is_none()).unwrap_or(true);
         if need_connect {
             self.establish_link().await?;
         }
@@ -1130,26 +1017,19 @@ impl SyncClient {
             &self.identity.client_key_pem,
         )?;
         let sni = server_name_for_addr(&self.identity.sync_addr)?;
-        let tcp = tokio::time::timeout(
-            Duration::from_secs(10),
-            TcpStream::connect(&self.identity.sync_addr),
-        )
-        .await
-        .map_err(|_| NetError::Network("sync TCP connect timed out".into()))?
-        .map_err(|e| NetError::Network(format!("sync TCP connect failed: {e}")))?;
+        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&self.identity.sync_addr))
+            .await
+            .map_err(|_| NetError::Network("sync TCP connect timed out".into()))?
+            .map_err(|e| NetError::Network(format!("sync TCP connect failed: {e}")))?;
 
-        let tls = tokio::time::timeout(
-            Duration::from_secs(10),
-            TlsConnector::from(tls_cfg).connect(sni, tcp),
-        )
-        .await
-        .map_err(|_| NetError::Network("sync mTLS handshake timed out".into()))?
-        .map_err(|e| classify_tls_handshake_error(&e))?;
+        let tls =
+            tokio::time::timeout(Duration::from_secs(10), TlsConnector::from(tls_cfg).connect(sni, tcp))
+                .await
+                .map_err(|_| NetError::Network("sync mTLS handshake timed out".into()))?
+                .map_err(|e| classify_tls_handshake_error(&e))?;
 
         let uri = format!("wss://{}/v1/sync", self.identity.sync_addr);
-        let ws_req = uri
-            .into_client_request()
-            .map_err(|e| NetError::Invalid(format!("ws request: {e}")))?;
+        let ws_req = uri.into_client_request().map_err(|e| NetError::Invalid(format!("ws request: {e}")))?;
         let (mut ws, _) = tokio_tungstenite::client_async(ws_req, tls)
             .await
             .map_err(|e| NetError::Network(format!("WebSocket handshake failed: {e}")))?;
@@ -1190,11 +1070,9 @@ impl SyncClient {
             return Err(NetError::Network(format!("Home refused Hello: {}", e.message)));
         }
         let (home_id, home_epoch) = match &env.body {
-            Some(Body::Welcome(w)) => w
-                .home
-                .as_ref()
-                .map(|h| (h.home_id.clone(), h.epoch))
-                .unwrap_or_default(),
+            Some(Body::Welcome(w)) => {
+                w.home.as_ref().map(|h| (h.home_id.clone(), h.epoch)).unwrap_or_default()
+            }
             _ => return Err(NetError::Invalid("expected Welcome after Hello".into())),
         };
         let _ = self.client.receive(&welcome_bytes)?;
@@ -1317,11 +1195,7 @@ impl SyncClient {
                                     //   emit SessionRevoked + run SQLite wipe (no duplicate receive!).
                                     let incoming_gen = e.current_rev;
                                     skip_client_receive = true;
-                                    match me.handle_session_revoked_arbitrated(
-                                        &s,
-                                        incoming_gen,
-                                        &e.message,
-                                    ) {
+                                    match me.handle_session_revoked_arbitrated(&s, incoming_gen, &e.message) {
                                         Ok(true) => {
                                             me.in_flight_rx.fetch_add(1, Ordering::SeqCst);
                                             me.rx_notify.notify_waiters();
@@ -1376,12 +1250,7 @@ impl SyncClient {
                         me.in_flight_rx.fetch_add(1, Ordering::SeqCst);
                         let lat = recv_t0.elapsed().as_millis() as u64;
                         let ev_to_push = match next {
-                            ClientNext::Changed {
-                                feed,
-                                session,
-                                changes,
-                                ..
-                            } => {
+                            ClientNext::Changed { feed, session, changes, .. } => {
                                 if feed == "approvals" {
                                     Some(SyncEvent::ApprovalsUpdated)
                                 } else {
@@ -1401,16 +1270,15 @@ impl SyncClient {
                                     })
                                 }
                             }
-                            ClientNext::Intent { .. } => Some(SyncEvent::OutboxUpdated {
-                                session: me.current_active_session(),
-                            }),
+                            ClientNext::Intent { .. } => {
+                                Some(SyncEvent::OutboxUpdated { session: me.current_active_session() })
+                            }
                             _ => None,
                         };
                         if let Ok(mut g) = me.inner.lock() {
                             g.metrics.bytes_rx += len;
                             g.metrics.last_event_latency_ms = lat;
-                            g.status.pending_outbox_count =
-                                me.client.pending_outbox_count().unwrap_or(0);
+                            g.status.pending_outbox_count = me.client.pending_outbox_count().unwrap_or(0);
                             if let Some(ev) = ev_to_push {
                                 g.push_data_event(ev);
                             }
@@ -1447,9 +1315,7 @@ impl SyncClient {
                     let auto = !g.disconnected_manually && !me.revoked_flag.load(Ordering::SeqCst);
                     if auto {
                         g.status.last_error = Some(disconnect_reason.clone());
-                        g.push_control_event(SyncEvent::Disconnected {
-                            reason: disconnect_reason,
-                        });
+                        g.push_control_event(SyncEvent::Disconnected { reason: disconnect_reason });
                     }
                     auto
                 } else {
@@ -1493,10 +1359,7 @@ impl SyncClient {
         if let Ok(mut g) = self.inner.lock() {
             g.global_download_epoch = g.global_download_epoch.saturating_add(1);
         }
-        let identity_stage = self
-            .options
-            .staging_dir
-            .join(identity_staging_key(&self.identity));
+        let identity_stage = self.options.staging_dir.join(identity_staging_key(&self.identity));
         remove_staging_path_or_record(&self.client, &identity_stage);
         let _ = self.client.apply_revocation_wipe(None);
         if let Ok(mut g) = self.inner.lock() {
@@ -1505,9 +1368,7 @@ impl SyncClient {
             g.status.outcome = SyncOutcome::Failed;
             g.status.last_error = Some(reason.to_owned());
             if !was_revoked {
-                g.push_control_event(SyncEvent::DeviceRevoked {
-                    reason: reason.to_owned(),
-                });
+                g.push_control_event(SyncEvent::DeviceRevoked { reason: reason.to_owned() });
             }
             if let Some(mut link) = g.link.take()
                 && let Some(stop) = link.stop.take()
@@ -1546,11 +1407,7 @@ impl SyncClient {
         if self.revoked_flag.load(Ordering::SeqCst) {
             return Err(NetError::DeviceRevoked("device has been revoked".into()));
         }
-        let need_connect = self
-            .inner
-            .lock()
-            .map(|g| !g.status.connected || g.link.is_none())
-            .unwrap_or(true);
+        let need_connect = self.inner.lock().map(|g| !g.status.connected || g.link.is_none()).unwrap_or(true);
         if need_connect && let Err(e) = self.connect_with_backoff().await {
             if let Ok(mut g) = self.inner.lock() {
                 g.status.outcome = SyncOutcome::Failed;
@@ -1627,14 +1484,9 @@ impl SyncClient {
             }
 
             let (out_tx, pending_pongs) = {
-                let g = self
-                    .inner
-                    .lock()
-                    .map_err(|_| NetError::Storage("sync inner poisoned".into()))?;
-                let link = g
-                    .link
-                    .as_ref()
-                    .ok_or_else(|| NetError::Network("sync link disconnected".into()))?;
+                let g = self.inner.lock().map_err(|_| NetError::Storage("sync inner poisoned".into()))?;
+                let link =
+                    g.link.as_ref().ok_or_else(|| NetError::Network("sync link disconnected".into()))?;
                 (link.out_tx.clone(), Arc::clone(&link.pending_pongs))
             };
 
@@ -1652,9 +1504,8 @@ impl SyncClient {
             let nonce = format!("b-{}", self.ping_seq.fetch_add(1, Ordering::Relaxed)).into_bytes();
             let (pong_tx, pong_rx) = oneshot::channel();
             {
-                let mut map = pending_pongs
-                    .lock()
-                    .map_err(|_| NetError::Storage("pending pongs poisoned".into()))?;
+                let mut map =
+                    pending_pongs.lock().map_err(|_| NetError::Storage("pending pongs poisoned".into()))?;
                 map.insert(nonce.clone(), pong_tx);
             }
             if out_tx.send(ClientWsOut::Ping(nonce.clone())).await.is_err() {
@@ -1665,9 +1516,7 @@ impl SyncClient {
                     g.status.outcome = SyncOutcome::Failed;
                     g.status.last_error = Some("sync link closed while sending barrier".into());
                 }
-                return Err(NetError::Network(
-                    "sync link closed while sending barrier".into(),
-                ));
+                return Err(NetError::Network("sync link closed while sending barrier".into()));
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1693,9 +1542,8 @@ impl SyncClient {
                     if self.revoked_flag.load(Ordering::SeqCst) {
                         return Err(NetError::DeviceRevoked("device revoked during sync".into()));
                     }
-                    incomplete_reason = Some(
-                        "timed out waiting for Home WSS subscribe/watermark confirmation".into(),
-                    );
+                    incomplete_reason =
+                        Some("timed out waiting for Home WSS subscribe/watermark confirmation".into());
                     break;
                 }
             }
@@ -1717,10 +1565,7 @@ impl SyncClient {
         // Refresh approvals projection + policy_generation over HTTPS mTLS using true sessions.
         match self.fetch_approvals_http().await {
             Ok((approvals, policy_gen)) => {
-                if let Err(e) = self
-                    .client
-                    .replace_approvals(&active_session, policy_gen, &approvals)
-                {
+                if let Err(e) = self.client.replace_approvals(&active_session, policy_gen, &approvals) {
                     incomplete_reason = Some(format!("failed to persist approvals: {e}"));
                 }
                 if let Ok(mut g) = self.inner.lock() {
@@ -1754,17 +1599,13 @@ impl SyncClient {
             && !reverify_required;
         if !is_complete && incomplete_reason.is_none() {
             if reverify_required {
-                incomplete_reason =
-                    Some("local revocation state requires online re-verification".into());
+                incomplete_reason = Some("local revocation state requires online re-verification".into());
             } else if pending_wipes {
-                incomplete_reason =
-                    Some("revoked session cleanup has not yet committed to disk".into());
+                incomplete_reason = Some("revoked session cleanup has not yet committed to disk".into());
             } else if recv_err {
-                incomplete_reason =
-                    Some("local persistence error while applying incoming frames".into());
+                incomplete_reason = Some("local persistence error while applying incoming frames".into());
             } else if !barrier_confirmed {
-                incomplete_reason =
-                    Some("Home did not confirm WSS subscribe/sync barrier".into());
+                incomplete_reason = Some("Home did not confirm WSS subscribe/sync barrier".into());
             } else if pending_outbox > 0 {
                 incomplete_reason = Some(format!("{pending_outbox} outbox command(s) still pending"));
             } else if !watermark_ok {
@@ -1776,24 +1617,15 @@ impl SyncClient {
         // P1-2: Unify offline grant persistence STRICTLY to `SyncOutcome::Complete` (and only
         // after all revoked-session wipes have committed, P0-1)! Never renew early on Incomplete/Failed!
         if is_complete && !self.options.local_operator {
-            let new_expires = self
-                .client
-                .current_wall_ms()
-                .saturating_add(self.options.offline_grant_ttl_ms);
-            if let Err(e) = self
-                .client
-                .save_offline_grant(new_expires, dir.policy_generation)
-            {
+            let new_expires = self.client.current_wall_ms().saturating_add(self.options.offline_grant_ttl_ms);
+            if let Err(e) = self.client.save_offline_grant(new_expires, dir.policy_generation) {
                 is_complete = false;
                 incomplete_reason = Some(format!("failed to commit renewed offline grant: {e}"));
             }
         }
 
         let status = {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| NetError::Storage("sync inner poisoned".into()))?;
+            let mut g = self.inner.lock().map_err(|_| NetError::Storage("sync inner poisoned".into()))?;
             g.metrics.catchup_ms = catchup_ms;
             g.status.pending_outbox_count = pending_outbox;
             if is_complete {
@@ -1812,31 +1644,24 @@ impl SyncClient {
 
     pub fn status(&self) -> SyncStatus {
         let pending = self.client.pending_outbox_count().unwrap_or(0);
-        let mut s = self
-            .inner
-            .lock()
-            .map(|g| g.status.clone())
-            .unwrap_or(SyncStatus {
-                connected: false,
-                revoked: self.revoked_flag.load(Ordering::SeqCst),
-                outcome: SyncOutcome::Failed,
-                last_sync_ms: 0,
-                home_id: String::new(),
-                home_epoch: 0,
-                policy_generation: 0,
-                pending_outbox_count: pending,
-                last_error: None,
-                session_directory: None,
-            });
+        let mut s = self.inner.lock().map(|g| g.status.clone()).unwrap_or(SyncStatus {
+            connected: false,
+            revoked: self.revoked_flag.load(Ordering::SeqCst),
+            outcome: SyncOutcome::Failed,
+            last_sync_ms: 0,
+            home_id: String::new(),
+            home_epoch: 0,
+            policy_generation: 0,
+            pending_outbox_count: pending,
+            last_error: None,
+            session_directory: None,
+        });
         s.pending_outbox_count = pending;
         s
     }
 
     pub fn metrics(&self) -> SyncMetrics {
-        self.inner
-            .lock()
-            .map(|g| g.metrics.clone())
-            .unwrap_or_default()
+        self.inner.lock().map(|g| g.metrics.clone()).unwrap_or_default()
     }
 
     /// Lists approvals: queries Home over mTLS HTTPS when connected (and replaces local cache
@@ -1878,14 +1703,9 @@ impl SyncClient {
             return Err(NetError::DeviceRevoked("device has been revoked".into()));
         }
         let (out_tx, pending_cmds) = {
-            let g = self
-                .inner
-                .lock()
-                .map_err(|_| NetError::Storage("sync inner poisoned".into()))?;
+            let g = self.inner.lock().map_err(|_| NetError::Storage("sync inner poisoned".into()))?;
             if !g.status.connected {
-                return Err(NetError::OnlineOnly(
-                    "approvals require an active online connection".into(),
-                ));
+                return Err(NetError::OnlineOnly("approvals require an active online connection".into()));
             }
             let link = g.link.as_ref().ok_or_else(|| {
                 NetError::OnlineOnly("approvals require an active online connection".into())
@@ -1902,20 +1722,15 @@ impl SyncClient {
                 action_id: action_id.to_owned(),
                 params_digest: digest_bytes.to_vec(),
                 policy_generation,
-                verdict: if approve {
-                    Verdict::Approve as i32
-                } else {
-                    Verdict::Deny as i32
-                },
+                verdict: if approve { Verdict::Approve as i32 } else { Verdict::Deny as i32 },
             }),
         )
         .map_err(|e| NetError::Invalid(e.to_string()))?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         {
-            let mut map = pending_cmds
-                .lock()
-                .map_err(|_| NetError::Storage("pending cmds poisoned".into()))?;
+            let mut map =
+                pending_cmds.lock().map_err(|_| NetError::Storage("pending cmds poisoned".into()))?;
             map.insert(cmd_id.clone(), reply_tx);
         }
 
@@ -1929,9 +1744,7 @@ impl SyncClient {
             if let Ok(mut map) = pending_cmds.lock() {
                 map.remove(&cmd_id);
             }
-            return Err(NetError::OnlineOnly(
-                "sync link closed while sending approval".into(),
-            ));
+            return Err(NetError::OnlineOnly("sync link closed while sending approval".into()));
         }
 
         let reply = tokio::time::timeout(Duration::from_secs(10), reply_rx)
@@ -1966,32 +1779,26 @@ impl SyncClient {
                     decided_by: Some(self.identity.device_id.clone()),
                 })
             }
-            CommandReply::Error(e) => {
-                match ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified) {
-                    ErrorCode::VersionConflict => Err(NetError::VersionConflict {
-                        current_rev: e.current_rev,
-                        message: e.message,
-                    }),
-                    ErrorCode::Revoked => {
-                        if let Ok(Feed::Session(s)) = e.ref_id.parse::<Feed>() {
-                            let pg = e.current_rev;
-                            let _ = self.handle_session_revoked_arbitrated(&s, pg, &e.message);
-                            Err(NetError::SessionLocked {
-                                session: s,
-                                message: e.message,
-                            })
-                        } else if e.ref_id.is_empty() {
-                            self.mark_revoked(&e.message);
-                            Err(NetError::DeviceRevoked(e.message))
-                        } else {
-                            Err(NetError::PermissionDenied(e.message))
-                        }
-                    }
-                    ErrorCode::PermissionDenied => Err(NetError::PermissionDenied(e.message)),
-                    ErrorCode::NotFound => Err(NetError::NotFound(e.message)),
-                    _ => Err(NetError::Invalid(e.message)),
+            CommandReply::Error(e) => match ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified) {
+                ErrorCode::VersionConflict => {
+                    Err(NetError::VersionConflict { current_rev: e.current_rev, message: e.message })
                 }
-            }
+                ErrorCode::Revoked => {
+                    if let Ok(Feed::Session(s)) = e.ref_id.parse::<Feed>() {
+                        let pg = e.current_rev;
+                        let _ = self.handle_session_revoked_arbitrated(&s, pg, &e.message);
+                        Err(NetError::SessionLocked { session: s, message: e.message })
+                    } else if e.ref_id.is_empty() {
+                        self.mark_revoked(&e.message);
+                        Err(NetError::DeviceRevoked(e.message))
+                    } else {
+                        Err(NetError::PermissionDenied(e.message))
+                    }
+                }
+                ErrorCode::PermissionDenied => Err(NetError::PermissionDenied(e.message)),
+                ErrorCode::NotFound => Err(NetError::NotFound(e.message)),
+                _ => Err(NetError::Invalid(e.message)),
+            },
         }
     }
 
@@ -2008,10 +1815,7 @@ impl SyncClient {
             Ok(text) => return Ok(text),
             Err(ClientError::NotCachedOffline) => {}
             Err(ClientError::SessionLocked(s)) => {
-                return Err(NetError::SessionLocked {
-                    session: s,
-                    message: "session is locked".into(),
-                });
+                return Err(NetError::SessionLocked { session: s, message: "session is locked".into() });
             }
             Err(ClientError::DeviceRevoked(m)) => return Err(NetError::DeviceRevoked(m)),
             Err(e) => return Err(NetError::Client(e)),
@@ -2034,20 +1838,12 @@ impl SyncClient {
         .await?;
 
         // Cancel & discard if the session or device was revoked while this download was in flight!
-        let cur_tokens = self
-            .inner
-            .lock()
-            .map(|g| g.download_tokens(session))
-            .unwrap_or((u64::MAX, u64::MAX));
+        let cur_tokens =
+            self.inner.lock().map(|g| g.download_tokens(session)).unwrap_or((u64::MAX, u64::MAX));
         if self.revoked_flag.load(Ordering::SeqCst) || cur_tokens.0 != start_tokens.0 {
-            let identity_stage = self
-                .options
-                .staging_dir
-                .join(identity_staging_key(&self.identity));
+            let identity_stage = self.options.staging_dir.join(identity_staging_key(&self.identity));
             remove_staging_path_or_record(&self.client, &identity_stage);
-            return Err(NetError::DeviceRevoked(
-                "device revoked during object download".into(),
-            ));
+            return Err(NetError::DeviceRevoked("device revoked during object download".into()));
         }
         if cur_tokens.1 != start_tokens.1 {
             let session_stage = self
@@ -2096,17 +1892,13 @@ impl SyncClient {
             }
             drop(link.out_tx);
             if let Some(mut w) = link.writer_task.take()
-                && tokio::time::timeout(self.options.shutdown_timeout, &mut w)
-                    .await
-                    .is_err()
+                && tokio::time::timeout(self.options.shutdown_timeout, &mut w).await.is_err()
             {
                 w.abort();
                 let _ = w.await;
             }
             if let Some(mut r) = link.reader_task.take()
-                && tokio::time::timeout(self.options.shutdown_timeout, &mut r)
-                    .await
-                    .is_err()
+                && tokio::time::timeout(self.options.shutdown_timeout, &mut r).await.is_err()
             {
                 r.abort();
                 let _ = r.await;
@@ -2153,18 +1945,12 @@ impl SyncClient {
             )));
         }
         if resp.status != 200 {
-            return Err(NetError::Network(format!(
-                "GET /v1/approvals failed (HTTP {})",
-                resp.status
-            )));
+            return Err(NetError::Network(format!("GET /v1/approvals failed (HTTP {})", resp.status)));
         }
         let v: serde_json::Value = serde_json::from_slice(&resp.body)?;
         let approvals: Vec<ApprovalView> =
             serde_json::from_value(v.get("approvals").cloned().unwrap_or(serde_json::json!([])))?;
-        let pg = v
-            .get("policy_generation")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
+        let pg = v.get("policy_generation").and_then(|x| x.as_u64()).unwrap_or(0);
         Ok((approvals, pg))
     }
 }
@@ -2179,11 +1965,7 @@ fn remove_staging_path_or_record(client: &WovraClient, path: &Path) {
     if !path.exists() {
         return;
     }
-    let res = if path.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    };
+    let res = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
     if res.is_err() && path.exists() {
         let _ = client.record_pending_staging_cleanup(path);
     }
@@ -2209,8 +1991,7 @@ pub async fn upload_object_chunked_from(
 ) -> Result<String> {
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let (_dl_tx, dl_rx) = tokio::sync::watch::channel(None);
-    upload_object_chunked_from_cancellable(identity, bytes, session, start_offset, &cancel_rx, &dl_rx)
-        .await
+    upload_object_chunked_from_cancellable(identity, bytes, session, start_offset, &cancel_rx, &dl_rx).await
 }
 
 async fn run_with_cancel_and_deadline<T, Fut>(
@@ -2297,16 +2078,8 @@ pub async fn upload_object_chunked_from_cancellable(
                     ("X-Wovra-Session", sess),
                     ("X-Wovra-Chunk-Sha256", chunk_sha.as_str()),
                 ];
-                send_http_request(
-                    &mut tls,
-                    "PUT",
-                    &path,
-                    &identity.sync_addr,
-                    &headers,
-                    bytes,
-                    64 * 1024,
-                )
-                .await
+                send_http_request(&mut tls, "PUT", &path, &identity.sync_addr, &headers, bytes, 64 * 1024)
+                    .await
             },
             cancel_rx,
             stop_deadline_rx,
@@ -2330,16 +2103,8 @@ pub async fn upload_object_chunked_from_cancellable(
                     ("Content-Range", content_range.as_str()),
                     ("X-Wovra-Chunk-Sha256", chunk_sha.as_str()),
                 ];
-                send_http_request(
-                    &mut tls,
-                    "PUT",
-                    &path,
-                    &identity.sync_addr,
-                    &headers,
-                    chunk,
-                    64 * 1024,
-                )
-                .await
+                send_http_request(&mut tls, "PUT", &path, &identity.sync_addr, &headers, chunk, 64 * 1024)
+                    .await
             },
             cancel_rx,
             stop_deadline_rx,
@@ -2402,16 +2167,7 @@ pub async fn head_object_mtls(
     if let Some(s) = session.filter(|s| !s.is_empty()) {
         headers.push(("X-Wovra-Session", s));
     }
-    let resp = send_http_request(
-        &mut tls,
-        "HEAD",
-        &path,
-        &identity.sync_addr,
-        &headers,
-        &[],
-        4096,
-    )
-    .await?;
+    let resp = send_http_request(&mut tls, "HEAD", &path, &identity.sync_addr, &headers, &[], 4096).await?;
     match resp.status {
         200 => {
             let total = resp
@@ -2422,9 +2178,7 @@ pub async fn head_object_mtls(
                 .header("x-wovra-session-generation")
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|&g| g > 0)
-                .ok_or_else(|| {
-                    NetError::Integrity("HEAD missing valid X-Wovra-Session-Generation".into())
-                })?;
+                .ok_or_else(|| NetError::Integrity("HEAD missing valid X-Wovra-Session-Generation".into()))?;
             Ok((total, gen_val))
         }
         401 => {
@@ -2436,9 +2190,7 @@ pub async fn head_object_mtls(
         }
         403 => Err(NetError::PermissionDenied("unauthorized for object".into())),
         404 => Err(NetError::NotFound("object not found".into())),
-        other => Err(NetError::Network(format!(
-            "unexpected HTTP {other} on HEAD /v1/objects"
-        ))),
+        other => Err(NetError::Network(format!("unexpected HTTP {other} on HEAD /v1/objects"))),
     }
 }
 
@@ -2452,9 +2204,7 @@ pub async fn fetch_object_chunked(
     session: Option<&str>,
     resume_dir: Option<&Path>,
 ) -> Result<Vec<u8>> {
-    fetch_object_chunked_with_meta(identity, object_sha256, session, resume_dir)
-        .await
-        .map(|f| f.bytes)
+    fetch_object_chunked_with_meta(identity, object_sha256, session, resume_dir).await.map(|f| f.bytes)
 }
 
 /// Same as [`fetch_object_chunked`], also returning the authoritative `session_generation > 0`.
@@ -2464,17 +2214,12 @@ pub async fn fetch_object_chunked_with_meta(
     session: Option<&str>,
     resume_dir: Option<&Path>,
 ) -> Result<FetchedObject> {
-    if object_sha256.len() != 64
-        || !object_sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if object_sha256.len() != 64 || !object_sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(NetError::Invalid("invalid object sha256".into()));
     }
 
     // P1-6 & P0-4: Probe HEAD FIRST to verify auth, exact remote_total, and session_generation > 0!
-    let (remote_total, mut session_generation) =
-        head_object_mtls(identity, object_sha256, session).await?;
+    let (remote_total, mut session_generation) = head_object_mtls(identity, object_sha256, session).await?;
 
     let sess_name = session.filter(|s| !s.is_empty()).unwrap_or("default");
     let mut offset: usize = 0;
@@ -2488,10 +2233,7 @@ pub async fn fetch_object_chunked_with_meta(
             if existing.len() == remote_total
                 && constant_time_eq(hex(&sha256(&existing)).as_bytes(), object_sha256.as_bytes())
             {
-                return Ok(FetchedObject {
-                    bytes: existing,
-                    session_generation,
-                });
+                return Ok(FetchedObject { bytes: existing, session_generation });
             }
             let _ = fs::remove_file(&final_path);
         }
@@ -2508,10 +2250,7 @@ pub async fn fetch_object_chunked_with_meta(
                         let _ = f.sync_all();
                     }
                     fs::rename(&part_path, &final_path)?;
-                    return Ok(FetchedObject {
-                        bytes: all,
-                        session_generation,
-                    });
+                    return Ok(FetchedObject { bytes: all, session_generation });
                 }
                 // Digest mismatch -> discard corrupt `.part` and re-download cleanly from 0.
                 let _ = fs::remove_file(&part_path);
@@ -2521,12 +2260,8 @@ pub async fn fetch_object_chunked_with_meta(
             }
         }
 
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&part_path)?;
+        let mut f =
+            OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&part_path)?;
         offset = f.metadata()?.len() as usize;
         f.seek(SeekFrom::End(0))?;
         Some((part_path, final_path, f))
@@ -2587,9 +2322,7 @@ pub async fn fetch_object_chunked_with_meta(
                         drop(f);
                         let _ = fs::remove_file(part_path);
                     }
-                    return Err(NetError::Integrity(
-                        "chunk sha256 verification failed".into(),
-                    ));
+                    return Err(NetError::Integrity("chunk sha256 verification failed".into()));
                 }
                 if let Some(gen_hdr) = resp.header("x-wovra-session-generation")
                     && let Ok(g) = gen_hdr.trim().parse::<u64>()
@@ -2599,13 +2332,11 @@ pub async fn fetch_object_chunked_with_meta(
                 }
 
                 if resp.status == 206 {
-                    let cr = resp.header("content-range").ok_or_else(|| {
-                        NetError::Integrity("206 response missing Content-Range".into())
-                    })?;
-                    let (cr_start, cr_end, parsed_total) =
-                        parse_content_range_span(cr).ok_or_else(|| {
-                            NetError::Integrity(format!("malformed Content-Range: {cr}"))
-                        })?;
+                    let cr = resp
+                        .header("content-range")
+                        .ok_or_else(|| NetError::Integrity("206 response missing Content-Range".into()))?;
+                    let (cr_start, cr_end, parsed_total) = parse_content_range_span(cr)
+                        .ok_or_else(|| NetError::Integrity(format!("malformed Content-Range: {cr}")))?;
                     let span_len = cr_end - cr_start + 1;
                     if cr_start != offset || span_len != resp.body.len() {
                         return Err(NetError::Integrity(format!(
@@ -2644,9 +2375,7 @@ pub async fn fetch_object_chunked_with_meta(
                 }
             }
             other => {
-                return Err(NetError::Network(format!(
-                    "unexpected HTTP {other} fetching object"
-                )));
+                return Err(NetError::Network(format!("unexpected HTTP {other} fetching object")));
             }
         }
     }
@@ -2660,9 +2389,7 @@ pub async fn fetch_object_chunked_with_meta(
         if !constant_time_eq(actual.as_bytes(), object_sha256.as_bytes()) {
             drop(f);
             let _ = fs::remove_file(&part_path);
-            return Err(NetError::Integrity(
-                "assembled object sha256 mismatch".into(),
-            ));
+            return Err(NetError::Integrity("assembled object sha256 mismatch".into()));
         }
         drop(f);
         fs::rename(&part_path, &final_path)?;
@@ -2675,35 +2402,21 @@ pub async fn fetch_object_chunked_with_meta(
         mem_buf
     };
 
-    Ok(FetchedObject {
-        bytes: full,
-        session_generation,
-    })
+    Ok(FetchedObject { bytes: full, session_generation })
 }
 
-async fn connect_mtls_http(
-    identity: &PairedIdentity,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tls_cfg = mtls_client_config(
-        &identity.home_cert_fp,
-        &identity.client_cert_pem,
-        &identity.client_key_pem,
-    )?;
+async fn connect_mtls_http(identity: &PairedIdentity) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tls_cfg =
+        mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
     let sni = server_name_for_addr(&identity.sync_addr)?;
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect(&identity.sync_addr),
-    )
-    .await
-    .map_err(|_| NetError::Network("mTLS HTTPS connect timed out".into()))?
-    .map_err(|e| NetError::Network(format!("mTLS HTTPS TCP connect failed: {e}")))?;
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        TlsConnector::from(tls_cfg).connect(sni, tcp),
-    )
-    .await
-    .map_err(|_| NetError::Network("mTLS HTTPS handshake timed out".into()))?
-    .map_err(|e| classify_tls_handshake_error(&e))
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))
+        .await
+        .map_err(|_| NetError::Network("mTLS HTTPS connect timed out".into()))?
+        .map_err(|e| NetError::Network(format!("mTLS HTTPS TCP connect failed: {e}")))?;
+    tokio::time::timeout(Duration::from_secs(10), TlsConnector::from(tls_cfg).connect(sni, tcp))
+        .await
+        .map_err(|_| NetError::Network("mTLS HTTPS handshake timed out".into()))?
+        .map_err(|e| classify_tls_handshake_error(&e))
 }
 
 fn classify_tls_handshake_error(e: &std::io::Error) -> NetError {
@@ -2724,10 +2437,7 @@ fn classify_tls_handshake_error(e: &std::io::Error) -> NetError {
 }
 
 fn is_confirmed_device_revoked_http(resp: &crate::http1::HttpResponse) -> bool {
-    if resp
-        .header("x-wovra-error-code")
-        .is_some_and(|v| v.eq_ignore_ascii_case("REVOKED"))
-    {
+    if resp.header("x-wovra-error-code").is_some_and(|v| v.eq_ignore_ascii_case("REVOKED")) {
         return true;
     }
     serde_json::from_slice::<serde_json::Value>(&resp.body)
@@ -2783,12 +2493,8 @@ mod tests {
             reason: "narrowed".into(),
             policy_generation: 2,
         });
-        inner.push_control_event(SyncEvent::Disconnected {
-            reason: "drop".into(),
-        });
-        inner.push_control_event(SyncEvent::DeviceRevoked {
-            reason: "revoked".into(),
-        });
+        inner.push_control_event(SyncEvent::Disconnected { reason: "drop".into() });
+        inner.push_control_event(SyncEvent::DeviceRevoked { reason: "revoked".into() });
 
         // Flood 600 data events (> MAX_DATA_EVENT_QUEUE = 512).
         for ord in 1..=600u64 {

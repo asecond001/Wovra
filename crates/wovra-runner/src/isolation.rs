@@ -23,8 +23,7 @@ use tokio::sync::watch;
 use wovra_net::IsolationLevel;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const SANDBOX_PATH_ALLOWLIST: &str =
-    "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
+const SANDBOX_PATH_ALLOWLIST: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformIsolation {
@@ -83,19 +82,13 @@ impl SandboxScratch {
         fs::create_dir_all(&tmp_dir)?;
         let home_dir = fs::canonicalize(&home_dir)?;
         let tmp_dir = fs::canonicalize(&tmp_dir)?;
-        Ok(Self {
-            _root: root,
-            home_dir,
-            tmp_dir,
-        })
+        Ok(Self { _root: root, home_dir, tmp_dir })
     }
 }
 
 #[cfg(target_os = "macos")]
 fn escape_sbpl(p: &Path) -> String {
-    p.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(target_os = "macos")]
@@ -262,20 +255,13 @@ fn self_test_production_sandbox() -> bool {
     let Ok(scratch) = SandboxScratch::create() else {
         return false;
     };
-    let Ok(mut cmd) = build_sandbox_std_command(
-        &canon_work,
-        &scratch,
-        "/bin/echo",
-        &["wovra-sandbox-probe"],
-    ) else {
+    let Ok(mut cmd) = build_sandbox_std_command(&canon_work, &scratch, "/bin/echo", &["wovra-sandbox-probe"])
+    else {
         return false;
     };
-    cmd.stdin(Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout).contains("wovra-sandbox-probe")
-        })
+    cmd.stdin(Stdio::null()).output().is_ok_and(|o| {
+        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("wovra-sandbox-probe")
+    })
 }
 
 /// Honestly probes actual host isolation capabilities by executing the exact production sandbox
@@ -291,46 +277,27 @@ pub fn probe_platform_isolation(
     let arch = std::env::consts::ARCH.to_owned();
     let mut notes = Vec::new();
 
-    let git_ok = Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let git_ok = Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
     notes.push(format!("git_available={git_ok}"));
 
     let max_verified_level = match os.as_str() {
         "macos" => {
-            let sandbox_ok = Path::new("/usr/bin/sandbox-exec").is_file()
-                && self_test_production_sandbox();
+            let sandbox_ok = Path::new("/usr/bin/sandbox-exec").is_file() && self_test_production_sandbox();
             notes.push(format!("macos_sandbox_exec_selftest={sandbox_ok}"));
-            if git_ok && sandbox_ok {
-                IsolationLevel::WorkspaceSandbox
-            } else {
-                IsolationLevel::None
-            }
+            if git_ok && sandbox_ok { IsolationLevel::WorkspaceSandbox } else { IsolationLevel::None }
         }
         "linux" => {
             // P0-3: Only real `bwrap` self-test qualifies for WorkspaceSandbox (NEVER `unshare` alone!).
-            let bwrap_ok = Command::new("bwrap")
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
+            let bwrap_ok = Command::new("bwrap").arg("--version").output().is_ok_and(|o| o.status.success())
                 && self_test_production_sandbox();
             notes.push(format!("linux_bwrap_selftest={bwrap_ok}"));
-            if git_ok && bwrap_ok {
-                IsolationLevel::WorkspaceSandbox
-            } else {
-                IsolationLevel::None
-            }
+            if git_ok && bwrap_ok { IsolationLevel::WorkspaceSandbox } else { IsolationLevel::None }
         }
         "windows" => {
             // ADR §2 & §7 M3: Windows has no hardware-verified OS sandbox yet; honestly report
             // at most `Worktree` when Git is present and keep arbitrary shell execution fail-closed!
             notes.push("windows_os_sandbox_unverified=true".into());
-            if git_ok {
-                IsolationLevel::Worktree
-            } else {
-                IsolationLevel::None
-            }
+            if git_ok { IsolationLevel::Worktree } else { IsolationLevel::None }
         }
         _ => {
             notes.push("unsupported_or_unverified_os".into());
@@ -346,16 +313,15 @@ pub fn probe_platform_isolation(
         Some(true) => {
             // Even when tests force `verified=true`, NEVER inflate beyond actual probed max!
             let eff = requested_level.min(max_verified_level);
-            notes.push(format!(
-                "verified_override=true;capped_level={}",
-                eff.as_str()
-            ));
+            notes.push(format!("verified_override=true;capped_level={}", eff.as_str()));
             (eff >= IsolationLevel::Worktree, eff)
         }
         None => {
             let eff = requested_level.min(max_verified_level);
             let verified = match os.as_str() {
-                "macos" => eff >= IsolationLevel::Worktree && max_verified_level >= IsolationLevel::WorkspaceSandbox,
+                "macos" => {
+                    eff >= IsolationLevel::Worktree && max_verified_level >= IsolationLevel::WorkspaceSandbox
+                }
                 "linux" => eff >= IsolationLevel::WorkspaceSandbox,
                 _ => false,
             };
@@ -454,10 +420,7 @@ pub async fn run_sandboxed_command_async(
     let scratch = SandboxScratch::create()?;
     let std_cmd = build_sandbox_std_command(&canon_work, &scratch, program, args)?;
     let mut cmd = tokio::process::Command::from(std_cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
     {
         // Safe Rust API (std 1.64+): place child in its own process group (pgid == child.pid).

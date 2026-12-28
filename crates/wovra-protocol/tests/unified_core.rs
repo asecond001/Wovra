@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use wovra_protocol::{
     DEFAULT_MAX_FRAME, FEATURE_EFFECT_V2, FEATURE_INPUT_LEDGER_V1, FEATURE_MEMORY_SYNC_V1,
     FEATURE_TASK_KIND_V1, FEATURE_UNIFIED_GRAPH_V1, FEATURES, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES,
-    MAX_LEAD_OUTCOME_BYTES, ProtocolError, check_negotiated, command_feature, decode, encode,
-    freeze_command, freeze_lead_outcome, item_key, negotiated_features, raw_bytes, require_feature, thaw_command,
+    MAX_LEAD_OUTCOME_BYTES, ProtocolError, check_negotiated, command_feature, decode, encode, freeze_command,
+    freeze_lead_outcome, item_key, negotiated_features, raw_bytes, require_feature, thaw_command,
     thaw_lead_outcome,
     v1::{self, command::Kind, envelope::Body, event, lead_outcome::Outcome, write_policy::Policy},
 };
@@ -189,8 +189,10 @@ fn every_new_event_names_its_item() {
 
 #[test]
 fn a_write_subset_is_never_empty() {
-    let set = |p: Option<Policy>| move |g: &mut v1::GraphPlan| {
-        g.nodes[0].write_policy = p.map(|p| v1::WritePolicy { policy: Some(p) });
+    let set = |p: Option<Policy>| {
+        move |g: &mut v1::GraphPlan| {
+            g.nodes[0].write_policy = p.map(|p| v1::WritePolicy { policy: Some(p) });
+        }
     };
     let subset = |paths: &[&str]| {
         Some(Policy::WriteSubset(v1::WriteSubset {
@@ -203,8 +205,27 @@ fn a_write_subset_is_never_empty() {
     assert!(!accepts(set(None)));
     assert!(!accepts(|g| g.nodes[0].write_policy = Some(v1::WritePolicy { policy: None })));
     for path in [
-        "", ".", "..", "/etc/passwd", "../x", "a/../b", "a//b", "a/", "./a", "C:/x", "a\\b", "~/x",
-        ".git/config", "a/.GIT/hooks", "*", "src/*.rs", "GIT~1/config", "nul", "a/con.txt", "a.", "a\n",
+        "",
+        ".",
+        "..",
+        "/etc/passwd",
+        "../x",
+        "a/../b",
+        "a//b",
+        "a/",
+        "./a",
+        "C:/x",
+        "a\\b",
+        "~/x",
+        ".git/config",
+        "a/.GIT/hooks",
+        "*",
+        "src/*.rs",
+        "GIT~1/config",
+        "nul",
+        "a/con.txt",
+        "a.",
+        "a\n",
         "a\u{202e}b",
     ] {
         assert!(!accepts(set(subset(&["ok.rs", path]))), "{path:?}");
@@ -216,9 +237,8 @@ fn a_write_subset_is_never_empty() {
 #[test]
 fn a_node_has_one_consistent_kind_policy_and_result() {
     use v1::{ResultKind as R, TaskKind as K};
-    let read_only = || {
-        Some(v1::WritePolicy { policy: Some(Policy::ReadOnlySnapshot(v1::ReadOnlySnapshot::default())) })
-    };
+    let read_only =
+        || Some(v1::WritePolicy { policy: Some(Policy::ReadOnlySnapshot(v1::ReadOnlySnapshot::default())) });
     let pairs = [
         (K::CodeEdit, R::GitArtifact),
         (K::LeadPlan, R::StructuredLeadOutcome),
@@ -248,17 +268,19 @@ fn a_node_has_one_consistent_kind_policy_and_result() {
 
 #[test]
 fn a_plan_is_a_bounded_acyclic_graph_within_its_budget() {
-    let chain = |n: usize, linked: bool| move |g: &mut v1::GraphPlan| {
-        let first = v1::GraphNodeSpec { deps: vec![], budget_units: 1, ..g.nodes[0].clone() };
-        g.budget_units = n as u64;
-        g.max_depth = 0;
-        g.nodes = (0..n)
-            .map(|i| v1::GraphNodeSpec {
-                node_id: format!("n{i}"),
-                deps: if linked && i > 0 { vec![format!("n{}", i - 1)] } else { vec![] },
-                ..first.clone()
-            })
-            .collect();
+    let chain = |n: usize, linked: bool| {
+        move |g: &mut v1::GraphPlan| {
+            let first = v1::GraphNodeSpec { deps: vec![], budget_units: 1, ..g.nodes[0].clone() };
+            g.budget_units = n as u64;
+            g.max_depth = 0;
+            g.nodes = (0..n)
+                .map(|i| v1::GraphNodeSpec {
+                    node_id: format!("n{i}"),
+                    deps: if linked && i > 0 { vec![format!("n{}", i - 1)] } else { vec![] },
+                    ..first.clone()
+                })
+                .collect();
+        }
     };
     assert!(accepts(|_| ()));
     assert!(!accepts(chain(0, false)));
@@ -281,7 +303,8 @@ fn a_plan_is_a_bounded_acyclic_graph_within_its_budget() {
 
 #[test]
 fn a_lead_outcome_is_strict_bounded_and_bound_to_its_turn() {
-    let reply = |text: String| v1::LeadOutcome { outcome: Some(Outcome::DirectReply(v1::DirectReply { text })) };
+    let reply =
+        |text: String| v1::LeadOutcome { outcome: Some(Outcome::DirectReply(v1::DirectReply { text })) };
     let bytes = freeze_lead_outcome(&reply("done".into())).unwrap();
     assert_eq!(thaw_lead_outcome(&bytes), Ok(reply("done".into())));
     assert!(thaw_lead_outcome(&[]).is_err(), "no outcome");

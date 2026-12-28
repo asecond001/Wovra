@@ -1,9 +1,7 @@
 //! M3 Runner wire types, capability descriptors, routing constraints, and independent
 //! verification messages carried over mTLS 1.3 WSS `/v1/runner`.
 
-use crate::runner_job::{
-    ERR_EMPTY_WRITE_SUBSET, ResultKindSpec, TaskKindSpec, WritePolicySpec,
-};
+use crate::runner_job::{ERR_EMPTY_WRITE_SUBSET, ResultKindSpec, TaskKindSpec, WritePolicySpec};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -119,8 +117,9 @@ impl ProjectTaskDefaults {
         label: &str,
     ) -> std::result::Result<T, String> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str::<T>(&raw)
-                .map_err(|e| format!("ERR_POLICY_INVALID: {label}: {e}")),
+            Ok(raw) => {
+                serde_json::from_str::<T>(&raw).map_err(|e| format!("ERR_POLICY_INVALID: {label}: {e}"))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
             Err(e) => Err(format!("ERR_POLICY_INVALID: failed to read {label}: {e}")),
         }
@@ -141,10 +140,7 @@ impl ProjectTaskDefaults {
             )?;
             (v, m)
         } else {
-            (
-                ProjectVerifyPolicyFile::default(),
-                ProjectM3PolicyFile::default(),
-            )
+            (ProjectVerifyPolicyFile::default(), ProjectM3PolicyFile::default())
         };
 
         let verify_cmd = self
@@ -165,17 +161,10 @@ impl ProjectTaskDefaults {
             .map(str::to_owned)
             .or_else(|| m3_file.default_engine.filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| self.default_engine.clone());
-        let default_min_isolation = self
-            .cli_isolation_override
-            .or(m3_file.default_isolation)
-            .unwrap_or(self.default_min_isolation);
+        let default_min_isolation =
+            self.cli_isolation_override.or(m3_file.default_isolation).unwrap_or(self.default_min_isolation);
 
-        Ok(ResolvedProjectPolicy {
-            verify_cmd,
-            allowed_paths,
-            default_engine,
-            default_min_isolation,
-        })
+        Ok(ResolvedProjectPolicy { verify_cmd, allowed_paths, default_engine, default_min_isolation })
     }
 }
 
@@ -293,12 +282,7 @@ impl RunnerCapabilities {
     /// explicitly bound to `engine` qualify; never allows cross-engine model bleed!
     pub fn supports_engine_model(&self, engine: &str, model: &str) -> bool {
         let eng = engine.trim().to_ascii_lowercase();
-        if !self.can_execute
-            || !self
-                .supported_engines
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(&eng))
-        {
+        if !self.can_execute || !self.supported_engines.iter().any(|e| e.eq_ignore_ascii_case(&eng)) {
             return false;
         }
         if !self.engine_models.is_empty() {
@@ -340,11 +324,7 @@ impl RunnerCapabilities {
             if !self.engine_models.is_empty() {
                 for (eng, mods) in &self.engine_models {
                     let norm = eng.trim().to_ascii_lowercase();
-                    if self
-                        .supported_engines
-                        .iter()
-                        .any(|e| e.eq_ignore_ascii_case(&norm))
-                    {
+                    if self.supported_engines.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
                         for m in mods {
                             if !m.is_empty() {
                                 tags.insert(format!("engine_model:{norm}:{m}"));
@@ -666,15 +646,18 @@ mod tests {
     use super::*;
 
     fn payload(extra: serde_json::Value) -> serde_json::Result<M3TaskPayload> {
-        let mut v = serde_json::json!({ "task_id": "t1", "session": "main", "prompt": "p", "engine": "codex" });
+        let mut v =
+            serde_json::json!({ "task_id": "t1", "session": "main", "prompt": "p", "engine": "codex" });
         v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value(v)
     }
 
     #[test]
     fn no_payload_ever_means_unrestricted() {
-        let refused = |extra: serde_json::Value| payload(extra).unwrap().effective_write_policy().unwrap_err();
-        let subset = |paths: serde_json::Value| serde_json::json!({ "mode": "write_subset", "allowed_paths": paths });
+        let refused =
+            |extra: serde_json::Value| payload(extra).unwrap().effective_write_policy().unwrap_err();
+        let subset =
+            |paths: serde_json::Value| serde_json::json!({ "mode": "write_subset", "allowed_paths": paths });
         for extra in [
             serde_json::json!({}),
             serde_json::json!({ "allowed_paths": [] }),
@@ -691,12 +674,16 @@ mod tests {
         ] {
             assert!(refused(extra.clone()).starts_with("ERR_WRITE_POLICY_MISMATCH"), "{extra}");
         }
-        assert!(refused(serde_json::json!({ "task_kind": "lead_plan", "allowed_paths": ["a"] }))
-            .starts_with("ERR_WRITE_POLICY_REQUIRED"));
-        assert!(refused(serde_json::json!({
-            "task_kind": "lead_plan", "write_policy": subset(serde_json::json!(["a"]))
-        }))
-        .starts_with("ERR_TASK_KIND_MISMATCH"));
+        assert!(
+            refused(serde_json::json!({ "task_kind": "lead_plan", "allowed_paths": ["a"] }))
+                .starts_with("ERR_WRITE_POLICY_REQUIRED")
+        );
+        assert!(
+            refused(serde_json::json!({
+                "task_kind": "lead_plan", "write_policy": subset(serde_json::json!(["a"]))
+            }))
+            .starts_with("ERR_TASK_KIND_MISMATCH")
+        );
         assert!(payload(serde_json::json!({ "future_limit": 1 })).is_err());
     }
 
@@ -707,10 +694,13 @@ mod tests {
         assert!(matches!(legacy.effective_write_policy(), Ok(WritePolicySpec::WriteSubset { .. })));
         // The stored form, and with it the digest, of a plain M3 task is unchanged.
         assert!(!serde_json::to_string(&legacy).unwrap().contains("write_policy"));
-        let explicit =
-            payload(serde_json::json!({ "write_policy": { "mode": "write_subset", "allowed_paths": ["b"] } })).unwrap();
+        let explicit = payload(
+            serde_json::json!({ "write_policy": { "mode": "write_subset", "allowed_paths": ["b"] } }),
+        )
+        .unwrap();
         assert_eq!(explicit.write_paths(), ["b"]);
-        let read_only = payload(serde_json::json!({ "write_policy": { "mode": "read_only_snapshot" } })).unwrap();
+        let read_only =
+            payload(serde_json::json!({ "write_policy": { "mode": "read_only_snapshot" } })).unwrap();
         assert!(read_only.write_paths().is_empty());
     }
 }

@@ -30,12 +30,7 @@ use rustls::{
         danger::{ClientCertVerified, ClientCertVerifier},
     },
 };
-use std::{
-    fmt, fs,
-    net::IpAddr,
-    path::Path,
-    sync::Arc,
-};
+use std::{fmt, fs, net::IpAddr, path::Path, sync::Arc};
 use wovra_core::home::Identity;
 use wovra_protocol::{hex, sha256};
 use x509_parser::prelude::{FromDer, GeneralName, ParsedExtension, X509Certificate};
@@ -107,18 +102,13 @@ pub fn extract_device_identity(cert_der: &[u8]) -> Result<Identity> {
                                 "client certificate has multiple device identities".into(),
                             ));
                         }
-                        found = Some(Identity {
-                            workspace: ws.to_owned(),
-                            device: dev.to_owned(),
-                        });
+                        found = Some(Identity { workspace: ws.to_owned(), device: dev.to_owned() });
                     }
                 }
             }
         }
     }
-    found.ok_or_else(|| {
-        NetError::PermissionDenied("client certificate missing urn:wovra:device SAN".into())
-    })
+    found.ok_or_else(|| NetError::PermissionDenied("client certificate missing urn:wovra:device SAN".into()))
 }
 
 /// Workspace PKI held by Home (workspace CA + Home TLS leaf cert).
@@ -144,11 +134,7 @@ impl fmt::Debug for HomePki {
 
 impl HomePki {
     /// Loads existing PKI from `dir` or generates a new Workspace CA + Home server certificate.
-    pub fn load_or_create(
-        dir: impl AsRef<Path>,
-        workspace: &str,
-        extra_sans: &[String],
-    ) -> Result<Self> {
+    pub fn load_or_create(dir: impl AsRef<Path>, workspace: &str, extra_sans: &[String]) -> Result<Self> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
         let ca_cert_path = dir.join("ca.crt");
@@ -156,10 +142,7 @@ impl HomePki {
         let home_cert_path = dir.join("home.crt");
         let home_key_path = dir.join("home.key");
 
-        if ca_cert_path.exists()
-            && ca_key_path.exists()
-            && home_cert_path.exists()
-            && home_key_path.exists()
+        if ca_cert_path.exists() && ca_key_path.exists() && home_cert_path.exists() && home_key_path.exists()
         {
             let ca_cert_pem = fs::read_to_string(&ca_cert_path)?;
             let ca_key_pem = fs::read_to_string(&ca_key_path)?;
@@ -181,37 +164,28 @@ impl HomePki {
         }
 
         // Generate Workspace CA (Ed25519)
-        let ca_kp = KeyPair::generate_for(&PKCS_ED25519)
-            .map_err(|e| NetError::Invalid(format!("ca keygen: {e}")))?;
+        let ca_kp =
+            KeyPair::generate_for(&PKCS_ED25519).map_err(|e| NetError::Invalid(format!("ca keygen: {e}")))?;
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, format!("Wovra Workspace CA ({workspace})"));
+        ca_params.distinguished_name.push(DnType::CommonName, format!("Wovra Workspace CA ({workspace})"));
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca_cert = ca_params
-            .self_signed(&ca_kp)
-            .map_err(|e| NetError::Invalid(format!("ca self-sign: {e}")))?;
+        let ca_cert =
+            ca_params.self_signed(&ca_kp).map_err(|e| NetError::Invalid(format!("ca self-sign: {e}")))?;
 
         // Generate Home server leaf certificate (Ed25519, signed by Workspace CA)
         let home_kp = KeyPair::generate_for(&PKCS_ED25519)
             .map_err(|e| NetError::Invalid(format!("home keygen: {e}")))?;
         let mut home_params = CertificateParams::default();
         home_params.is_ca = IsCa::NoCa;
-        home_params
-            .distinguished_name
-            .push(DnType::CommonName, format!("wovra-home.{workspace}"));
+        home_params.distinguished_name.push(DnType::CommonName, format!("wovra-home.{workspace}"));
         home_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         home_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         home_params.subject_alt_names.push(SanType::DnsName(
             "localhost".try_into().map_err(|e| NetError::Invalid(format!("san: {e}")))?,
         ));
-        home_params
-            .subject_alt_names
-            .push(SanType::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
-        home_params
-            .subject_alt_names
-            .push(SanType::IpAddress(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
+        home_params.subject_alt_names.push(SanType::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        home_params.subject_alt_names.push(SanType::IpAddress(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
         for san in extra_sans {
             if let Ok(ip) = san.parse::<IpAddr>() {
                 home_params.subject_alt_names.push(SanType::IpAddress(ip));
@@ -267,9 +241,8 @@ impl HomePki {
         let ca_params = CertificateParams::from_ca_cert_pem(&self.ca_cert_pem)
             .map_err(|e| NetError::Invalid(format!("ca cert load: {e}")))?;
         // Reconstruct issuer cert matching persisted CA parameters (rcgen uses subject+key for issuer).
-        let ca_cert = ca_params
-            .self_signed(&ca_kp)
-            .map_err(|e| NetError::Invalid(format!("ca issuer build: {e}")))?;
+        let ca_cert =
+            ca_params.self_signed(&ca_kp).map_err(|e| NetError::Invalid(format!("ca issuer build: {e}")))?;
         Ok((ca_cert, ca_kp))
     }
 
@@ -316,8 +289,7 @@ impl HomePki {
         let pkcs8 = ca_kp.serialize_der();
         let signing_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8)
             .map_err(|_| NetError::Invalid("Workspace CA key is not Ed25519 PKCS#8".into()))?;
-        let msg =
-            home_declaration_signing_bytes(&self.workspace, home_id, epoch, restore_instance_id);
+        let msg = home_declaration_signing_bytes(&self.workspace, home_id, epoch, restore_instance_id);
         let sig = signing_key.sign(&msg);
         Ok(SignedHomeDeclaration {
             workspace: self.workspace.clone(),
@@ -338,9 +310,7 @@ impl HomePki {
             )));
         }
         if decl.home_id.is_empty() || decl.signature_hex.len() != 128 {
-            return Err(NetError::PermissionDenied(
-                "missing or malformed home declaration signature".into(),
-            ));
+            return Err(NetError::PermissionDenied("missing or malformed home declaration signature".into()));
         }
         let sig_bytes = decode_hex_bytes(&decl.signature_hex)?;
         let (_, cert) = X509Certificate::from_der(&self.ca_cert_der)
@@ -352,13 +322,9 @@ impl HomePki {
             decl.epoch,
             &decl.restore_instance_id,
         );
-        UnparsedPublicKey::new(&ED25519, pub_bytes)
-            .verify(&msg, &sig_bytes)
-            .map_err(|_| {
-                NetError::PermissionDenied(
-                    "invalid cryptographic signature on home declaration".into(),
-                )
-            })
+        UnparsedPublicKey::new(&ED25519, pub_bytes).verify(&msg, &sig_bytes).map_err(|_| {
+            NetError::PermissionDenied("invalid cryptographic signature on home declaration".into())
+        })
     }
 
     /// Issues a Workspace-CA-signed receipt proving that `(old_home_id, sealed_at_epoch)` has
@@ -408,9 +374,7 @@ impl HomePki {
             || receipt.sealed_for_home_id.is_empty()
             || receipt.signature_hex.len() != 128
         {
-            return Err(NetError::PermissionDenied(
-                "missing or malformed sealed receipt signature".into(),
-            ));
+            return Err(NetError::PermissionDenied("missing or malformed sealed receipt signature".into()));
         }
         let sig_bytes = decode_hex_bytes(&receipt.signature_hex)?;
         let (_, cert) = X509Certificate::from_der(&self.ca_cert_der)
@@ -424,13 +388,9 @@ impl HomePki {
             receipt.sealed_for_epoch,
             &receipt.sealed_for_restore_instance_id,
         );
-        UnparsedPublicKey::new(&ED25519, pub_bytes)
-            .verify(&msg, &sig_bytes)
-            .map_err(|_| {
-                NetError::PermissionDenied(
-                    "invalid cryptographic signature on sealed receipt".into(),
-                )
-            })
+        UnparsedPublicKey::new(&ED25519, pub_bytes).verify(&msg, &sig_bytes).map_err(|_| {
+            NetError::PermissionDenied("invalid cryptographic signature on sealed receipt".into())
+        })
     }
 
     /// Server-Auth TLS 1.3 config for the **pairing port** (no client cert required, 0-RTT off).
@@ -494,12 +454,9 @@ pub fn generate_client_keypair_and_csr(device_name: &str) -> Result<(String, Str
         .map_err(|e| NetError::PairingFailed(format!("client keygen: {e}")))?;
     let mut params = CertificateParams::default();
     params.distinguished_name.push(DnType::CommonName, device_name);
-    let csr = params
-        .serialize_request(&kp)
-        .map_err(|e| NetError::PairingFailed(format!("csr build: {e}")))?;
-    let csr_pem = csr
-        .pem()
-        .map_err(|e| NetError::PairingFailed(format!("csr pem: {e}")))?;
+    let csr =
+        params.serialize_request(&kp).map_err(|e| NetError::PairingFailed(format!("csr build: {e}")))?;
+    let csr_pem = csr.pem().map_err(|e| NetError::PairingFailed(format!("csr pem: {e}")))?;
     let pubkey_raw = kp.public_key_raw().to_vec();
     let key_pem = kp.serialize_pem();
     Ok((key_pem, csr_pem, pubkey_raw))
@@ -616,12 +573,7 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut f = fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         Ok(())
@@ -641,9 +593,7 @@ struct WovraClientCertVerifier {
 
 impl fmt::Debug for WovraClientCertVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WovraClientCertVerifier")
-            .field("workspace", &self.workspace)
-            .finish()
+        f.debug_struct("WovraClientCertVerifier").field("workspace", &self.workspace).finish()
     }
 }
 
@@ -704,9 +654,7 @@ struct PinnedServerVerifier {
 
 impl fmt::Debug for PinnedServerVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PinnedServerVerifier")
-            .field("expected_fp", &self.expected_fp)
-            .finish()
+        f.debug_struct("PinnedServerVerifier").field("expected_fp", &self.expected_fp).finish()
     }
 }
 
@@ -753,12 +701,7 @@ impl ServerCertVerifier for PinnedServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -811,8 +754,7 @@ fn home_declaration_signing_bytes(
     epoch: u64,
     restore_instance_id: &str,
 ) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(80 + workspace.len() + home_id.len() + restore_instance_id.len());
+    let mut out = Vec::with_capacity(80 + workspace.len() + home_id.len() + restore_instance_id.len());
     out.extend_from_slice(b"wovra-home-decl-v2\0");
     out.extend_from_slice(workspace.as_bytes());
     out.push(0);

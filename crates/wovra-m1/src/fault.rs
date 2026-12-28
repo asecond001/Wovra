@@ -30,7 +30,11 @@ mod testing {
 
     #[allow(dead_code)]
     impl Fault {
-        pub(crate) fn set(point: &str, scope: &str, hook: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        pub(crate) fn set(
+            point: &str,
+            scope: &str,
+            hook: impl Fn() -> Result<()> + Send + Sync + 'static,
+        ) -> Self {
             let key = format!("{point} {scope}");
             let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
             hooks.get_or_insert_default().insert(key.clone(), Arc::new(hook));

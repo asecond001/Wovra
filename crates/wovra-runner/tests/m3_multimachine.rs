@@ -12,29 +12,27 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use wovra_core::{Now, home::Role};
 use wovra_net::{
-    HomePki, HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskSubmitSpec,
-    NetworkMode, PairedIdentity, ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec,
-    admin_precheck_isolation, fetch_signed_home_declaration, observe_signed_home_over_mtls,
-    pair_begin, pair_finish,
+    HomePki, HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskSubmitSpec, NetworkMode,
+    PairedIdentity, ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec, admin_precheck_isolation,
+    fetch_signed_home_declaration, observe_signed_home_over_mtls, pair_begin, pair_finish,
     pki::{pairing_client_config, server_name_for_addr},
     query_upload_status_mtls, upload_object_chunked_from,
 };
 use wovra_protocol::{hex, sha256, v1::HomeMode};
+#[cfg(unix)]
+use wovra_runner::create_restricted_snapshot_with_baseline;
 use wovra_runner::{
-    ArtifactManifest, BoxFuture, GitHandoffSession, HandoffKind, Result, RunnerAgent,
-    RunnerConfig, RunnerError, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
-    TaskVerificationContext, TaskVerificationOutput, TaskVerifier, create_git_bundle_from_worktree,
+    ArtifactManifest, BoxFuture, GitHandoffSession, HandoffKind, Result, RunnerAgent, RunnerConfig,
+    RunnerError, TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext,
+    TaskVerificationOutput, TaskVerifier, create_git_bundle_from_worktree,
     create_git_bundle_from_worktree_scoped, create_restricted_snapshot,
-    create_restricted_snapshot_from_git_commit,
-    download_artifact_bytes, download_artifact_with_retry, extract_restricted_snapshot,
-    handoff::git_safe, probe_platform_isolation, run_sandboxed_command,
+    create_restricted_snapshot_from_git_commit, download_artifact_bytes, download_artifact_with_retry,
+    extract_restricted_snapshot, handoff::git_safe, probe_platform_isolation, run_sandboxed_command,
     run_sandboxed_command_async, safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot,
     upload_artifact_bytes, upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo,
     verify_git_bundle_in_isolated_repo_async, verify_git_bundle_in_isolated_repo_checked,
     verify_restricted_snapshot_in_isolated_dir, verify_restricted_snapshot_in_isolated_dir_checked,
 };
-#[cfg(unix)]
-use wovra_runner::create_restricted_snapshot_with_baseline;
 use wovra_store::{
     Durability, HomeDb, ObjectKind, RestoreFaultForTest, restore_encrypted_backup,
     restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
@@ -49,13 +47,7 @@ async fn pair_device(
     let inv = srv.runtime().create_invite(Some(120)).unwrap();
     let sess = pair_begin(&inv.qr_payload, device_id).await.unwrap();
     srv.runtime()
-        .approve_pairing(
-            &sess.pairing_id,
-            &sess.short_code,
-            Some(device_id),
-            roles,
-            access,
-        )
+        .approve_pairing(&sess.pairing_id, &sess.short_code, Some(device_id), roles, access)
         .unwrap();
     pair_finish(&sess).await.unwrap()
 }
@@ -64,45 +56,25 @@ fn init_sample_git_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).unwrap();
     let ok = |args: &[&str]| {
         let out = git_safe(dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     ok(&["init", "-b", "main"]);
     fs::write(dir.join("hello.txt"), "baseline-v1\n").unwrap();
-    fs::write(
-        dir.join("check.sh"),
-        "#!/bin/sh\ngrep -q 'm3-verified-change' hello.txt\n",
-    )
-    .unwrap();
+    fs::write(dir.join("check.sh"), "#!/bin/sh\ngrep -q 'm3-verified-change' hello.txt\n").unwrap();
     ok(&["add", "-A"]);
     ok(&["commit", "-m", "initial baseline"]);
     ok(&["rev-parse", "HEAD"])
 }
 
 fn git_head_and_status(dir: &Path) -> (String, String) {
-    let head = String::from_utf8_lossy(
-        &git_safe(dir)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
-    let status = String::from_utf8_lossy(
-        &git_safe(dir)
-            .args(["status", "--porcelain"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let head = String::from_utf8_lossy(&git_safe(dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+        .trim()
+        .to_owned();
+    let status =
+        String::from_utf8_lossy(&git_safe(dir).args(["status", "--porcelain"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
     (head, status)
 }
 
@@ -123,11 +95,7 @@ impl TaskExecutor for GitBundleExecutor {
         let saw_payload = Arc::clone(&self.saw_payload);
         Box::pin(async move {
             ctx.isolation.ensure_arbitrary_cli_allowed()?;
-            if ctx
-                .payload
-                .as_ref()
-                .is_some_and(|p| p.prompt == "apply m3 handoff fix")
-            {
+            if ctx.payload.as_ref().is_some_and(|p| p.prompt == "apply m3 handoff fix") {
                 saw_payload.store(true, Ordering::SeqCst);
             }
             let _ = ctx.chunk_tx.send("runner: starting isolated git edit\n".into());
@@ -143,9 +111,7 @@ impl TaskExecutor for GitBundleExecutor {
                         let mut data = Vec::with_capacity(1_150_000);
                         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
                         for _ in 0..1_150_000 {
-                            x = x
-                                .wrapping_mul(6364136223846793005)
-                                .wrapping_add(1442695040888963407);
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                             data.push((x >> 32) as u8);
                         }
                         fs::write(iso.join("fixture.bin"), data)?;
@@ -155,19 +121,15 @@ impl TaskExecutor for GitBundleExecutor {
             )?;
             let bundle_sha =
                 upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
-            let log_bytes = format!(
-                "exec attempt={} result_commit={}\n",
-                ctx.attempt_id, handoff.result_commit
-            )
-            .into_bytes();
+            let log_bytes =
+                format!("exec attempt={} result_commit={}\n", ctx.attempt_id, handoff.result_commit)
+                    .into_bytes();
             let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &log_bytes).await?;
             let result_commit = handoff.result_commit.clone();
             if let Ok(mut slot) = last_handoff.lock() {
                 *slot = Some(handoff);
             }
-            let _ = ctx
-                .chunk_tx
-                .send("runner: uploaded git bundle + manifest\n".into());
+            let _ = ctx.chunk_tx.send("runner: uploaded git bundle + manifest\n".into());
             Ok(TaskExecutionOutput {
                 manifest: ArtifactManifest {
                     task_id: ctx.task_id,
@@ -218,8 +180,7 @@ impl TaskVerifier for IndependentBundleVerifier {
                 &ctx.manifest.test_cmd,
                 &ctx.isolation,
             )?;
-            let log_sha =
-                upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+            let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
             if let Ok(mut s) = saved.lock() {
                 *s = Some(bundle_bytes);
             }
@@ -297,9 +258,7 @@ async fn run_multimachine_scenario(vps_mode: bool) {
         let hs = connector.connect(sni, tcp).await;
         if let Ok(mut tls) = hs {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let _ = tls
-                .write_all(b"GET /v1/sessions HTTP/1.1\r\nHost: x\r\n\r\n")
-                .await;
+            let _ = tls.write_all(b"GET /v1/sessions HTTP/1.1\r\nHost: x\r\n\r\n").await;
             let mut buf = [0u8; 64];
             let res = tls.read(&mut buf).await;
             assert!(
@@ -310,20 +269,10 @@ async fn run_multimachine_scenario(vps_mode: bool) {
     }
 
     // Pair independent Executor Runner (#1) and Verifier Runner (#2).
-    let exec_id = pair_device(
-        &srv,
-        "runner-exec",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let verify_id = pair_device(
-        &srv,
-        "runner-verify",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let exec_id =
+        pair_device(&srv, "runner-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let verify_id =
+        pair_device(&srv, "runner-verify", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let last_handoff = Arc::new(Mutex::new(None));
     let saw_payload = Arc::new(AtomicBool::new(false));
@@ -480,7 +429,10 @@ async fn run_multimachine_scenario(vps_mode: bool) {
             runner2.verified_task_count(),
         );
     });
-    assert!(saw_payload.load(Ordering::SeqCst), "runner must receive immutable M3TaskPayload via Lease.input");
+    assert!(
+        saw_payload.load(Ordering::SeqCst),
+        "runner must receive immutable M3TaskPayload via Lease.input"
+    );
     assert_eq!(view.assigned_runner.as_deref(), Some("runner-exec"));
     assert_eq!(view.verifier_runner.as_deref(), Some("runner-verify"));
     assert_ne!(view.assigned_runner, view.verifier_runner);
@@ -574,18 +526,10 @@ async fn m3_low_isolation_runner_never_receives_higher_isolation_task_and_honest
     );
 
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-iso"))
-        .await
-        .unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-iso")).await.unwrap();
 
     // Connect a Worktree-only runner.
-    let r_id = pair_device(
-        &srv,
-        "runner-wt",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let r_id = pair_device(&srv, "runner-wt", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let wt_iso = probe_platform_isolation(IsolationLevel::Worktree, None);
     assert_eq!(wt_iso.isolation_level, IsolationLevel::Worktree);
     let launches = Arc::new(AtomicUsize::new(0));
@@ -630,10 +574,7 @@ async fn m3_low_isolation_runner_never_receives_higher_isolation_task_and_honest
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     // Verify runner advertised honest Worktree isolation (NOT inflated Container!).
-    assert_eq!(
-        srv.runtime().list_runners().unwrap()[0].isolation_level,
-        IsolationLevel::Worktree
-    );
+    assert_eq!(srv.runtime().list_runners().unwrap()[0].isolation_level, IsolationLevel::Worktree);
 
     // Submit task requiring WorkspaceSandbox -> Worktree runner MUST NOT receive it!
     let sub = srv
@@ -674,17 +615,9 @@ async fn m3_low_isolation_runner_never_receives_higher_isolation_task_and_honest
 #[tokio::test]
 async fn m3_pinned_runner_offline_waits_and_model_never_silently_swaps() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-pin"))
-        .await
-        .unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-pin")).await.unwrap();
 
-    let r1_id = pair_device(
-        &srv,
-        "runner-a",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let r1_id = pair_device(&srv, "runner-a", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let iso = probe_platform_isolation(IsolationLevel::Worktree, None);
     let runner = RunnerAgent::start(RunnerConfig::new(
         "runner-a",
@@ -727,13 +660,8 @@ async fn m3_pinned_runner_offline_waits_and_model_never_silently_swaps() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    let _offline_win = pair_device(
-        &srv,
-        "windows-gpu",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let _offline_win =
+        pair_device(&srv, "windows-gpu", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let pinned_sub = srv
         .runtime()
@@ -804,13 +732,8 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
     cfg.tick_interval_ms = 40;
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let r_id = pair_device(
-        &srv,
-        "runner-stop",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let r_id =
+        pair_device(&srv, "runner-stop", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let cancelled = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
     let launches = Arc::new(AtomicUsize::new(0));
@@ -907,10 +830,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
             .runs
             .values()
             .any(|r| r.evidence == Some(wovra_protocol::v1::ProcessEvidence::Stopped as i32));
-        assert!(
-            !any_stopped,
-            "RunnerDb MUST NOT record Stopped before the executor process actually exits!"
-        );
+        assert!(!any_stopped, "RunnerDb MUST NOT record Stopped before the executor process actually exits!");
     }
 
     // Wait for executor to finish exiting -> now RunnerDb records Stopped!
@@ -945,14 +865,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
         use wovra_core::runner::RunnerInput;
         use wovra_protocol::v1::{self, envelope::Body};
         let mut rdb = wovra_store::RunnerDb::open(&crash_db_path, "runner-stop", Durability::Full).unwrap();
-        rdb.step(
-            RunnerInput::TrustHome {
-                home_id: "home-1".into(),
-                epoch: 1 << 32,
-            },
-            0,
-        )
-        .unwrap();
+        rdb.step(RunnerInput::TrustHome { home_id: "home-1".into(), epoch: 1 << 32 }, 0).unwrap();
         rdb.step(
             RunnerInput::Message(Body::Lease(v1::Lease {
                 r#ref: Some(v1::LeaseRef {
@@ -988,13 +901,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
             20,
         )
         .unwrap();
-        rdb.step(
-            RunnerInput::Launched {
-                attempt: "t-crash/1.0.1".into(),
-            },
-            30,
-        )
-        .unwrap();
+        rdb.step(RunnerInput::Launched { attempt: "t-crash/1.0.1".into() }, 30).unwrap();
     }
     let restarted = RunnerAgent::start(RunnerConfig::new(
         "runner-stop",
@@ -1168,10 +1075,7 @@ async fn m3_verifier_disconnect_and_home_restart_reassigns_verifying_task() {
     // Wait until task enters Verifying (assigned to slow r-ver1).
     for _ in 0..60 {
         let tasks = srv1.runtime().list_m3_tasks(Some("main")).unwrap();
-        if tasks
-            .iter()
-            .any(|t| t.task_id == sub.task_id && t.state == "verifying")
-        {
+        if tasks.iter().any(|t| t.task_id == sub.task_id && t.state == "verifying") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1252,16 +1156,8 @@ async fn m3_resumable_chunked_upload_resumes_from_server_confirmed_offset() {
     // P1-10: Upload first 1 MiB chunk only -> query server offset -> verify received_through == 1 MiB ->
     // call upload_artifact_bytes -> completes without restarting from byte 0!
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-res"))
-        .await
-        .unwrap();
-    let id = pair_device(
-        &srv,
-        "runner-up",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-res")).await.unwrap();
+    let id = pair_device(&srv, "runner-up", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let mut blob = Vec::with_capacity(1_500_000);
     for i in 0..1_500_000usize {
@@ -1272,12 +1168,9 @@ async fn m3_resumable_chunked_upload_resumes_from_server_confirmed_offset() {
     // Send ONLY the first 1 MiB chunk manually using Content-Range so server stages 1_048_576 bytes.
     let first_chunk = &blob[..1_048_576];
     let first_sha = hex(&sha256(first_chunk));
-    let tls_cfg = wovra_net::pki::mtls_client_config(
-        &id.home_cert_fp,
-        &id.client_cert_pem,
-        &id.client_key_pem,
-    )
-    .unwrap();
+    let tls_cfg =
+        wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
+            .unwrap();
     let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
     let sni = server_name_for_addr(&id.sync_addr).unwrap();
     let mut tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
@@ -1312,9 +1205,7 @@ async fn m3_resumable_chunked_upload_resumes_from_server_confirmed_offset() {
     assert_eq!(st_done.received_through, 1_500_000);
 
     // Also verify direct upload_object_chunked_from at exact offset works cleanly.
-    let _ = upload_object_chunked_from(&id, b"tiny-extra", Some("main"), 0)
-        .await
-        .unwrap();
+    let _ = upload_object_chunked_from(&id, b"tiny-extra", Some("main"), 0).await.unwrap();
 
     srv.stop().await;
 }
@@ -1325,10 +1216,7 @@ fn m3_unverified_platform_and_hardened_restricted_snapshot_and_scoped_git_stagin
     let unverified = probe_platform_isolation(IsolationLevel::Worktree, Some(false));
     assert!(!unverified.verified_platform);
     assert!(!unverified.arbitrary_cli_allowed);
-    assert!(matches!(
-        unverified.ensure_arbitrary_cli_allowed(),
-        Err(RunnerError::UnverifiedPlatform(_))
-    ));
+    assert!(matches!(unverified.ensure_arbitrary_cli_allowed(), Err(RunnerError::UnverifiedPlatform(_))));
 
     // 2. P1-11: Restricted snapshot rejects intermediate directory symlinks escaping root_dir,
     //    excludes secrets, preserves exec bit, rejects case collision.
@@ -1403,24 +1291,11 @@ fn m3_unverified_platform_and_hardened_restricted_snapshot_and_scoped_git_stagin
     )
     .unwrap();
     let check_dir = dir.path().join("check-scoped");
-    let _ = git_safe(dir.path())
-        .args(["clone", "--local"])
-        .arg(&repo)
-        .arg(&check_dir)
-        .output()
-        .unwrap();
+    let _ = git_safe(dir.path()).args(["clone", "--local"]).arg(&repo).arg(&check_dir).output().unwrap();
     let bfile = dir.path().join("scoped.bundle");
     fs::write(&bfile, &scoped.bundle_bytes).unwrap();
-    let _ = git_safe(&check_dir)
-        .args(["fetch", "--no-tags"])
-        .arg(&bfile)
-        .arg("HEAD")
-        .output()
-        .unwrap();
-    let _ = git_safe(&check_dir)
-        .args(["checkout", "--detach", "FETCH_HEAD"])
-        .output()
-        .unwrap();
+    let _ = git_safe(&check_dir).args(["fetch", "--no-tags"]).arg(&bfile).arg("HEAD").output().unwrap();
+    let _ = git_safe(&check_dir).args(["checkout", "--detach", "FETCH_HEAD"]).output().unwrap();
     assert!(check_dir.join("allowed.txt").is_file());
     assert!(
         !check_dir.join("disallowed.txt").exists(),
@@ -1433,9 +1308,7 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     // Tests P0-7, P0-8, and P1-9 together WITHOUT EVER manually copying `pki/`!
     let dir = tempfile::tempdir().unwrap();
     let old_home_dir = dir.path().join("old-home");
-    let srv_old = HomeServer::start(HomeServerConfig::local(&old_home_dir, "ws-bk"))
-        .await
-        .unwrap();
+    let srv_old = HomeServer::start(HomeServerConfig::local(&old_home_dir, "ws-bk")).await.unwrap();
     let old_admin = srv_old.runtime().issue_local_operator_identity().unwrap();
     let old_status = srv_old.runtime().status(true).unwrap();
     let old_home_id = old_status.home_id.clone();
@@ -1482,24 +1355,16 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     // 1. Create encrypted backup (automatically embeds Workspace CA `pki/` + recursive child object!).
     let backup_file = dir.path().join("daily.wovrabk");
     let passphrase = "Correct-Horse-Battery-Staple-2026!";
-    let summary = srv_old
-        .runtime()
-        .create_encrypted_backup(&backup_file, passphrase)
-        .unwrap();
+    let summary = srv_old.runtime().create_encrypted_backup(&backup_file, passphrase).unwrap();
     assert!(summary.object_count >= 2, "must capture both manifest and nested child object");
     let raw_backup = fs::read(&backup_file).unwrap();
     assert!(
-        !raw_backup
-            .windows(passphrase.len())
-            .any(|w| w == passphrase.as_bytes()),
+        !raw_backup.windows(passphrase.len()).any(|w| w == passphrase.as_bytes()),
         "passphrase must never appear in backup file"
     );
     assert!(verify_encrypted_backup(&backup_file, "wrong-pass").is_err());
 
-    let now = Now {
-        mono_ms: 0,
-        wall_ms: 1_750_000_000_000,
-    };
+    let now = Now { mono_ms: 0, wall_ms: 1_750_000_000_000 };
 
     // 2. P0-7: Interrupted restore after DB write before objects MUST leave target absent (zero Active leak!).
     let crashed_target = dir.path().join("restored-crashed");
@@ -1519,8 +1384,7 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
 
     // P0-7: Refuses overwriting an existing or in-use directory!
     assert!(
-        restore_encrypted_backup(&backup_file, passphrase, &old_home_dir, "home-overwrite", now)
-            .is_err(),
+        restore_encrypted_backup(&backup_file, passphrase, &old_home_dir, "home-overwrite", now).is_err(),
         "restore must refuse to overwrite an existing/in-use Home directory"
     );
 
@@ -1532,16 +1396,11 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     drop(db1);
     assert!(v1.ok && v1.can_confirm_isolation && v1.pki_restored);
     // Delete ONLY the nested child object (NOT directly listed in `object` table!).
-    let child_file = nested_missing_dir
-        .join("objects")
-        .join(&child_sha[..2])
-        .join(&child_sha);
+    let child_file = nested_missing_dir.join("objects").join(&child_sha[..2]).join(&child_sha);
     fs::remove_file(&child_file).unwrap();
 
     // Notice: NO manual `copy_dir_all("pki")`! `pki/` was restored directly from encrypted backup!
-    let srv_missing = HomeServer::start(HomeServerConfig::local(&nested_missing_dir, "ws-bk"))
-        .await
-        .unwrap();
+    let srv_missing = HomeServer::start(HomeServerConfig::local(&nested_missing_dir, "ws-bk")).await.unwrap();
     assert_eq!(srv_missing.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
     assert!(
         srv_missing
@@ -1563,16 +1422,13 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     //    seals old Home over REAL mTLS `/v1/home/observe` -> activates new Home!
     let intact_dir = dir.path().join("restored-intact");
     let (db2, _, v2) =
-        restore_encrypted_backup(&backup_file, passphrase, &intact_dir, "home-restored-2", now)
-            .unwrap();
+        restore_encrypted_backup(&backup_file, passphrase, &intact_dir, "home-restored-2", now).unwrap();
     drop(db2);
     assert!(v2.ok && v2.can_confirm_isolation && v2.pki_restored);
     assert_eq!(v2.old_home_id.as_deref(), Some(old_home_id.as_str()));
     assert_eq!(v2.old_home_epoch, Some(old_home_epoch));
 
-    let srv_new = HomeServer::start(HomeServerConfig::local(&intact_dir, "ws-bk"))
-        .await
-        .unwrap();
+    let srv_new = HomeServer::start(HomeServerConfig::local(&intact_dir, "ws-bk")).await.unwrap();
     let new_admin = srv_new.runtime().issue_local_operator_identity().unwrap();
     let new_status = srv_new.runtime().status(true).unwrap();
     assert_eq!(new_status.home_mode, "restored_read_only");
@@ -1581,41 +1437,24 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
 
     // Wrong old_home_id, wrong old_home_epoch, OR matching origin WITHOUT isolation proof (P0-7!)
     // while old Home is still online MUST ALL be rejected and keep `RestoredReadOnly`!
+    assert!(srv_new.runtime().confirm_isolation("wrong-home-id", old_home_epoch, None).is_err());
+    assert!(srv_new.runtime().confirm_isolation(&old_home_id, old_home_epoch + 999, None).is_err());
     assert!(
-        srv_new
-            .runtime()
-            .confirm_isolation("wrong-home-id", old_home_epoch, None)
-            .is_err()
-    );
-    assert!(
-        srv_new
-            .runtime()
-            .confirm_isolation(&old_home_id, old_home_epoch + 999, None)
-            .is_err()
-    );
-    assert!(
-        srv_new
-            .runtime()
-            .confirm_isolation(&old_home_id, old_home_epoch, None)
-            .is_err(),
+        srv_new.runtime().confirm_isolation(&old_home_id, old_home_epoch, None).is_err(),
         "P0-7: ConfirmIsolation with matching origin but NO sealed_receipt/attestation while old Home is active MUST be rejected!"
     );
     assert_eq!(srv_new.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
 
     // Forged declaration from a rogue CA over REAL mTLS `/v1/home/observe` MUST return error & NOT seal old Home!
     let rogue_pki = HomePki::load_or_create(dir.path().join("rogue-pki"), "ws-bk", &[]).unwrap();
-    let forged = rogue_pki
-        .sign_home_declaration("home-restored-2", 99 << 32, "forged-inst")
-        .unwrap();
+    let forged = rogue_pki.sign_home_declaration("home-restored-2", 99 << 32, "forged-inst").unwrap();
     assert!(observe_signed_home_over_mtls(&old_admin, &forged).await.is_err());
     assert_eq!(srv_old.runtime().home_mode().unwrap(), HomeMode::Active);
 
     // Authentic CA-signed declaration fetched over mTLS from srv_new permanently seals srv_old over mTLS
     // and returns a Workspace-CA-signed `SignedSealedReceipt` (P0-7)!
     let authentic = fetch_signed_home_declaration(&new_admin).await.unwrap();
-    let (sealed_str, receipt_opt) = observe_signed_home_over_mtls(&old_admin, &authentic)
-        .await
-        .unwrap();
+    let (sealed_str, receipt_opt) = observe_signed_home_over_mtls(&old_admin, &authentic).await.unwrap();
     assert_eq!(sealed_str, "sealed");
     assert_eq!(srv_old.runtime().home_mode().unwrap(), HomeMode::Sealed);
     let sealed_receipt = receipt_opt.expect("old Home must return SignedSealedReceipt on sealing");
@@ -1627,9 +1466,7 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
         .confirm_isolation(
             &old_home_id,
             old_home_epoch,
-            Some(IsolationProof::SealedReceipt {
-                receipt: sealed_receipt,
-            }),
+            Some(IsolationProof::SealedReceipt { receipt: sealed_receipt }),
         )
         .unwrap();
     assert_eq!(mode_after, HomeMode::Active);
@@ -1654,14 +1491,7 @@ fn m3_runner_db_duplicate_attempt_id_is_strictly_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("runner.db");
     let mut db = wovra_store::RunnerDb::open(&db_path, "runner-idem", Durability::Full).unwrap();
-    db.step(
-        RunnerInput::TrustHome {
-            home_id: "home-1".into(),
-            epoch: 1 << 32,
-        },
-        0,
-    )
-    .unwrap();
+    db.step(RunnerInput::TrustHome { home_id: "home-1".into(), epoch: 1 << 32 }, 0).unwrap();
 
     let lease = Body::Lease(v1::Lease {
         r#ref: Some(v1::LeaseRef {
@@ -1705,7 +1535,6 @@ fn m3_runner_db_duplicate_attempt_id_is_strictly_idempotent() {
     let _ = HomeDb::open(dir.path().join("unused-home"), Durability::Full);
 }
 
-
 // =================================================================================================
 // Gate 3 Round 2 Regression Tests (P0-1 .. P0-7, P1-9 .. P1-11)
 // =================================================================================================
@@ -1720,31 +1549,14 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
     let dir = tempfile::tempdir().unwrap();
     let sender_repo = dir.path().join("repo");
     let baseline = init_sample_git_repo(&sender_repo);
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-p01"))
-        .await
-        .unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-p01")).await.unwrap();
 
-    let mobile_id = pair_device(
-        &srv,
-        "mobile-user",
-        vec![Role::Read, Role::Submit],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let exec_id = pair_device(
-        &srv,
-        "runner-exec",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let ver_id = pair_device(
-        &srv,
-        "runner-ver",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let mobile_id =
+        pair_device(&srv, "mobile-user", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
+    let exec_id =
+        pair_device(&srv, "runner-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "runner-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
     let saw_payload = Arc::new(AtomicBool::new(false));
@@ -1852,9 +1664,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
         let tcp = TcpStream::connect(&mobile_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&mobile_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", mobile_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", mobile_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
 
         let hello = envelope(
@@ -1868,9 +1678,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
 
         let cmd = freeze_command(
@@ -1889,9 +1697,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
         )
         .unwrap();
         let env = envelope(&mobile_id.workspace, "m-sub", Body::Command(cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
     }
 
@@ -1915,13 +1721,9 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
     // P0-1 part B: Corrupt / undecodable `Lease.input` object MUST cause Runner to refuse execution
     // (NEVER swallow decode failure into `None` and fall back to local HEAD)!
     let corrupt_exec_launched = Arc::new(AtomicUsize::new(0));
-    let exec2_id = pair_device(
-        &srv,
-        "runner-corrupt-check",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let exec2_id =
+        pair_device(&srv, "runner-corrupt-check", vec![Role::Read, Role::Execute], SessionAccessSpec::All)
+            .await;
     let runner_corrupt = RunnerAgent::start(RunnerConfig::new(
         "runner-corrupt-check",
         exec2_id,
@@ -1993,9 +1795,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
         let tcp = TcpStream::connect(&mobile_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&mobile_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", mobile_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", mobile_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &mobile_id.workspace,
@@ -2008,9 +1808,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
 
         let cmd = freeze_command(
@@ -2029,9 +1827,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
         )
         .unwrap();
         let env = envelope(&mobile_id.workspace, "m-sub2", Body::Command(cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
     }
 
@@ -2055,12 +1851,12 @@ async fn m3_engine_routing_dispatches_exact_adapter_and_verifier_only_never_exec
     // tasks; tasks specifying `engine = "claude"` vs `engine = "codex"` MUST route strictly to
     // runners supporting that exact engine!
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-eng"))
-        .await
-        .unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-eng")).await.unwrap();
 
-    let ver_only_id = pair_device(&srv, "r-ver-only", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
-    let claude_id = pair_device(&srv, "r-claude", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_only_id =
+        pair_device(&srv, "r-ver-only", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let claude_id =
+        pair_device(&srv, "r-claude", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
     let ver_launches = Arc::new(AtomicUsize::new(0));
@@ -2242,10 +2038,7 @@ fn m3_sandbox_boundary_blocks_sibling_dir_and_user_home_while_allowing_workdir()
     let ok_out = run_sandboxed_command(
         &work_dir,
         "/bin/sh",
-        &[
-            "-c",
-            "cat allowed.txt && echo tmp-ok > \"$TMPDIR/scratch.txt\" && cat \"$TMPDIR/scratch.txt\"",
-        ],
+        &["-c", "cat allowed.txt && echo tmp-ok > \"$TMPDIR/scratch.txt\" && cat \"$TMPDIR/scratch.txt\""],
         &iso,
     )
     .unwrap();
@@ -2259,8 +2052,7 @@ fn m3_sandbox_boundary_blocks_sibling_dir_and_user_home_while_allowing_workdir()
     assert!(stdout.contains("tmp-ok"));
 
     // 2. Host environment is cleared (`HOME` is NOT the user's real home!).
-    let env_out = run_sandboxed_command(&work_dir, "/bin/sh", &["-c", "echo \"HOME=$HOME\""], &iso)
-        .unwrap();
+    let env_out = run_sandboxed_command(&work_dir, "/bin/sh", &["-c", "echo \"HOME=$HOME\""], &iso).unwrap();
     assert!(env_out.status.success());
     let sandbox_home = String::from_utf8_lossy(&env_out.stdout).trim().to_owned();
     if let Ok(real_home) = std::env::var("HOME") {
@@ -2272,43 +2064,21 @@ fn m3_sandbox_boundary_blocks_sibling_dir_and_user_home_while_allowing_workdir()
     }
 
     // 3. Reading sibling task directory marker MUST BE DENIED!
-    let sib_out = run_sandboxed_command(
-        &work_dir,
-        "/bin/cat",
-        &[sibling_marker.to_str().unwrap()],
-        &iso,
-    )
-    .unwrap();
-    assert!(
-        !sib_out.status.success(),
-        "sandbox MUST deny reading sibling task directory marker!"
-    );
-    assert!(
-        !String::from_utf8_lossy(&sib_out.stdout).contains("SIBLING-BOUNDARY-MARKER-42")
-    );
+    let sib_out =
+        run_sandboxed_command(&work_dir, "/bin/cat", &[sibling_marker.to_str().unwrap()], &iso).unwrap();
+    assert!(!sib_out.status.success(), "sandbox MUST deny reading sibling task directory marker!");
+    assert!(!String::from_utf8_lossy(&sib_out.stdout).contains("SIBLING-BOUNDARY-MARKER-42"));
 
     // 4. Reading a non-sensitive temporary boundary marker under real `$HOME` MUST BE DENIED!
     if let Ok(real_home) = std::env::var("HOME") {
-        let home_marker = PathBuf::from(&real_home).join(format!(
-            ".wovra-sandbox-boundary-marker-{}",
-            std::process::id()
-        ));
+        let home_marker =
+            PathBuf::from(&real_home).join(format!(".wovra-sandbox-boundary-marker-{}", std::process::id()));
         if fs::write(&home_marker, "HOME-BOUNDARY-MARKER-99\n").is_ok() {
-            let home_out = run_sandboxed_command(
-                &work_dir,
-                "/bin/cat",
-                &[home_marker.to_str().unwrap()],
-                &iso,
-            )
-            .unwrap();
+            let home_out =
+                run_sandboxed_command(&work_dir, "/bin/cat", &[home_marker.to_str().unwrap()], &iso).unwrap();
             let _ = fs::remove_file(&home_marker);
-            assert!(
-                !home_out.status.success(),
-                "sandbox MUST deny reading user's real $HOME!"
-            );
-            assert!(
-                !String::from_utf8_lossy(&home_out.stdout).contains("HOME-BOUNDARY-MARKER-99")
-            );
+            assert!(!home_out.status.success(), "sandbox MUST deny reading user's real $HOME!");
+            assert!(!String::from_utf8_lossy(&home_out.stdout).contains("HOME-BOUNDARY-MARKER-99"));
         }
     }
 }
@@ -2486,9 +2256,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     let baseline = init_sample_git_repo(&repo);
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-p05"))
-        .await
-        .unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-p05")).await.unwrap();
 
     let exec_id = pair_device(&srv, "r-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let ver_id = pair_device(&srv, "r-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
@@ -2511,23 +2279,16 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
                     &baseline,
                     &ctx.attempt_id,
                     "p05 edit",
-                    |iso_dir| {
-                        fs::write(iso_dir.join("hello.txt"), "baseline-v1\nm3-verified-change\n")
-                    },
+                    |iso_dir| fs::write(iso_dir.join("hello.txt"), "baseline-v1\nm3-verified-change\n"),
                 )?;
                 let bundle_sha =
-                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes)
-                        .await?;
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
                 let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"ok").await?;
                 Ok(TaskExecutionOutput {
                     manifest: ArtifactManifest {
                         task_id: ctx.task_id,
                         attempt_id: ctx.attempt_id,
-                        baseline_commit: if tamper {
-                            "f".repeat(40)
-                        } else {
-                            baseline
-                        },
+                        baseline_commit: if tamper { "f".repeat(40) } else { baseline },
                         result_commit_or_patch: handoff.result_commit,
                         toolchain: "git".into(),
                         test_cmd: "sh check.sh".into(),
@@ -2634,10 +2395,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
             launch_counter: Arc::new(AtomicUsize::new(0)),
             exit_delay_ms: 0,
         }),
-        Arc::new(StrictConstraintVerifier {
-            repo: repo.clone(),
-            last_report: Arc::clone(&last_report),
-        }),
+        Arc::new(StrictConstraintVerifier { repo: repo.clone(), last_report: Arc::clone(&last_report) }),
     ))
     .await
     .unwrap();
@@ -2666,11 +2424,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
             ..Default::default()
         },
         iso.clone(),
-        Arc::new(TamperingExecutor {
-            repo: repo.clone(),
-            baseline: baseline.clone(),
-            tamper_baseline: true,
-        }),
+        Arc::new(TamperingExecutor { repo: repo.clone(), baseline: baseline.clone(), tamper_baseline: true }),
         Arc::new(wovra_runner::agent::DisabledVerifier),
     ))
     .await
@@ -2787,11 +2541,8 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let (tid, aid, rev, asg_id, mdig, commit, log_sha) = last_report
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("verifier must have captured committed report");
+    let (tid, aid, rev, asg_id, mdig, commit, log_sha) =
+        last_report.lock().unwrap().clone().expect("verifier must have captured committed report");
     let receipt = srv
         .runtime()
         .verify_receipt(&tid, &aid, "r-ver")
@@ -2814,9 +2565,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
         let tcp = TcpStream::connect(&ver_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&ver_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/runner", ver_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let dup_report = RunnerControlFrame::VerifyReport {
             task_id: tid.clone(),
@@ -2830,9 +2579,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
             log_object: Some(log_sha),
             summary: "resend after lost ack".into(),
         };
-        ws.send(WsMessage::Text(serde_json::to_string(&dup_report).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Text(serde_json::to_string(&dup_report).unwrap().into())).await.unwrap();
         let mut got_idempotent_ack = false;
         for _ in 0..5 {
             if let Ok(Some(Ok(WsMessage::Text(txt)))) =
@@ -2886,14 +2633,8 @@ fn m3_concurrent_same_baseline_cas_publish_and_mismatched_candidate_rejected() {
 
     // 1. Wrong `expected_candidate_sha` MUST be rejected!
     let wrong_sha = "1".repeat(40);
-    let mismatch = safe_cas_publish_bundle(
-        &repo,
-        "main",
-        "wovra/m3-mismatch",
-        &baseline,
-        &wrong_sha,
-        &h1.bundle_bytes,
-    );
+    let mismatch =
+        safe_cas_publish_bundle(&repo, "main", "wovra/m3-mismatch", &baseline, &wrong_sha, &h1.bundle_bytes);
     assert!(matches!(mismatch, Err(RunnerError::CasConflict(_))));
 
     // 2. Two concurrent threads racing on the exact same review branch!
@@ -2967,12 +2708,9 @@ async fn m3_mid_upload_network_drop_preserves_pending_and_resumes_from_server_of
     // Send chunk 1 (1 MiB) so server persists partial upload at offset 1_048_576.
     let chunk1 = &blob[..1_048_576];
     let chunk1_sha = hex(&sha256(chunk1));
-    let tls_cfg = wovra_net::pki::mtls_client_config(
-        &id.home_cert_fp,
-        &id.client_cert_pem,
-        &id.client_key_pem,
-    )
-    .unwrap();
+    let tls_cfg =
+        wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
+            .unwrap();
     let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
     let sni = server_name_for_addr(&id.sync_addr).unwrap();
     let mut tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
@@ -3000,23 +2738,14 @@ async fn m3_mid_upload_network_drop_preserves_pending_and_resumes_from_server_of
 
     let pending_dir = dir.path().join("pending-uploads");
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
-        std::time::Instant::now() + Duration::from_secs(15),
-    ));
+    let (_dl_tx, dl_rx) =
+        tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_secs(15)));
     let id_up = id.clone();
     let blob_up = blob.clone();
     let pdir_up = pending_dir.clone();
     let upload_task = tokio::spawn(async move {
-        upload_artifact_with_resume_retry(
-            &id_up,
-            "main",
-            &blob_up,
-            &pdir_up,
-            "bundle",
-            &cancel_rx,
-            &dl_rx,
-        )
-        .await
+        upload_artifact_with_resume_retry(&id_up, "main", &blob_up, &pdir_up, "bundle", &cancel_rx, &dl_rx)
+            .await
     });
 
     // While Home is down, verify `.pending` artifact is durably preserved on disk!
@@ -3036,9 +2765,7 @@ async fn m3_mid_upload_network_drop_preserves_pending_and_resumes_from_server_of
     // Pending file cleaned up after completion!
     assert!(!pending_dir.join(format!("bundle-{digest}.pending")).exists());
 
-    let downloaded = download_artifact_bytes(&id, "main", &digest, &dir.path().join("dl"))
-        .await
-        .unwrap();
+    let downloaded = download_artifact_bytes(&id, "main", &digest, &dir.path().join("dl")).await.unwrap();
     assert_eq!(downloaded, blob);
 
     srv2.stop().await;
@@ -3093,14 +2820,9 @@ async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_re
     .unwrap();
 
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
-    let ver = verify_git_bundle_in_isolated_repo(
-        &repo,
-        &baseline,
-        &session.bundle_bytes,
-        "sh check.sh",
-        &iso,
-    )
-    .unwrap();
+    let ver =
+        verify_git_bundle_in_isolated_repo(&repo, &baseline, &session.bundle_bytes, "sh check.sh", &iso)
+            .unwrap();
     assert!(
         ver.passed,
         "private GIT_INDEX_FILE must exclude pre-staged outside.txt AND capture obsolete.txt deletion; log={}",
@@ -3109,11 +2831,11 @@ async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_re
 
     // P1-11 part 2: End-to-end `history_access: false` production RestrictedSnapshot handoff &
     // independent verification!
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-rsnap"))
-        .await
-        .unwrap();
-    let exec_id = pair_device(&srv, "r-snap-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
-    let ver_id = pair_device(&srv, "r-snap-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-rsnap")).await.unwrap();
+    let exec_id =
+        pair_device(&srv, "r-snap-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-snap-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     struct RestrictedSnapExecutor {
         root: PathBuf,
@@ -3138,7 +2860,9 @@ async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_re
                         baseline_commit: init.sha256,
                         result_commit_or_patch: out_snap.sha256,
                         toolchain: "restricted-snapshot".into(),
-                        test_cmd: payload.verify_cmd.unwrap_or_else(|| "grep -q restricted-snapshot-ok hello.txt".into()),
+                        test_cmd: payload
+                            .verify_cmd
+                            .unwrap_or_else(|| "grep -q restricted-snapshot-ok hello.txt".into()),
                         test_exit_code: 0,
                         log_object: log_sha,
                         bundle_or_patch_object: snap_sha,
@@ -3288,14 +3012,15 @@ async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_re
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(snap_ok, "history_access=false task must complete RestrictedSnapshot handoff & independent verification!");
+    assert!(
+        snap_ok,
+        "history_access=false task must complete RestrictedSnapshot handoff & independent verification!"
+    );
 
     r_exec.stop().await;
     r_ver.stop().await;
     srv.stop().await;
 }
-
-
 
 // =========================================================================
 // Gate 3 Round 3 Regression Tests (P0-1, P0-2, P0-3, P0-4, P0-6, P1-7, P1-8)
@@ -3314,31 +3039,20 @@ async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof(
         v1::{self, command::Kind, envelope::Body},
     };
 
-    let now = Now {
-        mono_ms: 0,
-        wall_ms: 1_750_000_000_000,
-    };
+    let now = Now { mono_ms: 0, wall_ms: 1_750_000_000_000 };
     let dir = tempfile::tempdir().unwrap();
     let old_dir = dir.path().join("old-home");
-    let old_srv = HomeServer::start(HomeServerConfig::local(&old_dir, "ws-p01-wss"))
-        .await
-        .unwrap();
+    let old_srv = HomeServer::start(HomeServerConfig::local(&old_dir, "ws-p01-wss")).await.unwrap();
     let old_st = old_srv.runtime().status(true).unwrap();
     let old_admin = old_srv.runtime().issue_local_operator_identity().unwrap();
     let bk_path = dir.path().join("p01.wovrabk");
     let pass = "P01-Wss-Bypass-Passphrase!";
-    old_srv
-        .runtime()
-        .create_encrypted_backup(&bk_path, pass)
-        .unwrap();
+    old_srv.runtime().create_encrypted_backup(&bk_path, pass).unwrap();
 
     let new_dir = dir.path().join("new-home");
-    let (db_r, _, _) =
-        restore_encrypted_backup(&bk_path, pass, &new_dir, "home-new-p01", now).unwrap();
+    let (db_r, _, _) = restore_encrypted_backup(&bk_path, pass, &new_dir, "home-new-p01", now).unwrap();
     drop(db_r);
-    let new_srv = HomeServer::start(HomeServerConfig::local(&new_dir, "ws-p01-wss"))
-        .await
-        .unwrap();
+    let new_srv = HomeServer::start(HomeServerConfig::local(&new_dir, "ws-p01-wss")).await.unwrap();
     assert_eq!(new_srv.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
     assert!(new_srv.runtime().isolation_proof().unwrap().is_none());
 
@@ -3346,18 +3060,13 @@ async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof(
 
     // Helper: send a WSS `ConfirmIsolation` command and return the response envelope body.
     async fn send_wss_confirm(id: &PairedIdentity, cmd_id: &str, evidence: &str) -> Body {
-        let tls_cfg = wovra_net::pki::mtls_client_config(
-            &id.home_cert_fp,
-            &id.client_cert_pem,
-            &id.client_key_pem,
-        )
-        .unwrap();
+        let tls_cfg =
+            wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
+                .unwrap();
         let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &id.workspace,
@@ -3370,22 +3079,16 @@ async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof(
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
 
         let cmd = freeze_command(
             cmd_id,
-            Kind::ConfirmIsolation(v1::ConfirmIsolation {
-                evidence: evidence.to_owned(),
-            }),
+            Kind::ConfirmIsolation(v1::ConfirmIsolation { evidence: evidence.to_owned() }),
         )
         .unwrap();
         let env = envelope(&id.workspace, cmd_id, Body::Command(cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         let WsMessage::Binary(bytes) = reply else {
             panic!("expected binary reply");
@@ -3403,12 +3106,7 @@ async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof(
     assert!(new_srv.runtime().isolation_proof().unwrap().is_none());
 
     // 2. Spoofed `;proof=sealed_receipt:...` suffix MUST be rejected!
-    let r2 = send_wss_confirm(
-        &mgr_id,
-        "cmd-bypass-spoof",
-        "forged;proof=sealed_receipt:deadbeef",
-    )
-    .await;
+    let r2 = send_wss_confirm(&mgr_id, "cmd-bypass-spoof", "forged;proof=sealed_receipt:deadbeef").await;
     assert!(
         matches!(r2, Body::Error(_)),
         "raw WSS ConfirmIsolation with forged suffix must be rejected, got: {r2:?}"
@@ -3454,71 +3152,49 @@ async fn m3_old_home_binds_single_successor_and_tolerates_restart_epoch_bump() {
     // (b) If old Home restarts normally after backup creation (bumping its running epoch above
     //     `backup_epoch`), sealing old Home produces `sealed_at_epoch > backup_epoch`, and the
     //     restored Home validates `sealed_at_epoch >= backup_epoch` and activates cleanly!
-    let now = Now {
-        mono_ms: 0,
-        wall_ms: 1_750_000_000_000,
-    };
+    let now = Now { mono_ms: 0, wall_ms: 1_750_000_000_000 };
     let dir = tempfile::tempdir().unwrap();
     let pass = "P02-Single-Successor-Pass!";
 
     // --- Part (a): single successor binding (B wins, C rejected) ---
     let old_dir = dir.path().join("old-a");
-    let old_srv = HomeServer::start(HomeServerConfig::local(&old_dir, "ws-p02-a"))
-        .await
-        .unwrap();
+    let old_srv = HomeServer::start(HomeServerConfig::local(&old_dir, "ws-p02-a")).await.unwrap();
     let old_st = old_srv.runtime().status(true).unwrap();
     let old_admin = old_srv.runtime().issue_local_operator_identity().unwrap();
     let bk_a = dir.path().join("bk-a.wovrabk");
-    old_srv
-        .runtime()
-        .create_encrypted_backup(&bk_a, pass)
-        .unwrap();
+    old_srv.runtime().create_encrypted_backup(&bk_a, pass).unwrap();
 
     let dir_b = dir.path().join("home-b");
     let dir_c = dir.path().join("home-c");
-    let (db_b, _, _) =
-        restore_encrypted_backup(&bk_a, pass, &dir_b, "home-successor-b", now).unwrap();
+    let (db_b, _, _) = restore_encrypted_backup(&bk_a, pass, &dir_b, "home-successor-b", now).unwrap();
     drop(db_b);
-    let (db_c, _, _) =
-        restore_encrypted_backup(&bk_a, pass, &dir_c, "home-successor-c", now).unwrap();
+    let (db_c, _, _) = restore_encrypted_backup(&bk_a, pass, &dir_c, "home-successor-c", now).unwrap();
     drop(db_c);
 
-    let srv_b = HomeServer::start(HomeServerConfig::local(&dir_b, "ws-p02-a"))
-        .await
-        .unwrap();
-    let srv_c = HomeServer::start(HomeServerConfig::local(&dir_c, "ws-p02-a"))
-        .await
-        .unwrap();
+    let srv_b = HomeServer::start(HomeServerConfig::local(&dir_b, "ws-p02-a")).await.unwrap();
+    let srv_c = HomeServer::start(HomeServerConfig::local(&dir_c, "ws-p02-a")).await.unwrap();
     let admin_b = srv_b.runtime().issue_local_operator_identity().unwrap();
     let admin_c = srv_c.runtime().issue_local_operator_identity().unwrap();
 
     // Precheck succeeds on B before sealing old Home.
-    admin_precheck_isolation(&admin_b, &old_st.home_id, old_st.home_epoch)
-        .await
-        .unwrap();
+    admin_precheck_isolation(&admin_b, &old_st.home_id, old_st.home_epoch).await.unwrap();
 
     let decl_b = fetch_signed_home_declaration(&admin_b).await.unwrap();
     let decl_c = fetch_signed_home_declaration(&admin_c).await.unwrap();
 
     // First seal binds B exclusively.
-    let (_, receipt_b1_opt) = observe_signed_home_over_mtls(&old_admin, &decl_b)
-        .await
-        .unwrap();
+    let (_, receipt_b1_opt) = observe_signed_home_over_mtls(&old_admin, &decl_b).await.unwrap();
     let receipt_b1 = receipt_b1_opt.expect("old Home must return SignedSealedReceipt for B");
     assert_eq!(receipt_b1.sealed_for_home_id, "home-successor-b");
     assert_eq!(old_srv.runtime().home_mode().unwrap(), HomeMode::Sealed);
 
     // Retry for the SAME successor B returns the exact same receipt idempotently.
-    let (_, receipt_b2_opt) = observe_signed_home_over_mtls(&old_admin, &decl_b)
-        .await
-        .unwrap();
+    let (_, receipt_b2_opt) = observe_signed_home_over_mtls(&old_admin, &decl_b).await.unwrap();
     let receipt_b2 = receipt_b2_opt.expect("idempotent retry for B must return receipt");
     assert_eq!(receipt_b1, receipt_b2);
 
     // Second successor C MUST be rejected with conflict (HTTP 409 / VersionConflict)!
-    let err_c = observe_signed_home_over_mtls(&old_admin, &decl_c)
-        .await
-        .unwrap_err();
+    let err_c = observe_signed_home_over_mtls(&old_admin, &decl_c).await.unwrap_err();
     let err_c_str = err_c.to_string();
     assert!(
         err_c_str.contains("already permanently sealed for successor")
@@ -3533,9 +3209,7 @@ async fn m3_old_home_binds_single_successor_and_tolerates_restart_epoch_bump() {
             .confirm_isolation(
                 &old_st.home_id,
                 old_st.home_epoch,
-                Some(IsolationProof::SealedReceipt {
-                    receipt: receipt_b1.clone(),
-                })
+                Some(IsolationProof::SealedReceipt { receipt: receipt_b1.clone() })
             )
             .is_err(),
         "C must reject a sealed receipt bound to B"
@@ -3548,9 +3222,7 @@ async fn m3_old_home_binds_single_successor_and_tolerates_restart_epoch_bump() {
         .confirm_isolation(
             &old_st.home_id,
             old_st.home_epoch,
-            Some(IsolationProof::SealedReceipt {
-                receipt: receipt_b1,
-            }),
+            Some(IsolationProof::SealedReceipt { receipt: receipt_b1 }),
         )
         .unwrap();
     assert_eq!(srv_b.runtime().home_mode().unwrap(), HomeMode::Active);
@@ -3561,45 +3233,31 @@ async fn m3_old_home_binds_single_successor_and_tolerates_restart_epoch_bump() {
 
     // --- Part (b): old Home restarts normally after backup (epoch advances) ---
     let old2_dir = dir.path().join("old-b");
-    let old2 = HomeServer::start(HomeServerConfig::local(&old2_dir, "ws-p02-b"))
-        .await
-        .unwrap();
+    let old2 = HomeServer::start(HomeServerConfig::local(&old2_dir, "ws-p02-b")).await.unwrap();
     let old2_st = old2.runtime().status(true).unwrap();
     let backup_home_id = old2_st.home_id;
     let backup_epoch = old2_st.home_epoch;
     let bk_b = dir.path().join("bk-b.wovrabk");
-    old2.runtime()
-        .create_encrypted_backup(&bk_b, pass)
-        .unwrap();
+    old2.runtime().create_encrypted_backup(&bk_b, pass).unwrap();
     old2.stop().await;
 
     // Normal restart bumps old Home's running epoch strictly above `backup_epoch`!
-    let old2_restarted = HomeServer::start(HomeServerConfig::local(&old2_dir, "ws-p02-b"))
-        .await
-        .unwrap();
+    let old2_restarted = HomeServer::start(HomeServerConfig::local(&old2_dir, "ws-p02-b")).await.unwrap();
     let restarted_epoch = old2_restarted.runtime().status(true).unwrap().home_epoch;
     assert!(
         restarted_epoch > backup_epoch,
         "normal restart must advance old Home epoch ({restarted_epoch} > {backup_epoch})"
     );
-    let old2_admin = old2_restarted
-        .runtime()
-        .issue_local_operator_identity()
-        .unwrap();
+    let old2_admin = old2_restarted.runtime().issue_local_operator_identity().unwrap();
 
     let new2_dir = dir.path().join("new-b");
-    let (db_new2, _, _) =
-        restore_encrypted_backup(&bk_b, pass, &new2_dir, "home-new-p02-b", now).unwrap();
+    let (db_new2, _, _) = restore_encrypted_backup(&bk_b, pass, &new2_dir, "home-new-p02-b", now).unwrap();
     drop(db_new2);
-    let new2 = HomeServer::start(HomeServerConfig::local(&new2_dir, "ws-p02-b"))
-        .await
-        .unwrap();
+    let new2 = HomeServer::start(HomeServerConfig::local(&new2_dir, "ws-p02-b")).await.unwrap();
     let new2_admin = new2.runtime().issue_local_operator_identity().unwrap();
     let decl_new2 = fetch_signed_home_declaration(&new2_admin).await.unwrap();
 
-    let (_, receipt2_opt) = observe_signed_home_over_mtls(&old2_admin, &decl_new2)
-        .await
-        .unwrap();
+    let (_, receipt2_opt) = observe_signed_home_over_mtls(&old2_admin, &decl_new2).await.unwrap();
     let receipt2 = receipt2_opt.expect("sealing restarted old Home must return receipt");
     assert_eq!(receipt2.sealed_at_epoch, restarted_epoch);
     assert!(receipt2.sealed_at_epoch > backup_epoch);
@@ -3708,13 +3366,8 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
     cfg.tick_interval_ms = 40;
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let r_id = pair_device(
-        &srv,
-        "r-p03-selfcheck",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let r_id =
+        pair_device(&srv, "r-p03-selfcheck", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     // Sub-check 1: cancelled upload aborts immediately without uploading!
     let (_tx_c, rx_c) = tokio::sync::watch::channel(true);
@@ -3832,10 +3485,7 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
         "self-check kill must happen promptly at stop-line, elapsed {:?}",
         t0.elapsed()
     );
-    assert!(
-        !uploaded.load(Ordering::SeqCst),
-        "aborted self-check must NEVER upload artifacts"
-    );
+    assert!(!uploaded.load(Ordering::SeqCst), "aborted self-check must NEVER upload artifacts");
 
     tokio::time::sleep(Duration::from_millis(150)).await;
     let rdb = wovra_store::RunnerDb::open(&rdb_path, "r-p03-selfcheck", Durability::Full).unwrap();
@@ -3885,20 +3535,10 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
     };
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let mobile_id = pair_device(
-        &srv,
-        "mobile-p04",
-        vec![Role::Read, Role::Submit],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let claude_id = pair_device(
-        &srv,
-        "r-claude-only",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let mobile_id =
+        pair_device(&srv, "mobile-p04", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
+    let claude_id =
+        pair_device(&srv, "r-claude-only", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
     let claude_launches = Arc::new(AtomicUsize::new(0));
     let r_claude = RunnerAgent::start(RunnerConfig::new(
@@ -3939,13 +3579,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
     .unwrap();
 
     for _ in 0..30 {
-        if srv
-            .runtime()
-            .list_runners()
-            .unwrap()
-            .iter()
-            .any(|r| r.device_id == "r-claude-only" && r.online)
-        {
+        if srv.runtime().list_runners().unwrap().iter().any(|r| r.device_id == "r-claude-only" && r.online) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -3962,9 +3596,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
         let tcp = TcpStream::connect(&mobile_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&mobile_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", mobile_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", mobile_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &mobile_id.workspace,
@@ -3977,9 +3609,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
 
         let cmd = freeze_command(
@@ -3998,9 +3628,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
         )
         .unwrap();
         let env = envelope(&mobile_id.workspace, "m-p04-sub", Body::Command(cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
     }
 
@@ -4024,19 +3652,11 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
     // Advance repo HEAD to commit B while the task is still queued!
     fs::write(repo.join("hello.txt"), "advanced-to-commit-B\n").unwrap();
     let _ = git_safe(&repo).args(["add", "-A"]).output().unwrap();
-    let _ = git_safe(&repo)
-        .args(["commit", "-m", "advance HEAD to B"])
-        .output()
-        .unwrap();
-    let commit_b = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let _ = git_safe(&repo).args(["commit", "-m", "advance HEAD to B"]).output().unwrap();
+    let commit_b =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
     assert_ne!(commit_a, commit_b);
 
     // Connect a `codex` executor (that records the baseline it received from `ctx.payload`) + verifier!
@@ -4051,10 +3671,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
             let obs = Arc::clone(&self.observed_baseline);
             Box::pin(async move {
                 let pl = ctx.payload.expect("frozen payload required");
-                let base = pl
-                    .baseline_commit
-                    .clone()
-                    .expect("frozen baseline_commit required");
+                let base = pl.baseline_commit.clone().expect("frozen baseline_commit required");
                 *obs.lock().unwrap() = Some(base.clone());
                 let handoff = create_git_bundle_from_worktree_scoped(
                     &repo,
@@ -4068,8 +3685,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
                     },
                 )?;
                 let bundle_sha =
-                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes)
-                        .await?;
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
                 let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"ok\n").await?;
                 Ok(TaskExecutionOutput {
                     manifest: ArtifactManifest {
@@ -4091,20 +3707,10 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
         }
     }
 
-    let codex_id = pair_device(
-        &srv,
-        "r-codex-p04",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let ver_id = pair_device(
-        &srv,
-        "r-ver-p04",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let codex_id =
+        pair_device(&srv, "r-codex-p04", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-ver-p04", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let r_codex = RunnerAgent::start(RunnerConfig::new(
         "r-codex-p04",
         codex_id,
@@ -4223,23 +3829,13 @@ fn m3_restricted_snapshot_uses_frozen_baseline_and_verifier_rejects_out_of_scope
     fs::write(repo.join("outside.txt"), "secret-at-B\n").unwrap();
     let _ = git_safe(&repo).args(["add", "-A"]).output().unwrap();
     let _ = git_safe(&repo).args(["commit", "-m", "commit B"]).output().unwrap();
-    let commit_b = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let commit_b =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
     // 1. Restricted snapshot from frozen commit A reads commit A's `hello.txt`, NOT commit B's!
-    let snap_a = create_restricted_snapshot_from_git_commit(
-        &repo,
-        &commit_a,
-        &["hello.txt".into()],
-    )
-    .unwrap();
+    let snap_a = create_restricted_snapshot_from_git_commit(&repo, &commit_a, &["hello.txt".into()]).unwrap();
     let ext_a = dir.path().join("ext-a");
     let files_a = extract_restricted_snapshot(&snap_a.bytes, &ext_a).unwrap();
     assert_eq!(files_a, vec!["hello.txt".to_owned()]);
@@ -4304,11 +3900,7 @@ fn m3_restricted_snapshot_uses_frozen_baseline_and_verifier_rejects_out_of_scope
     );
 
     // 2c. RestrictedSnapshot containing `outside.txt` MUST be rejected BEFORE running `test_cmd`!
-    let bad_snap = create_restricted_snapshot(
-        &repo,
-        &["hello.txt".into(), "outside.txt".into()],
-    )
-    .unwrap();
+    let bad_snap = create_restricted_snapshot(&repo, &["hello.txt".into(), "outside.txt".into()]).unwrap();
     let snap_res = verify_restricted_snapshot_in_isolated_dir_checked(
         &bad_snap.bytes,
         "true",
@@ -4335,13 +3927,13 @@ async fn m3_duplicate_task_id_submit_never_overwrites_verified_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     let baseline = init_sample_git_repo(&repo);
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-p17"))
-        .await
-        .unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-p17")).await.unwrap();
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
-    let exec_id = pair_device(&srv, "r-p17-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
-    let ver_id = pair_device(&srv, "r-p17-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let exec_id =
+        pair_device(&srv, "r-p17-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-p17-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let r_exec = RunnerAgent::start(RunnerConfig::new(
         "r-p17-exec",
@@ -4507,8 +4099,6 @@ async fn m3_duplicate_task_id_submit_never_overwrites_verified_metadata() {
     srv.stop().await;
 }
 
-
-
 struct RetryingOutageVerifier {
     baseline_repo: PathBuf,
     srv_rt: Arc<wovra_net::HomeRuntime>,
@@ -4580,8 +4170,10 @@ async fn m3_verifier_object_transfer_outage_releases_without_failing_task_and_re
     let srv = HomeServer::start(cfg).await.unwrap();
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
-    let exec_id = pair_device(&srv, "r-p18-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
-    let ver_id = pair_device(&srv, "r-p18-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let exec_id =
+        pair_device(&srv, "r-p18-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-p18-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let ver_attempts = Arc::new(AtomicUsize::new(0));
     let hit_outage = Arc::new(AtomicBool::new(false));
@@ -4712,10 +4304,7 @@ async fn m3_verifier_object_transfer_outage_releases_without_failing_task_and_re
         .into_iter()
         .find(|x| x.task_id == sub.task_id)
         .unwrap();
-    assert_eq!(
-        during.state, "verifying",
-        "transient object transfer 503 must NEVER mark task failed!"
-    );
+    assert_eq!(during.state, "verifying", "transient object transfer 503 must NEVER mark task failed!");
 
     // Restore object transfer endpoint -> Home re-dispatches -> task verifies & succeeds!
     srv.runtime().set_object_http_unavailable_for_test(false);
@@ -4745,7 +4334,6 @@ async fn m3_verifier_object_transfer_outage_releases_without_failing_task_and_re
     srv.stop().await;
 }
 
-
 // =========================================================================
 // Gate 3 Round 4 Regression Tests (P0-2, P0-3, P0-4, P1-6)
 // =========================================================================
@@ -4760,18 +4348,13 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
     // (b) After old Home seals for successor B, if successor B restarts BEFORE calling
     //     `ConfirmIsolation` (advancing B's running epoch while preserving `restore_instance_id`),
     //     BOTH idempotent retry against sealed old Home AND B's existing receipt still activate B!
-    let now = Now {
-        mono_ms: 0,
-        wall_ms: 1_750_000_000_000,
-    };
+    let now = Now { mono_ms: 0, wall_ms: 1_750_000_000_000 };
     let dir = tempfile::tempdir().unwrap();
     let pass = "P02-RestoreInstanceId-Pass!";
 
     // --- Part (a): Two restores using the EXACT SAME `new_home_id` ---
     let old_dir = dir.path().join("old-same-name");
-    let old_srv = HomeServer::start(HomeServerConfig::local(&old_dir, "ws-p02-inst"))
-        .await
-        .unwrap();
+    let old_srv = HomeServer::start(HomeServerConfig::local(&old_dir, "ws-p02-inst")).await.unwrap();
     let old_st = old_srv.runtime().status(true).unwrap();
     let old_admin = old_srv.runtime().issue_local_operator_identity().unwrap();
     let bk = dir.path().join("same-name.wovrabk");
@@ -4779,11 +4362,9 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
 
     let dir_1 = dir.path().join("restore-copy-1");
     let dir_2 = dir.path().join("restore-copy-2");
-    let (db1, _, sum1) =
-        restore_encrypted_backup(&bk, pass, &dir_1, "home-same-name", now).unwrap();
+    let (db1, _, sum1) = restore_encrypted_backup(&bk, pass, &dir_1, "home-same-name", now).unwrap();
     drop(db1);
-    let (db2, _, sum2) =
-        restore_encrypted_backup(&bk, pass, &dir_2, "home-same-name", now).unwrap();
+    let (db2, _, sum2) = restore_encrypted_backup(&bk, pass, &dir_2, "home-same-name", now).unwrap();
     drop(db2);
     assert!(sum1.restore_instance_id.as_deref().is_some_and(|s| !s.is_empty()));
     assert!(sum2.restore_instance_id.as_deref().is_some_and(|s| !s.is_empty()));
@@ -4792,12 +4373,8 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
         "each backup restore MUST mint a fresh unique restore_instance_id"
     );
 
-    let srv_1 = HomeServer::start(HomeServerConfig::local(&dir_1, "ws-p02-inst"))
-        .await
-        .unwrap();
-    let srv_2 = HomeServer::start(HomeServerConfig::local(&dir_2, "ws-p02-inst"))
-        .await
-        .unwrap();
+    let srv_1 = HomeServer::start(HomeServerConfig::local(&dir_1, "ws-p02-inst")).await.unwrap();
+    let srv_2 = HomeServer::start(HomeServerConfig::local(&dir_2, "ws-p02-inst")).await.unwrap();
     // Both restored copies share the EXACT same `home_id` AND identical startup `home_epoch`!
     assert_eq!(srv_1.runtime().status(true).unwrap().home_id, "home-same-name");
     assert_eq!(srv_2.runtime().status(true).unwrap().home_id, "home-same-name");
@@ -4813,16 +4390,12 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
     assert_ne!(decl_1.restore_instance_id, decl_2.restore_instance_id);
 
     // First copy seals old Home and gets a receipt bound to `decl_1.restore_instance_id`.
-    let (_, r1_opt) = observe_signed_home_over_mtls(&old_admin, &decl_1)
-        .await
-        .unwrap();
+    let (_, r1_opt) = observe_signed_home_over_mtls(&old_admin, &decl_1).await.unwrap();
     let receipt_1 = r1_opt.expect("first restore copy must receive SignedSealedReceipt");
     assert_eq!(receipt_1.sealed_for_restore_instance_id, decl_1.restore_instance_id);
 
     // Second copy with the SAME `home_id` MUST be rejected by old Home!
-    let err_2 = observe_signed_home_over_mtls(&old_admin, &decl_2)
-        .await
-        .unwrap_err();
+    let err_2 = observe_signed_home_over_mtls(&old_admin, &decl_2).await.unwrap_err();
     assert!(
         err_2.to_string().contains("already permanently sealed for successor"),
         "second same-name restore MUST be rejected by sealed old Home, got: {err_2}"
@@ -4835,9 +4408,7 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
             .confirm_isolation(
                 &old_st.home_id,
                 old_st.home_epoch,
-                Some(IsolationProof::SealedReceipt {
-                    receipt: receipt_1.clone(),
-                }),
+                Some(IsolationProof::SealedReceipt { receipt: receipt_1.clone() }),
             )
             .is_err(),
         "second same-name restore MUST NOT activate with first copy's receipt!"
@@ -4861,47 +4432,35 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
 
     // --- Part (b): New Home B restarts AFTER old Home A sealed for B, BEFORE ConfirmIsolation ---
     let old_b_dir = dir.path().join("old-restart-succ");
-    let old_b = HomeServer::start(HomeServerConfig::local(&old_b_dir, "ws-p02-succ"))
-        .await
-        .unwrap();
+    let old_b = HomeServer::start(HomeServerConfig::local(&old_b_dir, "ws-p02-succ")).await.unwrap();
     let old_b_st = old_b.runtime().status(true).unwrap();
     let old_b_admin = old_b.runtime().issue_local_operator_identity().unwrap();
     let bk_b = dir.path().join("succ-restart.wovrabk");
     old_b.runtime().create_encrypted_backup(&bk_b, pass).unwrap();
 
     let succ_dir = dir.path().join("succ-home-b");
-    let (db_s, _, _) =
-        restore_encrypted_backup(&bk_b, pass, &succ_dir, "home-succ-restart", now).unwrap();
+    let (db_s, _, _) = restore_encrypted_backup(&bk_b, pass, &succ_dir, "home-succ-restart", now).unwrap();
     drop(db_s);
 
-    let succ_first = HomeServer::start(HomeServerConfig::local(&succ_dir, "ws-p02-succ"))
-        .await
-        .unwrap();
+    let succ_first = HomeServer::start(HomeServerConfig::local(&succ_dir, "ws-p02-succ")).await.unwrap();
     let epoch_before = succ_first.runtime().status(true).unwrap().home_epoch;
     let succ_admin_1 = succ_first.runtime().issue_local_operator_identity().unwrap();
     let decl_before = fetch_signed_home_declaration(&succ_admin_1).await.unwrap();
 
     // Seal old Home A for successor B!
-    let (_, rb_opt) = observe_signed_home_over_mtls(&old_b_admin, &decl_before)
-        .await
-        .unwrap();
+    let (_, rb_opt) = observe_signed_home_over_mtls(&old_b_admin, &decl_before).await.unwrap();
     let receipt_before = rb_opt.expect("old Home A must issue receipt for successor B");
     assert_eq!(old_b.runtime().home_mode().unwrap(), HomeMode::Sealed);
 
     // Restart successor B BEFORE calling ConfirmIsolation (its running epoch increments!).
     succ_first.stop().await;
-    let succ_restarted = HomeServer::start(HomeServerConfig::local(&succ_dir, "ws-p02-succ"))
-        .await
-        .unwrap();
+    let succ_restarted = HomeServer::start(HomeServerConfig::local(&succ_dir, "ws-p02-succ")).await.unwrap();
     let epoch_after = succ_restarted.runtime().status(true).unwrap().home_epoch;
     assert!(
         epoch_after > epoch_before,
         "restarting successor B must advance its running epoch ({epoch_after} > {epoch_before})"
     );
-    let succ_admin_2 = succ_restarted
-        .runtime()
-        .issue_local_operator_identity()
-        .unwrap();
+    let succ_admin_2 = succ_restarted.runtime().issue_local_operator_identity().unwrap();
     let decl_after = fetch_signed_home_declaration(&succ_admin_2).await.unwrap();
     assert_eq!(
         decl_before.restore_instance_id, decl_after.restore_instance_id,
@@ -4909,9 +4468,7 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
     );
 
     // Retry sealing from restarted B returns the exact same receipt idempotently!
-    let (_, rb_retry_opt) = observe_signed_home_over_mtls(&old_b_admin, &decl_after)
-        .await
-        .unwrap();
+    let (_, rb_retry_opt) = observe_signed_home_over_mtls(&old_b_admin, &decl_after).await.unwrap();
     let receipt_retry = rb_retry_opt.expect("retry from restarted successor B must succeed");
     assert_eq!(receipt_before, receipt_retry);
 
@@ -4921,9 +4478,7 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
         .confirm_isolation(
             &old_b_st.home_id,
             old_b_st.home_epoch,
-            Some(IsolationProof::SealedReceipt {
-                receipt: receipt_before,
-            }),
+            Some(IsolationProof::SealedReceipt { receipt: receipt_before }),
         )
         .unwrap();
     assert_eq!(succ_restarted.runtime().home_mode().unwrap(), HomeMode::Active);
@@ -4950,22 +4505,11 @@ fn m3_restricted_snapshot_publish_rejects_moved_target_head_even_when_caller_pas
     // Advance `main` from A to B!
     fs::write(repo.join("other.txt"), "moved-to-B\n").unwrap();
     assert!(git_safe(&repo).args(["add", "-A"]).status().unwrap().success());
-    assert!(
-        git_safe(&repo)
-            .args(["commit", "-m", "advance main to B"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let commit_b = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    assert!(git_safe(&repo).args(["commit", "-m", "advance main to B"]).status().unwrap().success());
+    let commit_b =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
     assert_ne!(commit_a, commit_b);
 
     // Caller tries to replay snapshot verified on A by passing `expected_target_head = commit_b`!
@@ -5020,11 +4564,7 @@ fn m3_restricted_snapshot_publish_rejects_moved_target_head_even_when_caller_pas
 
     // Confirm ZERO review branches were created!
     let refs = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["for-each-ref", "--format=%(refname)"])
-            .output()
-            .unwrap()
-            .stdout,
+        &git_safe(&repo).args(["for-each-ref", "--format=%(refname)"]).output().unwrap().stdout,
     )
     .into_owned();
     assert!(!refs.contains("wovra/m3-stale-replay"));
@@ -5056,21 +4596,12 @@ fn m3_restricted_snapshot_preserves_omitted_dangling_symlink_while_applying_expl
             .unwrap()
             .success()
     );
-    let baseline = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
-    let allowed = vec![
-        "hello.txt".to_owned(),
-        "remove_me.txt".to_owned(),
-        "broken.link".to_owned(),
-    ];
+    let allowed = vec!["hello.txt".to_owned(), "remove_me.txt".to_owned(), "broken.link".to_owned()];
     let init_snap = create_restricted_snapshot_from_git_commit(&repo, &baseline, &allowed).unwrap();
     assert!(init_snap.included_paths.contains(&"hello.txt".to_owned()));
     assert!(init_snap.included_paths.contains(&"remove_me.txt".to_owned()));
@@ -5092,8 +4623,7 @@ fn m3_restricted_snapshot_preserves_omitted_dangling_symlink_while_applying_expl
 
     let baseline_delivered: BTreeSet<String> = init_snap.included_paths.iter().cloned().collect();
     let out_snap =
-        create_restricted_snapshot_with_baseline(&work, &allowed, Some(&baseline_delivered))
-            .unwrap();
+        create_restricted_snapshot_with_baseline(&work, &allowed, Some(&baseline_delivered)).unwrap();
     assert_eq!(out_snap.included_paths, vec!["hello.txt".to_owned()]);
     assert_eq!(out_snap.deleted_paths, vec!["remove_me.txt".to_owned()]);
     assert!(
@@ -5116,20 +4646,13 @@ fn m3_restricted_snapshot_preserves_omitted_dangling_symlink_while_applying_expl
     )
     .unwrap();
 
-    let hello_out = git_safe(&repo)
-        .args(["show", "refs/heads/wovra/m3-p04-dangling:hello.txt"])
-        .output()
-        .unwrap();
+    let hello_out =
+        git_safe(&repo).args(["show", "refs/heads/wovra/m3-p04-dangling:hello.txt"]).output().unwrap();
     assert!(hello_out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&hello_out.stdout),
-        "baseline-v1\nupdated-safely\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&hello_out.stdout), "baseline-v1\nupdated-safely\n");
 
-    let rm_out = git_safe(&repo)
-        .args(["show", "refs/heads/wovra/m3-p04-dangling:remove_me.txt"])
-        .output()
-        .unwrap();
+    let rm_out =
+        git_safe(&repo).args(["show", "refs/heads/wovra/m3-p04-dangling:remove_me.txt"]).output().unwrap();
     assert!(!rm_out.status.success(), "explicitly deleted remove_me.txt must be deleted");
 
     let link_tree = git_safe(&repo)
@@ -5142,14 +4665,9 @@ fn m3_restricted_snapshot_preserves_omitted_dangling_symlink_while_applying_expl
         tree_line.starts_with("120000 "),
         "omitted dangling symlink MUST remain intact as mode 120000 symlink, got: {tree_line:?}"
     );
-    let link_target = git_safe(&repo)
-        .args(["show", "refs/heads/wovra/m3-p04-dangling:broken.link"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&link_target.stdout),
-        "nonexistent-target-keep-me"
-    );
+    let link_target =
+        git_safe(&repo).args(["show", "refs/heads/wovra/m3-p04-dangling:broken.link"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&link_target.stdout), "nonexistent-target-keep-me");
 }
 
 #[cfg(unix)]
@@ -5174,15 +4692,10 @@ fn m3_git_diff_no_renames_rejects_cross_scope_rename_in_executor_and_verifier() 
             .unwrap()
             .success()
     );
-    let baseline = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
     // 1. Construct a Git bundle that performs an exact 100% rename `git mv secret/outside.txt allowed/inside.txt`!
     let bundle_handoff = create_git_bundle_from_worktree(
@@ -5273,12 +4786,10 @@ async fn m3_symbolic_baseline_resolved_to_oid_at_submit_and_publish_rejects_move
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
     // Sub-check A: Home WITHOUT `repo_dir` MUST reject symbolic `repo_baseline: "main"`!
-    let srv_no_repo = HomeServer::start(HomeServerConfig::local(
-        dir.path().join("home-norepo"),
-        "ws-p01-norepo",
-    ))
-    .await
-    .unwrap();
+    let srv_no_repo =
+        HomeServer::start(HomeServerConfig::local(dir.path().join("home-norepo"), "ws-p01-norepo"))
+            .await
+            .unwrap();
     let sym_err = srv_no_repo
         .runtime()
         .submit_m3_task(M3TaskSubmitSpec {
@@ -5331,14 +4842,8 @@ async fn m3_symbolic_baseline_resolved_to_oid_at_submit_and_publish_rejects_move
             history_access: false,
         })
         .unwrap();
-    let frozen_pl = srv
-        .runtime()
-        .get_task_payload(&sub.task_id)
-        .unwrap()
-        .expect("frozen payload must exist");
-    let frozen_oid = frozen_pl
-        .baseline_commit
-        .expect("frozen baseline_commit must be resolved");
+    let frozen_pl = srv.runtime().get_task_payload(&sub.task_id).unwrap().expect("frozen payload must exist");
+    let frozen_oid = frozen_pl.baseline_commit.expect("frozen baseline_commit must be resolved");
     assert_eq!(
         frozen_oid, commit_a,
         "Home must resolve symbolic 'main' to immutable OID commit_a at submit time!"
@@ -5362,22 +4867,11 @@ async fn m3_symbolic_baseline_resolved_to_oid_at_submit_and_publish_rejects_move
     // Advance `main` from A to B!
     fs::write(repo.join("advanced.txt"), "commit-B\n").unwrap();
     assert!(git_safe(&repo).args(["add", "-A"]).status().unwrap().success());
-    assert!(
-        git_safe(&repo)
-            .args(["commit", "-m", "advance main to B"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let commit_b = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    assert!(git_safe(&repo).args(["commit", "-m", "advance main to B"]).status().unwrap().success());
+    let commit_b =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
     assert_ne!(commit_a, commit_b);
 
     // Publish with `expected_target_head = commit_b` MUST BE REJECTED because frozen OID is `commit_a`!
@@ -5415,16 +4909,10 @@ async fn m3_symbolic_baseline_resolved_to_oid_at_submit_and_publish_rejects_move
             && pub_sym_err.to_string().contains("symbolic refs"),
         "publisher must reject symbolic refs directly, got: {pub_sym_err:?}"
     );
-    let dummy_bundle = create_git_bundle_from_worktree(
-        &repo,
-        &commit_a,
-        "att-sym-ver",
-        "sym ver",
-        |d| {
-            fs::write(d.join("hello.txt"), "x\n")?;
-            Ok(())
-        },
-    )
+    let dummy_bundle = create_git_bundle_from_worktree(&repo, &commit_a, "att-sym-ver", "sym ver", |d| {
+        fs::write(d.join("hello.txt"), "x\n")?;
+        Ok(())
+    })
     .unwrap();
     let ver_sym_err = verify_git_bundle_in_isolated_repo_checked(
         &repo,
@@ -5474,19 +4962,15 @@ fn m3_restricted_snapshot_permission_denied_aborts_packing_never_marks_deleted_w
     fs::write(&unreadable_file, "secret-content\n").unwrap();
     fs::write(&del_file, "delete-me\n").unwrap();
 
-    let allowed = vec![
-        "sub/keep.txt".to_owned(),
-        "unreadable.txt".to_owned(),
-        "remove_me.txt".to_owned(),
-    ];
+    let allowed = vec!["sub/keep.txt".to_owned(), "unreadable.txt".to_owned(), "remove_me.txt".to_owned()];
     let baseline_delivered: BTreeSet<String> = allowed.iter().cloned().collect();
 
     // Case 1: `chmod 000` on parent directory `sub/` -> statting `sub/keep.txt` hits `PermissionDenied`!
     {
         let _guard = ChmodRestoreGuard(vec![(sub.clone(), 0o755)]);
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
-        let err = create_restricted_snapshot_with_baseline(&root, &allowed, Some(&baseline_delivered))
-            .unwrap_err();
+        let err =
+            create_restricted_snapshot_with_baseline(&root, &allowed, Some(&baseline_delivered)).unwrap_err();
         match err {
             RunnerError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {}
             other => panic!(
@@ -5499,8 +4983,8 @@ fn m3_restricted_snapshot_permission_denied_aborts_packing_never_marks_deleted_w
     {
         let _guard = ChmodRestoreGuard(vec![(unreadable_file.clone(), 0o644)]);
         fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o000)).unwrap();
-        let err = create_restricted_snapshot_with_baseline(&root, &allowed, Some(&baseline_delivered))
-            .unwrap_err();
+        let err =
+            create_restricted_snapshot_with_baseline(&root, &allowed, Some(&baseline_delivered)).unwrap_err();
         match err {
             RunnerError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {}
             other => panic!(
@@ -5511,9 +4995,7 @@ fn m3_restricted_snapshot_permission_denied_aborts_packing_never_marks_deleted_w
 
     // Case 3: Genuine deletion (`fs::remove_file`) triggers `ErrorKind::NotFound` -> cleanly recorded in `deleted_paths`!
     fs::remove_file(&del_file).unwrap();
-    let snap =
-        create_restricted_snapshot_with_baseline(&root, &allowed, Some(&baseline_delivered))
-            .unwrap();
+    let snap = create_restricted_snapshot_with_baseline(&root, &allowed, Some(&baseline_delivered)).unwrap();
     assert_eq!(snap.deleted_paths, vec!["remove_me.txt".to_owned()]);
     assert!(snap.included_paths.contains(&"sub/keep.txt".to_owned()));
     assert!(snap.included_paths.contains(&"unreadable.txt".to_owned()));
@@ -5558,27 +5040,17 @@ async fn m3_live_policy_reload_narrowing_update_deletion_and_corruption_without_
     let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-p03-live");
     cfg.project_defaults = ProjectTaskDefaults::from_workspace_dir(repo.clone());
     let srv = HomeServer::start(cfg).await.unwrap();
-    let mobile_id = pair_device(
-        &srv,
-        "mob-p03",
-        vec![Role::Read, Role::Submit],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let mobile_id =
+        pair_device(&srv, "mob-p03", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
 
     async fn send_plain_wss_submit(id: &PairedIdentity, cmd_id: &str, task_id: &str) -> Body {
-        let tls_cfg = wovra_net::pki::mtls_client_config(
-            &id.home_cert_fp,
-            &id.client_cert_pem,
-            &id.client_key_pem,
-        )
-        .unwrap();
+        let tls_cfg =
+            wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
+                .unwrap();
         let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &id.workspace,
@@ -5591,9 +5063,7 @@ async fn m3_live_policy_reload_narrowing_update_deletion_and_corruption_without_
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
         let cmd = freeze_command(
             cmd_id,
@@ -5611,9 +5081,7 @@ async fn m3_live_policy_reload_narrowing_update_deletion_and_corruption_without_
         )
         .unwrap();
         let env = envelope(&id.workspace, cmd_id, Body::Command(cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         let WsMessage::Binary(bytes) = reply else {
             panic!("expected binary reply");
@@ -5694,10 +5162,7 @@ async fn m3_live_policy_reload_narrowing_update_deletion_and_corruption_without_
     // Task 1's already-frozen payload MUST remain untouched (v1 + [a.txt, b.txt])!
     let pl1_again = srv.runtime().get_task_payload(&t1.task_id).unwrap().unwrap();
     assert_eq!(pl1_again.verify_cmd.as_deref(), Some("sh check_v1.sh"));
-    assert_eq!(
-        pl1_again.allowed_paths,
-        vec!["a.txt".to_owned(), "b.txt".to_owned()]
-    );
+    assert_eq!(pl1_again.allowed_paths, vec!["a.txt".to_owned(), "b.txt".to_owned()]);
 
     // 3. Corrupt `.wovra/verify.json` with an unknown field (`deny_unknown_fields`!) -> FAIL CLOSED!
     fs::write(
@@ -5805,30 +5270,21 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
     let _ = init_sample_git_repo(&repo);
     fs::write(repo.join("hang.sh"), "#!/bin/sh\nsleep 30\n").unwrap();
     assert!(git_safe(&repo).args(["add", "hang.sh"]).status().unwrap().success());
-    assert!(
-        git_safe(&repo)
-            .args(["commit", "-m", "add hang.sh"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let baseline = String::from_utf8_lossy(
-        &git_safe(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    assert!(git_safe(&repo).args(["commit", "-m", "add hang.sh"]).status().unwrap().success());
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
     let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-p15");
     cfg.tick_interval_ms = 50;
     let srv = HomeServer::start(cfg).await.unwrap();
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
-    let exec_id = pair_device(&srv, "r-p15-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
-    let ver_id = pair_device(&srv, "r-p15-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let exec_id =
+        pair_device(&srv, "r-p15-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-p15-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     // --- Part 1: Hanging verification test killed promptly by async exec timeout ---
     struct HangingTimedVerifier {
@@ -5849,9 +5305,8 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
                 )
                 .await?;
                 let (_c_tx, c_rx) = tokio::sync::watch::channel(false);
-                let (_d_tx, d_rx) = tokio::sync::watch::channel(Some(
-                    std::time::Instant::now() + Duration::from_millis(600),
-                ));
+                let (_d_tx, d_rx) =
+                    tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_millis(600)));
                 let res = verify_git_bundle_in_isolated_repo_async(
                     &repo,
                     &ctx.manifest.baseline_commit,
@@ -5946,10 +5401,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
             launch_counter: Arc::new(AtomicUsize::new(0)),
             exit_delay_ms: 0,
         }),
-        Arc::new(HangingTimedVerifier {
-            repo: repo.clone(),
-            killed_flag: Arc::clone(&killed_flag),
-        }),
+        Arc::new(HangingTimedVerifier { repo: repo.clone(), killed_flag: Arc::clone(&killed_flag) }),
     ))
     .await
     .unwrap();
@@ -6033,10 +5485,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
     // Wait until task2 finishes execution and enters `verifying` (waiting for r-p15-ver).
     for _ in 0..80 {
         let tasks = srv.runtime().list_m3_tasks(Some("main")).unwrap();
-        if tasks
-            .iter()
-            .any(|t| t.task_id == sub2.task_id && t.state == "verifying")
-        {
+        if tasks.iter().any(|t| t.task_id == sub2.task_id && t.state == "verifying") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -6046,18 +5495,13 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
         id: &PairedIdentity,
         iso: &wovra_runner::PlatformIsolation,
     ) -> tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>> {
-        let tls_cfg = wovra_net::pki::mtls_client_config(
-            &id.home_cert_fp,
-            &id.client_cert_pem,
-            &id.client_key_pem,
-        )
-        .unwrap();
+        let tls_cfg =
+            wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
+                .unwrap();
         let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/runner", id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/runner", id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &id.workspace,
@@ -6070,9 +5514,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
         let caps = RunnerCapabilities {
             os: iso.os.clone(),
@@ -6089,9 +5531,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
             ..Default::default()
         };
         ws.send(WsMessage::Text(
-            serde_json::to_string(&RunnerControlFrame::RegisterCapabilities(caps))
-                .unwrap()
-                .into(),
+            serde_json::to_string(&RunnerControlFrame::RegisterCapabilities(caps)).unwrap().into(),
         ))
         .await
         .unwrap();
@@ -6155,16 +5595,10 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
             assignment_id: asg2.assignment_id.clone(),
         },
     ] {
-        ws2.send(WsMessage::Text(serde_json::to_string(&stale).unwrap().into()))
-            .await
-            .unwrap();
+        ws2.send(WsMessage::Text(serde_json::to_string(&stale).unwrap().into())).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let after_stale = srv
-        .runtime()
-        .get_verification_assignment(&sub2.task_id)
-        .unwrap()
-        .unwrap();
+    let after_stale = srv.runtime().get_verification_assignment(&sub2.task_id).unwrap().unwrap();
     assert_eq!(
         after_stale.dispatched_at_ms, asg2.dispatched_at_ms,
         "stale VerifyRenew with old assignment_id/attempt_id/rev MUST NOT advance dispatched_at_ms!"
@@ -6177,15 +5611,9 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
         rev: asg2.rev,
         assignment_id: asg2.assignment_id.clone(),
     };
-    ws2.send(WsMessage::Text(serde_json::to_string(&live_renew).unwrap().into()))
-        .await
-        .unwrap();
+    ws2.send(WsMessage::Text(serde_json::to_string(&live_renew).unwrap().into())).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let after_live = srv
-        .runtime()
-        .get_verification_assignment(&sub2.task_id)
-        .unwrap()
-        .unwrap();
+    let after_live = srv.runtime().get_verification_assignment(&sub2.task_id).unwrap().unwrap();
     assert!(
         after_live.dispatched_at_ms > asg2.dispatched_at_ms,
         "matching live VerifyRenew MUST advance dispatched_at_ms ({} > {})",
@@ -6201,11 +5629,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
         assignment_id: asg1.assignment_id.clone(),
         reason: "stale release from old assignment".into(),
     };
-    ws2.send(WsMessage::Text(
-        serde_json::to_string(&stale_release).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws2.send(WsMessage::Text(serde_json::to_string(&stale_release).unwrap().into())).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     let after_stale_rel = srv
         .runtime()
@@ -6233,11 +5657,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
         log_object: None,
         summary: "stale assignment report".into(),
     };
-    ws2.send(WsMessage::Text(
-        serde_json::to_string(&stale_report).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws2.send(WsMessage::Text(serde_json::to_string(&stale_report).unwrap().into())).await.unwrap();
     let mut got_stale_reject_ack = false;
     for _ in 0..8 {
         if let Ok(Some(Ok(WsMessage::Text(txt)))) =
@@ -6253,38 +5673,23 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
             && attempt_id == asg2.attempt_id
             && assignment_id == asg1.assignment_id
         {
-            assert!(
-                !accepted,
-                "stale VerifyReport with old assignment_id MUST be rejected (accepted=false)"
-            );
+            assert!(!accepted, "stale VerifyReport with old assignment_id MUST be rejected (accepted=false)");
             got_stale_reject_ack = true;
             break;
         }
     }
+    assert!(got_stale_reject_ack, "Home must send VerifyReportAck(accepted=false) for stale assignment_id");
     assert!(
-        got_stale_reject_ack,
-        "Home must send VerifyReportAck(accepted=false) for stale assignment_id"
-    );
-    assert!(
-        srv.runtime()
-            .verify_receipt(&asg2.task_id, &asg2.attempt_id, "r-p15-ver")
-            .unwrap()
-            .is_none(),
+        srv.runtime().verify_receipt(&asg2.task_id, &asg2.attempt_id, "r-p15-ver").unwrap().is_none(),
         "rejected stale VerifyReport MUST NOT write m3_verify_receipt"
     );
     assert_eq!(
-        srv.runtime()
-            .get_verification_assignment(&sub2.task_id)
-            .unwrap()
-            .unwrap()
-            .assignment_id,
+        srv.runtime().get_verification_assignment(&sub2.task_id).unwrap().unwrap().assignment_id,
         asg2.assignment_id
     );
 
     // P1-4: Live VerifyReport carrying exact `asg2.assignment_id` + real uploaded log commits cleanly!
-    let live_log_sha = upload_artifact_bytes(&ver_id, "main", b"live verify ok\n")
-        .await
-        .unwrap();
+    let live_log_sha = upload_artifact_bytes(&ver_id, "main", b"live verify ok\n").await.unwrap();
     let parsed_manifest: ArtifactManifest = serde_json::from_str(&asg2.manifest_json).unwrap();
     let live_report = RunnerControlFrame::VerifyReport {
         task_id: asg2.task_id.clone(),
@@ -6298,11 +5703,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
         log_object: Some(live_log_sha),
         summary: "live assignment report".into(),
     };
-    ws2.send(WsMessage::Text(
-        serde_json::to_string(&live_report).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws2.send(WsMessage::Text(serde_json::to_string(&live_report).unwrap().into())).await.unwrap();
     let mut got_live_ack = false;
     for _ in 0..8 {
         if let Ok(Some(Ok(WsMessage::Text(txt)))) =
@@ -6326,20 +5727,13 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
     assert!(got_live_ack, "live VerifyReport with asg2.assignment_id must commit");
 
     // Post-commit: stale `asg1` replay is STILL rejected (accepted=false), while `asg2` replay is idempotent (accepted=true)!
-    ws2.send(WsMessage::Text(
-        serde_json::to_string(&stale_report).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws2.send(WsMessage::Text(serde_json::to_string(&stale_report).unwrap().into())).await.unwrap();
     let mut stale_after_commit_rejected = false;
     for _ in 0..8 {
         if let Ok(Some(Ok(WsMessage::Text(txt)))) =
             tokio::time::timeout(Duration::from_secs(2), ws2.next()).await
-            && let Ok(RunnerControlFrame::VerifyReportAck {
-                assignment_id,
-                accepted,
-                ..
-            }) = serde_json::from_str::<RunnerControlFrame>(txt.as_str())
+            && let Ok(RunnerControlFrame::VerifyReportAck { assignment_id, accepted, .. }) =
+                serde_json::from_str::<RunnerControlFrame>(txt.as_str())
             && assignment_id == asg1.assignment_id
         {
             assert!(!accepted);
@@ -6349,20 +5743,13 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
     }
     assert!(stale_after_commit_rejected);
 
-    ws2.send(WsMessage::Text(
-        serde_json::to_string(&live_report).unwrap().into(),
-    ))
-    .await
-    .unwrap();
+    ws2.send(WsMessage::Text(serde_json::to_string(&live_report).unwrap().into())).await.unwrap();
     let mut live_replay_acked = false;
     for _ in 0..8 {
         if let Ok(Some(Ok(WsMessage::Text(txt)))) =
             tokio::time::timeout(Duration::from_secs(2), ws2.next()).await
-            && let Ok(RunnerControlFrame::VerifyReportAck {
-                assignment_id,
-                accepted,
-                ..
-            }) = serde_json::from_str::<RunnerControlFrame>(txt.as_str())
+            && let Ok(RunnerControlFrame::VerifyReportAck { assignment_id, accepted, .. }) =
+                serde_json::from_str::<RunnerControlFrame>(txt.as_str())
             && assignment_id == asg2.assignment_id
             && accepted
         {
@@ -6387,8 +5774,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
 ///       replay exact same frame -> MUST return idempotent `Accepted` (while a brand-new command_id
 ///       referencing the deleted branch fails).
 #[tokio::test]
-async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruption_and_branch_deletion()
-{
+async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruption_and_branch_deletion() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_protocol::{
@@ -6401,36 +5787,23 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
     let commit_a = init_sample_git_repo(&repo);
     let wovra_dir = repo.join(".wovra");
     fs::create_dir_all(&wovra_dir).unwrap();
-    fs::write(
-        wovra_dir.join("verify.json"),
-        serde_json::json!({ "verify_cmd": "sh check.sh" }).to_string(),
-    )
-    .unwrap();
+    fs::write(wovra_dir.join("verify.json"), serde_json::json!({ "verify_cmd": "sh check.sh" }).to_string())
+        .unwrap();
 
     let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-r6-p01");
     cfg.project_defaults = ProjectTaskDefaults::from_workspace_dir(repo.clone());
     let srv = HomeServer::start(cfg).await.unwrap();
-    let mobile = pair_device(
-        &srv,
-        "mob-r6-p01",
-        vec![Role::Read, Role::Submit],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let mobile =
+        pair_device(&srv, "mob-r6-p01", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
 
     async fn send_raw_cmd(id: &PairedIdentity, frame: v1::CommandFrame) -> Body {
-        let tls_cfg = wovra_net::pki::mtls_client_config(
-            &id.home_cert_fp,
-            &id.client_cert_pem,
-            &id.client_key_pem,
-        )
-        .unwrap();
+        let tls_cfg =
+            wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
+                .unwrap();
         let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &id.workspace,
@@ -6443,15 +5816,11 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
         let msg_id = format!("m-{}", frame.command_id);
         let env = envelope(&id.workspace, msg_id, Body::Command(frame));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         let WsMessage::Binary(bytes) = reply else {
             panic!("expected binary reply");
@@ -6537,18 +5906,9 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
     );
 
     // (b) Restore valid policy, commit plain Submit with explicit branch, then DELETE branch, then replay!
-    fs::write(
-        wovra_dir.join("verify.json"),
-        serde_json::json!({ "verify_cmd": "sh check.sh" }).to_string(),
-    )
-    .unwrap();
-    assert!(
-        git_safe(&repo)
-            .args(["branch", "feat-r6-ephemeral", &commit_a])
-            .status()
-            .unwrap()
-            .success()
-    );
+    fs::write(wovra_dir.join("verify.json"), serde_json::json!({ "verify_cmd": "sh check.sh" }).to_string())
+        .unwrap();
+    assert!(git_safe(&repo).args(["branch", "feat-r6-ephemeral", &commit_a]).status().unwrap().success());
     let frame_b = freeze_command(
         "cmd-r6-branch",
         Kind::Submit(v1::Submit {
@@ -6570,13 +5930,7 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
     assert_eq!(pl_b.baseline_commit.as_deref(), Some(commit_a.as_str()));
 
     // Delete the explicit baseline branch!
-    assert!(
-        git_safe(&repo)
-            .args(["branch", "-D", "feat-r6-ephemeral"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(git_safe(&repo).args(["branch", "-D", "feat-r6-ephemeral"]).status().unwrap().success());
 
     // Replay EXACT same frame after branch deletion -> MUST return idempotent Accepted!
     let r2_replay = send_raw_cmd(&mobile, frame_b).await;
@@ -6629,11 +5983,8 @@ async fn m3_auto_routing_applies_live_policy_isolation_and_routes_to_eligible_ru
     let baseline = init_sample_git_repo(&repo);
     let wovra_dir = repo.join(".wovra");
     fs::create_dir_all(&wovra_dir).unwrap();
-    fs::write(
-        wovra_dir.join("verify.json"),
-        serde_json::json!({ "verify_cmd": "sh check.sh" }).to_string(),
-    )
-    .unwrap();
+    fs::write(wovra_dir.join("verify.json"), serde_json::json!({ "verify_cmd": "sh check.sh" }).to_string())
+        .unwrap();
     fs::write(
         wovra_dir.join("m3-policy.json"),
         serde_json::json!({ "default_isolation": "workspace_sandbox" }).to_string(),
@@ -6645,20 +5996,10 @@ async fn m3_auto_routing_applies_live_policy_isolation_and_routes_to_eligible_ru
     cfg.project_defaults = ProjectTaskDefaults::from_workspace_dir(repo.clone());
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let a_id = pair_device(
-        &srv,
-        "r-a-worktree",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let b_id = pair_device(
-        &srv,
-        "r-b-sandbox",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let a_id =
+        pair_device(&srv, "r-a-worktree", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let b_id =
+        pair_device(&srv, "r-b-sandbox", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let exec_impl: Arc<dyn TaskExecutor> = Arc::new(GitBundleExecutor {
         sender_repo: repo.clone(),
@@ -6811,41 +6152,23 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
     )
     .unwrap();
     assert!(git_safe(&repo).args(["add", "grandchild_pipe.sh"]).status().unwrap().success());
-    assert!(
-        git_safe(&repo)
-            .args(["commit", "-m", "add grandchild pipe script"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let baseline = String::from_utf8(
-        git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_owned();
+    assert!(git_safe(&repo).args(["commit", "-m", "add grandchild pipe script"]).status().unwrap().success());
+    let baseline = String::from_utf8(git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
 
     // Part A: Direct `run_sandboxed_command_async` check — verifies bounded drain + grandchild PGID kill!
     let direct_work = dir.path().join("direct-work");
     fs::create_dir_all(&direct_work).unwrap();
-    fs::copy(
-        repo.join("grandchild_pipe.sh"),
-        direct_work.join("grandchild_pipe.sh"),
-    )
-    .unwrap();
+    fs::copy(repo.join("grandchild_pipe.sh"), direct_work.join("grandchild_pipe.sh")).unwrap();
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let (_dl_tx, dl_rx) =
         tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_millis(800)));
     let t_direct = std::time::Instant::now();
-    let res = run_sandboxed_command_async(
-        &direct_work,
-        "sh",
-        &["grandchild_pipe.sh"],
-        &iso,
-        cancel_rx,
-        dl_rx,
-    )
-    .await;
+    let res =
+        run_sandboxed_command_async(&direct_work, "sh", &["grandchild_pipe.sh"], &iso, cancel_rx, dl_rx)
+            .await;
     assert!(
         matches!(res, Err(RunnerError::Cancelled(_))),
         "leaked grandchild holding stdout past deadline MUST trigger bounded cancellation, got: {res:?}"
@@ -6864,10 +6187,7 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
             .args(["-0", &gc_pid.to_string()])
             .status()
             .is_ok_and(|s| s.success());
-        assert!(
-            !alive,
-            "background grandchild pid {gc_pid} holding stdout MUST be killed by PGID SIGKILL!"
-        );
+        assert!(!alive, "background grandchild pid {gc_pid} holding stdout MUST be killed by PGID SIGKILL!");
     }
 
     // Part A-2 (R7 P1-1): Grandchild inherits ONLY `stderr` (`>/dev/null`), so `stdout_task`
@@ -6882,19 +6202,11 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
         )
         .unwrap();
         let (_c_tx, c_rx) = tokio::sync::watch::channel(false);
-        let (_d_tx, d_rx) = tokio::sync::watch::channel(Some(
-            std::time::Instant::now() + Duration::from_millis(800),
-        ));
+        let (_d_tx, d_rx) =
+            tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_millis(800)));
         let t_err = std::time::Instant::now();
-        let res_err = run_sandboxed_command_async(
-            &stderr_work,
-            "sh",
-            &["stderr_only.sh"],
-            &iso,
-            c_rx,
-            d_rx,
-        )
-        .await;
+        let res_err =
+            run_sandboxed_command_async(&stderr_work, "sh", &["stderr_only.sh"], &iso, c_rx, d_rx).await;
         assert!(
             matches!(res_err, Err(RunnerError::Cancelled(_))),
             "grandchild holding ONLY stderr past deadline must cancel cleanly without JoinHandle panic, got: {res_err:?}"
@@ -6904,20 +6216,14 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
             "stderr-only grandchild must NOT hang 30s, elapsed {:?}",
             t_err.elapsed()
         );
-        let gc_pid: u32 = fs::read_to_string(stderr_work.join("grandchild_stderr.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let gc_pid: u32 =
+            fs::read_to_string(stderr_work.join("grandchild_stderr.pid")).unwrap().trim().parse().unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         let alive = std::process::Command::new("kill")
             .args(["-0", &gc_pid.to_string()])
             .status()
             .is_ok_and(|s| s.success());
-        assert!(
-            !alive,
-            "stderr-only grandchild pid {gc_pid} MUST be killed by PGID SIGKILL!"
-        );
+        assert!(!alive, "stderr-only grandchild pid {gc_pid} MUST be killed by PGID SIGKILL!");
     }
 
     // Part A-3 (R7 P1-1): Detached grandchild closes BOTH stdout AND stderr (`</dev/null >/dev/null 2>&1`),
@@ -6932,19 +6238,11 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
         )
         .unwrap();
         let (_c_tx, c_rx) = tokio::sync::watch::channel(false);
-        let (_d_tx, d_rx) = tokio::sync::watch::channel(Some(
-            std::time::Instant::now() + Duration::from_secs(10),
-        ));
-        let out = run_sandboxed_command_async(
-            &detached_work,
-            "sh",
-            &["detached_gc.sh"],
-            &iso,
-            c_rx,
-            d_rx,
-        )
-        .await
-        .expect("normal exit after both pipes close must return Ok(Output)");
+        let (_d_tx, d_rx) =
+            tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_secs(10)));
+        let out = run_sandboxed_command_async(&detached_work, "sh", &["detached_gc.sh"], &iso, c_rx, d_rx)
+            .await
+            .expect("normal exit after both pipes close must return Ok(Output)");
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("normal_exit_ok"));
         let gc_pid: u32 = fs::read_to_string(detached_work.join("grandchild_detached.pid"))
@@ -6967,20 +6265,10 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
     let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-r6-p12");
     cfg.tick_interval_ms = 50;
     let srv = HomeServer::start(cfg).await.unwrap();
-    let exec_id = pair_device(
-        &srv,
-        "r-p12-exec",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let ver_id = pair_device(
-        &srv,
-        "r-p12-ver",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let exec_id =
+        pair_device(&srv, "r-p12-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-p12-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     struct BoundedGrandchildVerifier {
         repo: PathBuf,
@@ -6996,13 +6284,9 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
                     &ctx.work_dir.join("dl"),
                 )
                 .await?;
-                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
-                    std::time::Instant::now() + Duration::from_millis(800),
-                ));
-                let cmd = ctx
-                    .expected_verify_cmd
-                    .as_deref()
-                    .unwrap_or("sh grandchild_pipe.sh");
+                let (_dl_tx, dl_rx) =
+                    tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_millis(800)));
+                let cmd = ctx.expected_verify_cmd.as_deref().unwrap_or("sh grandchild_pipe.sh");
                 match verify_git_bundle_in_isolated_repo_async(
                     &repo,
                     &ctx.manifest.baseline_commit,
@@ -7142,7 +6426,6 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
     srv.stop().await;
 }
 
-
 /// Gate 3 R6 P1-3 regression:
 /// Cancelling a task while it is in `Verifying` MUST:
 ///   1. Delete `m3_verification_assignment` inside the SAME SQLite transaction as `Cancel`;
@@ -7172,38 +6455,20 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
     let _baseline0 = init_sample_git_repo(&repo);
     fs::write(repo.join("hang_cancel.sh"), "#!/bin/sh\nsleep 30\n").unwrap();
     assert!(git_safe(&repo).args(["add", "hang_cancel.sh"]).status().unwrap().success());
-    assert!(
-        git_safe(&repo)
-            .args(["commit", "-m", "add hang cancel script"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let baseline = String::from_utf8(
-        git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_owned();
+    assert!(git_safe(&repo).args(["commit", "-m", "add hang cancel script"]).status().unwrap().success());
+    let baseline = String::from_utf8(git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
 
     let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-r6-p13");
     cfg.tick_interval_ms = 50;
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let exec_id = pair_device(
-        &srv,
-        "r-p13-exec",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let ver_id = pair_device(
-        &srv,
-        "r-p13-ver",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let exec_id =
+        pair_device(&srv, "r-p13-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-p13-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let client_id = pair_device(
         &srv,
         "cli-p13-cancel",
@@ -7248,13 +6513,9 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
                     ctx.manifest_digest.clone(),
                 ));
                 started.notify_one();
-                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
-                    std::time::Instant::now() + Duration::from_secs(60),
-                ));
-                let cmd = ctx
-                    .expected_verify_cmd
-                    .as_deref()
-                    .unwrap_or("sh hang_cancel.sh");
+                let (_dl_tx, dl_rx) =
+                    tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_secs(60)));
+                let cmd = ctx.expected_verify_cmd.as_deref().unwrap_or("sh hang_cancel.sh");
                 let res = verify_git_bundle_in_isolated_repo_async(
                     &repo,
                     &ctx.manifest.baseline_commit,
@@ -7375,18 +6636,10 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
         .await
         .expect("verifier must start running sh hang_cancel.sh");
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let (tid, aid, ver_rev, asg_id, mdig) = captured
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("captured assignment details");
+    let (tid, aid, ver_rev, asg_id, mdig) =
+        captured.lock().unwrap().clone().expect("captured assignment details");
     assert_eq!(tid, sub.task_id);
-    assert!(
-        srv.runtime()
-            .get_verification_assignment(&tid)
-            .unwrap()
-            .is_some()
-    );
+    assert!(srv.runtime().get_verification_assignment(&tid).unwrap().is_some());
 
     // Send `Cancel` over WSS while verification is actively executing!
     let cancel_t0 = std::time::Instant::now();
@@ -7400,9 +6653,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
         let tcp = TcpStream::connect(&client_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&client_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", client_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", client_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &client_id.workspace,
@@ -7415,9 +6666,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
         let cancel_cmd = freeze_command(
             "cmd-cancel-verifying",
@@ -7429,9 +6678,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
         )
         .unwrap();
         let env = envelope(&client_id.workspace, "m-cancel", Body::Command(cancel_cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         let WsMessage::Binary(bytes) = reply else {
             panic!("expected binary reply");
@@ -7442,10 +6689,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
 
     // 1. `m3_verification_assignment` MUST be immediately deleted in the same SQLite tx as Cancel!
     assert!(
-        srv.runtime()
-            .get_verification_assignment(&tid)
-            .unwrap()
-            .is_none(),
+        srv.runtime().get_verification_assignment(&tid).unwrap().is_none(),
         "Cancel during Verifying MUST atomically delete m3_verification_assignment!"
     );
 
@@ -7475,9 +6719,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
         let tcp = TcpStream::connect(&ver_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&ver_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/runner", ver_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let late_renew = RunnerControlFrame::VerifyRenew {
             task_id: tid.clone(),
@@ -7485,9 +6727,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
             rev: ver_rev,
             assignment_id: asg_id.clone(),
         };
-        ws.send(WsMessage::Text(serde_json::to_string(&late_renew).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Text(serde_json::to_string(&late_renew).unwrap().into())).await.unwrap();
         let late_report = RunnerControlFrame::VerifyReport {
             task_id: tid.clone(),
             attempt_id: aid.clone(),
@@ -7500,26 +6740,17 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
             log_object: None,
             summary: "late verify pass after cancel".into(),
         };
-        ws.send(WsMessage::Text(serde_json::to_string(&late_report).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Text(serde_json::to_string(&late_report).unwrap().into())).await.unwrap();
         let mut saw_rejected_ack = false;
         for _ in 0..8 {
             if let Ok(Some(Ok(WsMessage::Text(txt)))) =
                 tokio::time::timeout(Duration::from_secs(2), ws.next()).await
-                && let Ok(RunnerControlFrame::VerifyReportAck {
-                    task_id,
-                    assignment_id,
-                    accepted,
-                    ..
-                }) = serde_json::from_str::<RunnerControlFrame>(txt.as_str())
+                && let Ok(RunnerControlFrame::VerifyReportAck { task_id, assignment_id, accepted, .. }) =
+                    serde_json::from_str::<RunnerControlFrame>(txt.as_str())
                 && task_id == tid
                 && assignment_id == asg_id
             {
-                assert!(
-                    !accepted,
-                    "late VerifyReport after Cancel MUST be rejected (accepted=false)"
-                );
+                assert!(!accepted, "late VerifyReport after Cancel MUST be rejected (accepted=false)");
                 saw_rejected_ack = true;
                 break;
             }
@@ -7529,37 +6760,22 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
     }
 
     assert!(
-        srv.runtime()
-            .get_verification_assignment(&tid)
-            .unwrap()
-            .is_none(),
+        srv.runtime().get_verification_assignment(&tid).unwrap().is_none(),
         "late VerifyRenew MUST NOT resurrect cancelled verification assignment"
     );
     assert!(
-        srv.runtime()
-            .verify_receipt(&tid, &aid, "r-p13-ver")
-            .unwrap()
-            .is_none(),
+        srv.runtime().verify_receipt(&tid, &aid, "r-p13-ver").unwrap().is_none(),
         "late VerifyReport after Cancel MUST NOT write m3_verify_receipt"
     );
-    let task_view = srv
-        .runtime()
-        .list_m3_tasks(Some("main"))
-        .unwrap()
-        .into_iter()
-        .find(|t| t.task_id == tid)
-        .unwrap();
+    let task_view =
+        srv.runtime().list_m3_tasks(Some("main")).unwrap().into_iter().find(|t| t.task_id == tid).unwrap();
     assert_eq!(task_view.state, "cancelled");
-    assert_ne!(
-        task_view.verification_status, "verified",
-        "cancelled task MUST NEVER be marked verified!"
-    );
+    assert_ne!(task_view.verification_status, "verified", "cancelled task MUST NEVER be marked verified!");
 
     r_exec.stop().await;
     r_ver.stop().await;
     srv.stop().await;
 }
-
 
 /// Gate 3 R7 P1-2 regression:
 ///   Part A: Long-running verification A is running -> verifier WSS disconnects -> Runner IMMEDIATELY
@@ -7592,27 +6808,13 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
     cfg.tick_interval_ms = 50;
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let exec_id = pair_device(
-        &srv,
-        "r-r7-p12-exec",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let ver_id = pair_device(
-        &srv,
-        "r-r7-p12-ver",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let client_id = pair_device(
-        &srv,
-        "cli-r7-p12",
-        vec![Role::Read, Role::Submit, Role::Manage],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let exec_id =
+        pair_device(&srv, "r-r7-p12-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-r7-p12-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let client_id =
+        pair_device(&srv, "cli-r7-p12", vec![Role::Read, Role::Submit, Role::Manage], SessionAccessSpec::All)
+            .await;
 
     let run_records: Arc<Mutex<Vec<(String, PathBuf)>>> = Arc::new(Mutex::new(Vec::new()));
     let run_exited: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
@@ -7629,17 +6831,10 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
                 let run_dir = ctx.work_dir.join(format!("ver-{}", ctx.assignment_id));
                 fs::create_dir_all(&run_dir)?;
                 let pid_file = run_dir.join("ver.pid");
-                fs::write(
-                    run_dir.join("sleep_pid.sh"),
-                    "#!/bin/sh\necho $$ > ver.pid\nsleep 30\n",
-                )?;
-                run_records
-                    .lock()
-                    .unwrap()
-                    .push((ctx.assignment_id.clone(), pid_file));
-                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
-                    std::time::Instant::now() + Duration::from_secs(60),
-                ));
+                fs::write(run_dir.join("sleep_pid.sh"), "#!/bin/sh\necho $$ > ver.pid\nsleep 30\n")?;
+                run_records.lock().unwrap().push((ctx.assignment_id.clone(), pid_file));
+                let (_dl_tx, dl_rx) =
+                    tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_secs(60)));
                 let res = run_sandboxed_command_async(
                     &run_dir,
                     "sh",
@@ -7833,9 +7028,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
         let tcp = TcpStream::connect(&client_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&client_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", client_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", client_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &client_id.workspace,
@@ -7848,9 +7041,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
         let cancel_cmd = freeze_command(
             "cmd-r7-p12-cancel",
@@ -7862,9 +7053,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
         )
         .unwrap();
         let env = envelope(&client_id.workspace, "m-r7-p12-c", Body::Command(cancel_cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         let WsMessage::Binary(bytes) = reply else {
             panic!("expected binary reply");
@@ -7908,9 +7097,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
         let tcp = TcpStream::connect(&ver_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&ver_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/runner", ver_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let stale_renew = RunnerControlFrame::VerifyRenew {
             task_id: sub.task_id.clone(),
@@ -7918,21 +7105,13 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
             rev: ver_rev,
             assignment_id: asg_a.clone(),
         };
-        ws.send(WsMessage::Text(
-            serde_json::to_string(&stale_renew).unwrap().into(),
-        ))
-        .await
-        .unwrap();
+        ws.send(WsMessage::Text(serde_json::to_string(&stale_renew).unwrap().into())).await.unwrap();
         let mut saw_verify_cancel = false;
         for _ in 0..8 {
             if let Ok(Some(Ok(WsMessage::Text(txt)))) =
                 tokio::time::timeout(Duration::from_secs(2), ws.next()).await
-                && let Ok(RunnerControlFrame::VerifyCancel {
-                    task_id,
-                    attempt_id,
-                    assignment_id,
-                    ..
-                }) = serde_json::from_str::<RunnerControlFrame>(txt.as_str())
+                && let Ok(RunnerControlFrame::VerifyCancel { task_id, attempt_id, assignment_id, .. }) =
+                    serde_json::from_str::<RunnerControlFrame>(txt.as_str())
                 && task_id == sub.task_id
                 && attempt_id == "att-stale"
                 && assignment_id == asg_a
@@ -7952,7 +7131,6 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
     r_ver.stop().await;
     srv.stop().await;
 }
-
 
 /// Gate 3 R7 P1-3 regression:
 ///   Part A: Pause Home right AFTER registering `m3_verification_assignment` and BEFORE sending
@@ -7986,27 +7164,13 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
     cfg.tick_interval_ms = 50;
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let exec_id = pair_device(
-        &srv,
-        "r-r7-p13-exec",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let ver_id = pair_device(
-        &srv,
-        "r-r7-p13-ver",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let client_id = pair_device(
-        &srv,
-        "cli-r7-p13",
-        vec![Role::Read, Role::Submit, Role::Manage],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let exec_id =
+        pair_device(&srv, "r-r7-p13-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id =
+        pair_device(&srv, "r-r7-p13-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let client_id =
+        pair_device(&srv, "cli-r7-p13", vec![Role::Read, Role::Submit, Role::Manage], SessionAccessSpec::All)
+            .await;
 
     let verifier_launches = Arc::new(AtomicUsize::new(0));
     struct CountingVerifier {
@@ -8080,9 +7244,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
         },
         iso.clone(),
         exec_impl,
-        Arc::new(CountingVerifier {
-            launches: Arc::clone(&verifier_launches),
-        }),
+        Arc::new(CountingVerifier { launches: Arc::clone(&verifier_launches) }),
     ))
     .await
     .unwrap();
@@ -8143,9 +7305,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
         let tcp = TcpStream::connect(&client_id.sync_addr).await.unwrap();
         let sni = server_name_for_addr(&client_id.sync_addr).unwrap();
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-        let req = format!("wss://{}/v1/sync", client_id.sync_addr)
-            .into_client_request()
-            .unwrap();
+        let req = format!("wss://{}/v1/sync", client_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
         let hello = envelope(
             &client_id.workspace,
@@ -8158,9 +7318,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
                 cursors: Default::default(),
             }),
         );
-        ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
         let _ = ws.next().await;
         let cancel_cmd = freeze_command(
             "cmd-r7-p13-cancel",
@@ -8172,9 +7330,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
         )
         .unwrap();
         let env = envelope(&client_id.workspace, "m-r7-p13-c", Body::Command(cancel_cmd));
-        ws.send(WsMessage::Binary(encode(&env).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         let WsMessage::Binary(bytes) = reply else {
             panic!("expected binary reply");
@@ -8205,8 +7361,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
         test_exit_code: 0,
         log_object: String::new(),
         handoff_kind: HandoffKind::GitBundle,
-        bundle_or_patch_object: "0000000000000000000000000000000000000000000000000000000000000000"
-            .into(),
+        bundle_or_patch_object: "0000000000000000000000000000000000000000000000000000000000000000".into(),
         omitted_items: vec![],
     };
     let manifest_json = serde_json::to_string(&dummy_manifest).unwrap();
@@ -8282,20 +7437,9 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
     cfg.tick_interval_ms = 50;
     let srv = HomeServer::start(cfg).await.unwrap();
 
-    let exec_id = pair_device(
-        &srv,
-        "r-r8-exec",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
-    let ver_id = pair_device(
-        &srv,
-        "r-r8-ver",
-        vec![Role::Read, Role::Execute],
-        SessionAccessSpec::All,
-    )
-    .await;
+    let exec_id =
+        pair_device(&srv, "r-r8-exec", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let ver_id = pair_device(&srv, "r-r8-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
     let seen_assignments: Arc<Mutex<Vec<(String, String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let allow_finish_asg2 = Arc::new(tokio::sync::Notify::new());
@@ -8319,11 +7463,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
             Box::pin(async move {
                 let run_idx = {
                     let mut g = seen.lock().unwrap();
-                    g.push((
-                        ctx.assignment_id.clone(),
-                        ctx.attempt_id.clone(),
-                        ctx.rev,
-                    ));
+                    g.push((ctx.assignment_id.clone(), ctx.attempt_id.clone(), ctx.rev));
                     g.len()
                 };
                 if run_idx == 1 {
@@ -8360,9 +7500,8 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
                     &ctx.work_dir.join("dl-r8"),
                 )
                 .await?;
-                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
-                    std::time::Instant::now() + Duration::from_secs(30),
-                ));
+                let (_dl_tx, dl_rx) =
+                    tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_secs(30)));
                 let res = verify_git_bundle_in_isolated_repo_async(
                     &repo,
                     &ctx.manifest.baseline_commit,
@@ -8374,12 +7513,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
                     dl_rx,
                 )
                 .await?;
-                let log_sha = upload_artifact_bytes(
-                    &ctx.identity,
-                    &ctx.session,
-                    &res.log_bytes,
-                )
-                .await?;
+                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
                 Ok(TaskVerificationOutput {
                     passed: res.passed,
                     exit_code: res.exit_code,
@@ -8505,9 +7639,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
     let tcp = TcpStream::connect(&ver_id.sync_addr).await.unwrap();
     let sni = server_name_for_addr(&ver_id.sync_addr).unwrap();
     let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-    let req = format!("wss://{}/v1/runner", ver_id.sync_addr)
-        .into_client_request()
-        .unwrap();
+    let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
     let (mut probe_ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
 
     // 1. Wrong `rev` (`asg2, rev + 99`) -> rejected as InvalidRequest, NO VerifyCancel pushed!
@@ -8517,21 +7649,13 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
         rev: asg2_rev + 99,
         assignment_id: asg2_id.clone(),
     };
-    probe_ws
-        .send(WsMessage::Text(
-            serde_json::to_string(&bad_rev_renew).unwrap().into(),
-        ))
-        .await
-        .unwrap();
+    probe_ws.send(WsMessage::Text(serde_json::to_string(&bad_rev_renew).unwrap().into())).await.unwrap();
     let got_on_bad_rev = tokio::time::timeout(Duration::from_millis(250), probe_ws.next()).await;
     assert!(
         got_on_bad_rev.is_err(),
         "wrong-rev VerifyRenew for live asg2 MUST NOT push VerifyCancel, got: {got_on_bad_rev:?}"
     );
-    assert!(
-        !asg2_cancelled.load(Ordering::SeqCst),
-        "wrong-rev VerifyRenew MUST NOT cancel live asg2!"
-    );
+    assert!(!asg2_cancelled.load(Ordering::SeqCst), "wrong-rev VerifyRenew MUST NOT cancel live asg2!");
 
     // 2. Empty `assignment_id` (`""`) -> rejected as InvalidRequest, NO VerifyCancel pushed!
     let empty_asg_renew = RunnerControlFrame::VerifyRenew {
@@ -8540,12 +7664,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
         rev: asg2_rev,
         assignment_id: String::new(),
     };
-    probe_ws
-        .send(WsMessage::Text(
-            serde_json::to_string(&empty_asg_renew).unwrap().into(),
-        ))
-        .await
-        .unwrap();
+    probe_ws.send(WsMessage::Text(serde_json::to_string(&empty_asg_renew).unwrap().into())).await.unwrap();
     let got_on_empty = tokio::time::timeout(Duration::from_millis(250), probe_ws.next()).await;
     assert!(
         got_on_empty.is_err(),
@@ -8575,21 +7694,13 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
         rev: asg2_rev,
         assignment_id: asg1_id.clone(),
     };
-    probe_ws
-        .send(WsMessage::Text(
-            serde_json::to_string(&stale_asg1_renew).unwrap().into(),
-        ))
-        .await
-        .unwrap();
+    probe_ws.send(WsMessage::Text(serde_json::to_string(&stale_asg1_renew).unwrap().into())).await.unwrap();
     let mut saw_asg1_cancel = false;
     for _ in 0..5 {
         if let Ok(Some(Ok(WsMessage::Text(txt)))) =
             tokio::time::timeout(Duration::from_secs(2), probe_ws.next()).await
-            && let Ok(RunnerControlFrame::VerifyCancel {
-                task_id,
-                assignment_id,
-                ..
-            }) = serde_json::from_str::<RunnerControlFrame>(txt.as_str())
+            && let Ok(RunnerControlFrame::VerifyCancel { task_id, assignment_id, .. }) =
+                serde_json::from_str::<RunnerControlFrame>(txt.as_str())
             && task_id == sub.task_id
             && assignment_id == asg1_id
         {
@@ -8597,15 +7708,9 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
             break;
         }
     }
-    assert!(
-        saw_asg1_cancel,
-        "stale asg1 VerifyRenew MUST still push targeted VerifyCancel(asg1)!"
-    );
+    assert!(saw_asg1_cancel, "stale asg1 VerifyRenew MUST still push targeted VerifyCancel(asg1)!");
     tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(
-        !asg2_cancelled.load(Ordering::SeqCst),
-        "targeted VerifyCancel(asg1) MUST NOT cancel live asg2!"
-    );
+    assert!(!asg2_cancelled.load(Ordering::SeqCst), "targeted VerifyCancel(asg1) MUST NOT cancel live asg2!");
 
     // 4. Release `asg2` -> completes real verification and commits `succeeded / verified`!
     allow_finish_asg2.notify_one();
@@ -8621,10 +7726,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    assert!(
-        succeeded,
-        "live asg2 MUST survive invalid & stale renews and commit succeeded/verified!"
-    );
+    assert!(succeeded, "live asg2 MUST survive invalid & stale renews and commit succeeded/verified!");
     assert!(!asg2_cancelled.load(Ordering::SeqCst));
 
     let _ = probe_ws.close(None).await;
@@ -8641,9 +7743,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
 async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_succeeds_and_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("home");
-    let srv = HomeServer::start(HomeServerConfig::local(&home_dir, "ws-p12"))
-        .await
-        .unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(&home_dir, "ws-p12")).await.unwrap();
     let id = pair_device(
         &srv,
         "runner-p12",
@@ -8663,9 +7763,7 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
     fs::write(&shard_blocker, b"block-shard-dir-publish").unwrap();
 
     // 1. First upload attempt MUST fail (HTTP 503) — never report success!
-    let first_err = upload_object_chunked_from(&id, &payload, Some("main"), 0)
-        .await
-        .unwrap_err();
+    let first_err = upload_object_chunked_from(&id, &payload, Some("main"), 0).await.unwrap_err();
     assert!(
         matches!(first_err, wovra_net::NetError::Network(_)),
         "publish I/O failure must surface as retryable Network/503 error, got {first_err:?}"
@@ -8691,9 +7789,7 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
     //    `upload_artifact_bytes` AND `upload_artifact_with_resume_retry` (with short stop-line)
     //    MUST ALL refuse false success and preserve `.pending`!
     assert!(
-        upload_object_chunked_from(&id, &payload, Some("main"), total)
-            .await
-            .is_err(),
+        upload_object_chunked_from(&id, &payload, Some("main"), total).await.is_err(),
         "start_offset == total MUST NOT skip PUTs and return Ok!"
     );
     assert!(
@@ -8703,9 +7799,8 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
 
     let pending_dir = dir.path().join("pending");
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(Some(
-        std::time::Instant::now() + Duration::from_millis(220),
-    ));
+    let (stop_tx, stop_rx) =
+        tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_millis(220)));
     let retry_blocked = upload_artifact_with_resume_retry(
         &id,
         "main",
@@ -8721,22 +7816,14 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
         "upload_artifact_with_resume_retry must fail while publish stays blocked"
     );
     let pending_file = pending_dir.join(format!("bundle-{digest}.pending"));
-    assert!(
-        pending_file.is_file(),
-        ".pending artifact MUST remain preserved on disk when publish fails"
-    );
-    assert!(
-        stage_path.is_file(),
-        "recoverable <key>.stage MUST remain preserved across failed retries"
-    );
+    assert!(pending_file.is_file(), ".pending artifact MUST remain preserved on disk when publish fails");
+    assert!(stage_path.is_file(), "recoverable <key>.stage MUST remain preserved across failed retries");
 
     // 3. REAL Home server stop + restart on the same `home_dir`!
     srv.stop().await;
     fs::remove_file(&shard_blocker).unwrap();
 
-    let srv_restarted = HomeServer::start(HomeServerConfig::local(&home_dir, "ws-p12"))
-        .await
-        .unwrap();
+    let srv_restarted = HomeServer::start(HomeServerConfig::local(&home_dir, "ws-p12")).await.unwrap();
     let mut id_restarted = id.clone();
     id_restarted.sync_addr = srv_restarted.sync_addr().to_string();
 
@@ -8744,9 +7831,8 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
     //    server MUST return retryable HTTP 503 (NEVER 409!), MUST preserve `<key>.stage` and `.pending`,
     //    and MUST NOT create a zero-byte `.part`!
     srv_restarted.runtime().set_fail_stage_read_for_test(true);
-    let stage_io_err = upload_object_chunked_from(&id_restarted, &payload, Some("main"), total)
-        .await
-        .unwrap_err();
+    let stage_io_err =
+        upload_object_chunked_from(&id_restarted, &payload, Some("main"), total).await.unwrap_err();
     assert!(
         matches!(stage_io_err, wovra_net::NetError::Network(ref m) if m.contains("503")),
         "transient .stage read I/O error MUST return retryable HTTP 503 (never 409!), got {stage_io_err:?}"
@@ -8755,15 +7841,10 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
         stage_path.is_file() && fs::metadata(&stage_path).unwrap().len() == total as u64,
         "transient .stage read I/O error MUST preserve <key>.stage intact"
     );
-    assert!(
-        !part_path.exists(),
-        "transient .stage read I/O error MUST NOT create a zero-byte .part"
-    );
+    assert!(!part_path.exists(), "transient .stage read I/O error MUST NOT create a zero-byte .part");
 
     // Also verify `upload_artifact_with_resume_retry` keeps `.pending` and `<key>.stage` intact under transient 503!
-    let _ = stop_tx.send(Some(
-        std::time::Instant::now() + Duration::from_millis(220),
-    ));
+    let _ = stop_tx.send(Some(std::time::Instant::now() + Duration::from_millis(220)));
     let retry_stage_io = upload_artifact_with_resume_retry(
         &id_restarted,
         "main",
@@ -8778,10 +7859,7 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
         retry_stage_io.is_err(),
         "upload_artifact_with_resume_retry must not falsely succeed under transient .stage read 503"
     );
-    assert!(
-        pending_file.is_file(),
-        ".pending MUST remain preserved under transient .stage read 503"
-    );
+    assert!(pending_file.is_file(), ".pending MUST remain preserved under transient .stage read 503");
     assert!(
         stage_path.is_file() && !part_path.exists(),
         "<key>.stage MUST remain preserved without creating empty .part"
@@ -8807,14 +7885,10 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
         !pending_file.exists(),
         ".pending file must be cleaned up once restarted Home confirms commit & registration"
     );
-    let st_done = query_upload_status_mtls(&id_restarted, &digest, "main")
-        .await
-        .unwrap();
+    let st_done = query_upload_status_mtls(&id_restarted, &digest, "main").await.unwrap();
     assert!(st_done.complete && st_done.received_through == total);
     let downloaded =
-        download_artifact_bytes(&id_restarted, "main", &digest, &dir.path().join("dl-cache"))
-            .await
-            .unwrap();
+        download_artifact_bytes(&id_restarted, "main", &digest, &dir.path().join("dl-cache")).await.unwrap();
     assert_eq!(downloaded, payload);
 
     let leftovers: Vec<_> = fs::read_dir(&upload_dir)

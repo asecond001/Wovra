@@ -47,7 +47,8 @@ mod imp {
     use super::{Dir, File, FileKind, FileStat, Path, io};
     use rustix::fs::{self as sys, AtFlags, FileType, Mode, OFlags};
 
-    const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+    const DIR: OFlags =
+        OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
     // Field types differ between Unix systems.
     #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
@@ -251,11 +252,7 @@ mod imp {
     }
 
     fn ensure_single_component(name: &str) -> io::Result<()> {
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains(['/', '\\', ':', '\0'])
-        {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid single component name: {name:?}"),
@@ -320,11 +317,7 @@ mod imp {
         pub fn create_file_with(&self, name: &str, _mode: u32) -> io::Result<File> {
             ensure_single_component(name)?;
             let target = self.0.join(name);
-            File::options()
-                .write(true)
-                .create_new(true)
-                .share_mode(0)
-                .open(&target)
+            File::options().write(true).create_new(true).share_mode(0).open(&target)
         }
 
         pub fn set_mode(&self, _mode: u32) -> io::Result<()> {
@@ -433,7 +426,10 @@ mod imp {
     use super::{Dir, File, FileStat, Path, io};
 
     fn refuse<T>() -> io::Result<T> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "controlled file access is not available on this platform"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "controlled file access is not available on this platform",
+        ))
     }
 
     impl Dir {

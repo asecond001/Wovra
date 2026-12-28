@@ -47,7 +47,11 @@ struct Sha1 {
 
 impl Sha1 {
     fn new() -> Self {
-        Self { state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0], block: [0; 64], len: 0 }
+        Self {
+            state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0],
+            block: [0; 64],
+            len: 0,
+        }
     }
 
     fn update(&mut self, mut bytes: &[u8]) {
@@ -223,7 +227,9 @@ impl<'a> Batch<'a> {
         if !matches!(self.state, State::Body { left: 0, .. }) {
             return Ok(());
         }
-        let State::Body { kind, hash, kept, .. } = std::mem::replace(&mut self.state, State::Gap) else { return Ok(()) };
+        let State::Body { kind, hash, kept, .. } = std::mem::replace(&mut self.state, State::Gap) else {
+            return Ok(());
+        };
         if hash.hex() != object.oid {
             return Err("is damaged: its content does not match its name".into());
         }
@@ -314,7 +320,8 @@ mod tests {
 
     #[test]
     fn only_intact_objects_pass() {
-        let print = |kind: &str, size: usize, body: &str| format!("{HELLO} {kind} {size}\n{body}\n").into_bytes();
+        let print =
+            |kind: &str, size: usize, body: &str| format!("{HELLO} {kind} {size}\n{body}\n").into_bytes();
         for kind in [None, Some(Kind::Blob)] {
             assert_eq!(check(kind, &print("blob", 6, "hello\n")), Ok(vec![]));
         }
@@ -341,13 +348,18 @@ mod tests {
         assert_eq!(links, [Object::new(&a, Kind::Tree), Object::new(&b, Kind::Commit)]);
         assert_eq!(commit_links(b"parent x\n"), None);
         let mut tree = Vec::new();
-        for (mode, byte) in [("100644 a b", 0xaa), ("40000 dir", 0xbb), ("160000 sub", 0xcc), ("120000 link", 0xaa)] {
+        for (mode, byte) in
+            [("100644 a b", 0xaa), ("40000 dir", 0xbb), ("160000 sub", 0xcc), ("120000 link", 0xaa)]
+        {
             tree.extend_from_slice(mode.as_bytes());
             tree.push(0);
             tree.extend([byte; 20]);
         }
         let links = tree_links(&tree, 20).unwrap();
-        assert_eq!(links, [Object::new(&a, Kind::Blob), Object::new(&b, Kind::Tree), Object::new(&a, Kind::Blob)]);
+        assert_eq!(
+            links,
+            [Object::new(&a, Kind::Blob), Object::new(&b, Kind::Tree), Object::new(&a, Kind::Blob)]
+        );
         assert_eq!(tree_links(&tree[..tree.len() - 1], 20), None);
     }
 }

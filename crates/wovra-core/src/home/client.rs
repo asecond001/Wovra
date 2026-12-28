@@ -136,8 +136,7 @@ pub(super) fn command_enriched<'a>(
     if let Some(r) = s.receipts.get(&(d.id.clone(), id.to_owned())) {
         let body = if r.digest != digest {
             Body::Error(
-                Reject::new(ErrorCode::IdReused, "command id was used for different content")
-                    .into_error(id),
+                Reject::new(ErrorCode::IdReused, "command id was used for different content").into_error(id),
             )
         } else if !may_see(d, r) {
             Body::Error(Reject::new(ErrorCode::Revoked, "session is not authorised").into_error(id))
@@ -357,9 +356,7 @@ fn execute(tx: &mut Tx<'_>, d: &Device, cmd: &str, kind: &Kind) -> Res {
         | Kind::DeleteMemory(_)
         | Kind::DecideV2(_)
         | Kind::ResolveGraphConflict(_)
-        | Kind::ResolveEffectV2(_) => {
-            Err(Reject::new(ErrorCode::Unsupported, "not executed by this Home"))
-        }
+        | Kind::ResolveEffectV2(_) => Err(Reject::new(ErrorCode::Unsupported, "not executed by this Home")),
     }
 }
 

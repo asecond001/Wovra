@@ -1,4 +1,6 @@
-use crate::{Durability, Fault, Result, StoreError, connect, open_readonly, schema_version, serve::WindowSummary};
+use crate::{
+    Durability, Fault, Result, StoreError, connect, open_readonly, schema_version, serve::WindowSummary,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::{
     path::Path,
@@ -303,10 +305,8 @@ impl ReplicaDb {
         binding: &ReplicaBinding,
         claim: bool,
     ) -> Result<Self> {
-        let owner = Owner {
-            account_id: binding.account_id.clone(),
-            workspace_id: binding.workspace_id.clone(),
-        };
+        let owner =
+            Owner { account_id: binding.account_id.clone(), workspace_id: binding.workspace_id.clone() };
         Self::open_for_bound(path, durability, Some(&owner), Some(binding), claim)
     }
 
@@ -535,8 +535,9 @@ impl ReplicaDb {
     /// commands are not counted: they stay barred.
     pub fn residue(&self, session: &str) -> Result<usize> {
         let feed = Feed::session(session).to_string();
-        let count = |t: &SqlTx<'_>| Ok(t.tx.query_row(
-            "SELECT (SELECT COUNT(*) FROM block WHERE session = ?1)
+        let count = |t: &SqlTx<'_>| {
+            Ok(t.tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM block WHERE session = ?1)
                   + (SELECT COUNT(*) FROM coverage WHERE session = ?1)
                   + (SELECT COUNT(*) FROM draft WHERE session = ?1)
                   + (SELECT COUNT(*) FROM item WHERE feed = ?2)
@@ -544,9 +545,10 @@ impl ReplicaDb {
                   + (SELECT COUNT(*) FROM intent WHERE json_extract(body, '$.session') = ?1)
                   + (SELECT COUNT(*) FROM object_cache WHERE session_id = ?1)
                   + (SELECT COUNT(*) FROM approval_cache WHERE session_id = ?1)",
-            [session, &feed],
-            |r| r.get::<_, i64>(0),
-        )?);
+                [session, &feed],
+                |r| r.get::<_, i64>(0),
+            )?)
+        };
         Ok(self.read(count)? as usize)
     }
 
@@ -581,9 +583,9 @@ impl ReplicaDb {
             let feed = Feed::session(session).to_string();
             let pos = t.pos(&feed)?.unwrap_or_default();
             let cov = t.coverage(session)?;
-            let present_blocks: i64 = t.tx.prepare_cached(
-                "SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1",
-            )?.query_row([session], |r| r.get(0))?;
+            let present_blocks: i64 =
+                t.tx.prepare_cached("SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1")?
+                    .query_row([session], |r| r.get(0))?;
             let pending_intents = wovra_core::replica::pending_bubbles(t, session)?.len() as u64;
             let has_draft = t.draft(session)?.is_some_and(|d| !d.is_empty());
             Ok(SessionStats {
@@ -630,7 +632,9 @@ fn read_binding(conn: &Connection) -> Result<Option<ReplicaBinding>> {
         })
     };
     Ok(conn
-        .prepare_cached("SELECT account_id, workspace_id, home_id, device_id FROM replica_binding WHERE id = 1")?
+        .prepare_cached(
+            "SELECT account_id, workspace_id, home_id, device_id FROM replica_binding WHERE id = 1",
+        )?
         .query_row([], row)
         .optional()?)
 }
@@ -673,9 +677,7 @@ impl SqlTx<'_> {
     pub fn present_rank_before(&self, session: &str, ord: u64) -> Result<u64> {
         let count: i64 = self
             .tx
-            .prepare_cached(
-                "SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1 AND ord < ?2",
-            )?
+            .prepare_cached("SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1 AND ord < ?2")?
             .query_row(params![session, ord as i64], |r| r.get(0))?;
         Ok(count as u64)
     }
@@ -808,12 +810,8 @@ impl SqlTx<'_> {
     pub fn policy_meta(&self) -> Result<(u64, u64)> {
         Ok(self
             .tx
-            .prepare_cached(
-                "SELECT verified_all_auth_gen, last_dir_gen FROM policy_meta WHERE id = 1",
-            )?
-            .query_row([], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
-            })
+            .prepare_cached("SELECT verified_all_auth_gen, last_dir_gen FROM policy_meta WHERE id = 1")?
+            .query_row([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))
             .optional()?
             .unwrap_or((0, 0)))
     }
@@ -913,9 +911,7 @@ impl SqlTx<'_> {
     }
 
     pub fn list_cached_approvals(&self) -> Result<Vec<CachedApproval>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT body FROM approval_cache ORDER BY approval_id DESC")?;
+        let mut st = self.tx.prepare_cached("SELECT body FROM approval_cache ORDER BY approval_id DESC")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for body in rows {
@@ -936,9 +932,7 @@ impl SqlTx<'_> {
     pub fn clear_cached_approvals(&mut self, session: Option<&str>) -> Result<()> {
         match session {
             Some(s) => {
-                self.tx
-                    .prepare_cached("DELETE FROM approval_cache WHERE session_id = ?1")?
-                    .execute([s])?;
+                self.tx.prepare_cached("DELETE FROM approval_cache WHERE session_id = ?1")?.execute([s])?;
             }
             None => {
                 self.tx.prepare_cached("DELETE FROM approval_cache")?.execute([])?;
@@ -985,9 +979,7 @@ impl SqlTx<'_> {
     pub fn clear_cached_objects(&mut self, session: Option<&str>) -> Result<()> {
         match session {
             Some(s) => {
-                self.tx
-                    .prepare_cached("DELETE FROM object_cache WHERE session_id = ?1")?
-                    .execute([s])?;
+                self.tx.prepare_cached("DELETE FROM object_cache WHERE session_id = ?1")?.execute([s])?;
             }
             None => {
                 self.tx.prepare_cached("DELETE FROM object_cache")?.execute([])?;
@@ -1004,9 +996,8 @@ impl SqlTx<'_> {
             std::collections::BTreeMap::new();
         let dir_feed = Feed::Directory.to_string();
         let sess_feed = Feed::session(session).to_string();
-        let mut st = self.tx.prepare_cached(
-            "SELECT body FROM item WHERE feed IN (?1, ?2) ORDER BY seq ASC",
-        )?;
+        let mut st =
+            self.tx.prepare_cached("SELECT body FROM item WHERE feed IN (?1, ?2) ORDER BY seq ASC")?;
         let mut q = st.query(params![dir_feed, sess_feed])?;
         while let Some(r) = q.next()? {
             let ev = decode_event(r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
@@ -1073,9 +1064,7 @@ impl SqlTx<'_> {
 
     /// Resolves the session owning `task_id` from synced `TaskChanged` items or local intents.
     pub fn task_session(&self, task_id: &str) -> Result<Option<String>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT body FROM item ORDER BY seq DESC")?;
+        let mut st = self.tx.prepare_cached("SELECT body FROM item ORDER BY seq DESC")?;
         let mut q = st.query([])?;
         while let Some(r) = q.next()? {
             if let Ok(ev) = decode_event(r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)
@@ -1138,17 +1127,13 @@ impl SqlTx<'_> {
     }
 
     pub fn list_pending_staging_cleanups(&self) -> Result<Vec<String>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT path FROM pending_staging_cleanup ORDER BY path")?;
+        let mut st = self.tx.prepare_cached("SELECT path FROM pending_staging_cleanup ORDER BY path")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn remove_pending_staging_cleanup(&mut self, path: &str) -> Result<()> {
-        self.tx
-            .prepare_cached("DELETE FROM pending_staging_cleanup WHERE path = ?1")?
-            .execute([path])?;
+        self.tx.prepare_cached("DELETE FROM pending_staging_cleanup WHERE path = ?1")?.execute([path])?;
         Ok(())
     }
 }
@@ -1295,9 +1280,7 @@ impl ReplicaTx for SqlTx<'_> {
             .optional()?)
     }
     fn draft_sessions(&self) -> Result<Vec<String>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT session FROM draft ORDER BY session")?;
+        let mut st = self.tx.prepare_cached("SELECT session FROM draft ORDER BY session")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -1358,7 +1341,10 @@ impl ReplicaTx for SqlTx<'_> {
     }
 
     fn superseded(&self, command_id: &str) -> Result<bool> {
-        Ok(self.tx.prepare_cached("SELECT 1 FROM superseded_commands WHERE command_id = ?1")?.exists([command_id])?)
+        Ok(self
+            .tx
+            .prepare_cached("SELECT 1 FROM superseded_commands WHERE command_id = ?1")?
+            .exists([command_id])?)
     }
     fn set_superseded(&mut self, command_id: &str, session: &str) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);

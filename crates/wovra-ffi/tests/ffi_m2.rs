@@ -4,35 +4,24 @@
 
 use wovra_core::home::Role;
 use wovra_ffi::{
-    FfiApprovalVerdict, FfiCancelOutcome, FfiError, FfiFollowUpRequest, FfiSendRequest,
-    FfiSessionAccessMode, FfiSyncEvent, FfiSyncHandle, FfiSyncOutcome, WovraReplicaHandle,
-    ffi_pair_begin, ffi_pair_finish,
+    FfiApprovalVerdict, FfiCancelOutcome, FfiError, FfiFollowUpRequest, FfiSendRequest, FfiSessionAccessMode,
+    FfiSyncEvent, FfiSyncHandle, FfiSyncOutcome, WovraReplicaHandle, ffi_pair_begin, ffi_pair_finish,
 };
 use wovra_net::{HomeServer, HomeServerConfig, SessionAccessSpec};
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 #[test]
 fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt
-        .block_on(HomeServer::start(HomeServerConfig::local(
-            dir.path().join("home"),
-            "w1",
-        )))
-        .unwrap();
+    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let diff_text = "--- a/app.swift\n+++ b/app.swift\n@@ -1 +1 @@\n-old\n+new\n";
-    let (diff_sha, _) = home_rt
-        .put_object_for_session(diff_text.as_bytes(), "main")
-        .unwrap();
+    let (diff_sha, _) = home_rt.put_object_for_session(diff_text.as_bytes(), "main").unwrap();
 
     // 1. Pairing via exported top-level UniFFI functions.
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -61,14 +50,16 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     .unwrap();
 
     // Different home_id against the same replica DB must be rejected.
-    assert!(WovraReplicaHandle::open_with_owner(
-        db_path,
-        "default".into(),
-        "w1".into(),
-        "other-home-fp".into(),
-        identity.device_id.clone(),
-    )
-    .is_err());
+    assert!(
+        WovraReplicaHandle::open_with_owner(
+            db_path,
+            "default".into(),
+            "w1".into(),
+            "other-home-fp".into(),
+            identity.device_id.clone(),
+        )
+        .is_err()
+    );
 
     // Offline grant persistence & strict expiry enforcement across local reads & writes (P0-2).
     assert!(!replica.check_offline_grant(1000).unwrap().valid);
@@ -76,14 +67,8 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     assert!(replica.check_offline_grant(4999).unwrap().valid);
     assert!(!replica.check_offline_grant(5000).unwrap().valid);
     // Because 5000 ms is in the past, local reads and writes must be rejected until renewed!
-    assert!(matches!(
-        replica.page("main".into(), None, 20),
-        Err(FfiError::OfflineGrantExpired { .. })
-    ));
-    assert!(matches!(
-        replica.draft_with_version("main".into()),
-        Err(FfiError::OfflineGrantExpired { .. })
-    ));
+    assert!(matches!(replica.page("main".into(), None, 20), Err(FfiError::OfflineGrantExpired { .. })));
+    assert!(matches!(replica.draft_with_version("main".into()), Err(FfiError::OfflineGrantExpired { .. })));
     assert!(matches!(
         replica.save_draft("main".into(), Some("expired write".into())),
         Err(FfiError::OfflineGrantExpired { .. })
@@ -110,9 +95,7 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
         .unwrap();
     assert_eq!(empty_send.draft_version, 0, "empty draft send must not inflate draft_version");
 
-    let v1 = replica
-        .save_draft_cas("main".into(), Some("saved before disk full".into()), 0)
-        .unwrap();
+    let v1 = replica.save_draft_cas("main".into(), Some("saved before disk full".into()), 0).unwrap();
     assert_eq!(v1, 1);
     assert!(matches!(
         replica.save_draft_cas("main".into(), Some("stale write".into()), 0),
@@ -125,10 +108,7 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
         replica.save_draft("main".into(), Some("should fail".into())),
         Err(FfiError::DiskFull { .. })
     ));
-    assert_eq!(
-        replica.draft("main".into()).unwrap().as_deref(),
-        Some("saved before disk full")
-    );
+    assert_eq!(replica.draft("main".into()).unwrap().as_deref(), Some("saved before disk full"));
     replica.simulate_disk_full_for_test(false);
 
     assert!(matches!(
@@ -162,10 +142,7 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
         .unwrap();
     assert_eq!(queued.bubble.command_id, "ffi-cmd-1");
     assert_eq!(queued.draft_version, 1, "stale expected_draft_version must not delete newer draft");
-    assert_eq!(
-        replica.draft("main".into()).unwrap().as_deref(),
-        Some("saved before disk full")
-    );
+    assert_eq!(replica.draft("main".into()).unwrap().as_deref(), Some("saved before disk full"));
     // Sending with matching expected_draft_version (1) clears the draft and increments version to 2.
     let queued_fu = replica
         .follow_up(FfiFollowUpRequest {
@@ -193,9 +170,8 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
 
     let sessions = sync.authorized_sessions().unwrap();
     assert!(sessions.contains(&"main".to_owned()), "got {sessions:?}");
-    let dir_from_sync = st
-        .session_directory
-        .expect("sync_once must return authoritative session_directory (P0-1)");
+    let dir_from_sync =
+        st.session_directory.expect("sync_once must return authoritative session_directory (P0-1)");
     assert_eq!(dir_from_sync.mode, FfiSessionAccessMode::All);
     assert!(dir_from_sync.sessions.contains(&"main".to_owned()));
     let dir_info = sync.get_session_directory().unwrap();
@@ -203,9 +179,7 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     assert!(dir_info.sessions.contains(&"main".to_owned()));
 
     // P0-1: In All mode, a locally created new session not yet known to Home must NOT be wiped!
-    replica
-        .save_draft("local-new-session".into(), Some("brand new local draft".into()))
-        .unwrap();
+    replica.save_draft("local-new-session".into(), Some("brand new local draft".into())).unwrap();
     let st_with_local = sync.sync_once().unwrap();
     assert_eq!(st_with_local.outcome, FfiSyncOutcome::Complete);
     assert_eq!(
@@ -219,16 +193,10 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     assert!(page.blocks.iter().any(|b| b.task_id.as_deref() == Some("ffi-task-1")));
 
     // Cross-device / formal task cancellation via cancel_task (P1-3).
-    let target_task = tasks
-        .iter()
-        .find(|t| t.task_id == "ffi-task-empty-draft")
-        .expect("empty-draft task synced");
+    let target_task =
+        tasks.iter().find(|t| t.task_id == "ffi-task-empty-draft").expect("empty-draft task synced");
     let cancel_out = replica
-        .cancel_task(
-            target_task.task_id.clone(),
-            target_task.rev,
-            "ffi-cancel-formal-1".into(),
-        )
+        .cancel_task(target_task.task_id.clone(), target_task.rev, "ffi-cancel-formal-1".into())
         .unwrap();
     assert_eq!(cancel_out, FfiCancelOutcome::Queued);
     let st_after_cancel = sync.sync_once().unwrap();
@@ -242,14 +210,8 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     sync.set_active_session("side-session".into()).unwrap();
     sync.set_active_session("main".into()).unwrap();
 
-    assert_eq!(
-        sync.fetch_object_diff(diff_sha.clone(), "main".into()).unwrap(),
-        diff_text
-    );
-    assert_eq!(
-        replica.get_cached_object_diff(diff_sha.clone(), "main".into()).unwrap(),
-        diff_text
-    );
+    assert_eq!(sync.fetch_object_diff(diff_sha.clone(), "main".into()).unwrap(), diff_text);
+    assert_eq!(replica.get_cached_object_diff(diff_sha.clone(), "main".into()).unwrap(), diff_text);
     // Cross-session local cache lookup must NOT leak across sessions!
     assert!(matches!(
         replica.get_cached_object_diff(diff_sha.clone(), "side-session".into()),
@@ -303,10 +265,7 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     let wipe = replica.apply_revocation_wipe(None).unwrap();
     assert!(wipe.wiped && wipe.wal_scrubbed);
     // P0-3: Bound replica rejects BOTH reads & CAS draft writes after full wipe!
-    assert!(matches!(
-        replica.page("main".into(), None, 20),
-        Err(FfiError::DeviceRevoked { .. })
-    ));
+    assert!(matches!(replica.page("main".into(), None, 20), Err(FfiError::DeviceRevoked { .. })));
     assert!(matches!(
         replica.save_draft_cas("main".into(), Some("post-revoke".into()), 0),
         Err(FfiError::DeviceRevoked { .. })
@@ -319,12 +278,7 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
 fn ffi_directory_lookup_failure_never_folds_to_empty_or_wipes_local_drafts_and_outbox() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt
-        .block_on(HomeServer::start(HomeServerConfig::local(
-            dir.path().join("home"),
-            "w1",
-        )))
-        .unwrap();
+    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -357,9 +311,7 @@ fn ffi_directory_lookup_failure_never_folds_to_empty_or_wipes_local_drafts_and_o
 
     // Save a draft and queue an offline intent after initial sync, then stop Home so
     // secondary directory queries fail with a real network error!
-    replica
-        .save_draft("main".into(), Some("precious local draft".into()))
-        .unwrap();
+    replica.save_draft("main".into(), Some("precious local draft".into())).unwrap();
     rt.block_on(srv.stop());
 
     replica
@@ -401,12 +353,7 @@ fn ffi_directory_lookup_failure_never_folds_to_empty_or_wipes_local_drafts_and_o
 fn ffi_incomplete_sync_never_renews_expired_offline_grant_on_disk() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt
-        .block_on(HomeServer::start(HomeServerConfig::local(
-            dir.path().join("home"),
-            "w1",
-        )))
-        .unwrap();
+    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -433,17 +380,13 @@ fn ffi_incomplete_sync_never_renews_expired_offline_grant_on_disk() {
             identity.device_id.clone(),
         )
         .unwrap();
-        let sync = FfiSyncHandle::connect(replica.clone(), identity.clone(), "main".into(), staging)
-            .unwrap();
+        let sync = FfiSyncHandle::connect(replica.clone(), identity.clone(), "main".into(), staging).unwrap();
         assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
 
         // Expire offline grant locally, then inject 3.8s WSS delay so HTTP GET /v1/sessions
         // SUCCEEDS while WSS Subscribe/Ping barrier times out at 3s -> FfiSyncOutcome::Incomplete!
         replica.save_offline_grant(5_000, 1).unwrap();
-        assert!(matches!(
-            replica.page("main".into(), None, 20),
-            Err(FfiError::OfflineGrantExpired { .. })
-        ));
+        assert!(matches!(replica.page("main".into(), None, 20), Err(FfiError::OfflineGrantExpired { .. })));
         home_rt.set_ws_delay_ms_for_test(3_800);
         let st_inc = sync.sync_once().unwrap();
         assert_eq!(
@@ -471,22 +414,14 @@ fn ffi_incomplete_sync_never_renews_expired_offline_grant_on_disk() {
         !grant.valid && grant.expires_at_ms == 5_000,
         "Incomplete sync MUST NOT persist a renewed offline grant to disk, got {grant:?}"
     );
-    assert!(matches!(
-        reopened.page("main".into(), None, 20),
-        Err(FfiError::OfflineGrantExpired { .. })
-    ));
+    assert!(matches!(reopened.page("main".into(), None, 20), Err(FfiError::OfflineGrantExpired { .. })));
 }
 
 #[test]
 fn ffi_corrupt_sidecar_slot_returns_recoverable_reverify_required_and_recovers_online() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt
-        .block_on(HomeServer::start(HomeServerConfig::local(
-            dir.path().join("home"),
-            "w1",
-        )))
-        .unwrap();
+    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -514,13 +449,8 @@ fn ffi_corrupt_sidecar_slot_returns_recoverable_reverify_required_and_recovers_o
             identity.device_id.clone(),
         )
         .unwrap();
-        let sync = FfiSyncHandle::connect(
-            replica.clone(),
-            identity.clone(),
-            "main".into(),
-            staging.clone(),
-        )
-        .unwrap();
+        let sync = FfiSyncHandle::connect(replica.clone(), identity.clone(), "main".into(), staging.clone())
+            .unwrap();
         assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
         sync.disconnect();
     }
@@ -538,10 +468,7 @@ fn ffi_corrupt_sidecar_slot_returns_recoverable_reverify_required_and_recovers_o
         identity.device_id.clone(),
     )
     .unwrap();
-    assert!(matches!(
-        reopened.page("main".into(), None, 20),
-        Err(FfiError::ReverifyRequired { .. })
-    ));
+    assert!(matches!(reopened.page("main".into(), None, 20), Err(FfiError::ReverifyRequired { .. })));
     assert!(matches!(
         reopened.save_draft("main".into(), Some("blocked".into())),
         Err(FfiError::ReverifyRequired { .. })
@@ -551,13 +478,8 @@ fn ffi_corrupt_sidecar_slot_returns_recoverable_reverify_required_and_recovers_o
     let sync = FfiSyncHandle::connect(reopened.clone(), identity, "main".into(), staging).unwrap();
     assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
     assert!(!reopened.page("main".into(), None, 20).unwrap().locked);
-    reopened
-        .save_draft("main".into(), Some("restored after online reverify".into()))
-        .unwrap();
-    assert_eq!(
-        reopened.draft("main".into()).unwrap().as_deref(),
-        Some("restored after online reverify")
-    );
+    reopened.save_draft("main".into(), Some("restored after online reverify".into())).unwrap();
+    assert_eq!(reopened.draft("main".into()).unwrap().as_deref(), Some("restored after online reverify"));
     sync.disconnect();
     rt.block_on(srv.stop());
 }
@@ -566,12 +488,7 @@ fn ffi_corrupt_sidecar_slot_returns_recoverable_reverify_required_and_recovers_o
 fn ffi_r7_p03_delayed_single_session_wipe_with_stale_gen_returns_stale_ignored_and_preserves_reauth() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt
-        .block_on(HomeServer::start(HomeServerConfig::local(
-            dir.path().join("home"),
-            "w1",
-        )))
-        .unwrap();
+    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -582,9 +499,7 @@ fn ffi_r7_p03_delayed_single_session_wipe_with_stale_gen_returns_stale_ignored_a
             &session.short_code,
             Some("iphone-p03-gen"),
             vec![Role::Read, Role::Submit],
-            SessionAccessSpec::Only {
-                sessions: vec!["sess-a".into(), "main".into()],
-            },
+            SessionAccessSpec::Only { sessions: vec!["sess-a".into(), "main".into()] },
         )
         .unwrap();
     let identity = ffi_pair_finish(session).unwrap();
@@ -604,20 +519,13 @@ fn ffi_r7_p03_delayed_single_session_wipe_with_stale_gen_returns_stale_ignored_a
 
     // Revoke sess-a at gen N, then re-authorize sess-a at gen N+1 and sync cleanly!
     home_rt
-        .set_device_sessions(
-            "iphone-p03-gen",
-            SessionAccessSpec::Only {
-                sessions: vec!["main".into()],
-            },
-        )
+        .set_device_sessions("iphone-p03-gen", SessionAccessSpec::Only { sessions: vec!["main".into()] })
         .unwrap();
     let rev_gen = home_rt.status(true).unwrap().policy_generation;
     home_rt
         .set_device_sessions(
             "iphone-p03-gen",
-            SessionAccessSpec::Only {
-                sessions: vec!["sess-a".into(), "main".into()],
-            },
+            SessionAccessSpec::Only { sessions: vec!["sess-a".into(), "main".into()] },
         )
         .unwrap();
     let reauth_gen = home_rt.status(true).unwrap().policy_generation;
@@ -625,31 +533,22 @@ fn ffi_r7_p03_delayed_single_session_wipe_with_stale_gen_returns_stale_ignored_a
     assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
 
     // User writes a fresh draft on sess-a after N+1 re-authorization committed.
-    replica
-        .save_draft("sess-a".into(), Some("fresh gen N+1 draft".into()))
-        .unwrap();
+    replica.save_draft("sess-a".into(), Some("fresh gen N+1 draft".into())).unwrap();
 
     // Delayed gen-N single-session wipe replay MUST return `stale_ignored = true` and MUST NOT
     // erase the fresh draft or re-lock sess-a!
-    let stale_res = replica
-        .apply_session_revocation_wipe_with_gen("sess-a".into(), rev_gen)
-        .unwrap();
+    let stale_res = replica.apply_session_revocation_wipe_with_gen("sess-a".into(), rev_gen).unwrap();
     assert!(
         stale_res.stale_ignored && !stale_res.wiped,
         "stale gen-N wipe MUST be ignored, got {stale_res:?}"
     );
     assert!(!replica.page("sess-a".into(), None, 20).unwrap().locked);
-    assert_eq!(
-        replica.draft("sess-a".into()).unwrap().as_deref(),
-        Some("fresh gen N+1 draft")
-    );
+    assert_eq!(replica.draft("sess-a".into()).unwrap().as_deref(), Some("fresh gen N+1 draft"));
     // Sync at the same gen N+1 continues normally!
     assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
 
     // Conversely, a fresh gen-(N+2) single-session wipe MUST execute and lock sess-a!
-    let fresh_res = replica
-        .apply_session_revocation_wipe_with_gen("sess-a".into(), reauth_gen + 1)
-        .unwrap();
+    let fresh_res = replica.apply_session_revocation_wipe_with_gen("sess-a".into(), reauth_gen + 1).unwrap();
     assert!(
         fresh_res.wiped && fresh_res.wal_scrubbed && !fresh_res.stale_ignored,
         "fresh gen-(N+2) wipe must execute cleanly, got {fresh_res:?}"

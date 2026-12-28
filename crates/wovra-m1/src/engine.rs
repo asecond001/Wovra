@@ -8,7 +8,9 @@ use crate::{
     config::{LayoutConfig, PluginManifest, ThemeConfig, ThemeLoadResult},
     error::{ErrorCode, M1Error, Result, fail},
     git_iso::{BranchState, MANAGED_PREFIX, MAX_DIFF_BYTES, RepoIdentity, SourceRepo},
-    graph::{self, EffectivePolicy, GraphStatus, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode, TaskNodeSpec},
+    graph::{
+        self, EffectivePolicy, GraphStatus, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode, TaskNodeSpec,
+    },
     isolation::CommandOutput,
     memory::{self, AuditEvent, MemoryDeletion, MemoryEntry, MemoryProposal, MemoryScope, NewProposal},
     sandbox::{PROJECT_CONFIG_DIR, WorkspaceGuard, parse_patterns},
@@ -25,10 +27,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::AtomicBool,
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -104,12 +103,7 @@ pub(crate) struct InFlightM1Guard<'a> {
 
 impl Drop for InFlightM1Guard<'_> {
     fn drop(&mut self) {
-        self.engine
-            .drain_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .in_flight
-            .remove(&self.seq);
+        self.engine.drain_gate.lock().unwrap_or_else(PoisonError::into_inner).in_flight.remove(&self.seq);
     }
 }
 
@@ -187,7 +181,8 @@ impl M1Engine {
         let root = ensure_private_dir(&config.state_root)?;
         let device_id = device_id(&root)?;
         let store_dir = ensure_private_dir(&root.join(storage_key(&config, &root)?))?;
-        let lock = File::options().create(true).truncate(false).write(true).open(store_dir.join("engine.lock"))?;
+        let lock =
+            File::options().create(true).truncate(false).write(true).open(store_dir.join("engine.lock"))?;
         if !lock_exclusive(&lock)? {
             return fail(ErrorCode::StateLocked, "another daemon already serves this workspace");
         }
@@ -196,14 +191,22 @@ impl M1Engine {
             .as_ref()
             .map(|d| {
                 WorkspaceGuard::read_only(d).map_err(|e| {
-                    M1Error::new(ErrorCode::WorkspaceNotConfigured, format!("{}: {}", d.display(), e.message()))
+                    M1Error::new(
+                        ErrorCode::WorkspaceNotConfigured,
+                        format!("{}: {}", d.display(), e.message()),
+                    )
                 })
             })
             .transpose()?;
 
         let mut conn = open_database(&store_dir.join("m1.db"))?;
-        let binding =
-            binding::open(&mut conn, &config.account_id, &config.workspace_id, workspace.as_ref(), config.rebind)?;
+        let binding = binding::open(
+            &mut conn,
+            &config.account_id,
+            &config.workspace_id,
+            workspace.as_ref(),
+            config.rebind,
+        )?;
         let engine = Self {
             work: WorkRoot::open(&store_dir)?,
             adapters: AdapterSet::new(config.codex.clone(), settings),
@@ -290,7 +293,11 @@ impl M1Engine {
     /// Atomically checks `!draining_for_update` and registers an in-flight M1 integration/merge
     /// operation under the SAME `drain_gate` mutex (P0-2). Dropped automatically when the
     /// operation exits (success, error, or unwind).
-    pub(crate) fn begin_in_flight_integration(&self, graph_id: &str, approve: bool) -> Result<InFlightM1Guard<'_>> {
+    pub(crate) fn begin_in_flight_integration(
+        &self,
+        graph_id: &str,
+        approve: bool,
+    ) -> Result<InFlightM1Guard<'_>> {
         let mut gate = self.drain_gate.lock().unwrap_or_else(PoisonError::into_inner);
         if gate.draining {
             return fail(
@@ -388,23 +395,18 @@ impl M1Engine {
             }
             map
         };
-        let active_coords: HashSet<String> = self
-            .coordinators
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect();
+        let active_coords: HashSet<String> =
+            self.coordinators.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect();
         let conn = self.db();
         let mut pending_merge_stmt =
             conn.prepare("SELECT DISTINCT graph_id FROM m1_merge_ledger WHERE status = 'pending'")?;
         let pending_merges: HashSet<String> = pending_merge_stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<_, _>>()?;
-        let mut all_ids_stmt = conn.prepare("SELECT id FROM m1_graph ORDER BY created_at_ms DESC, id DESC")?;
-        let all_ids: Vec<String> = all_ids_stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<_, _>>()?;
+        let mut all_ids_stmt =
+            conn.prepare("SELECT id FROM m1_graph ORDER BY created_at_ms DESC, id DESC")?;
+        let all_ids: Vec<String> =
+            all_ids_stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<_, _>>()?;
 
         let mut blockers = Vec::new();
         let mut seen = HashSet::new();
@@ -419,10 +421,8 @@ impl M1Engine {
                 .as_ref()
                 .is_some_and(|r| r.running_in.as_deref() == Some(self.instance.as_str()))
                 || in_flight.is_some_and(|(st, _)| *st == "verifying");
-            let has_active_node = g
-                .nodes
-                .iter()
-                .any(|n| matches!(n.status, NodeStatus::Running | NodeStatus::Queued));
+            let has_active_node =
+                g.nodes.iter().any(|n| matches!(n.status, NodeStatus::Running | NodeStatus::Queued));
             let is_running =
                 g.status == GraphStatus::Running || active_coords.contains(&g.id) || has_active_node;
             let status = if is_merging {
@@ -503,7 +503,11 @@ impl M1Engine {
 
     /// Outside the workspace, only the demo repository registered for this very graph is used.
     fn require_demo_repo(&self, graph_id: &str, path: &Path) -> Result<()> {
-        if self.work.registered(&self.db(), WorkdirKind::DemoRepo, graph_id)?.is_some_and(|dir| dir.path == path) {
+        if self
+            .work
+            .registered(&self.db(), WorkdirKind::DemoRepo, graph_id)?
+            .is_some_and(|dir| dir.path == path)
+        {
             return Ok(());
         }
         fail(
@@ -515,7 +519,10 @@ impl M1Engine {
     /// The configured project directory. There is no fallback to the daemon's own directory.
     fn require_workspace(&self) -> Result<&WorkspaceGuard> {
         self.workspace.as_ref().ok_or_else(|| {
-            M1Error::new(ErrorCode::WorkspaceNotConfigured, "this daemon was started without a workspace directory")
+            M1Error::new(
+                ErrorCode::WorkspaceNotConfigured,
+                "this daemon was started without a workspace directory",
+            )
         })
     }
 
@@ -534,10 +541,16 @@ impl M1Engine {
         let seeded: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM m1_persona)", [], |r| r.get(0))?;
         if !seeded {
             for p in buddy::default_personas() {
-                tx.execute("INSERT INTO m1_persona VALUES (?1, ?2)", params![p.id, serde_json::to_string(&p)?])?;
+                tx.execute(
+                    "INSERT INTO m1_persona VALUES (?1, ?2)",
+                    params![p.id, serde_json::to_string(&p)?],
+                )?;
             }
             for b in buddy::default_buddies(&self.device_id) {
-                tx.execute("INSERT INTO m1_buddy VALUES (?1, ?2)", params![b.id, serde_json::to_string(&b)?])?;
+                tx.execute(
+                    "INSERT INTO m1_buddy VALUES (?1, ?2)",
+                    params![b.id, serde_json::to_string(&b)?],
+                )?;
                 session::seed_grant(&tx, Right::DeviceHoldsBuddy, &self.device_id, &b.id)?;
                 session::seed_grant(&tx, Right::BuddyReadsProject, &b.id, &self.config.workspace_id)?;
             }
@@ -554,7 +567,8 @@ impl M1Engine {
     fn stored<T: serde::de::DeserializeOwned>(&self, table: &str) -> Result<Vec<T>> {
         let conn = self.db();
         let mut st = conn.prepare(&format!("SELECT body FROM {table} ORDER BY id"))?;
-        let bodies = st.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let bodies =
+            st.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
         bodies.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
     }
 
@@ -619,10 +633,22 @@ impl M1Engine {
             Some(id) => id.to_owned(),
             None => format!("mem-{}", random_hex(&conn)?),
         };
-        memory::approve(&mut conn, &self.caller(session), proposal_id, expected_version, expected_digest, &memory_id)
+        memory::approve(
+            &mut conn,
+            &self.caller(session),
+            proposal_id,
+            expected_version,
+            expected_digest,
+            &memory_id,
+        )
     }
 
-    pub fn reject_proposal(&self, session: &AuthenticatedSession, id: &str, expected_version: u64) -> Result<MemoryProposal> {
+    pub fn reject_proposal(
+        &self,
+        session: &AuthenticatedSession,
+        id: &str,
+        expected_version: u64,
+    ) -> Result<MemoryProposal> {
         memory::reject(&mut self.db(), &self.caller(session), id, expected_version)
     }
 
@@ -676,7 +702,11 @@ impl M1Engine {
         memory::pending_proposals(&self.db(), &self.caller(session))
     }
 
-    pub fn list_proposals(&self, session: &AuthenticatedSession, limit: usize) -> Result<Vec<MemoryProposal>> {
+    pub fn list_proposals(
+        &self,
+        session: &AuthenticatedSession,
+        limit: usize,
+    ) -> Result<Vec<MemoryProposal>> {
         memory::list_proposals(&self.db(), &self.caller(session), limit)
     }
 
@@ -696,7 +726,10 @@ impl M1Engine {
     // ------------------------------------------------------- theme, layout, plugins
 
     fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.db().query_row("SELECT body FROM m1_config WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        Ok(self
+            .db()
+            .query_row("SELECT body FROM m1_config WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
     }
 
     fn save_setting(&self, key: &str, body: &str) -> Result<()> {
@@ -708,7 +741,9 @@ impl M1Engine {
     }
 
     pub fn get_theme(&self) -> Result<ThemeConfig> {
-        Ok(self.setting("theme")?.map_or_else(ThemeConfig::default_dark, |s| ThemeConfig::load_with_fallback(&s).theme))
+        Ok(self
+            .setting("theme")?
+            .map_or_else(ThemeConfig::default_dark, |s| ThemeConfig::load_with_fallback(&s).theme))
     }
 
     pub fn set_theme_json(&self, json_str: &str) -> Result<ThemeLoadResult> {
@@ -718,7 +753,9 @@ impl M1Engine {
     }
 
     pub fn get_layout(&self) -> Result<LayoutConfig> {
-        Ok(self.setting("layout")?.map_or_else(LayoutConfig::buddy_chat, |s| LayoutConfig::load_or_safe_mode(&s).0))
+        Ok(self
+            .setting("layout")?
+            .map_or_else(LayoutConfig::buddy_chat, |s| LayoutConfig::load_or_safe_mode(&s).0))
     }
 
     /// Refuses an invalid layout and keeps the saved one; only loading falls back.
@@ -759,7 +796,12 @@ impl M1Engine {
     }
 
     /// Graphs by creation, newest first. `before` is the last one of the previous page.
-    pub(crate) fn page_graphs(&self, before: Option<&(u64, String)>, limit: usize, pending_only: bool) -> Result<Vec<TaskGraph>> {
+    pub(crate) fn page_graphs(
+        &self,
+        before: Option<&(u64, String)>,
+        limit: usize,
+        pending_only: bool,
+    ) -> Result<Vec<TaskGraph>> {
         let conn = self.db();
         store::page_ids(&conn, before, limit, pending_only)?.iter().map(|id| store::load(&conn, id)).collect()
     }
@@ -812,7 +854,10 @@ impl M1Engine {
     fn store_graph(&self, plan: TaskGraphPlan, source: SourceRepo) -> Result<TaskGraph> {
         let checked = graph::validate_plan(&plan)?;
         if plan.budget_total > MAX_GRAPH_BUDGET {
-            return fail(ErrorCode::BudgetExceeded, format!("a graph may hold at most {MAX_GRAPH_BUDGET} units"));
+            return fail(
+                ErrorCode::BudgetExceeded,
+                format!("a graph may hold at most {MAX_GRAPH_BUDGET} units"),
+            );
         }
         let buddy = self
             .list_buddies()?
@@ -841,7 +886,10 @@ impl M1Engine {
             BranchState::At(sha) => sha,
             BranchState::Missing if target_branch == own_branch => source.head()?,
             BranchState::Missing => {
-                return fail(ErrorCode::TargetBranchInvalid, format!("branch {target_branch:?} does not exist"));
+                return fail(
+                    ErrorCode::TargetBranchInvalid,
+                    format!("branch {target_branch:?} does not exist"),
+                );
             }
         };
 
@@ -890,7 +938,10 @@ impl M1Engine {
             binding_id: self.binding().id,
             base_commit,
             target_branch,
-            max_concurrency: plan.max_concurrency.unwrap_or(graph::DEFAULT_MAX_CONCURRENCY).clamp(1, graph::MAX_CONCURRENCY),
+            max_concurrency: plan
+                .max_concurrency
+                .unwrap_or(graph::DEFAULT_MAX_CONCURRENCY)
+                .clamp(1, graph::MAX_CONCURRENCY),
             max_depth: plan.max_depth.unwrap_or(graph::DEFAULT_MAX_DEPTH).min(graph::MAX_DEPTH),
             combo_test_cmd: plan.combo_test_cmd.filter(|c| !c.trim().is_empty()),
             status: GraphStatus::Running,
@@ -938,9 +989,13 @@ impl M1Engine {
         let engine = match (agent, task.model) {
             (AgentEngineKind::Codex, model) => EngineSpec::Codex { prompt: instructions, model },
             (AgentEngineKind::ClaudeCode, model) => EngineSpec::ClaudeCode { prompt: instructions, model },
-            (AgentEngineKind::AcpStdio, None) => EngineSpec::AcpStdio { prompt: instructions, resume_session: None },
+            (AgentEngineKind::AcpStdio, None) => {
+                EngineSpec::AcpStdio { prompt: instructions, resume_session: None }
+            }
             (AgentEngineKind::AcpStdio, Some(_)) => return Err(M1Error::capability_unsupported("model")),
-            (AgentEngineKind::Scripted, _) => return fail(ErrorCode::InvalidArgument, "a task needs an agent"),
+            (AgentEngineKind::Scripted, _) => {
+                return fail(ErrorCode::InvalidArgument, "a task needs an agent");
+            }
         };
         let id = self.new_graph_id()?;
         self.create_graph(TaskGraphPlan {
@@ -1044,7 +1099,10 @@ fn effective_policy(persona: &Persona, node: &TaskNodeSpec) -> Result<EffectiveP
     if node.budget_units > persona.max_budget_units {
         return fail(
             ErrorCode::PolicyDenied,
-            format!("node {} asks for {} units, {} allows {}", node.id, node.budget_units, persona.id, persona.max_budget_units),
+            format!(
+                "node {} asks for {} units, {} allows {}",
+                node.id, node.budget_units, persona.id, persona.max_budget_units
+            ),
         );
     }
     let model = match &node.engine {
@@ -1084,7 +1142,10 @@ fn device_id(root: &Path) -> Result<String> {
     match fs::read_to_string(&path) {
         Ok(id) => {
             let id = id.trim();
-            if id.strip_prefix("dev-").is_none_or(|h| h.len() != 32 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            if id
+                .strip_prefix("dev-")
+                .is_none_or(|h| h.len() != 32 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
                 // Replacing it would silently detach this device's private memories.
                 return fail(ErrorCode::StateDirUnsafe, format!("{} is corrupt", path.display()));
             }
@@ -1120,15 +1181,28 @@ fn open_database(path: &Path) -> Result<Connection> {
     let revisions = memory::revision_schema();
     let change = match conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
         0 => [
-            CONFIG_SCHEMA, binding::SCHEMA, session::SCHEMA, memory::SCHEMA, &revisions, store::SCHEMA,
-            store::ARTIFACT_SCHEMA, workdir::SCHEMA,
+            CONFIG_SCHEMA,
+            binding::SCHEMA,
+            session::SCHEMA,
+            memory::SCHEMA,
+            &revisions,
+            store::SCHEMA,
+            store::ARTIFACT_SCHEMA,
+            workdir::SCHEMA,
         ]
         .concat(),
         3 => [&revisions, store::ARTIFACT_SCHEMA, store::MIGRATE_BLOBS, store::REVOKE_APPROVALS].concat(),
         SCHEMA_VERSION => return Ok(conn),
-        other => return fail(ErrorCode::SchemaUnsupported, format!("m1.db has schema {other}, expected {SCHEMA_VERSION}")),
+        other => {
+            return fail(
+                ErrorCode::SchemaUnsupported,
+                format!("m1.db has schema {other}, expected {SCHEMA_VERSION}"),
+            );
+        }
     };
-    conn.execute_batch(&format!("BEGIN IMMEDIATE; {change} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+    conn.execute_batch(&format!(
+        "BEGIN IMMEDIATE; {change} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+    ))?;
     Ok(conn)
 }
 
@@ -1177,10 +1251,7 @@ mod drain_sync_tests {
             // so calling `check_not_draining()` here would permanently deadlock!
             let res = eng_a.check_not_draining();
             let err = res.expect_err("check_not_draining must reject once draining=true");
-            assert!(
-                err.message().contains("ERR_DAEMON_DRAINING_FOR_UPDATE"),
-                "unexpected error: {err}"
-            );
+            assert!(err.message().contains("ERR_DAEMON_DRAINING_FOR_UPDATE"), "unexpected error: {err}");
             drop(_conn);
             let _ = tx_a.send("A");
         });

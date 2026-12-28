@@ -11,8 +11,8 @@
 
 use crate::{
     adapter::{
-        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult, EngineCapabilities,
-        Lines, Log, Proxies,
+        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
+        EngineCapabilities, Lines, Log, Proxies,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
@@ -115,7 +115,9 @@ impl ClaudeAdapter {
     fn usable_binary(&self) -> Result<&Path> {
         match self.binary.as_deref() {
             Some(b) if adapter::is_executable(b) => Ok(b),
-            Some(b) => fail(ErrorCode::ClaudeUnavailable, format!("{} is not an executable file", b.display())),
+            Some(b) => {
+                fail(ErrorCode::ClaudeUnavailable, format!("{} is not an executable file", b.display()))
+            }
             None => fail(
                 ErrorCode::ClaudeUnavailable,
                 "claude binary not found; set WOVRA_CLAUDE_BIN or install Claude Code",
@@ -154,7 +156,10 @@ impl ClaudeAdapter {
     fn ready(&self) -> Result<()> {
         self.usable_binary()?;
         if !isolation::available() {
-            return fail(ErrorCode::IsolationUnavailable, "no verified sandbox for Claude Code on this platform");
+            return fail(
+                ErrorCode::IsolationUnavailable,
+                "no verified sandbox for Claude Code on this platform",
+            );
         }
         self.login(Duration::ZERO).map(drop)
     }
@@ -162,9 +167,19 @@ impl ClaudeAdapter {
     /// The command line. The prompt is not part of it.
     fn args(&self, model: Option<&str>) -> Vec<String> {
         let mut args: Vec<String> = [
-            "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
-            "--no-session-persistence", "--strict-mcp-config", "--setting-sources=", "--tools", TOOLS,
-            "--disallowedTools", NEVER,
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "acceptEdits",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--setting-sources=",
+            "--tools",
+            TOOLS,
+            "--disallowedTools",
+            NEVER,
         ]
         .map(String::from)
         .into();
@@ -181,13 +196,17 @@ impl ClaudeAdapter {
     }
 
     fn login(&self, needed_for: Duration) -> Result<Login> {
-        let given = [("ANTHROPIC_API_KEY", &self.config.api_key), ("CLAUDE_CODE_OAUTH_TOKEN", &self.config.oauth_token)];
+        let given = [
+            ("ANTHROPIC_API_KEY", &self.config.api_key),
+            ("CLAUDE_CODE_OAUTH_TOKEN", &self.config.oauth_token),
+        ];
         for (name, value) in given {
             if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
                 return Ok(Login { name, value: value.clone(), secrets: vec![value.clone()] });
             }
         }
-        let file = self.config.auth_home.as_ref().map(|h| h.join(".credentials.json")).filter(|f| f.is_file());
+        let file =
+            self.config.auth_home.as_ref().map(|h| h.join(".credentials.json")).filter(|f| f.is_file());
         let Some(file) = file else {
             return fail(
                 ErrorCode::ClaudeAuth,
@@ -197,9 +216,11 @@ impl ClaudeAdapter {
         if file.metadata()?.len() > MAX_LOGIN_FILE {
             return fail(ErrorCode::ClaudeAuth, "Claude's .credentials.json is too large");
         }
-        let stored: Value = serde_json::from_slice(&fs::read(&file)?)
-            .map_err(|_| M1Error::new(ErrorCode::ClaudeAuth, "Claude's .credentials.json is not valid JSON"))?;
-        let text = |key| stored.pointer(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let stored: Value = serde_json::from_slice(&fs::read(&file)?).map_err(|_| {
+            M1Error::new(ErrorCode::ClaudeAuth, "Claude's .credentials.json is not valid JSON")
+        })?;
+        let text =
+            |key| stored.pointer(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let Some(access) = text("/claudeAiOauth/accessToken") else {
             return fail(ErrorCode::ClaudeAuth, "Claude's .credentials.json holds no usable login");
         };
@@ -207,9 +228,13 @@ impl ClaudeAdapter {
         let expires = stored.pointer("/claudeAiOauth/expiresAt").and_then(Value::as_u64);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         if expires.is_some_and(|at| at <= now + needed_for.as_millis().min(3_600_000) as u64) {
-            return fail(ErrorCode::ClaudeAuth, "the Claude login expires too soon; run any `claude` command to renew it");
+            return fail(
+                ErrorCode::ClaudeAuth,
+                "the Claude login expires too soon; run any `claude` command to renew it",
+            );
         }
-        let secrets = [Some(access.clone()), text("/claudeAiOauth/refreshToken")].into_iter().flatten().collect();
+        let secrets =
+            [Some(access.clone()), text("/claudeAiOauth/refreshToken")].into_iter().flatten().collect();
         Ok(Login { name: "CLAUDE_CODE_OAUTH_TOKEN", value: access, secrets })
     }
 }
@@ -293,7 +318,9 @@ impl AgentAdapter for ClaudeAdapter {
         }
         let out = out.completed("claude")?;
         let silent = out.stdout.is_empty();
-        if let Some(e) = adapter::not_run(out.exit_code, &stderr, ErrorCode::ClaudeUnavailable).filter(|_| silent) {
+        if let Some(e) =
+            adapter::not_run(out.exit_code, &stderr, ErrorCode::ClaudeUnavailable).filter(|_| silent)
+        {
             ran.set(false);
             return Err(e);
         }
@@ -302,7 +329,10 @@ impl AgentAdapter for ClaudeAdapter {
                 Some(Last::Failed(why)) => why,
                 _ => stderr.trim(),
             };
-            return fail(ErrorCode::ClaudeFailed, format!("claude exited with {:?}: {}", out.exit_code, clip(reason, 600)));
+            return fail(
+                ErrorCode::ClaudeFailed,
+                format!("claude exited with {:?}: {}", out.exit_code, clip(reason, 600)),
+            );
         }
         reader.verdict()
     }
@@ -345,7 +375,14 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(secrets: &'a [String], started: Instant) -> Self {
-        Self { secrets, started, lines: Lines::default(), log: Log::new(secrets), malformed: None, last: None }
+        Self {
+            secrets,
+            started,
+            lines: Lines::default(),
+            log: Log::new(secrets),
+            malformed: None,
+            last: None,
+        }
     }
 
     fn push(&mut self, bytes: &[u8], on_event: &mut dyn FnMut(&StreamEvent)) {
@@ -364,7 +401,8 @@ impl<'a> Reader<'a> {
             return;
         }
         let event = serde_json::from_slice::<Value>(raw).ok();
-        let session = event.as_ref().and_then(|e| e.get("session_id")).and_then(Value::as_str).map(str::to_owned);
+        let session =
+            event.as_ref().and_then(|e| e.get("session_id")).and_then(Value::as_str).map(str::to_owned);
         // One that had to be redacted could not name the session any more.
         let session = session.filter(|s| redact(s, self.secrets) == *s);
         let event = event.map(|mut e| {
@@ -403,7 +441,10 @@ impl<'a> Reader<'a> {
 
     fn verdict(self) -> Result<AgentTurnResult> {
         if let Some(line) = &self.malformed {
-            return fail(ErrorCode::ClaudeProtocol, format!("claude printed a line that is not a valid event: {line:?}"));
+            return fail(
+                ErrorCode::ClaudeProtocol,
+                format!("claude printed a line that is not a valid event: {line:?}"),
+            );
         }
         match self.last {
             Some(Last::Completed(result)) => Ok(result),
@@ -422,7 +463,8 @@ fn outcome(event: &Value, subtype: Option<&str>, session_id: Option<String>) -> 
         return Some(Last::Completed(AgentTurnResult { summary, session_id }));
     }
     let text = text.filter(|t| !t.is_empty());
-    let errors = event.get("errors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let errors =
+        event.get("errors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let why = text.map_or_else(|| errors.collect::<Vec<_>>().join("; "), str::to_owned);
     Some(Last::Failed(format!("{}: {}", subtype.unwrap_or("no result type"), clip(&why, 600))))
 }
@@ -434,14 +476,17 @@ fn preview(event: &Value, secrets: &[String]) -> String {
         .filter_map(|b| match b.get("type").and_then(Value::as_str)? {
             "text" => b.get("text").and_then(Value::as_str).map(str::to_owned),
             "tool_use" => {
-                let target = ["file_path", "pattern", "path"].iter().find_map(|k| b.pointer(&format!("/input/{k}")));
+                let target =
+                    ["file_path", "pattern", "path"].iter().find_map(|k| b.pointer(&format!("/input/{k}")));
                 let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
                 Some(format!("{name} {}", target.and_then(Value::as_str).unwrap_or("")))
             }
             other => Some(other.to_owned()),
         })
         .collect();
-    parts.extend(["result", "message"].iter().filter_map(|k| event.get(k).and_then(Value::as_str)).map(str::to_owned));
+    parts.extend(
+        ["result", "message"].iter().filter_map(|k| event.get(k).and_then(Value::as_str)).map(str::to_owned),
+    );
     let line = redact(&parts.join(" ").replace('\n', " "), secrets);
     clip(line.trim(), 160).to_owned()
 }
@@ -451,7 +496,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const DONE: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"fixed it","session_id":"s1"}"#;
+    const DONE: &str =
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"fixed it","session_id":"s1"}"#;
 
     fn read(lines: &str) -> Result<AgentTurnResult> {
         let mut r = Reader::new(&[], Instant::now());
@@ -475,7 +521,14 @@ mod tests {
         assert_eq!(code(&format!("{DONE}\n{{\"type\":\"resu")), ErrorCode::ClaudeProtocol);
         assert_eq!(code(&format!("{DONE}\n{{\"type\":\"assistant\"}}")), ErrorCode::ClaudeProtocol);
         // A success without its text is none, and a proper result afterwards does not mend it.
-        for field in ["", r#","result":null"#, r#","result":42"#, r#","result":true"#, r#","result":["x"]"#, r#","result":{"text":"x"}"#] {
+        for field in [
+            "",
+            r#","result":null"#,
+            r#","result":42"#,
+            r#","result":true"#,
+            r#","result":["x"]"#,
+            r#","result":{"text":"x"}"#,
+        ] {
             let bad = format!(r#"{{"type":"result","subtype":"success","is_error":false{field}}}"#);
             assert_eq!(code(&bad), ErrorCode::ClaudeProtocol, "{bad}");
             assert_eq!(code(&format!("{bad}\n{DONE}")), ErrorCode::ClaudeProtocol, "{bad}");
@@ -493,10 +546,17 @@ mod tests {
 
     #[test]
     fn arguments_leave_out_the_prompt_the_shell_and_every_bypass() {
-        let adapter = ClaudeAdapter::new(ClaudeConfig { binary: Some("/nonexistent/claude".into()), ..Default::default() });
+        let adapter = ClaudeAdapter::new(ClaudeConfig {
+            binary: Some("/nonexistent/claude".into()),
+            ..Default::default()
+        });
         let args = adapter.args(Some("m1"));
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]), "{args:?}");
-        assert!(args.windows(2).any(|w| w == ["--tools", TOOLS]) && !TOOLS.contains("Bash") && !TOOLS.contains("Task"));
+        assert!(
+            args.windows(2).any(|w| w == ["--tools", TOOLS])
+                && !TOOLS.contains("Bash")
+                && !TOOLS.contains("Task")
+        );
         assert!(args.contains(&"--setting-sources=".into()) && args.contains(&"--model=m1".into()));
         assert!(!args.iter().any(|a| a.contains("danger") || a.contains("bypass") || a == "--restricted"));
     }
@@ -510,14 +570,24 @@ mod tests {
                 .login(Duration::from_secs(60))
         };
         let far = u64::MAX / 2;
-        let l = login(json!({"claudeAiOauth": {"accessToken": "ACCESS-1", "refreshToken": "REFRESH-1", "expiresAt": far}}));
+        let l = login(
+            json!({"claudeAiOauth": {"accessToken": "ACCESS-1", "refreshToken": "REFRESH-1", "expiresAt": far}}),
+        );
         let l = l.unwrap();
         assert_eq!((l.name, l.value.as_str()), ("CLAUDE_CODE_OAUTH_TOKEN", "ACCESS-1"));
         assert_eq!(l.secrets, ["ACCESS-1", "REFRESH-1"]);
-        for bad in [json!({}), json!({"claudeAiOauth": {"accessToken": ""}}), json!({"claudeAiOauth": {"accessToken": "A", "expiresAt": 5}})] {
+        for bad in [
+            json!({}),
+            json!({"claudeAiOauth": {"accessToken": ""}}),
+            json!({"claudeAiOauth": {"accessToken": "A", "expiresAt": 5}}),
+        ] {
             assert_eq!(login(bad).err().unwrap().code(), ErrorCode::ClaudeAuth);
         }
-        let config = ClaudeConfig { api_key: Some("KEY-VALUE".into()), oauth_token: Some("TOKEN-VALUE".into()), ..Default::default() };
+        let config = ClaudeConfig {
+            api_key: Some("KEY-VALUE".into()),
+            oauth_token: Some("TOKEN-VALUE".into()),
+            ..Default::default()
+        };
         let shown = format!("{config:?}");
         assert!(!shown.contains("KEY-VALUE") && !shown.contains("TOKEN-VALUE"));
         assert_eq!(ClaudeAdapter::new(config).login(Duration::ZERO).unwrap().name, "ANTHROPIC_API_KEY");
