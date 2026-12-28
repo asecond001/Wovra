@@ -1,7 +1,7 @@
 use crate::{
-    DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION,
+    DEFAULT_MAX_FRAME, FEATURES, MAX_LEAD_OUTCOME_BYTES, PROTOCOL_VERSION, body_feature,
     v1::{self, Envelope, envelope::Body},
-    validate::{ProtocolError, validate_command, validate_envelope},
+    validate::{ProtocolError, validate_command, validate_envelope, validate_lead_outcome},
 };
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -53,13 +53,14 @@ pub fn decode(bytes: &[u8], max_frame: usize) -> Result<Envelope, ProtocolError>
     Ok(env)
 }
 
+/// Wraps a body, listing the feature it needs so that a peer without it refuses the message.
 pub fn envelope(workspace: &str, message_id: impl Into<String>, body: Body) -> Envelope {
     Envelope {
         protocol_version: PROTOCOL_VERSION,
         workspace: workspace.to_owned(),
         message_id: message_id.into(),
         trace_id: String::new(),
-        required_features: vec![],
+        required_features: body_feature(&body).into_iter().map(str::to_owned).collect(),
         body: Some(body),
     }
 }
@@ -83,6 +84,25 @@ pub fn thaw_command(payload: &[u8]) -> Result<v1::command::Kind, ProtocolError> 
     }
     validate_command(&cmd)?;
     cmd.kind.ok_or(ProtocolError::Missing("command.kind"))
+}
+
+/// Freezes a lead's outcome into the bytes of a [`v1::LeadOutcomeReport`].
+pub fn freeze_lead_outcome(outcome: &v1::LeadOutcome) -> Result<Vec<u8>, ProtocolError> {
+    validate_lead_outcome(outcome)?;
+    Ok(outcome.encode_to_vec())
+}
+
+/// Decodes a lead's outcome as strictly as [`thaw_command`] does a command.
+pub fn thaw_lead_outcome(payload: &[u8]) -> Result<v1::LeadOutcome, ProtocolError> {
+    if payload.len() > MAX_LEAD_OUTCOME_BYTES {
+        return Err(ProtocolError::Invalid("lead_outcome", "too large"));
+    }
+    let outcome = v1::LeadOutcome::decode(payload)?;
+    if outcome.encoded_len() != payload.len() || outcome.encode_to_vec() != payload {
+        return Err(ProtocolError::NotCanonical);
+    }
+    validate_lead_outcome(&outcome)?;
+    Ok(outcome)
 }
 
 /// Appends a varint length-delimited frame, for files and byte streams.
@@ -161,6 +181,31 @@ pub fn item_key(event: &v1::Event) -> Option<String> {
         Kind::TaskChanged(t) => Some(format!("task/{}", t.task)),
         Kind::ApprovalChanged(a) => Some(format!("approval/{}", a.approval)),
         Kind::InputProgress(i) => Some(format!("input/{}/{:08}", i.task, i.input_no)),
-        _ => None,
+        Kind::GraphChanged(g) => Some(format!("graph:{}", g.graph_id)),
+        // The plan version is part of the key: a late event of an old version can neither
+        // overwrite a node of the current one nor bring back one that was removed.
+        Kind::GraphNodeChanged(n) => Some(node_key(&n.graph_id, n.graph_version, &n.node_id)),
+        Kind::GraphNodeDeleted(n) => Some(node_key(&n.graph_id, n.graph_version, &n.node_id)),
+        Kind::MemoryChanged(m) => Some(format!("mem:{}", m.memory_id)),
+        Kind::MemoryProposalChanged(m) => Some(format!("mprop:{}", m.proposal_id)),
+        Kind::LeadOutcome(o) => {
+            let b = o.binding.as_ref()?;
+            Some(format!("lead:{}:{}", b.r#ref.as_ref()?.task, b.turn_id))
+        }
+        // One item per input: its settlement replaces its assignment.
+        Kind::InputAssigned(i) => Some(input_key(&i.task, i.input_no)),
+        Kind::InputSettled(i) => Some(input_key(&i.task, i.input_no)),
+        Kind::ApprovalV2Changed(a) => Some(format!("appr:{}", a.approval)),
+        Kind::EffectV2Changed(e) => Some(format!("eff:{}", e.action_id)),
+        Kind::BlockAppended(_) | Kind::BlockSealed(_) | Kind::BlockDeleted(_) => None,
     }
+}
+
+fn node_key(graph: &str, version: u64, node: &str) -> String {
+    format!("gnode:{graph}:v{version}:{node}")
+}
+
+/// Padded like the key of `InputProgress`, so that keys sort by input number.
+fn input_key(task: &str, input_no: u64) -> String {
+    format!("input:{task}:{input_no:08}")
 }

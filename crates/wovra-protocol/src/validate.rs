@@ -1,7 +1,10 @@
 use crate::{
-    Feed, MAX_BLOCK_BYTES, MAX_CHUNK_BYTES, MAX_PAGE_BLOCKS,
+    Feed, MAX_BLOCK_BYTES, MAX_CHUNK_BYTES, MAX_GRAPH_CONCURRENCY, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES,
+    MAX_LEAD_OUTCOME_BYTES, MAX_MEMORY_BYTES, MAX_PAGE_BLOCKS, body_feature, thaw_lead_outcome,
     v1::{self, command::Kind, envelope::Body, event},
 };
+use prost::Message;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -52,6 +55,11 @@ fn id(name: &'static str, s: &str) -> R {
 fn short_id(name: &'static str, s: &str) -> R {
     id_within(name, s, MAX_SHORT_ID)
 }
+/// A short id without ":", for ids that are followed by another part in an item key.
+fn key_id(name: &'static str, s: &str) -> R {
+    short_id(name, s)?;
+    if s.contains(':') { Err(ProtocolError::Invalid(name, "unexpected character")) } else { Ok(()) }
+}
 fn opt_id(name: &'static str, s: &str) -> R {
     if s.is_empty() { Ok(()) } else { id(name, s) }
 }
@@ -81,6 +89,269 @@ fn lease(r: &Option<v1::LeaseRef>) -> R {
     id("ref.attempt", &r.attempt)?;
     positive("ref.epoch", r.epoch)?;
     positive("ref.fence", r.fence)
+}
+
+fn text(name: &'static str, s: &str, max: usize) -> R {
+    if s.trim().is_empty() {
+        return Err(ProtocolError::Missing(name));
+    }
+    at_most(name, s.len(), max)
+}
+
+const MAX_TITLE: usize = 200;
+const MAX_COMMAND_LINE: usize = 4096;
+const MAX_PATHS: usize = 256;
+const MAX_LIST: usize = 32;
+
+/// Checks one path of a write policy: relative to the repository root and spelled in the one
+/// way that means the same on every platform. The runner's JSON frames use the same rule.
+pub fn validate_relative_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("empty path");
+    }
+    if path.len() > 1024 {
+        return Err("path too long");
+    }
+    if path.starts_with(['/', '~']) || path.contains('\\') || path.contains(':') {
+        return Err("path is not relative");
+    }
+    if path.contains(['*', '?']) {
+        return Err("wildcard in path");
+    }
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    if path.contains(hidden) {
+        return Err("invisible character in path");
+    }
+    for part in path.split('/') {
+        if part == ".." {
+            return Err("path leaves the repository");
+        }
+        if part.is_empty() || part == "." {
+            return Err("path is not normalised");
+        }
+        if part.ends_with(['.', ' ']) || part.starts_with(' ') {
+            return Err("path component Windows would rename");
+        }
+        if part.eq_ignore_ascii_case(".git") {
+            return Err("path inside .git");
+        }
+        let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_lowercase();
+        let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+            || ["com", "lpt"].iter().any(|d| {
+                stem.strip_prefix(d).is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+            });
+        if device {
+            return Err("path names a Windows device");
+        }
+        // An 8.3 alias such as `GIT~1` could stand for a protected name.
+        if part.len() <= 12 && part.as_bytes().windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit()) {
+            return Err("path looks like a Windows short name");
+        }
+    }
+    Ok(())
+}
+
+fn paths(name: &'static str, list: &[String]) -> R {
+    at_most(name, list.len(), MAX_PATHS)?;
+    list.iter().try_for_each(|p| validate_relative_path(p).map_err(|why| ProtocolError::Invalid(name, why)))
+}
+
+pub fn validate_write_policy(p: &v1::WritePolicy) -> R {
+    use v1::write_policy::Policy;
+    match p.policy.as_ref().ok_or(ProtocolError::Missing("write_policy"))? {
+        Policy::DenyAll(_) => Ok(()),
+        Policy::ReadOnlySnapshot(r) => paths("allowed_read_paths", &r.allowed_read_paths),
+        Policy::WriteSubset(w) => {
+            if w.allowed_paths.is_empty() {
+                return Err(ProtocolError::Invalid("allowed_paths", "empty write subset"));
+            }
+            paths("allowed_paths", &w.allowed_paths)?;
+            paths("allowed_read_paths", &w.allowed_read_paths)
+        }
+    }
+}
+
+/// Kind, policy and result belong together; none may be left out or contradict another.
+fn work(kind: i32, policy: &Option<v1::WritePolicy>, result: i32) -> R {
+    use v1::{ResultKind, TaskKind, write_policy::Policy};
+    known::<TaskKind>("task_kind", kind)?;
+    known::<ResultKind>("result_kind", result)?;
+    let policy = policy.as_ref().ok_or(ProtocolError::Missing("write_policy"))?;
+    validate_write_policy(policy)?;
+    let expected = match TaskKind::try_from(kind).unwrap_or_default() {
+        TaskKind::Unspecified => return Err(ProtocolError::Missing("task_kind")),
+        TaskKind::CodeEdit => ResultKind::GitArtifact,
+        TaskKind::LeadPlan | TaskKind::LeadReplan => {
+            if !matches!(policy.policy, Some(Policy::ReadOnlySnapshot(_))) {
+                return Err(ProtocolError::Invalid("write_policy", "planning must be read-only"));
+            }
+            ResultKind::StructuredLeadOutcome
+        }
+        TaskKind::ComposeBaseline => ResultKind::ComposedBaselineArtifact,
+        TaskKind::BuildCandidate => ResultKind::CandidateBuildArtifact,
+        TaskKind::IntegrateGraph => ResultKind::IntegrationArtifact,
+    };
+    if result != expected as i32 {
+        return Err(ProtocolError::Invalid("result_kind", "does not fit task_kind"));
+    }
+    Ok(())
+}
+
+pub fn validate_graph_plan(p: &v1::GraphPlan) -> R {
+    text("title", &p.title, MAX_TITLE)?;
+    at_most("goal", p.goal.len(), MAX_BLOCK_BYTES)?;
+    opt_id("base", &p.base)?;
+    opt_id("target_branch", &p.target_branch)?;
+    positive("budget_units", p.budget_units)?;
+    at_most("max_depth", p.max_depth as usize, MAX_GRAPH_DEPTH as usize)?;
+    at_most("max_concurrency", p.max_concurrency as usize, MAX_GRAPH_CONCURRENCY as usize)?;
+    at_most("combo_test_cmd", p.combo_test_cmd.len(), MAX_COMMAND_LINE)?;
+    if p.nodes.is_empty() {
+        return Err(ProtocolError::Missing("nodes"));
+    }
+    at_most("nodes", p.nodes.len(), MAX_GRAPH_NODES)?;
+    let mut ids = BTreeSet::new();
+    let mut budget = 0u64;
+    for n in &p.nodes {
+        key_id("node_id", &n.node_id)?;
+        // Without case, so two nodes can never be confused in logs or references.
+        if !ids.insert(n.node_id.to_ascii_lowercase()) {
+            return Err(ProtocolError::Invalid("node_id", "duplicate"));
+        }
+        text("node.title", &n.title, MAX_TITLE)?;
+        at_most("node.goal", n.goal.len(), MAX_BLOCK_BYTES)?;
+        at_most("non_goals", n.non_goals.len(), MAX_LIST)?;
+        n.non_goals.iter().try_for_each(|g| at_most("non_goals", g.len(), 1024))?;
+        at_most("deps", n.deps.len(), MAX_GRAPH_NODES)?;
+        work(n.task_kind, &n.write_policy, n.result_kind)?;
+        at_most("verify_cmd", n.verify_cmd.len(), MAX_COMMAND_LINE)?;
+        positive("node.budget_units", n.budget_units)?;
+        budget = budget
+            .checked_add(n.budget_units)
+            .ok_or(ProtocolError::Invalid("budget_units", "nodes exceed the graph budget"))?;
+        opt_id("engine", &n.engine)?;
+        at_most("model", n.model.len(), MAX_ID)?;
+        at_most("needs", n.needs.len(), MAX_LIST)?;
+        n.needs.iter().try_for_each(|x| short_id("needs", x))?;
+    }
+    if budget > p.budget_units {
+        return Err(ProtocolError::Invalid("budget_units", "nodes exceed the graph budget"));
+    }
+    // Relax until every node has a depth; a round without progress means a cycle.
+    let known_ids: BTreeSet<&str> = p.nodes.iter().map(|n| n.node_id.as_str()).collect();
+    if p.nodes.iter().flat_map(|n| &n.deps).any(|d| !known_ids.contains(d.as_str())) {
+        return Err(ProtocolError::Invalid("deps", "unknown node"));
+    }
+    let mut depths: BTreeMap<&str, u32> = BTreeMap::new();
+    while depths.len() < p.nodes.len() {
+        let before = depths.len();
+        for n in &p.nodes {
+            let above: Option<Vec<u32>> = n.deps.iter().map(|d| depths.get(d.as_str()).copied()).collect();
+            if let Some(above) = above {
+                depths.insert(&n.node_id, 1 + above.into_iter().max().unwrap_or(0));
+            }
+        }
+        if depths.len() == before {
+            return Err(ProtocolError::Invalid("deps", "cycle"));
+        }
+    }
+    // Home applies its own default when the plan names no limit; the ceiling always holds.
+    let limit = if p.max_depth == 0 { MAX_GRAPH_DEPTH } else { p.max_depth };
+    if depths.values().any(|d| *d > limit) {
+        return Err(ProtocolError::Invalid("deps", "graph is too deep"));
+    }
+    Ok(())
+}
+
+fn plan(p: &Option<v1::GraphPlan>) -> R {
+    validate_graph_plan(p.as_ref().ok_or(ProtocolError::Missing("plan"))?)
+}
+
+pub fn validate_lead_outcome(o: &v1::LeadOutcome) -> R {
+    use v1::lead_outcome::Outcome;
+    at_most("lead_outcome", o.encoded_len(), MAX_LEAD_OUTCOME_BYTES)?;
+    match o.outcome.as_ref().ok_or(ProtocolError::Missing("lead_outcome"))? {
+        Outcome::DirectReply(m) => text("text", &m.text, MAX_LEAD_OUTCOME_BYTES),
+        Outcome::AskUser(m) => {
+            text("question", &m.question, MAX_BLOCK_BYTES)?;
+            at_most("options", m.options.len(), MAX_LIST)?;
+            m.options.iter().try_for_each(|x| text("options", x, 1024))
+        }
+        Outcome::ProposeGraph(m) => {
+            key_id("graph_id", &m.graph_id)?;
+            plan(&m.plan)
+        }
+    }
+}
+
+fn lead_binding(b: &Option<v1::LeadOutcomeBinding>) -> R {
+    let b = b.as_ref().ok_or(ProtocolError::Missing("binding"))?;
+    lease(&b.r#ref)?;
+    key_id("turn_id", &b.turn_id)?;
+    positive("task_rev", b.task_rev)
+}
+
+/// The feed that memory of this scope belongs to.
+fn memory_scope(s: &Option<v1::MemoryScopeRef>) -> Result<Feed, ProtocolError> {
+    use v1::MemoryScopeProto as Scope;
+    let s = s.as_ref().ok_or(ProtocolError::Missing("scope"))?;
+    known::<Scope>("scope", s.scope)?;
+    let scope = Scope::try_from(s.scope).unwrap_or_default();
+    if (scope != Scope::Project && !s.project_id.is_empty()) || (scope != Scope::Task && !s.task.is_empty()) {
+        return Err(ProtocolError::Invalid("scope", "names something outside the scope"));
+    }
+    let feed = match scope {
+        Scope::Unspecified => return Err(ProtocolError::Missing("scope")),
+        Scope::User => Feed::MemoryUser,
+        Scope::Project => {
+            short_id("project_id", &s.project_id)?;
+            Feed::MemoryProject(s.project_id.clone())
+        }
+        Scope::Task => {
+            short_id("task", &s.task)?;
+            Feed::MemoryTask(s.task.clone())
+        }
+    };
+    // Some names are kept from being feeds, and then nothing may be filed under them.
+    if feed.to_string().parse() != Ok(feed.clone()) {
+        return Err(ProtocolError::Invalid("scope", "not a shareable scope"));
+    }
+    Ok(feed)
+}
+
+fn memory_origin(scope: &Feed, source: i32, models: &[String]) -> R {
+    use v1::MemorySourceProto as Source;
+    known::<Source>("source", source)?;
+    at_most("allowed_models", models.len(), MAX_LIST)?;
+    models.iter().try_for_each(|m| text("allowed_models", m, MAX_ID))?;
+    let third_party = matches!(Source::try_from(source), Ok(Source::WebContent | Source::RepoFile));
+    if third_party && !matches!(scope, Feed::MemoryProject(_)) {
+        return Err(ProtocolError::Invalid("source", "may only describe a project"));
+    }
+    Ok(())
+}
+
+fn memory_text(title: &str, content: &str) -> R {
+    text("title", title, MAX_TITLE)?;
+    text("content", content, MAX_MEMORY_BYTES)
+}
+
+/// Known, or not established yet.
+fn trust_so_far(v: i32) -> R {
+    if v == 0 { Ok(()) } else { known::<v1::VerificationTrust>("verification_trust", v) }
+}
+
+fn effect_target(kind: i32, target: &str, expected_old: &str) -> R {
+    known::<v1::EffectKindV2>("kind", kind)?;
+    text("target", target, 1024)?;
+    at_most("expected_old", expected_old.len(), 1024)?;
+    if kind == v1::EffectKindV2::GitPublish as i32 && expected_old.is_empty() {
+        return Err(ProtocolError::Missing("expected_old"));
+    }
+    Ok(())
 }
 
 pub fn validate_command(cmd: &v1::Command) -> R {
@@ -160,6 +431,74 @@ pub fn validate_command(cmd: &v1::Command) -> R {
             }
             at_most("evidence", m.evidence.len(), 4096)
         }
+        Kind::CreateGraph(m) => {
+            key_id("graph_id", &m.graph_id)?;
+            short_id("session", &m.session)?;
+            plan(&m.plan)
+        }
+        Kind::DecideGraphPlan(m) => {
+            key_id("graph_id", &m.graph_id)?;
+            positive("graph_version", m.graph_version)?;
+            digest("plan_digest", &m.plan_digest)?;
+            positive("policy_generation", m.policy_generation)?;
+            positive("expires_at_ms", m.expires_at_ms)?;
+            known::<v1::Verdict>("verdict", m.verdict)
+        }
+        Kind::CancelGraph(m) => {
+            key_id("graph_id", &m.graph_id)?;
+            if m.create_command.is_empty() {
+                positive("expected_rev", m.expected_rev)
+            } else {
+                short_id("create_command", &m.create_command)
+            }
+        }
+        Kind::TriggerReplan(m) => {
+            key_id("graph_id", &m.graph_id)?;
+            positive("graph_version", m.graph_version)?;
+            positive("expected_rev", m.expected_rev)?;
+            text("reason", &m.reason, 4096)
+        }
+        Kind::ProposeMemory(m) => {
+            short_id("proposal_id", &m.proposal_id)?;
+            let scope = memory_scope(&m.scope)?;
+            memory_text(&m.title, &m.content)?;
+            memory_origin(&scope, m.source, &m.allowed_models)
+        }
+        Kind::DecideMemoryProposal(m) => {
+            short_id("proposal_id", &m.proposal_id)?;
+            positive("expected_version", m.expected_version)?;
+            digest("content_digest", &m.content_digest)?;
+            known::<v1::Verdict>("verdict", m.verdict)
+        }
+        Kind::DeleteMemory(m) => {
+            short_id("memory_id", &m.memory_id)?;
+            memory_scope(&m.scope)?;
+            positive("expected_version", m.expected_version)
+        }
+        Kind::DecideV2(m) => {
+            id("approval", &m.approval)?;
+            id("action_id", &m.action_id)?;
+            known::<v1::EffectKindV2>("kind", m.kind)?;
+            digest("params_digest", &m.params_digest)?;
+            positive("policy_generation", m.policy_generation)?;
+            positive("expires_at_ms", m.expires_at_ms)?;
+            known::<v1::VerificationTrust>("verification_trust", m.verification_trust)?;
+            known::<v1::Verdict>("verdict", m.verdict)
+        }
+        Kind::ResolveGraphConflict(m) => {
+            key_id("graph_id", &m.graph_id)?;
+            positive("graph_version", m.graph_version)?;
+            positive("expected_rev", m.expected_rev)?;
+            known::<v1::GraphConflictResolution>("resolution", m.resolution)
+        }
+        Kind::ResolveEffectV2(m) => {
+            id("action_id", &m.action_id)?;
+            positive("send_gen", m.send_gen)?;
+            if m.happened && m.receipt.trim().is_empty() {
+                return Err(ProtocolError::Missing("receipt"));
+            }
+            at_most("receipt", m.receipt.len(), 4096)
+        }
     }
 }
 
@@ -219,6 +558,12 @@ pub fn validate_event(e: &v1::Event) -> R {
     positive("generation", e.generation)?;
     positive("seq", e.seq)?;
     opt_id("cause", &e.cause)?;
+    // Newer events are tied to the feed whose readers may see them, so that a misfiled one
+    // cannot reach anybody else. `feed` has been checked above.
+    let filed = e.feed.parse::<Feed>().unwrap_or(Feed::Directory);
+    let belongs = |ok: bool| {
+        if ok { Ok(()) } else { Err(ProtocolError::Invalid("feed", "wrong feed for this event")) }
+    };
     match e.kind.as_ref().ok_or(ProtocolError::Missing("event.kind"))? {
         event::Kind::BlockAppended(m) => {
             id("block_id", &m.block_id)?;
@@ -257,6 +602,138 @@ pub fn validate_event(e: &v1::Event) -> R {
             short_id("task", &m.task)?;
             positive("input_no", m.input_no)
         }
+        event::Kind::GraphChanged(m) => {
+            key_id("graph_id", &m.graph_id)?;
+            short_id("session", &m.session)?;
+            belongs(filed == Feed::Graph(m.session.clone()))?;
+            positive("graph_version", m.graph_version)?;
+            positive("rev", m.rev)?;
+            known::<v1::GraphStatusProto>("status", m.status)?;
+            text("title", &m.title, MAX_TITLE)?;
+            digest("plan_digest", &m.plan_digest)?;
+            trust_so_far(m.verification_trust)?;
+            at_most("reason", m.reason.len(), 4096)
+        }
+        event::Kind::GraphNodeChanged(m) => {
+            belongs(matches!(filed, Feed::Graph(_)))?;
+            key_id("graph_id", &m.graph_id)?;
+            key_id("node_id", &m.node_id)?;
+            positive("graph_version", m.graph_version)?;
+            positive("rev", m.rev)?;
+            known::<v1::GraphNodeStatusProto>("status", m.status)?;
+            if !m.task.is_empty() {
+                short_id("task", &m.task)?;
+                positive("execution_generation", m.execution_generation)?;
+            }
+            text("title", &m.title, MAX_TITLE)?;
+            at_most("deps", m.deps.len(), MAX_GRAPH_NODES)?;
+            m.deps.iter().try_for_each(|d| key_id("deps", d))?;
+            known::<v1::TaskKind>("task_kind", m.task_kind)?;
+            trust_so_far(m.verification_trust)?;
+            at_most("reason", m.reason.len(), 4096)
+        }
+        event::Kind::GraphNodeDeleted(m) => {
+            belongs(matches!(filed, Feed::Graph(_)))?;
+            key_id("graph_id", &m.graph_id)?;
+            key_id("node_id", &m.node_id)?;
+            positive("graph_version", m.graph_version)?;
+            positive("rev", m.rev)
+        }
+        event::Kind::MemoryChanged(m) => {
+            short_id("memory_id", &m.memory_id)?;
+            let scope = memory_scope(&m.scope)?;
+            belongs(filed == scope)?;
+            positive("version", m.version)?;
+            if m.deleted {
+                if !(m.title.is_empty() && m.content.is_empty() && m.content_digest.is_empty()) {
+                    return Err(ProtocolError::Invalid("content", "present on a deleted memory"));
+                }
+                return Ok(());
+            }
+            memory_text(&m.title, &m.content)?;
+            digest("content_digest", &m.content_digest)?;
+            memory_origin(&scope, m.source, &m.allowed_models)
+        }
+        event::Kind::MemoryProposalChanged(m) => {
+            short_id("proposal_id", &m.proposal_id)?;
+            let scope = memory_scope(&m.scope)?;
+            belongs(filed == scope)?;
+            positive("version", m.version)?;
+            known::<v1::MemoryProposalStatusProto>("status", m.status)?;
+            opt_id("linked_memory_id", &m.linked_memory_id)?;
+            digest("content_digest", &m.content_digest)?;
+            if m.status == v1::MemoryProposalStatusProto::Pending as i32 {
+                memory_text(&m.title, &m.content)?;
+            } else if !(m.title.is_empty() && m.content.is_empty()) {
+                return Err(ProtocolError::Invalid("content", "present on a decided proposal"));
+            }
+            memory_origin(&scope, m.source, &m.allowed_models)
+        }
+        event::Kind::LeadOutcome(m) => {
+            belongs(matches!(filed, Feed::Session(_)))?;
+            lead_binding(&m.binding)?;
+            validate_lead_outcome(m.outcome.as_ref().ok_or(ProtocolError::Missing("lead_outcome"))?)
+        }
+        event::Kind::InputAssigned(m) => {
+            belongs(matches!(filed, Feed::Session(_)))?;
+            short_id("task", &m.task)?;
+            positive("input_no", m.input_no)?;
+            id("attempt_id", &m.attempt_id)?;
+            id("turn_id", &m.turn_id)?;
+            id("logical_input_id", &m.logical_input_id)?;
+            opt_id("steer_id", &m.steer_id)
+        }
+        event::Kind::InputSettled(m) => {
+            use v1::InputSettlementStateProto as State;
+            belongs(matches!(filed, Feed::Session(_)))?;
+            short_id("task", &m.task)?;
+            positive("input_no", m.input_no)?;
+            id("logical_input_id", &m.logical_input_id)?;
+            known::<State>("state", m.state)?;
+            // Only an engine can apply, refuse or lose an input; the user may drop one before.
+            if matches!(State::try_from(m.state), Ok(State::Cancelled | State::UserSkipped)) {
+                opt_id("attempt_id", &m.attempt_id)?;
+            } else {
+                id("attempt_id", &m.attempt_id)?;
+            }
+            at_most("reason", m.reason.len(), 4096)
+        }
+        event::Kind::EffectV2Changed(m) => {
+            belongs(matches!(filed, Feed::ApprovalsSession(_)))?;
+            id("action_id", &m.action_id)?;
+            opt_id("task", &m.task)?;
+            known::<v1::EffectKindV2>("kind", m.kind)?;
+            known::<v1::EffectState>("state", m.state)?;
+            let sent = matches!(
+                v1::EffectState::try_from(m.state),
+                Ok(v1::EffectState::Sending | v1::EffectState::Unknown | v1::EffectState::Done)
+            );
+            if sent {
+                positive("send_gen", m.send_gen)?;
+            }
+            at_most("receipt", m.receipt.len(), 4096)
+        }
+        event::Kind::ApprovalV2Changed(m) => {
+            belongs(matches!(filed, Feed::ApprovalsSession(_)))?;
+            id("approval", &m.approval)?;
+            id("action_id", &m.action_id)?;
+            if m.task.is_empty() && m.graph_id.is_empty() {
+                return Err(ProtocolError::Missing("task or graph_id"));
+            }
+            if !m.task.is_empty() {
+                short_id("task", &m.task)?;
+            }
+            if !m.graph_id.is_empty() {
+                key_id("graph_id", &m.graph_id)?;
+                positive("graph_version", m.graph_version)?;
+            }
+            known::<v1::ApprovalState>("state", m.state)?;
+            effect_target(m.kind, &m.target, &m.expected_old)?;
+            digest("params_digest", &m.params_digest)?;
+            positive("policy_generation", m.policy_generation)?;
+            positive("expires_at_ms", m.expires_at_ms)?;
+            known::<v1::VerificationTrust>("verification_trust", m.verification_trust)
+        }
     }
 }
 
@@ -286,7 +763,13 @@ pub fn validate_envelope(env: &v1::Envelope) -> R {
     short_id("workspace", &env.workspace)?;
     id("message_id", &env.message_id)?;
     opt_id("trace_id", &env.trace_id)?;
-    match env.body.as_ref().ok_or(ProtocolError::Missing("body"))? {
+    let body = env.body.as_ref().ok_or(ProtocolError::Missing("body"))?;
+    if let Some(f) = body_feature(body)
+        && !env.required_features.iter().any(|x| x == f)
+    {
+        return Err(ProtocolError::Missing("required_features"));
+    }
+    match body {
         Body::Hello(m) => {
             if m.versions.is_empty() {
                 return Err(ProtocolError::Missing("versions"));
@@ -403,6 +886,18 @@ pub fn validate_envelope(env: &v1::Envelope) -> R {
             }
             at_most("target", m.target.len(), 1024)?;
             digest("params_digest", &m.params_digest)
+        }
+        Body::EffectRequestV2(m) => {
+            lease(&m.r#ref)?;
+            id("action_id", &m.action_id)?;
+            effect_target(m.kind, &m.target, &m.expected_old)?;
+            digest("params_digest", &m.params_digest)?;
+            known::<v1::VerificationTrust>("verification_trust", m.verification_trust)?;
+            opt_id("checkpoint", &m.checkpoint)
+        }
+        Body::LeadOutcomeReport(m) => {
+            lead_binding(&m.binding)?;
+            thaw_lead_outcome(&m.payload).map(|_| ())
         }
         Body::Complete(m) => {
             lease(&m.r#ref)?;

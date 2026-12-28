@@ -2041,10 +2041,7 @@ impl WovraClient {
                     }
                     let filtered_feeds: Vec<Feed> = ordered
                         .into_iter()
-                        .filter(|f| match f {
-                            Feed::Session(s) => !blocked.contains(s),
-                            _ => true,
-                        })
+                        .filter(|f| f.scope_session().is_none_or(|s| !blocked.contains(s)))
                         .collect();
                     let mut filtered_tx = FilteredOutgoingTx { inner: t, blocked };
                     let mut all =

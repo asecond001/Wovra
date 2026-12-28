@@ -219,12 +219,7 @@ impl HomeState {
                 let max = wovra_protocol::DEFAULT_MAX_FRAME as u32;
                 let welcome = v1::Welcome {
                     version: wovra_protocol::PROTOCOL_VERSION,
-                    features: h
-                        .features
-                        .iter()
-                        .filter(|f| wovra_protocol::FEATURES.contains(&f.as_str()))
-                        .cloned()
-                        .collect(),
+                    features: wovra_protocol::negotiated_features(&h.features).into_iter().collect(),
                     max_frame_bytes: if h.max_frame_bytes == 0 { max } else { h.max_frame_bytes.min(max) },
                     home: Some(v1::HomeIdentity { home_id: w.home_id.clone(), epoch: w.epoch }),
                     mode: w.mode as i32,
@@ -259,6 +254,9 @@ impl HomeState {
                 }
                 exec::runner_message(&mut tx, device, body);
                 tx.finish()
+            }
+            Body::EffectRequestV2(_) | Body::LeadOutcomeReport(_) => {
+                refuse(ErrorCode::Unsupported, "", "this Home does not execute this message yet")
             }
             _ => refuse(ErrorCode::InvalidMessage, "", "unexpected message for Home"),
         }
@@ -301,7 +299,9 @@ pub fn can_read(d: &Device, feed: &Feed) -> bool {
         && match feed {
             // Both span every session.
             Feed::Directory | Feed::Approvals => d.access == Access::All,
-            Feed::Session(s) => d.access.covers(s),
+            Feed::Session(s) | Feed::Graph(s) | Feed::ApprovalsSession(s) => d.access.covers(s),
+            // Not tied to one session, so a device limited to some sessions gets none of it.
+            Feed::MemoryUser | Feed::MemoryProject(_) | Feed::MemoryTask(_) => d.access == Access::All,
         }
 }
 

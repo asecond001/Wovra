@@ -2,6 +2,7 @@
 //! session scope control, online single-winner approvals, and the local desktop-to-Home
 //! production sync pump.
 
+use crate::role::DaemonRoleMode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -46,6 +47,7 @@ pub struct M2HomeManager {
     desktop_client: Arc<WovraClient>,
     workspace_dir: Option<PathBuf>,
     draining_for_update: Arc<AtomicBool>,
+    mode: DaemonRoleMode,
     running: Mutex<Option<RunningHome>>,
     /// Test-only fault counter simulating transient initial attach failures (P1-3).
     injected_attach_failures: Arc<AtomicU32>,
@@ -61,6 +63,7 @@ impl M2HomeManager {
         desktop_client: Arc<WovraClient>,
         workspace_dir: Option<PathBuf>,
         draining_for_update: Arc<AtomicBool>,
+        mode: DaemonRoleMode,
     ) -> Self {
         Self {
             home_dir,
@@ -69,6 +72,7 @@ impl M2HomeManager {
             desktop_client,
             workspace_dir,
             draining_for_update,
+            mode,
             running: Mutex::new(None),
             injected_attach_failures: Arc::new(AtomicU32::new(0)),
             local_sync_overrides: std::sync::Mutex::new(None),
@@ -101,6 +105,10 @@ impl M2HomeManager {
 
     pub async fn running_runtime_for_test(&self) -> Option<Arc<wovra_net::HomeRuntime>> {
         self.running_runtime().await
+    }
+
+    pub fn mode(&self) -> DaemonRoleMode {
+        self.mode
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -203,6 +211,10 @@ impl M2HomeManager {
         params: &str,
     ) -> Result<Value, M1Error> {
         session.require_user()?;
+        // Every other `m2.*` method acts as the administrator of a local Home.
+        if method != "m2.home.status" {
+            self.mode.check_local_home(method)?;
+        }
         match method {
             "m2.home.status" => {
                 let _: Nothing = parse_args(params)?;
@@ -557,6 +569,7 @@ impl M2HomeManager {
                 .collect();
             return Ok(json!({
                 "running": true,
+                "daemon_role_mode": self.mode,
                 "desktop_sync_connected": desktop_sync_connected,
                 "desktop_sync_error": desktop_sync_error,
                 "workspace": st.workspace,
@@ -574,6 +587,7 @@ impl M2HomeManager {
         }
         Ok(json!({
             "running": false,
+            "daemon_role_mode": self.mode,
             "desktop_sync_connected": false,
             "desktop_sync_error": Value::Null,
             "workspace": self.workspace,

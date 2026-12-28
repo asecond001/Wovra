@@ -1,6 +1,9 @@
 //! M3 Runner wire types, capability descriptors, routing constraints, and independent
 //! verification messages carried over mTLS 1.3 WSS `/v1/runner`.
 
+use crate::runner_job::{
+    ERR_EMPTY_WRITE_SUBSET, ResultKindSpec, TaskKindSpec, WritePolicySpec,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -456,7 +459,10 @@ pub struct M3TaskSubmitSpec {
 
 /// Immutable content-addressed task input object stored in Home's ObjectStore and referenced
 /// by `Submit.input` -> `Lease.input` so Runners execute real user tasks instead of placeholders (P0-1).
+///
+/// Unknown fields are refused: one added later could be a limit this build would not enforce.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct M3TaskPayload {
     pub task_id: String,
     pub session: String,
@@ -474,6 +480,63 @@ pub struct M3TaskPayload {
     pub verify_cmd: Option<String>,
     #[serde(default = "default_true")]
     pub history_access: bool,
+    /// The three below are left out for plain M3 tasks, which are code edits limited to
+    /// `allowed_paths`. Runners from before `task_kind_v1` ignore them, so Home may set them
+    /// only for a runner that has announced that feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_kind: Option<TaskKindSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_policy: Option<WritePolicySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_kind: Option<ResultKindSpec>,
+}
+
+impl M3TaskPayload {
+    /// What this task may write. Never "anything": a payload that names no path to write is
+    /// an error, whether it says so in a policy or by an empty `allowed_paths`.
+    pub fn effective_write_policy(&self) -> std::result::Result<WritePolicySpec, String> {
+        let kind = self.task_kind.unwrap_or(TaskKindSpec::CodeEdit);
+        let policy = match &self.write_policy {
+            Some(p) => {
+                p.validate()?;
+                // Both are sent to other parties, so they must not tell different stories.
+                let listed: BTreeSet<&String> = self.allowed_paths.iter().collect();
+                let granted: BTreeSet<&String> = match p {
+                    WritePolicySpec::WriteSubset { allowed_paths, .. } => allowed_paths.iter().collect(),
+                    _ => BTreeSet::new(),
+                };
+                if !listed.is_empty() && listed != granted {
+                    return Err("ERR_WRITE_POLICY_MISMATCH: write_policy and allowed_paths differ".into());
+                }
+                p.clone()
+            }
+            None if kind != TaskKindSpec::CodeEdit => {
+                return Err(format!("ERR_WRITE_POLICY_REQUIRED: {kind:?} needs an explicit write_policy"));
+            }
+            None if self.allowed_paths.is_empty() => {
+                return Err(format!(
+                    "{ERR_EMPTY_WRITE_SUBSET}: the task names no allowed_paths; list them in the request or in .wovra/m3-policy.json"
+                ));
+            }
+            None => WritePolicySpec::WriteSubset {
+                allowed_paths: self.allowed_paths.clone(),
+                allowed_read_paths: Vec::new(),
+            },
+        };
+        if self.write_policy.is_some() || self.result_kind.is_some() {
+            kind.check(&policy, self.result_kind.unwrap_or(kind.result_kind()))?;
+        }
+        Ok(policy)
+    }
+
+    /// Paths a result of this task may touch, for whoever checks it. Empty: none.
+    pub fn write_paths(&self) -> &[String] {
+        match &self.write_policy {
+            Some(WritePolicySpec::WriteSubset { allowed_paths, .. }) => allowed_paths,
+            Some(_) => &[],
+            None => &self.allowed_paths,
+        }
+    }
 }
 
 fn default_engine() -> String {
@@ -596,4 +659,58 @@ pub enum RunnerControlFrame {
         assignment_id: String,
         reason: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(extra: serde_json::Value) -> serde_json::Result<M3TaskPayload> {
+        let mut v = serde_json::json!({ "task_id": "t1", "session": "main", "prompt": "p", "engine": "codex" });
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v)
+    }
+
+    #[test]
+    fn no_payload_ever_means_unrestricted() {
+        let refused = |extra: serde_json::Value| payload(extra).unwrap().effective_write_policy().unwrap_err();
+        let subset = |paths: serde_json::Value| serde_json::json!({ "mode": "write_subset", "allowed_paths": paths });
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({ "allowed_paths": [] }),
+            serde_json::json!({ "task_kind": "code_edit" }),
+            serde_json::json!({ "write_policy": subset(serde_json::json!([])) }),
+            // A filled legacy list does not make up for an empty policy.
+            serde_json::json!({ "allowed_paths": ["a"], "write_policy": subset(serde_json::json!([])) }),
+        ] {
+            assert!(refused(extra.clone()).starts_with(ERR_EMPTY_WRITE_SUBSET), "{extra}");
+        }
+        for extra in [
+            serde_json::json!({ "allowed_paths": ["a", "b"], "write_policy": subset(serde_json::json!(["a"])) }),
+            serde_json::json!({ "allowed_paths": ["a"], "write_policy": { "mode": "deny_all" } }),
+        ] {
+            assert!(refused(extra.clone()).starts_with("ERR_WRITE_POLICY_MISMATCH"), "{extra}");
+        }
+        assert!(refused(serde_json::json!({ "task_kind": "lead_plan", "allowed_paths": ["a"] }))
+            .starts_with("ERR_WRITE_POLICY_REQUIRED"));
+        assert!(refused(serde_json::json!({
+            "task_kind": "lead_plan", "write_policy": subset(serde_json::json!(["a"]))
+        }))
+        .starts_with("ERR_TASK_KIND_MISMATCH"));
+        assert!(payload(serde_json::json!({ "future_limit": 1 })).is_err());
+    }
+
+    #[test]
+    fn write_paths_follow_the_policy() {
+        let legacy = payload(serde_json::json!({ "allowed_paths": ["a"] })).unwrap();
+        assert_eq!(legacy.write_paths(), ["a"]);
+        assert!(matches!(legacy.effective_write_policy(), Ok(WritePolicySpec::WriteSubset { .. })));
+        // The stored form, and with it the digest, of a plain M3 task is unchanged.
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("write_policy"));
+        let explicit =
+            payload(serde_json::json!({ "write_policy": { "mode": "write_subset", "allowed_paths": ["b"] } })).unwrap();
+        assert_eq!(explicit.write_paths(), ["b"]);
+        let read_only = payload(serde_json::json!({ "write_policy": { "mode": "read_only_snapshot" } })).unwrap();
+        assert!(read_only.write_paths().is_empty());
+    }
 }

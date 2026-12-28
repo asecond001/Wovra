@@ -12,7 +12,10 @@ use wovra_net::{
     pki::{mtls_client_config, pairing_client_config, server_name_for_addr},
     upload_object_chunked_from, upload_object_mtls,
 };
-use wovra_protocol::{hex, sha256};
+use wovra_protocol::{
+    hex, sha256,
+    v1::{self, envelope::Body},
+};
 
 async fn pair_device(
     srv: &HomeServer,
@@ -4032,5 +4035,153 @@ async fn p1_concurrent_same_key_chunked_uploads_commit_cleanly_without_part_race
         assert!(leftover.is_empty(), "leftover upload staging files: {leftover:?}");
     }
 
+    srv.stop().await;
+}
+
+/// Speaks the wire protocol directly, to send what the real client never would.
+struct RawPeer {
+    ws: tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>,
+    workspace: String,
+    sent: u32,
+}
+
+impl RawPeer {
+    async fn connect(id: &PairedIdentity, path: &str) -> Self {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let cfg = mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem).unwrap();
+        let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
+        let sni = server_name_for_addr(&id.sync_addr).unwrap();
+        let tls = TlsConnector::from(cfg).connect(sni, tcp).await.unwrap();
+        let request = format!("wss://{}{path}", id.sync_addr).into_client_request().unwrap();
+        let (ws, _) = tokio_tungstenite::client_async(request, tls).await.unwrap();
+        Self { ws, workspace: id.workspace.clone(), sent: 0 }
+    }
+
+    async fn send_raw(&mut self, message: tokio_tungstenite::tungstenite::Message) {
+        use futures_util::SinkExt;
+        self.ws.send(message).await.unwrap();
+    }
+
+    async fn send(&mut self, body: Body) {
+        self.sent += 1;
+        let e = wovra_protocol::envelope(&self.workspace, format!("raw-{}", self.sent), body);
+        self.send_raw(wovra_protocol::encode(&e).unwrap().into()).await;
+    }
+
+    /// The next message for which `pick` returns something.
+    async fn wait<T>(&mut self, pick: impl Fn(Body) -> Option<T>) -> T {
+        use futures_util::StreamExt;
+        let next = async {
+            loop {
+                let message = self.ws.next().await.expect("connection stays open").unwrap();
+                let tokio_tungstenite::tungstenite::Message::Binary(b) = message else { continue };
+                let e = wovra_protocol::decode(&b, wovra_protocol::DEFAULT_MAX_FRAME).unwrap();
+                if let Some(found) = e.body.and_then(&pick) {
+                    return found;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), next).await.expect("no reply")
+    }
+
+    async fn error(&mut self) -> v1::Error {
+        self.wait(|b| if let Body::Error(e) = b { Some(e) } else { None }).await
+    }
+
+    async fn hello(&mut self, features: &[&str]) -> Vec<String> {
+        self.send(Body::Hello(v1::Hello {
+            versions: vec![wovra_protocol::PROTOCOL_VERSION],
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+            max_frame_bytes: 1 << 20,
+            ..Default::default()
+        }))
+        .await;
+        self.wait(|b| if let Body::Welcome(w) = b { Some(w.features) } else { None }).await
+    }
+}
+
+fn delete_memory(id: &str) -> Body {
+    let kind = v1::command::Kind::DeleteMemory(v1::DeleteMemory {
+        memory_id: id.into(),
+        scope: Some(v1::MemoryScopeRef { scope: v1::MemoryScopeProto::User as i32, ..Default::default() }),
+        expected_version: 1,
+    });
+    Body::Command(wovra_protocol::freeze_command("c-mem", kind).unwrap())
+}
+
+#[tokio::test]
+async fn features_are_refused_unless_the_handshake_settled_on_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(HomeServerConfig::vps_home(dir.path(), "ws-feat", "127.0.0.1", "127.0.0.1"))
+        .await
+        .unwrap();
+    let id = srv.runtime().issue_local_operator_identity().unwrap();
+    let unsupported = v1::ErrorCode::Unsupported as i32;
+    let snapshot = |feed: &str| {
+        Body::SnapshotRequest(v1::SnapshotRequest { feed: feed.into(), subscription: 1, tail_blocks: 1 })
+    };
+
+    let mut peer = RawPeer::connect(&id, "/v1/sync").await;
+    // Before and after a handshake without the feature.
+    for round in 0..2 {
+        if round == 1 {
+            assert_eq!(peer.hello(&["effects", "from-the-future"]).await, ["effects"]);
+        }
+        peer.send(snapshot("memory:user")).await;
+        let e = peer.error().await;
+        assert_eq!((e.code, e.ref_id.as_str()), (unsupported, "memory:user"), "{e:?}");
+        assert!(e.message.contains("memory_sync_v1"), "{e:?}");
+        peer.send(delete_memory("m1")).await;
+        let e = peer.error().await;
+        assert_eq!((e.code, e.ref_id.as_str()), (unsupported, "c-mem"), "{e:?}");
+        assert!(e.message.contains("memory_sync_v1"), "{e:?}");
+    }
+
+    assert_eq!(peer.hello(&["memory_sync_v1"]).await, ["memory_sync_v1"]);
+    peer.send(snapshot("graph:main")).await;
+    assert!(peer.error().await.message.contains("unified_graph_v1"));
+    // With it the feed is served, and the command reaches Home, which cannot execute it yet.
+    // The id is not used up by that: another payload is not a reuse.
+    peer.send(snapshot("memory:user")).await;
+    let feed = peer.wait(|b| if let Body::Snapshot(s) = b { Some(s.feed) } else { None }).await;
+    assert_eq!(feed, "memory:user");
+    for memory in ["m1", "m2"] {
+        peer.send(delete_memory(memory)).await;
+        let e = peer.error().await;
+        assert_eq!((e.code, e.ref_id.as_str()), (unsupported, "c-mem"), "{e:?}");
+        assert!(e.message.contains("does not execute"), "{e:?}");
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn runner_frames_of_another_version_are_refused_without_losing_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(HomeServerConfig::vps_home(dir.path(), "ws-rv2", "127.0.0.1", "127.0.0.1"))
+        .await
+        .unwrap();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let mut peer = RawPeer::connect(&id, "/v1/runner").await;
+    let job = |version: u32| {
+        let digest = "c".repeat(64);
+        format!(
+            r#"{{"type":"verification_job_report_ack","schema_version":{version},"required_capabilities":["verification_job_v2"],"assignment_id":"va-1","job_gen":1,"result_digest":"{digest}","accepted":true}}"#
+        )
+    };
+    let (unsupported, invalid) = (v1::ErrorCode::Unsupported as i32, v1::ErrorCode::InvalidMessage as i32);
+    peer.hello(&["effects"]).await;
+    for (features, text, code, message) in [
+        (&["effects"][..], job(3), unsupported, "ERR_UNSUPPORTED_SCHEMA_VERSION"),
+        (&["effects"], job(2), unsupported, "ERR_UNSUPPORTED_CAPABILITY"),
+        (&["verification_job_v2"], job(2), unsupported, "issued no verification job"),
+        (&["verification_job_v2"], job(2).replace("va-1", ""), invalid, "ERR_INVALID_RUNNER_FRAME"),
+        (&["verification_job_v2"], "{".into(), invalid, "ERR_INVALID_RUNNER_FRAME"),
+    ] {
+        peer.hello(features).await;
+        peer.send_raw(text.clone().into()).await;
+        let e = peer.error().await;
+        assert_eq!(e.code, code, "{text}: {e:?}");
+        assert!(e.message.contains(message), "{text}: {e:?}");
+    }
     srv.stop().await;
 }

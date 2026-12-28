@@ -27,6 +27,7 @@ use crate::{
         HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, constant_time_eq,
         csr_public_key_raw, detect_lan_ipv4, ed25519_verify, extract_device_identity, random_bytes,
     },
+    runner_job::{RunnerControlMessage, RunnerFrameError, decode_runner_control},
     runner_proto::{
         IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView,
         NetworkMode, ProjectTaskDefaults, RunnerCapabilities, RunnerControlFrame, RunnerSummary,
@@ -63,7 +64,8 @@ use wovra_core::{
     },
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, Feed, decode, encode, envelope, freeze_command, hex, sha256, thaw_command,
+    DEFAULT_MAX_FRAME, Feed, check_negotiated, decode, encode, envelope, freeze_command, hex,
+    negotiated_features, sha256, thaw_command,
     v1::{
         self, ApprovalState, ErrorCode, HomeMode, TaskState, Verdict, command::Kind,
         envelope::Body,
@@ -2097,6 +2099,9 @@ impl HomeRuntime {
             allowed_paths: resolved_allowed_paths,
             verify_cmd: resolved_verify_cmd,
             history_access: effective_spec.history_access,
+            task_kind: None,
+            write_policy: None,
+            result_kind: None,
         };
         let payload_bytes = serde_json::to_vec(&payload)?;
         let input_digest = hex(&sha256(&payload_bytes));
@@ -2774,7 +2779,7 @@ impl HomeRuntime {
                         .and_then(|p| p.verify_cmd.clone());
                     let expected_allowed_paths = frozen_payload
                         .as_ref()
-                        .map(|p| p.allowed_paths.clone())
+                        .map(|p| p.write_paths().to_vec())
                         .unwrap_or_default();
                     let expected_history_access = frozen_payload
                         .as_ref()
@@ -3385,6 +3390,9 @@ impl HomeRuntime {
                     allowed_paths: frozen_allowed_paths,
                     verify_cmd: frozen_verify_cmd,
                     history_access: true,
+                    task_kind: None,
+                    write_policy: None,
+                    result_kind: None,
                 };
                 let payload_bytes = serde_json::to_vec(&payload)?;
                 s.input = hex(&sha256(&payload_bytes));
@@ -4608,6 +4616,30 @@ async fn serve_business_conn(
     Ok(())
 }
 
+/// Takes over what a `Hello` announces, and refuses any other message that uses a feature the
+/// peer has not announced. The refusal names the command or feed it is about.
+fn check_peer_features(negotiated: &mut BTreeSet<String>, body: &Body) -> std::result::Result<(), v1::Error> {
+    if let Body::Hello(h) = body {
+        *negotiated = negotiated_features(&h.features);
+        return Ok(());
+    }
+    check_negotiated(negotiated, body).map_err(|e| {
+        let ref_id = match body {
+            Body::Command(f) => f.command_id.clone(),
+            Body::Subscribe(m) => m.feed.clone(),
+            Body::SnapshotRequest(m) => m.feed.clone(),
+            Body::HistoryRequest(m) => m.feed.clone(),
+            _ => String::new(),
+        };
+        v1::Error {
+            code: ErrorCode::Unsupported as i32,
+            ref_id,
+            message: e.to_string(),
+            ..Default::default()
+        }
+    })
+}
+
 async fn serve_wss_sync(
     stream: PrefixedStream<TlsStream<TcpStream>>,
     identity: Identity,
@@ -4622,6 +4654,8 @@ async fn serve_wss_sync(
     let (tx, mut rx) = mpsc::channel::<WsOut>(256);
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
     let feeds = Arc::new(RwLock::new(BTreeSet::<String>::new()));
+    // Until a `Hello` arrives, only what every peer of this protocol version knows.
+    let mut negotiated = BTreeSet::<String>::new();
     let conn_id = rt.conn_seq.fetch_add(1, Ordering::Relaxed);
     {
         if let Ok(mut conns) = rt.conns.lock() {
@@ -4759,6 +4793,12 @@ async fn serve_wss_sync(
             break;
         }
         let Some(mut body) = env.body else { continue };
+        if let Err(refusal) = check_peer_features(&mut negotiated, &body) {
+            if let Ok(frame) = rt.encode_body(Body::Error(refusal)) {
+                let _ = tx.send(WsOut::Binary(frame)).await;
+            }
+            continue;
+        }
         // Security hardening (M3): strip unsigned `Hello.known_home` on WSS so an unverified peer
         // can NEVER seal an active Home without a Workspace-CA-signed `SignedHomeDeclaration`.
         if let Body::Hello(ref mut h) = body {
@@ -4864,6 +4904,7 @@ async fn serve_wss_runner(
 
     let (tx, mut rx) = mpsc::channel::<RunnerWsOut>(256);
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let mut negotiated = BTreeSet::<String>::new();
     let conn_id = rt.conn_seq.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut conns) = rt.runner_conns.lock() {
         conns.push(ActiveRunnerConn {
@@ -4964,9 +5005,20 @@ async fn serve_wss_runner(
             }
             WsMessage::Pong(_) => continue,
             WsMessage::Text(txt) => {
-                match serde_json::from_str::<RunnerControlFrame>(txt.as_str()) {
-                    Ok(ctrl_frame) => {
-                        if let Err(e) = rt.handle_runner_control_frame(&identity, ctrl_frame) {
+                match decode_runner_control(txt.as_str(), &negotiated) {
+                    // Valid, but this Home hands out no such jobs, so none can be answered.
+                    Ok(RunnerControlMessage::V2(_)) => {
+                        let err_body = Body::Error(v1::Error {
+                            code: ErrorCode::Unsupported as i32,
+                            message: "this Home has issued no verification job".into(),
+                            ..Default::default()
+                        });
+                        if let Ok(frame) = rt.encode_body(err_body) {
+                            let _ = tx.send(RunnerWsOut::Binary(frame)).await;
+                        }
+                    }
+                    Ok(RunnerControlMessage::V1(ctrl_frame)) => {
+                        if let Err(e) = rt.handle_runner_control_frame(&identity, *ctrl_frame) {
                             let err_body = Body::Error(v1::Error {
                                 code: ErrorCode::PermissionDenied as i32,
                                 ref_id: String::new(),
@@ -4980,7 +5032,10 @@ async fn serve_wss_runner(
                     }
                     Err(e) => {
                         let err_body = Body::Error(v1::Error {
-                            code: ErrorCode::InvalidMessage as i32,
+                            code: match e {
+                                RunnerFrameError::Invalid(_) => ErrorCode::InvalidMessage,
+                                _ => ErrorCode::Unsupported,
+                            } as i32,
                             ref_id: String::new(),
                             message: format!("invalid runner control frame: {e}"),
                             ..Default::default()
@@ -5020,6 +5075,12 @@ async fn serve_wss_runner(
                     break;
                 }
                 let Some(mut body) = env.body else { continue };
+                if let Err(refusal) = check_peer_features(&mut negotiated, &body) {
+                    if let Ok(frame) = rt.encode_body(Body::Error(refusal)) {
+                        let _ = tx.send(RunnerWsOut::Binary(frame)).await;
+                    }
+                    continue;
+                }
                 if let Body::Hello(ref mut h) = body {
                     h.known_home = None;
                 }

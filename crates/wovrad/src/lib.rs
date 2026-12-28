@@ -12,8 +12,10 @@ pub mod local_v1 {
 mod m1_rpc;
 mod m2_rpc;
 mod m3_rpc;
+mod role;
 mod transport;
 
+pub use role::{DaemonRoleMode, RoleGuard};
 pub use transport::{
     LocalConnection, LocalListener, constant_time_token_eq, is_valid_windows_pipe_name,
     windows_default_pipe_name, windows_token_state_dir,
@@ -142,6 +144,11 @@ pub struct DaemonConfig {
     pub rebind_workspace: bool,
     /// Private state directory. Default: `wovra-state` next to the replica.
     pub state_dir: Option<PathBuf>,
+    /// Role of this daemon. Default: the one its state directory already has, or else
+    /// [`DaemonRoleMode::EmbeddedHome`].
+    pub mode: Option<DaemonRoleMode>,
+    /// Identity file of the remote Home this device is paired with, if any.
+    pub remote_home_identity: Option<PathBuf>,
     pub codex: CodexConfig,
     pub limits: RunLimits,
 }
@@ -157,6 +164,10 @@ impl DaemonConfig {
             claim_replica: false,
             rebind_workspace: false,
             state_dir: None,
+            mode: None,
+            remote_home_identity: std::env::var_os("WOVRA_REMOTE_HOME_IDENTITY")
+                .filter(|v| !v.to_string_lossy().trim().is_empty())
+                .map(PathBuf::from),
             codex: CodexConfig::default(),
             limits: RunLimits::default(),
         }
@@ -217,6 +228,8 @@ pub struct DaemonState {
     preflight_lock: AsyncMutex<()>,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     slow_calls: Arc<Semaphore>,
+    /// Keeps the role claimed for as long as this daemon runs.
+    role: RoleGuard,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +274,12 @@ impl DaemonState {
             },
         )?);
         let state_root = config.state_dir.unwrap_or_else(|| parent.join("wovra-state"));
+        let has_remote = config.remote_home_identity.is_some();
+        // Also before the claim, so that a refused launch does not leave its role behind.
+        config.mode.map_or(Ok(()), |m| m.check_remote_identity(has_remote))?;
+        let role = RoleGuard::claim(&state_root, config.mode)?;
+        let mode = role.mode();
+        mode.check_remote_identity(has_remote)?;
         let draining_for_update = Arc::new(AtomicBool::new(false));
         let instance_bytes = wovra_net::pki::random_bytes(16)
             .map_err(|e| M1Error::new(ErrorCode::Internal, format!("cannot generate daemon_instance_id: {e}")))?;
@@ -277,12 +296,14 @@ impl DaemonState {
             Arc::clone(&client),
             config.workspace_dir.clone(),
             Arc::clone(&draining_for_update),
+            mode,
         ));
         let m3 = Arc::new(m3_rpc::M3Manager::new(
             Arc::clone(&m2),
             &state_root,
             config.workspace_dir.clone(),
             Arc::clone(&draining_for_update),
+            config.remote_home_identity,
         ));
         let m1 = M1Engine::open(EngineConfig {
             state_root: state_root.clone(),
@@ -308,6 +329,7 @@ impl DaemonState {
             preflight_lock: AsyncMutex::new(()),
             shutdown_tx: StdMutex::new(None),
             slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
+            role,
         }))
     }
 
@@ -317,6 +339,10 @@ impl DaemonState {
 
     pub fn daemon_instance_id(&self) -> &str {
         &self.daemon_instance_id
+    }
+
+    pub fn role_mode(&self) -> DaemonRoleMode {
+        self.role.mode()
     }
 
     pub fn state_root(&self) -> &Path {
@@ -759,6 +785,7 @@ impl DaemonState {
                     workspace_dir: self.m1.workspace_dir().map(|p| p.display().to_string()).unwrap_or_default(),
                     account_id: self.m1.account_id().to_owned(),
                     repo_identity: self.m1.repo_identity().unwrap_or_default(),
+                    daemon_role_mode: self.role_mode().to_string(),
                 }))
             }
             ReqBody::Open(r) => {

@@ -5,4 +5,5 @@
 
 mod contract;
 mod process;
+mod role;
 mod support;

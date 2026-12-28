@@ -1541,6 +1541,10 @@ async fn handle_runner_out(
                 }
                 if let Some(ref p) = opt_p {
                     isolation.ensure_meets(p.min_isolation_level)?;
+                    // An explicit policy must hold together before any executor sees it.
+                    if p.task_kind.is_some() || p.write_policy.is_some() || p.result_kind.is_some() {
+                        p.effective_write_policy().map_err(RunnerError::Invalid)?;
+                    }
                     if !p.engine.trim().is_empty()
                         && !runner_caps
                             .supported_engines

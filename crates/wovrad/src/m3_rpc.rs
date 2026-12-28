@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -93,6 +93,7 @@ pub(crate) type MergeStageHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct M3Manager {
     m2: Arc<M2HomeManager>,
     workspace_dir: Option<PathBuf>,
+    remote_home_path: Option<PathBuf>,
     backups_dir: PathBuf,
     backups_index: Mutex<Vec<BackupIndexEntry>>,
     last_drills: Mutex<Option<DrillsReport>>,
@@ -107,12 +108,14 @@ impl M3Manager {
         state_root: &Path,
         workspace_dir: Option<PathBuf>,
         draining_for_update: Arc<AtomicBool>,
+        remote_home_path: Option<PathBuf>,
     ) -> Self {
         let backups_dir = state_root.join("backups");
         let index = load_backups_index(&backups_dir);
         Self {
             m2,
             workspace_dir,
+            remote_home_path,
             backups_dir,
             backups_index: Mutex::new(index),
             last_drills: Mutex::new(None),
@@ -183,26 +186,29 @@ impl M3Manager {
         Ok(())
     }
 
-    /// Loads an optional remote Home mTLS identity from `WOVRA_REMOTE_HOME_IDENTITY` so desktop
-    /// can dispatch to and inspect an external always-on VPS Home (`execute_enabled = false`) (P0-2).
-    fn remote_home_identity(&self) -> Option<PairedIdentity> {
-        let path = env::var("WOVRA_REMOTE_HOME_IDENTITY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())?;
-        let raw = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+    /// Loads the mTLS identity for an external always-on Home (`WOVRA_REMOTE_HOME_IDENTITY`), so
+    /// that the desktop can dispatch to and inspect it (P0-2). An unreadable identity counts as
+    /// none here, except for a paired replica: it has no other Home it could mean.
+    fn remote_home_identity(&self) -> Result<Option<PairedIdentity>, M1Error> {
+        match self.remote_home_identity_strict() {
+            Err(_) if self.m2.mode().may_run_home() => Ok(None),
+            other => other,
+        }
     }
 
     /// Strict remote Home identity loader for update preflight: if `WOVRA_REMOTE_HOME_IDENTITY`
     /// is configured, any read/parse failure is surfaced as an explicit error (fail-closed).
     fn remote_home_identity_strict(&self) -> Result<Option<PairedIdentity>, M1Error> {
-        let Some(path) = env::var("WOVRA_REMOTE_HOME_IDENTITY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return Ok(None);
+        let Some(path) = &self.remote_home_path else {
+            if self.m2.mode().may_run_home() {
+                return Ok(None);
+            }
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_REMOTE_HOME_IDENTITY: mode paired-remote needs WOVRA_REMOTE_HOME_IDENTITY",
+            ));
         };
-        let raw = fs::read_to_string(&path).map_err(|e| {
+        let raw = fs::read_to_string(path).map_err(|e| {
             M1Error::new(
                 ErrorCode::Io,
                 format!("ERR_REMOTE_HOME_IDENTITY: cannot read {path:?}: {e}"),
@@ -232,6 +238,9 @@ impl M3Manager {
         ];
         let tasks = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_m3_tasks(None).map_err(net_err)?
+        } else if self.remote_home_path.is_none() {
+            // Also for a paired replica: without a Home it cannot have handed out any task.
+            Vec::new()
         } else if let Some(remote) = self.remote_home_identity_strict()? {
             admin_list_m3_tasks(&remote, None).await.map_err(net_err)?
         } else {
@@ -279,6 +288,10 @@ impl M3Manager {
         params: &str,
     ) -> Result<Value, M1Error> {
         let raw = if params.trim().is_empty() { "{}" } else { params };
+        // A backup is made of, or restored for, a Home on this machine.
+        if matches!(method, "m3.backup.create" | "m3.backup.verify_restore") {
+            self.m2.mode().check_local_home(method)?;
+        }
         match method {
             "m3.fleet.status" => self.fleet_status().await,
             "m3.runner.list" => self.runner_list().await,
@@ -336,7 +349,7 @@ impl M3Manager {
                     runners,
                     tasks,
                 )
-            } else if let Some(remote) = self.remote_home_identity() {
+            } else if let Some(remote) = self.remote_home_identity()? {
                 let st = admin_home_status(&remote).await.map_err(net_err)?;
                 let runners = admin_list_runners(&remote).await.map_err(net_err)?;
                 let tasks = admin_list_m3_tasks(&remote, None).await.map_err(net_err)?;
@@ -378,6 +391,7 @@ impl M3Manager {
 
         Ok(json!({
             "home_scope": home_scope,
+            "daemon_role_mode": self.m2.mode(),
             "backup_supported": backup_supported,
             "home_mode": home_mode,
             "execute_enabled": execute_enabled,
@@ -393,7 +407,7 @@ impl M3Manager {
     async fn runner_list(&self) -> Result<Value, M1Error> {
         let runners = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_runners().map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_list_runners(&remote).await.map_err(net_err)?
         } else {
             Vec::new()
@@ -428,7 +442,7 @@ impl M3Manager {
         };
         let res = if let Some(rt) = self.m2.running_runtime().await {
             rt.submit_m3_task(spec).map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_submit_m3_task(&remote, &spec).await.map_err(net_err)?
         } else {
             return Err(M1Error::new(
@@ -443,7 +457,7 @@ impl M3Manager {
         let session_filter = p.session.as_deref().filter(|s| !s.trim().is_empty());
         let tasks = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_m3_tasks(session_filter).map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_list_m3_tasks(&remote, session_filter)
                 .await
                 .map_err(net_err)?
@@ -467,7 +481,7 @@ impl M3Manager {
         })?;
         let tasks = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_m3_tasks(None).map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_list_m3_tasks(&remote, None).await.map_err(net_err)?
         } else {
             return Err(M1Error::new(
@@ -525,7 +539,7 @@ impl M3Manager {
                 .map_err(net_err)?;
             let pl = rt.get_task_payload(&p.task_id).map_err(net_err)?;
             (bytes, pl)
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             let staging = tempfile::tempdir().map_err(io_err)?;
             let fetched = fetch_object_chunked_with_meta(
                 &remote,
@@ -559,6 +573,7 @@ impl M3Manager {
             })?;
             let fb = pl
                 .baseline_commit
+                .clone()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
                     M1Error::new(
@@ -566,7 +581,8 @@ impl M3Manager {
                         "ERR_APPROVAL_BINDING_MISMATCH: frozen task payload missing baseline_commit",
                     )
                 })?;
-            if pl.allowed_paths.is_empty() {
+            let write_paths = pl.write_paths().to_vec();
+            if write_paths.is_empty() {
                 return Err(M1Error::new(
                     ErrorCode::InvalidArgument,
                     "ERR_APPROVAL_BINDING_MISMATCH: frozen task payload missing allowed_paths for restricted_snapshot merge",
@@ -578,7 +594,7 @@ impl M3Manager {
                     "ERR_APPROVAL_BINDING_MISMATCH: verified manifest missing baseline_commit",
                 ));
             }
-            (fb, pl.allowed_paths)
+            (fb, write_paths)
         } else {
             (String::new(), Vec::new())
         };
@@ -635,7 +651,7 @@ impl M3Manager {
         let rt_opt = self.m2.running_runtime().await;
         // P1-8: Strictly bind backups to the selected Home — NEVER create/backup an empty local
         // home.db when connected to a remote Home (`WOVRA_REMOTE_HOME_IDENTITY`)!
-        if rt_opt.is_none() && self.remote_home_identity().is_some() {
+        if rt_opt.is_none() && self.remote_home_identity()?.is_some() {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
                 "ERR_REMOTE_BACKUP_UNSUPPORTED: connected to a remote Home without remote backup support; run `wovra backup create` on the Home host",
@@ -694,7 +710,7 @@ impl M3Manager {
     }
 
     async fn backup_verify_restore(&self, p: BackupVerifyParams) -> Result<Value, M1Error> {
-        if self.m2.running_runtime().await.is_none() && self.remote_home_identity().is_some() {
+        if self.m2.running_runtime().await.is_none() && self.remote_home_identity()?.is_some() {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
                 "ERR_REMOTE_BACKUP_UNSUPPORTED: connected to a remote Home without remote backup support",
@@ -767,7 +783,7 @@ impl M3Manager {
                 "home_mode": home_mode_str(mode),
                 "confirmed": confirmed,
             }))
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             let mode = admin_confirm_isolation(
                 &remote,
                 &p.old_home_id,

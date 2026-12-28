@@ -2,7 +2,7 @@
 
 use super::{tx::Tx, *};
 use wovra_protocol::{
-    ProtocolError, sha256, thaw_command,
+    ProtocolError, command_feature, sha256, thaw_command,
     v1::{EffectState, ProcessEvidence, TaskState, Verdict, command::Kind, event, query_result},
 };
 
@@ -87,6 +87,11 @@ pub(super) fn command<'a>(
     };
     if !tx.active_mode() && !matches!(kind, Kind::ConfirmIsolation(_)) {
         return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
+    }
+    // Known on the wire, but nothing here executes them yet. No receipt is kept, so the same
+    // command can still succeed once this Home was updated.
+    if let Some(feature) = command_feature(&kind) {
+        return refuse(ErrorCode::Unsupported, format!("this Home does not execute {feature} commands"));
     }
     let role = match kind {
         Kind::Decide(_) | Kind::ResolveTask(_) | Kind::ResolveEffect(_) => Role::Approve,
@@ -186,6 +191,17 @@ fn session_of(tx: &Tx<'_>, kind: &Kind) -> Option<String> {
         Kind::Decide(m) => tx.approval(&m.approval).and_then(|a| of_task(&a.task)),
         Kind::ResolveEffect(m) => tx.effect(&m.action_id).and_then(|e| of_task(&e.task)),
         Kind::RevokeDevice(_) | Kind::SetSessionAccess(_) | Kind::ConfirmIsolation(_) => None,
+        // Refused before this is asked.
+        Kind::CreateGraph(_)
+        | Kind::DecideGraphPlan(_)
+        | Kind::CancelGraph(_)
+        | Kind::TriggerReplan(_)
+        | Kind::ProposeMemory(_)
+        | Kind::DecideMemoryProposal(_)
+        | Kind::DeleteMemory(_)
+        | Kind::DecideV2(_)
+        | Kind::ResolveGraphConflict(_)
+        | Kind::ResolveEffectV2(_) => None,
     }
 }
 
@@ -331,6 +347,18 @@ fn execute(tx: &mut Tx<'_>, d: &Device, cmd: &str, kind: &Kind) -> Res {
             }
             tx.edit_ws(|w| w.mode = v1::HomeMode::Active);
             admin_ok()
+        }
+        Kind::CreateGraph(_)
+        | Kind::DecideGraphPlan(_)
+        | Kind::CancelGraph(_)
+        | Kind::TriggerReplan(_)
+        | Kind::ProposeMemory(_)
+        | Kind::DecideMemoryProposal(_)
+        | Kind::DeleteMemory(_)
+        | Kind::DecideV2(_)
+        | Kind::ResolveGraphConflict(_)
+        | Kind::ResolveEffectV2(_) => {
+            Err(Reject::new(ErrorCode::Unsupported, "not executed by this Home"))
         }
     }
 }

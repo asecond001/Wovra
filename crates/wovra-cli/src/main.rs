@@ -13,8 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 use wovra_net::{
-    HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskSubmitSpec, PairedIdentity,
-    ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec, admin_approve_pairing,
+    ERR_EMPTY_WRITE_SUBSET, HomeServer, HomeServerConfig, IsolationLevel, IsolationProof,
+    M3TaskPayload, M3TaskSubmitSpec, PairedIdentity, ProjectTaskDefaults, RunnerCapabilities,
+    SessionAccessSpec, TaskKindSpec, WritePolicySpec, admin_approve_pairing,
     admin_confirm_isolation, admin_create_invite, admin_get_task_payload, admin_home_status,
     admin_list_m3_tasks, admin_list_pending_pairings, admin_precheck_isolation,
     admin_submit_m3_task, fetch_signed_home_declaration, observe_signed_home_over_mtls, pair_begin,
@@ -195,6 +196,41 @@ fn render_adapter_args(
     out
 }
 
+/// The paths a task may edit, decided before anything is started. `ProductionGitExecutor` only
+/// produces edits, so a task that may not edit is refused, and so is one that names no path:
+/// an empty list never stands for the whole repository.
+fn resolve_edit_paths(payload: Option<&M3TaskPayload>) -> RunnerResult<Vec<String>> {
+    let Some(payload) = payload else {
+        return Err(RunnerError::Invalid(format!(
+            "{ERR_EMPTY_WRITE_SUBSET}: the lease carries no task payload naming paths to write"
+        )));
+    };
+    let policy = payload.effective_write_policy().map_err(RunnerError::Invalid)?;
+    if let Some(kind) = payload.task_kind.filter(|k| *k != TaskKindSpec::CodeEdit) {
+        return Err(RunnerError::Invalid(format!(
+            "ERR_TASK_KIND_UNSUPPORTED: this executor runs code edits only, not {kind:?}"
+        )));
+    }
+    match policy {
+        WritePolicySpec::DenyAll {} | WritePolicySpec::ReadOnlySnapshot { .. } => {
+            Err(RunnerError::Invalid(
+                "ERR_WRITE_POLICY_FORBIDS_EDITS: the task may not change the repository".into(),
+            ))
+        }
+        // With history, the engine sees the whole repository, so a limit on reading cannot be
+        // kept. A restricted snapshot discloses no more than the paths to write.
+        WritePolicySpec::WriteSubset { ref allowed_read_paths, .. }
+            if payload.history_access && !allowed_read_paths.is_empty() =>
+        {
+            Err(RunnerError::Invalid(
+                "ERR_READ_LIMIT_UNSUPPORTED: allowed_read_paths cannot be enforced with history_access"
+                    .into(),
+            ))
+        }
+        WritePolicySpec::WriteSubset { allowed_paths, .. } => Ok(allowed_paths),
+    }
+}
+
 impl TaskExecutor for ProductionGitExecutor {
     fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<RunnerResult<TaskExecutionOutput>> {
         let repo_dir = self.repo_dir.clone();
@@ -203,6 +239,7 @@ impl TaskExecutor for ProductionGitExecutor {
         Box::pin(async move {
             ctx.isolation.ensure_arbitrary_cli_allowed()?;
             let payload = ctx.payload.clone();
+            let allowed_paths = resolve_edit_paths(payload.as_ref())?;
             let requested_engine = payload
                 .as_ref()
                 .map(|p| p.engine.trim().to_ascii_lowercase())
@@ -251,10 +288,6 @@ impl TaskExecutor for ProductionGitExecutor {
             }
 
             let history_access = payload.as_ref().map(|p| p.history_access).unwrap_or(true);
-            let allowed_paths = payload
-                .as_ref()
-                .map(|p| p.allowed_paths.clone())
-                .unwrap_or_default();
             // P0-1: Require frozen `verify_cmd` from Home's immutable task payload — NEVER fall
             // back to runner-local default verify command!
             let verify_cmd = payload
@@ -295,11 +328,6 @@ impl TaskExecutor for ProductionGitExecutor {
             if !history_access {
                 // P0-6 & P1-11: Production `history_access == false` RestrictedSnapshot handoff!
                 // Construct initial workspace STRICTLY from frozen `baseline_commit` (NEVER mutable worktree!).
-                if allowed_paths.is_empty() {
-                    return Err(RunnerError::Snapshot(
-                        "history_access=false requires explicit non-empty allowed_paths".into(),
-                    ));
-                }
                 let _ = ctx.chunk_tx.send(format!(
                     "runner '{}': starting restricted snapshot execution engine='{}' baseline={} task='{}'\n",
                     ctx.identity.device_id, requested_engine, baseline, ctx.task_id
@@ -420,14 +448,13 @@ impl TaskExecutor for ProductionGitExecutor {
             let model_cb = required_model.clone();
             let cancel_cb = cancel_rx.clone();
             let deadline_cb = stop_deadline_rx.clone();
-            let allowed_ref = (!allowed_paths.is_empty()).then_some(allowed_paths.as_slice());
 
             let handoff = create_git_bundle_from_worktree_scoped_async(
                 &repo_dir,
                 &baseline,
                 &ctx.attempt_id,
                 &format!("wovra(m3): {}", ctx.task_id),
-                allowed_ref,
+                Some(allowed_paths.as_slice()),
                 move |iso_dir| async move {
                     let prompt_file = iso_dir.join(".wovra-prompt.tmp");
                     fs::write(&prompt_file, &prompt_cb)?;
@@ -614,6 +641,20 @@ impl TaskVerifier for CliGitVerifier {
                     summary: format!(
                         "manifest handoff_kind {:?} does not match frozen history_access={}",
                         ctx.manifest.handoff_kind, ctx.expected_history_access
+                    ),
+                });
+            }
+
+            // Without a list there is nothing to hold the result against; the checks below would
+            // take that for "every path is allowed".
+            if ctx.expected_allowed_paths.is_empty() {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: format!(
+                        "{ERR_EMPTY_WRITE_SUBSET}: frozen task names no path that may be changed"
                     ),
                 });
             }
@@ -1363,6 +1404,7 @@ async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| {
                 format!("missing frozen task payload for restricted_snapshot task {task_id}")
             })?;
+        let write_paths = pl.write_paths().to_vec();
         let frozen_baseline = pl
             .baseline_commit
             .filter(|s| !s.trim().is_empty())
@@ -1382,7 +1424,7 @@ async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
             &frozen_baseline,
             manifest_baseline,
             candidate_sha,
-            &pl.allowed_paths,
+            &write_paths,
             &format!("wovra(m3-restricted): {task_id}"),
             &artifact_bytes,
         )
@@ -1479,5 +1521,135 @@ fn cmd_drills_run(args: &[String]) -> Result<(), String> {
         Ok(())
     } else {
         Err("one or more fault drills failed".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(allowed: &[&str], policy: Option<WritePolicySpec>) -> M3TaskPayload {
+        M3TaskPayload {
+            task_id: "t1".into(),
+            session: "main".into(),
+            prompt: "p".into(),
+            engine: "codex".into(),
+            required_model: None,
+            baseline_commit: Some("a".repeat(40)),
+            min_isolation_level: IsolationLevel::Worktree,
+            allowed_paths: allowed.iter().map(|p| (*p).to_owned()).collect(),
+            verify_cmd: Some("true".into()),
+            history_access: true,
+            task_kind: None,
+            write_policy: policy,
+            result_kind: None,
+        }
+    }
+    fn subset(paths: &[&str], read: &[&str]) -> Option<WritePolicySpec> {
+        Some(WritePolicySpec::WriteSubset {
+            allowed_paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            allowed_read_paths: read.iter().map(|p| (*p).to_owned()).collect(),
+        })
+    }
+    fn refusal(p: &M3TaskPayload) -> String {
+        resolve_edit_paths(Some(p)).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn an_empty_write_subset_is_refused_not_widened() {
+        let mut code_edit = payload(&[], None);
+        code_edit.task_kind = Some(TaskKindSpec::CodeEdit);
+        let mut restricted = payload(&[], None);
+        restricted.history_access = false;
+        for p in [
+            payload(&[], None),
+            code_edit,
+            restricted,
+            payload(&[], subset(&[], &[])),
+            payload(&[], subset(&[], &["src"])),
+            payload(&["a.txt"], subset(&[], &[])),
+        ] {
+            assert!(refusal(&p).contains(ERR_EMPTY_WRITE_SUBSET), "{p:?}");
+        }
+        assert!(resolve_edit_paths(None).unwrap_err().to_string().contains(ERR_EMPTY_WRITE_SUBSET));
+    }
+
+    #[test]
+    fn named_paths_are_kept_exactly() {
+        assert_eq!(resolve_edit_paths(Some(&payload(&["a.txt", "b/c.rs"], None))).unwrap(), ["a.txt", "b/c.rs"]);
+        assert_eq!(resolve_edit_paths(Some(&payload(&[], subset(&["b/c.rs"], &[])))).unwrap(), ["b/c.rs"]);
+    }
+
+    #[test]
+    fn policies_this_executor_cannot_keep_are_refused() {
+        let read_only = Some(WritePolicySpec::ReadOnlySnapshot { allowed_read_paths: vec![] });
+        for policy in [Some(WritePolicySpec::DenyAll {}), read_only.clone()] {
+            assert!(refusal(&payload(&[], policy)).contains("ERR_WRITE_POLICY_FORBIDS_EDITS"));
+        }
+        assert!(refusal(&payload(&[], subset(&["../x"], &[]))).contains("ERR_UNSAFE_PATH"));
+        assert!(refusal(&payload(&["b"], subset(&["a"], &[]))).contains("ERR_WRITE_POLICY_MISMATCH"));
+        assert!(refusal(&payload(&[], subset(&["a"], &["docs"]))).contains("ERR_READ_LIMIT_UNSUPPORTED"));
+        let mut plan = payload(&[], read_only);
+        plan.task_kind = Some(TaskKindSpec::LeadPlan);
+        assert!(refusal(&plan).contains("ERR_TASK_KIND_UNSUPPORTED"));
+    }
+
+    /// The whole executor, with an engine that would leave a trace if it were started.
+    #[tokio::test]
+    async fn the_executor_starts_nothing_for_an_empty_write_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let executor = ProductionGitExecutor {
+            repo_dir: dir.path().to_owned(),
+            engine_adapters: BTreeMap::from([(
+                "codex".to_owned(),
+                ("touch".to_owned(), vec![marker.display().to_string()]),
+            )]),
+            engine_models: BTreeMap::new(),
+        };
+        let mut isolation = probe_platform_isolation(IsolationLevel::Worktree, None);
+        isolation.verified_platform = true;
+        isolation.arbitrary_cli_allowed = true;
+        for policy in [None, subset(&[], &[]), Some(WritePolicySpec::DenyAll {})] {
+            let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+            let (_deadline, stop_deadline_rx) = tokio::sync::watch::channel(None);
+            let (chunk_tx, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+            let result = executor
+                .execute(TaskExecutionContext {
+                    task_id: "t1".into(),
+                    attempt_id: "a1".into(),
+                    session: "main".into(),
+                    prompt: "p".into(),
+                    input_digest: String::new(),
+                    base_commit: "a".repeat(40),
+                    payload: Some(payload(&[], policy.clone())),
+                    work_dir: dir.path().join("work"),
+                    identity: identity(),
+                    isolation: isolation.clone(),
+                    cancel_rx,
+                    stop_deadline_rx,
+                    chunk_tx,
+                })
+                .await;
+            let error = result.map(|_| ()).unwrap_err().to_string();
+            let expected = match policy {
+                Some(WritePolicySpec::DenyAll {}) => "ERR_WRITE_POLICY_FORBIDS_EDITS",
+                _ => ERR_EMPTY_WRITE_SUBSET,
+            };
+            assert!(error.contains(expected), "{error}");
+            assert!(chunks.try_recv().is_err() && !marker.exists(), "something was started");
+        }
+    }
+
+    fn identity() -> PairedIdentity {
+        PairedIdentity {
+            workspace: "w1".into(),
+            device_id: "r1".into(),
+            home_cert_pem: String::new(),
+            client_cert_pem: String::new(),
+            client_key_pem: String::new(),
+            sync_addr: String::new(),
+            home_cert_fp: String::new(),
+        }
     }
 }

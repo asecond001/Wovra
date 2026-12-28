@@ -14,6 +14,7 @@ pub mod error;
 pub mod http1;
 pub mod pairing;
 pub mod pki;
+pub mod runner_job;
 pub mod runner_proto;
 pub mod server;
 
@@ -40,6 +41,14 @@ pub use pairing::{
 pub use pki::{
     HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, cert_fingerprint_der,
     detect_lan_ipv4, extract_device_identity,
+};
+pub use runner_job::{
+    ERR_EMPTY_WRITE_SUBSET, ERR_TASK_KIND_MISMATCH, ERR_UNSAFE_PATH, RUNNER_PROTO_SCHEMA_VERSION_V2,
+    ResultKindSpec, RunnerControlFrameV2, RunnerControlMessage, RunnerFrameError, TaskKindSpec,
+    VerificationJobCancel, VerificationJobIdentity, VerificationJobKind, VerificationJobLease,
+    VerificationJobRelease, VerificationJobReleaseReason, VerificationJobRenew, VerificationJobReport,
+    VerificationJobReportAck, VerificationTrustLevel, WritePolicySpec, decode_runner_control,
+    validate_runner_frame_capabilities,
 };
 pub use runner_proto::{
     IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, NetworkMode,
