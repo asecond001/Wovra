@@ -1,0 +1,722 @@
+//! Effects in two transactions (ADR-002 §2.5): a decision only authorises, and a second
+//! transaction checks everything again, uses the authorisation up and allows exactly one send.
+//! An authorisation that was used is never used again, whatever became of the send.
+
+use super::{
+    tx::Tx,
+    unified::{Canon, weaker},
+    *,
+};
+use crate::incarnation;
+use wovra_protocol::v1::{
+    ApprovalState, EffectKindV2, EffectState, GraphStatusProto as GraphStatus, TaskState, Verdict,
+    VerificationTrust, event,
+};
+
+fn conflict(msg: &str) -> Reject {
+    Reject::new(ErrorCode::VersionConflict, msg)
+}
+fn not_found() -> Reject {
+    Reject::new(ErrorCode::NotFound, "no such action")
+}
+
+fn wire_kind(k: EffectKind) -> EffectKindV2 {
+    match k {
+        EffectKind::ExternalRemote => EffectKindV2::ExternalRemote,
+        EffectKind::GitPublish => EffectKindV2::GitPublish,
+    }
+}
+
+/// Everything the person agreed to. Computed again from the ledger at the moment of use.
+pub fn binding_digest(e: &EffectV2) -> Digest32 {
+    let c = Canon::new("wovra/effect-binding/v2").str(&e.action_id).num(wire_kind(e.kind) as u64);
+    let c = match &e.subject {
+        EffectSubject::Task(t) => c.str("task").str(t),
+        EffectSubject::Graph(g, v) => c.str("graph").str(g).num(*v),
+        EffectSubject::TaskPublish(k) => c.str("task-publish").str(k),
+    };
+    let c = c.str(&e.session).str(&e.target).str(&e.expected_old).bytes(&e.params_digest).num(e.trust as u64);
+    match &e.publish {
+        Some(b) => c.bytes(&publish_digest(b)),
+        None => c.str(""),
+    }
+    .finish()
+}
+
+fn publish_digest(b: &PublishBinding) -> Digest32 {
+    let (r, c) = (&b.root, &b.candidate);
+    Canon::new("wovra/publish/v2")
+        .str(&r.repo_id)
+        .str(&r.publisher_device)
+        .str(&r.base)
+        .str(&r.target_branch)
+        .str(&r.expected_target_sha)
+        .num(c.integration_gen)
+        .str(&c.candidate_sha)
+        .bytes(&c.bundle_sha256)
+        .bytes(&c.diff_object_sha256)
+        .num(c.diff_complete.into())
+        .bytes(&c.test_digest)
+        .finish()
+}
+
+// --------------------------------------------------------------------- rows
+
+fn task_of(tx: &Tx<'_>, e: &EffectV2) -> String {
+    match &e.subject {
+        EffectSubject::Task(t) => t.clone(),
+        EffectSubject::TaskPublish(k) => tx.u().publishes.get(k).map(|p| p.task.clone()).unwrap_or_default(),
+        EffectSubject::Graph(..) => String::new(),
+    }
+}
+
+fn put(tx: &mut Tx<'_>, e: &EffectV2, cause: &str) {
+    if tx.u().effects.get(&e.action_id) == Some(e) {
+        return;
+    }
+    let kind = event::Kind::EffectV2Changed(v1::EffectV2Changed {
+        action_id: e.action_id.clone(),
+        task: task_of(tx, e),
+        kind: wire_kind(e.kind) as i32,
+        state: e.state as i32,
+        send_gen: e.send_gen,
+        receipt: e.receipt.clone(),
+    });
+    tx.emit(&Feed::ApprovalsSession(e.session.clone()), cause, kind);
+    tx.put_u(UnifiedChange::Effect(e.clone()));
+}
+
+fn put_approval(tx: &mut Tx<'_>, a: ApprovalV2, e: &EffectV2, cause: &str) {
+    let (graph_id, graph_version) = match &e.subject {
+        EffectSubject::Graph(g, v) => (g.clone(), *v),
+        _ => (String::new(), 0),
+    };
+    let kind = event::Kind::ApprovalV2Changed(Box::new(v1::ApprovalV2Changed {
+        approval: a.id.clone(),
+        action_id: a.action_id.clone(),
+        task: task_of(tx, e),
+        graph_id,
+        graph_version,
+        state: a.state as i32,
+        kind: wire_kind(e.kind) as i32,
+        target: e.target.clone(),
+        expected_old: e.expected_old.clone(),
+        params_digest: e.params_digest.to_vec(),
+        policy_generation: a.policy_generation,
+        expires_at_ms: a.expires_at_ms,
+        verification_trust: e.trust as i32,
+    }));
+    tx.emit(&Feed::ApprovalsSession(e.session.clone()), cause, kind);
+    tx.put_u(UnifiedChange::Approval(a));
+}
+
+fn ask(tx: &mut Tx<'_>, e: &mut EffectV2, cause: &str) {
+    let w = tx.ws().clone();
+    tx.edit_ws(|w| w.next_approval_no += 1);
+    let a = ApprovalV2 {
+        id: format!("ap/{}.{}", incarnation(w.epoch), w.next_approval_no),
+        action_id: e.action_id.clone(),
+        binding_digest: binding_digest(e),
+        policy_generation: w.policy_generation,
+        expires_at_ms: tx.now.wall_ms + w.limits.approval_ttl_ms,
+        state: ApprovalState::Pending,
+        decided_by: None,
+    };
+    e.state = EffectState::Proposed;
+    e.approval = Some(a.id.clone());
+    put_approval(tx, a, e, cause);
+    put(tx, e, cause);
+}
+
+fn open_approval(tx: &Tx<'_>, e: &EffectV2) -> Option<ApprovalV2> {
+    let a = tx.u().approvals.get(e.approval.as_ref()?)?;
+    matches!(a.state, ApprovalState::Pending | ApprovalState::Approved).then(|| a.clone())
+}
+
+/// Withdraws what was not used yet. A send that already happened is left alone.
+pub(super) fn void(tx: &mut Tx<'_>, mut e: EffectV2, cause: &str) {
+    if !matches!(e.state, EffectState::Proposed | EffectState::Authorized) {
+        return;
+    }
+    if let Some(mut a) = open_approval(tx, &e) {
+        a.state = ApprovalState::Invalidated;
+        put_approval(tx, a, &e, cause);
+    }
+    e.approval = None;
+    e.state = EffectState::Proposed;
+    put(tx, &e, cause);
+}
+
+fn of_task(tx: &Tx<'_>, task: &str) -> Vec<EffectV2> {
+    tx.u()
+        .effects
+        .values()
+        .filter(|e| matches!(&e.subject, EffectSubject::Task(t) if t == task))
+        .cloned()
+        .collect()
+}
+
+pub(super) fn void_for_task(tx: &mut Tx<'_>, task: &str, cause: &str) {
+    of_task(tx, task).into_iter().for_each(|e| void(tx, e, cause));
+}
+
+fn of_graph(tx: &Tx<'_>, id: &str) -> Vec<EffectV2> {
+    let u = tx.u();
+    u.effects
+        .values()
+        .filter(|e| match &e.subject {
+            EffectSubject::Graph(g, _) => g == id,
+            EffectSubject::Task(t) => {
+                u.tasks.get(t).and_then(|t| t.node.as_ref()).is_some_and(|n| n.graph_id == id)
+            }
+            EffectSubject::TaskPublish(_) => false,
+        })
+        .cloned()
+        .collect()
+}
+
+pub(super) fn void_for_graph(tx: &mut Tx<'_>, id: &str, cause: &str) {
+    of_graph(tx, id).into_iter().for_each(|e| void(tx, e, cause));
+}
+
+pub(super) fn unresolved_for_task(tx: &Tx<'_>, task: &str) -> bool {
+    of_task(tx, task).iter().any(|e| effect_unresolved(e.state))
+}
+
+pub(super) fn unresolved_for_graph(tx: &Tx<'_>, id: &str) -> bool {
+    of_graph(tx, id).iter().any(|e| effect_unresolved(e.state))
+}
+
+pub(super) fn pending_for_task(tx: &Tx<'_>, task: &str) -> bool {
+    of_task(tx, task).iter().any(|e| open_approval(tx, e).is_some_and(|a| a.state == ApprovalState::Pending))
+}
+
+pub(super) fn reissue_for_task(tx: &mut Tx<'_>, task: &str, cause: &str) {
+    for mut e in of_task(tx, task) {
+        if e.state == EffectState::Proposed {
+            void(tx, e.clone(), cause);
+            ask(tx, &mut e, cause);
+        }
+    }
+}
+
+/// Every approval given under earlier permissions is void. Publications are asked for again.
+pub(super) fn policy_changed(tx: &mut Tx<'_>, cause: &str) {
+    for e in tx.u().effects.values().cloned().collect::<Vec<_>>() {
+        let had = open_approval(tx, &e).is_some();
+        void(tx, e.clone(), cause);
+        if had && !matches!(e.subject, EffectSubject::Task(_)) {
+            let _ = propose_publish(tx, e.subject, cause);
+        }
+    }
+}
+
+/// The Home that sent these is gone. They may have happened: look, never repeat.
+pub(super) fn forget_sends(tx: &mut Tx<'_>) {
+    for mut e in tx.u().effects.values().cloned().collect::<Vec<_>>() {
+        if e.state == EffectState::Sending {
+            e.state = EffectState::Unknown;
+            put(tx, &e, "");
+        }
+    }
+}
+
+pub(super) fn expire(tx: &mut Tx<'_>) {
+    for e in tx.u().effects.values().cloned().collect::<Vec<_>>() {
+        if open_approval(tx, &e).is_some_and(|a| tx.now.wall_ms >= a.expires_at_ms) {
+            void(tx, e, "");
+        }
+    }
+}
+
+// --------------------------------------------------------------- publishing
+
+struct Publishable {
+    session: String,
+    trust: VerificationTrust,
+    binding: PublishBinding,
+}
+
+/// The one gate for publishing, asked when it is proposed and again when it is used.
+fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
+    let u = tx.u();
+    let ready = match s {
+        EffectSubject::Task(_) => {
+            return Err(Reject::new(ErrorCode::PermissionDenied, "a running task cannot publish"));
+        }
+        EffectSubject::Graph(id, version) => {
+            let g = u.graphs.get(id).ok_or_else(|| Reject::new(ErrorCode::NotFound, "no such graph"))?;
+            let passed = |kind| {
+                u.jobs.values().any(|j| {
+                    j.kind == kind
+                        && j.passed()
+                        && j.graph == Some((id.clone(), *version))
+                        && j.integration_gen == g.integration_gen
+                })
+            };
+            let nodes = u.nodes_of(id, *version);
+            let complete = nodes.len() == g.plan.nodes.len() && nodes.values().all(|n| n.accepted.is_some());
+            if g.version != *version
+                || g.status != GraphStatus::AwaitingPublishApproval
+                || !complete
+                || !passed(JobKind::BuildCandidate)
+                || !passed(JobKind::IntegrateGraph)
+            {
+                return Err(conflict("the graph is not ready to be published"));
+            }
+            let candidate = g.candidate.clone().ok_or_else(|| conflict("there is no candidate"))?;
+            if candidate.integration_gen != g.integration_gen {
+                return Err(conflict("the candidate is out of date"));
+            }
+            Publishable {
+                session: g.session.clone(),
+                trust: g.trust,
+                binding: PublishBinding { root: g.root.clone(), candidate },
+            }
+        }
+        EffectSubject::TaskPublish(key) => {
+            let p = u.publishes.get(key).ok_or_else(|| Reject::new(ErrorCode::NotFound, "no such result"))?;
+            if u.in_graph(&p.task) {
+                return Err(Reject::new(
+                    ErrorCode::PermissionDenied,
+                    "a node is only published with its graph",
+                ));
+            }
+            let t = tx
+                .task(&p.task)
+                .filter(|t| t.state == TaskState::Succeeded && t.unproven.is_empty())
+                .ok_or_else(|| conflict("the task has not succeeded"))?;
+            let check = jobs::passed_verification(tx, &t, None)
+                .ok_or_else(|| conflict("the result was not verified"))?;
+            let build = u
+                .jobs
+                .values()
+                .find(|j| {
+                    j.kind == JobKind::BuildCandidate
+                        && j.passed()
+                        && j.publish_key.as_ref() == Some(key)
+                        && j.integration_gen == p.integration_gen
+                        && j.manifest == t.manifest
+                })
+                .ok_or_else(|| conflict("the candidate was not built"))?;
+            let candidate = p.candidate.clone().ok_or_else(|| conflict("there is no candidate"))?;
+            Publishable {
+                session: t.session,
+                trust: weaker(check.trust(), build.trust()),
+                binding: PublishBinding { root: p.root.clone(), candidate },
+            }
+        }
+    };
+    if !ready.binding.candidate.diff_complete {
+        return Err(conflict("the difference to be approved is incomplete"));
+    }
+    if ready.trust == VerificationTrust::Unspecified {
+        return Err(conflict("the result was not verified"));
+    }
+    Ok(ready)
+}
+
+/// Proposes the publication of a completed graph or task. Repeating it changes nothing while a
+/// question is open.
+pub(super) fn propose_publish(tx: &mut Tx<'_>, s: EffectSubject, cause: &str) -> Result<(), Reject> {
+    if !tx.active_mode() {
+        return Err(Reject::new(ErrorCode::HomeReadOnly, "this Home may not act"));
+    }
+    let p = publishable(tx, &s)?;
+    let params_digest = publish_digest(&p.binding);
+    let id = match &s {
+        EffectSubject::Graph(g, v) => Canon::new("wovra/publish-action/v2").str("graph").str(g).num(*v),
+        EffectSubject::Task(k) | EffectSubject::TaskPublish(k) => {
+            Canon::new("wovra/publish-action/v2").str("task").str(k)
+        }
+    };
+    let action_id = id.bytes(&params_digest).id("pub");
+    let mut e = match tx.u().effects.get(&action_id).cloned() {
+        Some(e) if e.state == EffectState::Authorized || open_approval(tx, &e).is_some() => return Ok(()),
+        Some(e) if e.state == EffectState::Proposed => e,
+        Some(_) => return Err(conflict("this publication was already decided")),
+        None => EffectV2 {
+            action_id,
+            kind: EffectKind::GitPublish,
+            subject: s,
+            session: p.session,
+            target: format!("{}#{}", p.binding.root.repo_id, p.binding.root.target_branch),
+            expected_old: p.binding.root.expected_target_sha.clone(),
+            params_digest,
+            trust: p.trust,
+            publish: Some(p.binding),
+            state: EffectState::Proposed,
+            approval: None,
+            send_gen: 0,
+            receipt: String::new(),
+        },
+    };
+    ask(tx, &mut e, cause);
+    Ok(())
+}
+
+// ----------------------------------------------------------------- decision
+
+/// Authorises, and does nothing else. Exactly one answer counts.
+pub(super) fn decide(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::DecideV2) -> Result<(), Reject> {
+    let mut a = tx
+        .u()
+        .approvals
+        .get(&m.approval)
+        .cloned()
+        .ok_or_else(|| Reject::new(ErrorCode::NotFound, "no such approval"))?;
+    let mut e = tx.u().effects.get(&a.action_id).cloned().ok_or_else(not_found)?;
+    if a.state != ApprovalState::Pending
+        || e.state != EffectState::Proposed
+        || e.approval.as_ref() != Some(&a.id)
+    {
+        return Err(conflict("already decided or no longer valid"));
+    }
+    if m.action_id != e.action_id
+        || m.kind != wire_kind(e.kind) as i32
+        || m.params_digest[..] != e.params_digest[..]
+        || m.expires_at_ms != a.expires_at_ms
+        || m.verification_trust != e.trust as i32
+        || a.binding_digest != binding_digest(&e)
+    {
+        return Err(conflict("the action differs from what was shown"));
+    }
+    if m.policy_generation != a.policy_generation || a.policy_generation != tx.ws().policy_generation {
+        return Err(conflict("permissions changed since it was shown"));
+    }
+    if tx.now.wall_ms >= a.expires_at_ms {
+        return Err(conflict("approval expired"));
+    }
+    let approve = m.verdict == Verdict::Approve as i32;
+    a.state = if approve { ApprovalState::Approved } else { ApprovalState::Refused };
+    a.decided_by = Some(d.id.clone());
+    e.state = if approve { EffectState::Authorized } else { EffectState::Denied };
+    put_approval(tx, a, &e, cmd);
+    put(tx, &e, cmd);
+    if let EffectSubject::Task(t) = &e.subject
+        && let Some(mut t) = tx.task(t).filter(|t| t.state == TaskState::WaitingApproval)
+    {
+        lifecycle::requeue(tx, &mut t, if approve { "approved" } else { "refused" }, cmd);
+    }
+    Ok(())
+}
+
+/// Uses an authorisation up. Everything that was true when it was given has to be true now.
+pub(super) fn consume(tx: &mut Tx<'_>, action_id: &str, cause: &str) -> Result<EffectV2, Reject> {
+    if !tx.active_mode() {
+        return Err(Reject::new(ErrorCode::HomeReadOnly, "this Home may not act"));
+    }
+    let mut e = tx.u().effects.get(action_id).cloned().ok_or_else(not_found)?;
+    let a = e.approval.as_ref().and_then(|a| tx.u().approvals.get(a)).cloned();
+    let (EffectState::Authorized, Some(mut a)) = (e.state, a) else {
+        return Err(conflict("there is no unused authorisation"));
+    };
+    if a.state != ApprovalState::Approved || a.action_id != e.action_id {
+        return Err(conflict("there is no unused authorisation"));
+    }
+    if a.binding_digest != binding_digest(&e) {
+        return Err(conflict("the action differs from what was approved"));
+    }
+    if a.policy_generation != tx.ws().policy_generation {
+        return Err(conflict("permissions changed since it was approved"));
+    }
+    if tx.now.wall_ms >= a.expires_at_ms {
+        return Err(conflict("approval expired"));
+    }
+    let approver = a.decided_by.as_ref().and_then(|d| tx.device(d));
+    if !approver
+        .is_some_and(|d| !d.revoked && d.roles.contains(&Role::Approve) && d.access.covers(&e.session))
+    {
+        return Err(Reject::new(ErrorCode::Revoked, "the approver may no longer approve this"));
+    }
+    match &e.subject {
+        EffectSubject::Task(t) => {
+            let running = tx
+                .task(t)
+                .is_some_and(|t| t.state == TaskState::Running && !t.cancel_requested && !t.pause_requested);
+            if !running {
+                return Err(conflict("the task is not running"));
+            }
+        }
+        s => {
+            let p = publishable(tx, s)?;
+            if e.publish.as_ref() != Some(&p.binding) || e.trust != p.trust {
+                return Err(conflict("the result changed since it was approved"));
+            }
+            let publisher = tx.device(&p.binding.root.publisher_device);
+            if !publisher.is_some_and(|d| {
+                !d.revoked && d.roles.contains(&Role::Execute) && d.access.covers(&e.session)
+            }) {
+                return Err(Reject::new(ErrorCode::Revoked, "the publisher may no longer act"));
+            }
+        }
+    }
+    let binding_digest = a.binding_digest;
+    a.state = ApprovalState::Consumed;
+    e.state = EffectState::Sending;
+    e.send_gen += 1;
+    put_approval(tx, a, &e, cause);
+    put(tx, &e, cause);
+    if let EffectSubject::Graph(id, _) = &e.subject
+        && let Some(mut g) = tx.u().graphs.get(id).cloned()
+    {
+        graph::set(tx, &mut g, GraphStatus::Publishing, None, cause);
+    }
+    tx.act_u(match &e.publish {
+        Some(b) => UnifiedAction::Publish {
+            device: b.root.publisher_device.clone(),
+            authorization: Box::new(PublishAuthorization {
+                action_id: e.action_id.clone(),
+                send_gen: e.send_gen,
+                subject: e.subject.clone(),
+                binding: b.clone(),
+                binding_digest,
+            }),
+        },
+        None => UnifiedAction::CallRemote { action_id: e.action_id.clone(), send_gen: e.send_gen },
+    });
+    Ok(e)
+}
+
+fn status(e: &EffectV2) -> Body {
+    Body::EffectStatus(v1::EffectStatus {
+        action_id: e.action_id.clone(),
+        state: e.state as i32,
+        receipt: e.receipt.clone(),
+    })
+}
+
+/// A runner asks for an external action. It never performs one itself, and it cannot publish.
+pub(super) fn request(
+    tx: &mut Tx<'_>,
+    mut t: Task,
+    a: Attempt,
+    m: &v1::EffectRequestV2,
+) -> Result<(), Reject> {
+    if m.kind != EffectKindV2::ExternalRemote as i32 {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "publishing needs a completed graph or task, not a running one",
+        ));
+    }
+    if !tx.u().tasks.contains_key(&t.id) {
+        return Err(Reject::new(ErrorCode::Unsupported, "this task uses the earlier effect ledger"));
+    }
+    if t.cancel_requested || t.pause_requested {
+        lifecycle::order_stop(tx, &t);
+        return Ok(());
+    }
+    if a.phase != Phase::Started || m.last_chunk != a.through_chunk {
+        exec::ack_chunks(tx, &a);
+        return Ok(());
+    }
+    // A runner can lower the trust in its own work, but not raise it.
+    let claimed = VerificationTrust::try_from(m.verification_trust).unwrap_or_default();
+    let trust = weaker(claimed, jobs::upstream_trust(tx, &t.id));
+    let mut e = match tx.u().effects.get(&m.action_id).cloned() {
+        Some(e) => {
+            let same = e.kind == EffectKind::ExternalRemote
+                && e.subject == EffectSubject::Task(t.id.clone())
+                && e.target == m.target
+                && e.expected_old == m.expected_old
+                && e.params_digest[..] == m.params_digest[..]
+                && e.trust == trust;
+            if !same {
+                return Err(Reject::new(ErrorCode::IdReused, "action id has different parameters"));
+            }
+            e
+        }
+        None => EffectV2 {
+            action_id: m.action_id.clone(),
+            kind: EffectKind::ExternalRemote,
+            subject: EffectSubject::Task(t.id.clone()),
+            session: t.session.clone(),
+            target: m.target.clone(),
+            expected_old: m.expected_old.clone(),
+            params_digest: digest32(&m.params_digest),
+            trust,
+            publish: None,
+            state: EffectState::Proposed,
+            approval: None,
+            send_gen: 0,
+            receipt: String::new(),
+        },
+    };
+    t.checkpoint = m.checkpoint.clone();
+    if e.state == EffectState::Authorized {
+        let before = tx.clone();
+        match consume(tx, &e.action_id, &a.id) {
+            Ok(e) => {
+                tx.put_task(&t);
+                tx.reply(&a.runner, status(&e));
+                return Ok(());
+            }
+            // Whatever was missing, only a new decision can supply it.
+            Err(_) => *tx = before,
+        }
+    }
+    match e.state {
+        EffectState::Proposed | EffectState::Authorized => {
+            void(tx, e.clone(), &a.id);
+            ask(tx, &mut e, &a.id);
+            suspend(tx, &mut t, &e, &a);
+        }
+        EffectState::Unknown => {
+            return Err(Reject::new(ErrorCode::ResultUnknown, "outcome is being checked"));
+        }
+        _ => tx.reply(&a.runner, status(&e)),
+    }
+    Ok(())
+}
+
+fn suspend(tx: &mut Tx<'_>, t: &mut Task, e: &EffectV2, a: &Attempt) {
+    tx.reply(&a.runner, status(e));
+    tx.close_attempt(t, CloseReason::Suspended);
+    tx.transition(t, TaskState::WaitingApproval, "approval needed", &a.id);
+}
+
+// ------------------------------------------------------------------ results
+
+fn sent(tx: &Tx<'_>, action_id: &str, send_gen: u64) -> Result<EffectV2, Reject> {
+    let e = tx.u().effects.get(action_id).cloned().ok_or_else(not_found)?;
+    if e.send_gen != send_gen || !effect_unresolved(e.state) {
+        return Err(conflict("this is not about the current send"));
+    }
+    Ok(e)
+}
+
+/// An answer about exactly one send.
+pub(super) fn remote(
+    tx: &mut Tx<'_>,
+    action_id: &str,
+    send_gen: u64,
+    outcome: &RemoteOutcome,
+) -> Result<(), Reject> {
+    let mut e = sent(tx, action_id, send_gen)?;
+    match outcome {
+        RemoteOutcome::Done { receipt } => {
+            e.state = EffectState::Done;
+            e.receipt = receipt.clone();
+        }
+        RemoteOutcome::Refused => e.state = EffectState::RejectedByRemote,
+        RemoteOutcome::NoResponse => {
+            e.state = EffectState::Unknown;
+            put(tx, &e, "");
+            tx.act_u(UnifiedAction::ProbeRemote { action_id: action_id.to_owned(), send_gen });
+            return Ok(());
+        }
+    }
+    finish(tx, e, "");
+    Ok(())
+}
+
+/// The publisher's receipt, accepted from the frozen publisher only.
+pub(super) fn published(
+    tx: &mut Tx<'_>,
+    d: &Device,
+    action_id: &str,
+    send_gen: u64,
+    binding: &Digest32,
+    outcome: &RemoteOutcome,
+) -> Result<(), Reject> {
+    let e = sent(tx, action_id, send_gen)?;
+    let mine = e.publish.as_ref().is_some_and(|p| p.root.publisher_device == d.id);
+    if !mine || *binding != binding_digest(&e) {
+        return Err(Reject::new(ErrorCode::PermissionDenied, "not the publisher of this action"));
+    }
+    remote(tx, action_id, send_gen, outcome)
+}
+
+pub(super) fn probed(
+    tx: &mut Tx<'_>,
+    action_id: &str,
+    send_gen: u64,
+    outcome: &ProbeOutcome,
+) -> Result<(), Reject> {
+    let mut e = sent(tx, action_id, send_gen)?;
+    if e.state != EffectState::Unknown {
+        return Err(conflict("the outcome is not in question"));
+    }
+    match outcome {
+        ProbeOutcome::Found { receipt } => {
+            e.state = EffectState::Done;
+            e.receipt = receipt.clone();
+        }
+        // Proven not to have happened. The authorisation is used up all the same.
+        ProbeOutcome::ProvenAbsent => absent(&mut e),
+        ProbeOutcome::Indeterminate => {
+            if let EffectSubject::Task(t) = &e.subject
+                && let Some(mut t) = tx.task(t).filter(|t| t.active_attempt.is_some())
+            {
+                lifecycle::order_stop(tx, &t);
+                lifecycle::lease_lost(
+                    tx,
+                    &mut t,
+                    CloseReason::Suspended,
+                    "an external action needs checking",
+                );
+            }
+            return Ok(());
+        }
+    }
+    finish(tx, e, "");
+    Ok(())
+}
+
+fn absent(e: &mut EffectV2) {
+    e.state = EffectState::Proposed;
+    e.approval = None;
+}
+
+pub(super) fn resolve(tx: &mut Tx<'_>, cmd: &str, m: &v1::ResolveEffectV2) -> Result<(), Reject> {
+    let mut e = sent(tx, &m.action_id, m.send_gen)?;
+    if e.state != EffectState::Unknown {
+        return Err(conflict("the outcome is not in question"));
+    }
+    if m.happened {
+        e.state = EffectState::Done;
+        e.receipt = m.receipt.clone();
+    } else {
+        absent(&mut e);
+    }
+    finish(tx, e, cmd);
+    Ok(())
+}
+
+/// Books an established outcome, and lets whatever waited for it go on.
+pub(super) fn finish(tx: &mut Tx<'_>, mut e: EffectV2, cause: &str) {
+    put(tx, &e, cause);
+    match e.subject.clone() {
+        EffectSubject::Task(id) => {
+            let Some(mut t) = tx.task(&id) else { return };
+            match t.active_attempt.as_ref().and_then(|a| tx.attempt(a)) {
+                Some(a) if e.state == EffectState::Proposed && !t.cancel_requested && !t.pause_requested => {
+                    ask(tx, &mut e, cause);
+                    suspend(tx, &mut t, &e, &a);
+                }
+                Some(a) => tx.reply(&a.runner, status(&e)),
+                None => lifecycle::settle(tx, &id, cause),
+            }
+        }
+        EffectSubject::Graph(id, version) => {
+            let Some(mut g) = tx.u().graphs.get(&id).cloned().filter(|g| g.version == version) else {
+                return;
+            };
+            match e.state {
+                // It is out, whatever was asked for meanwhile.
+                EffectState::Done => graph::set(tx, &mut g, GraphStatus::Published, None, cause),
+                _ if g.status != GraphStatus::Publishing => {}
+                EffectState::Proposed => {
+                    graph::set(tx, &mut g, GraphStatus::AwaitingPublishApproval, None, cause);
+                    let _ = propose_publish(tx, e.subject, cause);
+                }
+                _ => graph::set(tx, &mut g, GraphStatus::Conflict, Some(GraphWait::IntegrationFailed), cause),
+            }
+        }
+        EffectSubject::TaskPublish(_) => {
+            if e.state == EffectState::Proposed {
+                let _ = propose_publish(tx, e.subject, cause);
+            }
+        }
+    }
+}

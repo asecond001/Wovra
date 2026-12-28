@@ -447,6 +447,20 @@ pub fn crash_after_claim(seed: u64) -> R<Lab> {
     let ttl = lab.state().ws().limits.lease_ttl_ms;
     lab.pass(ttl + lab.rng.clone().below(5_000));
     lab.input(TraceInput::Tick)?;
+    if depth >= 1 {
+        // ADR-002 §1.3: retry_safe MUST NOT auto-retry while the previous attempt lacks stop proof.
+        check!(lab.task("t1")?.state == TaskState::Reconciling, "retried without stop proof");
+        check!(!lab.task("t1")?.unproven.is_empty(), "unproven cleared without stop proof");
+        lab.heartbeat("linux")?;
+        check!(lab.lease_for("linux").is_none(), "leased to linux while mac attempt unproven");
+        // Restart handling reports stop evidence and never relaunches; only then may retry_safe proceed.
+        let probes = [(old.clone(), Probe::Gone)].into();
+        let out = mac.step(RunnerInput::Restarted { probes }, lab.mono)?;
+        lab.pump(&mut mac, out)?;
+        check!(mac.stage(&old) == Some(Stage::Done), "evidence not settled");
+        check!(lab.state().attempts[&old].evidence == ProcessEvidence::Stopped, "missing stop proof");
+        check!(mac.launches.len() == launches, "relaunched after restart");
+    }
     let new = launch(&mut lab, &mut linux)?;
     check!(new != old, "same attempt reissued");
     let (fence, state) = (lab.task("t1")?.fence, lab.task("t1")?.state);
@@ -482,15 +496,19 @@ pub fn crash_after_claim(seed: u64) -> R<Lab> {
     let kept = lab.home().quarantined().map_err(s)?;
     check!(kept == [(old.clone(), "obj-old".to_owned())], "candidate not kept: {kept:?}");
 
-    // Restart handling reports evidence and never relaunches.
-    let probes = [(old.clone(), Probe::Gone)].into();
-    let out = mac.step(RunnerInput::Restarted { probes }, lab.mono)?;
-    lab.pump(&mut mac, out)?;
-    check!(mac.stage(&old) == Some(Stage::Done), "evidence not settled");
-    let evidence = lab.state().attempts[&old].evidence;
-    let expected = if depth == 0 { ProcessEvidence::NeverStarted } else { ProcessEvidence::Stopped };
-    check!(evidence == expected, "{evidence:?}");
-    check!(mac.launches.len() == launches, "relaunched after restart");
+    if depth == 0 {
+        // Restart handling reports NeverStarted evidence and never relaunches.
+        let probes = [(old.clone(), Probe::Gone)].into();
+        let out = mac.step(RunnerInput::Restarted { probes }, lab.mono)?;
+        lab.pump(&mut mac, out)?;
+        check!(mac.stage(&old) == Some(Stage::Done), "evidence not settled");
+        check!(
+            lab.state().attempts[&old].evidence == ProcessEvidence::NeverStarted,
+            "{:?}",
+            lab.state().attempts[&old].evidence
+        );
+        check!(mac.launches.len() == launches, "relaunched after restart");
+    }
 
     finish(&mut lab, &mut linux, &new, "obj-new")?;
     let t = lab.task("t1")?.clone();
@@ -640,12 +658,15 @@ pub fn external_unknown(seed: u64) -> R<Lab> {
     } else {
         lab.input(probe(ProbeOutcome::ProvenAbsent))?;
         let e = &lab.state().effects["t1/push"];
-        let want = if lapse == 0 { EffectState::Authorized } else { EffectState::Proposed };
-        check!(e.state == want, "lapse {lapse}: {:?}", e.state);
+        // ADR-002 §2.5 #2: a consumed approval is NEVER reused even when ProvenAbsent.
+        check!(
+            e.state == EffectState::Proposed && e.approval.is_none(),
+            "lapse {lapse}: consumed approval was reused: {e:?}"
+        );
         check!(!calls(&lab), "repeated without a new request");
         // The old answer cannot be replayed under a new command id either.
         lab.command("phone", "d3", Kind::Decide(d))?;
-        check!(lab.error_to("phone") == Some(ErrorCode::VersionConflict), "expired approval reused");
+        check!(lab.error_to("phone") == Some(ErrorCode::VersionConflict), "consumed approval reused");
     }
     Ok(lab)
 }
@@ -838,9 +859,9 @@ pub fn cancel_complete_power_off(seed: u64) -> R<Lab> {
     lab.heartbeat("linux")?;
     lab.input(TraceInput::Tick)?;
     if !cancel_first {
-        // The one automatic retry still waits for the pinned machine.
+        // ADR-002 §1.3: retry_safe MUST NOT auto-retry while `b` lacks stop proof.
         let t = lab.task("t2")?;
-        check!(t.state == TaskState::Queued && t.reason == "waiting for mac", "{:?} {}", t.state, t.reason);
+        check!(t.state == TaskState::Reconciling && !t.unproven.is_empty(), "{:?} {}", t.state, t.reason);
         let rev = t.rev;
         lab.command("phone", "k3", kind(rev))?;
     }
@@ -932,10 +953,13 @@ pub fn restore_old_home(seed: u64) -> R<Lab> {
     let ws = lab.state().ws().clone();
     check!(ws.mode == v1::HomeMode::RestoredReadOnly, "restored Home is active");
     check!(ws.epoch > (2 << 32), "epoch did not enter a new incarnation");
+    // ADR-002 §3.3 #2: Restore-phase outbound ban — ZERO ProbeRemote / CallRemote / Verify while restored!
     check!(
-        lab.actions.contains(&Action::ProbeRemote { action_id: "t1/push".into() }),
-        "did not question actions that were open at backup time"
+        !lab.actions.iter().any(|a| !matches!(a, Action::Disconnect { .. })),
+        "restored Home emitted outbound action while read-only: {:?}",
+        lab.actions
     );
+    check!(lab.state().pending_actions().is_empty(), "pending_actions must be empty while restored");
     check!(lab.state().effects["t1/push"].state == EffectState::Unknown, "assumed nothing happened");
     lab.heartbeat("mac")?;
     lab.heartbeat("linux")?;
@@ -957,7 +981,73 @@ pub fn restore_old_home(seed: u64) -> R<Lab> {
         check!(lab.state().ws().mode == v1::HomeMode::RestoredReadOnly, "activated with missing objects");
         lab.home().objects.put(b"input object").map_err(s)?;
     }
-    lab.command("desk", "iso1", confirm)?;
+
+    // ADR-002 §3.3 #2: 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome).
+    let stage = lab.state().ws().limits.restore.as_deref().ok_or("missing restore stage")?.clone();
+    let ri = stage.restore_instance_id.clone();
+    // Phase 1 -> 2: RecordIsolationProof
+    lab.input(TraceInput::RecordIsolationProof(IsolationProof {
+        restore_instance_id: ri.clone(),
+        old_home_id: stage.old_home_id,
+        old_home_epoch: stage.old_home_epoch,
+        evidence: "VPS 已关机并吊销凭据".into(),
+    }))?;
+    check!(lab.state().ws().mode == v1::HomeMode::RestoredReadOnly, "activated before reconcile");
+    check!(
+        lab.state().ws().limits.restore.as_deref().is_some_and(|s| s.phase == RestorePhase::Isolated),
+        "did not enter isolated phase"
+    );
+    check!(lab.actions.is_empty() && lab.state().pending_actions().is_empty(), "outbound while isolated");
+
+    // Phase 2: Reconcile scans open/unknown actions into blocking restore items; activation stays blocked.
+    let all_facts = RestoreFacts {
+        revocations_complete: true,
+        invites_cleared: true,
+        deletions_checked: true,
+        objects_verified: true,
+    };
+    lab.input(TraceInput::ReconcileRestoredState {
+        restore_instance_id: ri.clone(),
+        revoked: vec![],
+        facts: all_facts,
+    })?;
+    let stage = lab.state().ws().limits.restore.as_deref().ok_or("missing stage")?.clone();
+    check!(stage.items_scanned && !stage.reconcile_stage_committed, "reconciled with unresolved effect");
+    let blocking = stage
+        .items
+        .iter()
+        .find(|i| i.id == "t1/push")
+        .ok_or("t1/push not flagged as blocking restore item")?
+        .clone();
+    lab.input(TraceInput::ActivateRestoredHome { restore_instance_id: ri.clone() })?;
+    check!(lab.state().ws().mode == v1::HomeMode::RestoredReadOnly, "activated with unresolved effect");
+    check!(lab.actions.is_empty() && lab.state().pending_actions().is_empty(), "outbound while reconciling");
+
+    // Resolve the blocking item with operator evidence, commit reconcile stage, then activate.
+    let res = RestoreResolution::Happened { evidence: "confirmed on remote".into() };
+    let resolve_item = ResolveRestored {
+        restore_instance_id: ri.clone(),
+        id: blocking.id,
+        generation_key: blocking.generation_key,
+        resolution: res,
+    };
+    lab.input(match blocking.kind {
+        RestoreItemKind::Intent => TraceInput::ResolveRestoredIntent(resolve_item),
+        _ => TraceInput::ResolveRestoredEffect(resolve_item),
+    })?;
+    lab.input(TraceInput::ReconcileRestoredState {
+        restore_instance_id: ri.clone(),
+        revoked: vec![],
+        facts: all_facts,
+    })?;
+    check!(
+        lab.state().ws().limits.restore.as_deref().is_some_and(|s| s.reconcile_stage_committed),
+        "reconcile stage not committed"
+    );
+    check!(lab.actions.is_empty() && lab.state().pending_actions().is_empty(), "outbound before activate");
+
+    // Phase 3: ActivateRestoredHome -> Active.
+    lab.input(TraceInput::ActivateRestoredHome { restore_instance_id: ri })?;
     check!(lab.state().ws().mode == v1::HomeMode::Active, "could not activate");
     lab.heartbeat("mac")?;
     check!(lab.lease_for("mac").is_none(), "restarted work whose progress is unknown");
