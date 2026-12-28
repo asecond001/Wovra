@@ -28,7 +28,8 @@ use wovra_runner::{
     extract_restricted_snapshot, handoff::git_safe, is_immutable_git_oid, probe_platform_isolation,
     run_sandboxed_command_async, safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot,
     upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo_async,
-    verify_restricted_snapshot_in_isolated_dir_async,
+    verify_git_bundle_in_workdir_async, verify_restricted_snapshot_in_isolated_dir_async,
+    verify_restricted_snapshot_in_workdir_async,
 };
 use wovra_sim::drills::run_all_drills;
 use wovra_store::{
@@ -389,6 +390,7 @@ impl TaskExecutor for ProductionGitExecutor {
                     "snapshot",
                     &cancel_rx,
                     &stop_deadline_rx,
+                    &isolation.freeze,
                 )
                 .await?;
                 let log_sha = upload_artifact_with_resume_retry(
@@ -399,6 +401,7 @@ impl TaskExecutor for ProductionGitExecutor {
                     "log",
                     &cancel_rx,
                     &stop_deadline_rx,
+                    &isolation.freeze,
                 )
                 .await?;
 
@@ -506,6 +509,7 @@ impl TaskExecutor for ProductionGitExecutor {
                 "bundle",
                 &cancel_rx,
                 &stop_deadline_rx,
+                &isolation.freeze,
             )
             .await?;
             let log_sha = upload_artifact_with_resume_retry(
@@ -516,6 +520,7 @@ impl TaskExecutor for ProductionGitExecutor {
                 "log",
                 &cancel_rx,
                 &stop_deadline_rx,
+                &isolation.freeze,
             )
             .await?;
 
@@ -641,9 +646,11 @@ impl TaskVerifier for CliGitVerifier {
                 });
             }
 
-            // P1-8: Retry transient download & log-upload errors; if still failing, return `Err(RunnerError::Net)`
-            // so RunnerAgent emits `VerifyRelease` instead of marking the task `Failed` (`passed = false`)!
-            let staging = ctx.work_dir.join("verify-staging");
+            // Round-2 P0 #2: Keep staging and pending-upload directories OUTSIDE the claimed
+            // nonce workspace (`ctx.work_dir`) so `ctx.work_dir` stays completely empty for
+            // `verify_*_in_workdir_async`!
+            let aux_tmp = tempfile::tempdir()?;
+            let staging = aux_tmp.path().join("verify-staging");
             let artifact_bytes = download_artifact_with_retry(
                 &ctx.identity,
                 &ctx.session,
@@ -653,7 +660,16 @@ impl TaskVerifier for CliGitVerifier {
             )
             .await?;
 
-            let pending_dir = ctx.work_dir.join("verify-pending-uploads");
+            let pending_dir = aux_tmp.path().join("verify-pending-uploads");
+            // Execute directly inside the claimed nonce directory when present (NEVER an
+            // unrelated random tempdir!); fallback to a clean dir in `aux_tmp` only if unbound.
+            let verify_work_dir = if ctx.verifier_workdir_nonce.is_some() {
+                ctx.work_dir.clone()
+            } else {
+                let fallback = aux_tmp.path().join("verify-work");
+                fs::create_dir_all(&fallback)?;
+                fallback
+            };
             // P1-3: Wire Home's `VerifyCancel` signal (`ctx.cancel_rx`) directly into the
             // sandboxed verification process group & upload supervision!
             let cancel_rx = ctx.cancel_rx.clone();
@@ -661,13 +677,13 @@ impl TaskVerifier for CliGitVerifier {
                 tokio::sync::watch::channel(Some(Instant::now() + verify_exec_timeout));
 
             if ctx.manifest.handoff_kind == HandoffKind::RestrictedSnapshot {
-                // P0-6 & P1-5: Async process-group supervised verification with bounded
-                // `verify_exec_timeout` (`SIGKILL` process group on timeout!), followed by an
-                // independent `log_upload_timeout` window starting STRICTLY AFTER test exit!
-                let run_res = verify_restricted_snapshot_in_isolated_dir_async(
+                // Round-2 P0 #2: Run restricted snapshot verification strictly INSIDE the claimed
+                // `verifier_workdir_nonce` directory via `verify_restricted_snapshot_in_workdir_async`!
+                let run_res = verify_restricted_snapshot_in_workdir_async(
                     &artifact_bytes,
                     &ctx.manifest.test_cmd,
                     &ctx.expected_allowed_paths,
+                    &verify_work_dir,
                     &ctx.isolation,
                     cancel_rx.clone(),
                     exec_dl_rx,
@@ -716,6 +732,7 @@ impl TaskVerifier for CliGitVerifier {
                     "verify-log",
                     &cancel_rx,
                     &dl_rx,
+                    &ctx.isolation.freeze,
                 )
                 .await?;
                 return Ok(TaskVerificationOutput {
@@ -736,14 +753,15 @@ impl TaskVerifier for CliGitVerifier {
                     summary: "runner started without --repo baseline for git bundle verification".into(),
                 });
             };
-            // P0-6 & P1-5: Async process-group supervised verification with bounded
-            // `verify_exec_timeout` (`SIGKILL` process group on timeout!) + post-test upload window!
-            let run_res = verify_git_bundle_in_isolated_repo_async(
+            // Round-2 P0 #2: Run Git bundle verification strictly INSIDE the claimed
+            // `verifier_workdir_nonce` directory via `verify_git_bundle_in_workdir_async`!
+            let run_res = verify_git_bundle_in_workdir_async(
                 &repo,
                 &ctx.manifest.baseline_commit,
                 &artifact_bytes,
                 &ctx.manifest.test_cmd,
                 &ctx.expected_allowed_paths,
+                &verify_work_dir,
                 &ctx.isolation,
                 cancel_rx.clone(),
                 exec_dl_rx,
@@ -792,6 +810,7 @@ impl TaskVerifier for CliGitVerifier {
                 "verify-log",
                 &cancel_rx,
                 &dl_rx,
+                &ctx.isolation.freeze,
             )
             .await?;
             Ok(TaskVerificationOutput {
@@ -1195,6 +1214,15 @@ async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
         Arc::new(ProductionGitExecutor { repo_dir: repo_dir.clone(), engine_adapters, engine_models }),
         Arc::new(CliGitVerifier { baseline_repo: Some(repo_dir), log_upload_timeout, verify_exec_timeout }),
     );
+    if let Some(host_id) = flag_val(args, "--host-id") {
+        let binding_gen =
+            flag_val(args, "--binding-generation").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+        cfg = cfg.with_host_binding(host_id, binding_gen);
+    }
+    let trusted_digests = flag_all(args, "--trusted-toolchain-digest");
+    if !trusted_digests.is_empty() {
+        cfg.trusted_toolchain_digests = trusted_digests;
+    }
     cfg.heartbeat_interval = Duration::from_secs(10);
 
     let handle = RunnerAgent::start(cfg).await.map_err(|e: RunnerError| e.to_string())?;
@@ -1536,5 +1564,212 @@ mod tests {
             sync_addr: String::new(),
             home_cert_fp: String::new(),
         }
+    }
+
+    /// Round-2 P0 #2 & P1 #6: Verify `CliGitVerifier` runs BOTH restricted snapshot AND Git bundle
+    /// verification commands with exact `cwd == claimed_nonce_dir` (keeping staging outside!), AND
+    /// halts its real log upload immediately when the live `ClockJumpMonitor` freeze gate closes!
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_verifier_runs_in_claimed_nonce_dir_and_freezes_upload_on_clock_jump() {
+        use wovra_core::home::Role;
+        use wovra_net::{VerificationTrustLevel, pair_finish};
+        use wovra_runner::{
+            agent::FreshWorkdir, create_git_bundle_from_worktree_scoped, create_restricted_snapshot,
+            upload_artifact_bytes,
+        };
+
+        let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
+        if !iso.verified_platform {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let srv =
+            HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-cli-ver")).await.unwrap();
+        let invite = srv.runtime().create_invite(Some(120)).unwrap();
+        let pairing = pair_begin(&invite.qr_payload, "cli-ver").await.unwrap();
+        srv.runtime()
+            .approve_pairing(
+                &pairing.pairing_id,
+                &pairing.short_code,
+                Some("cli-ver"),
+                vec![Role::Read, Role::Execute],
+                SessionAccessSpec::All,
+            )
+            .unwrap();
+        let id = pair_finish(&pairing).await.unwrap();
+
+        // Build baseline git repo with a verify script that prints `pwd`.
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = git_safe(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("check.sh"), "#!/bin/sh\npwd\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let baseline = run_git(&["rev-parse", "HEAD"]);
+
+        let verifier = CliGitVerifier {
+            baseline_repo: Some(repo.clone()),
+            log_upload_timeout: Duration::from_secs(10),
+            verify_exec_timeout: Duration::from_secs(15),
+        };
+
+        // 1. Restricted snapshot verification executes with exact `cwd == claimed_nonce_dir`!
+        let snap_src = dir.path().join("snap-src");
+        fs::create_dir_all(&snap_src).unwrap();
+        fs::write(snap_src.join("check.sh"), "#!/bin/sh\npwd\n").unwrap();
+        let snap = create_restricted_snapshot(&snap_src, &["check.sh".into()]).unwrap();
+        let snap_obj = upload_artifact_bytes(&id, "main", &snap.bytes).await.unwrap();
+        let snap_fresh = FreshWorkdir::claim_nonce(dir.path(), "cli-snap-nonce-0001").unwrap();
+        let snap_dir = snap_fresh.path().to_owned();
+        let (_c_tx, c_rx) = tokio::sync::watch::channel(false);
+        let out_snap = verifier
+            .verify(TaskVerificationContext {
+                task_id: "t-snap".into(),
+                attempt_id: "t-snap/a1".into(),
+                rev: 1,
+                assignment_id: "va-snap".into(),
+                session: "main".into(),
+                executor_device_id: "exec-1".into(),
+                manifest_digest: "0".repeat(64),
+                manifest: ArtifactManifest {
+                    task_id: "t-snap".into(),
+                    attempt_id: "t-snap/a1".into(),
+                    baseline_commit: baseline.clone(),
+                    result_commit_or_patch: snap.sha256.clone(),
+                    toolchain: "git".into(),
+                    test_cmd: "sh check.sh".into(),
+                    test_exit_code: 0,
+                    log_object: String::new(),
+                    bundle_or_patch_object: snap_obj,
+                    omitted_items: vec![],
+                    handoff_kind: HandoffKind::RestrictedSnapshot,
+                },
+                expected_baseline_commit: Some(baseline.clone()),
+                expected_verify_cmd: Some("sh check.sh".into()),
+                expected_allowed_paths: vec!["check.sh".into()],
+                expected_history_access: false,
+                verification_trust: VerificationTrustLevel::SelfVerifiedSingleHost,
+                verifier_workdir_nonce: Some("cli-snap-nonce-0001".into()),
+                upstream_execution_nonces: vec!["exec-nonce-0000001".into()],
+                work_dir: snap_dir.clone(),
+                identity: id.clone(),
+                isolation: iso.clone(),
+                cancel_rx: c_rx.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(out_snap.passed, "{}", out_snap.summary);
+        let log_obj = out_snap.log_object.unwrap();
+        let log_bytes =
+            download_artifact_bytes(&id, "main", &log_obj, &dir.path().join("dl1")).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&log_bytes).trim(),
+            snap_dir.display().to_string(),
+            "CLI restricted snapshot verifier must execute directly inside claimed nonce dir"
+        );
+        assert!(!snap_dir.join("verify-staging").exists());
+        assert!(!snap_dir.join("verify-pending-uploads").exists());
+        drop(snap_fresh);
+
+        // 2. Git bundle verification executes with exact `cwd == claimed_nonce_dir`!
+        let handoff = create_git_bundle_from_worktree_scoped(
+            &repo,
+            &baseline,
+            "t-git-a1",
+            "change check.sh",
+            Some(&["check.sh".into()]),
+            |iso_dir| {
+                fs::write(iso_dir.join("check.sh"), "#!/bin/sh\npwd\n")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let bundle_obj = upload_artifact_bytes(&id, "main", &handoff.bundle_bytes).await.unwrap();
+        let git_fresh = FreshWorkdir::claim_nonce(dir.path(), "cli-git-nonce-0002").unwrap();
+        let git_dir = git_fresh.path().to_owned();
+        let out_git = verifier
+            .verify(TaskVerificationContext {
+                task_id: "t-git".into(),
+                attempt_id: "t-git/a1".into(),
+                rev: 1,
+                assignment_id: "va-git".into(),
+                session: "main".into(),
+                executor_device_id: "exec-1".into(),
+                manifest_digest: "0".repeat(64),
+                manifest: ArtifactManifest {
+                    task_id: "t-git".into(),
+                    attempt_id: "t-git/a1".into(),
+                    baseline_commit: baseline.clone(),
+                    result_commit_or_patch: handoff.result_commit.clone(),
+                    toolchain: "git".into(),
+                    test_cmd: "sh check.sh".into(),
+                    test_exit_code: 0,
+                    log_object: String::new(),
+                    bundle_or_patch_object: bundle_obj.clone(),
+                    omitted_items: vec![],
+                    handoff_kind: HandoffKind::GitBundle,
+                },
+                expected_baseline_commit: Some(baseline.clone()),
+                expected_verify_cmd: Some("sh check.sh".into()),
+                expected_allowed_paths: vec!["check.sh".into()],
+                expected_history_access: true,
+                verification_trust: VerificationTrustLevel::SelfVerifiedSingleHost,
+                verifier_workdir_nonce: Some("cli-git-nonce-0002".into()),
+                upstream_execution_nonces: vec!["exec-nonce-0000001".into()],
+                work_dir: git_dir.clone(),
+                identity: id.clone(),
+                isolation: iso.clone(),
+                cancel_rx: c_rx.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(out_git.passed, "{}", out_git.summary);
+        let log_bytes =
+            download_artifact_bytes(&id, "main", &out_git.log_object.unwrap(), &dir.path().join("dl2"))
+                .await
+                .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&log_bytes).trim(),
+            git_dir.display().to_string(),
+            "CLI git bundle verifier must execute directly inside claimed nonce dir"
+        );
+        assert!(!git_dir.join("incoming.bundle").exists());
+        drop(git_fresh);
+
+        // 3. Round-2 P1 #6: Closing the live `ClockJumpMonitor` freeze gate halts CLI log/artifact
+        //    upload immediately and resumes cleanly ONLY after thaw!
+        let freeze_iso = iso.clone();
+        freeze_iso.freeze.freeze();
+        let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(Instant::now() + Duration::from_secs(10)));
+        let up_id = id.clone();
+        let up_pending = dir.path().join("cli-freeze-pending");
+        let up_gate = freeze_iso.freeze.clone();
+        let upload_task = tokio::spawn(async move {
+            upload_artifact_with_resume_retry(
+                &up_id,
+                "main",
+                b"cli-verify-log-payload",
+                &up_pending,
+                "verify-log",
+                &c_rx,
+                &dl_rx,
+                &up_gate,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!upload_task.is_finished(), "CLI upload must stay halted while freeze gate is closed");
+        freeze_iso.freeze.release();
+        let uploaded =
+            tokio::time::timeout(Duration::from_secs(5), upload_task).await.unwrap().unwrap().unwrap();
+        assert_eq!(uploaded.len(), 64);
+
+        srv.stop().await;
     }
 }

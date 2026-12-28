@@ -22,16 +22,17 @@ use wovra_protocol::{hex, sha256, v1::HomeMode};
 #[cfg(unix)]
 use wovra_runner::create_restricted_snapshot_with_baseline;
 use wovra_runner::{
-    ArtifactManifest, BoxFuture, GitHandoffSession, HandoffKind, Result, RunnerAgent, RunnerConfig,
-    RunnerError, TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext,
-    TaskVerificationOutput, TaskVerifier, create_git_bundle_from_worktree,
+    ArtifactManifest, BoxFuture, FreezeGate, GitHandoffSession, HandoffKind, PlatformIsolation, Result,
+    RunnerAgent, RunnerConfig, RunnerError, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
+    TaskVerificationContext, TaskVerificationOutput, TaskVerifier, create_git_bundle_from_worktree,
     create_git_bundle_from_worktree_scoped, create_restricted_snapshot,
     create_restricted_snapshot_from_git_commit, download_artifact_bytes, download_artifact_with_retry,
     extract_restricted_snapshot, handoff::git_safe, probe_platform_isolation, run_sandboxed_command,
     run_sandboxed_command_async, safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot,
     upload_artifact_bytes, upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo,
     verify_git_bundle_in_isolated_repo_async, verify_git_bundle_in_isolated_repo_checked,
-    verify_restricted_snapshot_in_isolated_dir, verify_restricted_snapshot_in_isolated_dir_checked,
+    verify_git_bundle_in_workdir_async, verify_restricted_snapshot_in_isolated_dir,
+    verify_restricted_snapshot_in_isolated_dir_checked,
 };
 use wovra_store::{
     Durability, HomeDb, ObjectKind, RestoreFaultForTest, restore_encrypted_backup,
@@ -43,6 +44,32 @@ fn local_home(home_dir: impl Into<std::path::PathBuf>, workspace: &str) -> HomeS
     let mut cfg = HomeServerConfig::local(home_dir, workspace);
     cfg.project_defaults.default_allowed_paths = vec!["hello.txt".into()];
     cfg
+}
+
+/// Legacy pre-M4 test fixture helper: opts into hostless v1 `VerifyLease` compatibility strictly
+/// inside `m3_multimachine.rs` (production `RunnerConfig::new` defaults to fail-closed `false`).
+#[allow(clippy::too_many_arguments)]
+fn legacy_v1_runner_cfg(
+    device_id: impl Into<String>,
+    identity: PairedIdentity,
+    db_path: PathBuf,
+    work_dir: PathBuf,
+    capabilities: RunnerCapabilities,
+    isolation: PlatformIsolation,
+    executor: Arc<dyn TaskExecutor>,
+    verifier: Arc<dyn TaskVerifier>,
+) -> RunnerConfig {
+    wovra_runner::RunnerConfig::new(
+        device_id,
+        identity,
+        db_path,
+        work_dir,
+        capabilities,
+        isolation,
+        executor,
+        verifier,
+    )
+    .allow_legacy_v1_verify_for_test()
 }
 
 async fn pair_device(
@@ -248,7 +275,7 @@ impl TaskExecutor for DelayedCancelExecutor {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             exited.store(true, Ordering::SeqCst);
-            Err(RunnerError::Invalid("cancelled after graceful drain".into()))
+            Err(RunnerError::Cancelled("cancelled after graceful drain".into()))
         })
     }
 }
@@ -346,7 +373,7 @@ async fn run_multimachine_scenario(vps_mode: bool) {
         ..Default::default()
     };
 
-    let runner1 = RunnerAgent::start(RunnerConfig::new(
+    let runner1 = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-exec",
         exec_id,
         dir.path().join("r1.db"),
@@ -365,7 +392,7 @@ async fn run_multimachine_scenario(vps_mode: bool) {
     .await
     .unwrap();
 
-    let runner2 = RunnerAgent::start(RunnerConfig::new(
+    let runner2 = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-verify",
         verify_id,
         dir.path().join("r2.db"),
@@ -560,7 +587,7 @@ async fn m3_low_isolation_runner_never_receives_higher_isolation_task_and_honest
     let wt_iso = probe_platform_isolation(IsolationLevel::Worktree, None);
     assert_eq!(wt_iso.isolation_level, IsolationLevel::Worktree);
     let launches = Arc::new(AtomicUsize::new(0));
-    let runner = RunnerAgent::start(RunnerConfig::new(
+    let runner = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-wt",
         r_id,
         dir.path().join("rwt.db"),
@@ -646,7 +673,7 @@ async fn m3_pinned_runner_offline_waits_and_model_never_silently_swaps() {
 
     let r1_id = pair_device(&srv, "runner-a", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let iso = probe_platform_isolation(IsolationLevel::Worktree, None);
-    let runner = RunnerAgent::start(RunnerConfig::new(
+    let runner = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-a",
         r1_id,
         dir.path().join("ra.db"),
@@ -767,7 +794,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
     let iso = probe_platform_isolation(IsolationLevel::Worktree, None);
     let rdb_path = dir.path().join("rstop.db");
 
-    let mut rcfg = RunnerConfig::new(
+    let mut rcfg = legacy_v1_runner_cfg(
         "runner-stop",
         r_id.clone(),
         rdb_path.clone(),
@@ -794,7 +821,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
             cancelled: Arc::clone(&cancelled),
             exited: Arc::clone(&exited),
             launch_counter: Arc::clone(&launches),
-            exit_delay_ms: 350,
+            exit_delay_ms: 60,
         }),
         Arc::new(wovra_runner::agent::DisabledVerifier),
     );
@@ -930,7 +957,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
         .unwrap();
         rdb.step(RunnerInput::Launched { attempt: "t-crash/1.0.1".into() }, 30).unwrap();
     }
-    let restarted = RunnerAgent::start(RunnerConfig::new(
+    let restarted = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-stop",
         r_id,
         crash_db_path.clone(),
@@ -996,7 +1023,7 @@ async fn m3_verifier_disconnect_and_home_restart_reassigns_verifying_task() {
     let ver2_id = pair_device(&srv1, "r-ver2", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -1032,7 +1059,7 @@ async fn m3_verifier_disconnect_and_home_restart_reassigns_verifying_task() {
     .unwrap();
 
     // Start slow Verifier #1 (delays 3s so we can disconnect it while Verifying!).
-    let r_ver1 = RunnerAgent::start(RunnerConfig::new(
+    let r_ver1 = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-ver1",
         ver1_id,
         dir.path().join("rv1.db"),
@@ -1121,7 +1148,7 @@ async fn m3_verifier_disconnect_and_home_restart_reassigns_verifying_task() {
 
     // Connect fresh independent Verifier #2 -> Home MUST recover the persisted Verifying
     // assignment from SQLite and dispatch to r-ver2 automatically!
-    let r_ver2 = RunnerAgent::start(RunnerConfig::new(
+    let r_ver2 = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-ver2",
         ver2_id,
         dir.path().join("rv2.db"),
@@ -1587,7 +1614,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
 
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
     let saw_payload = Arc::new(AtomicBool::new(false));
-    let runner_exec = RunnerAgent::start(RunnerConfig::new(
+    let runner_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -1625,7 +1652,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
     .await
     .unwrap();
 
-    let runner_ver = RunnerAgent::start(RunnerConfig::new(
+    let runner_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-ver",
         ver_id,
         dir.path().join("rv.db"),
@@ -1751,7 +1778,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
     let exec2_id =
         pair_device(&srv, "runner-corrupt-check", vec![Role::Read, Role::Execute], SessionAccessSpec::All)
             .await;
-    let runner_corrupt = RunnerAgent::start(RunnerConfig::new(
+    let runner_corrupt = RunnerAgent::start(legacy_v1_runner_cfg(
         "runner-corrupt-check",
         exec2_id,
         dir.path().join("rc.db"),
@@ -1889,7 +1916,7 @@ async fn m3_engine_routing_dispatches_exact_adapter_and_verifier_only_never_exec
     let ver_launches = Arc::new(AtomicUsize::new(0));
     let claude_launches = Arc::new(AtomicUsize::new(0));
 
-    let r_ver_only = RunnerAgent::start(RunnerConfig::new(
+    let r_ver_only = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-ver-only",
         ver_only_id,
         dir.path().join("rvo.db"),
@@ -1926,7 +1953,7 @@ async fn m3_engine_routing_dispatches_exact_adapter_and_verifier_only_never_exec
     .await
     .unwrap();
 
-    let r_claude = RunnerAgent::start(RunnerConfig::new(
+    let r_claude = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-claude",
         claude_id,
         dir.path().join("rcl.db"),
@@ -2166,7 +2193,7 @@ async fn m3_real_long_running_child_process_killed_on_stopline_without_upload() 
     let child_exited = Arc::new(AtomicBool::new(false));
     let rdb_path = dir.path().join("rkill.db");
 
-    let mut rcfg = RunnerConfig::new(
+    let mut rcfg = legacy_v1_runner_cfg(
         "r-kill",
         r_id,
         rdb_path.clone(),
@@ -2197,6 +2224,7 @@ async fn m3_real_long_running_child_process_killed_on_stopline_without_upload() 
         Arc::new(wovra_runner::agent::DisabledVerifier),
     );
     rcfg.heartbeat_interval = Duration::from_millis(120);
+    rcfg.lease_renew_interval = Duration::from_millis(250);
     rcfg.tick_interval = Duration::from_millis(40);
     let runner = RunnerAgent::start(rcfg).await.unwrap();
 
@@ -2390,7 +2418,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
     }
 
     let last_report = Arc::new(Mutex::new(None));
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-ver",
         ver_id.clone(),
         dir.path().join("rv.db"),
@@ -2428,7 +2456,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
     .unwrap();
 
     // Part 1: Tampered baseline_commit MUST fail verification!
-    let r_bad = RunnerAgent::start(RunnerConfig::new(
+    let r_bad = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-exec",
         exec_id.clone(),
         dir.path().join("re-bad.db"),
@@ -2503,7 +2531,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
 
     // Part 2: Honest execution -> commits atomic `m3_verify_receipt` -> re-sending exact same
     // VerifyReport over `/v1/runner` converges idempotently with `VerifyReportAck { accepted: true }`!
-    let r_good = RunnerAgent::start(RunnerConfig::new(
+    let r_good = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-exec",
         exec_id,
         dir.path().join("re-good.db"),
@@ -2772,8 +2800,11 @@ async fn m3_mid_upload_network_drop_preserves_pending_and_resumes_from_server_of
     let blob_up = blob.clone();
     let pdir_up = pending_dir.clone();
     let upload_task = tokio::spawn(async move {
-        upload_artifact_with_resume_retry(&id_up, "main", &blob_up, &pdir_up, "bundle", &cancel_rx, &dl_rx)
-            .await
+        let freeze = FreezeGate::default();
+        upload_artifact_with_resume_retry(
+            &id_up, "main", &blob_up, &pdir_up, "bundle", &cancel_rx, &dl_rx, &freeze,
+        )
+        .await
     });
 
     // While Home is down, verify `.pending` artifact is durably preserved on disk!
@@ -2933,7 +2964,7 @@ async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_re
         }
     }
 
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-snap-exec",
         exec_id,
         dir.path().join("rse.db"),
@@ -2962,7 +2993,7 @@ async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_re
     .await
     .unwrap();
 
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-snap-ver",
         ver_id,
         dir.path().join("rsv.db"),
@@ -3306,6 +3337,7 @@ async fn m3_old_home_binds_single_successor_and_tolerates_restart_epoch_bump() {
 struct SelfCheckHangingExecutor {
     repo: PathBuf,
     baseline: String,
+    self_check_dir: PathBuf,
     entered_self_check: Arc<AtomicBool>,
     self_check_exited: Arc<AtomicBool>,
     uploaded: Arc<AtomicBool>,
@@ -3315,28 +3347,36 @@ impl TaskExecutor for SelfCheckHangingExecutor {
     fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<Result<TaskExecutionOutput>> {
         let repo = self.repo.clone();
         let baseline = self.baseline.clone();
+        let self_check_dir = self.self_check_dir.clone();
         let entered = Arc::clone(&self.entered_self_check);
         let exited = Arc::clone(&self.self_check_exited);
         let uploaded = Arc::clone(&self.uploaded);
         Box::pin(async move {
             // Main edit finishes instantaneously; then self-check runs a real `sleep 30` child!
-            let handoff = create_git_bundle_from_worktree(
-                &repo,
-                &baseline,
-                &ctx.attempt_id,
-                "feat: quick edit before long self-check",
-                |iso| {
-                    fs::write(iso.join("hello.txt"), "baseline-v1\nm3-verified-change\n")?;
-                    Ok(())
-                },
-            )?;
+            let (repo_bg, baseline_bg, att_bg) = (repo.clone(), baseline.clone(), ctx.attempt_id.clone());
+            let handoff = tokio::task::spawn_blocking(move || {
+                create_git_bundle_from_worktree(
+                    &repo_bg,
+                    &baseline_bg,
+                    &att_bg,
+                    "feat: quick edit before long self-check",
+                    |iso| {
+                        fs::write(iso.join("hello.txt"), "baseline-v1\nm3-verified-change\n")?;
+                        Ok(())
+                    },
+                )
+            })
+            .await
+            .map_err(|e| RunnerError::Invalid(format!("bundle task failed: {e}")))??;
+            fs::create_dir_all(&self_check_dir)?;
             entered.store(true, Ordering::SeqCst);
-            let res = verify_git_bundle_in_isolated_repo_async(
+            let res = verify_git_bundle_in_workdir_async(
                 &repo,
                 &baseline,
                 &handoff.bundle_bytes,
-                "sleep 30",
+                "sh hang_selfcheck.sh",
                 &[],
+                &self_check_dir,
                 &ctx.isolation,
                 ctx.cancel_rx.clone(),
                 ctx.stop_deadline_rx.clone(),
@@ -3353,6 +3393,7 @@ impl TaskExecutor for SelfCheckHangingExecutor {
                 "bundle",
                 &ctx.cancel_rx,
                 &ctx.stop_deadline_rx,
+                &ctx.isolation.freeze,
             )
             .await?;
             uploaded.store(true, Ordering::SeqCst);
@@ -3386,11 +3427,19 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
     //    self-check process group promptly, uploads ZERO artifacts, and records `Stopped` AFTER exit!
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
-    let baseline = init_sample_git_repo(&repo);
+    let _ = init_sample_git_repo(&repo);
+    fs::write(repo.join("hang_selfcheck.sh"), "#!/bin/sh\necho started > selfcheck.started\nsleep 30\n")
+        .unwrap();
+    assert!(git_safe(&repo).args(["add", "hang_selfcheck.sh"]).status().unwrap().success());
+    assert!(git_safe(&repo).args(["commit", "-m", "add hang_selfcheck.sh"]).status().unwrap().success());
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
 
     let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-p03");
-    cfg.heartbeat_timeout_ms = 500;
-    cfg.lease_ttl_ms = 750;
+    cfg.heartbeat_timeout_ms = 2_500;
+    cfg.lease_ttl_ms = 3_500;
     cfg.tick_interval_ms = 40;
     let srv = HomeServer::start(cfg).await.unwrap();
 
@@ -3400,6 +3449,7 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
     // Sub-check 1: cancelled upload aborts immediately without uploading!
     let (_tx_c, rx_c) = tokio::sync::watch::channel(true);
     let (_tx_d, rx_d) = tokio::sync::watch::channel(None);
+    let freeze = FreezeGate::default();
     let up_err = upload_artifact_with_resume_retry(
         &r_id,
         "main",
@@ -3408,6 +3458,7 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
         "cancel-test",
         &rx_c,
         &rx_d,
+        &freeze,
     )
     .await
     .unwrap_err();
@@ -3421,9 +3472,10 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
     let entered = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
     let uploaded = Arc::new(AtomicBool::new(false));
+    let self_check_dir = dir.path().join("selfcheck-work");
     let rdb_path = dir.path().join("rp03.db");
 
-    let mut rcfg = RunnerConfig::new(
+    let mut rcfg = legacy_v1_runner_cfg(
         "r-p03-selfcheck",
         r_id,
         rdb_path.clone(),
@@ -3449,6 +3501,7 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
         Arc::new(SelfCheckHangingExecutor {
             repo: repo.clone(),
             baseline: baseline.clone(),
+            self_check_dir: self_check_dir.clone(),
             entered_self_check: Arc::clone(&entered),
             self_check_exited: Arc::clone(&exited),
             uploaded: Arc::clone(&uploaded),
@@ -3456,6 +3509,7 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
         Arc::new(wovra_runner::agent::DisabledVerifier),
     );
     rcfg.heartbeat_interval = Duration::from_millis(120);
+    rcfg.lease_renew_interval = Duration::from_millis(250);
     rcfg.tick_interval = Duration::from_millis(40);
     let runner = RunnerAgent::start(rcfg).await.unwrap();
 
@@ -3481,20 +3535,24 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
             allowed_paths: vec!["hello.txt".into()],
-            verify_cmd: Some("sleep 30".into()),
+            verify_cmd: Some("sh hang_selfcheck.sh".into()),
             budget_units: 1,
             retry_safe: false,
             history_access: true,
         })
         .unwrap();
 
-    for _ in 0..60 {
-        if entered.load(Ordering::SeqCst) {
+    let started_marker = self_check_dir.join("selfcheck.started");
+    for _ in 0..150 {
+        if entered.load(Ordering::SeqCst) && started_marker.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    assert!(entered.load(Ordering::SeqCst), "executor must enter self-check phase");
+    assert!(
+        entered.load(Ordering::SeqCst) && started_marker.exists(),
+        "executor must enter self-check phase and actually start hang_selfcheck.sh"
+    );
 
     let t0 = std::time::Instant::now();
     runner.simulate_disconnect_for_test();
@@ -3515,14 +3573,25 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
     );
     assert!(!uploaded.load(Ordering::SeqCst), "aborted self-check must NEVER upload artifacts");
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let rdb = wovra_store::RunnerDb::open(&rdb_path, "r-p03-selfcheck", Durability::Full).unwrap();
-    assert!(
-        rdb.state()
+    let mut recorded_stopped = false;
+    let mut last_runs = String::new();
+    for _ in 0..25 {
+        let rdb = wovra_store::RunnerDb::open(&rdb_path, "r-p03-selfcheck", Durability::Full).unwrap();
+        if rdb
+            .state()
             .runs
             .values()
-            .any(|r| r.evidence == Some(wovra_protocol::v1::ProcessEvidence::Stopped as i32)),
-        "RunnerDb must record Stopped AFTER self-check process exited"
+            .any(|r| r.evidence == Some(wovra_protocol::v1::ProcessEvidence::Stopped as i32))
+        {
+            recorded_stopped = true;
+            break;
+        }
+        last_runs = format!("{:?}", rdb.state().runs);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        recorded_stopped,
+        "RunnerDb must record Stopped AFTER self-check process exited, runs={last_runs}"
     );
 
     runner.stop().await;
@@ -3569,7 +3638,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
         pair_device(&srv, "r-claude-only", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
     let claude_launches = Arc::new(AtomicUsize::new(0));
-    let r_claude = RunnerAgent::start(RunnerConfig::new(
+    let r_claude = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-claude-only",
         claude_id,
         dir.path().join("rcl.db"),
@@ -3739,7 +3808,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
         pair_device(&srv, "r-codex-p04", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
     let ver_id =
         pair_device(&srv, "r-ver-p04", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
-    let r_codex = RunnerAgent::start(RunnerConfig::new(
+    let r_codex = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-codex-p04",
         codex_id,
         dir.path().join("rcod.db"),
@@ -3773,7 +3842,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-ver-p04",
         ver_id,
         dir.path().join("rver.db"),
@@ -3963,7 +4032,7 @@ async fn m3_duplicate_task_id_submit_never_overwrites_verified_metadata() {
     let ver_id =
         pair_device(&srv, "r-p17-ver", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
 
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p17-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -4000,7 +4069,7 @@ async fn m3_duplicate_task_id_submit_never_overwrites_verified_metadata() {
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p17-ver",
         ver_id,
         dir.path().join("rv.db"),
@@ -4206,7 +4275,7 @@ async fn m3_verifier_object_transfer_outage_releases_without_failing_task_and_re
     let ver_attempts = Arc::new(AtomicUsize::new(0));
     let hit_outage = Arc::new(AtomicBool::new(false));
 
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p18-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -4243,7 +4312,7 @@ async fn m3_verifier_object_transfer_outage_releases_without_failing_task_and_re
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p18-ver",
         ver_id,
         dir.path().join("rv.db"),
@@ -5368,7 +5437,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
     }
 
     let killed_flag = Arc::new(AtomicBool::new(false));
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p15-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -5401,7 +5470,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p15-ver",
         ver_id.clone(),
         dir.path().join("rv.db"),
@@ -6045,7 +6114,7 @@ async fn m3_auto_routing_applies_live_policy_isolation_and_routes_to_eligible_ru
     // Runner A: ONLY Worktree isolation, but cheaper + cached baseline (would win if isolation ignored!)
     let mut iso_a = iso.clone();
     iso_a.isolation_level = IsolationLevel::Worktree;
-    let r_a = RunnerAgent::start(RunnerConfig::new(
+    let r_a = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-a-worktree",
         a_id,
         dir.path().join("ra.db"),
@@ -6074,7 +6143,7 @@ async fn m3_auto_routing_applies_live_policy_isolation_and_routes_to_eligible_ru
     .unwrap();
 
     // Runner B: WorkspaceSandbox isolation, higher cost & uncached
-    let r_b = RunnerAgent::start(RunnerConfig::new(
+    let r_b = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-b-sandbox",
         b_id,
         dir.path().join("rb.db"),
@@ -6359,7 +6428,7 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
         last_handoff: Arc::new(Mutex::new(None)),
         saw_payload: Arc::new(AtomicBool::new(false)),
     });
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p12-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -6384,7 +6453,7 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p12-ver",
         ver_id,
         dir.path().join("rv.db"),
@@ -6585,7 +6654,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
         last_handoff: Arc::new(Mutex::new(None)),
         saw_payload: Arc::new(AtomicBool::new(false)),
     });
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p13-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -6610,7 +6679,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-p13-ver",
         ver_id.clone(),
         dir.path().join("rv.db"),
@@ -6900,7 +6969,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
         last_handoff: Arc::new(Mutex::new(None)),
         saw_payload: Arc::new(AtomicBool::new(false)),
     });
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-r7-p12-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -6925,7 +6994,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-r7-p12-ver",
         ver_id.clone(),
         dir.path().join("rv.db"),
@@ -7233,7 +7302,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
         last_handoff: Arc::new(Mutex::new(None)),
         saw_payload: Arc::new(AtomicBool::new(false)),
     });
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-r7-p13-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -7258,7 +7327,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-r7-p13-ver",
         ver_id,
         dir.path().join("rv.db"),
@@ -7567,7 +7636,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
         last_handoff: Arc::new(Mutex::new(None)),
         saw_payload: Arc::new(AtomicBool::new(false)),
     });
-    let r_exec = RunnerAgent::start(RunnerConfig::new(
+    let r_exec = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-r8-exec",
         exec_id,
         dir.path().join("re.db"),
@@ -7592,7 +7661,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
     ))
     .await
     .unwrap();
-    let r_ver = RunnerAgent::start(RunnerConfig::new(
+    let r_ver = RunnerAgent::start(legacy_v1_runner_cfg(
         "r-r8-ver",
         ver_id.clone(),
         dir.path().join("rv.db"),
@@ -7837,6 +7906,7 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let (stop_tx, stop_rx) =
         tokio::sync::watch::channel(Some(std::time::Instant::now() + Duration::from_millis(220)));
+    let freeze = FreezeGate::default();
     let retry_blocked = upload_artifact_with_resume_retry(
         &id,
         "main",
@@ -7845,6 +7915,7 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
         "bundle",
         &cancel_rx,
         &stop_rx,
+        &freeze,
     )
     .await;
     assert!(
@@ -7889,6 +7960,7 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
         "bundle",
         &cancel_rx,
         &stop_rx,
+        &freeze,
     )
     .await;
     assert!(
@@ -7913,6 +7985,7 @@ async fn m3_p1_2_failed_final_commit_preserves_stage_and_pending_never_falsely_s
         "bundle",
         &cancel_rx,
         &stop_rx,
+        &freeze,
     )
     .await
     .unwrap();

@@ -6,10 +6,18 @@
 //! - macOS `sandbox-exec`: default-deny `network*`, `file-write*`, and `file-read-data`, allowing
 //!   reads ONLY for necessary system runtime directories plus this attempt's workdir/tmp/home
 //!   (blocking sibling task directories and the user's real `$HOME`!).
-//! - Linux `bwrap`: `--unshare-net`, read-only minimal system dirs (`/usr`, `/bin`, `/lib`, `/lib64`),
+//!   Xcode and the Command Line Tools are readable; `/usr/bin/git` is only a stub that loads them.
+//! - [`SandboxMode::ReadOnlySnapshot`] also denies writing the work directory.
+//! - Linux `bwrap`: `--unshare-net --unshare-pid --die-with-parent`, read-only minimal system dirs (`/usr`, `/bin`, `/lib`, `/lib64`),
 //!   `--tmpfs /tmp` mounted BEFORE `--bind <attempt_workdir>` so `/tmp`-hosted workdirs are never shadowed.
 //! - Async process-group supervision (`run_sandboxed_command_async`) terminates the entire child
 //!   process group on `cancel_rx` or `stop_deadline` and awaits OS reaping before returning.
+
+mod clock;
+mod wsl2;
+
+pub use clock::{ClockAnomaly, ClockJumpMonitor, ClockSample, FreezeGate};
+pub use wsl2::{Wsl2HostFacts, Wsl2QualificationConfig, qualify_wsl2};
 
 use crate::{Result, RunnerError};
 use serde::{Deserialize, Serialize};
@@ -34,6 +42,18 @@ pub struct PlatformIsolation {
     pub verified_platform: bool,
     pub arbitrary_cli_allowed: bool,
     pub probe_notes: Vec<String>,
+    /// Closed after sleep or a clock anomaly. Commands started with this value do not start
+    /// while it is closed, and those that run are stopped until it opens again.
+    #[serde(skip)]
+    pub freeze: FreezeGate,
+}
+
+/// What a sandboxed command may write besides its private scratch directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    WorkspaceWrite,
+    /// Nothing. `HOME` is then inside the scratch `TMPDIR`, the only place left to write.
+    ReadOnlySnapshot,
 }
 
 impl PlatformIsolation {
@@ -74,10 +94,13 @@ struct SandboxScratch {
 }
 
 impl SandboxScratch {
-    fn create() -> Result<Self> {
+    fn create(mode: SandboxMode) -> Result<Self> {
         let root = tempfile::tempdir()?;
-        let home_dir = root.path().join("home");
         let tmp_dir = root.path().join("tmp");
+        let home_dir = match mode {
+            SandboxMode::WorkspaceWrite => root.path().join("home"),
+            SandboxMode::ReadOnlySnapshot => tmp_dir.join("home"),
+        };
         fs::create_dir_all(&home_dir)?;
         fs::create_dir_all(&tmp_dir)?;
         let home_dir = fs::canonicalize(&home_dir)?;
@@ -97,6 +120,7 @@ fn build_macos_seatbelt_profile(
     canon_home: &Path,
     canon_tmp: &Path,
     extra_exec_literal: Option<&Path>,
+    mode: SandboxMode,
 ) -> String {
     let work_s = escape_sbpl(canon_work);
     let home_s = escape_sbpl(canon_home);
@@ -104,6 +128,15 @@ fn build_macos_seatbelt_profile(
     let extra_rule = extra_exec_literal
         .map(|p| format!("(allow file-read-data (literal \"{}\"))\n", escape_sbpl(p)))
         .unwrap_or_default();
+    let xcode_rules: String = xcode_read_roots()
+        .iter()
+        .map(|p| format!("(allow file-read-data (subpath \"{}\"))\n", escape_sbpl(p)))
+        .collect();
+    // The last matching rule wins, so the workspace stays read-only wherever it is.
+    let work_write = match mode {
+        SandboxMode::WorkspaceWrite => format!("(allow file-write* (subpath \"{work_s}\"))\n"),
+        SandboxMode::ReadOnlySnapshot => format!("(deny file-write* (subpath \"{work_s}\"))\n"),
+    };
     format!(
         "(version 1)\n\
          (allow default)\n\
@@ -126,12 +159,31 @@ fn build_macos_seatbelt_profile(
            (subpath \"{tmp_s}\")\n\
            (subpath \"{home_s}\"))\n\
          {extra_rule}\
+         {xcode_rules}\
          (allow file-write*\n\
-           (subpath \"{work_s}\")\n\
            (subpath \"{tmp_s}\")\n\
            (subpath \"{home_s}\")\n\
-           (literal \"/dev/null\"))\n"
+           (literal \"/dev/null\"))\n\
+         {work_write}"
     )
+}
+
+/// Developer tools behind the stubs in `/usr/bin`: the standard places and, if another Xcode in
+/// `/Applications` was selected, that one. The selection is a link only root can change.
+#[cfg(target_os = "macos")]
+fn xcode_read_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> =
+        ["/Applications/Xcode.app", "/Library/Developer/CommandLineTools"].map(PathBuf::from).into();
+    let selected = fs::canonicalize("/var/db/xcode_select_link").ok();
+    let app =
+        selected.as_deref().and_then(|p| p.ancestors().find(|a| a.extension().is_some_and(|e| e == "app")));
+    if let Some(app) = app
+        && app.parent() == Some(Path::new("/Applications"))
+        && !roots.iter().any(|r| r == app)
+    {
+        roots.push(app.to_owned());
+    }
+    roots
 }
 
 #[cfg(target_os = "macos")]
@@ -149,12 +201,44 @@ fn resolve_extra_exec_literal(program: &str) -> Option<PathBuf> {
     Some(canon)
 }
 
+/// P0-3: Minimal read-only system runtime dirs ONLY (never `--ro-bind / /`), and `--tmpfs /tmp`
+/// mounted BEFORE the attempt's directories so `/tmp`-hosted ones are never shadowed.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn bwrap_args(work: &Path, home: &Path, tmp: &Path, mode: SandboxMode) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![];
+    let mut add = |list: &[&std::ffi::OsStr]| args.extend(list.iter().map(|a| (*a).to_owned()));
+    // With its own PID namespace, everything inside ends together with its first process,
+    // including what has left the process group.
+    for flag in ["--unshare-net", "--unshare-pid", "--die-with-parent"] {
+        add(&[flag.as_ref()]);
+    }
+    for dir in ["/usr", "/bin", "/lib", "/lib64", "/etc/alternatives"] {
+        if matches!(dir, "/usr" | "/bin" | "/lib") || Path::new(dir).exists() {
+            add(&["--ro-bind".as_ref(), dir.as_ref(), dir.as_ref()]);
+        }
+    }
+    for arg in ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"] {
+        add(&[arg.as_ref()]);
+    }
+    let work_bind = match mode {
+        SandboxMode::WorkspaceWrite => "--bind",
+        SandboxMode::ReadOnlySnapshot => "--ro-bind",
+    };
+    // `tmp` first: in read-only mode `home` is inside it.
+    for (bind, dir) in [(work_bind, work), ("--bind", tmp), ("--bind", home)] {
+        add(&[bind.as_ref(), dir.as_os_str(), dir.as_os_str()]);
+    }
+    add(&["--chdir".as_ref(), work.as_os_str()]);
+    args
+}
+
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_variables))]
 fn build_sandbox_std_command(
     canon_work: &Path,
     scratch: &SandboxScratch,
     program: &str,
     args: &[&str],
+    mode: SandboxMode,
 ) -> Result<Command> {
     #[cfg(target_os = "macos")]
     {
@@ -165,6 +249,7 @@ fn build_sandbox_std_command(
                 &scratch.home_dir,
                 &scratch.tmp_dir,
                 extra_exec.as_deref(),
+                mode,
             );
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p")
@@ -186,41 +271,12 @@ fn build_sandbox_std_command(
 
     #[cfg(target_os = "linux")]
     {
+        let host = Wsl2HostFacts::read();
+        if host.is_wsl() {
+            host.check_work_dir(canon_work).map_err(RunnerError::UnverifiedPlatform)?;
+        }
         let mut cmd = Command::new("bwrap");
-        // P0-3: Minimal read-only system runtime dirs ONLY (never `--ro-bind / /`),
-        // and mount `--tmpfs /tmp` BEFORE `--bind <attempt_workdir>` so `/tmp`-hosted
-        // work directories are never shadowed!
-        cmd.args([
-            "--unshare-net",
-            "--die-with-parent",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-        ]);
-        if Path::new("/lib64").exists() {
-            cmd.args(["--ro-bind", "/lib64", "/lib64"]);
-        }
-        if Path::new("/etc/alternatives").exists() {
-            cmd.args(["--ro-bind", "/etc/alternatives", "/etc/alternatives"]);
-        }
-        cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
-            .arg("--bind")
-            .arg(canon_work)
-            .arg(canon_work)
-            .arg("--bind")
-            .arg(&scratch.home_dir)
-            .arg(&scratch.home_dir)
-            .arg("--bind")
-            .arg(&scratch.tmp_dir)
-            .arg(&scratch.tmp_dir)
-            .arg("--chdir")
-            .arg(canon_work)
+        cmd.args(bwrap_args(canon_work, &scratch.home_dir, &scratch.tmp_dir, mode))
             .arg("--")
             .arg(program)
             .args(args)
@@ -246,20 +302,19 @@ fn build_sandbox_std_command(
 /// Runs a real self-test using the exact production sandbox builder to prove the sandbox
 /// runtime actually works on this host (P0-3).
 fn self_test_production_sandbox() -> bool {
-    let Ok(work_tmp) = tempfile::tempdir() else {
-        return false;
+    tempfile::tempdir().is_ok_and(|work| self_test_production_sandbox_in(work.path()))
+}
+
+fn self_test_production_sandbox_in(work: &Path) -> bool {
+    let run = || -> Result<Output> {
+        let mode = SandboxMode::WorkspaceWrite;
+        let scratch = SandboxScratch::create(mode)?;
+        let work = fs::canonicalize(work)?;
+        let mut cmd =
+            build_sandbox_std_command(&work, &scratch, "/bin/echo", &["wovra-sandbox-probe"], mode)?;
+        Ok(cmd.stdin(Stdio::null()).output()?)
     };
-    let Ok(canon_work) = fs::canonicalize(work_tmp.path()) else {
-        return false;
-    };
-    let Ok(scratch) = SandboxScratch::create() else {
-        return false;
-    };
-    let Ok(mut cmd) = build_sandbox_std_command(&canon_work, &scratch, "/bin/echo", &["wovra-sandbox-probe"])
-    else {
-        return false;
-    };
-    cmd.stdin(Stdio::null()).output().is_ok_and(|o| {
+    run().is_ok_and(|o| {
         o.status.success() && String::from_utf8_lossy(&o.stdout).contains("wovra-sandbox-probe")
     })
 }
@@ -269,9 +324,24 @@ fn self_test_production_sandbox() -> bool {
 /// - Never reports a higher `isolation_level` than what the host actually probed and verified!
 /// - On Linux: ONLY `bwrap` self-test passing qualifies for `WorkspaceSandbox` (never `unshare` alone!).
 /// - `verified_override_for_test == Some(false)` simulates an unverified platform.
+/// - Inside WSL2 this reports nothing usable; see [`probe_platform_isolation_with_wsl2`].
 pub fn probe_platform_isolation(
     requested_level: IsolationLevel,
     verified_override_for_test: Option<bool>,
+) -> PlatformIsolation {
+    probe_platform_isolation_with_wsl2(
+        requested_level,
+        verified_override_for_test,
+        &Wsl2QualificationConfig::default(),
+    )
+}
+
+/// [`probe_platform_isolation`] for a Runner that may be inside WSL2. There, `WorkspaceSandbox`
+/// needs everything [`qualify_wsl2`] asks for. Elsewhere `wsl2` is without effect.
+pub fn probe_platform_isolation_with_wsl2(
+    requested_level: IsolationLevel,
+    verified_override_for_test: Option<bool>,
+    wsl2: &Wsl2QualificationConfig,
 ) -> PlatformIsolation {
     let os = std::env::consts::OS.to_owned();
     let arch = std::env::consts::ARCH.to_owned();
@@ -288,8 +358,16 @@ pub fn probe_platform_isolation(
         }
         "linux" => {
             // P0-3: Only real `bwrap` self-test qualifies for WorkspaceSandbox (NEVER `unshare` alone!).
-            let bwrap_ok = Command::new("bwrap").arg("--version").output().is_ok_and(|o| o.status.success())
-                && self_test_production_sandbox();
+            let host = Wsl2HostFacts::read();
+            let bwrap_ok = if host.is_wsl() {
+                let qualified = qualify_wsl2(wsl2, &host, self_test_production_sandbox_in);
+                if let Err(why) = &qualified {
+                    notes.push(format!("wsl2_refused={why}"));
+                }
+                qualified.is_ok()
+            } else {
+                self_test_production_sandbox()
+            };
             notes.push(format!("linux_bwrap_selftest={bwrap_ok}"));
             if git_ok && bwrap_ok { IsolationLevel::WorkspaceSandbox } else { IsolationLevel::None }
         }
@@ -342,6 +420,7 @@ pub fn probe_platform_isolation(
         verified_platform,
         arbitrary_cli_allowed,
         probe_notes: notes,
+        freeze: FreezeGate::default(),
     }
 }
 
@@ -353,44 +432,265 @@ pub fn run_sandboxed_command(
     args: &[&str],
     isolation: &PlatformIsolation,
 ) -> Result<Output> {
+    run_sandboxed_command_in_mode(work_dir, program, args, isolation, SandboxMode::WorkspaceWrite)
+}
+
+/// [`run_sandboxed_command`] with a choice of what may be written.
+pub fn run_sandboxed_command_in_mode(
+    work_dir: &Path,
+    program: &str,
+    args: &[&str],
+    isolation: &PlatformIsolation,
+    mode: SandboxMode,
+) -> Result<Output> {
     isolation.ensure_arbitrary_cli_allowed()?;
+    if isolation.freeze.is_frozen() {
+        return Err(RunnerError::Cancelled("frozen after a clock anomaly; nothing is started".into()));
+    }
     let canon_work = fs::canonicalize(work_dir)?;
-    let scratch = SandboxScratch::create()?;
-    let mut cmd = build_sandbox_std_command(&canon_work, &scratch, program, args)?;
+    let scratch = SandboxScratch::create(mode)?;
+    let mut cmd = build_sandbox_std_command(&canon_work, &scratch, program, args, mode)?;
     cmd.stdin(Stdio::null());
     Ok(cmd.output()?)
 }
 
 #[cfg(unix)]
-fn kill_process_group_hard(pgid: u32) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SignalOutcome {
+    Delivered,
+    NoSuchProcess,
+    Failed(String),
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> SignalOutcome {
     let target = format!("-{pgid}");
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &target])
+    match Command::new("/bin/kill")
+        .args([signal, "--", &target])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => SignalOutcome::Delivered,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if stderr.to_ascii_lowercase().contains("no such process") {
+                SignalOutcome::NoSuchProcess
+            } else {
+                SignalOutcome::Failed(format!(
+                    "kill {signal} -{pgid} failed ({:?}): {stderr}",
+                    out.status.code()
+                ))
+            }
+        }
+        Err(e) => SignalOutcome::Failed(format!("failed to invoke /bin/kill {signal} -{pgid}: {e}")),
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group_hard(pgid: u32) -> std::result::Result<(), String> {
+    match signal_process_group(pgid, "-KILL") {
+        SignalOutcome::Delivered | SignalOutcome::NoSuchProcess => Ok(()),
+        SignalOutcome::Failed(why) => Err(why),
+    }
+}
+
+/// Headroom reserved INSIDE the single original `stop_deadline` so kill + reap + pgid check +
+/// stream cutoff + scratch cleanup all complete strictly before `stop_deadline` (ZERO extra
+/// post-deadline grace!).
+const KILL_HEADROOM: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn kill_trigger_for(stop_deadline: Instant) -> Instant {
+    let now = Instant::now();
+    let rem = stop_deadline.saturating_duration_since(now);
+    if rem > std::time::Duration::from_millis(400) {
+        stop_deadline.checked_sub(KILL_HEADROOM).unwrap_or(now)
+    } else if !rem.is_zero() {
+        now + rem / 2
+    } else {
+        stop_deadline
+    }
+}
+
+/// Actively verifies that every process in `pgid` has exited (`kill -0 -- -pgid` reports ESRCH)
+/// strictly before `deadline` (rechecking `Instant::now() >= deadline` even when ESRCH is observed!).
+#[cfg(unix)]
+async fn verify_process_group_empty(pgid: u32, deadline: Instant) -> std::result::Result<(), String> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("process group {pgid} exit not proven before cutoff deadline"));
+        }
+        match signal_process_group(pgid, "-0") {
+            SignalOutcome::NoSuchProcess => {
+                if Instant::now() >= deadline {
+                    return Err(format!("process group {pgid} emptied only at or after cutoff deadline"));
+                }
+                return Ok(());
+            }
+            SignalOutcome::Failed(why) => return Err(why),
+            SignalOutcome::Delivered => {
+                if Instant::now() >= deadline {
+                    return Err(format!("process group {pgid} still has live members at cutoff deadline"));
+                }
+                let _ = kill_process_group_hard(pgid);
+                let step = std::time::Duration::from_millis(15)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                if step.is_zero() {
+                    return Err(format!("process group {pgid} still has live members at cutoff deadline"));
+                }
+                tokio::time::sleep(step).await;
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
-fn kill_process_group_hard(pid: u32) {
-    let _ = Command::new("taskkill")
+fn kill_process_group_hard(pid: u32) -> std::result::Result<(), String> {
+    match Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() || out.status.code() == Some(128) => Ok(()),
+        Ok(out) => Err(format!(
+            "taskkill /F /T /PID {pid} failed ({:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Err(format!("failed to invoke taskkill /F /T /PID {pid}: {e}")),
+    }
 }
 
-async fn terminate_and_reap(child: &mut tokio::process::Child, pid: Option<u32>) {
+/// On Windows without a verified Job Object enclosing all descendants, full process-tree exit
+/// proof cannot be guaranteed — fail closed as `Indeterminate` rather than falsely returning `Ok`!
+#[cfg(windows)]
+async fn verify_process_group_empty(_pid: u32, _deadline: Instant) -> std::result::Result<(), String> {
+    Err("Windows lacks full-descendant Job Object exit proof".into())
+}
+
+/// Retains any unfinished child reap / process-group kill / pipe cleanup in a detached background
+/// reaper so the caller can return `Err(RunnerError::Indeterminate)` immediately at `stop_deadline`
+/// without leaking zombies or running unbounded `child.kill().await` inline (Round-3 P0).
+fn spawn_background_reaper(
+    mut child: Option<tokio::process::Child>,
+    pid: Option<u32>,
+    stdout_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+) {
+    tokio::spawn(async move {
+        #[cfg(any(unix, windows))]
+        if let Some(pgid) = pid {
+            let _ = kill_process_group_hard(pgid);
+        }
+        if let Some(ref mut ch) = child {
+            let _ = ch.start_kill();
+            let _ = ch.wait().await;
+        }
+        #[cfg(any(unix, windows))]
+        if let Some(pgid) = pid {
+            let _ = kill_process_group_hard(pgid);
+        }
+        for handle in [stdout_task, stderr_task].into_iter().flatten() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    });
+}
+
+/// Kills the child process group non-blockingly (`killpg` + `start_kill`, NEVER unbounded
+/// `ch.kill().await`), bounds OS reaping and pipe EOF verification strictly to ONE single
+/// original `stop_deadline`, retains any unfinished cleanup in [`spawn_background_reaper`], and
+/// rechecks `Instant::now() >= deadline` before returning `Ok(())` (ADR-002 §2.4, Round-3 P0).
+///
+/// Returns `Ok(())` ONLY when full process-group termination AND output stream cutoff are
+/// proven strictly BEFORE `stop_deadline`; otherwise returns `Err(reason)` so the caller
+/// MUST propagate `Indeterminate` rather than falsely reporting `Stopped` or `passed`.
+async fn terminate_and_verify_cutoff(
+    mut child: Option<tokio::process::Child>,
+    pid: Option<u32>,
+    stdout_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stderr_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stop_deadline: Option<Instant>,
+) -> std::result::Result<(), String> {
+    let cutoff_deadline =
+        stop_deadline.unwrap_or_else(|| Instant::now() + std::time::Duration::from_millis(400));
+    let mut unproven: Vec<String> = Vec::new();
     #[cfg(any(unix, windows))]
-    if let Some(pgid) = pid {
-        kill_process_group_hard(pgid);
+    if let Some(pgid) = pid
+        && let Err(why) = kill_process_group_hard(pgid)
+    {
+        unproven.push(why);
     }
-    let _ = child.kill().await;
-    // Strictly await OS process exit & reaping BEFORE returning!
-    let _ = child.wait().await;
+    if let Some(ref mut ch) = child {
+        // Issue non-blocking kill signal ONLY — never `ch.kill().await`, which awaits reap unboundedly!
+        let _ = ch.start_kill();
+    }
+
+    if Instant::now() >= cutoff_deadline {
+        spawn_background_reaper(child.take(), pid, stdout_task.take(), stderr_task.take());
+        unproven.push("cutoff deadline already reached before reap and stream cutoff".into());
+        return Err(unproven.join("; "));
+    }
+
+    if let Some(mut ch) = child.take() {
+        let rem = cutoff_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            spawn_background_reaper(Some(ch), pid, stdout_task.take(), stderr_task.take());
+            unproven.push("child process failed to reap before stop_deadline".into());
+            return Err(unproven.join("; "));
+        }
+        match tokio::time::timeout(rem, ch.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => unproven.push(format!("child reap failed: {e}")),
+            Err(_) => {
+                spawn_background_reaper(Some(ch), pid, stdout_task.take(), stderr_task.take());
+                unproven.push("child process failed to reap before stop_deadline".into());
+                return Err(unproven.join("; "));
+            }
+        }
+    }
+    #[cfg(any(unix, windows))]
+    if let Some(pgid) = pid
+        && let Err(why) = verify_process_group_empty(pgid, cutoff_deadline).await
+    {
+        unproven.push(why);
+    }
+
+    // Verify both stdout and stderr pipes reach EOF cleanly strictly before `cutoff_deadline`
+    // (an escaped descendant outside the process group holding a pipe open fails this check!).
+    for (name, task) in [("stdout", stdout_task), ("stderr", stderr_task)] {
+        if let Some(mut handle) = task.take() {
+            let rem = cutoff_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                spawn_background_reaper(None, pid, Some(handle), None);
+                unproven.push(format!(
+                    "{name} stream remained open past cutoff deadline (possible escaped descendant)"
+                ));
+                continue;
+            }
+            match tokio::time::timeout(rem, &mut handle).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => unproven.push(format!("{name} pipe task failed: {e}")),
+                Err(_) => {
+                    spawn_background_reaper(None, pid, Some(handle), None);
+                    unproven.push(format!(
+                        "{name} stream remained open past cutoff deadline (possible escaped descendant)"
+                    ));
+                }
+            }
+        }
+    }
+
+    if Instant::now() >= cutoff_deadline {
+        spawn_background_reaper(None, pid, None, None);
+        unproven.push("termination and stream cutoff reached or overran original stop_deadline".into());
+    }
+
+    if unproven.is_empty() { Ok(()) } else { Err(unproven.join("; ")) }
 }
 
 /// Runs a controlled command asynchronously inside its own Unix process group under the verified
@@ -398,15 +698,43 @@ async fn terminate_and_reap(child: &mut tokio::process::Child, pid: Option<u32>)
 /// `stop_deadline_rx` (conservative lease stop-line) in real time (P0-3, P0-4):
 /// - Immediately kills the ENTIRE child process group (`SIGKILL`) on cancellation or stop-line expiry.
 /// - Strictly awaits OS reaping (`child.wait().await`) BEFORE returning `Err(RunnerError::Cancelled)`.
+/// - Stops the process group (`SIGSTOP`) while `isolation.freeze` is closed, and lets it go on
+///   afterwards. Cancellation and stop-line still end it meanwhile. Windows cannot stop a
+///   process tree, so there it is ended.
 pub async fn run_sandboxed_command_async(
+    work_dir: &Path,
+    program: &str,
+    args: &[&str],
+    isolation: &PlatformIsolation,
+    cancel_rx: watch::Receiver<bool>,
+    stop_deadline_rx: watch::Receiver<Option<Instant>>,
+) -> Result<Output> {
+    let mode = SandboxMode::WorkspaceWrite;
+    run_sandboxed_command_async_in_mode(work_dir, program, args, isolation, cancel_rx, stop_deadline_rx, mode)
+        .await
+}
+
+/// [`run_sandboxed_command_async`] with a choice of what may be written.
+pub async fn run_sandboxed_command_async_in_mode(
     work_dir: &Path,
     program: &str,
     args: &[&str],
     isolation: &PlatformIsolation,
     mut cancel_rx: watch::Receiver<bool>,
     mut stop_deadline_rx: watch::Receiver<Option<Instant>>,
+    mode: SandboxMode,
 ) -> Result<Output> {
     isolation.ensure_arbitrary_cli_allowed()?;
+    let mut freeze_rx = isolation.freeze.subscribe();
+    if *freeze_rx.borrow() {
+        crate::handoff::wait_or_cancel(
+            isolation.freeze.wait_released(),
+            &cancel_rx,
+            &stop_deadline_rx,
+            "cancelled while frozen, before launch",
+        )
+        .await?;
+    }
     if *cancel_rx.borrow() {
         return Err(RunnerError::Cancelled("cancelled before launch".into()));
     }
@@ -417,8 +745,8 @@ pub async fn run_sandboxed_command_async(
     }
 
     let canon_work = fs::canonicalize(work_dir)?;
-    let scratch = SandboxScratch::create()?;
-    let std_cmd = build_sandbox_std_command(&canon_work, &scratch, program, args)?;
+    let scratch = SandboxScratch::create(mode)?;
+    let std_cmd = build_sandbox_std_command(&canon_work, &scratch, program, args, mode)?;
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
@@ -454,53 +782,322 @@ pub async fn run_sandboxed_command_async(
         buf
     }));
 
-    async fn cleanup_remaining_pgid_and_pipes(
-        pid: Option<u32>,
-        stdout_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
-        stderr_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
-    ) {
-        #[cfg(any(unix, windows))]
-        if let Some(pgid) = pid {
-            kill_process_group_hard(pgid);
-        }
-        if let Some(h) = stdout_task.take() {
-            h.abort();
-            let _ = h.await;
-        }
-        if let Some(h) = stderr_task.take() {
-            h.abort();
-            let _ = h.await;
-        }
-    }
-
+    #[cfg(unix)]
+    let mut stopped = false;
+    let mut deadline_watch_open = true;
     loop {
+        let frozen = *freeze_rx.borrow_and_update();
+        #[cfg(unix)]
+        if frozen != stopped
+            && let Some(pgid) = child_pid
+        {
+            let sig = if frozen { "-STOP" } else { "-CONT" };
+            match signal_process_group(pgid, sig) {
+                SignalOutcome::Delivered => {
+                    stopped = frozen;
+                }
+                SignalOutcome::NoSuchProcess => {
+                    stopped = frozen;
+                }
+                SignalOutcome::Failed(why) => {
+                    let orig_dl = *stop_deadline_rx.borrow();
+                    let cutoff = terminate_and_verify_cutoff(
+                        Some(child),
+                        child_pid,
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        orig_dl,
+                    )
+                    .await;
+                    return match cutoff {
+                        Ok(()) => Err(RunnerError::Cancelled(format!(
+                            "killed process group after freeze signal {sig} failed: {why}"
+                        ))),
+                        Err(e) => Err(RunnerError::Indeterminate(format!(
+                            "freeze signal {sig} failed ({why}) and termination cutoff unproven: {e}"
+                        ))),
+                    };
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        if frozen {
+            let orig_dl = *stop_deadline_rx.borrow();
+            return match terminate_and_verify_cutoff(
+                Some(child),
+                child_pid,
+                &mut stdout_task,
+                &mut stderr_task,
+                orig_dl,
+            )
+            .await
+            {
+                Ok(()) => Err(RunnerError::Cancelled("killed process tree after a clock anomaly".into())),
+                Err(why) => {
+                    Err(RunnerError::Indeterminate(format!("clock-anomaly kill cutoff unproven: {why}")))
+                }
+            };
+        }
         let maybe_deadline = *stop_deadline_rx.borrow();
+        // Round-3 P0: Check cancel & absolute deadline BEFORE polling `child.wait()` so a delayed
+        // poll can NEVER prefer a late `Ok(exit_code == 0)` over an already-expired stop-line!
+        if *cancel_rx.borrow() {
+            return match terminate_and_verify_cutoff(
+                Some(child),
+                child_pid,
+                &mut stdout_task,
+                &mut stderr_task,
+                maybe_deadline,
+            )
+            .await
+            {
+                Ok(()) => Err(RunnerError::Cancelled("killed process group on StopOrder/cancel".into())),
+                Err(why) => Err(RunnerError::Indeterminate(format!(
+                    "StopOrder/cancel termination or stream cutoff unproven: {why}"
+                ))),
+            };
+        }
+        if let Some(dl) = maybe_deadline
+            && Instant::now() >= dl
+        {
+            return match terminate_and_verify_cutoff(
+                Some(child),
+                child_pid,
+                &mut stdout_task,
+                &mut stderr_task,
+                Some(dl),
+            )
+            .await
+            {
+                Ok(()) => Err(RunnerError::Indeterminate(
+                    "stop-line expired before child exit could be accepted".into(),
+                )),
+                Err(why) => Err(RunnerError::Indeterminate(format!(
+                    "stop-line expiry termination or stream cutoff unproven: {why}"
+                ))),
+            };
+        }
         let sleep_deadline = async move {
             match maybe_deadline {
-                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                Some(dl) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(kill_trigger_for(dl))).await
+                }
                 None => std::future::pending::<()>().await,
             }
         };
 
+        // Round-3 P0: `biased;` checks deadline & cancel arms FIRST before `child.wait()`!
         tokio::select! {
             biased;
+            _ = sleep_deadline => {
+                let orig_dl = *stop_deadline_rx.borrow();
+                return match terminate_and_verify_cutoff(
+                    Some(child),
+                    child_pid,
+                    &mut stdout_task,
+                    &mut stderr_task,
+                    orig_dl,
+                )
+                .await
+                {
+                    Ok(()) => Err(RunnerError::Cancelled(
+                        "killed process group on conservative stop-line expiry".into(),
+                    )),
+                    Err(why) => Err(RunnerError::Indeterminate(format!(
+                        "stop-line expiry termination or stream cutoff unproven: {why}"
+                    ))),
+                };
+            }
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    let orig_dl = *stop_deadline_rx.borrow();
+                    return match terminate_and_verify_cutoff(
+                        Some(child),
+                        child_pid,
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        orig_dl,
+                    )
+                    .await
+                    {
+                        Ok(()) => Err(RunnerError::Cancelled(
+                            "killed process group on StopOrder/cancel".into(),
+                        )),
+                        Err(why) => Err(RunnerError::Indeterminate(format!(
+                            "StopOrder/cancel termination or stream cutoff unproven: {why}"
+                        ))),
+                    };
+                }
+            }
+            _ = freeze_rx.changed() => {}
+            dl_changed = stop_deadline_rx.changed(), if deadline_watch_open => {
+                if dl_changed.is_err() {
+                    // Sender dropped; disable only this arm so the last known `stop_deadline`,
+                    // `cancel_rx`, and `child.wait()` continue operating without hanging!
+                    deadline_watch_open = false;
+                }
+                // Re-arm sleep_until with the renewed stop-line on the next loop iteration!
+            }
             status_res = child.wait() => {
                 let status = status_res?;
+                let orig_dl_on_exit = *stop_deadline_rx.borrow();
+                if *cancel_rx.borrow() {
+                    return match terminate_and_verify_cutoff(
+                        None,
+                        child_pid,
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        orig_dl_on_exit,
+                    )
+                    .await
+                    {
+                        Ok(()) => Err(RunnerError::Cancelled(
+                            "cancelled as child exited".into(),
+                        )),
+                        Err(why) => Err(RunnerError::Indeterminate(format!(
+                            "cancel cutoff unproven after child exit: {why}"
+                        ))),
+                    };
+                }
+                if let Some(dl) = orig_dl_on_exit
+                    && Instant::now() >= dl
+                {
+                    let _ = terminate_and_verify_cutoff(
+                        None,
+                        child_pid,
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        Some(dl),
+                    )
+                    .await;
+                    return Err(RunnerError::Indeterminate(
+                        "child exit observed at or after stop_deadline".into(),
+                    ));
+                }
                 // P1-1 & P1-2: Bound stdout/stderr pipe draining + remaining process-group cleanup
-                // under the SAME overall deadline (`min(exit + 2s, deadline)`) AND `cancel_rx`,
-                // tracking each `JoinHandle` in an `Option` so an already-finished pipe is NEVER
-                // polled/awaited twice!
+                // under the SAME overall deadline (`min(exit + 2s, deadline)`), `cancel_rx`, AND
+                // `freeze_rx`, tracking each `JoinHandle` in an `Option` so an already-finished pipe
+                // is NEVER polled/awaited twice!
                 let post_exit_cap = Instant::now() + std::time::Duration::from_secs(2);
-                let drain_deadline = match *stop_deadline_rx.borrow() {
-                    Some(dl) => dl.min(post_exit_cap),
-                    None => post_exit_cap,
-                };
                 let mut stdout_buf: Option<Vec<u8>> = None;
                 let mut stderr_buf: Option<Vec<u8>> = None;
 
                 while stdout_task.is_some() || stderr_task.is_some() {
+                    let cur_dl = *stop_deadline_rx.borrow();
+                    if *cancel_rx.borrow() {
+                        return match terminate_and_verify_cutoff(
+                            None,
+                            child_pid,
+                            &mut stdout_task,
+                            &mut stderr_task,
+                            cur_dl,
+                        )
+                        .await
+                        {
+                            Ok(()) => Err(RunnerError::Cancelled(
+                                "killed lingering process group during output drain on cancel".into(),
+                            )),
+                            Err(why) => Err(RunnerError::Indeterminate(format!(
+                                "lingering output drain cancel cutoff unproven: {why}"
+                            ))),
+                        };
+                    }
+                    if let Some(dl) = cur_dl
+                        && Instant::now() >= dl
+                    {
+                        let _ = terminate_and_verify_cutoff(
+                            None,
+                            child_pid,
+                            &mut stdout_task,
+                            &mut stderr_task,
+                            Some(dl),
+                        )
+                        .await;
+                        return Err(RunnerError::Indeterminate(
+                            "stop_deadline expired while draining child output pipes".into(),
+                        ));
+                    }
+                    let drain_deadline = match cur_dl {
+                        Some(dl) => kill_trigger_for(dl).min(post_exit_cap),
+                        None => post_exit_cap,
+                    };
+                    let frozen_drain = *freeze_rx.borrow_and_update();
+                    #[cfg(unix)]
+                    if frozen_drain != stopped
+                        && let Some(pgid) = child_pid
+                    {
+                        let sig = if frozen_drain { "-STOP" } else { "-CONT" };
+                        let _ = signal_process_group(pgid, sig);
+                        stopped = frozen_drain;
+                    }
+                    #[cfg(not(unix))]
+                    if frozen_drain {
+                        let orig_dl = *stop_deadline_rx.borrow();
+                        return match terminate_and_verify_cutoff(
+                            None,
+                            child_pid,
+                            &mut stdout_task,
+                            &mut stderr_task,
+                            orig_dl,
+                        )
+                        .await
+                        {
+                            Ok(()) => Err(RunnerError::Cancelled(
+                                "killed lingering process tree during output drain after clock anomaly".into(),
+                            )),
+                            Err(why) => Err(RunnerError::Indeterminate(format!(
+                                "output drain clock-anomaly kill cutoff unproven: {why}"
+                            ))),
+                        };
+                    }
+                    // Round-3 P0: Check deadline & cancel arms FIRST before pipe completion arms!
                     tokio::select! {
                         biased;
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(drain_deadline)) => {
+                            let orig_dl = *stop_deadline_rx.borrow();
+                            let deadline_triggered = orig_dl.is_some_and(|dl| Instant::now() >= kill_trigger_for(dl));
+                            return match terminate_and_verify_cutoff(
+                                None,
+                                child_pid,
+                                &mut stdout_task,
+                                &mut stderr_task,
+                                orig_dl,
+                            )
+                            .await
+                            {
+                                Ok(()) if deadline_triggered => Err(RunnerError::Cancelled(
+                                    "killed lingering process group holding output pipes before deadline expiry".into(),
+                                )),
+                                Ok(()) => Err(RunnerError::Cancelled(
+                                    "killed lingering grandchild process group holding output pipes open after parent exit".into(),
+                                )),
+                                Err(why) => Err(RunnerError::Indeterminate(format!(
+                                    "escaped descendant or unproven stream cutoff after parent exit: {why}"
+                                ))),
+                            };
+                        }
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                let orig_dl = *stop_deadline_rx.borrow();
+                                return match terminate_and_verify_cutoff(
+                                    None,
+                                    child_pid,
+                                    &mut stdout_task,
+                                    &mut stderr_task,
+                                    orig_dl,
+                                )
+                                .await
+                                {
+                                    Ok(()) => Err(RunnerError::Cancelled(
+                                        "killed lingering process group during output drain on cancel".into(),
+                                    )),
+                                    Err(why) => Err(RunnerError::Indeterminate(format!(
+                                        "lingering output drain cancel cutoff unproven: {why}"
+                                    ))),
+                                };
+                            }
+                        }
+                        _ = freeze_rx.changed() => {}
                         res = async {
                             match stdout_task.as_mut() {
                                 Some(h) => h.await,
@@ -519,46 +1116,48 @@ pub async fn run_sandboxed_command_async(
                             stderr_task = None;
                             stderr_buf = Some(res.unwrap_or_default());
                         }
-                        changed = cancel_rx.changed() => {
-                            if changed.is_err() || *cancel_rx.borrow() {
-                                cleanup_remaining_pgid_and_pipes(
-                                    child_pid,
-                                    &mut stdout_task,
-                                    &mut stderr_task,
-                                )
-                                .await;
-                                return Err(RunnerError::Cancelled(
-                                    "killed lingering process group during output drain on cancel".into(),
-                                ));
-                            }
-                        }
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(drain_deadline)) => {
-                            let deadline_expired = stop_deadline_rx
-                                .borrow()
-                                .is_some_and(|dl| Instant::now() >= dl);
-                            cleanup_remaining_pgid_and_pipes(
-                                child_pid,
-                                &mut stdout_task,
-                                &mut stderr_task,
-                            )
-                            .await;
-                            if deadline_expired {
-                                return Err(RunnerError::Cancelled(
-                                    "killed lingering process group holding output pipes after deadline expiry".into(),
-                                ));
-                            }
-                            return Err(RunnerError::Cancelled(
-                                "killed lingering grandchild process group holding output pipes open after parent exit".into(),
-                            ));
-                        }
                     }
                 }
 
-                // P1-1: Even on normal exit after both pipes close, hard-kill any surviving
-                // detached grandchild still in the child's process group (e.g. closed stdout+stderr)!
+                // P1-1 & Round-3 P0: Even on normal exit after both pipes close, hard-kill any
+                // surviving detached grandchild still in the child's process group and verify the
+                // group is empty strictly BEFORE the original `stop_deadline`!
                 #[cfg(any(unix, windows))]
                 if let Some(pgid) = child_pid {
-                    kill_process_group_hard(pgid);
+                    let orig_dl = *stop_deadline_rx.borrow();
+                    if let Some(dl) = orig_dl
+                        && Instant::now() >= dl
+                    {
+                        spawn_background_reaper(None, child_pid, None, None);
+                        return Err(RunnerError::Indeterminate(
+                            "stop_deadline reached before post-exit process-group verification".into(),
+                        ));
+                    }
+                    let cleanup_dl =
+                        orig_dl.unwrap_or_else(|| Instant::now() + std::time::Duration::from_millis(300));
+                    if let Err(why) = kill_process_group_hard(pgid) {
+                        return Err(RunnerError::Indeterminate(format!(
+                            "post-exit process-group cleanup failed: {why}"
+                        )));
+                    }
+                    if let Err(why) = verify_process_group_empty(pgid, cleanup_dl).await {
+                        spawn_background_reaper(None, child_pid, None, None);
+                        return Err(RunnerError::Indeterminate(format!(
+                            "post-exit process-group emptiness unproven: {why}"
+                        )));
+                    }
+                }
+                if *cancel_rx.borrow() {
+                    return Err(RunnerError::Indeterminate(
+                        "cancel observed before returning command output".into(),
+                    ));
+                }
+                if let Some(dl) = *stop_deadline_rx.borrow()
+                    && Instant::now() >= dl
+                {
+                    return Err(RunnerError::Indeterminate(
+                        "command completion observed at or after stop_deadline".into(),
+                    ));
                 }
                 return Ok(Output {
                     status,
@@ -566,25 +1165,28 @@ pub async fn run_sandboxed_command_async(
                     stderr: stderr_buf.unwrap_or_default(),
                 });
             }
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    terminate_and_reap(&mut child, child_pid).await;
-                    cleanup_remaining_pgid_and_pipes(child_pid, &mut stdout_task, &mut stderr_task).await;
-                    return Err(RunnerError::Cancelled("killed process group on StopOrder/cancel".into()));
-                }
-            }
-            _ = sleep_deadline => {
-                terminate_and_reap(&mut child, child_pid).await;
-                cleanup_remaining_pgid_and_pipes(child_pid, &mut stdout_task, &mut stderr_task).await;
-                return Err(RunnerError::Cancelled("killed process group on conservative stop-line expiry".into()));
-            }
-            dl_changed = stop_deadline_rx.changed() => {
-                if dl_changed.is_err() {
-                    // Sender dropped; keep waiting on cancel_rx or child exit.
-                    std::future::pending::<()>().await;
-                }
-                // Re-arm sleep_until with the renewed stop-line on the next loop iteration!
-            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bwrap_isolates_network_and_processes_and_binds_the_workspace_as_asked() {
+        let (work, home, tmp) = (Path::new("/w"), Path::new("/s/tmp/home"), Path::new("/s/tmp"));
+        for (mode, bind) in [
+            (SandboxMode::WorkspaceWrite, "--bind /w /w"),
+            (SandboxMode::ReadOnlySnapshot, "--ro-bind /w /w"),
+        ] {
+            let args: Vec<_> =
+                bwrap_args(work, home, tmp, mode).into_iter().map(|a| a.into_string().unwrap()).collect();
+            let line = format!(" {} ", args.join(" "));
+            assert!(line.starts_with(" --unshare-net --unshare-pid --die-with-parent "), "{line}");
+            assert!(line.contains(&format!(" {bind} ")), "{line}");
+            let at = |s: &str| line.find(s).unwrap();
+            assert!(at("--tmpfs /tmp") < at(bind) && at("--bind /s/tmp ") < at("--bind /s/tmp/home "));
         }
     }
 }
