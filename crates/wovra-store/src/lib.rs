@@ -134,12 +134,22 @@ fn schema_version(conn: &Connection, supported: i64) -> Result<i64> {
     }
 }
 
+/// Generous SQLite busy timeout so concurrent opens/readers never fail with `SQLITE_BUSY`
+/// under sustained `Durability::Full` writes on slower virtualized disks (e.g. Windows CI).
+pub(crate) const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn connect(path: &Path, durability: Durability) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-    if mode != "wal" {
-        return Err(StoreError::Corrupt(format!("WAL unavailable, got {mode}")));
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    // Read current journal_mode first (read-only query, acquires NO write lock).
+    // Only invoke `PRAGMA journal_mode = WAL` (which takes an exclusive lock even when already
+    // in WAL mode) if the database is not yet in WAL mode!
+    let current_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !current_mode.eq_ignore_ascii_case("wal") {
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(StoreError::Corrupt(format!("WAL unavailable, got {mode}")));
+        }
     }
     let (sync, barrier) = match durability {
         Durability::Full => ("FULL", "ON"),
@@ -162,7 +172,7 @@ fn connect(path: &Path, durability: Durability) -> Result<Connection> {
 pub(crate) fn open_readonly(path: &Path, version: i64) -> Result<Connection> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -16000;")?;
     conn.set_prepared_statement_cache_capacity(128);
     match schema_version(&conn, version)? {

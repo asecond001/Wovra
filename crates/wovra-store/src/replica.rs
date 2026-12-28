@@ -318,6 +318,36 @@ impl ReplicaDb {
         claim: bool,
     ) -> Result<Self> {
         let mut conn = connect(path.as_ref(), durability)?;
+
+        // Fast read-only check: when the replica is already at `REPLICA_SCHEMA_VERSION` and
+        // its recorded owner/binding already satisfy the caller without any write, return
+        // immediately WITHOUT executing `BEGIN IMMEDIATE` (zero write-lock contention against
+        // concurrent `WriteQueue` commits!).
+        {
+            let ro_tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let version = schema_version(&ro_tx, REPLICA_SCHEMA_VERSION)?;
+            if version == REPLICA_SCHEMA_VERSION {
+                let recorded = read_owner(&ro_tx)?;
+                let recorded_binding = read_binding(&ro_tx)?;
+                let owner_ready = match (&recorded, owner) {
+                    (None, None) => true,
+                    (Some(known), Some(asking)) if known == asking => true,
+                    (None, Some(_)) => false,
+                    _ => return Err(StoreError::OtherOwner),
+                };
+                let binding_ready = match (&recorded_binding, binding) {
+                    (None, None) => true,
+                    (Some(known), Some(asking)) if known == asking => true,
+                    (None, Some(_)) => false,
+                    _ => return Err(StoreError::OtherOwner),
+                };
+                if owner_ready && binding_ready {
+                    drop(ro_tx);
+                    return Ok(Self { conn, owner: owner.cloned(), binding: binding.cloned(), fault: None });
+                }
+            }
+        }
+
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = schema_version(&tx, REPLICA_SCHEMA_VERSION)?;
         if version < 1 {

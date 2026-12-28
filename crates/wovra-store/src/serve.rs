@@ -29,7 +29,7 @@ impl HomeReader {
             dir.as_ref().join("home.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
         Ok(Self { conn })
     }
     pub fn serve(&self, who: &Identity, request: &Body) -> Result<Vec<Body>> {

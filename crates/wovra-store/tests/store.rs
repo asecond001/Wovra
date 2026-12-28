@@ -44,6 +44,63 @@ fn write_queue_serialises_callers_and_only_returns_after_commit() {
 }
 
 #[test]
+fn concurrent_replica_opens_under_sustained_full_durability_writes_never_hit_sqlite_busy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.db");
+    let q = Arc::new(WriteQueue::new(ReplicaDb::open(&path, Durability::Full).unwrap(), 4));
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Sustained Durability::Full writer hammering the WAL database while 8 concurrent threads
+    // repeatedly open fresh `ReplicaDb::open` connections and read committed intents.
+    let writer = {
+        let q = Arc::clone(&q);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut seq = 0usize;
+            while !done.load(Ordering::Relaxed) || seq < 40 {
+                let id = format!("w-{seq}");
+                let saved = id.clone();
+                q.run(move |db| {
+                    db.write::<_, StoreError>(|x| {
+                        Ok(replica::save_intent(x, &saved, "s1", follow_up(&saved, "payload")).is_ok())
+                    })
+                })
+                .unwrap()
+                .unwrap();
+                seq += 1;
+                if seq >= 400 {
+                    break;
+                }
+            }
+            seq
+        })
+    };
+
+    let openers: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for _ in 0..12 {
+                    let conn = ReplicaDb::open(&path, Durability::Full)
+                        .expect("concurrent ReplicaDb::open must never hit SQLITE_BUSY");
+                    let _ = conn.read(|x| x.intents(&replica::IntentState::ALL)).unwrap();
+                }
+            })
+        })
+        .collect();
+
+    for h in openers {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    let committed = writer.join().unwrap();
+    let db = Arc::into_inner(q).unwrap().close().unwrap();
+    assert_eq!(db.read(|x| x.intents(&replica::IntentState::ALL)).unwrap().len(), committed);
+}
+
+#[test]
 fn a_failed_write_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = ReplicaDb::open(dir.path().join("r.db"), Durability::Full).unwrap();
