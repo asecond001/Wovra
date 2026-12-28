@@ -1942,6 +1942,7 @@ dependencies = [
  "futures-util",
  "rcgen",
  "ring",
+ "rusqlite",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",

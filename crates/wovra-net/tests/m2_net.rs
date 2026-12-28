@@ -4111,6 +4111,113 @@ async fn a_report_overtaken_by_a_newer_connection_changes_nothing() {
     }
 }
 
+/// Makes SQLite refuse to record any lease, until called with `false`.
+fn break_leases(dir: &std::path::Path, broken: bool) {
+    let db = rusqlite::Connection::open(dir.join("home.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(if broken {
+        "CREATE TRIGGER broken BEFORE INSERT ON attempt BEGIN SELECT RAISE(ABORT, 'disk trouble'); END"
+    } else {
+        "DROP TRIGGER broken"
+    })
+    .unwrap();
+}
+
+fn submit_with(srv: &HomeServer, task: &str, engine: &str, needs: &[&str]) {
+    let spec = serde_json::json!({
+        "task_id": task, "session": "main", "prompt": "p", "engine": engine, "allowed_paths": ["a"],
+        "needs": needs,
+    });
+    srv.runtime().submit_m3_task(serde_json::from_value(spec).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_that_ends_with_a_storage_error_is_cleaned_up_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_home(dir.path(), "ws-err");
+    cfg.tick_interval_ms = 600_000; // ticks only when the test says so
+    let srv = HomeServer::start(cfg).await.unwrap();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let mut runner = RawPeer::connect(&id, "/v1/runner").await;
+    runner.hello(EDITS).await;
+    runner.register(9).await;
+    assert!(runner.leases().await.is_empty());
+    let r = srv.runtime().list_runners().unwrap().remove(0);
+    assert!(r.online && r.can_verify && r.free_slots == 9);
+
+    // Waits for something only the next heartbeat offers, so that this heartbeat has to store
+    // a lease, and cannot.
+    submit_with(&srv, "t1", "codex", &["gpu"]);
+    break_leases(dir.path(), true);
+    let Body::Heartbeat(mut hb) = able(9) else { unreachable!() };
+    hb.capabilities.push("gpu".into());
+    runner.send(Body::Heartbeat(hb)).await;
+    let closed = async {
+        use futures_util::StreamExt;
+        while let Some(Ok(m)) = runner.ws.next().await {
+            if m.is_close() {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), closed).await.expect("Home hangs up");
+    drop(runner);
+    break_leases(dir.path(), false);
+
+    let r = srv.runtime().list_runners().unwrap().remove(0);
+    assert!(!r.online && !r.can_verify && !r.can_execute && r.free_slots == 0, "{r:?}");
+    submit_with(&srv, "t2", "codex", &[]);
+    srv.runtime().tick().unwrap();
+    srv.stop().await;
+    let db = wovra_store::HomeDb::open(dir.path(), wovra_store::Durability::Full).unwrap();
+    for task in ["t1", "t2"] {
+        let t = &db.state().tasks[task];
+        assert_eq!((t.state, t.fence), (v1::TaskState::Queued, 0), "{task}");
+    }
+}
+
+#[tokio::test]
+async fn a_registration_that_could_not_be_stored_leaves_no_older_one_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_home(dir.path(), "ws-rereg");
+    cfg.tick_interval_ms = 600_000;
+    let srv = HomeServer::start(cfg).await.unwrap();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let mut runner = RawPeer::connect(&id, "/v1/runner").await;
+    runner.hello(EDITS).await;
+    runner.register(9).await; // Codex
+    assert!(runner.leases().await.is_empty());
+
+    submit_with(&srv, "claude", "claude", &[]);
+    let claude_only = serde_json::to_string(&wovra_net::RunnerControlFrame::RegisterCapabilities(
+        wovra_net::RunnerCapabilities {
+            free_slots: 9,
+            healthy: true,
+            isolation_level: wovra_net::IsolationLevel::Container,
+            supported_engines: vec!["claude".into()],
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    break_leases(dir.path(), true);
+    runner.send_raw(claude_only.clone().into()).await;
+    let e = runner.error().await;
+    assert!(e.message.contains("disk trouble"), "{e:?}");
+    break_leases(dir.path(), false);
+
+    // The connection is still there, but no longer known to run Codex, nor yet anything else.
+    submit_with(&srv, "codex", "codex", &[]);
+    srv.runtime().tick().unwrap();
+    assert!(runner.leases().await.is_empty());
+    assert!(!srv.runtime().list_runners().unwrap()[0].online);
+    runner.send_raw(claude_only.into()).await;
+    assert_eq!(runner.leases().await, ["claude"]);
+    srv.stop().await;
+    let db = wovra_store::HomeDb::open(dir.path(), wovra_store::Durability::Full).unwrap();
+    let t = &db.state().tasks["codex"];
+    assert_eq!((t.state, t.fence), (v1::TaskState::Queued, 0));
+}
+
 #[tokio::test]
 async fn a_client_that_did_not_agree_to_batches_takes_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();

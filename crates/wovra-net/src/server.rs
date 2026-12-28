@@ -59,7 +59,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wovra_core::{
     Now,
-    home::{Access, Action, Change, Device, Identity, Input, Limits, Role, Workspace, can_read},
+    home::{Access, Action, Change, Decision, Device, Identity, Input, Limits, Role, Workspace, can_read},
 };
 use wovra_protocol::{
     DEFAULT_MAX_FRAME, FEATURE_COMPACTED_BATCH, Feed, check_negotiated, decode, encode, envelope,
@@ -2250,56 +2250,66 @@ impl HomeRuntime {
                 "a newer connection of this runner has taken over".into(),
             ));
         }
-        if let Some(previous) = owner.filter(|owner| *owner != conn_id) {
-            self.unroute_locked(&mut db, device, previous);
-        }
-        let heartbeat = {
-            let mut regs =
-                self.runner_caps.lock().map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
-            let mut offline = self
-                .offline_runners
-                .lock()
-                .map_err(|_| NetError::Storage("offline_runners poisoned".into()))?;
-            offline.remove(device);
-            match report {
-                RunnerReport::Registration(caps) => {
-                    // P0-2: Verifier-only runners (`can_execute == false`) advertise 0 execution slots
-                    // to `wovra-core` so ordinary untagged execution tasks are NEVER dispatched to them!
-                    let hb = v1::Heartbeat {
-                        capabilities: with_feature_tags(negotiated, caps.capability_tags()),
-                        slots: if caps.healthy && caps.can_execute { caps.free_slots } else { 0 },
-                    };
-                    let registration = RunnerRegistration {
-                        owner_conn_id: conn_id,
-                        caps,
-                        last_hb_mono_ms: now.mono_ms,
-                        last_hb_wall_ms: now.wall_ms,
-                    };
-                    regs.insert(device.clone(), registration);
-                    hb
-                }
-                RunnerReport::Heartbeat(mut hb) => {
-                    hb.capabilities = with_feature_tags(negotiated, hb.capabilities);
-                    if let Some(reg) = regs.get_mut(device).filter(|r| r.owner_conn_id == conn_id) {
-                        reg.last_hb_mono_ms = now.mono_ms;
-                        reg.last_hb_wall_ms = now.wall_ms;
-                        if reg.caps.can_execute {
-                            reg.caps.free_slots = hb.slots;
-                        }
-                        if !reg.caps.can_execute || !reg.caps.healthy {
-                            hb.slots = 0;
-                        }
+        // What will be published if the scheduler accepts the report. Nothing is until then.
+        let (heartbeat, registration) = match report {
+            RunnerReport::Registration(caps) => {
+                // P0-2: Verifier-only runners (`can_execute == false`) advertise 0 execution slots
+                // to `wovra-core` so ordinary untagged execution tasks are NEVER dispatched to them!
+                let hb = v1::Heartbeat {
+                    capabilities: with_feature_tags(negotiated, caps.capability_tags()),
+                    slots: if caps.healthy && caps.can_execute { caps.free_slots } else { 0 },
+                };
+                (hb, Some(caps))
+            }
+            RunnerReport::Heartbeat(mut hb) => {
+                hb.capabilities = with_feature_tags(negotiated, hb.capabilities);
+                let regs =
+                    self.runner_caps.lock().map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
+                let mut caps =
+                    regs.get(device).filter(|r| r.owner_conn_id == conn_id).map(|r| r.caps.clone());
+                if let Some(caps) = &mut caps {
+                    if caps.can_execute {
+                        caps.free_slots = hb.slots;
                     }
-                    hb
+                    if !caps.can_execute || !caps.healthy {
+                        hb.slots = 0;
+                    }
                 }
+                (hb, caps)
             }
         };
-        self.runner_routes
-            .lock()
-            .map_err(|_| NetError::Storage("runner_routes poisoned".into()))?
-            .insert(device.clone(), conn_id);
-        let d =
-            db.handle(&Input::Message { from: identity.clone(), body: Body::Heartbeat(heartbeat) }, now)?;
+        let outcome =
+            db.handle(&Input::Message { from: identity.clone(), body: Body::Heartbeat(heartbeat) }, now);
+        let taken = |d: &Decision| {
+            d.changes.iter().any(|c| matches!(c, Change::Liveness(id, Some(_)) if id == device))
+        };
+        if !outcome.as_ref().is_ok_and(taken) {
+            // What this connection said before may no longer hold, and what it says now was not
+            // recorded. Until a report succeeds it gets nothing.
+            self.unroute_locked(&mut db, device, conn_id);
+        }
+        let d = outcome?;
+        if taken(&d) {
+            let mut regs =
+                self.runner_caps.lock().map_err(|_| NetError::Storage("runner_caps poisoned".into()))?;
+            regs.remove(device);
+            if let Some(caps) = registration {
+                let registration = RunnerRegistration {
+                    owner_conn_id: conn_id,
+                    caps,
+                    last_hb_mono_ms: now.mono_ms,
+                    last_hb_wall_ms: now.wall_ms,
+                };
+                regs.insert(device.clone(), registration);
+            }
+            if let Ok(mut offline) = self.offline_runners.lock() {
+                offline.remove(device);
+            }
+            self.runner_routes
+                .lock()
+                .map_err(|_| NetError::Storage("runner_routes poisoned".into()))?
+                .insert(device.clone(), conn_id);
+        }
         let events = d.changes.iter().filter_map(|c| match c {
             Change::Event(ev) => Some(ev.clone()),
             _ => None,
@@ -2342,9 +2352,13 @@ impl HomeRuntime {
     fn unroute_locked(&self, db: &mut HomeDb, device_id: &str, conn_id: u64) {
         if let Ok(mut regs) = self.runner_caps.lock()
             && regs.get(device_id).is_some_and(|r| r.owner_conn_id == conn_id)
-            && let Some(reg) = regs.remove(device_id)
+            && let Some(mut reg) = regs.remove(device_id)
             && let Ok(mut offline) = self.offline_runners.lock()
         {
+            // What it is stays on display, what it could take on does not.
+            reg.caps.free_slots = 0;
+            reg.caps.can_execute = false;
+            reg.caps.can_verify = false;
             offline.insert(device_id.to_owned(), reg);
         }
         let Ok(mut routes) = self.runner_routes.lock() else { return };
@@ -4766,6 +4780,24 @@ async fn serve_wss_sync(
     Ok(())
 }
 
+/// Ends a runner connection however its loop was left: at the end of the stream, by an error,
+/// or because the task was cancelled.
+struct RunnerConnCleanup {
+    rt: Arc<HomeRuntime>,
+    device_id: String,
+    conn_id: u64,
+    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+}
+
+impl Drop for RunnerConnCleanup {
+    fn drop(&mut self) {
+        // P0-5: Also releases any pending verification this connection was given, so that another
+        // independent verifier immediately takes over!
+        self.rt.runner_disconnected(&self.device_id, self.conn_id);
+        let _ = self.ctrl_tx.send(ControlMsg::Shutdown);
+    }
+}
+
 /// Outbound Runner WSS handler (`/v1/runner`, mTLS 1.3 + `Role::Execute` required).
 /// Binary frames carry `wovra.v1.Envelope` (Hello/Heartbeat/Claimed/Started/Chunk/Renew/Complete/etc.);
 /// Text frames carry `RunnerControlFrame` (RegisterCapabilities / VerifyLease / VerifyReport).
@@ -4796,6 +4828,12 @@ async fn serve_wss_runner(
             verifying: BTreeSet::new(),
         });
     }
+    let cleanup = RunnerConnCleanup {
+        rt: Arc::clone(&rt),
+        device_id: identity.device.clone(),
+        conn_id,
+        ctrl_tx: ctrl_tx.clone(),
+    };
 
     let writer = tokio::spawn(async move {
         loop {
@@ -5034,10 +5072,7 @@ async fn serve_wss_runner(
         }
     }
 
-    // P0-5: Also releases any pending verification this connection was given, so that another
-    // independent verifier immediately takes over!
-    rt.runner_disconnected(&identity.device, conn_id);
-    let _ = ctrl_tx.send(ControlMsg::Shutdown);
+    drop(cleanup);
     drop(tx);
     drop(ctrl_tx);
     let _ = writer.await;
