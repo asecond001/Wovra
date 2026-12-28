@@ -7,6 +7,7 @@ members = [
     "crates/wovra-client",
     "crates/wovra-net",
     "crates/wovra-runner",
+    "crates/wovra-proxy",
     "crates/wovra-m1",
     "crates/wovra-ffi",
     "crates/wovrad",
@@ -27,6 +28,7 @@ wovra-store = { path = "crates/wovra-store" }
 wovra-client = { path = "crates/wovra-client" }
 wovra-net = { path = "crates/wovra-net" }
 wovra-runner = { path = "crates/wovra-runner" }
+wovra-proxy = { path = "crates/wovra-proxy" }
 wovra-m1 = { path = "crates/wovra-m1" }
 wovra-sim = { path = "crates/wovra-sim" }
 prost = "0.14.6"
