@@ -278,6 +278,20 @@ fn self_test_production_sandbox() -> bool {
         })
 }
 
+#[cfg(windows)]
+const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const WINDOWS_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+fn hide_windows_console(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Honestly probes actual host isolation capabilities by executing the exact production sandbox
 /// self-test (P0-3):
 /// - Never reports a higher `isolation_level` than what the host actually probed and verified!
@@ -291,7 +305,9 @@ pub fn probe_platform_isolation(
     let arch = std::env::consts::ARCH.to_owned();
     let mut notes = Vec::new();
 
-    let git_ok = Command::new("git")
+    let mut git_cmd = Command::new("git");
+    hide_windows_console(&mut git_cmd);
+    let git_ok = git_cmd
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
@@ -391,6 +407,7 @@ pub fn run_sandboxed_command(
     let canon_work = fs::canonicalize(work_dir)?;
     let scratch = SandboxScratch::create()?;
     let mut cmd = build_sandbox_std_command(&canon_work, &scratch, program, args)?;
+    hide_windows_console(&mut cmd);
     cmd.stdin(Stdio::null());
     Ok(cmd.output()?)
 }
@@ -409,7 +426,9 @@ fn kill_process_group_hard(pgid: u32) {
 
 #[cfg(windows)]
 fn kill_process_group_hard(pid: u32) {
-    let _ = Command::new("taskkill")
+    let mut cmd = Command::new("taskkill");
+    hide_windows_console(&mut cmd);
+    let _ = cmd
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -465,10 +484,10 @@ pub async fn run_sandboxed_command_async(
     }
     #[cfg(windows)]
     {
-        // Safe Rust std API: CREATE_NEW_PROCESS_GROUP (0x0000_0200) so `taskkill /F /T /PID`
-        // terminates the entire child process tree cleanly.
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        // Safe Rust std API: CREATE_NEW_PROCESS_GROUP (0x0000_0200) lets `taskkill /F /T /PID`
+        // terminate the entire child process tree cleanly; CREATE_NO_WINDOW (0x0800_0000) prevents
+        // flashing a console window when launched from a detached/GUI daemon.
+        cmd.creation_flags(WINDOWS_CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_NO_WINDOW);
     }
 
     let mut child = cmd.spawn()?;

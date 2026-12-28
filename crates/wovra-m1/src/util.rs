@@ -14,6 +14,26 @@ use std::{
 /// NTFS `FILE_ATTRIBUTE_REPARSE_POINT` bit (`0x0400`), covering symlinks and directory junctions.
 pub const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
+/// Windows `CreateProcessW` flag (`0x0800_0000`) that launches a console-subsystem child process
+/// without allocating or flashing a visible terminal window.
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Windows `CreateProcessW` flag (`0x0000_0200`) that starts a child in its own process group so
+/// `taskkill /F /T /PID` terminates the child and its entire descendant tree cleanly.
+pub const WINDOWS_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// Configures a `std::process::Command` with `CREATE_NO_WINDOW` on Windows so background helper
+/// processes never pop up visible terminal windows when spawned from a detached/GUI daemon.
+/// No-op on non-Windows platforms.
+pub fn hide_windows_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Returns `true` when Windows file attributes indicate a reparse point (symlink or junction).
 pub fn is_windows_reparse_point_attr(attrs: u32) -> bool {
     attrs & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -286,11 +306,44 @@ fn windows_system_exe(rel_under_system32: &str, fallback: &str) -> PathBuf {
 }
 
 #[cfg(windows)]
+fn current_windows_user_sid() -> io::Result<&'static str> {
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    static CURRENT_SID: OnceLock<String> = OnceLock::new();
+    if let Some(sid) = CURRENT_SID.get() {
+        return Ok(sid.as_str());
+    }
+    let whoami_exe = windows_system_exe("whoami.exe", "whoami.exe");
+    let mut cmd = Command::new(&whoami_exe);
+    hide_windows_console(&mut cmd);
+    let who = cmd
+        .args(["/user", "/fo", "csv", "/nh"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !who.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("whoami /user failed with status {:?}", who.status.code()),
+        ));
+    }
+    let sid = parse_whoami_user_sid(&String::from_utf8_lossy(&who.stdout)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot parse current Windows user SID from whoami output",
+        )
+    })?;
+    let _ = CURRENT_SID.set(sid);
+    Ok(CURRENT_SID.get().expect("current user SID initialized above").as_str())
+}
+
+#[cfg(windows)]
 fn read_windows_acl_report(path: &Path, is_dir: bool) -> io::Result<String> {
     use std::process::{Command, Stdio};
     let norm = normalize_windows_drive_path(path);
     let ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
-    let out = Command::new(&ps_exe)
+    let mut cmd = Command::new(&ps_exe);
+    hide_windows_console(&mut cmd);
+    let out = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_INSPECT_PS_SCRIPT])
         .env_remove("PSModulePath")
         .env("WOVRA_ACL_PATH", &norm)
@@ -325,32 +378,23 @@ fn read_windows_acl_report(path: &Path, is_dir: bool) -> io::Result<String> {
 pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     use std::process::{Command, Stdio};
     let norm = normalize_windows_drive_path(path);
-    let whoami_exe = windows_system_exe("whoami.exe", "whoami.exe");
+    let sid = current_windows_user_sid()?;
+    // Inspect current Owner + DACL first: if already strictly owner-only and protected, skip
+    // redundant icacls/PowerShell hardening invocations.
+    let initial_report = read_windows_acl_report(&norm, is_dir)?;
+    if verify_windows_owner_only_acl(&initial_report, sid).is_ok() {
+        return Ok(());
+    }
     let icacls_exe = windows_system_exe("icacls.exe", "icacls.exe");
     let ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
-    let who = Command::new(&whoami_exe)
-        .args(["/user", "/fo", "csv", "/nh"])
-        .stdin(Stdio::null())
-        .output()?;
-    if !who.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("whoami /user failed with status {:?}", who.status.code()),
-        ));
-    }
-    let sid = parse_whoami_user_sid(&String::from_utf8_lossy(&who.stdout)).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cannot parse current Windows user SID from whoami output",
-        )
-    })?;
-    // Inspect initial owner first: normalize `BUILTIN\Administrators` (`S-1-5-32-544`) to exact
-    // current user SID, and fail closed immediately if owned by any other user SID!
-    let initial_report = read_windows_acl_report(&norm, is_dir)?;
+    // Normalize `BUILTIN\Administrators` (`S-1-5-32-544`) to exact current user SID, and fail
+    // closed immediately if owned by any other user SID!
     let initial_owner = parse_windows_acl_owner_sid(&initial_report);
     if initial_owner == Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID) {
         let owner_arg = format!("*{sid}");
-        let set_owner = Command::new(&icacls_exe)
+        let mut set_owner_cmd = Command::new(&icacls_exe);
+        hide_windows_console(&mut set_owner_cmd);
+        let set_owner = set_owner_cmd
             .arg(&norm)
             .args(["/setowner", &owner_arg])
             .stdin(Stdio::null())
@@ -365,7 +409,7 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
                 ),
             ));
         }
-    } else if initial_owner != Some(sid.as_str()) {
+    } else if initial_owner != Some(sid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -377,11 +421,13 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     }
     // Atomically disable inheritance, dynamically purge ALL explicit ACEs for unrelated principals
     // (including S-1-5-18 SYSTEM / S-1-5-32-544 Administrators / etc.), and grant FullControl ONLY to `sid`.
-    let harden = Command::new(&ps_exe)
+    let mut harden_cmd = Command::new(&ps_exe);
+    hide_windows_console(&mut harden_cmd);
+    let harden = harden_cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_HARDEN_PS_SCRIPT])
         .env_remove("PSModulePath")
         .env("WOVRA_ACL_PATH", &norm)
-        .env("WOVRA_ACL_SID", &sid)
+        .env("WOVRA_ACL_SID", sid)
         .env("WOVRA_ACL_IS_DIR", if is_dir { "1" } else { "0" })
         .stdin(Stdio::null())
         .output()?;
@@ -397,7 +443,7 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     }
     // Independently read back final canonical Owner SID + complete DACL and require exact full-SID equality!
     let report = read_windows_acl_report(&norm, is_dir)?;
-    verify_windows_owner_only_acl(&report, &sid).map_err(|msg| {
+    verify_windows_owner_only_acl(&report, sid).map_err(|msg| {
         io::Error::new(io::ErrorKind::PermissionDenied, format!("{msg} ({})", norm.display()))
     })
 }
@@ -531,11 +577,12 @@ pub fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    match create_private_dir(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let created = match create_private_dir(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e.into()),
-    }
+    };
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() {
         return fail(
@@ -552,9 +599,12 @@ pub fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
                 format!("{} is a Windows reparse point / junction", path.display()),
             );
         }
-        tighten_windows_acl(path, true).map_err(|e| {
-            M1Error::new(ErrorCode::StateDirUnsafe, format!("{}: {e}", path.display()))
-        })?;
+        // `create_private_dir` already tightened and verified the ACL when it created the directory.
+        if !created {
+            tighten_windows_acl(path, true).map_err(|e| {
+                M1Error::new(ErrorCode::StateDirUnsafe, format!("{}: {e}", path.display()))
+            })?;
+        }
     }
     #[cfg(unix)]
     {
@@ -641,6 +691,18 @@ pub fn lock_exclusive_path(path: &Path) -> io::Result<Option<File>> {
 #[cfg(test)]
 mod windows_helper_tests {
     use super::*;
+
+    #[test]
+    fn windows_creation_flags_match_win32_constants() {
+        assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
+        assert_eq!(WINDOWS_CREATE_NEW_PROCESS_GROUP, 0x0000_0200);
+        assert_eq!(
+            WINDOWS_CREATE_NO_WINDOW | WINDOWS_CREATE_NEW_PROCESS_GROUP,
+            0x0800_0200
+        );
+        let mut cmd = std::process::Command::new("git");
+        let _ = hide_windows_console(&mut cmd);
+    }
 
     #[test]
     fn parses_whoami_sid_and_rejects_malformed() {

@@ -102,6 +102,12 @@ pub struct BundleVerificationResult {
 pub fn git_safe(cwd: &Path) -> Command {
     let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null_dev)

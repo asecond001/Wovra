@@ -399,7 +399,7 @@ class UpdaterService {
   private pendingFeedManifest: { baseUrl: string; manifest: ParsedFeedManifest } | null = null;
   private installRollback: ((reason: string) => Promise<void>) | null = null;
   private state: UpdaterState = {
-    currentVersion: "0.1.0",
+    currentVersion: "0.1.1",
     phase: "idle",
     supported: false,
     unsupportedReason: null,
@@ -420,9 +420,9 @@ class UpdaterService {
   private currentVersion(): string {
     if (this.isE2e() && updaterTestHooks.currentVersion) return updaterTestHooks.currentVersion;
     try {
-      return app?.getVersion() || "0.1.0";
+      return app?.getVersion() || "0.1.1";
     } catch {
-      return "0.1.0";
+      return "0.1.1";
     }
   }
 
