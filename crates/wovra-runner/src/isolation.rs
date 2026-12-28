@@ -6,10 +6,18 @@
 //! - macOS `sandbox-exec`: default-deny `network*`, `file-write*`, and `file-read-data`, allowing
 //!   reads ONLY for necessary system runtime directories plus this attempt's workdir/tmp/home
 //!   (blocking sibling task directories and the user's real `$HOME`!).
-//! - Linux `bwrap`: `--unshare-net`, read-only minimal system dirs (`/usr`, `/bin`, `/lib`, `/lib64`),
+//!   Xcode and the Command Line Tools are readable; `/usr/bin/git` is only a stub that loads them.
+//! - [`SandboxMode::ReadOnlySnapshot`] also denies writing the work directory.
+//! - Linux `bwrap`: `--unshare-net --unshare-pid --die-with-parent`, read-only minimal system dirs (`/usr`, `/bin`, `/lib`, `/lib64`),
 //!   `--tmpfs /tmp` mounted BEFORE `--bind <attempt_workdir>` so `/tmp`-hosted workdirs are never shadowed.
 //! - Async process-group supervision (`run_sandboxed_command_async`) terminates the entire child
 //!   process group on `cancel_rx` or `stop_deadline` and awaits OS reaping before returning.
+
+mod clock;
+mod wsl2;
+
+pub use clock::{ClockAnomaly, ClockJumpMonitor, ClockSample, FreezeGate};
+pub use wsl2::{Wsl2HostFacts, Wsl2QualificationConfig, qualify_wsl2};
 
 use crate::{Result, RunnerError};
 use serde::{Deserialize, Serialize};
@@ -34,6 +42,18 @@ pub struct PlatformIsolation {
     pub verified_platform: bool,
     pub arbitrary_cli_allowed: bool,
     pub probe_notes: Vec<String>,
+    /// Closed after sleep or a clock anomaly. Commands started with this value do not start
+    /// while it is closed, and those that run are stopped until it opens again.
+    #[serde(skip)]
+    pub freeze: FreezeGate,
+}
+
+/// What a sandboxed command may write besides its private scratch directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    WorkspaceWrite,
+    /// Nothing. `HOME` is then inside the scratch `TMPDIR`, the only place left to write.
+    ReadOnlySnapshot,
 }
 
 impl PlatformIsolation {
@@ -74,10 +94,13 @@ struct SandboxScratch {
 }
 
 impl SandboxScratch {
-    fn create() -> Result<Self> {
+    fn create(mode: SandboxMode) -> Result<Self> {
         let root = tempfile::tempdir()?;
-        let home_dir = root.path().join("home");
         let tmp_dir = root.path().join("tmp");
+        let home_dir = match mode {
+            SandboxMode::WorkspaceWrite => root.path().join("home"),
+            SandboxMode::ReadOnlySnapshot => tmp_dir.join("home"),
+        };
         fs::create_dir_all(&home_dir)?;
         fs::create_dir_all(&tmp_dir)?;
         let home_dir = fs::canonicalize(&home_dir)?;
@@ -97,6 +120,7 @@ fn build_macos_seatbelt_profile(
     canon_home: &Path,
     canon_tmp: &Path,
     extra_exec_literal: Option<&Path>,
+    mode: SandboxMode,
 ) -> String {
     let work_s = escape_sbpl(canon_work);
     let home_s = escape_sbpl(canon_home);
@@ -104,6 +128,15 @@ fn build_macos_seatbelt_profile(
     let extra_rule = extra_exec_literal
         .map(|p| format!("(allow file-read-data (literal \"{}\"))\n", escape_sbpl(p)))
         .unwrap_or_default();
+    let xcode_rules: String = xcode_read_roots()
+        .iter()
+        .map(|p| format!("(allow file-read-data (subpath \"{}\"))\n", escape_sbpl(p)))
+        .collect();
+    // The last matching rule wins, so the workspace stays read-only wherever it is.
+    let work_write = match mode {
+        SandboxMode::WorkspaceWrite => format!("(allow file-write* (subpath \"{work_s}\"))\n"),
+        SandboxMode::ReadOnlySnapshot => format!("(deny file-write* (subpath \"{work_s}\"))\n"),
+    };
     format!(
         "(version 1)\n\
          (allow default)\n\
@@ -126,12 +159,31 @@ fn build_macos_seatbelt_profile(
            (subpath \"{tmp_s}\")\n\
            (subpath \"{home_s}\"))\n\
          {extra_rule}\
+         {xcode_rules}\
          (allow file-write*\n\
-           (subpath \"{work_s}\")\n\
            (subpath \"{tmp_s}\")\n\
            (subpath \"{home_s}\")\n\
-           (literal \"/dev/null\"))\n"
+           (literal \"/dev/null\"))\n\
+         {work_write}"
     )
+}
+
+/// Developer tools behind the stubs in `/usr/bin`: the standard places and, if another Xcode in
+/// `/Applications` was selected, that one. The selection is a link only root can change.
+#[cfg(target_os = "macos")]
+fn xcode_read_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> =
+        ["/Applications/Xcode.app", "/Library/Developer/CommandLineTools"].map(PathBuf::from).into();
+    let selected = fs::canonicalize("/var/db/xcode_select_link").ok();
+    let app =
+        selected.as_deref().and_then(|p| p.ancestors().find(|a| a.extension().is_some_and(|e| e == "app")));
+    if let Some(app) = app
+        && app.parent() == Some(Path::new("/Applications"))
+        && !roots.iter().any(|r| r == app)
+    {
+        roots.push(app.to_owned());
+    }
+    roots
 }
 
 #[cfg(target_os = "macos")]
@@ -149,12 +201,44 @@ fn resolve_extra_exec_literal(program: &str) -> Option<PathBuf> {
     Some(canon)
 }
 
+/// P0-3: Minimal read-only system runtime dirs ONLY (never `--ro-bind / /`), and `--tmpfs /tmp`
+/// mounted BEFORE the attempt's directories so `/tmp`-hosted ones are never shadowed.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn bwrap_args(work: &Path, home: &Path, tmp: &Path, mode: SandboxMode) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![];
+    let mut add = |list: &[&std::ffi::OsStr]| args.extend(list.iter().map(|a| (*a).to_owned()));
+    // With its own PID namespace, everything inside ends together with its first process,
+    // including what has left the process group.
+    for flag in ["--unshare-net", "--unshare-pid", "--die-with-parent"] {
+        add(&[flag.as_ref()]);
+    }
+    for dir in ["/usr", "/bin", "/lib", "/lib64", "/etc/alternatives"] {
+        if matches!(dir, "/usr" | "/bin" | "/lib") || Path::new(dir).exists() {
+            add(&["--ro-bind".as_ref(), dir.as_ref(), dir.as_ref()]);
+        }
+    }
+    for arg in ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"] {
+        add(&[arg.as_ref()]);
+    }
+    let work_bind = match mode {
+        SandboxMode::WorkspaceWrite => "--bind",
+        SandboxMode::ReadOnlySnapshot => "--ro-bind",
+    };
+    // `tmp` first: in read-only mode `home` is inside it.
+    for (bind, dir) in [(work_bind, work), ("--bind", tmp), ("--bind", home)] {
+        add(&[bind.as_ref(), dir.as_os_str(), dir.as_os_str()]);
+    }
+    add(&["--chdir".as_ref(), work.as_os_str()]);
+    args
+}
+
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_variables))]
 fn build_sandbox_std_command(
     canon_work: &Path,
     scratch: &SandboxScratch,
     program: &str,
     args: &[&str],
+    mode: SandboxMode,
 ) -> Result<Command> {
     #[cfg(target_os = "macos")]
     {
@@ -165,6 +249,7 @@ fn build_sandbox_std_command(
                 &scratch.home_dir,
                 &scratch.tmp_dir,
                 extra_exec.as_deref(),
+                mode,
             );
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p")
@@ -186,41 +271,12 @@ fn build_sandbox_std_command(
 
     #[cfg(target_os = "linux")]
     {
+        let host = Wsl2HostFacts::read();
+        if host.is_wsl() {
+            host.check_work_dir(canon_work).map_err(RunnerError::UnverifiedPlatform)?;
+        }
         let mut cmd = Command::new("bwrap");
-        // P0-3: Minimal read-only system runtime dirs ONLY (never `--ro-bind / /`),
-        // and mount `--tmpfs /tmp` BEFORE `--bind <attempt_workdir>` so `/tmp`-hosted
-        // work directories are never shadowed!
-        cmd.args([
-            "--unshare-net",
-            "--die-with-parent",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-        ]);
-        if Path::new("/lib64").exists() {
-            cmd.args(["--ro-bind", "/lib64", "/lib64"]);
-        }
-        if Path::new("/etc/alternatives").exists() {
-            cmd.args(["--ro-bind", "/etc/alternatives", "/etc/alternatives"]);
-        }
-        cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
-            .arg("--bind")
-            .arg(canon_work)
-            .arg(canon_work)
-            .arg("--bind")
-            .arg(&scratch.home_dir)
-            .arg(&scratch.home_dir)
-            .arg("--bind")
-            .arg(&scratch.tmp_dir)
-            .arg(&scratch.tmp_dir)
-            .arg("--chdir")
-            .arg(canon_work)
+        cmd.args(bwrap_args(canon_work, &scratch.home_dir, &scratch.tmp_dir, mode))
             .arg("--")
             .arg(program)
             .args(args)
@@ -246,20 +302,19 @@ fn build_sandbox_std_command(
 /// Runs a real self-test using the exact production sandbox builder to prove the sandbox
 /// runtime actually works on this host (P0-3).
 fn self_test_production_sandbox() -> bool {
-    let Ok(work_tmp) = tempfile::tempdir() else {
-        return false;
+    tempfile::tempdir().is_ok_and(|work| self_test_production_sandbox_in(work.path()))
+}
+
+fn self_test_production_sandbox_in(work: &Path) -> bool {
+    let run = || -> Result<Output> {
+        let mode = SandboxMode::WorkspaceWrite;
+        let scratch = SandboxScratch::create(mode)?;
+        let work = fs::canonicalize(work)?;
+        let mut cmd =
+            build_sandbox_std_command(&work, &scratch, "/bin/echo", &["wovra-sandbox-probe"], mode)?;
+        Ok(cmd.stdin(Stdio::null()).output()?)
     };
-    let Ok(canon_work) = fs::canonicalize(work_tmp.path()) else {
-        return false;
-    };
-    let Ok(scratch) = SandboxScratch::create() else {
-        return false;
-    };
-    let Ok(mut cmd) = build_sandbox_std_command(&canon_work, &scratch, "/bin/echo", &["wovra-sandbox-probe"])
-    else {
-        return false;
-    };
-    cmd.stdin(Stdio::null()).output().is_ok_and(|o| {
+    run().is_ok_and(|o| {
         o.status.success() && String::from_utf8_lossy(&o.stdout).contains("wovra-sandbox-probe")
     })
 }
@@ -269,9 +324,24 @@ fn self_test_production_sandbox() -> bool {
 /// - Never reports a higher `isolation_level` than what the host actually probed and verified!
 /// - On Linux: ONLY `bwrap` self-test passing qualifies for `WorkspaceSandbox` (never `unshare` alone!).
 /// - `verified_override_for_test == Some(false)` simulates an unverified platform.
+/// - Inside WSL2 this reports nothing usable; see [`probe_platform_isolation_with_wsl2`].
 pub fn probe_platform_isolation(
     requested_level: IsolationLevel,
     verified_override_for_test: Option<bool>,
+) -> PlatformIsolation {
+    probe_platform_isolation_with_wsl2(
+        requested_level,
+        verified_override_for_test,
+        &Wsl2QualificationConfig::default(),
+    )
+}
+
+/// [`probe_platform_isolation`] for a Runner that may be inside WSL2. There, `WorkspaceSandbox`
+/// needs everything [`qualify_wsl2`] asks for. Elsewhere `wsl2` is without effect.
+pub fn probe_platform_isolation_with_wsl2(
+    requested_level: IsolationLevel,
+    verified_override_for_test: Option<bool>,
+    wsl2: &Wsl2QualificationConfig,
 ) -> PlatformIsolation {
     let os = std::env::consts::OS.to_owned();
     let arch = std::env::consts::ARCH.to_owned();
@@ -288,8 +358,16 @@ pub fn probe_platform_isolation(
         }
         "linux" => {
             // P0-3: Only real `bwrap` self-test qualifies for WorkspaceSandbox (NEVER `unshare` alone!).
-            let bwrap_ok = Command::new("bwrap").arg("--version").output().is_ok_and(|o| o.status.success())
-                && self_test_production_sandbox();
+            let host = Wsl2HostFacts::read();
+            let bwrap_ok = if host.is_wsl() {
+                let qualified = qualify_wsl2(wsl2, &host, self_test_production_sandbox_in);
+                if let Err(why) = &qualified {
+                    notes.push(format!("wsl2_refused={why}"));
+                }
+                qualified.is_ok()
+            } else {
+                self_test_production_sandbox()
+            };
             notes.push(format!("linux_bwrap_selftest={bwrap_ok}"));
             if git_ok && bwrap_ok { IsolationLevel::WorkspaceSandbox } else { IsolationLevel::None }
         }
@@ -342,6 +420,7 @@ pub fn probe_platform_isolation(
         verified_platform,
         arbitrary_cli_allowed,
         probe_notes: notes,
+        freeze: FreezeGate::default(),
     }
 }
 
@@ -353,19 +432,38 @@ pub fn run_sandboxed_command(
     args: &[&str],
     isolation: &PlatformIsolation,
 ) -> Result<Output> {
+    run_sandboxed_command_in_mode(work_dir, program, args, isolation, SandboxMode::WorkspaceWrite)
+}
+
+/// [`run_sandboxed_command`] with a choice of what may be written.
+pub fn run_sandboxed_command_in_mode(
+    work_dir: &Path,
+    program: &str,
+    args: &[&str],
+    isolation: &PlatformIsolation,
+    mode: SandboxMode,
+) -> Result<Output> {
     isolation.ensure_arbitrary_cli_allowed()?;
+    if isolation.freeze.is_frozen() {
+        return Err(RunnerError::Cancelled("frozen after a clock anomaly; nothing is started".into()));
+    }
     let canon_work = fs::canonicalize(work_dir)?;
-    let scratch = SandboxScratch::create()?;
-    let mut cmd = build_sandbox_std_command(&canon_work, &scratch, program, args)?;
+    let scratch = SandboxScratch::create(mode)?;
+    let mut cmd = build_sandbox_std_command(&canon_work, &scratch, program, args, mode)?;
     cmd.stdin(Stdio::null());
     Ok(cmd.output()?)
 }
 
 #[cfg(unix)]
 fn kill_process_group_hard(pgid: u32) {
+    signal_process_group(pgid, "-KILL");
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) {
     let target = format!("-{pgid}");
     let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &target])
+        .args([signal, "--", &target])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -398,15 +496,43 @@ async fn terminate_and_reap(child: &mut tokio::process::Child, pid: Option<u32>)
 /// `stop_deadline_rx` (conservative lease stop-line) in real time (P0-3, P0-4):
 /// - Immediately kills the ENTIRE child process group (`SIGKILL`) on cancellation or stop-line expiry.
 /// - Strictly awaits OS reaping (`child.wait().await`) BEFORE returning `Err(RunnerError::Cancelled)`.
+/// - Stops the process group (`SIGSTOP`) while `isolation.freeze` is closed, and lets it go on
+///   afterwards. Cancellation and stop-line still end it meanwhile. Windows cannot stop a
+///   process tree, so there it is ended.
 pub async fn run_sandboxed_command_async(
+    work_dir: &Path,
+    program: &str,
+    args: &[&str],
+    isolation: &PlatformIsolation,
+    cancel_rx: watch::Receiver<bool>,
+    stop_deadline_rx: watch::Receiver<Option<Instant>>,
+) -> Result<Output> {
+    let mode = SandboxMode::WorkspaceWrite;
+    run_sandboxed_command_async_in_mode(work_dir, program, args, isolation, cancel_rx, stop_deadline_rx, mode)
+        .await
+}
+
+/// [`run_sandboxed_command_async`] with a choice of what may be written.
+pub async fn run_sandboxed_command_async_in_mode(
     work_dir: &Path,
     program: &str,
     args: &[&str],
     isolation: &PlatformIsolation,
     mut cancel_rx: watch::Receiver<bool>,
     mut stop_deadline_rx: watch::Receiver<Option<Instant>>,
+    mode: SandboxMode,
 ) -> Result<Output> {
     isolation.ensure_arbitrary_cli_allowed()?;
+    let mut freeze_rx = isolation.freeze.subscribe();
+    if *freeze_rx.borrow() {
+        crate::handoff::wait_or_cancel(
+            isolation.freeze.wait_released(),
+            &cancel_rx,
+            &stop_deadline_rx,
+            "cancelled while frozen, before launch",
+        )
+        .await?;
+    }
     if *cancel_rx.borrow() {
         return Err(RunnerError::Cancelled("cancelled before launch".into()));
     }
@@ -417,8 +543,8 @@ pub async fn run_sandboxed_command_async(
     }
 
     let canon_work = fs::canonicalize(work_dir)?;
-    let scratch = SandboxScratch::create()?;
-    let std_cmd = build_sandbox_std_command(&canon_work, &scratch, program, args)?;
+    let scratch = SandboxScratch::create(mode)?;
+    let std_cmd = build_sandbox_std_command(&canon_work, &scratch, program, args, mode)?;
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
@@ -473,7 +599,23 @@ pub async fn run_sandboxed_command_async(
         }
     }
 
+    #[cfg(unix)]
+    let mut stopped = false;
     loop {
+        let frozen = *freeze_rx.borrow_and_update();
+        #[cfg(unix)]
+        if frozen != stopped
+            && let Some(pgid) = child_pid
+        {
+            signal_process_group(pgid, if frozen { "-STOP" } else { "-CONT" });
+            stopped = frozen;
+        }
+        #[cfg(not(unix))]
+        if frozen {
+            terminate_and_reap(&mut child, child_pid).await;
+            cleanup_remaining_pgid_and_pipes(child_pid, &mut stdout_task, &mut stderr_task).await;
+            return Err(RunnerError::Cancelled("killed process tree after a clock anomaly".into()));
+        }
         let maybe_deadline = *stop_deadline_rx.borrow();
         let sleep_deadline = async move {
             match maybe_deadline {
@@ -573,6 +715,7 @@ pub async fn run_sandboxed_command_async(
                     return Err(RunnerError::Cancelled("killed process group on StopOrder/cancel".into()));
                 }
             }
+            _ = freeze_rx.changed() => {}
             _ = sleep_deadline => {
                 terminate_and_reap(&mut child, child_pid).await;
                 cleanup_remaining_pgid_and_pipes(child_pid, &mut stdout_task, &mut stderr_task).await;
@@ -585,6 +728,28 @@ pub async fn run_sandboxed_command_async(
                 }
                 // Re-arm sleep_until with the renewed stop-line on the next loop iteration!
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bwrap_isolates_network_and_processes_and_binds_the_workspace_as_asked() {
+        let (work, home, tmp) = (Path::new("/w"), Path::new("/s/tmp/home"), Path::new("/s/tmp"));
+        for (mode, bind) in [
+            (SandboxMode::WorkspaceWrite, "--bind /w /w"),
+            (SandboxMode::ReadOnlySnapshot, "--ro-bind /w /w"),
+        ] {
+            let args: Vec<_> =
+                bwrap_args(work, home, tmp, mode).into_iter().map(|a| a.into_string().unwrap()).collect();
+            let line = format!(" {} ", args.join(" "));
+            assert!(line.starts_with(" --unshare-net --unshare-pid --die-with-parent "), "{line}");
+            assert!(line.contains(&format!(" {bind} ")), "{line}");
+            let at = |s: &str| line.find(s).unwrap();
+            assert!(at("--tmpfs /tmp") < at(bind) && at("--bind /s/tmp ") < at("--bind /s/tmp/home "));
         }
     }
 }

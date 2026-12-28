@@ -9,6 +9,23 @@
 //!   symlinks, verifying symlink target digests, and failing closed on unsupported platforms.
 //! - Resumable 1 MiB chunked mTLS HTTPS upload/download querying server offset before resuming!
 
+mod baseline;
+mod candidate;
+mod plumbing;
+mod reconcile;
+
+pub use baseline::{
+    BaselineManifest, BaselineSource, ComposeOutcome, ComposedBaseline, GitObjectFormat,
+    MultiMergeBasePolicy, UpstreamArtifact, compose_baseline_deterministic,
+};
+pub use candidate::{
+    BuildCandidateOutcome, BuildCandidateSpec, CandidateBuild, CandidateSource, IntegrationDiff,
+    MAX_INTEGRATION_DIFF_BYTES, build_candidate_readonly,
+};
+pub use reconcile::{
+    DurablePublishReceipt, PublishReconcileOutcome, PublisherRecord, reconcile_publish_after_disconnect,
+};
+
 use crate::{
     Result, RunnerError,
     isolation::{PlatformIsolation, run_sandboxed_command, run_sandboxed_command_async},
@@ -1393,13 +1410,26 @@ pub fn extract_restricted_snapshot(snapshot_bytes: &[u8], dest_dir: &Path) -> Re
     Ok(extract_restricted_snapshot_full(snapshot_bytes, dest_dir)?.included_paths)
 }
 
-/// Extracts a verified restricted snapshot into `dest_dir`, re-validating every entry path, digest
-/// (for BOTH files AND symlink targets!), `deleted_paths`, symlink containment, case collision,
-/// and platform support (P0-4, P1-11).
-pub fn extract_restricted_snapshot_full(
-    snapshot_bytes: &[u8],
-    dest_dir: &Path,
-) -> Result<ExtractedRestrictedSnapshot> {
+enum SnapshotContent {
+    File { data: Vec<u8>, executable: bool },
+    Symlink { target: String },
+}
+
+struct SnapshotFile {
+    path: String,
+    content: SnapshotContent,
+}
+
+/// A restricted snapshot whose paths and digests have been checked.
+struct DecodedSnapshot {
+    files: Vec<SnapshotFile>,
+    deleted_paths: Vec<String>,
+    omitted_items: Vec<String>,
+}
+
+/// Validates every entry path, digest (for BOTH files AND symlink targets!), `deleted_paths`,
+/// symlink containment and case collision (P0-4, P1-11).
+fn decode_restricted_snapshot(snapshot_bytes: &[u8]) -> Result<DecodedSnapshot> {
     let payload: RestrictedSnapshotPayload = serde_json::from_slice(snapshot_bytes)?;
     if payload.version != 1 {
         return Err(RunnerError::Snapshot(format!(
@@ -1407,9 +1437,8 @@ pub fn extract_restricted_snapshot_full(
             payload.version
         )));
     }
-    fs::create_dir_all(dest_dir)?;
     let mut lower_seen = BTreeSet::new();
-    let mut extracted = Vec::new();
+    let mut files = Vec::new();
     for entry in payload.entries {
         let rel = normalize_relative_path(&entry.path)
             .map_err(|e| RunnerError::Snapshot(format!("unsafe path {}: {e}", entry.path)))?;
@@ -1420,11 +1449,7 @@ pub fn extract_restricted_snapshot_full(
         if !lower_seen.insert(lower) {
             return Err(RunnerError::Snapshot(format!("case-insensitive path collision on extract: {rel}")));
         }
-        let target_path = dest_dir.join(&rel);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match entry.kind.as_str() {
+        let content = match entry.kind.as_str() {
             "file" => {
                 let raw_b64 = entry
                     .content_b64
@@ -1436,14 +1461,7 @@ pub fn extract_restricted_snapshot_full(
                 if actual != entry.sha256 {
                     return Err(RunnerError::Snapshot(format!("sha256 mismatch extracting {rel}")));
                 }
-                fs::write(&target_path, &data)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = if entry.executable { 0o755 } else { 0o644 };
-                    fs::set_permissions(&target_path, fs::Permissions::from_mode(mode))?;
-                }
-                extracted.push(rel);
+                SnapshotContent::File { data, executable: entry.executable }
             }
             "symlink" => {
                 let link_target = entry
@@ -1459,22 +1477,13 @@ pub fn extract_restricted_snapshot_full(
                         "unsafe symlink target {link_target:?} for {rel}"
                     )));
                 }
-                #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&link_target, &target_path)?;
-                    extracted.push(rel);
-                }
-                #[cfg(not(unix))]
-                {
-                    return Err(RunnerError::Snapshot(format!(
-                        "symlinks are unsupported on this platform; refusing to silently skip {rel}"
-                    )));
-                }
+                SnapshotContent::Symlink { target: link_target }
             }
             other => {
                 return Err(RunnerError::Snapshot(format!("unsupported snapshot entry kind {other:?}")));
             }
-        }
+        };
+        files.push(SnapshotFile { path: rel, content });
     }
     let mut deleted_paths = Vec::new();
     for raw_del in payload.deleted_paths {
@@ -1493,10 +1502,49 @@ pub fn extract_restricted_snapshot_full(
         }
         deleted_paths.push(rel);
     }
+    Ok(DecodedSnapshot { files, deleted_paths, omitted_items: payload.omitted_items })
+}
+
+/// Extracts a verified restricted snapshot into `dest_dir`. Nothing is written unless all of it
+/// is valid; symlinks fail where the platform does not support them (P0-4, P1-11).
+pub fn extract_restricted_snapshot_full(
+    snapshot_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<ExtractedRestrictedSnapshot> {
+    let snapshot = decode_restricted_snapshot(snapshot_bytes)?;
+    fs::create_dir_all(dest_dir)?;
+    let mut extracted = Vec::new();
+    for SnapshotFile { path: rel, content } in snapshot.files {
+        let target_path = dest_dir.join(&rel);
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match content {
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            SnapshotContent::File { data, executable } => {
+                fs::write(&target_path, &data)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = if executable { 0o755 } else { 0o644 };
+                    fs::set_permissions(&target_path, fs::Permissions::from_mode(mode))?;
+                }
+            }
+            #[cfg(unix)]
+            SnapshotContent::Symlink { target } => std::os::unix::fs::symlink(&target, &target_path)?,
+            #[cfg(not(unix))]
+            SnapshotContent::Symlink { .. } => {
+                return Err(RunnerError::Snapshot(format!(
+                    "symlinks are unsupported on this platform; refusing to silently skip {rel}"
+                )));
+            }
+        }
+        extracted.push(rel);
+    }
     Ok(ExtractedRestrictedSnapshot {
         included_paths: extracted,
-        deleted_paths,
-        omitted_items: payload.omitted_items,
+        deleted_paths: snapshot.deleted_paths,
+        omitted_items: snapshot.omitted_items,
     })
 }
 
@@ -1527,7 +1575,7 @@ pub async fn upload_artifact_bytes(identity: &PairedIdentity, session: &str, byt
     Ok(uploaded)
 }
 
-async fn wait_or_cancel<T, Fut>(
+pub(crate) async fn wait_or_cancel<T, Fut>(
     fut: Fut,
     cancel_rx: &watch::Receiver<bool>,
     stop_deadline_rx: &watch::Receiver<Option<Instant>>,

@@ -3,6 +3,8 @@
 //!   exponential-backoff auto-reconnect and unacked chunk/report retransmission.
 //! - Persists attempt claims in local SQLite (`RunnerDb`) before launching execution.
 //! - Enforces honest platform isolation probing and conservative stop-line termination proof.
+//! - Freezes after sleep or a clock anomaly until Home has confirmed epoch and leases.
+//! - Composes baselines and builds publish candidates without touching the target repository.
 //! - Supports isolated Git incremental bundle handoff, restricted snapshots, sandboxed
 //!   independent verification, resumable 1 MiB chunked uploads, and safe CAS branch publish.
 
@@ -41,21 +43,28 @@ pub enum RunnerError {
 pub type Result<T> = std::result::Result<T, RunnerError>;
 
 pub use agent::{
-    BoxFuture, RunnerAgent, RunnerConfig, RunnerHandle, TaskExecutionContext, TaskExecutionOutput,
-    TaskExecutor, TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
+    BoxFuture, RunnerAgent, RunnerConfig, RunnerHandle, SelfVerifyGrant, TaskExecutionContext,
+    TaskExecutionOutput, TaskExecutor, TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
 };
 pub use handoff::{
-    ArtifactManifest, BundleVerificationResult, ExtractedRestrictedSnapshot, GitHandoffSession, HandoffKind,
-    RestrictedSnapshotBundle, create_git_bundle_from_worktree, create_git_bundle_from_worktree_scoped,
+    ArtifactManifest, BaselineManifest, BaselineSource, BuildCandidateOutcome, BuildCandidateSpec,
+    BundleVerificationResult, CandidateBuild, CandidateSource, ComposeOutcome, ComposedBaseline,
+    DurablePublishReceipt, ExtractedRestrictedSnapshot, GitHandoffSession, GitObjectFormat, HandoffKind,
+    IntegrationDiff, MAX_INTEGRATION_DIFF_BYTES, MultiMergeBasePolicy, PublishReconcileOutcome,
+    PublisherRecord, RestrictedSnapshotBundle, UpstreamArtifact, build_candidate_readonly,
+    compose_baseline_deterministic, create_git_bundle_from_worktree, create_git_bundle_from_worktree_scoped,
     create_git_bundle_from_worktree_scoped_async, create_restricted_snapshot,
     create_restricted_snapshot_from_git_commit, create_restricted_snapshot_with_baseline,
     download_artifact_bytes, download_artifact_with_retry, extract_restricted_snapshot,
-    extract_restricted_snapshot_full, is_immutable_git_oid, safe_cas_publish_bundle,
-    safe_cas_publish_restricted_snapshot, upload_artifact_bytes, upload_artifact_with_resume_retry,
-    verify_git_bundle_in_isolated_repo, verify_git_bundle_in_isolated_repo_async,
-    verify_git_bundle_in_isolated_repo_checked, verify_restricted_snapshot_in_isolated_dir,
-    verify_restricted_snapshot_in_isolated_dir_async, verify_restricted_snapshot_in_isolated_dir_checked,
+    extract_restricted_snapshot_full, is_immutable_git_oid, reconcile_publish_after_disconnect,
+    safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot, upload_artifact_bytes,
+    upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo,
+    verify_git_bundle_in_isolated_repo_async, verify_git_bundle_in_isolated_repo_checked,
+    verify_restricted_snapshot_in_isolated_dir, verify_restricted_snapshot_in_isolated_dir_async,
+    verify_restricted_snapshot_in_isolated_dir_checked,
 };
 pub use isolation::{
-    PlatformIsolation, probe_platform_isolation, run_sandboxed_command, run_sandboxed_command_async,
+    ClockAnomaly, ClockJumpMonitor, FreezeGate, PlatformIsolation, SandboxMode, Wsl2QualificationConfig,
+    probe_platform_isolation, probe_platform_isolation_with_wsl2, run_sandboxed_command,
+    run_sandboxed_command_async, run_sandboxed_command_async_in_mode, run_sandboxed_command_in_mode,
 };
