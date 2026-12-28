@@ -447,8 +447,7 @@ impl AgentAdapter for ClaudeAdapter {
         let mut reader = Reader::new(secrets, started);
         let on_event = &mut *ctx.on_event;
         let mut on_stdout = |bytes: &[u8]| reader.push(bytes, on_event);
-        let (record, ran) = (&mut *ctx.on_spawn, ctx.started);
-        let mut on_spawn = |pid| record(pid);
+        let ran = ctx.started;
         // P0 #4: Revalidate egress grant AND stop_deadline IMMEDIATELY BEFORE releasing the start gate!
         let mut pre_release = || {
             if Instant::now() >= stop_deadline {
@@ -487,7 +486,7 @@ impl AgentAdapter for ClaudeAdapter {
         let hooks = Hooks {
             stdin: Some(request.prompt.as_bytes().to_vec()),
             cancel: Some(ctx.cancel),
-            on_spawn: Some(&mut on_spawn),
+            on_spawn: Some(&mut *ctx.on_spawn),
             pre_release_check: Some(&mut pre_release),
             on_cutoff: Some(&mut on_cutoff),
             on_stdout: Some(&mut on_stdout),
@@ -497,12 +496,16 @@ impl AgentAdapter for ClaudeAdapter {
         };
         // Compute effective timeout AFTER `self.args(...)` (which may run `probe()`).
         let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
-        let out = supervisor::run(cmd, Limits::new(effective_timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
+        let out = supervisor::run_with_proof(
+            cmd,
+            Limits::new(effective_timeout, 16 * 1024 * 1024, 1024 * 1024),
+            hooks,
+        );
         // P0 #4: Bound cutoff completion strictly within the absolute `stop_deadline`!
         let cutoff_result = cutoff.trigger_bounded(stop_deadline);
         reader.finish(&mut *ctx.on_event);
         ctx.log.push_str(&reader.log.text);
-        let out = out?;
+        let out = request.control.supervised_result(out, &cutoff_result)?;
         let stderr = redact(&String::from_utf8_lossy(&out.stderr), secrets);
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
@@ -515,11 +518,14 @@ impl AgentAdapter for ClaudeAdapter {
             .into_owned();
         let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
         let exit_proof = match effective_cutoff {
+            Ok(()) if out.reap_unproven => ProcessExitProof::Indeterminate {
+                reason: "child teardown did not finish before stop_deadline".into(),
+            },
             Ok(()) => {
                 let recorded = out.root_pid.as_slice();
                 let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
-                } else if recorded.is_empty() || out.reap_unproven {
+                } else if recorded.is_empty() {
                     DescendantCoverage::Unproven
                 } else if cfg!(target_os = "macos") {
                     DescendantCoverage::MacOsSeatbeltTreeVerified {

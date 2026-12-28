@@ -287,7 +287,7 @@ impl M1Engine {
                 limits: Limits::new(self.limits.verify_timeout, MAX_LOG_BYTES, MAX_LOG_BYTES),
                 cancel: running.cancel(),
             };
-            test.run(command, &mut |pid| self.register(&dir.id, pid, None))
+            test.run(command, &mut |child| self.register(&dir.id, child, None))
         })();
         // The directory stays registered and in place while a process may still use it.
         self.confirm_ended(&dir.id)?;

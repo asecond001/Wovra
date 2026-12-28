@@ -16,7 +16,7 @@ use crate::{
     isolation::{self, AgentBox, AgentNetworkMode, minimal_path},
     process::{self, DescendantCoverage, ProcessExitProof},
     sandbox::WorkspaceGuard,
-    supervisor::{self, Hooks, Limits, Termination},
+    supervisor::{self, Hooks, Limits, SpawnHook, Termination},
     util::{clip, now_wall_ms},
 };
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,7 @@ pub struct RunContext<'a> {
     pub timeout: Duration,
     pub cancel: &'a AtomicBool,
     /// Records the process before it may run anything.
-    pub on_spawn: &'a mut dyn FnMut(u32) -> Result<()>,
+    pub on_spawn: SpawnHook<'a>,
     /// Set once the engine really ran, so its cost counts. Stays `false` for every failure
     /// before that point.
     pub started: &'a Cell<bool>,
@@ -504,8 +504,7 @@ impl CodexAdapter {
         let mut events = EventReader::new(secrets);
         let on_event = &mut *ctx.on_event;
         let mut on_stdout = |bytes: &[u8]| events.push(bytes, started, on_event);
-        let (record, ran) = (&mut *ctx.on_spawn, ctx.started);
-        let mut on_spawn = |pid| record(pid);
+        let ran = ctx.started;
         // P0 #4: Revalidate egress grant AND stop_deadline IMMEDIATELY BEFORE releasing the start gate!
         let mut pre_release = || {
             if Instant::now() >= stop_deadline {
@@ -543,7 +542,7 @@ impl CodexAdapter {
         let hooks = Hooks {
             stdin: Some(prompt.as_bytes().to_vec()),
             cancel: Some(ctx.cancel),
-            on_spawn: Some(&mut on_spawn),
+            on_spawn: Some(&mut *ctx.on_spawn),
             pre_release_check: Some(&mut pre_release),
             on_cutoff: Some(&mut on_cutoff),
             on_stdout: Some(&mut on_stdout),
@@ -552,12 +551,16 @@ impl CodexAdapter {
             ..Hooks::default()
         };
         let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
-        let out = supervisor::run(cmd, Limits::new(effective_timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
+        let out = supervisor::run_with_proof(
+            cmd,
+            Limits::new(effective_timeout, 16 * 1024 * 1024, 1024 * 1024),
+            hooks,
+        );
         // P0 #4: Bound cutoff completion strictly within the absolute `stop_deadline`!
         let cutoff_result = cutoff.trigger_bounded(stop_deadline);
         events.finish(started, &mut *ctx.on_event);
         ctx.log.push_str(&events.log);
-        let out = out?;
+        let out = control.supervised_result(out, &cutoff_result)?;
         let stderr = redact(&String::from_utf8_lossy(&out.stderr), secrets);
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
@@ -570,11 +573,14 @@ impl CodexAdapter {
             .into_owned();
         let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
         let exit_proof = match effective_cutoff {
+            Ok(()) if out.reap_unproven => ProcessExitProof::Indeterminate {
+                reason: "child teardown did not finish before stop_deadline".into(),
+            },
             Ok(()) => {
                 let recorded = out.root_pid.as_slice();
                 let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
-                } else if recorded.is_empty() || out.reap_unproven {
+                } else if recorded.is_empty() {
                     DescendantCoverage::Unproven
                 } else if cfg!(target_os = "macos") {
                     DescendantCoverage::MacOsSeatbeltTreeVerified {

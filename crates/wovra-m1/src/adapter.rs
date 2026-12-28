@@ -9,6 +9,7 @@ use crate::{
     codex::{self, CodexAdapter, CodexConfig, EngineSpec, RunContext, StreamEvent},
     error::{ErrorCode, M1Error, Result, fail},
     process::ProcessExitProof,
+    supervisor::{Supervised, SupervisionError},
     util::{clip, now_wall_ms},
 };
 use serde::{Deserialize, Serialize};
@@ -1544,6 +1545,23 @@ impl TurnControl {
 
     pub(crate) fn set_exit_proof(&self, proof: ProcessExitProof) {
         *self.0.exit_proof.lock().unwrap_or_else(PoisonError::into_inner) = Some(proof);
+    }
+
+    /// Records proof on early supervisor errors after including the proxy cutoff result.
+    pub(crate) fn supervised_result(
+        &self,
+        result: std::result::Result<Supervised, SupervisionError>,
+        cutoff: &std::result::Result<(), String>,
+    ) -> Result<Supervised> {
+        result.map_err(|mut failure| {
+            if let Err(reason) = cutoff {
+                failure.mark_unconfirmed(&format!("proxy stream cutoff unproven: {reason}"));
+            }
+            if let Some(proof) = &failure.exit_proof {
+                self.set_exit_proof(proof.clone());
+            }
+            failure.into_error()
+        })
     }
 
     /// Returns the honest ADR-002 §2.4 [`ProcessExitProof`] captured on BOTH success and error paths.

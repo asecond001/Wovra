@@ -17,7 +17,7 @@ use wovra_m1::{
     ClaudeConfig, CodexAdapter, CodexConfig, EgressLaunchConfig, EgressProfile, EngineConfig, EngineSpec,
     ErrorCode, GraphStatus, M1Engine, M1Error, NewTask, NodeStatus, PersistedSessionRecord,
     PersistedSessionRegistry, PinnedAdapterArtifact, ProxyCutoffHook, ResumeBoundaryKey, RunLimits,
-    TaskGraph, TurnControl, codex::RunContext, discover_all_adapters,
+    TaskGraph, TurnControl, codex::RunContext, discover_all_adapters, supervisor::SpawnHook,
 };
 
 const KEY: &str = "sk-ant-api03-0123456789abcdefghijkl";
@@ -179,6 +179,16 @@ fn turn(
     adapter: &dyn AgentAdapter,
     f: &Fixture,
     request: &AgentTurnRequest,
+    on_event: impl FnMut(&str, &str),
+) -> (Result<AgentTurnResult, M1Error>, bool, String) {
+    turn_with_spawn(adapter, f, request, &mut |_| Ok(()), on_event)
+}
+
+fn turn_with_spawn(
+    adapter: &dyn AgentAdapter,
+    f: &Fixture,
+    request: &AgentTurnRequest,
+    on_spawn: SpawnHook<'_>,
     mut on_event: impl FnMut(&str, &str),
 ) -> (Result<AgentTurnResult, M1Error>, bool, String) {
     let dir = f.dir.join("turn");
@@ -195,7 +205,7 @@ fn turn(
             allowed_write: &["a.txt".into()],
             timeout: Duration::from_secs(30),
             cancel: &cancel,
-            on_spawn: &mut |_| Ok(()),
+            on_spawn,
             started: &started,
             on_event: &mut |ev| on_event(&ev.event_type, &ev.preview),
             log: &mut log,
@@ -2308,6 +2318,7 @@ fn subscription_grant_revoked_before_start_gate_release_aborts_before_exec() {
         },
     );
     assert_eq!(code(res), ErrorCode::PolicyDenied);
+    assert_eq!(request.control.exit_proof(), Some(wovra_m1::ProcessExitProof::Stopped));
     assert!(!started.get(), "turn must NOT be marked started when pre_release_check fails");
     std::thread::sleep(Duration::from_millis(100));
     assert!(!marker.exists(), "child binary MUST NEVER execute past the start gate after lock/revocation");
@@ -2736,6 +2747,15 @@ done()";
 
 #[test]
 fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
+    check_delayed_cutoff_for_claude_and_codex(false);
+}
+
+#[test]
+fn delayed_cutoff_preserves_unconfirmed_exit_after_claude_and_codex_registration_errors() {
+    check_delayed_cutoff_for_claude_and_codex(true);
+}
+
+fn check_delayed_cutoff_for_claude_and_codex(registration_fails: bool) {
     use std::collections::BTreeSet;
     use wovra_proxy::{
         AttemptRegistration, BudgetSubAllowance, CredentialVault, ProviderAuth, SecretString,
@@ -2782,8 +2802,33 @@ fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
         (handle, tok_claude, tok_codex)
     });
 
-    // 1. Claude: 600ms stop_deadline + 1.6s delayed cutoff hook MUST return near 600ms (< 1.2s)
-    //    with ProcessUnconfirmed + Indeterminate (NEVER blocking 2.2s+!).
+    let mut register = |child: wovra_m1::RecordedProcess| {
+        assert!(child.pid > 0 && !child.start.is_empty());
+        if registration_fails {
+            Err(M1Error::new(ErrorCode::Io, "simulated registration IO failure"))
+        } else {
+            Ok(())
+        }
+    };
+    let check = |engine,
+                 result: Result<AgentTurnResult, M1Error>,
+                 started,
+                 control: &TurnControl,
+                 begun: Instant| {
+        let elapsed = begun.elapsed();
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ProcessUnconfirmed, "{engine}: {error}");
+        assert!(elapsed <= Duration::from_millis(650), "{engine} exceeded the 600 ms deadline: {elapsed:?}");
+        let Some(wovra_m1::ProcessExitProof::Indeterminate { reason }) = control.exit_proof() else {
+            panic!("{engine} exit proof was {:?}", control.exit_proof());
+        };
+        assert!(reason.contains("proxy stream cutoff unproven"), "{engine}: {reason}");
+        if registration_fails {
+            assert!(!started, "{engine} ran after registration failed");
+            assert!(error.message().contains("ERR_IO: simulated registration IO failure"), "{error}");
+            assert!(reason.contains("simulated registration IO failure"), "{engine}: {reason}");
+        }
+    };
     let slow_hook = || {
         ProxyCutoffHook::new(|| {
             std::thread::sleep(Duration::from_millis(1600));
@@ -2801,7 +2846,7 @@ fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
     let _ = claude_adapter.info(); // warm up probe
     let claude_ctrl = TurnControl::default();
     let begun_claude = Instant::now();
-    let (res_claude, _, _) = turn(
+    let (res_claude, started, _) = turn_with_spawn(
         &claude_adapter,
         &f,
         &AgentTurnRequest {
@@ -2813,21 +2858,14 @@ fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
                 attempt_id: "att-delay-claude".into(),
                 fence: 1,
             }),
-            stop_deadline: Some(Instant::now() + Duration::from_millis(600)),
+            stop_deadline: Some(begun_claude + Duration::from_millis(600)),
             ..Default::default()
         },
+        &mut register,
         |_, _| {},
     );
-    assert_eq!(code(res_claude), ErrorCode::ProcessUnconfirmed);
-    assert!(
-        begun_claude.elapsed() <= Duration::from_millis(650),
-        "claude delayed cutoff overran 600ms stop_deadline: {:?}",
-        begun_claude.elapsed()
-    );
-    assert!(matches!(claude_ctrl.exit_proof(), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
+    check("Claude", res_claude, started, &claude_ctrl, begun_claude);
 
-    // 2. Codex: 600ms stop_deadline + 1.6s delayed cutoff hook MUST return near 600ms (< 1.2s)
-    //    with ProcessUnconfirmed + Indeterminate (NEVER blocking 2.2s+!).
     fs::remove_dir_all(f.dir.join("turn")).unwrap();
     let codex_bin = f.dir.join("fake-codex-delay-cutoff.sh");
     script(
@@ -2844,7 +2882,7 @@ fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
         CodexAdapter::with_egress(CodexConfig { binary: Some(codex_bin), auth_home: None }, codex_egress);
     let codex_ctrl = TurnControl::default();
     let begun_codex = Instant::now();
-    let (res_codex, _, _) = turn(
+    let (res_codex, started, _) = turn_with_spawn(
         &codex_adapter,
         &f,
         &AgentTurnRequest {
@@ -2856,18 +2894,13 @@ fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
                 attempt_id: "att-delay-codex".into(),
                 fence: 1,
             }),
-            stop_deadline: Some(Instant::now() + Duration::from_millis(600)),
+            stop_deadline: Some(begun_codex + Duration::from_millis(600)),
             ..Default::default()
         },
+        &mut register,
         |_, _| {},
     );
-    assert_eq!(code(res_codex), ErrorCode::ProcessUnconfirmed);
-    assert!(
-        begun_codex.elapsed() <= Duration::from_millis(650),
-        "codex delayed cutoff overran 600ms stop_deadline: {:?}",
-        begun_codex.elapsed()
-    );
-    assert!(matches!(codex_ctrl.exit_proof(), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
+    check("Codex", res_codex, started, &codex_ctrl, begun_codex);
     handle.shutdown();
 }
 

@@ -508,8 +508,12 @@ impl M1Engine {
 
     /// Stores the identity of a child that is waiting to be let go. `phase` is the step of an
     /// attempt that begins with it.
-    pub(crate) fn register(&self, owner: &str, pid: u32, phase: Option<&str>) -> Result<()> {
-        let child = process::identify(pid)?;
+    pub(crate) fn register(
+        &self,
+        owner: &str,
+        child: process::RecordedProcess,
+        phase: Option<&str>,
+    ) -> Result<()> {
         let mut conn = self.db();
         let tx = conn.transaction()?;
         store::add_process(&tx, owner, &child)?;
@@ -774,7 +778,7 @@ impl M1Engine {
                 timeout: self.limits.engine_timeout,
                 cancel: &claim.control.cancel,
                 // Once the phase is stored, a crash leaves the cost undetermined.
-                on_spawn: &mut |pid| self.register(&claim.attempt_id, pid, Some("engine")),
+                on_spawn: &mut |child| self.register(&claim.attempt_id, child, Some("engine")),
                 started: &report.engine_started,
                 on_event: &mut |ev| on_event(&node.id, ev),
                 log: &mut report.log,
@@ -883,7 +887,7 @@ impl M1Engine {
                 limits: Limits::new(self.limits.verify_timeout, codex::MAX_LOG_BYTES, codex::MAX_LOG_BYTES),
                 cancel: &claim.control.cancel,
             };
-            let out = check.run(command, &mut |pid| self.register(&claim.attempt_id, pid, None))?;
+            let out = check.run(command, &mut |child| self.register(&claim.attempt_id, child, None))?;
             report.log.push_str(&format!(
                 "[verify `{command}` exit={}]\n{}{}",
                 out.exit_code, out.stdout, out.stderr

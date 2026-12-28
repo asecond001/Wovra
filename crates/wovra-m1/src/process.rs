@@ -12,7 +12,7 @@ use crate::supervisor::{self, Hooks, Limits};
 use crate::{
     error::{ErrorCode, Result, fail},
     fault,
-    supervisor::Termination,
+    supervisor::{Termination, run_bounded},
 };
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -214,10 +214,8 @@ fn table() -> Result<Vec<Entry>> {
     table_bounded(None)
 }
 
-/// Start time of a live child of ours, recorded before the child may do any work, strictly
-/// bounded by `deadline` when `Some` so `ps` never blocks past `stop_deadline` (P0 #4).
 #[cfg(unix)]
-pub(crate) fn identify_bounded(pid: u32, deadline: Option<Instant>) -> Result<Recorded> {
+fn identify(pid: u32, deadline: Option<Instant>) -> Result<Recorded> {
     let start = ps_bounded(&["-o", "lstart=", "-p", &pid.to_string()], deadline)?
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -226,12 +224,6 @@ pub(crate) fn identify_bounded(pid: u32, deadline: Option<Instant>) -> Result<Re
         return fail(ErrorCode::ProcessUnconfirmed, format!("process {pid} has no start time"));
     }
     Ok(Recorded { pid, start })
-}
-
-/// Start time of a live child of ours, recorded before the child may do any work.
-#[cfg(unix)]
-pub(crate) fn identify(pid: u32) -> Result<Recorded> {
-    identify_bounded(pid, None)
 }
 
 #[cfg(windows)]
@@ -249,7 +241,7 @@ fn query_windows_pid_alive(pid: u32) -> Result<bool> {
 }
 
 #[cfg(windows)]
-pub(crate) fn identify(pid: u32) -> Result<Recorded> {
+fn identify(pid: u32, _deadline: Option<Instant>) -> Result<Recorded> {
     if !query_windows_pid_alive(pid)? {
         return fail(
             ErrorCode::ProcessUnconfirmed,
@@ -260,18 +252,22 @@ pub(crate) fn identify(pid: u32) -> Result<Recorded> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn identify(pid: u32) -> Result<Recorded> {
+fn identify(pid: u32, _deadline: Option<Instant>) -> Result<Recorded> {
     fail(ErrorCode::ProcessUnconfirmed, format!("cannot probe process {pid} on this platform"))
 }
 
-#[cfg(windows)]
-pub(crate) fn identify_bounded(pid: u32, _deadline: Option<Instant>) -> Result<Recorded> {
-    identify(pid)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn identify_bounded(pid: u32, _deadline: Option<Instant>) -> Result<Recorded> {
-    identify(pid)
+/// Identifies a child waiting at the start gate using the caller's absolute deadline.
+pub(crate) fn identify_bounded(pid: u32, deadline: Option<Instant>) -> Result<Recorded> {
+    let probe = move || identify(pid, deadline);
+    match deadline {
+        Some(deadline) => run_bounded(deadline, probe).unwrap_or_else(|| {
+            fail(
+                ErrorCode::ProcessUnconfirmed,
+                format!("could not identify process {pid} before stop_deadline"),
+            )
+        }),
+        None => probe(),
+    }
 }
 
 #[cfg(unix)]
@@ -411,6 +407,15 @@ pub(crate) fn stop_owned_before_deadline(
     recorded: &[Recorded],
     stop_deadline: Instant,
 ) -> Result<()> {
+    let owner = owner.to_owned();
+    let recorded = recorded.to_vec();
+    run_bounded(stop_deadline, move || stop_owned(&owner, &recorded, stop_deadline)).unwrap_or_else(|| {
+        fail(ErrorCode::ProcessUnconfirmed, "an earlier process may still be running at stop_deadline")
+    })
+}
+
+#[cfg(unix)]
+fn stop_owned(owner: &str, recorded: &[Recorded], stop_deadline: Instant) -> Result<()> {
     let started = Instant::now();
     let settle_until = stop_deadline.min(started + SETTLE);
     loop {
@@ -536,9 +541,12 @@ where
     let proxy_result = close_proxy_streams();
     if let Err(reason) = proxy_result {
         // Best-effort kill even when proxy cutoff failed, but NEVER claim Stopped.
-        for r in recorded {
-            kill_tree(r.pid);
-        }
+        let recorded = recorded.to_vec();
+        run_bounded(stop_deadline, move || {
+            for r in recorded {
+                kill_tree(r.pid);
+            }
+        });
         return ProcessExitProof::Indeterminate {
             reason: format!("proxy streams could not be proven closed: {reason}"),
         };
@@ -553,7 +561,6 @@ where
 /// when `proxy_streams_closed == false`, `coverage` is [`DescendantCoverage::Unproven`],
 /// `pipes_cleanly_drained == false`, `recorded` is empty for a spawned attempt, or ANY recorded
 /// leader / known descendant cannot be proven gone before `stop_deadline`.
-#[cfg(unix)]
 pub fn prove_descendant_tree_exit(
     owner: &str,
     recorded: &[RecordedProcess],
@@ -565,6 +572,25 @@ pub fn prove_descendant_tree_exit(
     if !proxy_streams_closed {
         return ProcessExitProof::Indeterminate { reason: "proxy streams are not proven closed".into() };
     }
+    let owner = owner.to_owned();
+    let recorded = recorded.to_vec();
+    let known_descendants = known_descendants.to_vec();
+    run_bounded(stop_deadline, move || {
+        prove_exit(&owner, &recorded, &known_descendants, coverage, stop_deadline)
+    })
+    .unwrap_or_else(|| ProcessExitProof::Indeterminate {
+        reason: "stop_deadline reached before descendant exit could be proven".into(),
+    })
+}
+
+#[cfg(unix)]
+fn prove_exit(
+    owner: &str,
+    recorded: &[RecordedProcess],
+    known_descendants: &[RecordedProcess],
+    coverage: DescendantCoverage,
+    stop_deadline: Instant,
+) -> ProcessExitProof {
     match coverage {
         DescendantCoverage::Unproven => {
             for r in recorded.iter().chain(known_descendants.iter()) {
@@ -708,17 +734,13 @@ pub fn prove_descendant_tree_exit(
 /// containment, `tasklist` alone cannot prove full descendant coverage, so ONLY `NeverSpawned`
 /// (with empty PIDs) or `PidNamespaceOrCgroupV2` (confirmed absent) may return `Stopped`.
 #[cfg(windows)]
-pub fn prove_descendant_tree_exit(
+fn prove_exit(
     owner: &str,
     recorded: &[RecordedProcess],
     known_descendants: &[RecordedProcess],
     coverage: DescendantCoverage,
-    proxy_streams_closed: bool,
     stop_deadline: Instant,
 ) -> ProcessExitProof {
-    if !proxy_streams_closed {
-        return ProcessExitProof::Indeterminate { reason: "proxy streams are not proven closed".into() };
-    }
     match coverage {
         DescendantCoverage::NeverSpawned => {
             if recorded.is_empty() && known_descendants.is_empty() {
@@ -773,17 +795,13 @@ pub fn prove_descendant_tree_exit(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn prove_descendant_tree_exit(
+fn prove_exit(
     _owner: &str,
     recorded: &[RecordedProcess],
     known_descendants: &[RecordedProcess],
     coverage: DescendantCoverage,
-    proxy_streams_closed: bool,
     _stop_deadline: Instant,
 ) -> ProcessExitProof {
-    if !proxy_streams_closed {
-        return ProcessExitProof::Indeterminate { reason: "proxy cutoff unproven".into() };
-    }
     if coverage == DescendantCoverage::NeverSpawned && recorded.is_empty() && known_descendants.is_empty() {
         ProcessExitProof::Stopped
     } else {
@@ -831,7 +849,7 @@ mod tests {
     fn a_recorded_group_and_children_that_left_it_are_stopped() {
         let tag = "attempt-0000000000000000000000000000001a";
         let mut c = group("perl -MPOSIX -e 'setsid(); sleep 60' & sleep 60; :", tag);
-        let r = identify(c.id()).unwrap();
+        let r = identify_bounded(c.id(), None).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         let before = table().unwrap();
         let tree = with_descendants(&before, [c.id()].into());
@@ -858,7 +876,7 @@ mod tests {
     #[test]
     fn a_group_without_its_leader_or_a_mark_stays_unconfirmed() {
         let mut c = group("sleep 60 & exit 0", "no-mark");
-        let r = identify(c.id()).unwrap_or(Recorded { pid: c.id(), start: "x".into() });
+        let r = identify_bounded(c.id(), None).unwrap_or(Recorded { pid: c.id(), start: "x".into() });
         c.wait().unwrap();
         assert!(matches!(stop_leftover(OWNER, &[r]), Leftover::Unconfirmed(_)));
         assert!(table().unwrap().iter().any(|e| e.pgid == c.id()), "nothing was killed on a guess");
@@ -946,7 +964,7 @@ mod tests {
         //    - Under ProcessGroupOnly, kills observed group/descendants and STILL returns Indeterminate
         //      because setsid survivors cannot be ruled out without PID namespace / cgroup v2!
         let mut c0 = group("sleep 60", tag);
-        let r0 = identify(c0.id()).unwrap();
+        let r0 = identify_bounded(c0.id(), None).unwrap();
         let pg_proof = terminate_and_prove_exit(
             tag,
             &[r0],
@@ -960,7 +978,7 @@ mod tests {
 
         //    - Under PidNamespaceOrCgroupV2, once all members exit within stop_deadline -> Stopped!
         let mut c = group("perl -MPOSIX -e 'setsid(); sleep 60' & sleep 60; :", tag);
-        let r = identify(c.id()).unwrap();
+        let r = identify_bounded(c.id(), None).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         let proof = terminate_and_prove_exit(
             tag,
@@ -981,7 +999,7 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let desc = identify(survivor.id()).unwrap();
+        let desc = identify_bounded(survivor.id(), None).unwrap();
         // Already-expired stop_deadline -> cannot kill/prove exit within deadline -> Indeterminate!
         let timed_out = prove_descendant_tree_exit(
             tag2,

@@ -1264,7 +1264,7 @@ impl AgentAdapter for AcpAdapter {
             ..Hooks::default()
         };
         let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
-        let out = supervisor::run(cmd, Limits::new(effective_timeout, 0, 1024 * 1024), hooks);
+        let out = supervisor::run_with_proof(cmd, Limits::new(effective_timeout, 0, 1024 * 1024), hooks);
         // P0 #4: Bound cutoff completion strictly within the absolute `stop_deadline`!
         let cutoff_result = cutoff_guard.trigger_bounded(stop_deadline);
         let mut client = client.into_inner();
@@ -1276,7 +1276,7 @@ impl AgentAdapter for AcpAdapter {
         request.control.set_usage_summary(usage_summary.clone());
         let cancelled = cancelled || ctx.cancel.load(Ordering::SeqCst);
         ctx.log.push_str(&log.text);
-        let out = out?;
+        let out = request.control.supervised_result(out, &cutoff_result)?;
         let stderr = redact(&String::from_utf8_lossy(&out.stderr), secrets);
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
@@ -1293,6 +1293,9 @@ impl AgentAdapter for AcpAdapter {
             terminal_exit_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
         let exit_proof = match effective_cutoff {
+            Ok(()) if out.reap_unproven => ProcessExitProof::Indeterminate {
+                reason: "child teardown did not finish before stop_deadline".into(),
+            },
             Ok(()) if !term_failures.is_empty() => ProcessExitProof::Indeterminate {
                 reason: format!("terminal descendant exit unproven: {}", term_failures.join("; ")),
             },
@@ -1300,7 +1303,7 @@ impl AgentAdapter for AcpAdapter {
                 let recorded = out.root_pid.as_slice();
                 let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
-                } else if recorded.is_empty() || out.reap_unproven {
+                } else if recorded.is_empty() {
                     DescendantCoverage::Unproven
                 } else if cfg!(target_os = "macos") {
                     DescendantCoverage::MacOsSeatbeltTreeVerified {
@@ -2453,8 +2456,7 @@ impl Client<'_> {
             .into_owned();
         let thread = std::thread::spawn(move || {
             // P0 #2: Require positive PID registration BEFORE releasing the terminal start gate!
-            let mut on_spawn = |pid: u32| -> Result<()> {
-                let rec = process::identify(pid)?;
+            let mut on_spawn = |rec| -> Result<()> {
                 terminal_pids_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(rec);
                 Ok(())
             };

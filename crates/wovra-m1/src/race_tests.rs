@@ -592,7 +592,7 @@ fn an_interrupted_combo_test_is_confirmed_dead_before_the_next_one() {
     e.run_graph("g").unwrap();
     let dir = e.work.create(&e.db(), WorkdirKind::Integration, "g").unwrap();
     let mut child = sleeper(&dir.id);
-    e.register(&dir.id, child.id(), None).unwrap();
+    e.register(&dir.id, process::identify_bounded(child.id(), None).unwrap(), None).unwrap();
     drop(e);
 
     let fault = Fault::set("process.table", &dir.id, || fail(ErrorCode::ProcessTimeout, "simulated"));
@@ -628,7 +628,7 @@ fn an_attempt_that_may_still_run_is_neither_queued_nor_cleaned_up() {
             store::insert_attempt(tx, &id, "g", "w", 1, engine)
         })
         .unwrap();
-        e.register(&dir.id, child.id(), Some("engine")).unwrap();
+        e.register(&dir.id, process::identify_bounded(child.id(), None).unwrap(), Some("engine")).unwrap();
         drop(e);
 
         let fault = Fault::set("process.table", &dir.id, || fail(ErrorCode::ProcessTimeout, "simulated"));
@@ -669,7 +669,7 @@ fn a_decision_after_a_rebind_stops_nothing() {
         store::insert_attempt(tx, &id, "g", "w", 1, "codex")
     })
     .unwrap();
-    e.register(&dir.id, child.id(), Some("engine")).unwrap();
+    e.register(&dir.id, process::identify_bounded(child.id(), None).unwrap(), Some("engine")).unwrap();
     close(e);
 
     let fault = Fault::set("process.table", &dir.id, || fail(ErrorCode::ProcessTimeout, "simulated"));
@@ -753,9 +753,9 @@ fn a_worker_session_is_worth_only_what_the_store_says() {
 #[test]
 fn a_recorded_identity_matches_only_the_same_process() {
     let mut child = sleeper("identity");
-    let first = process::identify(child.id()).unwrap();
-    assert_eq!(process::identify(child.id()).unwrap(), first);
+    let first = process::identify_bounded(child.id(), None).unwrap();
+    assert_eq!(process::identify_bounded(child.id(), None).unwrap(), first);
     process::kill_tree(child.id());
     child.wait().unwrap();
-    assert_eq!(process::identify(first.pid).unwrap_err().code(), ErrorCode::ProcessUnconfirmed);
+    assert_eq!(process::identify_bounded(first.pid, None).unwrap_err().code(), ErrorCode::ProcessUnconfirmed);
 }
