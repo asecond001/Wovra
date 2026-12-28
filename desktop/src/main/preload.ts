@@ -18,6 +18,7 @@ ipcRenderer.on("wovra:flushRequest", async (_event, token: string) => {
 });
 
 const api: WovraBridge = Object.freeze<WovraBridge>({
+  // The trusted ping handler returns the daemon's reported role with the existing status fields.
   ping: () => ipcRenderer.invoke("wovra:ping"),
   page: (session, beforeOrd, limit) => ipcRenderer.invoke("wovra:page", session, beforeOrd, limit),
   bubbles: (session) => ipcRenderer.invoke("wovra:bubbles", session),

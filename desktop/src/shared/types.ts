@@ -89,11 +89,16 @@ export interface DraftSaved extends StoredDraft {
 
 export type CancelOutcome = "withdrawn" | "queued" | "notFound";
 
+export type DaemonRoleMode = "embedded-home" | "standalone-home" | "paired-remote";
+
 export interface PingInfo {
   pid: number;
+  accountId: string;
   workspace: string;
   dbPath: string;
   socketPath: string;
+  /** Role reported by wovrad. Null if the daemon does not report a recognized role. */
+  daemonRoleMode: DaemonRoleMode | null;
 }
 
 export interface ReplicaStats {

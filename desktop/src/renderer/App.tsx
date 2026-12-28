@@ -53,6 +53,21 @@ const EMPTY_DIFF: DiffSource = {
   totalBytes: 0,
 };
 
+const PAIRED_LAYOUT: LayoutConfig = {
+  ...SAFE_LAYOUT,
+  show_terminal: false,
+  root: {
+    type: "split",
+    id: "paired-workbench",
+    direction: "horizontal",
+    ratios: [0.6, 0.4],
+    children: [
+      { type: "panel", id: "paired-session", panel_type: "session", plugin_id: null },
+      { type: "panel", id: "paired-fleet", panel_type: "buddies", plugin_id: null },
+    ],
+  },
+};
+
 const readGraphs = (pendingOnly: boolean) => async (cursor: string | null) => {
   const page = await window.wovra.m1ListGraphs(cursor, pendingOnly);
   return { items: page.graphs, next: page.next_cursor };
@@ -202,7 +217,8 @@ export function App() {
     }
   };
 
-  const connected = overview !== null;
+  const connected = ping !== null;
+  const pairedRemote = ping?.daemonRoleMode === "paired-remote";
   const anyActive = overview?.graphs.some(isActive) ?? false;
   const refreshTail = timeline.refreshTail;
   useEffect(() => {
@@ -211,7 +227,8 @@ export function App() {
     let timer = 0;
     const tick = async () => {
       try {
-        await Promise.all([pollOverview(), refreshTail(), pollFleet()]);
+        if (pairedRemote) await refreshTail();
+        else await Promise.all([pollOverview(), refreshTail(), pollFleet()]);
         if (!stopped) setConnectionError(null);
       } catch (err) {
         if (!stopped) setConnectionError(errorText(err));
@@ -223,7 +240,7 @@ export function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [connected, anyActive, pollOverview, refreshTail, pollFleet]);
+  }, [connected, pairedRemote, anyActive, pollOverview, refreshTail, pollFleet]);
 
   // ------------------------------------------------------------ first connection
 
@@ -234,12 +251,13 @@ export function App() {
     const connect = async () => {
       try {
         const t0 = performance.now();
-        const [p, saved, ov] = await Promise.all([
-          window.wovra.ping(),
+        const p = await window.wovra.ping();
+        const isPaired = p.daemonRoleMode === "paired-remote";
+        const [saved, ov] = await Promise.all([
           window.wovra.draft(SESSION),
-          pollOverview(),
+          isPaired ? null : pollOverview(),
           loadTimeline(),
-          pollFleet(),
+          isPaired ? null : pollFleet(),
         ]);
         // Asked only after the draft was read: a message queued in between is then found here.
         const doc = decodeDraft(saved.text);
@@ -249,7 +267,7 @@ export function App() {
         draft.restore(doc, saved.version, queued);
         const unfinished = draft.pending;
         if (unfinished) setFollowUpTask((prev) => prev ?? unfinished.followUp);
-        setBuddyId((prev) => prev ?? ov.buddies[0]?.id ?? null);
+        setBuddyId((prev) => prev ?? ov?.buddies[0]?.id ?? null);
         setConnectionError(null);
         setStatus(
           (unfinished
@@ -257,7 +275,7 @@ export function App() {
             : doc.sends.length > 0
               ? "上次发送已确认入队，未重复发送 · "
               : "") +
-          `已连接 wovrad (PID ${p.pid}) · 工作区 ${ov.workspace_id} · 首屏 60 块 ${(
+          `已连接 wovrad (PID ${p.pid}) · 工作区 ${p.workspace} · 首屏 60 块 ${(
             performance.now() - t0
           ).toFixed(1)} ms`
         );
@@ -558,6 +576,11 @@ export function App() {
         />
       );
     }
+    if (pairedRemote && type === "buddies") {
+      return (
+        <FleetPanel fleet={fleet} fleetError={fleetError} onRefreshFleet={pollFleet} onStatus={setStatus} />
+      );
+    }
     if (!overview) return <div className="empty-hint">等待连接 wovrad…</div>;
     switch (type) {
       case "buddies":
@@ -682,46 +705,50 @@ export function App() {
     <div className="workbench" style={style}>
       <header className="topbar">
         <div className="topbar-left">
-          <strong>Wovra M1 工作台</strong>
-          <span className="host-trust-badge">
-            wovrad PID {ping?.pid ?? "—"} · 账户 {overview?.account_id ?? "未核验"} · 工作区{" "}
-            {overview?.workspace_id ?? "未核验"} · Codex{" "}
-            {overview?.codex.available ? (overview.codex.version ?? "ready") : "offline"}
+          <strong>{pairedRemote ? "Wovra 远端 Home 副本" : "Wovra M1 工作台"}</strong>
+          <span className="host-trust-badge" data-daemon-role={ping?.daemonRoleMode ?? undefined}>
+            wovrad PID {ping?.pid ?? "—"} · 账户 {ping?.accountId ?? "未核验"} · 工作区{" "}
+            {ping?.workspace ?? "未核验"}
+            {pairedRemote ? " · paired-remote" : overview && (
+              ` · Codex ${overview.codex.available ? (overview.codex.version ?? "ready") : "offline"}`
+            )}
           </span>
         </div>
-        <div className="topbar-controls">
-          <div className="btn-group">
-            {overview?.layout_presets.map((p) => (
-              <button
-                key={p.preset_id}
-                data-preset={p.preset_id}
-                className={!layoutError && layout.preset_id === p.preset_id ? "active" : ""}
-                onClick={() => chooseLayout(p)}
-              >
-                {p.name}
-              </button>
-            ))}
+        {overview && (
+          <div className="topbar-controls">
+            <div className="btn-group">
+              {overview.layout_presets.map((p) => (
+                <button
+                  key={p.preset_id}
+                  data-preset={p.preset_id}
+                  className={!layoutError && layout.preset_id === p.preset_id ? "active" : ""}
+                  onClick={() => chooseLayout(p)}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+            <select
+              aria-label="主题选择"
+              value={theme?.id ?? ""}
+              onChange={(e) => {
+                const next = overview.theme_presets.find((t) => t.id === e.target.value);
+                if (next) void switchTheme(next);
+              }}
+            >
+              {overview.theme_presets.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => adjustLayout({ ...layout, show_terminal: !layout.show_terminal })}
+            >
+              {layout.show_terminal ? "隐藏终端" : "显示终端"}
+            </button>
           </div>
-          <select
-            aria-label="主题选择"
-            value={theme?.id ?? ""}
-            onChange={(e) => {
-              const next = overview?.theme_presets.find((t) => t.id === e.target.value);
-              if (next) void switchTheme(next);
-            }}
-          >
-            {overview?.theme_presets.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
-          </select>
-          <button
-            onClick={() => adjustLayout({ ...layout, show_terminal: !layout.show_terminal })}
-          >
-            {layout.show_terminal ? "隐藏终端" : "显示终端"}
-          </button>
-        </div>
+        )}
       </header>
 
       <div className="status-strip" role="status">
@@ -764,16 +791,18 @@ export function App() {
                 ? `恢复来源: ${fleet.old_home_id} (epoch ${fleet.old_home_epoch})。请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。`
                 : "请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。"}
           </span>
-          <button
-            className="host-secondary"
-            data-action="m3-open-fleet"
-            onClick={() => {
-              setLeftTab("fleet");
-              showPanel("buddies");
-            }}
-          >
-            前往多机与备份
-          </button>
+          {!pairedRemote && (
+            <button
+              className="host-secondary"
+              data-action="m3-open-fleet"
+              onClick={() => {
+                setLeftTab("fleet");
+                showPanel("buddies");
+              }}
+            >
+              前往多机与备份
+            </button>
+          )}
         </HostAlert>
       )}
       {layoutError && (
@@ -837,7 +866,7 @@ export function App() {
       )}
 
       <LayoutTree
-        layout={layout}
+        layout={pairedRemote ? PAIRED_LAYOUT : layout}
         renderPanel={renderPanel}
         tabLabel={tabLabel}
         onActivate={(tab) => showPanel(tab.panel_type, tab.id)}

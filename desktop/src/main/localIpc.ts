@@ -8,6 +8,7 @@ import type {
   BlockView,
   BubbleState,
   CancelOutcome,
+  DaemonRoleMode,
   DraftSaved,
   FollowUpInput,
   PageView,
@@ -36,6 +37,13 @@ export class LocalIpcError extends Error {
   ) {
     super(`${code}: ${message}`);
     this.name = "LocalIpcError";
+  }
+}
+
+/** The configured binding still matches, but its verified daemon process has restarted. */
+export class DaemonInstanceChangedError extends LocalIpcError {
+  constructor(socketPath: string) {
+    super("ERR_DAEMON_MISMATCH", `${socketPath} 上的 wovrad 已重启，请重新连接`);
   }
 }
 
@@ -140,11 +148,17 @@ function mapBubble(raw: Record<string, unknown>): PendingBubble {
 
 function mapPing(resp: Record<string, unknown>): PingInfo {
   const p = resp.ping as Record<string, unknown>;
+  const role = p.daemonRoleMode;
   return {
     pid: toNum(p.pid),
+    accountId: String(p.accountId ?? ""),
     workspace: String(p.workspace ?? ""),
     dbPath: String(p.dbPath ?? ""),
     socketPath: String(p.socketPath ?? ""),
+    daemonRoleMode:
+      role === "embedded-home" || role === "standalone-home" || role === "paired-remote"
+        ? role
+        : null,
   };
 }
 
@@ -557,12 +571,21 @@ export class LocalIpcClient {
   }
 }
 
+/** Select the role explicitly when starting a daemon, including on installs with an existing Home. */
+export function resolveDaemonRoleMode(env: NodeJS.ProcessEnv): DaemonRoleMode {
+  if (env.WOVRA_DAEMON_MODE === "paired-remote" || env.WOVRA_REMOTE_HOME_IDENTITY?.trim()) {
+    return "paired-remote";
+  }
+  return env.WOVRA_DAEMON_MODE === "standalone-home" ? "standalone-home" : "embedded-home";
+}
+
 export interface DaemonLaunchOptions {
   socketPath: string;
   dbPath: string;
   account: string;
   workspace: string;
   workspaceDir: string;
+  daemonRoleMode: DaemonRoleMode;
   daemonBinary: string;
   /** Null: next to the replica. */
   stateDir: string | null;
@@ -578,11 +601,14 @@ export interface DaemonLaunchOptions {
 /** Identity the daemon proved during the handshake. */
 export interface DaemonIdentity {
   pid: number;
+  daemonInstanceId: string;
+  daemonRoleMode: DaemonRoleMode;
   accountId: string;
   workspaceId: string;
   workspaceDir: string;
   dbPath: string;
-  localDeviceId: string;
+  /** The local M1 device is only present in Home modes. */
+  localDeviceId: string | null;
   /** Repository the workspace is bound to; empty if its directory is not one. */
   repoIdentity: string;
 }
@@ -631,8 +657,17 @@ export async function verifyDaemon(
   known: DaemonIdentity | null = null
 ): Promise<DaemonIdentity> {
   const pong = await call({ ping: {} });
+  const raw = pong.ping as Record<string, unknown> | undefined;
+  const mismatch = (detail: string) => new LocalIpcError(
+    "ERR_DAEMON_MISMATCH",
+    `${opts.socketPath} 上的 wovrad 与本窗口的配置不匹配（${detail}）`
+  );
+  if (!raw) throw mismatch("缺少 Ping 响应");
   const ping = mapPing(pong);
-  const ov = (m1Result(await call(m1Request("m1.overview", {}))) ?? {}) as Record<string, unknown>;
+  const role = ping.daemonRoleMode;
+  if (role !== opts.daemonRoleMode || (known && role !== known.daemonRoleMode)) {
+    throw mismatch(`daemonRoleMode: 守护进程为 ${role ?? "未知"}，本窗口需要 ${opts.daemonRoleMode}`);
+  }
 
   const problems: string[] = [];
   const same = (label: string, got: unknown, want: string, isPath: boolean) => {
@@ -642,47 +677,68 @@ export async function verifyDaemon(
       problems.push(`${label}: 守护进程为 ${got}，本窗口需要 ${want}`);
     }
   };
-  same("account", (pong.ping as Record<string, unknown>).accountId, opts.account, false);
-  same("account_id", ov.account_id, opts.account, false);
+  same("account", raw.accountId, opts.account, false);
   same("workspace", ping.workspace, opts.workspace, false);
   same("db_path", ping.dbPath, opts.dbPath, true);
-  same("workspace_id", ov.workspace_id, opts.workspace, false);
-  same("m1.db_path", ov.db_path, opts.dbPath, true);
-  same("workspace_dir", ov.workspace_dir, opts.workspaceDir, true);
-  // Empty means the directory is no Git repository; both replies must agree on that as well.
-  const pingRepo = (pong.ping as Record<string, unknown>).repoIdentity;
-  const repoIdentity = ov.repo_identity === null ? "" : ov.repo_identity;
-  if (typeof pingRepo !== "string" || typeof repoIdentity !== "string") {
-    problems.push("repo_identity 缺失");
-  } else if (pingRepo !== repoIdentity) {
-    problems.push(`repo_identity: ping 为 ${pingRepo || "空"}，overview 为 ${repoIdentity || "空"}`);
-  } else if (known && known.repoIdentity !== repoIdentity) {
-    problems.push(
-      `repo_identity: 本窗口已连接的仓库为 ${known.repoIdentity || "空"}，现在变为 ${repoIdentity || "空"}`
-    );
+  same("workspace_dir", raw.workspaceDir, opts.workspaceDir, true);
+  if (!Number.isInteger(ping.pid) || ping.pid <= 0) problems.push("pid 无效");
+  const instanceId = raw.daemonInstanceId;
+  if (typeof instanceId !== "string" || !instanceId.trim()) {
+    throw mismatch("daemonInstanceId 缺失，请退出正在运行的守护进程并使用新版本");
   }
-  // Came together with conditional draft saves. An earlier wovrad would silently ignore the
-  // condition and overwrite what another window stored.
-  if (typeof ov.memory_revision !== "number") {
-    problems.push("守护进程版本过旧，缺少 memory_revision；请退出它并使用新版本");
+  const repoIdentity = raw.repoIdentity;
+  if (typeof repoIdentity !== "string") throw mismatch("repo_identity 缺失");
+  if (known && known.repoIdentity !== repoIdentity) {
+    problems.push(`repo_identity: 本窗口已连接的仓库为 ${known.repoIdentity || "空"}，现在变为 ${repoIdentity || "空"}`);
   }
-  if (typeof ov.local_device_id !== "string" || !ov.local_device_id) {
-    problems.push("local_device_id 缺失");
+  if (problems.length > 0) throw mismatch(problems.join("；"));
+
+  let localDeviceId: string | null = null;
+  if (role === "paired-remote") {
+    // Both are local reads. Fleet status can require a live remote Home.
+    const status = (m1Result(await call(m1Request("m2.home.status", {}))) ?? {}) as Record<string, unknown>;
+    same("m2.workspace", status.workspace, opts.workspace, false);
+    same("m2.daemon_role_mode", status.daemon_role_mode, role, false);
+    if (status.running !== false) problems.push("配对副本不能运行本地 Home");
+    const stats = (await call({ stats: { session: "main" } })).stats as Record<string, unknown> | undefined;
+    if (typeof stats?.ready !== "boolean" || typeof stats.locked !== "boolean") {
+      problems.push("副本状态缺失");
+    }
+  } else {
+    const ov = (m1Result(await call(m1Request("m1.overview", {}))) ?? {}) as Record<string, unknown>;
+    same("account_id", ov.account_id, opts.account, false);
+    same("workspace_id", ov.workspace_id, opts.workspace, false);
+    same("m1.db_path", ov.db_path, opts.dbPath, true);
+    same("m1.workspace_dir", ov.workspace_dir, opts.workspaceDir, true);
+    // An empty identity denotes a workspace without a Git repository.
+    if ((ov.repo_identity === null ? "" : ov.repo_identity) !== repoIdentity) {
+      problems.push("Ping 和 M1 的 repo_identity 不一致");
+    }
+    if (typeof ov.memory_revision !== "number") {
+      problems.push("守护进程版本过旧，缺少 memory_revision；请退出它并使用新版本");
+    }
+    if (typeof ov.local_device_id === "string" && ov.local_device_id) {
+      localDeviceId = ov.local_device_id;
+    } else {
+      problems.push("local_device_id 缺失");
+    }
   }
-  if (problems.length > 0) {
-    throw new LocalIpcError(
-      "ERR_DAEMON_MISMATCH",
-      `${opts.socketPath} 上的 wovrad 不属于当前账户或工作区（${problems.join("；")}）`
-    );
+  if (problems.length > 0) throw mismatch(problems.join("；"));
+  if (known) {
+    if (known.localDeviceId !== localDeviceId) throw mismatch("本地设备标识发生变化");
+    if (known.daemonInstanceId !== instanceId) throw new DaemonInstanceChangedError(opts.socketPath);
+    if (known.pid !== ping.pid) throw mismatch("同一守护进程的 PID 发生变化");
   }
   return {
     pid: ping.pid,
+    daemonInstanceId: instanceId,
+    daemonRoleMode: role,
     accountId: opts.account,
-    workspaceId: String(ov.workspace_id),
-    workspaceDir: String(ov.workspace_dir),
+    workspaceId: opts.workspace,
+    workspaceDir: String(raw.workspaceDir),
     dbPath: ping.dbPath,
-    localDeviceId: String(ov.local_device_id),
-    repoIdentity: String(repoIdentity),
+    localDeviceId,
+    repoIdentity,
   };
 }
 
@@ -787,7 +843,8 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
       opts.socketPath,
       opts.protoPath,
       async (call) => {
-        identity = await verifyDaemon(opts, call, identity);
+        const verified = await verifyDaemon(opts, call, identity);
+        identity ??= verified;
       },
       resolveToken
     );
@@ -889,6 +946,7 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
   const child = spawn(
     opts.daemonBinary,
     [
+      "--mode", opts.daemonRoleMode,
       ...["--socket", opts.socketPath, "--db", opts.dbPath],
       ...["--workspace", opts.workspace, "--account", opts.account],
       ...(opts.stateDir === null ? [] : ["--state-dir", opts.stateDir]),

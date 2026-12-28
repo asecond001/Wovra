@@ -63,7 +63,10 @@ function handle(channel: string, arity: number, fn: (...args: unknown[]) => unkn
 /** Completes a scope with the identity the daemon proved, never with page-supplied IDs. */
 function resolveScope(scope: MemoryScopeInput, who: DaemonIdentity): MemoryScope {
   if (scope.kind === "project") return { kind: "project", project_id: who.workspaceId };
-  if (scope.kind === "buddy_private") return { ...scope, device_id: who.localDeviceId };
+  if (scope.kind === "buddy_private") {
+    if (!who.localDeviceId) throw new Error("ERR_ROLE_MODE_FORBIDDEN: local M1 memory is unavailable in paired-remote mode");
+    return { ...scope, device_id: who.localDeviceId };
+  }
   return scope;
 }
 
