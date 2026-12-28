@@ -1342,3 +1342,71 @@ async fn clock_jump_halts_active_command_and_active_upload_stream_until_revalida
     runner.stop().await;
     srv.stop().await;
 }
+
+/// Round-3 P0 (R2 #4): When a verification future or sandboxed command is NOT polled across its
+/// deadline (500ms deadline, 550ms shell test exiting 0, polling paused for 780ms), resuming poll
+/// MUST NEVER prefer `child.wait() == Ok(0)` / `passed = true` over the expired deadline — it
+/// MUST return `Err(RunnerError::Indeterminate(_))`!
+#[tokio::test]
+async fn delayed_poll_past_deadline_never_returns_passed_true() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let Some(iso) = isolation() else { return };
+
+    // 1. `verify_restricted_snapshot_in_workdir_async`: 500ms deadline, 550ms exit-0 script,
+    //    pause polling 780ms -> MUST return `Err(RunnerError::Indeterminate(_))`, NEVER `passed = true`!
+    let snap_src = tempfile::tempdir().unwrap();
+    fs::write(snap_src.path().join("slow_ok.sh"), "#!/bin/sh\nsleep 0.55\necho ok\nexit 0\n").unwrap();
+    let snap = create_restricted_snapshot(snap_src.path(), &["slow_ok.sh".into()]).unwrap();
+    let claimed = tempfile::tempdir().unwrap();
+    let (_c_tx, c_rx) = watch::channel(false);
+    let (_d_tx, d_rx) = watch::channel(Some(Instant::now() + Duration::from_millis(500)));
+
+    let allowed = vec!["slow_ok.sh".to_owned()];
+    let mut verify_fut = Box::pin(verify_restricted_snapshot_in_workdir_async(
+        &snap.bytes,
+        "sh slow_ok.sh",
+        &allowed,
+        claimed.path(),
+        &iso,
+        c_rx,
+        d_rx,
+    ));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let first_poll = verify_fut.as_mut().poll(&mut cx);
+    assert!(matches!(first_poll, Poll::Pending), "550ms verify script must be pending on first poll");
+
+    // Pause polling this future for 780ms so BOTH the 500ms deadline expires AND the 550ms child
+    // finishes with exit code 0 before the next poll!
+    std::thread::sleep(Duration::from_millis(780));
+
+    let verify_res = verify_fut.await;
+    assert!(
+        matches!(verify_res, Err(RunnerError::Indeterminate(_))),
+        "delayed poll past 500ms deadline must NEVER return passed=true; expected Indeterminate, got: {verify_res:?}"
+    );
+
+    // 2. Direct `run_sandboxed_command_async` with the exact same delayed-poll timeline ->
+    //    MUST return `Err(RunnerError::Indeterminate(_))`, NEVER `Ok(Output { status: 0 })`!
+    let work = tempfile::tempdir().unwrap();
+    let (_c2_tx, c2_rx) = watch::channel(false);
+    let (_d2_tx, d2_rx) = watch::channel(Some(Instant::now() + Duration::from_millis(500)));
+    let mut cmd_fut = Box::pin(run_sandboxed_command_async(
+        work.path(),
+        "/bin/sh",
+        &["-c", "sleep 0.55; echo ok; exit 0"],
+        &iso,
+        c2_rx,
+        d2_rx,
+    ));
+    let first_cmd_poll = cmd_fut.as_mut().poll(&mut cx);
+    assert!(matches!(first_cmd_poll, Poll::Pending));
+    std::thread::sleep(Duration::from_millis(780));
+    let cmd_res = cmd_fut.await;
+    assert!(
+        matches!(cmd_res, Err(RunnerError::Indeterminate(_))),
+        "delayed poll past deadline on run_sandboxed_command_async must return Indeterminate, got: {cmd_res:?}"
+    );
+}

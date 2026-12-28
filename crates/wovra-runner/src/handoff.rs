@@ -724,15 +724,35 @@ pub async fn verify_git_bundle_in_isolated_repo_async(
     }
 
     let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
+    let cancel_check = cancel_rx.clone();
+    let deadline_check = stop_deadline_rx.clone();
     let output =
         run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
             .await?;
+    ensure_verify_result_before_deadline(&cancel_check, &deadline_check)?;
     Ok(BundleVerificationResult {
         passed: output.status.success(),
         exit_code: output.status.code().unwrap_or(-1),
         result_commit,
         log_bytes: collect_output_logs(&output),
     })
+}
+
+/// Rechecks cancel & absolute deadline strictly BEFORE returning any `BundleVerificationResult`
+/// (Round-3 P0: never return `passed = true` when completion is observed at or after deadline).
+fn ensure_verify_result_before_deadline(
+    cancel_rx: &watch::Receiver<bool>,
+    stop_deadline_rx: &watch::Receiver<Option<Instant>>,
+) -> Result<()> {
+    if *cancel_rx.borrow() {
+        return Err(RunnerError::Indeterminate(
+            "verification cancelled before result could be accepted".into(),
+        ));
+    }
+    if stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() >= dl) {
+        return Err(RunnerError::Indeterminate("verification completed at or after stop_deadline".into()));
+    }
+    Ok(())
 }
 
 /// Async cancellable Git bundle verification executing strictly INSIDE a claimed, empty
@@ -780,9 +800,12 @@ pub async fn verify_git_bundle_in_workdir_async(
     }
 
     let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
+    let cancel_check = cancel_rx.clone();
+    let deadline_check = stop_deadline_rx.clone();
     let output =
         run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
             .await?;
+    ensure_verify_result_before_deadline(&cancel_check, &deadline_check)?;
     Ok(BundleVerificationResult {
         passed: output.status.success(),
         exit_code: output.status.code().unwrap_or(-1),
@@ -909,9 +932,12 @@ pub async fn verify_restricted_snapshot_in_isolated_dir_async(
     }
 
     let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
+    let cancel_check = cancel_rx.clone();
+    let deadline_check = stop_deadline_rx.clone();
     let output =
         run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
             .await?;
+    ensure_verify_result_before_deadline(&cancel_check, &deadline_check)?;
     Ok(BundleVerificationResult {
         passed: output.status.success(),
         exit_code: output.status.code().unwrap_or(-1),
@@ -952,9 +978,12 @@ pub async fn verify_restricted_snapshot_in_workdir_async(
     }
 
     let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
+    let cancel_check = cancel_rx.clone();
+    let deadline_check = stop_deadline_rx.clone();
     let output =
         run_sandboxed_command_async(&claimed, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
             .await?;
+    ensure_verify_result_before_deadline(&cancel_check, &deadline_check)?;
     Ok(BundleVerificationResult {
         passed: output.status.success(),
         exit_code: output.status.code().unwrap_or(-1),
@@ -1037,18 +1066,8 @@ pub fn safe_cas_publish_restricted_snapshot(
             "restricted snapshot was verified on frozen baseline {frozen_full}, refusing to replay onto different expected_target_head {expected_full}; re-verify on the new target head first"
         )));
     }
-    let target_ref_full = {
-        let mut c = git_safe(target_repo);
-        c.args(["rev-parse", "--verify", &format!("refs/heads/{target_branch}^{{commit}}")]);
-        git_output_ok(c, "resolve target branch head")
-            .map_err(|e| RunnerError::CasConflict(e.to_string()))?
-            .to_ascii_lowercase()
-    };
-    if target_ref_full != expected_full {
-        return Err(RunnerError::CasConflict(format!(
-            "target branch refs/heads/{target_branch} is at {target_ref_full}, expected frozen baseline {expected_full}"
-        )));
-    }
+    let (target_ref, publish_ref) =
+        validate_distinct_review_branch_name(target_repo, target_branch, publish_branch)?;
 
     let actual_snap_sha = hex(&sha256(snapshot_bytes));
     if actual_snap_sha != expected_snapshot_sha256.to_ascii_lowercase() {
@@ -1065,6 +1084,22 @@ pub fn safe_cas_publish_restricted_snapshot(
         allowed_paths,
     ) {
         return Err(RunnerError::CasConflict(msg));
+    }
+
+    // Acquire canonical per-ref exclusive publisher lock BEFORE any target-branch or HEAD ref
+    // reads so all ref reads and the atomic update-ref transaction share literal lock ordering!
+    let _lock = DurablePublisherLock::acquire(target_repo, &publish_ref)?;
+    let target_ref_full = {
+        let mut c = git_safe(target_repo);
+        c.args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")]);
+        git_output_ok(c, "resolve target branch head")
+            .map_err(|e| RunnerError::CasConflict(e.to_string()))?
+            .to_ascii_lowercase()
+    };
+    if target_ref_full != expected_full {
+        return Err(RunnerError::CasConflict(format!(
+            "target branch {target_ref} is at {target_ref_full}, expected frozen baseline {expected_full}"
+        )));
     }
 
     // P0-4: Touch ONLY declared `included_paths` (add/update) and `deleted_paths` (explicit delete)!
@@ -1128,9 +1163,10 @@ pub fn safe_cas_publish_restricted_snapshot(
     )?;
     let _ = handoff.cleanup_after_verifier_ack();
 
-    safe_cas_publish_bundle(
+    execute_atomic_cas_create_locked(
         target_repo,
-        target_branch,
+        &target_ref,
+        &publish_ref,
         publish_branch,
         &expected_full,
         &handoff.result_commit,
@@ -1157,7 +1193,9 @@ pub struct CandidateBundle<'a> {
     pub bundle_sha256: &'a str,
 }
 
-fn validate_distinct_review_branch(
+/// Validates branch names and syntax WITHOUT reading any Git refs (all ref/HEAD reads happen
+/// strictly inside [`DurablePublisherLock`]!).
+fn validate_distinct_review_branch_name(
     target_repo: &Path,
     target_branch: &str,
     publish_branch: &str,
@@ -1182,6 +1220,14 @@ fn validate_distinct_review_branch(
     if !valid_ref {
         return Err(RunnerError::CasConflict(format!("invalid publish_branch name {publish_branch:?}")));
     }
+    Ok((target_ref, publish_ref))
+}
+
+fn ensure_publish_ref_not_checked_out_locked(
+    target_repo: &Path,
+    publish_branch: &str,
+    publish_ref: &str,
+) -> Result<()> {
     // Check whether `publish_ref` is currently checked out as HEAD: NEVER touch a checked-out branch!
     let head_sym = git_output_ok(
         {
@@ -1192,22 +1238,24 @@ fn validate_distinct_review_branch(
         "read HEAD symbolic-ref",
     )
     .ok();
-    if head_sym.as_deref() == Some(publish_ref.as_str()) {
+    if head_sym.as_deref() == Some(publish_ref) {
         return Err(RunnerError::CasConflict(format!(
             "refusing to overwrite checked-out branch {publish_branch}; publish to a dedicated review branch (e.g. wovra/m3-<task>) to protect user worktree"
         )));
     }
-    Ok((target_ref, publish_ref))
+    Ok(())
 }
 
 fn execute_atomic_cas_create_locked(
     target_repo: &Path,
     target_ref: &str,
     publish_ref: &str,
+    publish_branch: &str,
     expected_target_head: &str,
     expected_candidate_sha: &str,
     bundle_bytes: &[u8],
 ) -> Result<String> {
+    ensure_publish_ref_not_checked_out_locked(target_repo, publish_branch, publish_ref)?;
     let tmp = tempfile::tempdir()?;
     let bundle_path = tmp.path().join("merge.bundle");
     fs::write(&bundle_path, bundle_bytes)?;
@@ -1307,10 +1355,12 @@ pub fn publish_preapproved_candidate_cas(
         )));
     }
     let (target_ref, publish_ref) =
-        validate_distinct_review_branch(target_repo, target_branch, publish_branch)?;
+        validate_distinct_review_branch_name(target_repo, target_branch, publish_branch)?;
 
-    // Acquire canonical per-ref exclusive publisher lock BEFORE persisting intent or touching Git.
+    // Acquire canonical per-ref exclusive publisher lock BEFORE any HEAD/ref reads, intent writes,
+    // or Git mutations!
     let lock = DurablePublisherLock::acquire(target_repo, &publish_ref)?;
+    ensure_publish_ref_not_checked_out_locked(target_repo, publish_branch, &publish_ref)?;
     let mut receipt = DurablePublishReceipt {
         effect_id: binding.effect_id.to_owned(),
         send_gen: binding.send_gen,
@@ -1328,6 +1378,7 @@ pub fn publish_preapproved_candidate_cas(
         target_repo,
         &target_ref,
         &publish_ref,
+        publish_branch,
         &expected_target_head,
         &expected_candidate_sha,
         candidate_bundle.bundle_bytes,
@@ -1358,12 +1409,13 @@ pub fn safe_cas_publish_bundle(
     let expected_target_head = require_immutable_git_oid(expected_target_head, "expected_target_head")?;
     let expected_candidate_sha = require_immutable_git_oid(expected_candidate_sha, "expected_candidate_sha")?;
     let (target_ref, publish_ref) =
-        validate_distinct_review_branch(target_repo, target_branch, publish_branch)?;
+        validate_distinct_review_branch_name(target_repo, target_branch, publish_branch)?;
     let _lock = DurablePublisherLock::acquire(target_repo, &publish_ref)?;
     execute_atomic_cas_create_locked(
         target_repo,
         &target_ref,
         &publish_ref,
+        publish_branch,
         &expected_target_head,
         &expected_candidate_sha,
         bundle_bytes,

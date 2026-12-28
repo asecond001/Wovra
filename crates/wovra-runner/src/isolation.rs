@@ -515,12 +515,20 @@ fn kill_trigger_for(stop_deadline: Instant) -> Instant {
 }
 
 /// Actively verifies that every process in `pgid` has exited (`kill -0 -- -pgid` reports ESRCH)
-/// strictly before `deadline`.
+/// strictly before `deadline` (rechecking `Instant::now() >= deadline` even when ESRCH is observed!).
 #[cfg(unix)]
 async fn verify_process_group_empty(pgid: u32, deadline: Instant) -> std::result::Result<(), String> {
     loop {
+        if Instant::now() >= deadline {
+            return Err(format!("process group {pgid} exit not proven before cutoff deadline"));
+        }
         match signal_process_group(pgid, "-0") {
-            SignalOutcome::NoSuchProcess => return Ok(()),
+            SignalOutcome::NoSuchProcess => {
+                if Instant::now() >= deadline {
+                    return Err(format!("process group {pgid} emptied only at or after cutoff deadline"));
+                }
+                return Ok(());
+            }
             SignalOutcome::Failed(why) => return Err(why),
             SignalOutcome::Delivered => {
                 if Instant::now() >= deadline {
@@ -564,15 +572,45 @@ async fn verify_process_group_empty(_pid: u32, _deadline: Instant) -> std::resul
     Err("Windows lacks full-descendant Job Object exit proof".into())
 }
 
-/// Kills the child process group, awaits OS reaping, and verifies BOTH process-group emptiness
-/// AND output pipe EOF cutoff strictly within ONE single original `stop_deadline` (ADR-002 §2.4,
-/// Round-2 P0 #4 — ZERO extra post-deadline grace!).
+/// Retains any unfinished child reap / process-group kill / pipe cleanup in a detached background
+/// reaper so the caller can return `Err(RunnerError::Indeterminate)` immediately at `stop_deadline`
+/// without leaking zombies or running unbounded `child.kill().await` inline (Round-3 P0).
+fn spawn_background_reaper(
+    mut child: Option<tokio::process::Child>,
+    pid: Option<u32>,
+    stdout_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+) {
+    tokio::spawn(async move {
+        #[cfg(any(unix, windows))]
+        if let Some(pgid) = pid {
+            let _ = kill_process_group_hard(pgid);
+        }
+        if let Some(ref mut ch) = child {
+            let _ = ch.start_kill();
+            let _ = ch.wait().await;
+        }
+        #[cfg(any(unix, windows))]
+        if let Some(pgid) = pid {
+            let _ = kill_process_group_hard(pgid);
+        }
+        for handle in [stdout_task, stderr_task].into_iter().flatten() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    });
+}
+
+/// Kills the child process group non-blockingly (`killpg` + `start_kill`, NEVER unbounded
+/// `ch.kill().await`), bounds OS reaping and pipe EOF verification strictly to ONE single
+/// original `stop_deadline`, retains any unfinished cleanup in [`spawn_background_reaper`], and
+/// rechecks `Instant::now() >= deadline` before returning `Ok(())` (ADR-002 §2.4, Round-3 P0).
 ///
 /// Returns `Ok(())` ONLY when full process-group termination AND output stream cutoff are
-/// proven strictly on or before `stop_deadline`; otherwise returns `Err(reason)` so the caller
-/// MUST propagate `Indeterminate` rather than falsely reporting `Stopped`.
+/// proven strictly BEFORE `stop_deadline`; otherwise returns `Err(reason)` so the caller
+/// MUST propagate `Indeterminate` rather than falsely reporting `Stopped` or `passed`.
 async fn terminate_and_verify_cutoff(
-    child: Option<&mut tokio::process::Child>,
+    mut child: Option<tokio::process::Child>,
     pid: Option<u32>,
     stdout_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
     stderr_task: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
@@ -587,13 +625,32 @@ async fn terminate_and_verify_cutoff(
     {
         unproven.push(why);
     }
-    if let Some(ch) = child {
-        let _ = ch.kill().await;
+    if let Some(ref mut ch) = child {
+        // Issue non-blocking kill signal ONLY — never `ch.kill().await`, which awaits reap unboundedly!
+        let _ = ch.start_kill();
+    }
+
+    if Instant::now() >= cutoff_deadline {
+        spawn_background_reaper(child.take(), pid, stdout_task.take(), stderr_task.take());
+        unproven.push("cutoff deadline already reached before reap and stream cutoff".into());
+        return Err(unproven.join("; "));
+    }
+
+    if let Some(mut ch) = child.take() {
         let rem = cutoff_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            spawn_background_reaper(Some(ch), pid, stdout_task.take(), stderr_task.take());
+            unproven.push("child process failed to reap before stop_deadline".into());
+            return Err(unproven.join("; "));
+        }
         match tokio::time::timeout(rem, ch.wait()).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => unproven.push(format!("child reap failed: {e}")),
-            Err(_) => unproven.push("child process failed to reap before stop_deadline".into()),
+            Err(_) => {
+                spawn_background_reaper(Some(ch), pid, stdout_task.take(), stderr_task.take());
+                unproven.push("child process failed to reap before stop_deadline".into());
+                return Err(unproven.join("; "));
+            }
         }
     }
     #[cfg(any(unix, windows))]
@@ -608,12 +665,18 @@ async fn terminate_and_verify_cutoff(
     for (name, task) in [("stdout", stdout_task), ("stderr", stderr_task)] {
         if let Some(mut handle) = task.take() {
             let rem = cutoff_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                spawn_background_reaper(None, pid, Some(handle), None);
+                unproven.push(format!(
+                    "{name} stream remained open past cutoff deadline (possible escaped descendant)"
+                ));
+                continue;
+            }
             match tokio::time::timeout(rem, &mut handle).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => unproven.push(format!("{name} pipe task failed: {e}")),
                 Err(_) => {
-                    handle.abort();
-                    let _ = handle.await;
+                    spawn_background_reaper(None, pid, Some(handle), None);
                     unproven.push(format!(
                         "{name} stream remained open past cutoff deadline (possible escaped descendant)"
                     ));
@@ -622,10 +685,9 @@ async fn terminate_and_verify_cutoff(
         }
     }
 
-    if let Some(dl) = stop_deadline
-        && Instant::now() > dl
-    {
-        unproven.push("termination and stream cutoff overran original stop_deadline".into());
+    if Instant::now() >= cutoff_deadline {
+        spawn_background_reaper(None, pid, None, None);
+        unproven.push("termination and stream cutoff reached or overran original stop_deadline".into());
     }
 
     if unproven.is_empty() { Ok(()) } else { Err(unproven.join("; ")) }
@@ -739,7 +801,7 @@ pub async fn run_sandboxed_command_async_in_mode(
                 SignalOutcome::Failed(why) => {
                     let orig_dl = *stop_deadline_rx.borrow();
                     let cutoff = terminate_and_verify_cutoff(
-                        Some(&mut child),
+                        Some(child),
                         child_pid,
                         &mut stdout_task,
                         &mut stderr_task,
@@ -761,7 +823,7 @@ pub async fn run_sandboxed_command_async_in_mode(
         if frozen {
             let orig_dl = *stop_deadline_rx.borrow();
             return match terminate_and_verify_cutoff(
-                Some(&mut child),
+                Some(child),
                 child_pid,
                 &mut stdout_task,
                 &mut stderr_task,
@@ -776,6 +838,44 @@ pub async fn run_sandboxed_command_async_in_mode(
             };
         }
         let maybe_deadline = *stop_deadline_rx.borrow();
+        // Round-3 P0: Check cancel & absolute deadline BEFORE polling `child.wait()` so a delayed
+        // poll can NEVER prefer a late `Ok(exit_code == 0)` over an already-expired stop-line!
+        if *cancel_rx.borrow() {
+            return match terminate_and_verify_cutoff(
+                Some(child),
+                child_pid,
+                &mut stdout_task,
+                &mut stderr_task,
+                maybe_deadline,
+            )
+            .await
+            {
+                Ok(()) => Err(RunnerError::Cancelled("killed process group on StopOrder/cancel".into())),
+                Err(why) => Err(RunnerError::Indeterminate(format!(
+                    "StopOrder/cancel termination or stream cutoff unproven: {why}"
+                ))),
+            };
+        }
+        if let Some(dl) = maybe_deadline
+            && Instant::now() >= dl
+        {
+            return match terminate_and_verify_cutoff(
+                Some(child),
+                child_pid,
+                &mut stdout_task,
+                &mut stderr_task,
+                Some(dl),
+            )
+            .await
+            {
+                Ok(()) => Err(RunnerError::Indeterminate(
+                    "stop-line expired before child exit could be accepted".into(),
+                )),
+                Err(why) => Err(RunnerError::Indeterminate(format!(
+                    "stop-line expiry termination or stream cutoff unproven: {why}"
+                ))),
+            };
+        }
         let sleep_deadline = async move {
             match maybe_deadline {
                 Some(dl) => {
@@ -785,23 +885,140 @@ pub async fn run_sandboxed_command_async_in_mode(
             }
         };
 
+        // Round-3 P0: `biased;` checks deadline & cancel arms FIRST before `child.wait()`!
         tokio::select! {
             biased;
+            _ = sleep_deadline => {
+                let orig_dl = *stop_deadline_rx.borrow();
+                return match terminate_and_verify_cutoff(
+                    Some(child),
+                    child_pid,
+                    &mut stdout_task,
+                    &mut stderr_task,
+                    orig_dl,
+                )
+                .await
+                {
+                    Ok(()) => Err(RunnerError::Cancelled(
+                        "killed process group on conservative stop-line expiry".into(),
+                    )),
+                    Err(why) => Err(RunnerError::Indeterminate(format!(
+                        "stop-line expiry termination or stream cutoff unproven: {why}"
+                    ))),
+                };
+            }
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    let orig_dl = *stop_deadline_rx.borrow();
+                    return match terminate_and_verify_cutoff(
+                        Some(child),
+                        child_pid,
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        orig_dl,
+                    )
+                    .await
+                    {
+                        Ok(()) => Err(RunnerError::Cancelled(
+                            "killed process group on StopOrder/cancel".into(),
+                        )),
+                        Err(why) => Err(RunnerError::Indeterminate(format!(
+                            "StopOrder/cancel termination or stream cutoff unproven: {why}"
+                        ))),
+                    };
+                }
+            }
+            _ = freeze_rx.changed() => {}
+            dl_changed = stop_deadline_rx.changed() => {
+                if dl_changed.is_err() {
+                    // Sender dropped; keep waiting on cancel_rx or child exit.
+                    std::future::pending::<()>().await;
+                }
+                // Re-arm sleep_until with the renewed stop-line on the next loop iteration!
+            }
             status_res = child.wait() => {
                 let status = status_res?;
+                let orig_dl_on_exit = *stop_deadline_rx.borrow();
+                if *cancel_rx.borrow() {
+                    return match terminate_and_verify_cutoff(
+                        None,
+                        child_pid,
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        orig_dl_on_exit,
+                    )
+                    .await
+                    {
+                        Ok(()) => Err(RunnerError::Cancelled(
+                            "cancelled as child exited".into(),
+                        )),
+                        Err(why) => Err(RunnerError::Indeterminate(format!(
+                            "cancel cutoff unproven after child exit: {why}"
+                        ))),
+                    };
+                }
+                if let Some(dl) = orig_dl_on_exit
+                    && Instant::now() >= dl
+                {
+                    let _ = terminate_and_verify_cutoff(
+                        None,
+                        child_pid,
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        Some(dl),
+                    )
+                    .await;
+                    return Err(RunnerError::Indeterminate(
+                        "child exit observed at or after stop_deadline".into(),
+                    ));
+                }
                 // P1-1 & P1-2: Bound stdout/stderr pipe draining + remaining process-group cleanup
                 // under the SAME overall deadline (`min(exit + 2s, deadline)`), `cancel_rx`, AND
                 // `freeze_rx`, tracking each `JoinHandle` in an `Option` so an already-finished pipe
                 // is NEVER polled/awaited twice!
                 let post_exit_cap = Instant::now() + std::time::Duration::from_secs(2);
-                let drain_deadline = match *stop_deadline_rx.borrow() {
-                    Some(dl) => kill_trigger_for(dl).min(post_exit_cap),
-                    None => post_exit_cap,
-                };
                 let mut stdout_buf: Option<Vec<u8>> = None;
                 let mut stderr_buf: Option<Vec<u8>> = None;
 
                 while stdout_task.is_some() || stderr_task.is_some() {
+                    let cur_dl = *stop_deadline_rx.borrow();
+                    if *cancel_rx.borrow() {
+                        return match terminate_and_verify_cutoff(
+                            None,
+                            child_pid,
+                            &mut stdout_task,
+                            &mut stderr_task,
+                            cur_dl,
+                        )
+                        .await
+                        {
+                            Ok(()) => Err(RunnerError::Cancelled(
+                                "killed lingering process group during output drain on cancel".into(),
+                            )),
+                            Err(why) => Err(RunnerError::Indeterminate(format!(
+                                "lingering output drain cancel cutoff unproven: {why}"
+                            ))),
+                        };
+                    }
+                    if let Some(dl) = cur_dl
+                        && Instant::now() >= dl
+                    {
+                        let _ = terminate_and_verify_cutoff(
+                            None,
+                            child_pid,
+                            &mut stdout_task,
+                            &mut stderr_task,
+                            Some(dl),
+                        )
+                        .await;
+                        return Err(RunnerError::Indeterminate(
+                            "stop_deadline expired while draining child output pipes".into(),
+                        ));
+                    }
+                    let drain_deadline = match cur_dl {
+                        Some(dl) => kill_trigger_for(dl).min(post_exit_cap),
+                        None => post_exit_cap,
+                    };
                     let frozen_drain = *freeze_rx.borrow_and_update();
                     #[cfg(unix)]
                     if frozen_drain != stopped
@@ -831,48 +1048,9 @@ pub async fn run_sandboxed_command_async_in_mode(
                             ))),
                         };
                     }
+                    // Round-3 P0: Check deadline & cancel arms FIRST before pipe completion arms!
                     tokio::select! {
                         biased;
-                        res = async {
-                            match stdout_task.as_mut() {
-                                Some(h) => h.await,
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            stdout_task = None;
-                            stdout_buf = Some(res.unwrap_or_default());
-                        }
-                        res = async {
-                            match stderr_task.as_mut() {
-                                Some(h) => h.await,
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            stderr_task = None;
-                            stderr_buf = Some(res.unwrap_or_default());
-                        }
-                        changed = cancel_rx.changed() => {
-                            if changed.is_err() || *cancel_rx.borrow() {
-                                let orig_dl = *stop_deadline_rx.borrow();
-                                return match terminate_and_verify_cutoff(
-                                    None,
-                                    child_pid,
-                                    &mut stdout_task,
-                                    &mut stderr_task,
-                                    orig_dl,
-                                )
-                                .await
-                                {
-                                    Ok(()) => Err(RunnerError::Cancelled(
-                                        "killed lingering process group during output drain on cancel".into(),
-                                    )),
-                                    Err(why) => Err(RunnerError::Indeterminate(format!(
-                                        "lingering output drain cancel cutoff unproven: {why}"
-                                    ))),
-                                };
-                            }
-                        }
-                        _ = freeze_rx.changed() => {}
                         _ = tokio::time::sleep_until(tokio::time::Instant::from_std(drain_deadline)) => {
                             let orig_dl = *stop_deadline_rx.borrow();
                             let deadline_triggered = orig_dl.is_some_and(|dl| Instant::now() >= kill_trigger_for(dl));
@@ -896,81 +1074,94 @@ pub async fn run_sandboxed_command_async_in_mode(
                                 ))),
                             };
                         }
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                let orig_dl = *stop_deadline_rx.borrow();
+                                return match terminate_and_verify_cutoff(
+                                    None,
+                                    child_pid,
+                                    &mut stdout_task,
+                                    &mut stderr_task,
+                                    orig_dl,
+                                )
+                                .await
+                                {
+                                    Ok(()) => Err(RunnerError::Cancelled(
+                                        "killed lingering process group during output drain on cancel".into(),
+                                    )),
+                                    Err(why) => Err(RunnerError::Indeterminate(format!(
+                                        "lingering output drain cancel cutoff unproven: {why}"
+                                    ))),
+                                };
+                            }
+                        }
+                        _ = freeze_rx.changed() => {}
+                        res = async {
+                            match stdout_task.as_mut() {
+                                Some(h) => h.await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            stdout_task = None;
+                            stdout_buf = Some(res.unwrap_or_default());
+                        }
+                        res = async {
+                            match stderr_task.as_mut() {
+                                Some(h) => h.await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            stderr_task = None;
+                            stderr_buf = Some(res.unwrap_or_default());
+                        }
                     }
                 }
 
-                // P1-1 & P0 #4: Even on normal exit after both pipes close, hard-kill any surviving
-                // detached grandchild still in the child's process group and verify the group is empty
-                // strictly within the original `stop_deadline`!
+                // P1-1 & Round-3 P0: Even on normal exit after both pipes close, hard-kill any
+                // surviving detached grandchild still in the child's process group and verify the
+                // group is empty strictly BEFORE the original `stop_deadline`!
                 #[cfg(any(unix, windows))]
                 if let Some(pgid) = child_pid {
-                    let cleanup_dl = stop_deadline_rx
-                        .borrow()
-                        .unwrap_or_else(|| Instant::now() + std::time::Duration::from_millis(300));
+                    let orig_dl = *stop_deadline_rx.borrow();
+                    if let Some(dl) = orig_dl
+                        && Instant::now() >= dl
+                    {
+                        spawn_background_reaper(None, child_pid, None, None);
+                        return Err(RunnerError::Indeterminate(
+                            "stop_deadline reached before post-exit process-group verification".into(),
+                        ));
+                    }
+                    let cleanup_dl =
+                        orig_dl.unwrap_or_else(|| Instant::now() + std::time::Duration::from_millis(300));
                     if let Err(why) = kill_process_group_hard(pgid) {
                         return Err(RunnerError::Indeterminate(format!(
                             "post-exit process-group cleanup failed: {why}"
                         )));
                     }
                     if let Err(why) = verify_process_group_empty(pgid, cleanup_dl).await {
+                        spawn_background_reaper(None, child_pid, None, None);
                         return Err(RunnerError::Indeterminate(format!(
                             "post-exit process-group emptiness unproven: {why}"
                         )));
                     }
+                }
+                if *cancel_rx.borrow() {
+                    return Err(RunnerError::Indeterminate(
+                        "cancel observed before returning command output".into(),
+                    ));
+                }
+                if let Some(dl) = *stop_deadline_rx.borrow()
+                    && Instant::now() >= dl
+                {
+                    return Err(RunnerError::Indeterminate(
+                        "command completion observed at or after stop_deadline".into(),
+                    ));
                 }
                 return Ok(Output {
                     status,
                     stdout: stdout_buf.unwrap_or_default(),
                     stderr: stderr_buf.unwrap_or_default(),
                 });
-            }
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    let orig_dl = *stop_deadline_rx.borrow();
-                    return match terminate_and_verify_cutoff(
-                        Some(&mut child),
-                        child_pid,
-                        &mut stdout_task,
-                        &mut stderr_task,
-                        orig_dl,
-                    )
-                    .await
-                    {
-                        Ok(()) => Err(RunnerError::Cancelled(
-                            "killed process group on StopOrder/cancel".into(),
-                        )),
-                        Err(why) => Err(RunnerError::Indeterminate(format!(
-                            "StopOrder/cancel termination or stream cutoff unproven: {why}"
-                        ))),
-                    };
-                }
-            }
-            _ = freeze_rx.changed() => {}
-            _ = sleep_deadline => {
-                let orig_dl = *stop_deadline_rx.borrow();
-                return match terminate_and_verify_cutoff(
-                    Some(&mut child),
-                    child_pid,
-                    &mut stdout_task,
-                    &mut stderr_task,
-                    orig_dl,
-                )
-                .await
-                {
-                    Ok(()) => Err(RunnerError::Cancelled(
-                        "killed process group on conservative stop-line expiry".into(),
-                    )),
-                    Err(why) => Err(RunnerError::Indeterminate(format!(
-                        "stop-line expiry termination or stream cutoff unproven: {why}"
-                    ))),
-                };
-            }
-            dl_changed = stop_deadline_rx.changed() => {
-                if dl_changed.is_err() {
-                    // Sender dropped; keep waiting on cancel_rx or child exit.
-                    std::future::pending::<()>().await;
-                }
-                // Re-arm sleep_until with the renewed stop-line on the next loop iteration!
             }
         }
     }
