@@ -68,10 +68,36 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
 /// - Supports `reconnectIfNeeded()` & `.disconnected` control events for Home-restart recovery (R2 P1-5).
 final class LiveFfiSyncTransport: WovraSyncTransport {
     private let queue = DispatchQueue(label: "dev.wovra.ffi.sync", qos: .userInitiated)
-    private var syncHandle: FfiSyncHandle?
-    private var clientHandle: WovraReplicaHandle?
-    private var activeSessionName: String = ReplicaService.defaultSession
-    private(set) var lastStagingDirURL: URL?
+    private let handleLock = NSLock()
+    private var _syncHandle: FfiSyncHandle?
+    private var _clientHandle: WovraReplicaHandle?
+    private var _activeSessionName: String = ReplicaService.defaultSession
+    private var _lastStagingDirURL: URL?
+
+    var lastStagingDirURL: URL? {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        return _lastStagingDirURL
+    }
+
+    private func snapshotHandles() -> (sync: FfiSyncHandle?, client: WovraReplicaHandle?, activeSession: String) {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        return (_syncHandle, _clientHandle, _activeSessionName)
+    }
+
+    private func updateHandles(sync: FfiSyncHandle?, client: WovraReplicaHandle?, activeSession: String? = nil, stagingDir: URL? = nil) {
+        handleLock.lock()
+        _syncHandle = sync
+        _clientHandle = client
+        if let activeSession {
+            _activeSessionName = activeSession
+        }
+        if let stagingDir {
+            _lastStagingDirURL = stagingDir
+        }
+        handleLock.unlock()
+    }
 
     func connect(
         replicaService: ReplicaService,
@@ -92,11 +118,10 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                         [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
                         ofItemAtPath: stagingDir.path
                     )
-                    self.lastStagingDirURL = stagingDir
-                    self.activeSessionName = activeSession
 
-                    self.syncHandle?.disconnect()
-                    self.clientHandle = client
+                    let prev = self.snapshotHandles().sync
+                    prev?.disconnect()
+
                     let ffiIdentity = FfiPairedIdentity(
                         workspace: identity.workspace,
                         deviceId: identity.deviceId,
@@ -106,11 +131,17 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                         syncAddr: identity.syncAddr,
                         homeCertFp: identity.homeCertFp
                     )
-                    self.syncHandle = try FfiSyncHandle.connect(
+                    let newSync = try FfiSyncHandle.connect(
                         client: client,
                         identity: ffiIdentity,
                         activeSession: activeSession,
                         stagingDir: stagingDir.path
+                    )
+                    self.updateHandles(
+                        sync: newSync,
+                        client: client,
+                        activeSession: activeSession,
+                        stagingDir: stagingDir
                     )
                     cont.resume()
                 } catch {
@@ -123,8 +154,11 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func setActiveSession(_ session: String) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             queue.async {
-                self.activeSessionName = session
-                guard let handle = self.syncHandle else {
+                self.handleLock.lock()
+                self._activeSessionName = session
+                let handle = self._syncHandle
+                self.handleLock.unlock()
+                guard let handle else {
                     cont.resume()
                     return
                 }
@@ -142,7 +176,8 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func authorizedSessionDirectory() async throws -> SessionDirectorySnapshot {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync else {
                     cont.resume(throwing: SyncTransportError.network(message: "同步连接尚未建立，无法查询授权会话目录"))
                     return
                 }
@@ -150,7 +185,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                     let dir = try handle.getSessionDirectory()
                     cont.resume(returning: Self.mapDirectory(dir))
                 } catch {
-                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
                 }
             }
         }
@@ -159,7 +194,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func pollEvents(maxEvents: UInt32) async throws -> [SyncEvent] {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                guard let handle = self.snapshotHandles().sync else {
                     cont.resume(returning: [])
                     return
                 }
@@ -172,7 +207,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func listSessionTasks(session: String) async throws -> [SessionTaskRef] {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                guard let handle = self.snapshotHandles().sync else {
                     cont.resume(returning: [])
                     return
                 }
@@ -192,7 +227,8 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func syncOnce() async throws -> SyncStatusSnapshot {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync else {
                     cont.resume(throwing: SyncTransportError.network(message: "同步连接尚未建立"))
                     return
                 }
@@ -200,7 +236,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                     let s = try handle.syncOnce()
                     cont.resume(returning: Self.mapStatus(s))
                 } catch {
-                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
                 }
             }
         }
@@ -209,7 +245,8 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func reconnectIfNeeded() async throws -> SyncStatusSnapshot {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync else {
                     cont.resume(throwing: SyncTransportError.network(message: "同步连接尚未建立"))
                     return
                 }
@@ -217,7 +254,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                     let s = try handle.reconnectIfNeeded()
                     cont.resume(returning: Self.mapStatus(s))
                 } catch {
-                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
                 }
             }
         }
@@ -226,7 +263,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func currentStatus() async -> SyncStatusSnapshot {
         await withCheckedContinuation { cont in
             queue.async {
-                if let handle = self.syncHandle {
+                if let handle = self.snapshotHandles().sync {
                     cont.resume(returning: Self.mapStatus(handle.status()))
                 } else {
                     cont.resume(returning: .empty)
@@ -238,7 +275,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func currentMetrics() async -> SyncMetricsSnapshot {
         await withCheckedContinuation { cont in
             queue.async {
-                if let handle = self.syncHandle {
+                if let handle = self.snapshotHandles().sync {
                     let m = handle.metrics()
                     cont.resume(returning: SyncMetricsSnapshot(
                         connectMs: Double(m.connectMs),
@@ -258,7 +295,8 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func listApprovals() async throws -> [ApprovalItem] {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync else {
                     cont.resume(throwing: SyncTransportError.onlineOnly)
                     return
                 }
@@ -266,16 +304,44 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                     let list = try handle.listApprovals().map(Self.mapApproval)
                     cont.resume(returning: list)
                 } catch {
-                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
+                }
+            }
+        }
+    }
+
+    /// Strictly online-only authoritative approval refresh directly over mTLS HTTPS `/v1/approvals`
+    /// (Astra P0 #3: NEVER silently falls back to local cache).
+    func fetchApprovalsOnlineOnly() async throws -> [ApprovalItem] {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync else {
+                    cont.resume(throwing: SyncTransportError.onlineOnly)
+                    return
+                }
+                do {
+                    let list = try handle.fetchApprovalsOnlineOnly().map(Self.mapApproval)
+                    cont.resume(returning: list)
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
                 }
             }
         }
     }
 
     func decideApproval(approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem {
-        try await withCheckedThrowingContinuation { cont in
+        // Astra Round-3 P0 #1: Fail closed on missing/blank bound `session_id` for BOTH approve & deny
+        // directly in LiveFfiSyncTransport BEFORE invoking FFI Decide!
+        guard let boundSessionId = approval.boundSessionId else {
+            throw SyncTransportError.invalid(
+                message: "审批记录缺失绑定的 session_id，拒绝调用 FFI Decide。"
+            )
+        }
+        return try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync else {
                     cont.resume(throwing: SyncTransportError.onlineOnly)
                     return
                 }
@@ -290,7 +356,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                     )
                     cont.resume(returning: Self.mapApproval(updated))
                 } catch {
-                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: boundSessionId))
                 }
             }
         }
@@ -299,7 +365,7 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func fetchObjectDiff(objectSha256: String, session: String) async throws -> String {
         try await withCheckedThrowingContinuation { cont in
             queue.async {
-                guard let handle = self.syncHandle else {
+                guard let handle = self.snapshotHandles().sync else {
                     cont.resume(throwing: SyncTransportError.notCachedOffline)
                     return
                 }
@@ -316,7 +382,8 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
     func confirmReauthorizationCommitted(session: String, policyGeneration: UInt64) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             queue.async {
-                guard let handle = self.syncHandle, let client = self.clientHandle else {
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync, let client = snap.client else {
                     cont.resume(throwing: SyncTransportError.network(message: "同步连接未就绪"))
                     return
                 }
@@ -341,12 +408,66 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
         }
     }
 
+    func quiesce(deadlineMs: UInt64) async throws -> QuiesceReportSnapshot {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                assert(!Thread.isMainThread, "LiveFfiSyncTransport.quiesce must never run on main thread")
+                let snap = self.snapshotHandles()
+                do {
+                    let report: QuiesceReport
+                    if let handle = snap.sync {
+                        report = try handle.quiesce(deadlineMs: deadlineMs)
+                    } else if let client = snap.client {
+                        report = try client.quiesce(deadlineMs: deadlineMs)
+                    } else {
+                        cont.resume(returning: QuiesceReportSnapshot(
+                            drainedCleanly: true,
+                            walTruncated: true,
+                            cancelledTasks: 0,
+                            elapsedMs: 0,
+                            reason: nil
+                        ))
+                        return
+                    }
+                    cont.resume(returning: QuiesceReportSnapshot(
+                        drainedCleanly: report.drainedCleanly,
+                        walTruncated: report.walTruncated,
+                        cancelledTasks: report.cancelledTasks,
+                        elapsedMs: report.elapsedMs,
+                        reason: report.reason
+                    ))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
+                }
+            }
+        }
+    }
+
+    func resumeFromQuiesce() async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                assert(!Thread.isMainThread, "LiveFfiSyncTransport.resumeFromQuiesce must never run on main thread")
+                let snap = self.snapshotHandles()
+                do {
+                    if let handle = snap.sync {
+                        try handle.resumeFromQuiesce()
+                    } else if let client = snap.client {
+                        try client.resumeFromQuiesce()
+                    }
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
+                }
+            }
+        }
+    }
+
     func disconnect() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             queue.async {
-                self.syncHandle?.disconnect()
-                self.syncHandle = nil
-                self.clientHandle = nil
+                let prev = self.snapshotHandles().sync
+                self.updateHandles(sync: nil, client: nil)
+                prev?.disconnect()
                 cont.resume()
             }
         }
@@ -394,11 +515,17 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
             approvalId: a.approvalId,
             taskId: a.taskId,
             actionId: a.actionId,
+            sessionId: a.sessionId,
             title: a.title,
             summary: a.summary,
             diffPreview: a.diffPreview,
             paramsDigestHex: a.paramsDigestHex,
             policyGeneration: a.policyGeneration,
+            diffObjectSha256: a.diffObjectSha256,
+            diffComplete: a.diffComplete,
+            verificationTrust: a.verificationTrust,
+            testLogObject: a.testLogObject,
+            sendGen: a.sendGen,
             expiresAtMs: a.expiresAtMs,
             status: a.status,
             decidedBy: a.decidedBy
@@ -454,6 +581,8 @@ enum LiveFfiErrorMapper {
                 return .versionConflict(currentRev: currentRev, message: message)
             case .NotCachedOffline:
                 return .notCachedOffline
+            case .Quiesced:
+                return .quiesced
             case .OnlineOnly:
                 return .onlineOnly
             case .Locked:

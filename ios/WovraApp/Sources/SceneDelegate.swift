@@ -3,6 +3,7 @@ import UIKit
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private weak var timelineViewController: TimelineViewController?
+    private var backgroundQuiesceTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func scene(
         _ scene: UIScene,
@@ -21,7 +22,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
+        endBackgroundQuiesceTask()
         MetricsTracker.shared.markSceneWillEnterForeground()
+        timelineViewController?.handleSceneWillEnterForeground()
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
@@ -32,6 +35,23 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
-        timelineViewController?.handleSceneDidEnterBackground()
+        endBackgroundQuiesceTask()
+        backgroundQuiesceTaskId = UIApplication.shared.beginBackgroundTask(withName: "dev.wovra.quiesce") { [weak self] in
+            self?.endBackgroundQuiesceTask()
+        }
+        guard let vc = timelineViewController else {
+            endBackgroundQuiesceTask()
+            return
+        }
+        vc.handleSceneDidEnterBackground { [weak self] in
+            self?.endBackgroundQuiesceTask()
+        }
+    }
+
+    private func endBackgroundQuiesceTask() {
+        let taskId = backgroundQuiesceTaskId
+        guard taskId != .invalid else { return }
+        backgroundQuiesceTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(taskId)
     }
 }

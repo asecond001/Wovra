@@ -145,6 +145,23 @@ final class SyncCoordinator {
     private(set) var incompleteSyncRetryCount: UInt64 = 0
     private(set) var proactiveGrantRenewalCount: UInt64 = 0
 
+    /// Background quiesce & foreground resume lifecycle state (ADR-002 §3.4).
+    static let defaultBackgroundQuiesceDeadlineMs: UInt64 = 4_000
+    var backgroundQuiesceDeadlineMs: UInt64 = SyncCoordinator.defaultBackgroundQuiesceDeadlineMs
+    private var isQuiescedBacking: Bool = false
+    private var quiescedViaTransport: Bool = false
+    private(set) var lastQuiesceReport: QuiesceReportSnapshot?
+    private(set) var quiesceCount: Int = 0
+    private(set) var resumeFromQuiesceCount: Int = 0
+    private(set) var lastResumeFromQuiesceError: String?
+    /// Serialized tail for ALL background/foreground/active lifecycle transitions (Astra P1 #7).
+    private var lifecycleTransitionTail: Task<Void, Never>?
+    private var lifecycleTransitionTailToken: UUID?
+
+    var isQuiesced: Bool {
+        isQuiescedBacking
+    }
+
     /// Proactive online renewal lead time before offline grant expires (default 60s; configurable in tests — R3 P1-1).
     var offlineGrantRenewalLeadMs: UInt64 = 60_000
 
@@ -387,6 +404,61 @@ final class SyncCoordinator {
         }
     }
 
+    /// Synchronously appends a transition onto the FIFO lifecycle queue on `@MainActor` so even
+    /// back-to-back `didEnterBackground` -> `willEnterForeground` -> `didBecomeActive` calls on the
+    /// same RunLoop tick execute strictly in arrival order (Astra P1 #7).
+    @discardableResult
+    private func enqueueLifecycleTransitionTask(
+        _ operation: @escaping @MainActor () async -> Void
+    ) -> Task<Void, Never> {
+        let prev = lifecycleTransitionTail
+        let token = UUID()
+        lifecycleTransitionTailToken = token
+        let task = Task { @MainActor [weak self] in
+            if let prev {
+                await prev.value
+            }
+            await operation()
+            if self?.lifecycleTransitionTailToken == token {
+                self?.lifecycleTransitionTail = nil
+            }
+        }
+        lifecycleTransitionTail = task
+        return task
+    }
+
+    /// Serializes ALL background (`didEnterBackground`) and foreground (`willEnterForeground` /
+    /// `didBecomeActive`) transitions strictly in arrival order (Astra P1 #7).
+    @discardableResult
+    func enqueueLifecycleTransition<T>(
+        _ operation: @escaping @MainActor () async -> T
+    ) async -> T {
+        var resultBox: T?
+        let task = enqueueLifecycleTransitionTask {
+            resultBox = await operation()
+        }
+        await task.value
+        return resultBox!
+    }
+
+    /// Awaits all currently queued background/foreground lifecycle transitions (useful in tests).
+    func waitForPendingLifecycleTransitions() async {
+        while let tail = lifecycleTransitionTail {
+            await tail.value
+        }
+    }
+
+    func handleSceneWillEnterForeground() async {
+        await enqueueLifecycleTransition { [weak self] in
+            guard let self else { return }
+            if self.isQuiescedBacking {
+                await self.resumeFromBackgroundQuiesceInternal()
+            } else {
+                _ = await self.verifyOfflineGrantNow()
+            }
+        }
+    }
+
     func handleSceneDidBecomeActive() {
         if let pending = pendingRevocationCleanup, pending.isPending {
             Task { @MainActor [weak self] in
@@ -394,12 +466,20 @@ final class SyncCoordinator {
             }
             return
         }
-        // R2 P0-2, R2 P0-4, R5 P0-1, R7 P1-1 & R9 P0-1:
-        // All failed DB & staging cleanups are managed strictly via composite-key `pendingSessionWipes`
-        // `(ownerStorageKey, session, policyGeneration)`. Re-check `(fgOwnerKey, fgIdGen)` after EVERY `await`
-        // so an old foreground task for A NEVER touches B after re-pairing!
-        Task { @MainActor [weak self] in
+        // R2 P0-2, R2 P0-4, R5 P0-1, R7 P1-1, R9 P0-1 & Astra P1 #7:
+        // Synchronously enqueue behind any in-flight background quiesce / foreground resume transition
+        // so rapid background -> foreground -> active transitions NEVER race or leave coordinator/replica stuck quiesced!
+        enqueueLifecycleTransitionTask { [weak self] in
             guard let self else { return }
+            if self.isQuiescedBacking {
+                await self.resumeFromBackgroundQuiesceInternal()
+            }
+            // Astra P1 #7: If resumeFromQuiesce() failed (e.g. pending drain guard still held),
+            // keep coordinator in quiesced state and do NOT start foreground polling/sync until
+            // a subsequent foreground/active retry succeeds!
+            guard !self.isQuiescedBacking else {
+                return
+            }
             let fgOwnerKey = self.currentOwnerStorageKey
             let fgIdGen = self.identityGeneration
             if !self.pendingSessionWipes(forStorageKey: fgOwnerKey).isEmpty {
@@ -424,9 +504,193 @@ final class SyncCoordinator {
         }
     }
 
-    func handleSceneDidEnterBackground() {
+    func stopBackgroundTimersForSuspension() {
         stopForegroundEventPolling()
         stopAutoReconnectLoop()
+        stopOfflineGrantTimer()
+    }
+
+    /// Serialized background entry with one shared deadline spanning pre-quiesce drain and Rust
+    /// `quiesce(deadlineMs:)` (Astra P1 #7).
+    func handleSceneDidEnterBackground(
+        preQuiesceDrain: (@MainActor () async -> Void)? = nil,
+        onComplete: (() -> Void)? = nil
+    ) {
+        let sharedDeadline = Date().addingTimeInterval(Double(backgroundQuiesceDeadlineMs) / 1000.0)
+        stopBackgroundTimersForSuspension()
+        enqueueLifecycleTransitionTask { [weak self] in
+            defer { onComplete?() }
+            guard let self else { return }
+            if let preQuiesceDrain {
+                await preQuiesceDrain()
+            }
+            let remainingSec = sharedDeadline.timeIntervalSinceNow
+            let remainingMs: UInt64 = remainingSec > 0 ? max(1, UInt64(remainingSec * 1000.0)) : 0
+            _ = await self.quiesceForBackgroundInternal(deadlineMs: remainingMs)
+        }
+    }
+
+    /// Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection, ADR-002 §3.4).
+    @discardableResult
+    func quiesceForBackground(deadlineMs: UInt64? = nil) async -> QuiesceReportSnapshot? {
+        let dl = deadlineMs ?? backgroundQuiesceDeadlineMs
+        return await enqueueLifecycleTransition { [weak self] in
+            guard let self else { return nil }
+            return await self.quiesceForBackgroundInternal(deadlineMs: dl)
+        }
+    }
+
+    private func quiesceForBackgroundInternal(deadlineMs: UInt64) async -> QuiesceReportSnapshot? {
+        let sharedDeadline = Date().addingTimeInterval(Double(deadlineMs) / 1000.0)
+        stopBackgroundTimersForSuspension()
+
+        // Let any in-flight security revocation wipe finish committing before quiescing & truncating WAL.
+        let inFlightWipes = Array(pendingWipeSerialTails.values)
+        for wipeTask in inFlightWipes {
+            await wipeTask.value
+        }
+
+        let remainingSec = sharedDeadline.timeIntervalSinceNow
+        let remainingMs: UInt64 = remainingSec > 0 ? max(1, UInt64(remainingSec * 1000.0)) : 0
+
+        let useTransportQuiesce = isConnectedToTransport || quiescedViaTransport
+        do {
+            let report: QuiesceReportSnapshot
+            if useTransportQuiesce {
+                report = try await transport.quiesce(deadlineMs: remainingMs)
+                // Ensure local ReplicaService is also quiesced when running under a mock transport.
+                if !replicaService.isQuiesced {
+                    let rem2 = sharedDeadline.timeIntervalSinceNow
+                    let rem2Ms: UInt64 = rem2 > 0 ? max(1, UInt64(rem2 * 1000.0)) : 0
+                    _ = try await replicaService.quiesce(deadlineMs: rem2Ms)
+                }
+            } else {
+                report = try await replicaService.quiesce(deadlineMs: remainingMs)
+            }
+            // Astra Round-3 P1 #4: Preserve `quiescedViaTransport = true` across repeated background
+            // callbacks until transport resume actually succeeds or explicit teardown occurs!
+            quiescedViaTransport = quiescedViaTransport || useTransportQuiesce
+            isQuiescedBacking = true
+            isConnectedToTransport = false
+            lastQuiesceReport = report
+            quiesceCount += 1
+            return report
+        } catch {
+            quiescedViaTransport = quiescedViaTransport || useTransportQuiesce
+            isQuiescedBacking = true
+            isConnectedToTransport = false
+            let fallback = QuiesceReportSnapshot(
+                drainedCleanly: false,
+                walTruncated: false,
+                cancelledTasks: 0,
+                elapsedMs: 0,
+                reason: LiveFfiErrorMapper.map(error).localizedDescription
+            )
+            lastQuiesceReport = fallback
+            quiesceCount += 1
+            return fallback
+        }
+    }
+
+    /// Re-opens local SQLite replica and re-verifies authorization / offline grant on foreground return (ADR-002 §3.4).
+    func resumeFromBackgroundQuiesce() async {
+        await enqueueLifecycleTransition { [weak self] in
+            await self?.resumeFromBackgroundQuiesceInternal()
+        }
+    }
+
+    private func resumeFromBackgroundQuiesceInternal() async {
+        guard isQuiescedBacking else {
+            _ = await verifyOfflineGrantNow()
+            return
+        }
+        let usedTransport = quiescedViaTransport
+        do {
+            if usedTransport {
+                try await transport.resumeFromQuiesce()
+                if replicaService.isQuiesced {
+                    try await replicaService.resumeFromQuiesce()
+                }
+            } else {
+                try await replicaService.resumeFromQuiesce()
+            }
+            guard !replicaService.isQuiesced else {
+                lastResumeFromQuiesceError = "replica remained quiesced after resume attempt"
+                return
+            }
+            quiescedViaTransport = false
+            isQuiescedBacking = false
+            lastResumeFromQuiesceError = nil
+            resumeFromQuiesceCount += 1
+            _ = await verifyOfflineGrantNow()
+        } catch {
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: activeSession)
+            switch mapped {
+            case .invalid, .quiesced:
+                // Astra P1 #7: Do NOT clear `quiescedViaTransport` or `isQuiescedBacking` when
+                // `resumeFromQuiesce()` fails (e.g. Rust refused reopen because a drain/lock guard
+                // is still active). Retain pending quiesced state so subsequent foreground/active
+                // callbacks retry `resumeFromQuiesce()` + re-verification cleanly!
+                lastResumeFromQuiesceError = mapped.localizedDescription
+                return
+            case .deviceRevoked(let msg):
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
+                await handleDeviceRevocation(reason: msg)
+            case .reverifyRequired(let msg):
+                if replicaService.isQuiesced {
+                    try? await replicaService.resumeFromQuiesce()
+                }
+                guard !replicaService.isQuiesced else {
+                    lastResumeFromQuiesceError = mapped.localizedDescription
+                    return
+                }
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
+                triggerReverifyRequiredLockout(reason: msg)
+            case .offlineGrantExpired(let exp, let gen, _):
+                if replicaService.isQuiesced {
+                    try? await replicaService.resumeFromQuiesce()
+                }
+                guard !replicaService.isQuiesced else {
+                    lastResumeFromQuiesceError = mapped.localizedDescription
+                    return
+                }
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
+                triggerOfflineGrantLockout(
+                    expiresAtMs: exp > 0 ? exp : offlineGrantExpiresAtMs,
+                    policyGeneration: gen > 0 ? gen : offlineGrantPolicyGeneration
+                )
+            case .network:
+                if replicaService.isQuiesced {
+                    do {
+                        try await replicaService.resumeFromQuiesce()
+                    } catch {
+                        lastResumeFromQuiesceError = LiveFfiErrorMapper.map(error, defaultSession: activeSession).localizedDescription
+                        return
+                    }
+                }
+                guard !replicaService.isQuiesced else {
+                    lastResumeFromQuiesceError = mapped.localizedDescription
+                    return
+                }
+                quiescedViaTransport = false
+                isQuiescedBacking = false
+                lastResumeFromQuiesceError = nil
+                resumeFromQuiesceCount += 1
+                _ = await verifyOfflineGrantNow()
+            default:
+                lastResumeFromQuiesceError = mapped.localizedDescription
+                return
+            }
+        }
     }
 
     // MARK: - Real-Time Offline Grant Expiry Enforcement (Gate 2 R2 P0-2)
@@ -641,6 +905,7 @@ final class SyncCoordinator {
         stopOfflineGrantTimer()
         await transport.disconnect()
         isConnectedToTransport = false
+        quiescedViaTransport = false
 
         diffCache.removeAll()
         pendingApprovals.removeAll()
@@ -1363,9 +1628,37 @@ final class SyncCoordinator {
         }
     }
 
+    /// Strictly online-only authoritative approval refresh directly from Home (Astra P0 #3).
+    /// NEVER falls back to local cache on network failure.
+    func refreshApprovalsOnlineOnly() async throws -> [ApprovalItem] {
+        guard !isRevoked else {
+            throw SyncTransportError.deviceRevoked(message: "设备已撤权，禁止审批操作")
+        }
+        guard isOnline, isConnectedToTransport else {
+            throw SyncTransportError.onlineOnly
+        }
+        do {
+            let list = try await transport.fetchApprovalsOnlineOnly()
+            pendingApprovals = list
+            onApprovalsUpdated?(list)
+            return list
+        } catch {
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: activeSession)
+            await handleTransportError(mapped, contextSession: activeSession, preserveConnectionOnDenied: true)
+            throw mapped
+        }
+    }
+
     func decideApproval(_ approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem {
         guard !isRevoked else {
             throw SyncTransportError.deviceRevoked(message: "设备已撤权，禁止审批操作")
+        }
+        // Astra Round-3 P0 #1: Fail closed on missing/blank bound `session_id` for BOTH approve & deny
+        // directly in SyncCoordinator BEFORE invoking transport submission!
+        guard let boundSessionId = approval.boundSessionId else {
+            throw SyncTransportError.invalid(
+                message: "审批记录缺失绑定的 session_id，拒绝提交 Decide（禁止使用当前会话兜底）。"
+            )
         }
         guard isOnline, isConnectedToTransport else {
             throw SyncTransportError.onlineOnly
@@ -1380,7 +1673,7 @@ final class SyncCoordinator {
             onApprovalsUpdated?(pendingApprovals)
             return updated
         } catch {
-            let mapped = LiveFfiErrorMapper.map(error, defaultSession: activeSession)
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: boundSessionId)
             switch mapped {
             case .deviceRevoked(let msg):
                 await handleDeviceRevocation(reason: msg)
@@ -1432,6 +1725,21 @@ final class SyncCoordinator {
         }
     }
 
+    /// Fetches a SHA-256 verified full object (Diff or Test Log) from Rust cache or Home,
+    /// NEVER substituting an unverified preview snippet (Astra P0 #2).
+    func fetchVerifiedObject(
+        objectSha256: String,
+        session: String? = nil,
+        expectedGeneration: UInt64? = nil
+    ) async -> DiffFetchState {
+        await fetchDiff(
+            objectSha256: objectSha256,
+            cachedText: nil,
+            session: session,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
     func fetchDiff(
         objectSha256: String,
         cachedText: String? = nil,
@@ -1455,14 +1763,6 @@ final class SyncCoordinator {
         let targetGen = expectedGeneration ?? currentGeneration(for: targetSession)
         let cacheKey = DiffCacheKey(sha256: objectSha256, session: targetSession, generation: targetGen)
 
-        if let cachedText, !cachedText.isEmpty {
-            let liveGen = currentGeneration(for: targetSession)
-            if expectedGeneration == nil || expectedGeneration == liveGen {
-                diffCache[cacheKey] = cachedText
-                return .loaded(content: cachedText, fromCache: true)
-            }
-        }
-
         if let mem = diffCache[cacheKey], !mem.isEmpty {
             return .loaded(content: mem, fromCache: true)
         }
@@ -1474,6 +1774,15 @@ final class SyncCoordinator {
             if currentGeneration(for: targetSession) == targetGen {
                 diffCache[cacheKey] = localCached
                 return .loaded(content: localCached, fromCache: true)
+            }
+        }
+
+        // Astra P0 #2: NEVER cache an unverified preview snippet under `diffCache[cacheKey]`!
+        // Only return `cachedText` directly when no verified remote object fetch is requested (e.g. inline timeline block).
+        if let cachedText, !cachedText.isEmpty {
+            let liveGen = currentGeneration(for: targetSession)
+            if expectedGeneration == nil || expectedGeneration == liveGen {
+                return .loaded(content: cachedText, fromCache: true)
             }
         }
 
@@ -2152,6 +2461,7 @@ final class SyncCoordinator {
 
         await transport.disconnect()
         isConnectedToTransport = false
+        quiescedViaTransport = false
         identity = nil
         activeOwner = nil
         pendingApprovals = []

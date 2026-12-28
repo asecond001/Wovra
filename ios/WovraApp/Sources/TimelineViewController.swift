@@ -140,14 +140,26 @@ final class TimelineViewController: UIViewController {
         bootstrap()
     }
 
+    func handleSceneWillEnterForeground() {
+        Task { @MainActor [weak self] in
+            await self?.syncCoordinator.handleSceneWillEnterForeground()
+        }
+    }
+
     func handleSceneDidBecomeActive() {
         syncCoordinator.handleSceneDidBecomeActive()
     }
 
-    func handleSceneDidEnterBackground() {
-        // R2 P0-6: Immediately flush any unsaved draft edits before backgrounding (never drop!).
+    func handleSceneDidEnterBackground(onQuiesceComplete: (() -> Void)? = nil) {
+        // R2 P0-6 & Astra P1 #7: Immediately flush any unsaved draft edits, then serialize
+        // pre-quiesce drain + Rust quiesce under ONE shared background deadline on SyncCoordinator!
         flushUnsavedDraftImmediately(for: currentSession)
-        syncCoordinator.handleSceneDidEnterBackground()
+        syncCoordinator.handleSceneDidEnterBackground(
+            preQuiesceDrain: { [weak self] in
+                await self?.waitForAllPendingDraftSaves()
+            },
+            onComplete: onQuiesceComplete
+        )
     }
 
     private func setupNavigationBar() {

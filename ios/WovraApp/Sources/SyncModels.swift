@@ -24,6 +24,7 @@ enum SyncTransportError: Error, LocalizedError, Equatable {
     case offlineGrantExpired(expiresAtMs: UInt64, policyGeneration: UInt64, message: String? = nil)
     case authUnavailable(message: String)
     case authCancelled
+    case quiesced
     case notPaired
     case invalid(message: String)
 
@@ -67,6 +68,8 @@ enum SyncTransportError: Error, LocalizedError, Equatable {
             return message.isEmpty ? "此设备未启用生物识别或锁屏密码，禁止执行审批。" : message
         case .authCancelled:
             return "已取消本机身份验证"
+        case .quiesced:
+            return "应用正在后台静默休眠，回到前台后自动恢复"
         case .notPaired:
             return "尚未配对工作区主机"
         case .invalid(let message):
@@ -272,21 +275,181 @@ enum ApprovalStatus: Equatable, Sendable {
     }
 }
 
+struct QuiesceReportSnapshot: Equatable, Sendable {
+    let drainedCleanly: Bool
+    let walTruncated: Bool
+    let cancelledTasks: UInt32
+    let elapsedMs: UInt64
+    let reason: String?
+}
+
+enum VerificationTrust: String, Equatable, Sendable {
+    case independentVerified = "independent_verified"
+    case selfVerifiedSingleHost = "self_verified_single_host"
+
+    /// Fail-closed parsing (ADR-002 U4 / Astra P0 #1):
+    /// ONLY explicit `"independent_verified"` yields `.independentVerified`.
+    /// Empty, missing, or unknown values ALWAYS fail closed to `.selfVerifiedSingleHost`.
+    init(rawTrust: String) {
+        switch rawTrust.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "independent_verified", "independentverified":
+            self = .independentVerified
+        default:
+            self = .selfVerifiedSingleHost
+        }
+    }
+
+    var isSelfVerifiedSingleHost: Bool {
+        self == .selfVerifiedSingleHost
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .independentVerified:
+            return "独立双机验证（IndependentVerified）"
+        case .selfVerifiedSingleHost:
+            return "单机自验降级（SelfVerifiedSingleHost）"
+        }
+    }
+}
+
+/// Immutable approval identity & payload binding captured BEFORE `LAContext.evaluatePolicy(...)`
+/// and strictly re-verified AFTER biometric authentication returns (ADR-002 §2.5 #3).
+struct ApprovalBindingSnapshot: Equatable, Sendable {
+    let approvalId: String
+    let sessionId: String
+    let policyGeneration: UInt64
+    let diffObjectSha256: String?
+    let paramsDigestHex: String
+    let expiresAtMs: UInt64
+}
+
+/// Immutable inspection key binding U4 Diff & Test Log inspection credit strictly to the exact
+/// approval snapshot `(approvalId, sessionId, policyGeneration, diffObjectSha256, testLogObject, expiresAtMs)`
+/// (Astra P0 #1, P0 #2). Any change to any field immediately invalidates prior inspection credit.
+struct ApprovalInspectionKey: Hashable, Equatable, Sendable {
+    let approvalId: String
+    let sessionId: String
+    let policyGeneration: UInt64
+    let diffObjectSha256: String
+    let testLogObject: String?
+    let expiresAtMs: UInt64
+}
+
 struct ApprovalItem: Equatable, Sendable {
     let approvalId: String
     let taskId: String
     let actionId: String
+    let sessionId: String
     let title: String
     let summary: String
     let diffPreview: String
     let paramsDigestHex: String
     let policyGeneration: UInt64
+    let diffObjectSha256: String?
+    let diffComplete: Bool
+    let verificationTrust: String
+    let testLogObject: String?
+    let sendGen: UInt64?
     let expiresAtMs: UInt64
     let status: String
     let decidedBy: String?
 
+    init(
+        approvalId: String,
+        taskId: String,
+        actionId: String,
+        sessionId: String = ReplicaService.defaultSession,
+        title: String,
+        summary: String,
+        diffPreview: String,
+        paramsDigestHex: String,
+        policyGeneration: UInt64,
+        diffObjectSha256: String? = nil,
+        diffComplete: Bool = false,
+        verificationTrust: String = VerificationTrust.selfVerifiedSingleHost.rawValue,
+        testLogObject: String? = nil,
+        sendGen: UInt64? = nil,
+        expiresAtMs: UInt64,
+        status: String,
+        decidedBy: String?
+    ) {
+        self.approvalId = approvalId
+        self.taskId = taskId
+        self.actionId = actionId
+        self.sessionId = sessionId
+        self.title = title
+        self.summary = summary
+        self.diffPreview = diffPreview
+        self.paramsDigestHex = paramsDigestHex
+        self.policyGeneration = policyGeneration
+        self.diffObjectSha256 = diffObjectSha256
+        self.diffComplete = diffComplete
+        self.verificationTrust = verificationTrust
+        self.testLogObject = testLogObject
+        self.sendGen = sendGen
+        self.expiresAtMs = expiresAtMs
+        self.status = status
+        self.decidedBy = decidedBy
+    }
+
     var parsedStatus: ApprovalStatus {
         ApprovalStatus(rawStatus: status)
+    }
+
+    var parsedVerificationTrust: VerificationTrust {
+        VerificationTrust(rawTrust: verificationTrust)
+    }
+
+    var requiresSelfVerifiedInspectionGate: Bool {
+        parsedVerificationTrust.isSelfVerifiedSingleHost
+    }
+
+    /// Non-blank bound `session_id` required for all inspection, auth, and `Decide` paths (Astra P0 #1).
+    /// NEVER substitute `activeSession` when this is `nil`.
+    var boundSessionId: String? {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var hasRequiredPublishEvidence: Bool {
+        guard boundSessionId != nil else {
+            return false
+        }
+        guard diffComplete, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
+            return false
+        }
+        if requiresSelfVerifiedInspectionGate {
+            guard let logSha = testLogObject, !logSha.isEmpty else {
+                return false
+            }
+        }
+        return true
+    }
+
+    var inspectionKey: ApprovalInspectionKey? {
+        guard let sid = boundSessionId, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
+            return nil
+        }
+        return ApprovalInspectionKey(
+            approvalId: approvalId,
+            sessionId: sid,
+            policyGeneration: policyGeneration,
+            diffObjectSha256: diffSha,
+            testLogObject: testLogObject,
+            expiresAtMs: expiresAtMs
+        )
+    }
+
+    var bindingSnapshot: ApprovalBindingSnapshot {
+        ApprovalBindingSnapshot(
+            approvalId: approvalId,
+            sessionId: boundSessionId ?? "",
+            policyGeneration: policyGeneration,
+            diffObjectSha256: diffObjectSha256,
+            paramsDigestHex: paramsDigestHex,
+            expiresAtMs: expiresAtMs
+        )
     }
 
     func remainingSeconds(nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000.0)) -> Int64 {
@@ -456,11 +619,17 @@ protocol WovraSyncTransport: AnyObject {
     func currentStatus() async -> SyncStatusSnapshot
     func currentMetrics() async -> SyncMetricsSnapshot
     func listApprovals() async throws -> [ApprovalItem]
+    /// Strictly online-only authoritative approval refresh (NEVER falls back to local cache, Astra P0 #3).
+    func fetchApprovalsOnlineOnly() async throws -> [ApprovalItem]
     func decideApproval(approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem
     func fetchObjectDiff(objectSha256: String, session: String) async throws -> String
     /// Confirms that the Rust/transport side has durably committed prior-generation cleanup and unlock
     /// for a re-authorized session before Swift clears `pendingSessionWipes` (Gate 2 R6 P0-2).
     func confirmReauthorizationCommitted(session: String, policyGeneration: UInt64) async throws
+    /// Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection, ADR-002 §3.4).
+    func quiesce(deadlineMs: UInt64) async throws -> QuiesceReportSnapshot
+    /// Re-opens local replica & reconnects sync with authorization re-verification on foreground resume.
+    func resumeFromQuiesce() async throws
     func disconnect() async
 }
 

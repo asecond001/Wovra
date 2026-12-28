@@ -17,6 +17,8 @@ final class DiffViewerViewController: UIViewController {
     let expectedGeneration: UInt64?
     private let initialDiffText: String?
     private let syncCoordinator: SyncCoordinator
+    private let autoLoadOnViewDidLoad: Bool
+    private var activeLoadTask: Task<DiffFetchState, Never>?
 
     private let headerBar = UIScrollView()
     private let headerStack = UIStackView()
@@ -37,12 +39,14 @@ final class DiffViewerViewController: UIViewController {
         initialDiffText: String? = nil,
         session: String = ReplicaService.defaultSession,
         expectedGeneration: UInt64? = nil,
+        autoLoadOnViewDidLoad: Bool = true,
         syncCoordinator: SyncCoordinator
     ) {
         self.objectSha256 = objectSha256
         self.initialDiffText = initialDiffText
         self.session = session
         self.expectedGeneration = expectedGeneration
+        self.autoLoadOnViewDidLoad = autoLoadOnViewDidLoad
         self.syncCoordinator = syncCoordinator
         super.init(nibName: nil, bundle: nil)
         self.title = title
@@ -50,12 +54,37 @@ final class DiffViewerViewController: UIViewController {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// True ONLY when this viewer is visibly mounted in a live window and not being dismissed
+    /// (Astra P0 #2 — required before crediting U4 human inspection).
+    @MainActor
+    var isVisiblyPresented: Bool {
+        guard isViewLoaded, view.window != nil, !isBeingDismissed, !isMovingFromParent else {
+            return false
+        }
+        if let nav = navigationController, nav.isBeingDismissed || nav.view.window == nil {
+            return false
+        }
+        return true
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         setupUI()
-        Task { @MainActor [weak self] in
-            await self?.loadDiff()
+        if autoLoadOnViewDidLoad {
+            Task { @MainActor [weak self] in
+                await self?.loadDiff()
+            }
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isBeingDismissed || isMovingFromParent {
+            activeLoadTask?.cancel()
+            activeLoadTask = nil
+            renderedPlainText = ""
+            fileAnchors = []
         }
     }
 
@@ -158,45 +187,73 @@ final class DiffViewerViewController: UIViewController {
     @MainActor
     @discardableResult
     func loadDiff() async -> DiffFetchState {
-        emptyStateView.isHidden = true
-        diffTextView.isHidden = false
-        loadingIndicator.startAnimating()
-
-        let result = await syncCoordinator.fetchDiff(
-            objectSha256: objectSha256,
-            cachedText: initialDiffText,
-            session: session,
-            expectedGeneration: expectedGeneration
-        )
-        loadingIndicator.stopAnimating()
-        currentFetchState = result
-
-        switch result {
-        case .loaded(let content, _):
-            renderDiff(content)
-        case .notCachedOffline(let sha):
-            renderedPlainText = ""
-            fileAnchors = []
-            headerBar.isHidden = true
-            diffTextView.isHidden = true
-            emptyStateView.isHidden = false
-            emptyTitleLabel.text = "本机未保存（离线）"
-            emptyDetailLabel.text = """
-            对象摘要: \(sha.prefix(16))…
-            会话: \(session) (gen \(syncCoordinator.currentGeneration(for: session)))
-            上次同步: \(syncCoordinator.formattedLastSyncTime())
-            当前处于离线状态，此 Diff 正文尚未缓存至本机；联机后可按需从 Home 拉取。
-            """
-        case .failed(let message):
-            renderedPlainText = ""
-            fileAnchors = []
-            headerBar.isHidden = true
-            diffTextView.isHidden = true
-            emptyStateView.isHidden = false
-            emptyTitleLabel.text = "无法加载 Diff"
-            emptyDetailLabel.text = message
+        if let existing = activeLoadTask {
+            return await existing.value
         }
-        return result
+
+        let task = Task<DiffFetchState, Never> { @MainActor [weak self] in
+            guard let self else {
+                return .failed(message: "Diff 视图已释放")
+            }
+            guard self.isViewLoaded, !self.isBeingDismissed, !self.isMovingFromParent else {
+                self.renderedPlainText = ""
+                self.fileAnchors = []
+                return .failed(message: "Diff 视图未加载或已关闭")
+            }
+
+            self.emptyStateView.isHidden = true
+            self.diffTextView.isHidden = false
+            self.loadingIndicator.startAnimating()
+
+            let result = await self.syncCoordinator.fetchDiff(
+                objectSha256: self.objectSha256,
+                cachedText: self.initialDiffText,
+                session: self.session,
+                expectedGeneration: self.expectedGeneration
+            )
+            self.loadingIndicator.stopAnimating()
+
+            // Astra P0 #2: Discard async load results if viewer was dismissed/popped while loading.
+            guard !Task.isCancelled, self.isViewLoaded, !self.isBeingDismissed, !self.isMovingFromParent else {
+                self.renderedPlainText = ""
+                self.fileAnchors = []
+                self.currentFetchState = nil
+                return .failed(message: "Diff 视图在加载完成前已关闭")
+            }
+
+            self.currentFetchState = result
+            switch result {
+            case .loaded(let content, _):
+                self.renderDiff(content)
+            case .notCachedOffline(let sha):
+                self.renderedPlainText = ""
+                self.fileAnchors = []
+                self.headerBar.isHidden = true
+                self.diffTextView.isHidden = true
+                self.emptyStateView.isHidden = false
+                self.emptyTitleLabel.text = "本机未保存（离线）"
+                self.emptyDetailLabel.text = """
+                对象摘要: \(sha.prefix(16))…
+                会话: \(self.session) (gen \(self.syncCoordinator.currentGeneration(for: self.session)))
+                上次同步: \(self.syncCoordinator.formattedLastSyncTime())
+                当前处于离线状态，此 Diff 正文尚未缓存至本机；联机后可按需从 Home 拉取。
+                """
+            case .failed(let message):
+                self.renderedPlainText = ""
+                self.fileAnchors = []
+                self.headerBar.isHidden = true
+                self.diffTextView.isHidden = true
+                self.emptyStateView.isHidden = false
+                self.emptyTitleLabel.text = "无法加载 Diff"
+                self.emptyDetailLabel.text = message
+            }
+            return result
+        }
+
+        activeLoadTask = task
+        let outcome = await task.value
+        activeLoadTask = nil
+        return outcome
     }
 
     private func renderDiff(_ diff: String) {
