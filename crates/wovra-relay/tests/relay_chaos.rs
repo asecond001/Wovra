@@ -12,17 +12,30 @@
 //! 8. Pairing ticket strict scope separation, per-pairing-ticket rate limits, and planned `route_gen` rotation.
 
 use bytes::Bytes;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::Barrier,
     time::Instant,
 };
-use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{accept_async, client_async, tungstenite::client::IntoClientRequest};
 use wovra_relay::{
-    BucketSpec, ControlMessage, Frame, HomeRegistrationKey, MuxConfig, RelayClient, RelayError,
-    RelayHomeClient, RelayRateLimitConfig, RelayServer, RelayServerConfig, RelayState, ResetCode,
-    TicketIssuer, TicketPurpose, TicketTransport, now_wall_ms, validate_qr_v2_relay_separation,
+    BucketSpec, ControlMessage, FileRouteMetadataStore, Frame, HomeRegistrationKey, MuxConfig, MuxSession,
+    OpenMeta, RelayClient, RelayError, RelayHomeClient, RelayRateLimitConfig, RelayServer, RelayServerConfig,
+    RelayState, ResetCode, SharedMemoryTracker, TicketIssuer, TicketPurpose, TicketTransport,
+    compute_revocation_snapshot_digest, now_wall_ms, validate_qr_v2_relay_separation,
 };
 
 fn loopback() -> SocketAddr {
@@ -1147,4 +1160,963 @@ async fn security_home_registration_pubkey_pinning_and_stale_route_gen_rejected(
     assert!(matches!(stale_err, RelayError::AuthFailed(_)));
 
     home.close();
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "wovra-relay-{prefix}-{}-{}",
+            std::process::id(),
+            now_wall_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// P1 #1: Durable `FileRouteMetadataStore` persists rotation & pinned pubkey BEFORE ACK,
+/// replays `durable_ack_id` idempotently on lost-ACK retry, survives full server restart &
+/// hibernation wake with valid overlap, and rejects expired overlap windows.
+#[tokio::test]
+async fn p1_1_durable_rotation_metadata_restart_overlap_and_idempotent_retry() {
+    let tmp = TempDirGuard::new("durable-rot");
+    let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    let owner_key = HomeRegistrationKey::generate().unwrap();
+    let attacker_key = HomeRegistrationKey::generate().unwrap();
+    let (dev_gen1_secret, dev_gen1_rec) =
+        TicketIssuer::issue_device_ticket("dev-dur-gen1", 1, None, 4).unwrap();
+    let (dev_gen2_secret, dev_gen2_rec) =
+        TicketIssuer::issue_device_ticket("dev-dur-gen2", 2, None, 4).unwrap();
+
+    // Server instance #1 backed by atomic FileRouteMetadataStore.
+    let store1 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    let server1 = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store1, ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let addr1 = server1.local_addr();
+
+    let mut home1 =
+        RelayHomeClient::connect_tcp(addr1, "home-dur", 1, &owner_key, mux_cfg.clone()).await.unwrap();
+    home1.sync_revocations(1, vec![], vec![dev_gen1_rec.clone()]).await.unwrap();
+
+    // Rotate 1 -> 2 with a 1500ms bounded overlap window.
+    let rot1 = home1.rotate_route_gen(2, 1500).await.unwrap();
+    assert_eq!(rot1.active_route_gen, 2);
+    assert_eq!(rot1.previous_route_gen, Some(1));
+
+    // Lost-ACK retry with the SAME new_route_gen=2 MUST return the exact same durable_ack_id
+    // and overlap_until_ms idempotently!
+    let rot_retry = home1.rotate_route_gen(2, 1500).await.unwrap();
+    assert_eq!(rot_retry.durable_ack_id, rot1.durable_ack_id);
+    assert_eq!(rot_retry.overlap_until_ms, rot1.overlap_until_ms);
+    assert_eq!(rot_retry.previous_route_gen, Some(1));
+
+    // Drop Server #1 completely (simulating full process restart!).
+    home1.close();
+    drop(server1);
+
+    // Server instance #2 opens the SAME durable metadata directory.
+    let store2 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    let server2 = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store2, ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let addr2 = server2.local_addr();
+
+    // Attacker key cannot hijack persisted `home-dur` after restart!
+    let hijack = RelayHomeClient::connect_tcp(addr2, "home-dur", 2, &attacker_key, mux_cfg.clone())
+        .await
+        .err()
+        .expect("attacker must be rejected by persisted pinned pubkey after restart");
+    assert!(matches!(hijack, RelayError::AuthFailed(_)));
+
+    // Owner re-registers with route_gen=2 (stale route_gen=1 rejected after restart).
+    let stale = RelayHomeClient::connect_tcp(addr2, "home-dur", 1, &owner_key, mux_cfg.clone())
+        .await
+        .err()
+        .expect("stale route_gen=1 must be rejected after restart");
+    assert!(matches!(stale, RelayError::AuthFailed(_)));
+
+    let mut home2 =
+        RelayHomeClient::connect_tcp(addr2, "home-dur", 2, &owner_key, mux_cfg.clone()).await.unwrap();
+    // Even after restart, lost-ACK retry of rotate_route_gen(2, ..) replays the exact same durable_ack_id!
+    let rot_after_restart = home2.rotate_route_gen(2, 1500).await.unwrap();
+    assert_eq!(rot_after_restart.durable_ack_id, rot1.durable_ack_id);
+
+    // Push RevocationSync without overriding active_overlap -> persisted overlap (gen 1) still works!
+    home2.sync_revocations(2, vec![], vec![dev_gen1_rec.clone(), dev_gen2_rec.clone()]).await.unwrap();
+    let c_gen1 = RelayClient::connect_tcp(
+        addr2,
+        "home-dur",
+        &dev_gen1_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .expect("gen-1 ticket must still work during persisted overlap after restart");
+    c_gen1.close();
+
+    // Simulate DO hibernation wake -> re-register -> push RevocationSync with explicit expired overlap:
+    // expired overlap must NOT revive gen-1!
+    server2.simulate_hibernation_wake("home-dur");
+    let mut home3 =
+        RelayHomeClient::connect_tcp(addr2, "home-dur", 2, &owner_key, mux_cfg.clone()).await.unwrap();
+    let expired_ts = now_wall_ms().saturating_sub(1_000);
+    home3
+        .sync_revocations_with_overlap(3, Some((1, expired_ts)), vec![], vec![dev_gen1_rec, dev_gen2_rec])
+        .await
+        .unwrap();
+
+    let gen1_expired = RelayClient::connect_tcp(
+        addr2,
+        "home-dur",
+        &dev_gen1_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .err()
+    .expect("expired overlap must reject gen-1 ticket");
+    assert!(matches!(gen1_expired, RelayError::AuthFailed(_)));
+
+    // Gen-2 ticket succeeds cleanly.
+    let c_gen2 = RelayClient::connect_tcp(
+        addr2,
+        "home-dur",
+        &dev_gen2_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .expect("gen-2 ticket must succeed");
+    c_gen2.close();
+    home2.close();
+    home3.close();
+}
+
+/// P1 #2: 16 concurrent tasks opening streams simultaneously on ONE `RelayClient` mux
+/// experience zero false `StaleStreamGen` errors because `(stream_id, stream_gen)` allocation
+/// and `OPEN` enqueue happen atomically under a single lock.
+#[tokio::test]
+async fn p1_2_concurrent_open_stream_strictly_monotonic_gen() {
+    let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    let server = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+
+    let home_key = HomeRegistrationKey::generate().unwrap();
+    let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-conc", 1, None, 32).unwrap();
+
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-conc", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap();
+
+    let client = Arc::new(
+        RelayClient::connect_tcp(
+            addr,
+            "home-conc",
+            &dev_secret,
+            TicketPurpose::DeviceStream,
+            TicketTransport::Header,
+            mux_cfg.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    const N: usize = 16;
+    let home_echo = tokio::spawn(async move {
+        let mut workers = Vec::with_capacity(N);
+        for _ in 0..N {
+            let mut s = home.accept_stream().await.unwrap().stream;
+            workers.push(tokio::spawn(async move {
+                let mut buf = Vec::new();
+                s.read_to_end(&mut buf).await.unwrap();
+                s.write_all(&buf).await.unwrap();
+                s.shutdown().await.unwrap();
+            }));
+        }
+        for w in workers {
+            w.await.unwrap();
+        }
+        home
+    });
+
+    let barrier = Arc::new(Barrier::new(N));
+    let mut tasks = Vec::with_capacity(N);
+    for i in 0..N {
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            let mut s = c
+                .open_stream(TicketPurpose::DeviceStream)
+                .await
+                .expect("concurrent open_stream must never fail with false StaleStreamGen");
+            let msg = format!("concurrent-stream-{i}");
+            s.write_all(msg.as_bytes()).await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, msg.as_bytes());
+        }));
+    }
+
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let home = home_echo.await.unwrap();
+    wait_for_zero_metrics(&server).await;
+    client.close();
+    home.close();
+}
+
+/// P1 #3: RAII `StreamBridgePermit` enforces global & per-ticket stream caps + bridge buffer
+/// memory BEFORE awaiting Home `OPEN` ACK, and releases 100% of resources on concurrent overload
+/// and mid-handshake cancellation/timeout.
+#[tokio::test]
+async fn p1_3_raii_bridge_permits_concurrent_admission_and_mid_handshake_cancel() {
+    let slice = 2048usize;
+    let mut mux_cfg = fast_mux_cfg(8192, slice, Duration::from_secs(10));
+    mux_cfg.handshake_timeout = Duration::from_millis(350);
+
+    let server = RelayServer::bind(
+        loopback(),
+        RelayServerConfig {
+            mux: mux_cfg.clone(),
+            global_max_streams: 2,
+            global_memory_cap_bytes: 256 * 1024,
+            ..RelayServerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+
+    let home_key = HomeRegistrationKey::generate().unwrap();
+    let (s1, r1) = TicketIssuer::issue_device_ticket("dev-cap-1", 1, None, 2).unwrap();
+    let (s2, r2) = TicketIssuer::issue_device_ticket("dev-cap-2", 1, None, 2).unwrap();
+
+    // Part A: Concurrent admission across 2 clients racing for global_max_streams=2.
+    {
+        let mut home =
+            RelayHomeClient::connect_tcp(addr, "home-cap", 1, &home_key, mux_cfg.clone()).await.unwrap();
+        home.sync_revocations(1, vec![], vec![r1.clone(), r2.clone()]).await.unwrap();
+
+        let c1 = Arc::new(
+            RelayClient::connect_tcp(
+                addr,
+                "home-cap",
+                &s1,
+                TicketPurpose::DeviceStream,
+                TicketTransport::Header,
+                mux_cfg.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let c2 = Arc::new(
+            RelayClient::connect_tcp(
+                addr,
+                "home-cap",
+                &s2,
+                TicketPurpose::DeviceStream,
+                TicketTransport::Header,
+                mux_cfg.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Open 2 streams first (filling global_max_streams=2).
+        let mut open_a = c1.open_stream(TicketPurpose::DeviceStream).await.unwrap();
+        let mut home_a = home.accept_stream().await.unwrap().stream;
+        let mut open_b = c2.open_stream(TicketPurpose::DeviceStream).await.unwrap();
+        let mut home_b = home.accept_stream().await.unwrap().stream;
+
+        // Verify bridge buffer memory (2 * slice per active bridge = 4 * slice) is accounted in global_mem!
+        let metrics = server.metrics();
+        assert_eq!(metrics.active_bridged_streams, 2);
+        assert!(
+            metrics.buffered_memory_bytes >= 2 * (2 * slice),
+            "expected bridge buffers accounted in global_mem (>= {}), got {}",
+            2 * (2 * slice),
+            metrics.buffered_memory_bytes
+        );
+
+        // 4 concurrent extra OPENs MUST all be rejected with StreamLimitExceeded!
+        let barrier = Arc::new(Barrier::new(4));
+        let mut rejects = Vec::new();
+        for idx in 0..4 {
+            let c = if idx % 2 == 0 { Arc::clone(&c1) } else { Arc::clone(&c2) };
+            let b = Arc::clone(&barrier);
+            rejects.push(tokio::spawn(async move {
+                b.wait().await;
+                c.open_stream(TicketPurpose::DeviceStream).await
+            }));
+        }
+        for r in rejects {
+            let err = r.await.unwrap().err().expect("stream beyond global_max_streams must be rejected");
+            assert!(
+                matches!(err, RelayError::StreamReset { code: ResetCode::StreamLimitExceeded, .. }),
+                "expected StreamLimitExceeded, got {err:?}"
+            );
+        }
+
+        // Cleanly close the 2 active streams and confirm exact zero leakage.
+        open_a.shutdown().await.unwrap();
+        home_a.shutdown().await.unwrap();
+        open_b.shutdown().await.unwrap();
+        home_b.shutdown().await.unwrap();
+        drop((open_a, home_a, open_b, home_b));
+
+        wait_for_zero_metrics(&server).await;
+        assert_eq!(server.ticket_reserved_stream_count("home-cap", "dev-cap-1"), 0);
+        assert_eq!(server.ticket_reserved_stream_count("home-cap", "dev-cap-2"), 0);
+        c1.close();
+        c2.close();
+        home.close();
+    }
+
+    // Part B: Mid-handshake cancellation/timeout (raw Home mux that NEVER replies ACK to OPEN!).
+    {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let url = format!("ws://{addr}/v1/relay/home/home-cap");
+        let (ws, _) = client_async(url.into_client_request().unwrap(), tcp).await.unwrap();
+        let (home_mux, _never_accepted_opens, mut ctrl_rx) =
+            MuxSession::spawn(ws, mux_cfg.clone(), 1, None).unwrap();
+
+        let nonce = match ctrl_rx.recv().await.unwrap() {
+            ControlMessage::RegisterHomeChallenge { challenge_nonce, .. } => challenge_nonce,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let proof = home_key.sign_registration("home-cap", 1, now_wall_ms(), nonce);
+        home_mux.send_control(ControlMessage::RegisterHome { proof }).unwrap();
+        assert!(matches!(ctrl_rx.recv().await.unwrap(), ControlMessage::RegisterHomeAck { .. }));
+        home_mux
+            .send_control(ControlMessage::RevocationSync {
+                home_route_id: "home-cap".into(),
+                route_gen: 1,
+                sync_seq: 1,
+                active_overlap: None,
+                revoked_ticket_ids: vec![],
+                active_tickets: vec![r1],
+            })
+            .unwrap();
+        assert!(matches!(
+            ctrl_rx.recv().await.unwrap(),
+            ControlMessage::RevocationSyncAck { active: true, .. }
+        ));
+
+        let client = RelayClient::connect_tcp(
+            addr,
+            "home-cap",
+            &s1,
+            TicketPurpose::DeviceStream,
+            TicketTransport::Header,
+            mux_cfg.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Trigger OPEN that will hang waiting for Home ACK until handshake_timeout (350ms),
+        // then confirm RAII permit releases both stream counts & bridge memory back to 0!
+        let res = client.open_stream(TicketPurpose::DeviceStream).await;
+        assert!(res.is_err(), "unacked Home OPEN must fail/timeout");
+
+        wait_for_zero_metrics(&server).await;
+        assert_eq!(server.ticket_reserved_stream_count("home-cap", "dev-cap-1"), 0);
+        client.close();
+        home_mux.close();
+    }
+}
+
+/// P1 #4: Fair shared memory quota wakeups on BOTH connection-level and cross-connection global
+/// memory pools prevent `Pending` stall/deadlock when multiple streams share a tight memory cap.
+#[tokio::test]
+async fn p1_4_fair_shared_memory_quota_wakeups_zero_deadlock() {
+    let base_cfg = MuxConfig {
+        initial_stream_window: 4096,
+        max_frame_slice: 1024,
+        max_streams: 16,
+        max_total_memory_bytes: 4096,
+        control_queue_capacity: 64,
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        stall_disconnect_timeout: Duration::from_secs(10),
+        stop_line_timeout: None,
+    };
+    let mut server_cfg = base_cfg.clone();
+    server_cfg.max_total_memory_bytes = 32 * 1024;
+
+    // Part A: Connection-level `mem_waiters` — 2 streams on ONE MuxSession sharing a 4096-byte cap.
+    {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let s_cfg = server_cfg.clone();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = accept_async(tcp).await.unwrap();
+            let (mux, mut opens, _ctrl) = MuxSession::spawn(ws, s_cfg, 2, None).unwrap();
+            let s_a = opens.recv().await.unwrap().accept().unwrap();
+            let s_b = opens.recv().await.unwrap().accept().unwrap();
+            (mux, s_a, s_b)
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (ws, _) =
+            client_async(format!("ws://{addr}/").into_client_request().unwrap(), tcp).await.unwrap();
+        let (client_mux, _c_opens, _c_ctrl) = MuxSession::spawn(ws, base_cfg.clone(), 1, None).unwrap();
+
+        let mut c_a = client_mux
+            .open_stream(OpenMeta {
+                purpose: TicketPurpose::DeviceStream,
+                ticket_id: None,
+                route_gen: Some(1),
+            })
+            .await
+            .unwrap();
+        let mut c_b = client_mux
+            .open_stream(OpenMeta {
+                purpose: TicketPurpose::DeviceStream,
+                ticket_id: None,
+                route_gen: Some(1),
+            })
+            .await
+            .unwrap();
+        let (server_mux, mut s_a, mut s_b) = server_task.await.unwrap();
+
+        let payload_a = vec![0xAAu8; 12 * 1024];
+        let payload_b = vec![0xBBu8; 12 * 1024];
+        let expected_a = payload_a.clone();
+        let expected_b = payload_b.clone();
+
+        // Stream A saturates the 4096-byte connection outbound buffer while s_a isn't reading yet.
+        let writer_a = tokio::spawn(async move {
+            c_a.write_all(&payload_a).await.unwrap();
+            c_a.shutdown().await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Stream B writes into the same connection memory pool -> blocks in `mem_waiters`!
+        let writer_b = tokio::spawn(async move {
+            c_b.write_all(&payload_b).await.unwrap();
+            c_b.shutdown().await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let reader_a = tokio::spawn(async move {
+            let mut got = Vec::new();
+            s_a.read_to_end(&mut got).await.unwrap();
+            s_a.shutdown().await.unwrap();
+            got
+        });
+        let reader_b = tokio::spawn(async move {
+            let mut got = Vec::new();
+            s_b.read_to_end(&mut got).await.unwrap();
+            s_b.shutdown().await.unwrap();
+            got
+        });
+
+        let (got_a, got_b) = tokio::time::timeout(Duration::from_secs(5), async {
+            writer_a.await.unwrap();
+            writer_b.await.unwrap();
+            (reader_a.await.unwrap(), reader_b.await.unwrap())
+        })
+        .await
+        .expect("connection-level mem_waiters deadlocked");
+
+        assert_eq!(got_a, expected_a);
+        assert_eq!(got_b, expected_b);
+        client_mux.close();
+        server_mux.close();
+    }
+
+    // Part B: Cross-connection global `SharedMemoryTracker` FIFO wakeups across 2 MuxSessions!
+    {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_global = Arc::new(SharedMemoryTracker::new(4096));
+
+        let s_cfg = server_cfg.clone();
+        let server_task = tokio::spawn(async move {
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let ws1 = accept_async(tcp1).await.unwrap();
+            let (m1, mut o1, _) = MuxSession::spawn(ws1, s_cfg.clone(), 2, None).unwrap();
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let ws2 = accept_async(tcp2).await.unwrap();
+            let (m2, mut o2, _) = MuxSession::spawn(ws2, s_cfg, 2, None).unwrap();
+            let s1 = o1.recv().await.unwrap().accept().unwrap();
+            let s2 = o2.recv().await.unwrap().accept().unwrap();
+            (m1, m2, s1, s2)
+        });
+
+        let tcp1 = TcpStream::connect(addr).await.unwrap();
+        let (ws1, _) =
+            client_async(format!("ws://{addr}/").into_client_request().unwrap(), tcp1).await.unwrap();
+        let (c_mux1, _, _) =
+            MuxSession::spawn(ws1, server_cfg.clone(), 1, Some(Arc::clone(&shared_global))).unwrap();
+
+        let tcp2 = TcpStream::connect(addr).await.unwrap();
+        let (ws2, _) =
+            client_async(format!("ws://{addr}/").into_client_request().unwrap(), tcp2).await.unwrap();
+        let (c_mux2, _, _) =
+            MuxSession::spawn(ws2, server_cfg.clone(), 1, Some(Arc::clone(&shared_global))).unwrap();
+
+        let mut c1 = c_mux1
+            .open_stream(OpenMeta {
+                purpose: TicketPurpose::DeviceStream,
+                ticket_id: None,
+                route_gen: Some(1),
+            })
+            .await
+            .unwrap();
+        let mut c2 = c_mux2
+            .open_stream(OpenMeta {
+                purpose: TicketPurpose::DeviceStream,
+                ticket_id: None,
+                route_gen: Some(1),
+            })
+            .await
+            .unwrap();
+        let (s_mux1, s_mux2, mut s1, mut s2) = server_task.await.unwrap();
+
+        let p1 = vec![0x11u8; 12 * 1024];
+        let p2 = vec![0x22u8; 12 * 1024];
+        let exp1 = p1.clone();
+        let exp2 = p2.clone();
+
+        // Client 1 saturates the entire 4096-byte global SharedMemoryTracker.
+        let w1 = tokio::spawn(async move {
+            c1.write_all(&p1).await.unwrap();
+            c1.shutdown().await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Client 2 on a DIFFERENT MuxSession blocks on `shared_global.waiters`!
+        let w2 = tokio::spawn(async move {
+            c2.write_all(&p2).await.unwrap();
+            c2.shutdown().await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let r1 = tokio::spawn(async move {
+            let mut got = Vec::new();
+            s1.read_to_end(&mut got).await.unwrap();
+            s1.shutdown().await.unwrap();
+            got
+        });
+        let r2 = tokio::spawn(async move {
+            let mut got = Vec::new();
+            s2.read_to_end(&mut got).await.unwrap();
+            s2.shutdown().await.unwrap();
+            got
+        });
+
+        let (g1, g2) = tokio::time::timeout(Duration::from_secs(5), async {
+            w1.await.unwrap();
+            w2.await.unwrap();
+            (r1.await.unwrap(), r2.await.unwrap())
+        })
+        .await
+        .expect("global SharedMemoryTracker waiters deadlocked");
+
+        assert_eq!(g1, exp1);
+        assert_eq!(g2, exp2);
+        assert_eq!(shared_global.used_bytes(), 0);
+
+        c_mux1.close();
+        c_mux2.close();
+        s_mux1.close();
+        s_mux2.close();
+    }
+}
+
+/// Controllable `AsyncRead + AsyncWrite` wrapper used to verify P1 #5 wire-completion watermarks.
+struct GatedState {
+    allow_write: AtomicBool,
+    fail_write: AtomicBool,
+    write_waker: Mutex<Option<Waker>>,
+}
+
+impl GatedState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            allow_write: AtomicBool::new(true),
+            fail_write: AtomicBool::new(false),
+            write_waker: Mutex::new(None),
+        })
+    }
+
+    fn pause_writes(&self) {
+        self.allow_write.store(false, Ordering::Release);
+    }
+
+    fn resume_writes(&self) {
+        self.allow_write.store(true, Ordering::Release);
+        if let Some(w) = self.write_waker.lock().unwrap().take() {
+            w.wake();
+        }
+    }
+
+    fn inject_write_error(&self) {
+        self.fail_write.store(true, Ordering::Release);
+        self.allow_write.store(true, Ordering::Release);
+        if let Some(w) = self.write_waker.lock().unwrap().take() {
+            w.wake();
+        }
+    }
+}
+
+struct GatedDuplex {
+    inner: DuplexStream,
+    gate: Arc<GatedState>,
+}
+
+impl AsyncRead for GatedDuplex {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GatedDuplex {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if self.gate.fail_write.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "injected sink write failure",
+            )));
+        }
+        if !self.gate.allow_write.load(Ordering::Acquire) {
+            *self.gate.write_waker.lock().unwrap() = Some(cx.waker().clone());
+            // Re-check after registering waker to avoid lost wakeup.
+            if !self.gate.allow_write.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.gate.fail_write.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "injected sink flush failure",
+            )));
+        }
+        if !self.gate.allow_write.load(Ordering::Acquire) {
+            *self.gate.write_waker.lock().unwrap() = Some(cx.waker().clone());
+            if !self.gate.allow_write.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// P1 #5: `poll_flush` and `poll_shutdown` wait until `ws_sink.send(...)` actually completes
+/// on the wire (NOT merely when dequeued) and surface sink send errors directly to callers.
+#[tokio::test]
+async fn p1_5_flush_and_shutdown_wait_for_wire_sink_completion_and_surface_errors() {
+    let cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+
+    // Part A: Pause sink writes -> confirm `flush()` and `shutdown()` stay Pending until released!
+    {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let gate = GatedState::new();
+        let gated_client = GatedDuplex { inner: client_io, gate: Arc::clone(&gate) };
+
+        let (c_ws_res, s_ws_res) = tokio::join!(
+            client_async("ws://localhost/".into_client_request().unwrap(), gated_client),
+            accept_async(server_io),
+        );
+        let (c_mux, _c_opens, _c_ctrl) =
+            MuxSession::spawn(c_ws_res.unwrap().0, cfg.clone(), 1, None).unwrap();
+        let (s_mux, mut s_opens, _s_ctrl) =
+            MuxSession::spawn(s_ws_res.unwrap(), cfg.clone(), 2, None).unwrap();
+
+        let accept_fut = async { s_opens.recv().await.unwrap().accept().unwrap() };
+        let open_fut = c_mux.open_stream(OpenMeta {
+            purpose: TicketPurpose::DeviceStream,
+            ticket_id: None,
+            route_gen: Some(1),
+        });
+        let (c_res, mut s_stream) = tokio::join!(open_fut, accept_fut);
+        let mut c_stream = c_res.unwrap();
+
+        // Pause underlying transport writes before sending DATA.
+        gate.pause_writes();
+        c_stream.write_all(b"wire-watermark-payload").await.unwrap();
+
+        // `flush()` MUST stay Pending while `ws_sink.send` is blocked!
+        let mut flush_fut = Box::pin(c_stream.flush());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut flush_fut).await.is_err(),
+            "poll_flush returned Ready before ws_sink.send completed!"
+        );
+
+        // Release sink -> `flush()` now completes promptly!
+        gate.resume_writes();
+        tokio::time::timeout(Duration::from_secs(2), flush_fut)
+            .await
+            .expect("flush should complete after sink resumes")
+            .unwrap();
+
+        // Pause sink again before `shutdown()` (`FIN`): MUST stay Pending until FIN hits sink!
+        gate.pause_writes();
+        let mut shutdown_fut = Box::pin(c_stream.shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut shutdown_fut).await.is_err(),
+            "poll_shutdown returned Ready before FIN ws_sink.send completed!"
+        );
+
+        gate.resume_writes();
+        tokio::time::timeout(Duration::from_secs(2), shutdown_fut)
+            .await
+            .expect("shutdown should complete after sink resumes")
+            .unwrap();
+
+        let mut got = Vec::new();
+        s_stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"wire-watermark-payload");
+
+        c_mux.close();
+        s_mux.close();
+    }
+
+    // Part B: Sink write error MUST surface directly to `flush()` / `shutdown()` caller!
+    {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let gate = GatedState::new();
+        let gated_client = GatedDuplex { inner: client_io, gate: Arc::clone(&gate) };
+
+        let (c_ws_res, s_ws_res) = tokio::join!(
+            client_async("ws://localhost/".into_client_request().unwrap(), gated_client),
+            accept_async(server_io),
+        );
+        let (c_mux, _c_opens, _c_ctrl) =
+            MuxSession::spawn(c_ws_res.unwrap().0, cfg.clone(), 1, None).unwrap();
+        let (s_mux, mut s_opens, _s_ctrl) =
+            MuxSession::spawn(s_ws_res.unwrap(), cfg.clone(), 2, None).unwrap();
+
+        let accept_fut = async { s_opens.recv().await.unwrap().accept().unwrap() };
+        let open_fut = c_mux.open_stream(OpenMeta {
+            purpose: TicketPurpose::DeviceStream,
+            ticket_id: None,
+            route_gen: Some(1),
+        });
+        let (c_res, _s_stream) = tokio::join!(open_fut, accept_fut);
+        let mut c_stream = c_res.unwrap();
+
+        gate.inject_write_error();
+        let _ = c_stream.write_all(b"will-fail-on-sink").await;
+        let flush_err = c_stream.flush().await.expect_err("sink send failure must surface to flush()");
+        assert_eq!(flush_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let shutdown_err =
+            c_stream.shutdown().await.expect_err("sink send failure must surface to shutdown()");
+        assert_eq!(shutdown_err.kind(), io::ErrorKind::BrokenPipe);
+
+        c_mux.close();
+        s_mux.close();
+    }
+}
+
+/// P1 #6: Pre-enqueue oversized control validation, bounded multi-chunk atomic `RevocationSync`
+/// exceeding 64 KiB, and bounded ACK timeout + exact `sync_seq` mismatch rejection.
+#[tokio::test]
+async fn p1_6_chunked_atomic_revocation_sync_pre_enqueue_validation_and_ack_timeout_mismatch() {
+    let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    let server = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+
+    let home_key = HomeRegistrationKey::generate().unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-chunk", 1, &home_key, mux_cfg.clone()).await.unwrap();
+
+    // Generate 500 tickets (~90 KiB serialized JSON, exceeding single 64 KiB control frame limit!).
+    let mut all_records = Vec::with_capacity(500);
+    let mut valid_last_secret = None;
+    let mut revoked_secret = None;
+    for i in 0..500 {
+        let tid = format!("dev-bulk-{i:04}");
+        let (sec, rec) = TicketIssuer::issue_device_ticket(&tid, 1, None, 2).unwrap();
+        if i == 10 {
+            revoked_secret = Some(sec);
+        } else if i == 499 {
+            valid_last_secret = Some(sec);
+        }
+        all_records.push(rec);
+    }
+    let valid_last_secret = valid_last_secret.unwrap();
+    let revoked_secret = revoked_secret.unwrap();
+    let revoked_ids = vec!["dev-bulk-0010".to_string()];
+
+    // Part A: Pre-enqueue validation rejects oversized single-frame RevocationSync synchronously
+    // with `RelayError::FrameTooLarge` WITHOUT killing the Home mux connection!
+    let oversize_err = home
+        .send_control_raw(ControlMessage::RevocationSync {
+            home_route_id: "home-chunk".into(),
+            route_gen: 1,
+            sync_seq: 1,
+            active_overlap: None,
+            revoked_ticket_ids: revoked_ids.clone(),
+            active_tickets: all_records.clone(),
+        })
+        .expect_err("oversized single-frame control message must fail pre-enqueue");
+    assert!(matches!(oversize_err, RelayError::FrameTooLarge { .. }));
+
+    // Part B: Send ONLY chunk 0 of a 2-chunk sync -> relay MUST stay `AwaitingRevocationSync`
+    // and keep hard-rejecting client connections until ALL chunks arrive!
+    let partial_digest =
+        compute_revocation_snapshot_digest("home-chunk", 1, 1, None, &revoked_ids, &all_records[..4]);
+    home.send_control_raw(ControlMessage::RevocationSyncChunk {
+        home_route_id: "home-chunk".into(),
+        route_gen: 1,
+        sync_seq: 1,
+        chunk_index: 0,
+        total_chunks: 2,
+        snapshot_digest: partial_digest,
+        active_overlap: None,
+        revoked_ticket_ids: revoked_ids.clone(),
+        active_tickets: all_records[..2].to_vec(),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.home_state("home-chunk"), RelayState::AwaitingRevocationSync);
+    let gated_err = RelayClient::connect_tcp(
+        addr,
+        "home-chunk",
+        &valid_last_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .err()
+    .expect("partial chunked sync must NOT activate relay");
+    assert!(matches!(gated_err, RelayError::RelayRecovering));
+
+    // Now push the full 500-ticket (> 64 KiB) snapshot via `sync_revocations` (auto-chunks!).
+    let active = home
+        .sync_revocations(2, revoked_ids, all_records)
+        .await
+        .expect("auto-chunked >64 KiB RevocationSync must succeed");
+    assert!(active);
+    assert_eq!(server.home_state("home-chunk"), RelayState::Active);
+
+    // Valid ticket #499 connects & streams; revoked ticket #10 is rejected with TicketRevoked!
+    let c_valid = RelayClient::connect_tcp(
+        addr,
+        "home-chunk",
+        &valid_last_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .expect("ticket #499 from final chunk must authenticate");
+    c_valid.close();
+
+    let c_rev = RelayClient::connect_tcp(
+        addr,
+        "home-chunk",
+        &revoked_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .err()
+    .expect("revoked ticket #10 must be rejected");
+    assert!(matches!(c_rev, RelayError::TicketRevoked { .. }));
+    home.close();
+
+    // Part C: Bounded RevocationSyncAck timeout AND exact `sync_seq` mismatch detection!
+    for send_wrong_seq in [false, true] {
+        let mock_listener = TcpListener::bind(loopback()).await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mut short_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+        short_cfg.handshake_timeout = Duration::from_millis(200);
+        let mock_cfg = short_cfg.clone();
+
+        let mock_server = tokio::spawn(async move {
+            let (tcp, _) = mock_listener.accept().await.unwrap();
+            let ws = accept_async(tcp).await.unwrap();
+            let (mux, _opens, mut ctrl_rx) = MuxSession::spawn(ws, mock_cfg, 2, None).unwrap();
+            mux.send_control(ControlMessage::RegisterHomeChallenge {
+                challenge_nonce: "mock-chal".into(),
+                server_time_ms: now_wall_ms(),
+            })
+            .unwrap();
+            let _reg = ctrl_rx.recv().await.unwrap();
+            mux.send_control(ControlMessage::RegisterHomeAck {
+                home_route_id: "home-mock".into(),
+                route_gen: 1,
+                requires_revocation_sync: true,
+            })
+            .unwrap();
+            let _sync = ctrl_rx.recv().await.unwrap();
+            if send_wrong_seq {
+                // Reply with mismatched sync_seq=999 instead of 1!
+                mux.send_control(ControlMessage::RevocationSyncAck { sync_seq: 999, active: true }).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            mux.close();
+        });
+
+        let mut mock_home =
+            RelayHomeClient::connect_tcp(mock_addr, "home-mock", 1, &home_key, short_cfg).await.unwrap();
+        let err = mock_home
+            .sync_revocations(1, vec![], vec![])
+            .await
+            .expect_err("mismatch or missing ACK must fail");
+        if send_wrong_seq {
+            assert!(
+                matches!(err, RelayError::Protocol(ref m) if m.contains("sync_seq mismatch")),
+                "expected sync_seq mismatch error, got {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, RelayError::Timeout("RevocationSyncAck")),
+                "expected bounded RevocationSyncAck timeout, got {err:?}"
+            );
+        }
+        mock_home.close();
+        let _ = mock_server.await;
+    }
 }

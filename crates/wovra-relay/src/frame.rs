@@ -21,6 +21,16 @@ pub const RELAY_WIRE_VERSION: u8 = 1;
 /// Maximum serialized size of a JSON control frame (64 KiB).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 
+/// Maximum number of chunks permitted in a single multi-chunk `RevocationSync`.
+pub const MAX_REVOCATION_SYNC_CHUNKS: u32 = 128;
+
+/// Maximum total entries (revoked + active tickets) permitted in a single `RevocationSync`.
+pub const MAX_REVOCATION_SYNC_ENTRIES: usize = 65_536;
+
+/// Target serialized chunk size when splitting large `RevocationSync` snapshots (40 KiB,
+/// comfortably under `MAX_CONTROL_FRAME_BYTES`).
+pub const REVOCATION_SYNC_CHUNK_TARGET_BYTES: usize = 40 * 1024;
+
 /// Maximum metadata payload length on `OPEN` frames.
 pub const MAX_OPEN_META_BYTES: usize = 1024;
 
@@ -147,6 +157,23 @@ pub enum ControlMessage {
         home_route_id: String,
         route_gen: u64,
         sync_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_overlap: Option<(u64, u64)>,
+        revoked_ticket_ids: Vec<String>,
+        active_tickets: Vec<IssuedTicketRecord>,
+    },
+    /// Home -> Relay: one chunk of a bounded multi-chunk atomic revocation snapshot.
+    /// Relay stages chunks and atomically switches to `Active` ONLY when all chunks of
+    /// `(sync_seq, snapshot_digest)` arrive and verify.
+    RevocationSyncChunk {
+        home_route_id: String,
+        route_gen: u64,
+        sync_seq: u64,
+        chunk_index: u32,
+        total_chunks: u32,
+        snapshot_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_overlap: Option<(u64, u64)>,
         revoked_ticket_ids: Vec<String>,
         active_tickets: Vec<IssuedTicketRecord>,
     },
@@ -243,6 +270,7 @@ impl fmt::Debug for ControlMessage {
                 home_route_id,
                 route_gen,
                 sync_seq,
+                active_overlap,
                 revoked_ticket_ids,
                 active_tickets,
             } => f
@@ -250,6 +278,29 @@ impl fmt::Debug for ControlMessage {
                 .field("home_route_id", home_route_id)
                 .field("route_gen", route_gen)
                 .field("sync_seq", sync_seq)
+                .field("active_overlap", active_overlap)
+                .field("revoked_count", &revoked_ticket_ids.len())
+                .field("active_count", &active_tickets.len())
+                .finish(),
+            Self::RevocationSyncChunk {
+                home_route_id,
+                route_gen,
+                sync_seq,
+                chunk_index,
+                total_chunks,
+                snapshot_digest,
+                active_overlap,
+                revoked_ticket_ids,
+                active_tickets,
+            } => f
+                .debug_struct("RevocationSyncChunk")
+                .field("home_route_id", home_route_id)
+                .field("route_gen", route_gen)
+                .field("sync_seq", sync_seq)
+                .field("chunk_index", chunk_index)
+                .field("total_chunks", total_chunks)
+                .field("snapshot_digest", snapshot_digest)
+                .field("active_overlap", active_overlap)
                 .field("revoked_count", &revoked_ticket_ids.len())
                 .field("active_count", &active_tickets.len())
                 .finish(),

@@ -9,13 +9,16 @@
 use crate::{
     auth::{
         HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE, HomeRegistrationKey, IssuedTicketRecord, RedactedTicket,
-        RouteRotationResult, TicketPurpose, now_wall_ms,
+        RouteRotationResult, TicketPurpose, compute_revocation_snapshot_digest, now_wall_ms,
     },
     error::{RelayError, Result},
-    frame::{ControlMessage, Frame, OpenMeta, ResetCode},
+    frame::{
+        ControlMessage, Frame, MAX_CONTROL_FRAME_BYTES, MAX_REVOCATION_SYNC_CHUNKS, OpenMeta,
+        REVOCATION_SYNC_CHUNK_TARGET_BYTES, ResetCode,
+    },
     mux::{MuxConfig, MuxSession, RelayByteStream},
 };
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -41,11 +44,14 @@ pub struct IncomingRelayStream {
     pub route_gen: Option<u64>,
 }
 
-/// Home-side relay client: performs Ed25519 registration, pushes authoritative `RevocationSync`,
-/// issues/revokes per-device tickets, rotates `route_gen`, and accepts incoming ciphertext streams.
+/// Home-side relay client: performs Ed25519 registration, pushes authoritative `RevocationSync`
+/// (automatically chunking snapshots larger than a single 64 KiB control frame), issues/revokes
+/// per-device tickets, rotates `route_gen`, and accepts incoming ciphertext streams.
 pub struct RelayHomeClient {
     home_route_id: String,
     route_gen: u64,
+    control_timeout: Duration,
+    max_frame_slice: usize,
     mux: MuxSession,
     ctrl_rx: mpsc::Receiver<ControlMessage>,
     incoming_rx: mpsc::Receiver<IncomingRelayStream>,
@@ -93,10 +99,11 @@ impl RelayHomeClient {
             .await
             .map_err(|_| RelayError::Timeout("home websocket upgrade"))??;
 
+        let control_timeout = cfg.handshake_timeout;
+        let max_frame_slice = cfg.max_frame_slice;
         let (mux, mut incoming_opens, mut ctrl_rx) = MuxSession::spawn(ws, cfg.clone(), 1, None)?;
 
-        // Wait for RegisterHomeChallenge from relay.
-        let challenge_nonce = match tokio::time::timeout(cfg.handshake_timeout, ctrl_rx.recv())
+        let challenge_nonce = match tokio::time::timeout(control_timeout, ctrl_rx.recv())
             .await
             .map_err(|_| RelayError::Timeout("home registration challenge"))?
         {
@@ -113,8 +120,7 @@ impl RelayHomeClient {
         let proof = key.sign_registration(home_route_id.clone(), route_gen, now_wall_ms(), challenge_nonce);
         mux.send_control(ControlMessage::RegisterHome { proof })?;
 
-        // Wait for RegisterHomeAck.
-        match tokio::time::timeout(cfg.handshake_timeout, ctrl_rx.recv())
+        match tokio::time::timeout(control_timeout, ctrl_rx.recv())
             .await
             .map_err(|_| RelayError::Timeout("home registration ack"))?
         {
@@ -150,43 +156,131 @@ impl RelayHomeClient {
             }
         });
 
-        Ok(Self { home_route_id, route_gen, mux, ctrl_rx, incoming_rx, accept_task })
+        Ok(Self {
+            home_route_id,
+            route_gen,
+            control_timeout,
+            max_frame_slice,
+            mux,
+            ctrl_rx,
+            incoming_rx,
+            accept_task,
+        })
+    }
+
+    async fn recv_control_bounded(&mut self, op: &'static str) -> Result<ControlMessage> {
+        match tokio::time::timeout(self.control_timeout, self.ctrl_rx.recv()).await {
+            Ok(Some(msg)) => Ok(msg),
+            Ok(None) => Err(RelayError::Closed),
+            Err(_) => Err(RelayError::Timeout(op)),
+        }
     }
 
     /// Push the authoritative `RevocationSync` snapshot to unlock `RelayState::Active`.
+    ///
+    /// Automatically splits snapshots exceeding `MAX_CONTROL_FRAME_BYTES` into bounded atomic
+    /// `RevocationSyncChunk` frames, and enforces a bounded timeout + exact `sync_seq` match on ACK.
     pub async fn sync_revocations(
         &mut self,
         sync_seq: u64,
         revoked_ticket_ids: Vec<String>,
         active_tickets: Vec<IssuedTicketRecord>,
     ) -> Result<bool> {
-        self.mux.send_control(ControlMessage::RevocationSync {
+        self.sync_revocations_with_overlap(sync_seq, None, revoked_ticket_ids, active_tickets).await
+    }
+
+    /// Push the authoritative `RevocationSync` snapshot along with an optional active planned
+    /// rotation overlap `(previous_route_gen, overlap_expires_at_ms)`.
+    pub async fn sync_revocations_with_overlap(
+        &mut self,
+        sync_seq: u64,
+        active_overlap: Option<(u64, u64)>,
+        revoked_ticket_ids: Vec<String>,
+        active_tickets: Vec<IssuedTicketRecord>,
+    ) -> Result<bool> {
+        let single = ControlMessage::RevocationSync {
             home_route_id: self.home_route_id.clone(),
             route_gen: self.route_gen,
             sync_seq,
-            revoked_ticket_ids,
-            active_tickets,
-        })?;
-        match self.ctrl_rx.recv().await {
-            Some(ControlMessage::RevocationSyncAck { active, .. }) => Ok(active),
-            Some(ControlMessage::ControlError { reason, .. }) => Err(RelayError::Protocol(reason)),
-            Some(other) => {
-                Err(RelayError::Protocol(format!("unexpected reply to RevocationSync: {other:?}")))
+            active_overlap,
+            revoked_ticket_ids: revoked_ticket_ids.clone(),
+            active_tickets: active_tickets.clone(),
+        };
+        match Frame::Control(single.clone()).encode(self.max_frame_slice) {
+            Ok(_) => {
+                self.mux.send_control(single)?;
+                self.await_revocation_sync_ack(sync_seq).await
             }
-            None => Err(RelayError::Closed),
+            Err(RelayError::FrameTooLarge { .. }) => {
+                self.sync_revocations_chunked(sync_seq, active_overlap, revoked_ticket_ids, active_tickets)
+                    .await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Explicitly push a bounded multi-chunk atomic `RevocationSync` snapshot.
+    pub async fn sync_revocations_chunked(
+        &mut self,
+        sync_seq: u64,
+        active_overlap: Option<(u64, u64)>,
+        revoked_ticket_ids: Vec<String>,
+        active_tickets: Vec<IssuedTicketRecord>,
+    ) -> Result<bool> {
+        let digest = compute_revocation_snapshot_digest(
+            &self.home_route_id,
+            self.route_gen,
+            sync_seq,
+            active_overlap,
+            &revoked_ticket_ids,
+            &active_tickets,
+        );
+        let chunks = build_revocation_chunks(
+            &self.home_route_id,
+            self.route_gen,
+            sync_seq,
+            &digest,
+            active_overlap,
+            &revoked_ticket_ids,
+            &active_tickets,
+            REVOCATION_SYNC_CHUNK_TARGET_BYTES,
+        )?;
+        for msg in chunks {
+            self.mux.send_control(msg)?;
+        }
+        self.await_revocation_sync_ack(sync_seq).await
+    }
+
+    async fn await_revocation_sync_ack(&mut self, expected_sync_seq: u64) -> Result<bool> {
+        match self.recv_control_bounded("RevocationSyncAck").await? {
+            ControlMessage::RevocationSyncAck { sync_seq, active } => {
+                if sync_seq != expected_sync_seq {
+                    return Err(RelayError::Protocol(format!(
+                        "RevocationSyncAck sync_seq mismatch: expected {expected_sync_seq}, got {sync_seq}"
+                    )));
+                }
+                Ok(active)
+            }
+            ControlMessage::ControlError { reason, .. } => Err(RelayError::Protocol(reason)),
+            other => Err(RelayError::Protocol(format!("unexpected reply to RevocationSync: {other:?}"))),
         }
     }
 
     /// Register a newly issued ticket hash (`device_route_ticket` or `pairing_route_ticket`).
     pub async fn issue_ticket(&mut self, ticket: IssuedTicketRecord) -> Result<()> {
+        let expected_id = ticket.ticket_id.clone();
         self.mux.send_control(ControlMessage::IssueTicket { ticket })?;
-        match self.ctrl_rx.recv().await {
-            Some(ControlMessage::IssueTicketAck { .. }) => Ok(()),
-            Some(ControlMessage::ControlError { reason, .. }) => {
-                Err(RelayError::TicketScopeViolation(reason))
+        match self.recv_control_bounded("IssueTicketAck").await? {
+            ControlMessage::IssueTicketAck { ticket_id } => {
+                if ticket_id != expected_id {
+                    return Err(RelayError::Protocol(format!(
+                        "IssueTicketAck ticket_id mismatch: expected {expected_id}, got {ticket_id}"
+                    )));
+                }
+                Ok(())
             }
-            Some(other) => Err(RelayError::Protocol(format!("unexpected reply to IssueTicket: {other:?}"))),
-            None => Err(RelayError::Closed),
+            ControlMessage::ControlError { reason, .. } => Err(RelayError::TicketScopeViolation(reason)),
+            other => Err(RelayError::Protocol(format!("unexpected reply to IssueTicket: {other:?}"))),
         }
     }
 
@@ -197,29 +291,39 @@ impl RelayHomeClient {
         ticket_id: impl Into<String>,
         reason: Option<String>,
     ) -> Result<u32> {
-        self.mux.send_control(ControlMessage::RevokeTicket { ticket_id: ticket_id.into(), reason })?;
-        match self.ctrl_rx.recv().await {
-            Some(ControlMessage::RevokeTicketAck { terminated_streams, .. }) => Ok(terminated_streams),
-            Some(ControlMessage::ControlError { reason, .. }) => Err(RelayError::Protocol(reason)),
-            Some(other) => Err(RelayError::Protocol(format!("unexpected reply to RevokeTicket: {other:?}"))),
-            None => Err(RelayError::Closed),
+        let expected_id = ticket_id.into();
+        self.mux.send_control(ControlMessage::RevokeTicket { ticket_id: expected_id.clone(), reason })?;
+        match self.recv_control_bounded("RevokeTicketAck").await? {
+            ControlMessage::RevokeTicketAck { ticket_id, terminated_streams } => {
+                if ticket_id != expected_id {
+                    return Err(RelayError::Protocol(format!(
+                        "RevokeTicketAck ticket_id mismatch: expected {expected_id}, got {ticket_id}"
+                    )));
+                }
+                Ok(terminated_streams)
+            }
+            ControlMessage::ControlError { reason, .. } => Err(RelayError::Protocol(reason)),
+            other => Err(RelayError::Protocol(format!("unexpected reply to RevokeTicket: {other:?}"))),
         }
     }
 
     /// Planned `route_gen` rotation with bounded overlap window and durable ack.
+    ///
+    /// Safe to retry with the same `new_route_gen` if the ACK was lost — the relay replays
+    /// the exact persisted `durable_ack_id` idempotently.
     pub async fn rotate_route_gen(
         &mut self,
         new_route_gen: u64,
         overlap_window_ms: u64,
     ) -> Result<RouteRotationResult> {
         self.mux.send_control(ControlMessage::RotateRouteGen { new_route_gen, overlap_window_ms })?;
-        match self.ctrl_rx.recv().await {
-            Some(ControlMessage::RotateRouteGenAck {
+        match self.recv_control_bounded("RotateRouteGenAck").await? {
+            ControlMessage::RotateRouteGenAck {
                 active_route_gen,
                 previous_route_gen,
                 overlap_until_ms,
                 durable_ack_id,
-            }) => {
+            } => {
                 self.route_gen = active_route_gen;
                 Ok(RouteRotationResult {
                     active_route_gen,
@@ -228,12 +332,14 @@ impl RelayHomeClient {
                     durable_ack_id,
                 })
             }
-            Some(ControlMessage::ControlError { reason, .. }) => Err(RelayError::Protocol(reason)),
-            Some(other) => {
-                Err(RelayError::Protocol(format!("unexpected reply to RotateRouteGen: {other:?}")))
-            }
-            None => Err(RelayError::Closed),
+            ControlMessage::ControlError { reason, .. } => Err(RelayError::Protocol(reason)),
+            other => Err(RelayError::Protocol(format!("unexpected reply to RotateRouteGen: {other:?}"))),
         }
+    }
+
+    /// Send a raw control message directly (pre-validated before enqueueing; useful for tests).
+    pub fn send_control_raw(&self, msg: ControlMessage) -> Result<()> {
+        self.mux.send_control(msg)
     }
 
     /// Accept the next incoming ciphertext stream forwarded by the blind relay.
@@ -260,6 +366,77 @@ impl Drop for RelayHomeClient {
     fn drop(&mut self) {
         self.accept_task.abort();
     }
+}
+
+/// Pack `revoked_ticket_ids` and `active_tickets` into bounded `RevocationSyncChunk` frames
+/// whose serialized sizes remain strictly below `MAX_CONTROL_FRAME_BYTES`.
+#[allow(clippy::too_many_arguments)]
+fn build_revocation_chunks(
+    home_route_id: &str,
+    route_gen: u64,
+    sync_seq: u64,
+    snapshot_digest: &str,
+    active_overlap: Option<(u64, u64)>,
+    revoked_ticket_ids: &[String],
+    active_tickets: &[IssuedTicketRecord],
+    target_bytes: usize,
+) -> Result<Vec<ControlMessage>> {
+    let budget = target_bytes.clamp(1024, MAX_CONTROL_FRAME_BYTES.saturating_sub(4096));
+    let mut raw_chunks: Vec<(Vec<String>, Vec<IssuedTicketRecord>)> = Vec::new();
+    let mut cur_rev = Vec::new();
+    let mut cur_act = Vec::new();
+    let mut cur_est: usize = 512;
+
+    for id in revoked_ticket_ids {
+        let item_est = id.len() + 4;
+        if cur_est + item_est > budget && (!cur_rev.is_empty() || !cur_act.is_empty()) {
+            raw_chunks.push((std::mem::take(&mut cur_rev), std::mem::take(&mut cur_act)));
+            cur_est = 512;
+        }
+        cur_rev.push(id.clone());
+        cur_est += item_est;
+    }
+
+    for rec in active_tickets {
+        let item_est = serde_json::to_vec(rec)
+            .map_err(|e| RelayError::Protocol(format!("estimate ticket size: {e}")))?
+            .len()
+            + 2;
+        if cur_est + item_est > budget && (!cur_rev.is_empty() || !cur_act.is_empty()) {
+            raw_chunks.push((std::mem::take(&mut cur_rev), std::mem::take(&mut cur_act)));
+            cur_est = 512;
+        }
+        cur_act.push(rec.clone());
+        cur_est += item_est;
+    }
+
+    if !cur_rev.is_empty() || !cur_act.is_empty() || raw_chunks.is_empty() {
+        raw_chunks.push((cur_rev, cur_act));
+    }
+
+    let total_chunks = raw_chunks.len() as u32;
+    if total_chunks > MAX_REVOCATION_SYNC_CHUNKS {
+        return Err(RelayError::FrameTooLarge {
+            size: total_chunks as usize,
+            max: MAX_REVOCATION_SYNC_CHUNKS as usize,
+        });
+    }
+
+    let mut out = Vec::with_capacity(raw_chunks.len());
+    for (idx, (rev, act)) in raw_chunks.into_iter().enumerate() {
+        out.push(ControlMessage::RevocationSyncChunk {
+            home_route_id: home_route_id.to_string(),
+            route_gen,
+            sync_seq,
+            chunk_index: idx as u32,
+            total_chunks,
+            snapshot_digest: snapshot_digest.to_string(),
+            active_overlap,
+            revoked_ticket_ids: rev,
+            active_tickets: act,
+        });
+    }
+    Ok(out)
 }
 
 /// Device or pairing client connector to the zero-trust blind relay.
@@ -336,7 +513,6 @@ impl RelayClient {
             })?;
         }
 
-        // Wait for ClientAuthAck or ClientAuthReject.
         let auth_reply = tokio::time::timeout(cfg.handshake_timeout, ctrl_rx.recv())
             .await
             .map_err(|_| RelayError::Timeout("client auth reply"))?;

@@ -2,25 +2,27 @@
 //! and unified `AsyncRead + AsyncWrite` adapter (`RelayByteStream`) (ADR-002 §3.2).
 //!
 //! Key guarantees:
-//! - Separate reader and writer tasks operating over any `AsyncRead + AsyncWrite` WebSocket transport.
-//! - Dedicated high-priority control lane (`OPEN`, `ACK`, `WINDOW`, `FIN`, `RST`, `CONTROL`, `Ping`/`Pong`)
-//!   that is ALWAYS drained before any `DATA` frame — full `DATA` queues can NEVER starve flow control,
-//!   half-close, or single-device revocation (`RST`).
+//! - Separate reader, writer, and watchdog tasks operating over any `AsyncRead + AsyncWrite`
+//!   WebSocket transport.
+//! - Atomic `(stream_id, stream_gen)` allocation + `OPEN` enqueue under a single lock so
+//!   concurrent `open_stream()` calls always emit strictly monotonic `stream_gen` order.
+//! - Pre-enqueue frame encoding & validation so oversized control frames immediately return
+//!   `RelayError::FrameTooLarge` to the caller instead of failing asynchronously in the writer.
+//! - Dedicated high-priority control lane (`OPEN`, `ACK`, `WINDOW`, `FIN`, `RST`, `CONTROL`,
+//!   `Ping`/`Pong`) strictly drained before any `DATA` frame.
 //! - Fair round-robin scheduling across all streams with available `DATA` and non-zero `send_window`.
-//! - Strict ciphertext-byte credit accounting: `WINDOW` credits are returned ONLY when the consumer
-//!   reads ciphertext bytes via `RelayByteStream::poll_read`.
-//! - Monotonic `stream_gen` enforcement: stale or out-of-order `stream_gen` frames are immediately
-//!   rejected with `RST(ResetCode::StaleStreamGen)`.
-//! - Explicit clean half-close (`FIN` after flushing outbound ciphertext, e.g. TLS `close_notify`)
-//!   vs abrupt truncation/abort (`RST` or unexpected connection drop).
-//! - Distinct timeouts: handshake timeout, idle timeout, stall-disconnect timeout (strictly < 45s
-//!   lease window), and optional stop-line abort.
+//! - Fair FIFO waiter wakeups on both connection-level and relay-wide shared memory pools.
+//! - Strict ciphertext-byte credit accounting (`WINDOW` returned ONLY on `poll_read` bytes).
+//! - Wire-completion watermarks (`enqueued_bytes_seq` vs `flushed_bytes_seq`, `fin_sent_to_sink`)
+//!   so `poll_flush` and `poll_shutdown` complete ONLY after `ws_sink.send(...)` succeeds and
+//!   propagate sink send errors directly to callers.
+//! - Distinct timeouts: handshake, idle, stall-disconnect (strictly < 45s lease), and stop-line abort.
 
 use crate::{
     error::{RelayError, Result},
     frame::{ControlMessage, Frame, OpenMeta, ResetCode},
 };
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{HashMap, VecDeque},
@@ -28,7 +30,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Duration,
@@ -125,20 +127,21 @@ impl MuxConfig {
     }
 }
 
-/// Optional relay-wide memory cap shared across all active connections.
+/// Relay-wide shared memory quota tracker with fair FIFO waiter wakeups.
 #[derive(Debug)]
 pub struct SharedMemoryTracker {
     used_bytes: AtomicUsize,
     max_bytes: usize,
+    waiters: Mutex<VecDeque<Waker>>,
 }
 
 impl SharedMemoryTracker {
     pub fn new(max_bytes: usize) -> Self {
-        Self { used_bytes: AtomicUsize::new(0), max_bytes }
+        Self { used_bytes: AtomicUsize::new(0), max_bytes, waiters: Mutex::new(VecDeque::new()) }
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.used_bytes.load(Ordering::Relaxed)
+        self.used_bytes.load(Ordering::Acquire)
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -150,7 +153,7 @@ impl SharedMemoryTracker {
         if n == 0 {
             return true;
         }
-        let mut current = self.used_bytes.load(Ordering::Relaxed);
+        let mut current = self.used_bytes.load(Ordering::Acquire);
         loop {
             let Some(next) = current.checked_add(n) else {
                 return false;
@@ -158,7 +161,7 @@ impl SharedMemoryTracker {
             if next > self.max_bytes {
                 return false;
             }
-            match self.used_bytes.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
+            match self.used_bytes.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return true,
                 Err(observed) => current = observed,
             }
@@ -170,7 +173,7 @@ impl SharedMemoryTracker {
         if wanted == 0 {
             return 0;
         }
-        let mut current = self.used_bytes.load(Ordering::Relaxed);
+        let mut current = self.used_bytes.load(Ordering::Acquire);
         loop {
             let avail = self.max_bytes.saturating_sub(current);
             let take = wanted.min(avail);
@@ -181,7 +184,7 @@ impl SharedMemoryTracker {
                 current,
                 current + take,
                 Ordering::AcqRel,
-                Ordering::Relaxed,
+                Ordering::Acquire,
             ) {
                 Ok(_) => return take,
                 Err(observed) => current = observed,
@@ -189,9 +192,34 @@ impl SharedMemoryTracker {
         }
     }
 
+    /// Reserve up to `wanted` bytes; if 0 bytes are currently available, register `waker` in
+    /// the fair FIFO queue and re-check capacity to guarantee zero lost wakeups.
+    pub fn reserve_up_to_or_register(&self, wanted: usize, waker: &Waker) -> usize {
+        let fast = self.reserve_up_to(wanted);
+        if fast > 0 || wanted == 0 {
+            return fast;
+        }
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let retry = self.reserve_up_to(wanted);
+        if retry > 0 {
+            return retry;
+        }
+        waiters.push_back(waker.clone());
+        0
+    }
+
+    /// Release `n` bytes and fairly wake queued FIFO waiters.
     pub fn release(&self, n: usize) {
-        if n > 0 {
-            self.used_bytes.fetch_sub(n, Ordering::AcqRel);
+        if n == 0 {
+            return;
+        }
+        self.used_bytes.fetch_sub(n, Ordering::AcqRel);
+        let to_wake: Vec<Waker> = {
+            let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            waiters.drain(..).collect()
+        };
+        for w in to_wake {
+            w.wake();
         }
     }
 }
@@ -213,6 +241,10 @@ impl IncomingOpenRequest {
         self.resolved = true;
         let stream_id = self.stream_id;
         let stream_gen = self.stream_gen;
+        let initial_recv = self.shared.cfg.initial_stream_window;
+        let ack_bytes = Frame::Ack { stream_id, stream_gen, initial_window: initial_recv }
+            .encode(self.shared.cfg.max_frame_slice)?;
+
         let mut state = self.shared.lock_state();
         if state.closed {
             return Err(RelayError::Closed);
@@ -223,6 +255,7 @@ impl IncomingOpenRequest {
                 stream_gen,
                 ResetCode::StreamLimitExceeded,
                 ResetCode::StreamLimitExceeded.canonical_reason().into(),
+                self.shared.cfg.max_frame_slice,
             );
             drop(state);
             self.shared.writer_notify.notify_one();
@@ -234,17 +267,17 @@ impl IncomingOpenRequest {
                 stream_gen,
                 ResetCode::StaleStreamGen,
                 ResetCode::StaleStreamGen.canonical_reason().into(),
+                self.shared.cfg.max_frame_slice,
             );
             drop(state);
             self.shared.writer_notify.notify_one();
             return Err(RelayError::StaleStreamGen { stream_id, expected_gt: stream_gen, got: stream_gen });
         }
 
-        let initial_recv = self.shared.cfg.initial_stream_window;
         let entry = StreamEntry::new(stream_gen, self.peer_initial_window, initial_recv);
         state.streams.insert(stream_id, entry);
         state.active_streams += 1;
-        state.ctrl_frames.push_back(Frame::Ack { stream_id, stream_gen, initial_window: initial_recv });
+        state.ctrl_frames.push_back(ack_bytes);
         drop(state);
         self.shared.writer_notify.notify_one();
 
@@ -255,7 +288,13 @@ impl IncomingOpenRequest {
     pub fn reject(mut self, code: ResetCode, reason: impl Into<String>) {
         self.resolved = true;
         let mut state = self.shared.lock_state();
-        state.queue_orphan_rst(self.stream_id, self.stream_gen, code, reason.into());
+        state.queue_orphan_rst(
+            self.stream_id,
+            self.stream_gen,
+            code,
+            reason.into(),
+            self.shared.cfg.max_frame_slice,
+        );
         drop(state);
         self.shared.writer_notify.notify_one();
     }
@@ -270,11 +309,20 @@ impl Drop for IncomingOpenRequest {
                 self.stream_gen,
                 ResetCode::PeerDisconnected,
                 "incoming stream dropped before accept".into(),
+                self.shared.cfg.max_frame_slice,
             );
             drop(state);
             self.shared.writer_notify.notify_one();
         }
     }
+}
+
+enum OutboundCompletion {
+    Control,
+    Data { stream_id: u32, bytes: usize },
+    Fin { stream_id: u32 },
+    Rst { stream_id: u32 },
+    Window,
 }
 
 struct StreamEntry {
@@ -291,12 +339,18 @@ struct StreamEntry {
     recv_buf: BytesMut,
     /// Outbound ciphertext buffered for the fair round-robin writer.
     send_buf: BytesMut,
+    /// Monotonic total bytes accepted by `poll_write`.
+    enqueued_bytes_seq: u64,
+    /// Monotonic total bytes confirmed written to `ws_sink.send(...)`.
+    flushed_bytes_seq: u64,
     /// True once peer has sent `FIN`.
     recv_fin: bool,
     /// True once local side called `poll_shutdown`.
     fin_requested: bool,
-    /// True once writer has emitted `FIN` after draining `send_buf`.
-    sent_fin: bool,
+    /// True once writer popped `FIN` and is transmitting it to `ws_sink`.
+    fin_in_flight: bool,
+    /// True ONLY AFTER `ws_sink.send(...)` confirms transmission of `FIN`.
+    fin_sent_to_sink: bool,
     /// Terminal reset state if aborted/reset.
     reset: Option<(ResetCode, String)>,
     /// Queued `RST` to transmit on the high-priority control lane.
@@ -327,9 +381,12 @@ impl StreamEntry {
             pending_window_credit: 0,
             recv_buf: BytesMut::new(),
             send_buf: BytesMut::new(),
+            enqueued_bytes_seq: 0,
+            flushed_bytes_seq: 0,
             recv_fin: false,
             fin_requested: false,
-            sent_fin: false,
+            fin_in_flight: false,
+            fin_sent_to_sink: false,
             reset: None,
             pending_rst: None,
             open_ack_tx: None,
@@ -344,7 +401,7 @@ impl StreamEntry {
     }
 
     fn is_cleanly_done(&self) -> bool {
-        self.sent_fin && self.recv_fin && self.recv_buf.is_empty() && self.send_buf.is_empty()
+        self.fin_sent_to_sink && self.recv_fin && self.recv_buf.is_empty() && self.send_buf.is_empty()
     }
 
     fn wake_both(&mut self) {
@@ -360,18 +417,26 @@ impl StreamEntry {
 struct MuxState {
     streams: HashMap<u32, StreamEntry>,
     active_streams: usize,
+    /// Monotonic outbound stream ID allocator (held under lock for atomic `OPEN` ordering).
+    next_stream_id: u32,
+    /// Monotonic outbound `stream_gen` allocator (held under lock for atomic `OPEN` ordering).
+    next_stream_gen: u64,
     /// High-water mark of accepted/observed inbound `OPEN` `stream_gen` values.
     highest_inbound_open_gen: u64,
     /// Last observed `stream_gen` per `stream_id` (prevents stale reuse).
     last_gen_by_stream: HashMap<u32, u64>,
-    /// Connection-level high-priority control frames (`OPEN`, `ACK`, `CONTROL`, `Ping`/`Pong`).
-    ctrl_frames: VecDeque<Frame>,
-    /// High-priority `RST` frames for unknown/rejected streams.
-    orphan_rsts: VecDeque<Frame>,
+    /// Pre-validated, pre-encoded connection-level high-priority control frames.
+    ctrl_frames: VecDeque<Bytes>,
+    /// Pre-encoded high-priority `RST` frames for unknown/rejected streams.
+    orphan_rsts: VecDeque<Bytes>,
     /// Streams with pending per-stream control work (`RST`, `WINDOW`, or `FIN` ready to send).
     ctrl_ready_streams: VecDeque<u32>,
     /// Fair round-robin queue of streams with `send_buf` bytes and `send_window > 0`.
     data_ready_queue: VecDeque<u32>,
+    /// Fair FIFO waiter queue for streams blocked on connection-level memory quota.
+    mem_waiters: VecDeque<Waker>,
+    /// Number of control frames currently popped and awaiting `ws_sink.send(...)` completion.
+    in_flight_ctrl_count: usize,
     /// Total buffered ciphertext bytes across all streams on this connection.
     total_buffered_bytes: usize,
     /// Timestamp of last received or sent activity.
@@ -380,15 +445,30 @@ struct MuxState {
     started_at: Instant,
     /// Set to true when the underlying WebSocket closes or aborts.
     closed: bool,
+    /// Captured `ws_sink.send(...)` error surfaced to `poll_flush` / `poll_shutdown` callers.
+    sink_error: Option<String>,
     close_reason: Option<String>,
 }
 
 impl MuxState {
-    fn queue_orphan_rst(&mut self, stream_id: u32, stream_gen: u64, code: ResetCode, reason: String) {
-        if self.orphan_rsts.len() >= MAX_ORPHAN_RSTS {
-            self.orphan_rsts.pop_front();
+    fn queue_orphan_rst(
+        &mut self,
+        stream_id: u32,
+        stream_gen: u64,
+        code: ResetCode,
+        reason: String,
+        max_slice: usize,
+    ) {
+        if let Ok(encoded) = (Frame::Rst { stream_id, stream_gen, code, reason }).encode(max_slice) {
+            if self.orphan_rsts.len() >= MAX_ORPHAN_RSTS {
+                self.orphan_rsts.pop_front();
+            }
+            self.orphan_rsts.push_back(encoded);
         }
-        self.orphan_rsts.push_back(Frame::Rst { stream_id, stream_gen, code, reason });
+    }
+
+    fn take_mem_waiters(&mut self) -> Vec<Waker> {
+        self.mem_waiters.drain(..).collect()
     }
 
     fn enqueue_ctrl_stream(&mut self, stream_id: u32) {
@@ -413,7 +493,11 @@ impl MuxState {
         }
     }
 
-    fn release_stream_buffers(&mut self, stream_id: u32, global_mem: Option<&SharedMemoryTracker>) {
+    fn release_stream_buffers(
+        &mut self,
+        stream_id: u32,
+        global_mem: Option<&SharedMemoryTracker>,
+    ) -> Vec<Waker> {
         if let Some(s) = self.streams.get_mut(&stream_id) {
             let freed = s.recv_buf.len() + s.send_buf.len();
             s.recv_buf.clear();
@@ -423,8 +507,10 @@ impl MuxState {
                 if let Some(g) = global_mem {
                     g.release(freed);
                 }
+                return self.take_mem_waiters();
             }
         }
+        Vec::new()
     }
 
     fn mark_stream_inactive(&mut self, stream_id: u32) {
@@ -441,7 +527,8 @@ impl MuxState {
             s.handle_dropped
                 && s.pending_rst.is_none()
                 && s.pending_window_credit == 0
-                && (!s.fin_requested || s.sent_fin || s.reset.is_some())
+                && !s.fin_in_flight
+                && (!s.fin_requested || s.fin_sent_to_sink || s.reset.is_some())
                 && (s.reset.is_some() || s.is_cleanly_done() || self.closed)
         });
         if should_remove {
@@ -456,10 +543,10 @@ impl MuxState {
         reason: String,
         send_rst_to_peer: bool,
         global_mem: Option<&SharedMemoryTracker>,
-    ) -> bool {
+    ) -> (bool, Vec<Waker>) {
         let existed = if let Some(s) = self.streams.get_mut(&stream_id) {
             if s.reset.is_some() {
-                return false;
+                return (false, Vec::new());
             }
             s.reset = Some((code, reason.clone()));
             s.stalled_since = None;
@@ -475,8 +562,9 @@ impl MuxState {
         } else {
             false
         };
+        let mut waiters = Vec::new();
         if existed {
-            self.release_stream_buffers(stream_id, global_mem);
+            waiters = self.release_stream_buffers(stream_id, global_mem);
             self.mark_stream_inactive(stream_id);
             if send_rst_to_peer {
                 self.enqueue_ctrl_stream(stream_id);
@@ -484,28 +572,31 @@ impl MuxState {
                 self.maybe_reap_stream(stream_id);
             }
         }
-        existed
+        (existed, waiters)
     }
 
-    fn close_all(&mut self, reason: String, global_mem: Option<&SharedMemoryTracker>) {
+    fn close_all(&mut self, reason: String, global_mem: Option<&SharedMemoryTracker>) -> Vec<Waker> {
         if self.closed {
-            return;
+            return Vec::new();
         }
         self.closed = true;
-        self.close_reason = Some(reason.clone());
+        self.close_reason = Some(reason);
         let ids: Vec<u32> = self.streams.keys().copied().collect();
+        let mut waiters = self.take_mem_waiters();
         for id in ids {
             if let Some(s) = self.streams.get_mut(&id) {
                 if let Some(tx) = s.open_ack_tx.take() {
                     let _ = tx.send(Err(RelayError::Closed));
                 }
                 s.stalled_since = None;
+                s.fin_in_flight = false;
                 s.wake_both();
             }
-            self.release_stream_buffers(id, global_mem);
+            waiters.extend(self.release_stream_buffers(id, global_mem));
             self.mark_stream_inactive(id);
             self.maybe_reap_stream(id);
         }
+        waiters
     }
 
     fn record_stream_gen(&mut self, stream_id: u32, stream_gen: u64) {
@@ -519,14 +610,18 @@ impl MuxState {
     }
 }
 
+fn wake_all(waiters: Vec<Waker>) {
+    for w in waiters {
+        w.wake();
+    }
+}
+
 struct MuxShared {
     cfg: MuxConfig,
     global_mem: Option<Arc<SharedMemoryTracker>>,
     state: Mutex<MuxState>,
     writer_notify: Notify,
     flush_notify: Notify,
-    next_stream_id: AtomicU32,
-    next_stream_gen: AtomicU64,
 }
 
 impl MuxShared {
@@ -571,22 +666,25 @@ impl MuxSession {
             state: Mutex::new(MuxState {
                 streams: HashMap::new(),
                 active_streams: 0,
+                next_stream_id: start_id,
+                next_stream_gen: 1,
                 highest_inbound_open_gen: 0,
                 last_gen_by_stream: HashMap::new(),
                 ctrl_frames: VecDeque::new(),
                 orphan_rsts: VecDeque::new(),
                 ctrl_ready_streams: VecDeque::new(),
                 data_ready_queue: VecDeque::new(),
+                mem_waiters: VecDeque::new(),
+                in_flight_ctrl_count: 0,
                 total_buffered_bytes: 0,
                 last_activity: now,
                 started_at: now,
                 closed: false,
+                sink_error: None,
                 close_reason: None,
             }),
             writer_notify: Notify::new(),
             flush_notify: Notify::new(),
-            next_stream_id: AtomicU32::new(start_id),
-            next_stream_gen: AtomicU64::new(1),
         });
 
         let (ws_sink, ws_stream) = ws.split();
@@ -601,10 +699,12 @@ impl MuxSession {
     }
 
     /// Open a new bidirectional ciphertext stream using the next monotonic `(stream_id, stream_gen)`.
+    ///
+    /// Allocates `(stream_id, stream_gen)`, validates/encodes `OPEN`, inserts the stream entry,
+    /// and enqueues `OPEN` atomically inside a single lock so concurrent callers always enqueue
+    /// `OPEN` frames in strictly monotonic `stream_gen` order.
     pub async fn open_stream(&self, meta: OpenMeta) -> Result<RelayByteStream> {
-        let stream_id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);
-        let stream_gen = self.shared.next_stream_gen.fetch_add(1, Ordering::Relaxed);
-        self.open_stream_with_id_gen(stream_id, stream_gen, meta).await
+        self.open_stream_internal(None, meta).await
     }
 
     /// Open a stream with explicit `(stream_id, stream_gen)` — primarily for chaos/security tests
@@ -615,9 +715,19 @@ impl MuxSession {
         stream_gen: u64,
         meta: OpenMeta,
     ) -> Result<RelayByteStream> {
+        self.open_stream_internal(Some((stream_id, stream_gen)), meta).await
+    }
+
+    async fn open_stream_internal(
+        &self,
+        explicit_id_gen: Option<(u32, u64)>,
+        meta: OpenMeta,
+    ) -> Result<RelayByteStream> {
         let (ack_tx, ack_rx) = oneshot::channel();
         let initial_window = self.shared.cfg.initial_stream_window;
-        {
+        let max_slice = self.shared.cfg.max_frame_slice;
+
+        let (stream_id, stream_gen) = {
             let mut state = self.shared.lock_state();
             if state.closed {
                 return Err(RelayError::Closed);
@@ -625,15 +735,39 @@ impl MuxSession {
             if state.active_streams >= self.shared.cfg.max_streams {
                 return Err(RelayError::StreamLimitExceeded);
             }
-            if state.streams.contains_key(&stream_id) {
-                return Err(RelayError::Protocol(format!("stream_id {stream_id} already active")));
+            let (sid, sgen) = match explicit_id_gen {
+                Some(pair) => {
+                    if state.streams.contains_key(&pair.0) {
+                        return Err(RelayError::Protocol(format!("stream_id {} already active", pair.0)));
+                    }
+                    pair
+                }
+                None => {
+                    let mut sid = state.next_stream_id;
+                    while state.streams.contains_key(&sid) {
+                        sid = sid.wrapping_add(2);
+                    }
+                    let sgen = state.next_stream_gen;
+                    (sid, sgen)
+                }
+            };
+
+            // Pre-validate & encode OPEN BEFORE mutating state or enqueueing!
+            let encoded_open =
+                (Frame::Open { stream_id: sid, stream_gen: sgen, initial_window, meta }).encode(max_slice)?;
+
+            if explicit_id_gen.is_none() {
+                state.next_stream_id = sid.wrapping_add(2);
+                state.next_stream_gen = sgen.saturating_add(1);
             }
-            let mut entry = StreamEntry::new(stream_gen, 0, initial_window);
+
+            let mut entry = StreamEntry::new(sgen, 0, initial_window);
             entry.open_ack_tx = Some(ack_tx);
-            state.streams.insert(stream_id, entry);
+            state.streams.insert(sid, entry);
             state.active_streams += 1;
-            state.ctrl_frames.push_back(Frame::Open { stream_id, stream_gen, initial_window, meta });
-        }
+            state.ctrl_frames.push_back(encoded_open);
+            (sid, sgen)
+        };
         self.shared.writer_notify.notify_one();
 
         let ack_res = tokio::time::timeout(self.shared.cfg.handshake_timeout, ack_rx).await;
@@ -642,7 +776,6 @@ impl MuxSession {
                 Ok(RelayByteStream { stream_id, stream_gen, shared: Arc::clone(&self.shared) })
             }
             Ok(Ok(Err(err))) => {
-                // Clean up the stream entry because we never returned a handle.
                 let mut state = self.shared.lock_state();
                 if let Some(s) = state.streams.get_mut(&stream_id) {
                     s.handle_dropped = true;
@@ -651,58 +784,71 @@ impl MuxSession {
                 Err(err)
             }
             Ok(Err(_)) => {
-                let mut state = self.shared.lock_state();
-                if let Some(s) = state.streams.get_mut(&stream_id) {
-                    s.handle_dropped = true;
-                }
-                state.reset_stream_local(
-                    stream_id,
-                    ResetCode::PeerDisconnected,
-                    "open cancelled".into(),
-                    false,
-                    self.shared.global_mem.as_deref(),
-                );
+                let waiters = {
+                    let mut state = self.shared.lock_state();
+                    if let Some(s) = state.streams.get_mut(&stream_id) {
+                        s.handle_dropped = true;
+                    }
+                    state
+                        .reset_stream_local(
+                            stream_id,
+                            ResetCode::PeerDisconnected,
+                            "open cancelled".into(),
+                            false,
+                            self.shared.global_mem.as_deref(),
+                        )
+                        .1
+                };
+                wake_all(waiters);
                 Err(RelayError::Closed)
             }
             Err(_) => {
-                let mut state = self.shared.lock_state();
-                if let Some(s) = state.streams.get_mut(&stream_id) {
-                    s.handle_dropped = true;
-                }
-                state.reset_stream_local(
-                    stream_id,
-                    ResetCode::StallTimeout,
-                    "OPEN ACK handshake timeout".into(),
-                    true,
-                    self.shared.global_mem.as_deref(),
-                );
-                drop(state);
+                let waiters = {
+                    let mut state = self.shared.lock_state();
+                    if let Some(s) = state.streams.get_mut(&stream_id) {
+                        s.handle_dropped = true;
+                    }
+                    state
+                        .reset_stream_local(
+                            stream_id,
+                            ResetCode::StallTimeout,
+                            "OPEN ACK handshake timeout".into(),
+                            true,
+                            self.shared.global_mem.as_deref(),
+                        )
+                        .1
+                };
+                wake_all(waiters);
                 self.shared.writer_notify.notify_one();
                 Err(RelayError::Timeout("stream OPEN handshake"))
             }
         }
     }
 
-    /// Enqueue a high-priority control message (never starved by full `DATA` queues).
+    /// Validate, encode, and enqueue a high-priority control message.
+    ///
+    /// Returns `Err(RelayError::FrameTooLarge { .. })` immediately to the caller if the
+    /// serialized control message exceeds `MAX_CONTROL_FRAME_BYTES`, without poisoning the writer.
     pub fn send_control(&self, msg: ControlMessage) -> Result<()> {
+        let encoded = Frame::Control(msg).encode(self.shared.cfg.max_frame_slice)?;
         let mut state = self.shared.lock_state();
         if state.closed {
             return Err(RelayError::Closed);
         }
-        state.ctrl_frames.push_back(Frame::Control(msg));
+        state.ctrl_frames.push_back(encoded);
         drop(state);
         self.shared.writer_notify.notify_one();
         Ok(())
     }
 
-    /// Inject a raw wire frame onto the control lane (useful for chaos tests injecting
-    /// stale `DATA`/`WINDOW`/`FIN` frames with mismatched `stream_gen`).
+    /// Validate, encode, and inject a raw wire frame onto the control lane (useful for chaos tests).
     pub fn send_raw_frame(&self, frame: Frame) -> Result<()> {
+        let encoded = frame.encode(self.shared.cfg.max_frame_slice)?;
         let mut state = self.shared.lock_state();
         if state.closed {
             return Err(RelayError::Closed);
         }
-        state.ctrl_frames.push_back(frame);
+        state.ctrl_frames.push_back(encoded);
         drop(state);
         self.shared.writer_notify.notify_one();
         Ok(())
@@ -710,10 +856,11 @@ impl MuxSession {
 
     /// Reset a specific stream by ID with a structured `ResetCode`.
     pub fn reset_stream(&self, stream_id: u32, code: ResetCode, reason: impl Into<String>) -> bool {
-        let mut state = self.shared.lock_state();
-        let did_reset =
-            state.reset_stream_local(stream_id, code, reason.into(), true, self.shared.global_mem.as_deref());
-        drop(state);
+        let (did_reset, waiters) = {
+            let mut state = self.shared.lock_state();
+            state.reset_stream_local(stream_id, code, reason.into(), true, self.shared.global_mem.as_deref())
+        };
+        wake_all(waiters);
         if did_reset {
             self.shared.writer_notify.notify_one();
         }
@@ -723,16 +870,27 @@ impl MuxSession {
     /// Reset ALL active streams on this mux (e.g. upon DO hibernation wake or stop-line abort).
     pub fn reset_all_streams(&self, code: ResetCode, reason: impl Into<String>) -> usize {
         let reason_str = reason.into();
-        let mut state = self.shared.lock_state();
-        let ids: Vec<u32> = state.streams.keys().copied().collect();
-        let mut count = 0;
-        for id in ids {
-            if state.reset_stream_local(id, code, reason_str.clone(), true, self.shared.global_mem.as_deref())
-            {
-                count += 1;
+        let (count, waiters) = {
+            let mut state = self.shared.lock_state();
+            let ids: Vec<u32> = state.streams.keys().copied().collect();
+            let mut count = 0;
+            let mut all_waiters = Vec::new();
+            for id in ids {
+                let (did, w) = state.reset_stream_local(
+                    id,
+                    code,
+                    reason_str.clone(),
+                    true,
+                    self.shared.global_mem.as_deref(),
+                );
+                if did {
+                    count += 1;
+                }
+                all_waiters.extend(w);
             }
-        }
-        drop(state);
+            (count, all_waiters)
+        };
+        wake_all(waiters);
         if count > 0 {
             self.shared.writer_notify.notify_one();
         }
@@ -753,13 +911,15 @@ impl MuxSession {
 
     /// Gracefully shut down the mux session and its background tasks.
     pub fn close(&self) {
-        let mut state = self.shared.lock_state();
-        state.close_all("mux closed by local handle".into(), self.shared.global_mem.as_deref());
-        drop(state);
+        let waiters = {
+            let mut state = self.shared.lock_state();
+            state.close_all("mux closed by local handle".into(), self.shared.global_mem.as_deref())
+        };
+        wake_all(waiters);
         self.shared.writer_notify.notify_one();
     }
 
-    /// Wait until all queued control frames have been written to the WebSocket sink (bounded by `timeout`).
+    /// Wait until all queued AND in-flight control frames have completed `ws_sink.send(...)`.
     pub async fn flush_control(&self, timeout: Duration) {
         let _ = tokio::time::timeout(timeout, async {
             loop {
@@ -769,7 +929,8 @@ impl MuxSession {
                     if state.closed
                         || (state.ctrl_frames.is_empty()
                             && state.orphan_rsts.is_empty()
-                            && state.ctrl_ready_streams.is_empty())
+                            && state.ctrl_ready_streams.is_empty()
+                            && state.in_flight_ctrl_count == 0)
                     {
                         break;
                     }
@@ -811,15 +972,19 @@ impl RelayByteStream {
 
     /// Explicitly abort/truncate this stream with `RST(code, reason)` instead of a clean `FIN`.
     pub fn reset(&self, code: ResetCode, reason: impl Into<String>) {
-        let mut state = self.shared.lock_state();
-        state.reset_stream_local(
-            self.stream_id,
-            code,
-            reason.into(),
-            true,
-            self.shared.global_mem.as_deref(),
-        );
-        drop(state);
+        let waiters = {
+            let mut state = self.shared.lock_state();
+            state
+                .reset_stream_local(
+                    self.stream_id,
+                    code,
+                    reason.into(),
+                    true,
+                    self.shared.global_mem.as_deref(),
+                )
+                .1
+        };
+        wake_all(waiters);
         self.shared.writer_notify.notify_one();
     }
 
@@ -852,15 +1017,17 @@ impl StreamResetHandle {
     }
 
     pub fn reset(&self, code: ResetCode, reason: impl Into<String>) -> bool {
-        let mut state = self.shared.lock_state();
-        let did = state.reset_stream_local(
-            self.stream_id,
-            code,
-            reason.into(),
-            true,
-            self.shared.global_mem.as_deref(),
-        );
-        drop(state);
+        let (did, waiters) = {
+            let mut state = self.shared.lock_state();
+            state.reset_stream_local(
+                self.stream_id,
+                code,
+                reason.into(),
+                true,
+                self.shared.global_mem.as_deref(),
+            )
+        };
+        wake_all(waiters);
         if did {
             self.shared.writer_notify.notify_one();
         }
@@ -870,27 +1037,32 @@ impl StreamResetHandle {
 
 impl Drop for RelayByteStream {
     fn drop(&mut self) {
-        let mut state = self.shared.lock_state();
-        let needs_rst = state
-            .streams
-            .get(&self.stream_id)
-            .is_some_and(|s| s.reset.is_none() && !s.sent_fin && !s.fin_requested && !state.closed);
-        if let Some(s) = state.streams.get_mut(&self.stream_id) {
-            s.handle_dropped = true;
-        }
-        if needs_rst {
-            state.reset_stream_local(
-                self.stream_id,
-                ResetCode::Truncated,
-                "stream dropped without clean FIN".into(),
-                true,
-                self.shared.global_mem.as_deref(),
-            );
-            drop(state);
+        let (needs_notify, waiters) = {
+            let mut state = self.shared.lock_state();
+            let needs_rst = state.streams.get(&self.stream_id).is_some_and(|s| {
+                s.reset.is_none() && !s.fin_sent_to_sink && !s.fin_requested && !state.closed
+            });
+            if let Some(s) = state.streams.get_mut(&self.stream_id) {
+                s.handle_dropped = true;
+            }
+            if needs_rst {
+                let (_, w) = state.reset_stream_local(
+                    self.stream_id,
+                    ResetCode::Truncated,
+                    "stream dropped without clean FIN".into(),
+                    true,
+                    self.shared.global_mem.as_deref(),
+                );
+                (true, w)
+            } else {
+                state.maybe_reap_stream(self.stream_id);
+                (false, Vec::new())
+            }
+        };
+        wake_all(waiters);
+        if needs_notify {
             self.shared.writer_notify.notify_one();
-            return;
         }
-        state.maybe_reap_stream(self.stream_id);
     }
 }
 
@@ -901,6 +1073,7 @@ impl AsyncRead for RelayByteStream {
         }
         let threshold = self.shared.window_update_threshold();
         let mut notify_writer = false;
+        let mut mem_waiters = Vec::new();
 
         let result = {
             let mut state = self.shared.lock_state();
@@ -939,6 +1112,7 @@ impl AsyncRead for RelayByteStream {
                     mark_inactive = true;
                 }
                 state.total_buffered_bytes = state.total_buffered_bytes.saturating_sub(to_copy);
+                mem_waiters = state.take_mem_waiters();
                 if enqueue_ctrl {
                     state.enqueue_ctrl_stream(self.stream_id);
                 } else if mark_inactive {
@@ -968,6 +1142,7 @@ impl AsyncRead for RelayByteStream {
             }
         };
 
+        wake_all(mem_waiters);
         if notify_writer {
             self.shared.writer_notify.notify_one();
         }
@@ -986,6 +1161,12 @@ impl AsyncWrite for RelayByteStream {
 
         let res = {
             let mut state = self.shared.lock_state();
+            if let Some(ref sink_err) = state.sink_error {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("relay sink send failed: {sink_err}"),
+                )));
+            }
             if state.closed {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -1014,13 +1195,15 @@ impl AsyncWrite for RelayByteStream {
             let accepted = if wanted == 0 {
                 0
             } else if let Some(g) = self.shared.global_mem.as_deref() {
-                g.reserve_up_to(wanted)
+                // Fair FIFO registration on global pool with post-register re-check.
+                g.reserve_up_to_or_register(wanted, cx.waker())
             } else {
                 wanted
             };
 
             if accepted > 0 {
                 stream.send_buf.extend_from_slice(&buf[..accepted]);
+                stream.enqueued_bytes_seq = stream.enqueued_bytes_seq.saturating_add(accepted as u64);
                 let has_window = stream.send_window > 0;
                 if !has_window {
                     stream.stalled_since.get_or_insert_with(Instant::now);
@@ -1036,6 +1219,10 @@ impl AsyncWrite for RelayByteStream {
                     stream.stalled_since.get_or_insert_with(Instant::now);
                 }
                 stream.write_waker = Some(cx.waker().clone());
+                // If blocked by connection-level memory pool, register on fair FIFO mem_waiters!
+                if stream_avail > 0 && conn_avail == 0 {
+                    state.mem_waiters.push_back(cx.waker().clone());
+                }
                 Poll::Pending
             }
         };
@@ -1048,6 +1235,12 @@ impl AsyncWrite for RelayByteStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.shared.lock_state();
+        if let Some(ref sink_err) = state.sink_error {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("relay sink send failed: {sink_err}"),
+            )));
+        }
         let closed = state.closed;
         let Some(stream) = state.streams.get_mut(&self.stream_id) else {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay stream missing")));
@@ -1058,7 +1251,8 @@ impl AsyncWrite for RelayByteStream {
                 format!("stream reset ({code:?}): {reason}"),
             )));
         }
-        if stream.send_buf.is_empty() {
+        // Only complete once ALL enqueued bytes have actually succeeded in `ws_sink.send(...)`!
+        if stream.send_buf.is_empty() && stream.flushed_bytes_seq >= stream.enqueued_bytes_seq {
             return Poll::Ready(Ok(()));
         }
         if closed {
@@ -1067,7 +1261,7 @@ impl AsyncWrite for RelayByteStream {
                 "relay connection closed while flushing",
             )));
         }
-        if stream.send_window == 0 {
+        if !stream.send_buf.is_empty() && stream.send_window == 0 {
             stream.stalled_since.get_or_insert_with(Instant::now);
         }
         stream.write_waker = Some(cx.waker().clone());
@@ -1078,6 +1272,12 @@ impl AsyncWrite for RelayByteStream {
         let mut notify_writer = false;
         let res = {
             let mut state = self.shared.lock_state();
+            if let Some(ref sink_err) = state.sink_error {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("relay sink send failed: {sink_err}"),
+                )));
+            }
             let closed = state.closed;
             let Some(stream) = state.streams.get_mut(&self.stream_id) else {
                 return Poll::Ready(Ok(()));
@@ -1088,7 +1288,8 @@ impl AsyncWrite for RelayByteStream {
                     format!("stream reset ({code:?}): {reason}"),
                 )));
             }
-            if stream.sent_fin {
+            // Only complete once `FIN` has actually succeeded in `ws_sink.send(...)`!
+            if stream.fin_sent_to_sink {
                 return Poll::Ready(Ok(()));
             }
             if closed {
@@ -1100,14 +1301,15 @@ impl AsyncWrite for RelayByteStream {
             stream.fin_requested = true;
             stream.write_waker = Some(cx.waker().clone());
             let empty = stream.send_buf.is_empty();
+            let fin_in_flight = stream.fin_in_flight;
             let has_window = stream.send_window > 0;
             if !empty && !has_window {
                 stream.stalled_since.get_or_insert_with(Instant::now);
             }
-            if empty {
+            if empty && !fin_in_flight {
                 state.enqueue_ctrl_stream(self.stream_id);
                 notify_writer = true;
-            } else if has_window {
+            } else if !empty && has_window {
                 state.enqueue_data_stream(self.stream_id);
                 notify_writer = true;
             }
@@ -1121,21 +1323,24 @@ impl AsyncWrite for RelayByteStream {
     }
 }
 
-/// Pop the next frame to transmit, strictly prioritizing control frames over `DATA`
+/// Pop the next encoded frame to transmit, strictly prioritizing control frames over `DATA`
 /// and scheduling `DATA` frames in fair round-robin order across ready streams.
-fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
+fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundCompletion)>, Vec<Waker>) {
+    let max_slice = shared.cfg.max_frame_slice;
     let mut state = shared.lock_state();
 
-    // Priority 1: Connection-level control frames (`OPEN`, `ACK`, `CONTROL`, `Ping`/`Pong`).
-    if let Some(frame) = state.ctrl_frames.pop_front() {
+    // Priority 1: Pre-encoded connection-level control frames (`OPEN`, `ACK`, `CONTROL`, `Ping`/`Pong`).
+    if let Some(bytes) = state.ctrl_frames.pop_front() {
+        state.in_flight_ctrl_count += 1;
         state.last_activity = Instant::now();
-        return Some(frame);
+        return (Some((bytes, OutboundCompletion::Control)), Vec::new());
     }
 
-    // Priority 2: Orphan `RST` frames for rejected/unknown streams.
-    if let Some(frame) = state.orphan_rsts.pop_front() {
+    // Priority 2: Pre-encoded orphan `RST` frames for rejected/unknown streams.
+    if let Some(bytes) = state.orphan_rsts.pop_front() {
+        state.in_flight_ctrl_count += 1;
         state.last_activity = Instant::now();
-        return Some(frame);
+        return (Some((bytes, OutboundCompletion::Control)), Vec::new());
     }
 
     // Priority 3: Per-stream control frames (`RST`, `WINDOW`, `FIN`) — NEVER starved by `DATA`.
@@ -1147,42 +1352,56 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
 
         if let Some((code, reason)) = stream.pending_rst.take() {
             let stream_gen = stream.stream_gen;
+            if let Ok(encoded) = (Frame::Rst { stream_id, stream_gen, code, reason }).encode(max_slice) {
+                state.in_flight_ctrl_count += 1;
+                state.last_activity = Instant::now();
+                return (Some((encoded, OutboundCompletion::Rst { stream_id })), Vec::new());
+            }
             state.maybe_reap_stream(stream_id);
-            state.last_activity = Instant::now();
-            return Some(Frame::Rst { stream_id, stream_gen, code, reason });
+            continue;
         }
 
         if stream.pending_window_credit > 0 && stream.reset.is_none() {
             let credit_delta = stream.pending_window_credit;
             stream.pending_window_credit = 0;
             let stream_gen = stream.stream_gen;
-            let still_needs_fin = stream.fin_requested && !stream.sent_fin && stream.send_buf.is_empty();
+            let still_needs_fin = stream.fin_requested
+                && !stream.fin_in_flight
+                && !stream.fin_sent_to_sink
+                && stream.send_buf.is_empty();
             if still_needs_fin {
                 stream.in_ctrl_queue = true;
                 state.ctrl_ready_streams.push_back(stream_id);
             }
-            state.last_activity = Instant::now();
-            return Some(Frame::Window { stream_id, stream_gen, credit_delta });
+            if let Ok(encoded) = (Frame::Window { stream_id, stream_gen, credit_delta }).encode(max_slice) {
+                state.in_flight_ctrl_count += 1;
+                state.last_activity = Instant::now();
+                return (Some((encoded, OutboundCompletion::Window)), Vec::new());
+            }
+            continue;
         }
 
-        if stream.fin_requested && !stream.sent_fin && stream.send_buf.is_empty() && stream.reset.is_none() {
-            stream.sent_fin = true;
+        if stream.fin_requested
+            && !stream.fin_in_flight
+            && !stream.fin_sent_to_sink
+            && stream.send_buf.is_empty()
+            && stream.reset.is_none()
+        {
+            stream.fin_in_flight = true;
             stream.stalled_since = None;
             let stream_gen = stream.stream_gen;
-            if let Some(w) = stream.write_waker.take() {
-                w.wake();
+            if let Ok(encoded) = (Frame::Fin { stream_id, stream_gen }).encode(max_slice) {
+                state.in_flight_ctrl_count += 1;
+                state.last_activity = Instant::now();
+                return (Some((encoded, OutboundCompletion::Fin { stream_id })), Vec::new());
             }
-            if stream.is_cleanly_done() {
-                state.mark_stream_inactive(stream_id);
-                state.maybe_reap_stream(stream_id);
-            }
-            state.last_activity = Instant::now();
-            return Some(Frame::Fin { stream_id, stream_gen });
+            stream.fin_in_flight = false;
+            continue;
         }
     }
 
     if state.closed {
-        return None;
+        return (None, Vec::new());
     }
 
     // Priority 4: Fair round-robin `DATA` scheduling across all ready streams.
@@ -1199,7 +1418,6 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
             continue;
         }
 
-        let max_slice = shared.cfg.max_frame_slice;
         let slice_len = stream.send_buf.len().min(max_slice).min(stream.send_window as usize);
         if slice_len == 0 {
             continue;
@@ -1210,10 +1428,10 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
         let stream_gen = stream.stream_gen;
         let remaining_buf = stream.send_buf.len();
         let remaining_win = stream.send_window;
-        let fin_ready = remaining_buf == 0 && stream.fin_requested && !stream.sent_fin;
+        let fin_ready =
+            remaining_buf == 0 && stream.fin_requested && !stream.fin_in_flight && !stream.fin_sent_to_sink;
 
         let requeue_data = if remaining_buf > 0 && remaining_win > 0 {
-            // Re-queue at back for strict fair round-robin!
             stream.in_data_queue = true;
             true
         } else if remaining_buf > 0 && remaining_win == 0 {
@@ -1236,16 +1454,20 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
         if let Some(g) = shared.global_mem.as_deref() {
             g.release(slice_len);
         }
+        let waiters = state.take_mem_waiters();
 
         if fin_ready {
             state.enqueue_ctrl_stream(stream_id);
         }
 
-        state.last_activity = Instant::now();
-        return Some(Frame::Data { stream_id, stream_gen, payload });
+        if let Ok(encoded) = (Frame::Data { stream_id, stream_gen, payload }).encode(max_slice) {
+            state.last_activity = Instant::now();
+            return (Some((encoded, OutboundCompletion::Data { stream_id, bytes: slice_len })), waiters);
+        }
+        return (None, waiters);
     }
 
-    None
+    (None, Vec::new())
 }
 
 async fn run_writer_loop<S>(
@@ -1254,21 +1476,70 @@ async fn run_writer_loop<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let max_slice = shared.cfg.max_frame_slice;
     loop {
-        if let Some(frame) = pop_next_outbound_frame(&shared) {
-            let encoded = match frame.encode(max_slice) {
-                Ok(b) => b,
-                Err(_) => break,
-            };
-            if ws_sink.send(Message::Binary(encoded)).await.is_err() {
-                let mut state = shared.lock_state();
-                state.close_all("websocket sink write failed".into(), shared.global_mem.as_deref());
-                shared.flush_notify.notify_waiters();
-                break;
+        let (next, waiters) = pop_next_outbound_frame(&shared);
+        wake_all(waiters);
+
+        if let Some((encoded, completion)) = next {
+            match ws_sink.send(Message::Binary(encoded)).await {
+                Ok(()) => {
+                    let mut state = shared.lock_state();
+                    match completion {
+                        OutboundCompletion::Control | OutboundCompletion::Window => {
+                            state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
+                        }
+                        OutboundCompletion::Rst { stream_id } => {
+                            state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
+                            state.maybe_reap_stream(stream_id);
+                        }
+                        OutboundCompletion::Fin { stream_id } => {
+                            state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
+                            let mut cleanly_done = false;
+                            if let Some(s) = state.streams.get_mut(&stream_id) {
+                                s.fin_in_flight = false;
+                                s.fin_sent_to_sink = true;
+                                if let Some(w) = s.write_waker.take() {
+                                    w.wake();
+                                }
+                                cleanly_done = s.is_cleanly_done();
+                            }
+                            if cleanly_done {
+                                state.mark_stream_inactive(stream_id);
+                                state.maybe_reap_stream(stream_id);
+                            }
+                        }
+                        OutboundCompletion::Data { stream_id, bytes } => {
+                            if let Some(s) = state.streams.get_mut(&stream_id) {
+                                s.flushed_bytes_seq = s.flushed_bytes_seq.saturating_add(bytes as u64);
+                                if s.flushed_bytes_seq >= s.enqueued_bytes_seq
+                                    && let Some(w) = s.write_waker.take()
+                                {
+                                    w.wake();
+                                }
+                            }
+                        }
+                    }
+                    drop(state);
+                    shared.flush_notify.notify_waiters();
+                    continue;
+                }
+                Err(err) => {
+                    let waiters = {
+                        let mut state = shared.lock_state();
+                        if !matches!(completion, OutboundCompletion::Data { .. }) {
+                            state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
+                        }
+                        state.sink_error = Some(err.to_string());
+                        state.close_all(
+                            format!("websocket sink write failed: {err}"),
+                            shared.global_mem.as_deref(),
+                        )
+                    };
+                    wake_all(waiters);
+                    shared.flush_notify.notify_waiters();
+                    break;
+                }
             }
-            shared.flush_notify.notify_waiters();
-            continue;
         }
 
         let is_closed = shared.lock_state().closed;
@@ -1302,10 +1573,7 @@ async fn run_reader_loop<S>(
                 shared.lock_state().last_activity = Instant::now();
                 continue;
             }
-            Message::Text(_) | Message::Frame(_) => {
-                // Wire protocol strictly uses versioned binary frames.
-                break;
-            }
+            Message::Text(_) | Message::Frame(_) => break,
         };
 
         let frame = match Frame::decode(raw, max_slice) {
@@ -1337,7 +1605,7 @@ async fn run_reader_loop<S>(
 
                 if let Some((code, reason)) = reject_code {
                     let mut state = shared.lock_state();
-                    state.queue_orphan_rst(stream_id, stream_gen, code, reason.into());
+                    state.queue_orphan_rst(stream_id, stream_gen, code, reason.into(), max_slice);
                     drop(state);
                     shared.writer_notify.notify_one();
                     continue;
@@ -1352,189 +1620,202 @@ async fn run_reader_loop<S>(
                     resolved: false,
                 };
                 if open_tx.try_send(req).is_err() {
-                    // Backpressure/closed incoming queue -> reject cleanly with StreamLimitExceeded.
                     let mut state = shared.lock_state();
                     state.queue_orphan_rst(
                         stream_id,
                         stream_gen,
                         ResetCode::StreamLimitExceeded,
                         ResetCode::StreamLimitExceeded.canonical_reason().into(),
+                        max_slice,
                     );
                     drop(state);
                     shared.writer_notify.notify_one();
                 }
             }
             Frame::Ack { stream_id, stream_gen, initial_window } => {
-                let mut notify = false;
-                let mut state = shared.lock_state();
-                let mismatch = state.streams.get(&stream_id).is_some_and(|s| s.stream_gen != stream_gen);
-                if mismatch {
-                    state.queue_orphan_rst(
-                        stream_id,
-                        stream_gen,
-                        ResetCode::StaleStreamGen,
-                        "STALE_STREAM_GEN".into(),
-                    );
-                    notify = true;
-                } else if let Some(stream) = state.streams.get_mut(&stream_id)
-                    && let Some(tx) = stream.open_ack_tx.take()
-                {
-                    if initial_window == 0 {
-                        let _ =
-                            tx.send(Err(RelayError::FlowControlViolation("ACK initial_window == 0".into())));
-                        state.reset_stream_local(
+                let (notify, waiters) = {
+                    let mut notify = false;
+                    let mut waiters = Vec::new();
+                    let mut state = shared.lock_state();
+                    let mismatch = state.streams.get(&stream_id).is_some_and(|s| s.stream_gen != stream_gen);
+                    if mismatch {
+                        state.queue_orphan_rst(
                             stream_id,
-                            ResetCode::FlowControlError,
-                            "ZERO_ACK_WINDOW".into(),
-                            true,
-                            shared.global_mem.as_deref(),
+                            stream_gen,
+                            ResetCode::StaleStreamGen,
+                            "STALE_STREAM_GEN".into(),
+                            max_slice,
                         );
                         notify = true;
-                    } else {
-                        stream.send_window = initial_window;
-                        let _ = tx.send(Ok(initial_window));
-                        if !stream.send_buf.is_empty() {
-                            state.enqueue_data_stream(stream_id);
+                    } else if let Some(stream) = state.streams.get_mut(&stream_id)
+                        && let Some(tx) = stream.open_ack_tx.take()
+                    {
+                        if initial_window == 0 {
+                            let _ = tx.send(Err(RelayError::FlowControlViolation(
+                                "ACK initial_window == 0".into(),
+                            )));
+                            waiters = state
+                                .reset_stream_local(
+                                    stream_id,
+                                    ResetCode::FlowControlError,
+                                    "ZERO_ACK_WINDOW".into(),
+                                    true,
+                                    shared.global_mem.as_deref(),
+                                )
+                                .1;
                             notify = true;
+                        } else {
+                            stream.send_window = initial_window;
+                            let _ = tx.send(Ok(initial_window));
+                            if !stream.send_buf.is_empty() {
+                                state.enqueue_data_stream(stream_id);
+                                notify = true;
+                            }
                         }
                     }
-                }
-                drop(state);
+                    (notify, waiters)
+                };
+                wake_all(waiters);
                 if notify {
                     shared.writer_notify.notify_one();
                 }
             }
             Frame::Data { stream_id, stream_gen, payload } => {
-                let mut notify = false;
-                let mut state = shared.lock_state();
-                let Some(current_gen) = state.streams.get(&stream_id).map(|s| s.stream_gen) else {
-                    state.queue_orphan_rst(
-                        stream_id,
-                        stream_gen,
-                        ResetCode::StaleStreamGen,
-                        "STALE_STREAM_GEN".into(),
-                    );
-                    drop(state);
-                    shared.writer_notify.notify_one();
-                    continue;
-                };
-                if current_gen != stream_gen {
-                    state.queue_orphan_rst(
-                        stream_id,
-                        stream_gen,
-                        ResetCode::StaleStreamGen,
-                        "STALE_STREAM_GEN".into(),
-                    );
-                    drop(state);
-                    shared.writer_notify.notify_one();
-                    continue;
-                }
-
-                let len = payload.len();
-                let violation = {
-                    let s = &state.streams[&stream_id];
-                    if s.reset.is_some() {
-                        Some(None)
-                    } else if s.recv_fin {
-                        Some(Some((ResetCode::ProtocolError, "DATA_AFTER_FIN")))
-                    } else if len as u32 > s.recv_window_remaining {
-                        Some(Some((ResetCode::FlowControlError, "RECV_WINDOW_EXCEEDED")))
-                    } else if state.total_buffered_bytes.saturating_add(len)
-                        > shared.cfg.max_total_memory_bytes
-                    {
-                        Some(Some((ResetCode::MemoryLimitExceeded, "CONN_MEMORY_LIMIT")))
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some(maybe_rst) = violation {
-                    if let Some((code, reason)) = maybe_rst {
-                        state.reset_stream_local(
+                let (notify, waiters) = {
+                    let mut state = shared.lock_state();
+                    let Some(current_gen) = state.streams.get(&stream_id).map(|s| s.stream_gen) else {
+                        state.queue_orphan_rst(
                             stream_id,
-                            code,
-                            reason.into(),
-                            true,
-                            shared.global_mem.as_deref(),
+                            stream_gen,
+                            ResetCode::StaleStreamGen,
+                            "STALE_STREAM_GEN".into(),
+                            max_slice,
                         );
-                        notify = true;
-                    }
-                    drop(state);
-                    if notify {
+                        drop(state);
                         shared.writer_notify.notify_one();
+                        continue;
+                    };
+                    if current_gen != stream_gen {
+                        state.queue_orphan_rst(
+                            stream_id,
+                            stream_gen,
+                            ResetCode::StaleStreamGen,
+                            "STALE_STREAM_GEN".into(),
+                            max_slice,
+                        );
+                        drop(state);
+                        shared.writer_notify.notify_one();
+                        continue;
                     }
-                    continue;
-                }
 
-                if let Some(g) = shared.global_mem.as_deref()
-                    && !g.try_reserve(len)
-                {
-                    state.reset_stream_local(
-                        stream_id,
-                        ResetCode::MemoryLimitExceeded,
-                        "GLOBAL_MEMORY_LIMIT".into(),
-                        true,
-                        shared.global_mem.as_deref(),
-                    );
-                    drop(state);
-                    shared.writer_notify.notify_one();
-                    continue;
-                }
-
-                if let Some(s) = state.streams.get_mut(&stream_id) {
-                    s.recv_window_remaining -= len as u32;
-                    s.recv_buf.extend_from_slice(&payload);
-                    if let Some(w) = s.read_waker.take() {
-                        w.wake();
-                    }
-                }
-                state.total_buffered_bytes += len;
-            }
-            Frame::Window { stream_id, stream_gen, credit_delta } => {
-                let mut notify = false;
-                let mut state = shared.lock_state();
-                let Some(current_gen) = state.streams.get(&stream_id).map(|s| s.stream_gen) else {
-                    continue;
-                };
-                if current_gen != stream_gen {
-                    state.queue_orphan_rst(
-                        stream_id,
-                        stream_gen,
-                        ResetCode::StaleStreamGen,
-                        "STALE_STREAM_GEN".into(),
-                    );
-                    drop(state);
-                    shared.writer_notify.notify_one();
-                    continue;
-                }
-                if let Some(s) = state.streams.get_mut(&stream_id)
-                    && s.reset.is_none()
-                {
-                    match s.send_window.checked_add(credit_delta) {
-                        Some(new_win) => {
-                            s.send_window = new_win;
-                            s.stalled_since = None;
-                            if let Some(w) = s.write_waker.take() {
-                                w.wake();
-                            }
-                            if !s.send_buf.is_empty() {
-                                state.enqueue_data_stream(stream_id);
-                                notify = true;
-                            }
+                    let len = payload.len();
+                    let violation = {
+                        let s = &state.streams[&stream_id];
+                        if s.reset.is_some() {
+                            Some(None)
+                        } else if s.recv_fin {
+                            Some(Some((ResetCode::ProtocolError, "DATA_AFTER_FIN")))
+                        } else if len as u32 > s.recv_window_remaining {
+                            Some(Some((ResetCode::FlowControlError, "RECV_WINDOW_EXCEEDED")))
+                        } else if state.total_buffered_bytes.saturating_add(len)
+                            > shared.cfg.max_total_memory_bytes
+                        {
+                            Some(Some((ResetCode::MemoryLimitExceeded, "CONN_MEMORY_LIMIT")))
+                        } else {
+                            None
                         }
-                        None => {
-                            state.reset_stream_local(
+                    };
+
+                    if let Some(maybe_rst) = violation {
+                        if let Some((code, reason)) = maybe_rst {
+                            let (_, w) = state.reset_stream_local(
                                 stream_id,
-                                ResetCode::FlowControlError,
-                                "SEND_WINDOW_OVERFLOW".into(),
+                                code,
+                                reason.into(),
                                 true,
                                 shared.global_mem.as_deref(),
                             );
-                            notify = true;
+                            (true, w)
+                        } else {
+                            (false, Vec::new())
+                        }
+                    } else if let Some(g) = shared.global_mem.as_deref()
+                        && !g.try_reserve(len)
+                    {
+                        let (_, w) = state.reset_stream_local(
+                            stream_id,
+                            ResetCode::MemoryLimitExceeded,
+                            "GLOBAL_MEMORY_LIMIT".into(),
+                            true,
+                            shared.global_mem.as_deref(),
+                        );
+                        (true, w)
+                    } else {
+                        if let Some(s) = state.streams.get_mut(&stream_id) {
+                            s.recv_window_remaining -= len as u32;
+                            s.recv_buf.extend_from_slice(&payload);
+                            if let Some(w) = s.read_waker.take() {
+                                w.wake();
+                            }
+                        }
+                        state.total_buffered_bytes += len;
+                        (false, Vec::new())
+                    }
+                };
+                wake_all(waiters);
+                if notify {
+                    shared.writer_notify.notify_one();
+                }
+            }
+            Frame::Window { stream_id, stream_gen, credit_delta } => {
+                let (notify, waiters) = {
+                    let mut notify = false;
+                    let mut waiters = Vec::new();
+                    let mut state = shared.lock_state();
+                    let Some(current_gen) = state.streams.get(&stream_id).map(|s| s.stream_gen) else {
+                        continue;
+                    };
+                    if current_gen != stream_gen {
+                        state.queue_orphan_rst(
+                            stream_id,
+                            stream_gen,
+                            ResetCode::StaleStreamGen,
+                            "STALE_STREAM_GEN".into(),
+                            max_slice,
+                        );
+                        notify = true;
+                    } else if let Some(s) = state.streams.get_mut(&stream_id)
+                        && s.reset.is_none()
+                    {
+                        match s.send_window.checked_add(credit_delta) {
+                            Some(new_win) => {
+                                s.send_window = new_win;
+                                s.stalled_since = None;
+                                if let Some(w) = s.write_waker.take() {
+                                    w.wake();
+                                }
+                                if !s.send_buf.is_empty() {
+                                    state.enqueue_data_stream(stream_id);
+                                    notify = true;
+                                }
+                            }
+                            None => {
+                                waiters = state
+                                    .reset_stream_local(
+                                        stream_id,
+                                        ResetCode::FlowControlError,
+                                        "SEND_WINDOW_OVERFLOW".into(),
+                                        true,
+                                        shared.global_mem.as_deref(),
+                                    )
+                                    .1;
+                                notify = true;
+                            }
                         }
                     }
-                }
-                drop(state);
+                    (notify, waiters)
+                };
+                wake_all(waiters);
                 if notify {
                     shared.writer_notify.notify_one();
                 }
@@ -1551,6 +1832,7 @@ async fn run_reader_loop<S>(
                         stream_gen,
                         ResetCode::StaleStreamGen,
                         "STALE_STREAM_GEN".into(),
+                        max_slice,
                     );
                     notify = true;
                 } else if let Some(s) = state.streams.get_mut(&stream_id) {
@@ -1569,19 +1851,28 @@ async fn run_reader_loop<S>(
                 }
             }
             Frame::Rst { stream_id, stream_gen, code, reason } => {
-                let mut state = shared.lock_state();
-                if let Some(s) = state.streams.get(&stream_id)
-                    && s.stream_gen == stream_gen
-                {
-                    state.reset_stream_local(stream_id, code, reason, false, shared.global_mem.as_deref());
-                }
+                let waiters = {
+                    let mut state = shared.lock_state();
+                    if let Some(s) = state.streams.get(&stream_id)
+                        && s.stream_gen == stream_gen
+                    {
+                        state
+                            .reset_stream_local(stream_id, code, reason, false, shared.global_mem.as_deref())
+                            .1
+                    } else {
+                        Vec::new()
+                    }
+                };
+                wake_all(waiters);
             }
             Frame::Control(ctrl) => match ctrl {
                 ControlMessage::Ping { nonce } => {
-                    let mut state = shared.lock_state();
-                    state.ctrl_frames.push_back(Frame::Control(ControlMessage::Pong { nonce }));
-                    drop(state);
-                    shared.writer_notify.notify_one();
+                    if let Ok(encoded) = Frame::Control(ControlMessage::Pong { nonce }).encode(max_slice) {
+                        let mut state = shared.lock_state();
+                        state.ctrl_frames.push_back(encoded);
+                        drop(state);
+                        shared.writer_notify.notify_one();
+                    }
                 }
                 ControlMessage::Pong { .. } => {}
                 other => {
@@ -1593,9 +1884,11 @@ async fn run_reader_loop<S>(
         }
     }
 
-    let mut state = shared.lock_state();
-    state.close_all("websocket stream ended".into(), shared.global_mem.as_deref());
-    drop(state);
+    let waiters = {
+        let mut state = shared.lock_state();
+        state.close_all("websocket stream ended".into(), shared.global_mem.as_deref())
+    };
+    wake_all(waiters);
     shared.writer_notify.notify_one();
 }
 
@@ -1608,6 +1901,8 @@ async fn run_watchdog_loop(shared: Arc<MuxShared>) {
         interval.tick().await;
         let now = Instant::now();
         let mut notify = false;
+        let mut waiters = Vec::new();
+        let mut should_break = false;
 
         {
             let mut state = shared.lock_state();
@@ -1621,73 +1916,73 @@ async fn run_watchdog_loop(shared: Arc<MuxShared>) {
             {
                 let ids: Vec<u32> = state.streams.keys().copied().collect();
                 for id in ids {
-                    state.reset_stream_local(
+                    let (_, w) = state.reset_stream_local(
                         id,
                         ResetCode::StopLineAbort,
                         ResetCode::StopLineAbort.canonical_reason().into(),
                         true,
                         shared.global_mem.as_deref(),
                     );
+                    waiters.extend(w);
                 }
-                state.close_all("stop-line abort reached".into(), shared.global_mem.as_deref());
+                waiters
+                    .extend(state.close_all("stop-line abort reached".into(), shared.global_mem.as_deref()));
                 notify = true;
-                drop(state);
-                if notify {
-                    shared.writer_notify.notify_one();
-                }
-                break;
-            }
-
-            // 2. Per-stream slow-peer stall-disconnect timeout (strictly < 45s lease).
-            let stalled_ids: Vec<u32> = state
-                .streams
-                .iter()
-                .filter_map(|(&id, s)| {
-                    let since = s.stalled_since?;
-                    if s.reset.is_none()
-                        && now.saturating_duration_since(since) >= shared.cfg.stall_disconnect_timeout
-                    {
-                        Some(id)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for id in stalled_ids {
-                state.reset_stream_local(
-                    id,
-                    ResetCode::StallTimeout,
-                    ResetCode::StallTimeout.canonical_reason().into(),
-                    true,
-                    shared.global_mem.as_deref(),
-                );
-                notify = true;
-            }
-
-            // 3. Connection idle timeout.
-            if now.saturating_duration_since(state.last_activity) >= shared.cfg.idle_timeout {
-                let ids: Vec<u32> = state.streams.keys().copied().collect();
-                for id in ids {
-                    state.reset_stream_local(
+                should_break = true;
+            } else {
+                // 2. Per-stream slow-peer stall-disconnect timeout (strictly < 45s lease).
+                let stalled_ids: Vec<u32> = state
+                    .streams
+                    .iter()
+                    .filter_map(|(&id, s)| {
+                        let since = s.stalled_since?;
+                        if s.reset.is_none()
+                            && now.saturating_duration_since(since) >= shared.cfg.stall_disconnect_timeout
+                        {
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for id in stalled_ids {
+                    let (_, w) = state.reset_stream_local(
                         id,
-                        ResetCode::IdleTimeout,
-                        ResetCode::IdleTimeout.canonical_reason().into(),
+                        ResetCode::StallTimeout,
+                        ResetCode::StallTimeout.canonical_reason().into(),
                         true,
                         shared.global_mem.as_deref(),
                     );
+                    waiters.extend(w);
+                    notify = true;
                 }
-                state.close_all("idle timeout".into(), shared.global_mem.as_deref());
-                notify = true;
-                drop(state);
-                if notify {
-                    shared.writer_notify.notify_one();
+
+                // 3. Connection idle timeout.
+                if now.saturating_duration_since(state.last_activity) >= shared.cfg.idle_timeout {
+                    let ids: Vec<u32> = state.streams.keys().copied().collect();
+                    for id in ids {
+                        let (_, w) = state.reset_stream_local(
+                            id,
+                            ResetCode::IdleTimeout,
+                            ResetCode::IdleTimeout.canonical_reason().into(),
+                            true,
+                            shared.global_mem.as_deref(),
+                        );
+                        waiters.extend(w);
+                    }
+                    waiters.extend(state.close_all("idle timeout".into(), shared.global_mem.as_deref()));
+                    notify = true;
+                    should_break = true;
                 }
-                break;
             }
         }
 
+        wake_all(waiters);
         if notify {
             shared.writer_notify.notify_one();
+        }
+        if should_break {
+            break;
         }
     }
 }

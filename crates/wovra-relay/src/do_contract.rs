@@ -10,13 +10,15 @@
 //! 1. **Durable DO Storage** (`ctx.storage`): persists ONLY non-secret route metadata:
 //!    - `home_route_id`
 //!    - `pinned_home_ed25519_pubkey` (32 bytes, TOFU on first register or pre-pinned)
-//!    - `last_route_gen` (monotonic `u64`)
+//!    - `current_route_gen` (monotonic `u64`)
+//!    - `previous_route_gen`, `overlap_expires_at_ms`, `rotation_durable_ack_id`
 //!
 //!    The DO NEVER stores workspace CA keys, TLS keys, plaintext secrets, or raw tickets.
 //! 2. **Volatile In-Memory State** (lost whenever the DO hibernates/evicts and wakes):
 //!    - Active Home WebSocket registration session
 //!    - Active multiplexed streams & flow-control windows
 //!    - Authoritative in-memory ticket hash & revocation set
+//!    - Partial staged `RevocationSyncChunk` buffers
 //! 3. **Safe Recovery Gate on Fresh Start or Wake-Up**:
 //!    - On constructor / wake-up (`on_hibernation_wake`), the DO unconditionally enters
 //!      `RelayState::AwaitingHomeReregisterAndRevocationSync` and emits `RST(RELAY_RECOVERING)`
@@ -26,19 +28,23 @@
 //!        **HARD-REJECTED** with `RST(ResetCode::RelayRecovering, "RELAY_RECOVERING")`.
 //!      * No client ticket is trusted until Home completes BOTH:
 //!        1. Ed25519 challenge-response `RegisterHome` (transitioning to `AwaitingRevocationSync`), AND
-//!        2. Authoritative `RevocationSync` snapshot push (transitioning to `Active`).
+//!        2. Complete authoritative `RevocationSync` (single-frame or all chunks verified against
+//!           `snapshot_digest`), transitioning atomically to `Active`.
 //!    - Once in `Active`, client `OPEN` frames are authenticated against the freshly synced
-//!      revocation set and ticket hashes.
+//!      revocation set and ticket hashes, preserving any non-expired overlap window.
 
 use crate::{
     auth::{
-        DEFAULT_REG_TIMESTAMP_SKEW_MS, HomeRegistrationProof, HomeRegistrationVerifyContext,
-        IssuedTicketRecord, RedactedTicket, ReplayProtector, TicketPurpose, TicketRegistry,
-        verify_home_registration,
+        DEFAULT_REG_TIMESTAMP_SKEW_MS, DurableRouteMetadata, HomeRegistrationProof,
+        HomeRegistrationVerifyContext, IssuedTicketRecord, RedactedTicket, ReplayProtector, TicketPurpose,
+        TicketRegistry, compute_revocation_snapshot_digest, verify_home_registration,
     },
     error::{RelayError, Result},
-    frame::ResetCode,
+    frame::{MAX_REVOCATION_SYNC_CHUNKS, MAX_REVOCATION_SYNC_ENTRIES, ResetCode},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::collections::BTreeMap;
+use subtle::ConstantTimeEq;
 
 /// Explicit recovery state machine for a `home_route_id` slot on the blind relay / DO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +67,39 @@ pub enum OpenGateDecision {
     Reject { code: ResetCode, reason: String },
 }
 
+/// Outcome of processing one `RevocationSyncChunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevocationSyncChunkOutcome {
+    /// Chunk staged; still waiting for remaining chunks before atomic activation.
+    Staged { received_chunks: u32, total_chunks: u32 },
+    /// All chunks received, digest verified, and snapshot atomically applied.
+    Applied { sync_seq: u64, active: bool },
+}
+
+/// Parameters for a single incoming chunk of a multi-chunk `RevocationSync`.
+#[derive(Debug, Clone)]
+pub struct RevocationSyncChunkInput {
+    pub route_gen: u64,
+    pub sync_seq: u64,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub snapshot_digest: String,
+    pub active_overlap: Option<(u64, u64)>,
+    pub revoked_ticket_ids: Vec<String>,
+    pub active_tickets: Vec<IssuedTicketRecord>,
+}
+
+#[derive(Debug)]
+struct StagedRevocationSync {
+    route_gen: u64,
+    sync_seq: u64,
+    total_chunks: u32,
+    snapshot_digest: String,
+    active_overlap: Option<(u64, u64)>,
+    chunks: BTreeMap<u32, (Vec<String>, Vec<IssuedTicketRecord>)>,
+    total_entries: usize,
+}
+
 /// Pure, deterministic Durable Object hibernation recovery state machine.
 ///
 /// Mirrors the exact invariants enforced by `RelayServer` so a Cloudflare Workers DO
@@ -74,8 +113,11 @@ pub struct DoHibernationStateMachine {
     pub durable_min_route_gen: u64,
     /// Volatile recovery state.
     pub state: RelayState,
-    /// Volatile ticket & revocation registry (cleared on hibernation wake).
+    /// Volatile ticket & revocation registry (cleared on hibernation wake, while durable
+    /// rotation metadata is preserved).
     pub tickets: TicketRegistry,
+    /// Volatile staging buffer for multi-chunk atomic `RevocationSync`.
+    staged_sync: Option<StagedRevocationSync>,
     /// Volatile replay cache for registration nonces.
     replay: ReplayProtector,
 }
@@ -88,18 +130,60 @@ impl DoHibernationStateMachine {
             durable_min_route_gen: 1,
             state: RelayState::AwaitingHomeReregisterAndRevocationSync,
             tickets: TicketRegistry::new(),
+            staged_sync: None,
             replay: ReplayProtector::new(DEFAULT_REG_TIMESTAMP_SKEW_MS * 2),
+        }
+    }
+
+    /// Construct a state machine hydrated from durable storage (`RouteMetadataStore`).
+    pub fn from_durable_metadata(meta: DurableRouteMetadata, now_ms: u64) -> Result<Self> {
+        let mut sm = Self::new(meta.home_route_id);
+        if let Some(pk_b64) = meta.pinned_home_pubkey_b64 {
+            let pk_vec = URL_SAFE_NO_PAD
+                .decode(pk_b64)
+                .map_err(|_| RelayError::Protocol("corrupt pinned_home_pubkey_b64".into()))?;
+            let pk: [u8; 32] = pk_vec
+                .try_into()
+                .map_err(|_| RelayError::Protocol("pinned_home_pubkey must be 32 bytes".into()))?;
+            sm.pinned_home_pubkey = Some(pk);
+        }
+        sm.durable_min_route_gen = meta.current_route_gen.max(1);
+        sm.tickets.restore_durable_rotation(
+            meta.current_route_gen,
+            meta.previous_route_gen,
+            meta.overlap_expires_at_ms,
+            meta.rotation_durable_ack_id,
+            now_ms,
+        );
+        Ok(sm)
+    }
+
+    /// Export durable non-secret route metadata for persistence in `RouteMetadataStore`.
+    pub fn to_durable_metadata(&self) -> DurableRouteMetadata {
+        let (previous_route_gen, overlap_expires_at_ms) = match self.tickets.previous_route_gen() {
+            Some((prev, until)) => (Some(prev), Some(until)),
+            None => (None, None),
+        };
+        DurableRouteMetadata {
+            home_route_id: self.home_route_id.clone(),
+            pinned_home_pubkey_b64: self.pinned_home_pubkey.map(|pk| URL_SAFE_NO_PAD.encode(pk)),
+            current_route_gen: self.durable_min_route_gen.max(self.tickets.current_route_gen()),
+            previous_route_gen,
+            overlap_expires_at_ms,
+            rotation_durable_ack_id: self.tickets.rotation_durable_ack_id().map(ToString::to_string),
         }
     }
 
     /// Simulates a Cloudflare Workers Durable Object hibernation eviction + wake-up.
     ///
-    /// Preserves durable identity (`home_route_id`, `pinned_home_pubkey`, `durable_min_route_gen`),
-    /// wipes volatile ticket/revocation state, and gates all client `OPEN` frames behind
-    /// `AwaitingHomeReregisterAndRevocationSync`.
+    /// Preserves durable identity & rotation metadata (`home_route_id`, `pinned_home_pubkey`,
+    /// `durable_min_route_gen`, `previous_route_gen`/`overlap_expires_at_ms`/`rotation_durable_ack_id`),
+    /// wipes volatile ticket/revocation state and partial chunk staging, and gates all client
+    /// `OPEN` frames behind `AwaitingHomeReregisterAndRevocationSync`.
     pub fn on_hibernation_wake(&mut self) {
         self.state = RelayState::AwaitingHomeReregisterAndRevocationSync;
         self.tickets.clear_for_hibernation();
+        self.staged_sync = None;
     }
 
     /// Step 1 of recovery: verify Home's Ed25519 registration proof.
@@ -126,17 +210,19 @@ impl DoHibernationStateMachine {
         )?;
         self.pinned_home_pubkey = Some(pubkey);
         self.durable_min_route_gen = proof.route_gen;
+        self.staged_sync = None;
         self.state = RelayState::AwaitingRevocationSync;
         Ok(())
     }
 
-    /// Step 2 of recovery: apply Home's authoritative `RevocationSync` snapshot.
+    /// Step 2 of recovery: apply Home's authoritative single-frame `RevocationSync` snapshot.
     ///
     /// Transitions `AwaitingRevocationSync` -> `Active`.
     pub fn on_revocation_sync(
         &mut self,
         route_gen: u64,
         sync_seq: u64,
+        active_overlap: Option<(u64, u64)>,
         revoked_ticket_ids: Vec<String>,
         active_tickets: Vec<IssuedTicketRecord>,
         now_ms: u64,
@@ -151,16 +237,162 @@ impl DoHibernationStateMachine {
                 "RevocationSync route_gen older than registered route_gen".into(),
             ));
         }
+        let total_entries = revoked_ticket_ids.len().saturating_add(active_tickets.len());
+        if total_entries > MAX_REVOCATION_SYNC_ENTRIES {
+            return Err(RelayError::Protocol(format!(
+                "RevocationSync entry count {total_entries} exceeds max {MAX_REVOCATION_SYNC_ENTRIES}"
+            )));
+        }
         self.tickets.apply_revocation_sync(
             route_gen,
             sync_seq,
+            active_overlap,
             revoked_ticket_ids,
             active_tickets,
             now_ms,
         )?;
         self.durable_min_route_gen = route_gen;
+        self.staged_sync = None;
         self.state = RelayState::Active;
         Ok(())
+    }
+
+    /// Step 2 (chunked variant): stage one chunk of a multi-chunk `RevocationSync`.
+    ///
+    /// The relay remains in its pre-sync state (rejecting client `OPEN` if recovering) until
+    /// ALL `total_chunks` arrive and match `snapshot_digest`, at which point the complete
+    /// snapshot is applied atomically and transitions to `RelayState::Active`.
+    pub fn on_revocation_sync_chunk(
+        &mut self,
+        chunk: RevocationSyncChunkInput,
+        now_ms: u64,
+    ) -> Result<RevocationSyncChunkOutcome> {
+        if self.state == RelayState::AwaitingHomeReregisterAndRevocationSync {
+            return Err(RelayError::AuthFailed(
+                "home must complete Ed25519 registration before RevocationSync".into(),
+            ));
+        }
+        if chunk.route_gen < self.durable_min_route_gen {
+            return Err(RelayError::AuthFailed(
+                "RevocationSyncChunk route_gen older than registered route_gen".into(),
+            ));
+        }
+        if chunk.sync_seq < self.tickets.last_sync_seq() {
+            return Err(RelayError::Protocol(format!(
+                "stale RevocationSyncChunk seq {} < {}",
+                chunk.sync_seq,
+                self.tickets.last_sync_seq()
+            )));
+        }
+        if chunk.total_chunks == 0
+            || chunk.total_chunks > MAX_REVOCATION_SYNC_CHUNKS
+            || chunk.chunk_index >= chunk.total_chunks
+        {
+            return Err(RelayError::Protocol(format!(
+                "invalid RevocationSyncChunk index {}/{} (max {})",
+                chunk.chunk_index, chunk.total_chunks, MAX_REVOCATION_SYNC_CHUNKS
+            )));
+        }
+        if chunk.snapshot_digest.len() != 64
+            || !chunk.snapshot_digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(RelayError::Protocol("invalid RevocationSyncChunk snapshot_digest".into()));
+        }
+
+        let replace_staged = match &self.staged_sync {
+            None => true,
+            Some(existing) if chunk.sync_seq > existing.sync_seq => true,
+            Some(existing) if chunk.sync_seq < existing.sync_seq => {
+                return Err(RelayError::Protocol(format!(
+                    "stale RevocationSyncChunk seq {} < staged {}",
+                    chunk.sync_seq, existing.sync_seq
+                )));
+            }
+            Some(existing) => {
+                if existing.route_gen != chunk.route_gen
+                    || existing.total_chunks != chunk.total_chunks
+                    || existing.snapshot_digest != chunk.snapshot_digest
+                    || existing.active_overlap != chunk.active_overlap
+                {
+                    self.staged_sync = None;
+                    return Err(RelayError::Protocol(
+                        "inconsistent metadata across RevocationSyncChunk frames".into(),
+                    ));
+                }
+                false
+            }
+        };
+
+        if replace_staged {
+            self.staged_sync = Some(StagedRevocationSync {
+                route_gen: chunk.route_gen,
+                sync_seq: chunk.sync_seq,
+                total_chunks: chunk.total_chunks,
+                snapshot_digest: chunk.snapshot_digest,
+                active_overlap: chunk.active_overlap,
+                chunks: BTreeMap::new(),
+                total_entries: 0,
+            });
+        }
+
+        let staged = self.staged_sync.as_mut().expect("staged initialized above");
+        let chunk_entries = chunk.revoked_ticket_ids.len().saturating_add(chunk.active_tickets.len());
+        if let Some((old_rev, old_act)) = staged.chunks.get(&chunk.chunk_index) {
+            let old_entries = old_rev.len().saturating_add(old_act.len());
+            staged.total_entries = staged.total_entries.saturating_sub(old_entries);
+        }
+        let next_entries = staged.total_entries.saturating_add(chunk_entries);
+        if next_entries > MAX_REVOCATION_SYNC_ENTRIES {
+            self.staged_sync = None;
+            return Err(RelayError::Protocol(format!(
+                "chunked RevocationSync exceeds max {MAX_REVOCATION_SYNC_ENTRIES} entries"
+            )));
+        }
+        staged.total_entries = next_entries;
+        staged.chunks.insert(chunk.chunk_index, (chunk.revoked_ticket_ids, chunk.active_tickets));
+
+        let received_chunks = staged.chunks.len() as u32;
+        let total_chunks = staged.total_chunks;
+        if received_chunks < total_chunks {
+            return Ok(RevocationSyncChunkOutcome::Staged { received_chunks, total_chunks });
+        }
+
+        // All chunks received — assemble deterministically in chunk_index order and verify digest.
+        let complete = self.staged_sync.take().expect("staged present");
+        let mut all_revoked = Vec::new();
+        let mut all_active = Vec::new();
+        for idx in 0..complete.total_chunks {
+            let Some((rev, act)) = complete.chunks.get(&idx) else {
+                return Err(RelayError::Protocol(format!("missing RevocationSyncChunk index {idx}")));
+            };
+            all_revoked.extend(rev.iter().cloned());
+            all_active.extend(act.iter().cloned());
+        }
+
+        let computed = compute_revocation_snapshot_digest(
+            &self.home_route_id,
+            complete.route_gen,
+            complete.sync_seq,
+            complete.active_overlap,
+            &all_revoked,
+            &all_active,
+        );
+        if !bool::from(computed.as_bytes().ct_eq(complete.snapshot_digest.as_bytes())) {
+            return Err(RelayError::Protocol("RevocationSyncChunk snapshot_digest mismatch".into()));
+        }
+
+        self.on_revocation_sync(
+            complete.route_gen,
+            complete.sync_seq,
+            complete.active_overlap,
+            all_revoked,
+            all_active,
+            now_ms,
+        )?;
+        Ok(RevocationSyncChunkOutcome::Applied {
+            sync_seq: complete.sync_seq,
+            active: self.state == RelayState::Active,
+        })
     }
 
     /// Evaluate whether a client `OPEN` frame is permitted under the current DO state.
@@ -232,6 +464,7 @@ mod tests {
         sm.on_revocation_sync(
             1,
             1,
+            None,
             vec!["dev-revoked".into()],
             vec![valid_rec.clone(), revoked_rec.clone()],
             now,
@@ -264,8 +497,15 @@ mod tests {
         );
 
         // Home completes RevocationSync: valid succeeds, revoked stays rejected!
-        sm.on_revocation_sync(1, 2, vec!["dev-revoked".into()], vec![valid_rec, revoked_rec], now + 2100)
-            .unwrap();
+        sm.on_revocation_sync(
+            1,
+            2,
+            None,
+            vec!["dev-revoked".into()],
+            vec![valid_rec, revoked_rec],
+            now + 2100,
+        )
+        .unwrap();
         assert_eq!(sm.state, RelayState::Active);
         assert!(matches!(
             sm.evaluate_client_open(&valid_secret, TicketPurpose::DeviceStream, now + 2200),
