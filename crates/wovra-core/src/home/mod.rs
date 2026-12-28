@@ -457,6 +457,7 @@ impl HomeState {
                     .map(|t| t.session)
                     .or_else(|| tx.u().jobs.get(attempt).map(|j| j.session.clone()));
                 let run = |tx: &mut Tx<'a>, _: &Device| {
+                    jobs::check_cost_resolution(tx, attempt)?;
                     tx.budget(|b| {
                         if request_id.is_empty() {
                             b.resolve_remainder(attempt, *units)

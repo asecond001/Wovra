@@ -371,6 +371,30 @@ fn verify_authoritative_manifest_binding(task: &Task, ext: &TaskExt, job: &Verif
         && job.receipt.as_ref().is_some_and(|r| r.result_commit == job.expected_result_commit)
 }
 
+/// A passing verification overrun keeps its budget hold until the manifest binding is valid.
+pub(super) fn check_cost_resolution(tx: &Tx<'_>, assignment: &str) -> Result<(), Reject> {
+    let u = tx.u();
+    if let Some(j) = u.jobs.get(assignment)
+        && j.kind == JobKind::NodeVerify
+        && j.passed()
+        && u.budget
+            .allowances
+            .get(assignment)
+            .is_some_and(|a| a.overrun_detected && a.state != budget::AllowanceState::Settled)
+        && !j
+            .task
+            .as_ref()
+            .and_then(|id| tx.task(id).zip(u.tasks.get(id)))
+            .is_some_and(|(task, ext)| verify_authoritative_manifest_binding(&task, ext, j))
+    {
+        return Err(Reject::new(
+            ErrorCode::ResultUnknown,
+            "verification receipt requires a matching manifest binding",
+        ));
+    }
+    Ok(())
+}
+
 /// The settled, passing check of exactly the result this task has now.
 pub(super) fn passed_verification(
     tx: &Tx<'_>,

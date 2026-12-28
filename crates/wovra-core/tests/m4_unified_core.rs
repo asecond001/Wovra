@@ -4508,24 +4508,27 @@ fn astra_r3_p0_5_budget_gates_replan_decide_plan_and_defers_overrun_node_verify(
     h.apply_input(Input::Tick);
     assert_eq!(h.state.tasks["t-r3-5"].state, TaskState::Verifying);
 
-    let reconcile = Input::ResolveCost {
+    let reconcile = |command_id: &str| Input::ResolveCost {
         from: Harness::id("op"),
-        command_id: "rc-r3-5".into(),
+        command_id: command_id.into(),
         attempt: vj.assignment_id.clone(),
         request_id: String::new(),
         units: 5,
     };
-    // Reconciling cost succeeds, but cannot promote a receipt whose active binding disappeared.
-    let mut unbound = Harness { state: h.state.clone(), ..h };
-    unbound.state.unified.tasks.get_mut("t-r3-5").unwrap().bound_attempt.clear();
-    assert!(unbound.apply_input(reconcile.clone()).refused.is_none());
-    assert!(!unbound.state.unified.budget.holder_cost_unknown(&vj.assignment_id));
-    unbound.apply_input(Input::Tick);
-    assert_eq!(unbound.state.tasks["t-r3-5"].state, TaskState::Verifying);
-    assert!(unbound.state.unified.publishes.is_empty());
+    let budget_before = h.state.unified.budget.clone();
+    h.state.unified.tasks.get_mut("t-r3-5").unwrap().bound_attempt.clear();
+    let refused = h.apply_input(reconcile("rc-r3-5-unbound"));
+    assert_eq!(refused.refused.map(|r| r.code), Some(ErrorCode::ResultUnknown));
+    assert!(h.state.unified.budget.holder_cost_unknown(&vj.assignment_id));
+    assert!(h.state.unified.budget.parent_has_cost_unknown(&vj.parent_budget));
+    assert_eq!(h.state.unified.budget, budget_before);
+    h.apply_input(Input::Tick);
+    assert_eq!(h.state.tasks["t-r3-5"].state, TaskState::Verifying);
+    assert!(h.state.unified.publishes.is_empty());
 
-    // With the authoritative binding intact, deferred verification advances only once.
-    let d_rec = h.apply_input(reconcile);
+    // Once the authoritative binding is restored, deferred verification advances only once.
+    h.state.unified.tasks.get_mut("t-r3-5").unwrap().bound_attempt = a1.attempt.clone();
+    let d_rec = h.apply_input(reconcile("rc-r3-5-restored"));
     assert!(d_rec.refused.is_none());
     assert_eq!(h.state.tasks["t-r3-5"].state, TaskState::Succeeded);
     assert_eq!(h.state.unified.publishes.len(), 1);
