@@ -189,27 +189,69 @@ pub fn verify_windows_owner_only_acl(report: &str, expected_sid: &str) -> std::r
     Ok(())
 }
 
+/// Strips the Windows verbatim drive prefix `\\?\` ONLY when immediately followed by an ASCII
+/// drive root (`[A-Za-z]:\`), returning `C:\...` so Windows tools (`icacls`, .NET
+/// `Directory::GetAccessControl` / `File::GetAccessControl`) accept paths produced by
+/// `fs::canonicalize`. Leaves UNC paths (`\\?\UNC\...`), relative paths, and Unix paths untouched.
+pub fn normalize_windows_drive_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Built-in .NET BCL PowerShell inspection script (ZERO `Get-Acl` / ZERO
+/// `Microsoft.PowerShell.Security` module autoload dependency; works even when `pwsh` 7 sets an
+/// incompatible `PSModulePath` or in minimal environments).
+pub const WINDOWS_ACL_INSPECT_PS_SCRIPT: &str = concat!(
+    "$ErrorActionPreference = 'Stop'; ",
+    "$p = $env:WOVRA_ACL_PATH; ",
+    "$isDir = ($env:WOVRA_ACL_IS_DIR -eq '1'); ",
+    "if ($isDir) { ",
+    "  if (-not [System.IO.Directory]::Exists($p)) { throw \"Directory not found: $p\" }; ",
+    "  $acl = [System.IO.Directory]::GetAccessControl($p); ",
+    "} else { ",
+    "  if (-not [System.IO.File]::Exists($p)) { throw \"File not found: $p\" }; ",
+    "  $acl = [System.IO.File]::GetAccessControl($p); ",
+    "}; ",
+    "$sidType = [System.Security.Principal.SecurityIdentifier]; ",
+    "$owner = $acl.GetOwner($sidType).Value; ",
+    "$prot = if ($acl.AreAccessRulesProtected) { 'true' } else { 'false' }; ",
+    "[System.Console]::WriteLine(\"OWNER=$owner\"); ",
+    "[System.Console]::WriteLine(\"PROTECTED=$prot\"); ",
+    "foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) { ",
+    "  $rsid = $rule.IdentityReference.Translate($sidType).Value; ",
+    "  $rtype = $rule.AccessControlType.ToString(); ",
+    "  $rinh = if ($rule.IsInherited) { 'true' } else { 'false' }; ",
+    "  [System.Console]::WriteLine(\"ACE=$rsid|$rtype|$rinh\"); ",
+    "}"
+);
+
 #[cfg(windows)]
-fn read_windows_acl_report(path: &Path) -> io::Result<String> {
+fn windows_system_exe(rel_under_system32: &str, fallback: &str) -> PathBuf {
+    if let Some(root) = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")) {
+        let candidate = PathBuf::from(root).join("System32").join(rel_under_system32);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(fallback)
+}
+
+#[cfg(windows)]
+fn read_windows_acl_report(path: &Path, is_dir: bool) -> io::Result<String> {
     use std::process::{Command, Stdio};
-    let ps_script = concat!(
-        "$ErrorActionPreference = 'Stop'; ",
-        "$acl = Get-Acl -LiteralPath $env:WOVRA_ACL_PATH; ",
-        "$sidType = [System.Security.Principal.SecurityIdentifier]; ",
-        "$owner = $acl.GetOwner($sidType).Value; ",
-        "$prot = if ($acl.AreAccessRulesProtected) { 'true' } else { 'false' }; ",
-        "Write-Output (\"OWNER=$owner\"); ",
-        "Write-Output (\"PROTECTED=$prot\"); ",
-        "foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) { ",
-        "  $rsid = $rule.IdentityReference.Translate($sidType).Value; ",
-        "  $rtype = $rule.AccessControlType.ToString(); ",
-        "  $rinh = if ($rule.IsInherited) { 'true' } else { 'false' }; ",
-        "  Write-Output (\"ACE=$rsid|$rtype|$rinh\"); ",
-        "}"
-    );
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-        .env("WOVRA_ACL_PATH", path)
+    let norm = normalize_windows_drive_path(path);
+    let ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
+    let out = Command::new(&ps_exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_INSPECT_PS_SCRIPT])
+        .env_remove("PSModulePath")
+        .env("WOVRA_ACL_PATH", &norm)
+        .env("WOVRA_ACL_IS_DIR", if is_dir { "1" } else { "0" })
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
@@ -217,7 +259,7 @@ fn read_windows_acl_report(path: &Path) -> io::Result<String> {
             io::ErrorKind::PermissionDenied,
             format!(
                 "ERR_UNSAFE_DIR_ACL: failed to inspect ACL for {}: {}",
-                path.display(),
+                norm.display(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         ));
@@ -227,13 +269,16 @@ fn read_windows_acl_report(path: &Path) -> io::Result<String> {
 
 /// Restricts a Windows file or directory ACL via `icacls` by disabling inheritance (`/inheritance:r`)
 /// and granting full control exclusively to the current user's SID, THEN reads back and verifies
-/// the final Owner SID and complete DACL via PowerShell `Get-Acl` translated to canonical
-/// `SecurityIdentifier` values so no pre-existing explicit ACE for another principal can ever
-/// survive! Fail-closed on any error (P1-8, P1-1).
+/// the final Owner SID and complete DACL via .NET `Directory/File::GetAccessControl` translated
+/// to canonical `SecurityIdentifier` values so no pre-existing explicit ACE for another principal
+/// can ever survive! Fail-closed on any error (P1-8, P1-1).
 #[cfg(windows)]
 pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     use std::process::{Command, Stdio};
-    let who = Command::new("whoami")
+    let norm = normalize_windows_drive_path(path);
+    let whoami_exe = windows_system_exe("whoami.exe", "whoami.exe");
+    let icacls_exe = windows_system_exe("icacls.exe", "icacls.exe");
+    let who = Command::new(&whoami_exe)
         .args(["/user", "/fo", "csv", "/nh"])
         .stdin(Stdio::null())
         .output()?;
@@ -253,11 +298,11 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     // `windows-latest` `runneradmin`), NTFS defaults its Owner to `BUILTIN\Administrators`
     // (`S-1-5-32-544`). Normalize ownership to the exact current user SID ONLY when current Owner
     // is `S-1-5-32-544` (never taking over a path owned by another user's SID!).
-    let initial_report = read_windows_acl_report(path)?;
+    let initial_report = read_windows_acl_report(&norm, is_dir)?;
     if parse_windows_acl_owner_sid(&initial_report) == Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID) {
         let owner_arg = format!("*{sid}");
-        let set_owner = Command::new("icacls")
-            .arg(path)
+        let set_owner = Command::new(&icacls_exe)
+            .arg(&norm)
             .args(["/setowner", &owner_arg])
             .stdin(Stdio::null())
             .output()?;
@@ -266,7 +311,7 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "icacls /setowner failed for {}: {}",
-                    path.display(),
+                    norm.display(),
                     String::from_utf8_lossy(&set_owner.stderr).trim()
                 ),
             ));
@@ -277,8 +322,8 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     } else {
         format!("*{sid}:F")
     };
-    let out = Command::new("icacls")
-        .arg(path)
+    let out = Command::new(&icacls_exe)
+        .arg(&norm)
         .args(["/inheritance:r", "/grant:r", &grant])
         .stdin(Stdio::null())
         .output()?;
@@ -287,15 +332,15 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
             io::ErrorKind::PermissionDenied,
             format!(
                 "icacls failed for {}: {}",
-                path.display(),
+                norm.display(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         ));
     }
     // Independently read back final canonical Owner SID + complete DACL and require exact full-SID equality!
-    let report = read_windows_acl_report(path)?;
+    let report = read_windows_acl_report(&norm, is_dir)?;
     verify_windows_owner_only_acl(&report, &sid).map_err(|msg| {
-        io::Error::new(io::ErrorKind::PermissionDenied, format!("{msg} ({})", path.display()))
+        io::Error::new(io::ErrorKind::PermissionDenied, format!("{msg} ({})", norm.display()))
     })
 }
 
@@ -556,6 +601,45 @@ mod windows_helper_tests {
         assert!(!is_windows_reparse_point_attr(0x0020)); // FILE_ATTRIBUTE_ARCHIVE
         assert!(is_windows_reparse_point_attr(0x0400));  // FILE_ATTRIBUTE_REPARSE_POINT
         assert!(is_windows_reparse_point_attr(0x0410));  // DIRECTORY | REPARSE_POINT (junction/symlink)
+    }
+
+    #[test]
+    fn normalizes_windows_extended_drive_prefix_and_uses_dotnet_acl_without_get_acl_module() {
+        assert_eq!(
+            normalize_windows_drive_path(Path::new(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\state")),
+            PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp\state")
+        );
+        assert_eq!(
+            normalize_windows_drive_path(Path::new(r"\\?\d:\work\repo")),
+            PathBuf::from(r"d:\work\repo")
+        );
+        // UNC extended paths, normal Windows paths, drive-relative paths, and Unix paths stay untouched.
+        for unchanged in [
+            r"\\?\UNC\server\share\dir",
+            r"\\?\C:relative",
+            r"C:\Users\dev\state",
+            "/tmp/wovra-state",
+        ] {
+            assert_eq!(
+                normalize_windows_drive_path(Path::new(unchanged)),
+                PathBuf::from(unchanged),
+                "path {unchanged:?} must not be altered"
+            );
+        }
+
+        // Script MUST use built-in .NET Directory/File::GetAccessControl and NEVER depend on Get-Acl
+        // or Microsoft.PowerShell.Security autoload!
+        assert!(
+            !WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("Get-Acl"),
+            "ACL inspection script must not call Get-Acl"
+        );
+        assert!(
+            !WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("Microsoft.PowerShell.Security"),
+            "ACL inspection script must not depend on Microsoft.PowerShell.Security"
+        );
+        assert!(WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("[System.IO.Directory]::GetAccessControl"));
+        assert!(WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("[System.IO.File]::GetAccessControl"));
+        assert!(WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("[System.Security.Principal.SecurityIdentifier]"));
     }
 
     #[test]

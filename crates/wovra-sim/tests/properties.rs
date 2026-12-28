@@ -69,11 +69,12 @@ fn golden_files_are_current() {
 /// Real processes, real SIGKILL: whatever was acknowledged is on disk.
 #[test]
 fn sigkill_never_loses_an_acknowledged_intent() {
+    use std::sync::mpsc;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.db");
     let mut rng = Rng::new(9);
     let mut acknowledged = vec![];
-    for _ in 0..15 {
+    for round in 0..15 {
         let mut child = Command::new(env!("CARGO_BIN_EXE_wovra-sim"))
             .arg("crash-child")
             .arg(&path)
@@ -81,9 +82,35 @@ fn sigkill_never_loses_an_acknowledged_intent() {
             .spawn()
             .unwrap();
         let out = child.stdout.take().unwrap();
-        let reader =
-            std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).collect::<Vec<_>>());
-        std::thread::sleep(Duration::from_millis(rng.range(20, 150)));
+        let (tx, rx) = mpsc::channel::<String>();
+        let reader = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(line.clone());
+                lines.push(line);
+            }
+            lines
+        });
+        // Wait for at least `target` real Durability::Full commits from the child before killing it
+        // mid-flight (with a 10s safety deadline so slow virtualized CI disks never kill before commit).
+        let target = rng.range(4, 8) as usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = 0usize;
+        while seen < target {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(rem) {
+                Ok(_) => seen += 1,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            seen >= target,
+            "round {round}: crash-child only acknowledged {seen}/{target} commits before timeout"
+        );
+        // Brief random jitter so kill lands mid-commit on subsequent writes.
+        std::thread::sleep(Duration::from_millis(rng.range(0, 15)));
         child.kill().unwrap();
         child.wait().unwrap();
         acknowledged.extend(reader.join().unwrap());
