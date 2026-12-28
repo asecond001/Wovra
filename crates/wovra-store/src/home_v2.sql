@@ -270,7 +270,8 @@ CREATE TABLE feed_snapshot (snapshot_id TEXT PRIMARY KEY, home_id TEXT NOT NULL,
   feed TEXT NOT NULL, generation INTEGER NOT NULL, subscription INTEGER NOT NULL, watermark_h INTEGER NOT NULL,
   policy_generation INTEGER NOT NULL, expires_at_mono INTEGER NOT NULL, page_count INTEGER NOT NULL CHECK (page_count >= 1),
   total_items INTEGER NOT NULL, snapshot_sha256 BLOB NOT NULL CHECK (length(snapshot_sha256) = 32),
-  retained_bytes INTEGER NOT NULL, UNIQUE (device_id, feed)) WITHOUT ROWID;
+  retained_bytes INTEGER NOT NULL, max_frame_bytes INTEGER NOT NULL DEFAULT 524288 CHECK (max_frame_bytes >= 1024),
+  UNIQUE (device_id, feed, max_frame_bytes)) WITHOUT ROWID;
 CREATE TRIGGER feed_snapshot_immutable BEFORE UPDATE ON feed_snapshot
   BEGIN SELECT RAISE(ABORT, 'snapshot cannot change'); END;
 CREATE TABLE feed_snapshot_page (snapshot_id TEXT NOT NULL REFERENCES feed_snapshot(snapshot_id) ON DELETE CASCADE,

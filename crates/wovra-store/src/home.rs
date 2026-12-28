@@ -380,25 +380,6 @@ pub struct HomeDb {
     pub(crate) legacy_lease_ms: u64,
 }
 
-fn parse_isolation_evidence(evidence: &str) -> Option<(String, u64, bool)> {
-    let mut old_id: Option<String> = None;
-    let mut old_epoch: Option<u64> = None;
-    let mut has_proof = false;
-    for part in evidence.split(';') {
-        let p = part.trim();
-        if let Some(v) = p.strip_prefix("old_home=") {
-            old_id = Some(v.to_owned());
-        } else if let Some(v) = p.strip_prefix("epoch=") {
-            old_epoch = v.parse::<u64>().ok();
-        } else if let Some(v) = p.strip_prefix("proof=")
-            && (v.starts_with("sealed_receipt:") || v.starts_with("external_attestation:"))
-        {
-            has_proof = true;
-        }
-    }
-    Some((old_id?, old_epoch?, has_proof))
-}
-
 fn is_sha256_hex_str(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -711,12 +692,21 @@ impl HomeDb {
                 Input::Restarted => crate::jobs::seal_previous_run(&tx, "home_restarted", now)?,
                 Input::Restored { .. } => {
                     crate::jobs::seal_previous_run(&tx, "restored", now)?;
-                    // The backup may stem from a restored Home itself. That origin is history.
+                    // Always UPSERT `home_restore_origin` (including first-time restores via
+                    // `HomeDb::backup` -> `HomeDb::open_restored`) so a restored Home can never
+                    // lack restore provenance or a fresh `restore_instance_id`.
                     if let Some(old) = &self.state.workspace {
+                        let instance = crate::util::random_id("")?;
                         tx.execute(
-                            "UPDATE home_restore_origin SET old_home_id = ?1, old_home_epoch = ?2,
-                               old_home_sealed = 0, restore_instance_id = ?3 WHERE id = 1",
-                            params![old.home_id, old.epoch as i64, crate::util::random_id("")?],
+                            "INSERT INTO home_restore_origin
+                               (id, old_home_id, old_home_epoch, old_home_sealed, restore_instance_id)
+                             VALUES (1, ?1, ?2, 0, ?3)
+                             ON CONFLICT (id) DO UPDATE SET
+                               old_home_id = excluded.old_home_id,
+                               old_home_epoch = excluded.old_home_epoch,
+                               old_home_sealed = 0,
+                               restore_instance_id = excluded.restore_instance_id",
+                            params![old.home_id, old.epoch as i64, instance],
                         )?;
                     }
                     tx.execute("DELETE FROM home_isolation_proof", [])?;
@@ -736,76 +726,33 @@ impl HomeDb {
         Ok(d)
     }
 
-    /// A restored Home may not be activated while objects in its recursive closure are lost,
-    /// if the supplied `(old_home_id, old_home_epoch)` evidence does not match the persisted
-    /// restore origin, OR if `ConfirmIsolation` bypassed [`Self::confirm_isolation_tx`] (P0-1, P0-7, P1-9).
-    fn restore_gate(&self, input: &Input, verified_confirm_tx: bool) -> Option<Decision> {
+    /// Unconditionally blocks legacy one-step `ConfirmIsolation` whenever Home is in a restored
+    /// read-only mode (regardless of whether `home_restore_origin` or missing objects exist!).
+    /// Restored Homes MUST activate via the explicit 3-phase flow:
+    /// `record_isolation_proof_tx` -> `reconcile_restored_state_tx` -> `activate_restored_home_tx`.
+    fn restore_gate(&self, input: &Input, _verified_confirm_tx: bool) -> Option<Decision> {
         let Input::Message { from, body: Body::Command(f) } = input else { return None };
-        if self.state.workspace.as_ref()?.mode != HomeMode::RestoredReadOnly {
+        let in_restored_mode =
+            self.state.workspace.as_ref().is_some_and(|w| w.mode == HomeMode::RestoredReadOnly)
+                || self.restore_stage().ok().flatten().is_some_and(|s| s != crate::RestoreStage::Active);
+        if !in_restored_mode {
             return None;
         }
-        let Ok(command::Kind::ConfirmIsolation(ci)) = thaw_command(&f.payload) else {
+        let Ok(command::Kind::ConfirmIsolation(_)) = thaw_command(&f.payload) else {
             return None;
         };
-        let refuse = |code: ErrorCode, message: String| {
-            Some(Decision {
-                send: vec![(
-                    from.device.clone(),
-                    Body::Error(v1::Error {
-                        code: code as i32,
-                        ref_id: f.command_id.clone(),
-                        message,
-                        ..Default::default()
-                    }),
-                )],
-                ..Default::default()
-            })
-        };
-        // 1. If restore provenance is recorded, NEVER allow generic `HomeDb::handle` to bypass
-        //    cryptographic proof verification & `home_isolation_proof` persistence (P0-1)!
-        match self.get_restore_origin() {
-            Ok(Some(origin)) => {
-                if !verified_confirm_tx {
-                    return refuse(
-                        ErrorCode::PermissionDenied,
-                        "ConfirmIsolation must execute via verified confirm_isolation_tx with cryptographic SignedSealedReceipt or auditable ExternalAttestation".into(),
-                    );
-                }
-                let parsed = parse_isolation_evidence(&ci.evidence);
-                match parsed {
-                    Some((ev_id, ev_epoch, true))
-                        if ev_id == origin.old_home_id && ev_epoch == origin.old_home_epoch => {}
-                    Some((ev_id, ev_epoch, false))
-                        if ev_id == origin.old_home_id && ev_epoch == origin.old_home_epoch =>
-                    {
-                        return refuse(
-                            ErrorCode::PermissionDenied,
-                            "ConfirmIsolation requires a valid Workspace-CA SignedSealedReceipt or explicit external_attestation proof".into(),
-                        );
-                    }
-                    _ => {
-                        return refuse(
-                            ErrorCode::VersionConflict,
-                            format!(
-                                "ConfirmIsolation origin mismatch: expected old_home={} epoch={}",
-                                origin.old_home_id, origin.old_home_epoch
-                            ),
-                        );
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return refuse(ErrorCode::HomeReadOnly, format!("failed to read restore origin: {e}"));
-            }
-        }
-        // 2. Unified recursive object closure check (fail-closed on any missing or tampered object).
-        let message = match self.missing_objects() {
-            Ok(m) if m.is_empty() => return None,
-            Ok(m) => format!("{} referenced objects are missing or damaged", m.len()),
-            Err(e) => format!("object check failed: {e}"),
-        };
-        refuse(ErrorCode::HomeReadOnly, message)
+        Some(Decision {
+            send: vec![(
+                from.device.clone(),
+                Body::Error(v1::Error {
+                    code: ErrorCode::Unsupported as i32,
+                    ref_id: f.command_id.clone(),
+                    message: "legacy one-step ConfirmIsolation is disabled for restored Homes; complete record_isolation_proof_tx, reconcile_restored_state_tx, and activate_restored_home_tx".into(),
+                    ..Default::default()
+                }),
+            )],
+            ..Default::default()
+        })
     }
 
     /// Answers a read request (subscribe, snapshot, history) for a device.
@@ -1840,6 +1787,25 @@ impl HomeDb {
                  WHERE s.scope_kind = m.scope_kind AND s.scope_id = m.scope_id
                )
              ORDER BY m.memory_id",
+        )?;
+        let rows = st.query_map([scope_kind, scope_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Lists shared memory proposals in `(scope_kind, scope_id)`.
+    /// Returns empty when the scope is isolated due to a missing post-backup deletion watermark.
+    pub fn list_shared_proposals(&self, scope_kind: &str, scope_id: &str) -> Result<Vec<(String, String)>> {
+        if self.is_memory_scope_isolated(scope_kind, scope_id)? {
+            return Ok(vec![]);
+        }
+        let mut st = self.conn.prepare_cached(
+            "SELECT p.proposal_id, p.body FROM memory_proposal p
+             WHERE p.scope_kind = ?1 AND p.scope_id = ?2
+               AND NOT EXISTS (
+                 SELECT 1 FROM isolated_memory_scope s
+                 WHERE s.scope_kind = p.scope_kind AND s.scope_id = p.scope_id
+               )
+             ORDER BY p.proposal_id",
         )?;
         let rows = st.query_map([scope_kind, scope_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

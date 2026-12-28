@@ -249,13 +249,16 @@ pub fn migrate_m1_db_scope_first_with_fault(
         if fault == Some(M1MigrationFault::AfterHomeCopyBeforeVerify) {
             return Err(StoreError::Crashed(crate::Fault::AfterCommit));
         }
+        verify_private_rows_exact(private_db, &plan)?;
+        verify_home_rows_exact(home_db.connection(), binding_id, &plan)?;
         finalize_home_verification(home_db, binding_id, &plan)?;
+    } else {
+        // Re-verify persisted bodies and hashes unconditionally before switching (e.g. resume after
+        // `AfterVerifyBeforeSwitch`).
+        verify_private_rows_exact(private_db, &plan)?;
+        verify_home_rows_exact(home_db.connection(), binding_id, &plan)?;
     }
 
-    // Verify per-row (id, version, content_hash) integrity on BOTH PrivateMemoryDb and HomeDb
-    // BEFORE marking migration verified or switched!
-    verify_private_rows_exact(private_db, &plan)?;
-    verify_home_rows_exact(home_db.connection(), binding_id, &plan)?;
     if stage_rank_private(&private_db.load_import_run(binding_id)?.map(|(s, _)| s).unwrap_or_default())
         < stage_rank_private("verified")
     {
@@ -1014,7 +1017,7 @@ fn build_migration_plan(
             ))
         })?;
         for row in rows {
-            let (id, at_ms, actor, action, target, allowed, reason) = row?;
+            let (_id, at_ms, actor, action, target, allowed, reason) = row?;
 
             // Explicit revocation detection from audit history.
             if action == "policy_revoke" && allowed {
@@ -1040,8 +1043,8 @@ fn build_migration_plan(
                 }
             }
 
-            // Route audit row by resolved target scope FIRST: any BuddyPrivate target or
-            // unresolved/ambiguous audit row stays 100% in private_db (NEVER enters HomeDb)!
+            // Route audit row strictly by operation-specific target type FIRST: any BuddyPrivate
+            // target or unresolved/ambiguous audit row stays 100% in private_db (NEVER enters HomeDb)!
             if is_private_or_indeterminate_audit(
                 &action,
                 &target,
@@ -1060,9 +1063,11 @@ fn build_migration_plan(
                 {
                     scope_deleted_ids.entry(sk.clone()).or_default().insert(target.clone());
                 }
+                // Renumber exported shared audit rows with contiguous shared-only IDs BEFORE
+                // computing shared import identifiers/digests so private audit row gaps NEVER leak!
                 shared_audit_count += 1;
                 shared_entries.push(SharedEntry::Audit {
-                    source_id: id.to_string(),
+                    source_id: format!("shared-audit-{shared_audit_count}"),
                     at_ms,
                     actor,
                     action,
@@ -1464,6 +1469,33 @@ fn canonical_payload_hash<T: Serialize>(v: &T) -> Result<[u8; 32]> {
     Ok(framed_digest("wovra/m1-row-verify/v1", &[canon.as_bytes()]))
 }
 
+fn canonical_json_str_hash(raw: &str) -> Result<[u8; 32]> {
+    let val: Value = serde_json::from_str(raw)?;
+    let canon = canonical_json(&val)?;
+    Ok(framed_digest("wovra/m1-body-verify/v1", &[canon.as_bytes()]))
+}
+
+fn recompute_pending_proposal_digest(scope_kind: &str, scope_id: &str, body: &str) -> Result<[u8; 32]> {
+    let v: Value = serde_json::from_str(body)?;
+    let title = v.get("title").and_then(Value::as_str).unwrap_or("");
+    let content = v.get("content").and_then(Value::as_str).unwrap_or("");
+    let source = v.get("source").and_then(Value::as_str).unwrap_or("worker_proposal");
+    let models_json = v.get("allowed_models").map(canonical_json).transpose()?.unwrap_or_else(|| "[]".into());
+    let exp = v.get("expires_at_ms").and_then(Value::as_u64).unwrap_or(0);
+    Ok(framed_digest(
+        "wovra/memory-proposal/v1",
+        &[
+            scope_kind.as_bytes(),
+            scope_id.as_bytes(),
+            title.as_bytes(),
+            content.as_bytes(),
+            source.as_bytes(),
+            models_json.as_bytes(),
+            &exp.to_be_bytes(),
+        ],
+    ))
+}
+
 /// Verifies per-row `(id, version, tombstoned/state, content_hash)` for every migrated private
 /// memory and proposal in `PrivateMemoryDb` before switching!
 fn verify_private_rows_exact(private_db: &PrivateMemoryDb, plan: &MigrationPlan) -> Result<()> {
@@ -1550,83 +1582,349 @@ fn verify_private_rows_exact(private_db: &PrivateMemoryDb, plan: &MigrationPlan)
     Ok(())
 }
 
-/// Verifies per-row `(id, version, tombstoned/state, content_hash)` for migrated shared memories
-/// and proposals in `HomeDb` before switching!
+/// Verifies per-row identity, version, and recomputed canonical SHA-256 hashes of ACTUAL
+/// persisted body/content columns across ALL imported shared row types in `HomeDb` before switch!
 fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationPlan) -> Result<()> {
+    type HomeMemoryRow = (String, String, String, i64, i64, Option<i64>, String);
+    type HomeProposalRow = (String, String, i64, i64, Vec<u8>, Option<String>, String);
     for batch in &plan.batches {
         for (entry, _) in &batch.entries {
             match entry {
-                SharedEntry::MemoryLive { memory_id, version, body_json, .. } => {
-                    let disp: Option<String> = conn
+                SharedEntry::MemoryLive {
+                    memory_id,
+                    scope_kind,
+                    scope_id,
+                    dedup_key,
+                    version,
+                    expires_at_ms,
+                    body_json,
+                    ..
+                } => {
+                    let imp: Option<(String, Option<String>)> = conn
                         .prepare_cached(
-                            "SELECT disposition FROM import_row
+                            "SELECT disposition, target_id FROM import_row
                              WHERE source_binding_id = ?1 AND source_table = 'm1_memory' AND source_row_id = ?2 AND source_version = ?3",
                         )?
-                        .query_row(params![binding_id, memory_id, *version as i64], |r| r.get(0))
+                        .query_row(params![binding_id, memory_id, *version as i64], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
                         .optional()?;
-                    if disp.as_deref() != Some("inserted") {
+                    let Some((disp, target_id)) = imp else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing import_row for memory '{memory_id}'"
+                        )));
+                    };
+                    if disp == "dedup_to_proposal" {
+                        let Some(prop_id) = target_id else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: dedup proposal missing target_id for '{memory_id}'"
+                            )));
+                        };
+                        let actual_body: Option<String> = conn
+                            .prepare_cached("SELECT body FROM memory_proposal WHERE proposal_id = ?1")?
+                            .query_row([&prop_id], |r| r.get(0))
+                            .optional()?;
+                        let Some(actual_body) = actual_body else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: missing dedup proposal '{prop_id}'"
+                            )));
+                        };
+                        if canonical_json_str_hash(&actual_body)? != canonical_json_str_hash(body_json)? {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: dedup proposal '{prop_id}' body hash mismatch"
+                            )));
+                        }
                         continue;
                     }
+                    if disp != "inserted" {
+                        continue;
+                    }
+                    let row: Option<HomeMemoryRow> = conn
+                        .prepare_cached(
+                            "SELECT scope_kind, scope_id, dedup_key, version, tombstoned, expires_at_ms, body
+                             FROM memory WHERE memory_id = ?1",
+                        )?
+                        .query_row([memory_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                        })
+                        .optional()?;
+                    let Some((sk, sid, dkey, actual_ver, actual_tomb, actual_exp, actual_body)) = row else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing memory '{memory_id}'"
+                        )));
+                    };
+                    let body_match =
+                        canonical_json_str_hash(&actual_body)? == canonical_json_str_hash(body_json)?;
+                    if sk != *scope_kind
+                        || sid != *scope_id
+                        || dkey != *dedup_key
+                        || actual_ver as u64 != *version
+                        || actual_tomb != 0
+                        || actual_exp.map(|v| v as u64) != *expires_at_ms
+                        || !body_match
+                    {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: memory '{memory_id}' version/body hash mismatch"
+                        )));
+                    }
+                }
+                SharedEntry::MemoryTombstone { memory_id, version, .. } => {
                     let row: Option<(i64, i64, String)> = conn
                         .prepare_cached("SELECT version, tombstoned, body FROM memory WHERE memory_id = ?1")?
                         .query_row([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .optional()?;
                     let Some((actual_ver, actual_tomb, actual_body)) = row else {
                         return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: missing memory '{memory_id}'"
-                        )));
-                    };
-                    if actual_ver as u64 != *version || actual_tomb != 0 || actual_body != *body_json {
-                        return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: memory '{memory_id}' version/body mismatch"
-                        )));
-                    }
-                }
-                SharedEntry::MemoryTombstone { memory_id, version, .. } => {
-                    let row: Option<(i64, i64)> = conn
-                        .prepare_cached("SELECT version, tombstoned FROM memory WHERE memory_id = ?1")?
-                        .query_row([memory_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    let Some((actual_ver, actual_tomb)) = row else {
-                        return Err(StoreError::Corrupt(format!(
                             "home migration verify failed: missing tombstone '{memory_id}'"
                         )));
                     };
-                    if actual_tomb != 1 || (actual_ver as u64) < *version {
+                    if actual_tomb != 1 || (actual_ver as u64) < *version || actual_body != "{}" {
                         return Err(StoreError::Corrupt(format!(
                             "home migration verify failed: tombstone '{memory_id}' mismatch"
                         )));
                     }
                 }
-                SharedEntry::Proposal { proposal_id, state, target_version, content_digest, .. } => {
+                SharedEntry::Proposal {
+                    proposal_id,
+                    scope_kind,
+                    scope_id,
+                    state,
+                    source_version,
+                    target_version,
+                    content_digest,
+                    linked_memory_id,
+                    body_json,
+                } => {
                     let disp: Option<String> = conn
                         .prepare_cached(
                             "SELECT disposition FROM import_row
-                             WHERE source_binding_id = ?1 AND source_table = 'm1_memory_proposal' AND source_row_id = ?2",
+                             WHERE source_binding_id = ?1 AND source_table = 'm1_memory_proposal' AND source_row_id = ?2 AND source_version = ?3",
                         )?
-                        .query_row([binding_id, proposal_id], |r| r.get(0))
+                        .query_row(params![binding_id, proposal_id, *source_version as i64], |r| r.get(0))
                         .optional()?;
                     if disp.as_deref() != Some("inserted") {
                         continue;
                     }
-                    let row: Option<(i64, i64, Vec<u8>)> = conn
+                    let row: Option<HomeProposalRow> = conn
                         .prepare_cached(
-                            "SELECT state, version, content_digest FROM memory_proposal WHERE proposal_id = ?1",
+                            "SELECT scope_kind, scope_id, state, version, content_digest, memory_id, body
+                             FROM memory_proposal WHERE proposal_id = ?1",
                         )?
-                        .query_row([proposal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .query_row([proposal_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                        })
                         .optional()?;
-                    let Some((st, ver, digest)) = row else {
+                    let Some((sk, sid, st, ver, digest, mem_id, actual_body)) = row else {
                         return Err(StoreError::Corrupt(format!(
                             "home migration verify failed: missing proposal '{proposal_id}'"
                         )));
                     };
-                    if st as i32 != *state || ver as u64 != *target_version || digest != *content_digest {
+                    if sk != *scope_kind
+                        || sid != *scope_id
+                        || st as i32 != *state
+                        || ver as u64 != *target_version
+                        || digest != *content_digest
+                        || mem_id != *linked_memory_id
+                    {
                         return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: proposal '{proposal_id}' mismatch"
+                            "home migration verify failed: proposal '{proposal_id}' metadata mismatch"
+                        )));
+                    }
+                    // NEVER trust only `content_digest`: rehash the actual persisted `body` column
+                    // for BOTH pending AND settled/rejected proposals!
+                    let actual_body_hash = canonical_json_str_hash(&actual_body)?;
+                    let expected_body_hash = canonical_json_str_hash(body_json)?;
+                    if actual_body_hash != expected_body_hash {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: proposal '{proposal_id}' persisted body hash mismatch"
+                        )));
+                    }
+                    if *state == MemoryProposalStatusProto::Pending as i32 {
+                        let recomputed = recompute_pending_proposal_digest(&sk, &sid, &actual_body)?;
+                        if recomputed.as_slice() != digest.as_slice()
+                            || recomputed.as_slice() != content_digest.as_slice()
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: pending proposal '{proposal_id}' recomputed digest mismatch"
+                            )));
+                        }
+                    } else {
+                        let parsed: Value = serde_json::from_str(&actual_body)?;
+                        if parsed.get("title").is_some() || parsed.get("content").is_some() {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: settled proposal '{proposal_id}' retained plaintext body"
+                            )));
+                        }
+                    }
+                }
+                SharedEntry::Buddy { buddy_id, body_json } => {
+                    let disp: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT disposition FROM import_row
+                             WHERE source_binding_id = ?1 AND source_table = 'm1_buddy' AND source_row_id = ?2 AND source_version = 1",
+                        )?
+                        .query_row([binding_id, buddy_id], |r| r.get(0))
+                        .optional()?;
+                    if disp.as_deref() != Some("migrated") {
+                        continue;
+                    }
+                    let actual_body: Option<String> = conn
+                        .prepare_cached("SELECT body FROM buddy WHERE buddy_id = ?1")?
+                        .query_row([buddy_id], |r| r.get(0))
+                        .optional()?;
+                    let Some(actual_body) = actual_body else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing buddy '{buddy_id}'"
+                        )));
+                    };
+                    if canonical_json_str_hash(&actual_body)? != canonical_json_str_hash(body_json)? {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: buddy '{buddy_id}' persisted body hash mismatch"
                         )));
                     }
                 }
-                _ => {}
+                SharedEntry::Persona { persona_id, body_json } => {
+                    let disp: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT disposition FROM import_row
+                             WHERE source_binding_id = ?1 AND source_table = 'm1_persona' AND source_row_id = ?2 AND source_version = 1",
+                        )?
+                        .query_row([binding_id, persona_id], |r| r.get(0))
+                        .optional()?;
+                    if disp.as_deref() != Some("migrated") {
+                        continue;
+                    }
+                    let actual_body: Option<String> = conn
+                        .prepare_cached("SELECT body FROM persona WHERE persona_id = ?1")?
+                        .query_row([persona_id], |r| r.get(0))
+                        .optional()?;
+                    let Some(actual_body) = actual_body else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing persona '{persona_id}'"
+                        )));
+                    };
+                    if canonical_json_str_hash(&actual_body)? != canonical_json_str_hash(body_json)? {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: persona '{persona_id}' persisted body hash mismatch"
+                        )));
+                    }
+                }
+                SharedEntry::RepoBinding {
+                    source_id,
+                    repo_id,
+                    device_id,
+                    trusted_root_oid,
+                    object_format,
+                    canonical_root,
+                    baseline_commit,
+                    verified_at_ms,
+                    body_json,
+                } => {
+                    let disp: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT disposition FROM import_row
+                             WHERE source_binding_id = ?1 AND source_table = 'm1_binding' AND source_row_id = ?2 AND source_version = 1",
+                        )?
+                        .query_row([binding_id, source_id], |r| r.get(0))
+                        .optional()?;
+                    if disp.as_deref() != Some("bound") {
+                        continue;
+                    }
+                    let row: Option<(String, String, String, String, i64, String)> = conn
+                        .prepare_cached(
+                            "SELECT trusted_root_oid, object_format, canonical_root, baseline_commit, verified_at_ms, body
+                             FROM repo_binding WHERE repo_id = ?1 AND device_id = ?2",
+                        )?
+                        .query_row([repo_id, device_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                        })
+                        .optional()?;
+                    let Some((oid, fmt, root, base, ver_at, actual_body)) = row else {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing repo_binding '{repo_id}'"
+                        )));
+                    };
+                    if oid != *trusted_root_oid
+                        || fmt != *object_format
+                        || root != *canonical_root
+                        || base != *baseline_commit
+                        || ver_at as u64 != *verified_at_ms
+                        || canonical_json_str_hash(&actual_body)? != canonical_json_str_hash(body_json)?
+                    {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: repo_binding '{repo_id}' persisted body/metadata mismatch"
+                        )));
+                    }
+                }
+                SharedEntry::Grant { grant_kind, subject, object, granted_by, granted_at_ms } => {
+                    let disp: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT disposition FROM import_row
+                             WHERE source_binding_id = ?1 AND source_table = 'm1_policy' AND source_row_id = ?2 AND source_version = 1",
+                        )?
+                        .query_row([binding_id, &format!("{grant_kind}:{subject}->{object}")], |r| r.get(0))
+                        .optional()?;
+                    if disp.as_deref() != Some("granted") {
+                        continue;
+                    }
+                    let revoked: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM memory_grant_revocation
+                             WHERE grant_kind = ?1 AND subject = ?2 AND object = ?3",
+                        )?
+                        .exists([grant_kind, subject, object])?;
+                    if revoked {
+                        continue;
+                    }
+                    let exists: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM memory_grant
+                             WHERE grant_kind = ?1 AND subject = ?2 AND object = ?3
+                               AND granted_by = ?4 AND granted_at_ms = ?5",
+                        )?
+                        .exists(params![grant_kind, subject, object, granted_by, *granted_at_ms as i64])?;
+                    if !exists {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing memory_grant '{grant_kind}:{subject}->{object}'"
+                        )));
+                    }
+                }
+                SharedEntry::GrantRevocation { grant_kind, subject, object, revoked_by, revoked_at_ms } => {
+                    let exists: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM memory_grant_revocation
+                             WHERE grant_kind = ?1 AND subject = ?2 AND object = ?3
+                               AND revoked_by = ?4 AND revoked_at_ms = ?5",
+                        )?
+                        .exists(params![grant_kind, subject, object, revoked_by, *revoked_at_ms as i64])?;
+                    let still_granted: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM memory_grant WHERE grant_kind = ?1 AND subject = ?2 AND object = ?3",
+                        )?
+                        .exists([grant_kind, subject, object])?;
+                    if !exists || still_granted {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: grant revocation '{grant_kind}:{subject}->{object}' violated"
+                        )));
+                    }
+                }
+                SharedEntry::Audit { source_id, at_ms, actor, action, target, allowed, reason } => {
+                    let exists: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM audit
+                             WHERE origin = 'm1' AND at_ms = ?1 AND actor = ?2 AND action = ?3
+                               AND target = ?4 AND allowed = ?5 AND reason = ?6",
+                        )?
+                        .exists(params![*at_ms as i64, actor, action, target, i64::from(*allowed), reason])?;
+                    if !exists {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: missing shared audit '{source_id}'"
+                        )));
+                    }
+                }
+                SharedEntry::GraphArchive { .. }
+                | SharedEntry::MergeLedgerArchive { .. }
+                | SharedEntry::BudgetLedgerArchive { .. } => {}
             }
         }
     }
@@ -1965,18 +2263,21 @@ fn apply_one_shared_entry(
             ("audited".into(), None)
         }
         SharedEntry::Buddy { buddy_id, body_json } => {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO buddy (buddy_id, body) VALUES (?1, ?2)",
                 [buddy_id, body_json],
             )?;
-            ("migrated".into(), Some(buddy_id.clone()))
+            (if inserted > 0 { "migrated".into() } else { "skipped_existing".into() }, Some(buddy_id.clone()))
         }
         SharedEntry::Persona { persona_id, body_json } => {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO persona (persona_id, body) VALUES (?1, ?2)",
                 [persona_id, body_json],
             )?;
-            ("migrated".into(), Some(persona_id.clone()))
+            (
+                if inserted > 0 { "migrated".into() } else { "skipped_existing".into() },
+                Some(persona_id.clone()),
+            )
         }
         SharedEntry::RepoBinding {
             repo_id,
@@ -2002,7 +2303,7 @@ fn apply_one_shared_entry(
                     "repo_binding '{repo_id}' conflicts with existing trusted_root_oid/object_format"
                 )));
             }
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO repo_binding (repo_id, device_id, trusted_root_oid, object_format, canonical_root, baseline_commit, verified_at_ms, body)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
@@ -2016,7 +2317,7 @@ fn apply_one_shared_entry(
                     body_json,
                 ],
             )?;
-            ("bound".into(), Some(repo_id.clone()))
+            (if inserted > 0 { "bound".into() } else { "skipped_existing".into() }, Some(repo_id.clone()))
         }
         SharedEntry::GraphArchive { graph_id, requires_resubmission, .. } => {
             // NEVER inserted into live `task_graph`! Recorded only as read-only archive metadata.
@@ -2439,13 +2740,8 @@ fn is_private_or_indeterminate_audit(
     shared_memory_scopes: &BTreeMap<String, (String, String)>,
     shared_proposal_scopes: &BTreeMap<String, (String, String)>,
 ) -> bool {
-    // 1. Any explicit private marker or private memory/proposal ID goes strictly to PrivateMemoryDb!
-    if target.contains("buddy_private")
-        || target.starts_with("dev-")
-        || action.contains("private")
-        || private_memory_ids.contains(target)
-        || private_proposal_ids.contains(target)
-    {
+    // 1. Any explicit private marker goes strictly to PrivateMemoryDb.
+    if target.contains("buddy_private") || target.starts_with("dev-") || action.contains("private") {
         return true;
     }
     // 2. Policy actions: only determinably shared grant kinds may enter HomeDb.
@@ -2455,19 +2751,35 @@ fn is_private_or_indeterminate_audit(
             None => true,
         };
     }
-    // 3. Any memory or proposal operation (including memory_approve, memory_reject, memory_propose,
-    //    memory_delete, memory_read, memory_write, etc.) MUST resolve to a known shared scope!
-    if action.starts_with("memory_") || action.starts_with("proposal_") {
-        return !shared_memory_scopes.contains_key(target)
-            && !shared_proposal_scopes.contains_key(target)
-            && target != "user"
-            && !target.starts_with("project/");
+    // 3. Proposal operations strictly resolve ONLY against `m1_memory_proposal`!
+    //    NEVER fall back to `m1_memory` or a scope-like string.
+    if matches!(action, "memory_propose" | "memory_approve" | "memory_reject" | "memory_dedup")
+        || action.starts_with("proposal_")
+    {
+        if private_proposal_ids.contains(target) {
+            return true;
+        }
+        return !shared_proposal_scopes.contains_key(target);
     }
-    // 4. Fail closed: any unknown/ambiguous audit target stays device-local unless explicitly shared.
-    !shared_memory_scopes.contains_key(target)
-        && !shared_proposal_scopes.contains_key(target)
-        && target != "user"
-        && !target.starts_with("project/")
+    // 4. Memory item operations strictly resolve ONLY against `m1_memory`!
+    //    NEVER fall back to `m1_memory_proposal` or a scope-like string.
+    if matches!(
+        action,
+        "memory_delete"
+            | "memory_read"
+            | "memory_write"
+            | "memory_update"
+            | "memory_tombstone"
+            | "memory_expire"
+            | "memory_inject"
+    ) {
+        if private_memory_ids.contains(target) {
+            return true;
+        }
+        return !shared_memory_scopes.contains_key(target);
+    }
+    // 5. Fail closed: any unknown/ambiguous audit operation stays device-local in PrivateMemoryDb.
+    true
 }
 
 fn strip_private_refs(body: &str) -> Result<String> {

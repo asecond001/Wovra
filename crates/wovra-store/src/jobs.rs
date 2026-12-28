@@ -12,7 +12,7 @@
 use crate::{
     Fault, HomeDb, ObjectKind, ObjectStore, Result, StoreError,
     home::{persist, register_object, verify_run_gen},
-    util::{canonical_json, immediate, is_object_digest, random_id},
+    util::{canonical_json, framed_digest, immediate, is_object_digest, random_id},
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -1255,21 +1255,162 @@ fn is_commit(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The heads a git bundle offers, from its header.
-fn bundle_heads(bytes: &[u8]) -> Option<Vec<String>> {
-    let mut lines = bytes.split(|b| *b == b'\n');
-    if !matches!(lines.next()?, b"# v2 git bundle" | b"# v3 git bundle") {
-        return None;
-    }
+/// Computes the canonical `test_digest` bound to `(candidate_sha, exit_code, sha256(verify_log))`.
+/// Both `BuildCandidate` and `IntegrateGraph` recompute and verify this against the committed
+/// `VerifyLog` bytes before recording a passing receipt.
+pub fn compute_test_digest(candidate_sha: &str, exit_code: i64, log_bytes: &[u8]) -> [u8; 32] {
+    framed_digest(
+        "wovra/verify-test-digest/v1",
+        &[candidate_sha.as_bytes(), &exit_code.to_be_bytes(), &sha256(log_bytes)],
+    )
+}
+
+struct VerifiedCommit {
+    tree_sha: String,
+    parents: Vec<String>,
+}
+
+/// Parses a Git bundle header, verifies it carries a real Git PACK payload (`PACK` magic,
+/// version 2/3, non-zero object count), and runs `git bundle verify` + `git bundle unbundle` +
+/// `git fsck --full --strict --connectivity-only` + `git cat-file -p <commit>` in an isolated
+/// temporary bare repository to prove complete object closure and extract the real `tree` and
+/// ordered `parent` OIDs.
+fn verify_git_bundle(
+    bytes: &[u8],
+    expected_commit: &str,
+    exact_single_head: bool,
+    prereq_bundles: &[Vec<u8>],
+) -> std::result::Result<VerifiedCommit, String> {
+    // 1. Parse header lines and locate the PACK payload after the blank line separator.
+    let mut pos = 0usize;
+    let mut first_line = true;
     let mut heads = vec![];
-    for line in lines {
-        match line.first() {
-            None => return Some(heads),
-            Some(b'-' | b'@') => {}
-            Some(_) => heads.push(std::str::from_utf8(line).ok()?.split(' ').next()?.to_owned()),
+    let mut pack_offset = None;
+    while pos < bytes.len() {
+        let rel_nl = bytes[pos..].iter().position(|b| *b == b'\n').ok_or("git bundle header truncated")?;
+        let line = &bytes[pos..pos + rel_nl];
+        pos += rel_nl + 1;
+        if first_line {
+            first_line = false;
+            if !matches!(line, b"# v2 git bundle" | b"# v3 git bundle") {
+                return Err("not a v2/v3 git bundle header".into());
+            }
+            continue;
+        }
+        if line.is_empty() {
+            pack_offset = Some(pos);
+            break;
+        }
+        if line.starts_with(b"-") || line.starts_with(b"@") {
+            continue;
+        }
+        let s = std::str::from_utf8(line).map_err(|_| "non-utf8 git bundle head")?;
+        let oid = s.split(' ').next().unwrap_or("");
+        if !is_commit(oid) {
+            return Err(format!("invalid head oid '{oid}' in git bundle"));
+        }
+        heads.push(oid.to_owned());
+    }
+    let Some(pack_start) = pack_offset else {
+        return Err("git bundle missing blank-line header terminator".into());
+    };
+    if exact_single_head {
+        if heads != [expected_commit] {
+            return Err("git bundle does not hold exactly the expected candidate head".into());
+        }
+    } else if !heads.iter().any(|h| h == expected_commit) {
+        return Err("git bundle does not advertise the expected commit head".into());
+    }
+
+    // 2. Verify real Git PACK header exists (reject header-only stubs with no pack!).
+    let pack = &bytes[pack_start..];
+    if pack.len() < 32 || &pack[..4] != b"PACK" {
+        return Err("git bundle has no valid PACK payload".into());
+    }
+    let pack_version = u32::from_be_bytes([pack[4], pack[5], pack[6], pack[7]]);
+    let obj_count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]);
+    if !matches!(pack_version, 2 | 3) || obj_count == 0 {
+        return Err(format!(
+            "git bundle has invalid PACK version ({pack_version}) or zero objects ({obj_count})"
+        ));
+    }
+
+    // 3. Verify pack integrity, full object closure, and commit tree/parents in an isolated temp bare repo.
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir for git verify failed: {e}"))?;
+    let repo_dir = tmp.path().join("repo.git");
+    let empty_cfg = tmp.path().join("gitconfig");
+    std::fs::write(&empty_cfg, b"").map_err(|e| format!("write gitconfig failed: {e}"))?;
+
+    let git = |args: &[&str]| -> std::result::Result<String, String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &empty_cfg)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| format!("failed to spawn git: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("git {} failed: {}", args.join(" "), stderr.trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+    git(&["init", "--bare", "--quiet", &repo_str])?;
+
+    for (idx, base_bytes) in prereq_bundles.iter().enumerate() {
+        let base_path = tmp.path().join(format!("base-{idx}.bundle"));
+        std::fs::write(&base_path, base_bytes).map_err(|e| format!("write base bundle failed: {e}"))?;
+        let base_str = base_path.to_string_lossy().into_owned();
+        let _ = git(&["--git-dir", &repo_str, "bundle", "unbundle", &base_str]);
+    }
+
+    let bundle_path = tmp.path().join("target.bundle");
+    std::fs::write(&bundle_path, bytes).map_err(|e| format!("write bundle failed: {e}"))?;
+    let bundle_str = bundle_path.to_string_lossy().into_owned();
+
+    git(&["--git-dir", &repo_str, "bundle", "verify", &bundle_str])?;
+    git(&["--git-dir", &repo_str, "bundle", "unbundle", &bundle_str])?;
+    git(&["--git-dir", &repo_str, "fsck", "--full", "--strict", "--connectivity-only"])?;
+    // Ensure every reachable object from expected_commit is actually present and readable.
+    git(&["--git-dir", &repo_str, "rev-list", "--objects", expected_commit])?;
+
+    let commit_raw = git(&["--git-dir", &repo_str, "cat-file", "-p", expected_commit])?;
+    let mut tree_sha = None;
+    let mut parents = vec![];
+    for line in commit_raw.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(t) = line.strip_prefix("tree ") {
+            tree_sha = Some(t.trim().to_owned());
+        } else if let Some(p) = line.strip_prefix("parent ") {
+            parents.push(p.trim().to_owned());
         }
     }
-    None
+    let Some(tree_sha) = tree_sha.filter(|s| is_commit(s)) else {
+        return Err("commit in git bundle has no valid tree OID".into());
+    };
+    Ok(VerifiedCommit { tree_sha, parents })
+}
+
+/// Loads any prerequisite root/baseline bundles named in `input` so incremental bundles can verify.
+fn load_prereq_bundles(objects: &ObjectStore, input: &Value) -> Vec<Vec<u8>> {
+    let mut out = vec![];
+    if let Some(bm_sha) = text(input, "baseline_manifest_sha256").filter(|s| is_object_digest(s))
+        && let Ok(bm_bytes) = objects.get(bm_sha)
+        && let Ok(bm) = serde_json::from_slice::<Value>(&bm_bytes)
+    {
+        for field in ["root_bundle_sha256", "composed_bundle_sha256"] {
+            if let Some(b_sha) = text(&bm, field).filter(|s| is_object_digest(s))
+                && let Ok(b_bytes) = objects.get(b_sha)
+            {
+                out.push(b_bytes);
+            }
+        }
+    }
+    out
 }
 
 /// Checks a result against what its kind has to prove. Fields that do not belong to the kind
@@ -1389,6 +1530,7 @@ fn check_result(
                     parents.is_some_and(|p| !p.is_empty()),
                     "ordered_parents is missing or empty in frozen input"
                 );
+                let mut expected_parent_commits: Vec<String> = vec![];
                 for parent in parents.unwrap() {
                     let Some(m_sha) =
                         text(parent, "artifact_manifest_sha256").filter(|s| is_object_digest(s))
@@ -1397,20 +1539,66 @@ fn check_result(
                             Err("ordered_parents entry missing valid artifact_manifest_sha256".into()),
                         );
                     };
-                    if objects.verify_existing(m_sha).is_err() {
+                    let Ok(m_bytes) = objects.get(m_sha) else {
                         return Ok(Err(format!("ordered_parents artifact_manifest {m_sha} missing")));
-                    }
+                    };
+                    let manifest_commit = serde_json::from_slice::<Value>(&m_bytes).ok().and_then(|mv| {
+                        text(&mv, "result_commit_or_patch")
+                            .or(text(&mv, "result_commit"))
+                            .filter(|s| is_commit(s))
+                            .map(str::to_owned)
+                    });
+                    let entry_commit = text(parent, "result_commit").or(text(parent, "commit"));
+                    let resolved = match (entry_commit, manifest_commit) {
+                        (Some(ec), Some(mc)) => {
+                            if !is_commit(ec) || ec != mc {
+                                return Ok(Err(
+                                    "ordered_parents commit disagrees with artifact_manifest".into()
+                                ));
+                            }
+                            mc
+                        }
+                        (Some(ec), None) => {
+                            if !is_commit(ec) {
+                                return Ok(Err("ordered_parents commit is invalid".into()));
+                            }
+                            ec.to_owned()
+                        }
+                        (None, Some(mc)) => mc,
+                        (None, None) => {
+                            return Ok(Err(
+                                "ordered_parents entry and artifact_manifest lack a valid commit OID".into(),
+                            ));
+                        }
+                    };
+                    expected_parent_commits.push(resolved);
                 }
                 let Some(composed_commit) = text(result, "composed_commit").filter(|s| is_commit(s)) else {
                     return Ok(Err("composed_commit is not a commit".into()));
                 };
-                need!(text(result, "tree_sha").is_some_and(is_commit), "tree_sha is not a tree");
+                let Some(expected_tree) = text(result, "tree_sha").filter(|s| is_commit(s)) else {
+                    return Ok(Err("tree_sha is not a tree".into()));
+                };
                 let bundle = object!("composed_bundle_sha256", ComposedBundle);
+                let prereqs = load_prereq_bundles(objects, &input);
+                let verified =
+                    match verify_git_bundle(&objects.get(&bundle)?, composed_commit, false, &prereqs) {
+                        Ok(v) => v,
+                        Err(why) => return Ok(Err(format!("composed_bundle invalid: {why}"))),
+                    };
                 need!(
-                    bundle_heads(&objects.get(&bundle)?)
-                        .is_some_and(|h| h.iter().any(|c| c == composed_commit)),
-                    "composed_bundle does not contain composed_commit"
+                    verified.tree_sha == expected_tree,
+                    "composed_bundle commit tree_sha does not match reported tree_sha"
                 );
+                let frozen_baseline = text(&input, "baseline_commit").filter(|s| is_commit(s));
+                let exact_parents_match = verified.parents == expected_parent_commits
+                    || frozen_baseline.is_some_and(|base| {
+                        let mut with_base = Vec::with_capacity(expected_parent_commits.len() + 1);
+                        with_base.push(base.to_owned());
+                        with_base.extend(expected_parent_commits.iter().cloned());
+                        verified.parents == with_base
+                    });
+                need!(exact_parents_match, "composed_bundle commit parents do not match ordered_parents");
                 need!(
                     absent(&["conflict_manifest_sha256", "failure_code"]),
                     "composed, yet something failed"
@@ -1449,7 +1637,7 @@ fn check_result(
     let Some(exit_code) = result.get("exit_code").and_then(Value::as_i64) else {
         return Ok(Err("exit_code is missing".into()));
     };
-    object!("log_object_sha256", VerifyLog);
+    let log_sha = object!("log_object_sha256", VerifyLog);
     need!(!passed || exit_code == 0, "passed with a failing exit code");
     let mut candidate_sha = None;
     if passed {
@@ -1511,17 +1699,30 @@ fn check_result(
                 let Some(sha) = text(result, "candidate_sha").filter(|s| is_commit(s)) else {
                     return Ok(Err("candidate_sha is not a commit".into()));
                 };
-                need!(text(result, "tree_sha").is_some_and(is_commit), "tree_sha is not a tree");
+                let Some(expected_tree) = text(result, "tree_sha").filter(|s| is_commit(s)) else {
+                    return Ok(Err("tree_sha is not a tree".into()));
+                };
                 need!(
                     result.get("diff_complete").and_then(Value::as_bool) == Some(true),
                     "diff_complete must be true for a passing candidate"
                 );
-                need!(text(result, "test_digest").is_some_and(is_object_digest), "test_digest is missing");
+                // Recompute and verify test_digest directly from committed VerifyLog bytes!
+                let log_bytes = objects.get(&log_sha)?;
+                let expected_test_digest = hex(&compute_test_digest(sha, exit_code, &log_bytes));
+                need!(
+                    text(result, "test_digest") == Some(expected_test_digest.as_str()),
+                    "test_digest does not match recomputed digest over committed verify log"
+                );
                 let bundle = object!("candidate_bundle_sha256", CandidateBundle);
                 object!("diff_object_sha256", IntegrationDiff);
+                let prereqs = load_prereq_bundles(objects, &input);
+                let verified = match verify_git_bundle(&objects.get(&bundle)?, sha, true, &prereqs) {
+                    Ok(v) => v,
+                    Err(why) => return Ok(Err(format!("candidate_bundle invalid: {why}"))),
+                };
                 need!(
-                    bundle_heads(&objects.get(&bundle)?).is_some_and(|h| h == [sha]),
-                    "the bundle does not hold exactly the candidate"
+                    verified.tree_sha == expected_tree,
+                    "candidate_bundle commit tree_sha does not match reported tree_sha"
                 );
                 candidate_sha = Some(sha.to_owned());
             }
@@ -1532,30 +1733,47 @@ fn check_result(
                     "candidate_sha is not the frozen candidate"
                 );
                 let sha = sha.unwrap();
-                need!(text(result, "test_digest").is_some_and(is_object_digest), "test_digest is missing");
+                // Recompute and verify test_digest directly from committed VerifyLog bytes!
+                let log_bytes = objects.get(&log_sha)?;
+                let expected_test_digest = hex(&compute_test_digest(sha, exit_code, &log_bytes));
+                need!(
+                    text(result, "test_digest") == Some(expected_test_digest.as_str()),
+                    "test_digest does not match recomputed digest over committed verify log"
+                );
                 need!(
                     result.get("diff_complete").and_then(Value::as_bool) == Some(true),
                     "diff_complete must be true for a passing integration"
                 );
-                // Verify candidate_bundle_sha256 from frozen input holds candidate_sha.
+                // Verify candidate_bundle_sha256 from frozen input is a real valid git bundle with full object closure!
                 let Some(bundle_sha) =
                     text(&input, "candidate_bundle_sha256").filter(|s| is_object_digest(s))
                 else {
                     return Ok(Err("frozen input candidate_bundle_sha256 is missing".into()));
                 };
-                need!(
-                    bundle_heads(&objects.get(bundle_sha)?).is_some_and(|h| h == [sha]),
-                    "frozen candidate_bundle does not hold exactly the candidate"
-                );
-                // Verify diff_object_sha256 is present and committed in ObjectStore.
-                let Some(diff_sha) = text(result, "diff_object_sha256")
-                    .or(text(&input, "diff_object_sha256"))
-                    .filter(|s| is_object_digest(s))
-                else {
-                    return Ok(Err("diff_object_sha256 is missing".into()));
+                let prereqs = load_prereq_bundles(objects, &input);
+                let verified = match verify_git_bundle(&objects.get(bundle_sha)?, sha, true, &prereqs) {
+                    Ok(v) => v,
+                    Err(why) => return Ok(Err(format!("frozen candidate_bundle invalid: {why}"))),
                 };
-                if objects.verify_existing(diff_sha).is_err() {
-                    return Ok(Err("diff_object_sha256 is missing or corrupt in ObjectStore".into()));
+                if let Some(expected_tree) = text(&input, "tree_sha").filter(|s| is_commit(s)) {
+                    need!(
+                        verified.tree_sha == expected_tree,
+                        "frozen candidate_bundle tree_sha does not match frozen tree_sha"
+                    );
+                }
+                // Strictly require frozen input diff_object_sha256 — never prefer a reported diff over frozen input!
+                let Some(frozen_diff) = text(&input, "diff_object_sha256").filter(|s| is_object_digest(s))
+                else {
+                    return Ok(Err("frozen input diff_object_sha256 is missing".into()));
+                };
+                if let Some(reported_diff) = text(result, "diff_object_sha256") {
+                    need!(
+                        reported_diff == frozen_diff,
+                        "reported diff_object_sha256 differs from frozen input diff_object_sha256"
+                    );
+                }
+                if objects.verify_existing(frozen_diff).is_err() {
+                    return Ok(Err("frozen diff_object_sha256 is missing or corrupt in ObjectStore".into()));
                 }
                 candidate_sha = Some(sha.to_owned());
             }

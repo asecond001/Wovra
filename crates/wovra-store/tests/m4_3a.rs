@@ -38,10 +38,90 @@ use wovra_store::{
     RUNNER_SCHEMA_VERSION, ReleaseEvidence, ReleaseOutcome, ReplicaDb, Resolution, RestoreReconcile,
     RestoreRefusal, RestoreResolution, RestoreStage, RunnerDb, SNAPSHOT_MAX_PAGE_BYTES, SnapshotRefusal,
     StageDiscard, StageOutcome, StoreError, VerificationJobKind, VerificationJobState, VerificationTrust,
-    VerifierFacts, collect_recursive_object_closure, create_encrypted_backup, host_fingerprint,
-    job_result_digest, migrate_m1_db_scope_first, migrate_m1_db_scope_first_with_fault,
+    VerifierFacts, collect_recursive_object_closure, compute_test_digest, create_encrypted_backup,
+    host_fingerprint, job_result_digest, migrate_m1_db_scope_first, migrate_m1_db_scope_first_with_fault,
     restore_encrypted_backup, serve, verify_encrypted_backup,
 };
+
+fn run_git(dir: &Path, empty_cfg: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", empty_cfg)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Wovra Test")
+        .env("GIT_AUTHOR_EMAIL", "test@wovra.local")
+        .env("GIT_COMMITTER_NAME", "Wovra Test")
+        .env("GIT_COMMITTER_EMAIL", "test@wovra.local")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .output()
+        .expect("spawn git");
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Builds a real self-contained v2 git bundle with one commit and returns `(commit_sha, tree_sha, bytes)`.
+fn make_single_commit_bundle(files: &[(&str, &str)]) -> (String, String, Vec<u8>) {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let cfg = tmp.path().join("empty.gitconfig");
+    fs::write(&cfg, b"").unwrap();
+    run_git(&repo, &cfg, &["init", "--quiet"]);
+    for (rel, body) in files {
+        let p = repo.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, body).unwrap();
+    }
+    run_git(&repo, &cfg, &["add", "."]);
+    run_git(&repo, &cfg, &["commit", "--quiet", "-m", "candidate"]);
+    let commit = run_git(&repo, &cfg, &["rev-parse", "HEAD"]);
+    let tree = run_git(&repo, &cfg, &["rev-parse", "HEAD^{tree}"]);
+    let bundle_path = tmp.path().join("cand.bundle");
+    run_git(&repo, &cfg, &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"]);
+    let bytes = fs::read(&bundle_path).unwrap();
+    (commit, tree, bytes)
+}
+
+/// Builds a real 2-parent merge commit bundle and returns
+/// `(base_sha, p1_sha, p2_sha, merge_sha, merge_tree_sha, bundle_bytes)`.
+fn make_merge_commit_bundle() -> (String, String, String, String, String, Vec<u8>) {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let cfg = tmp.path().join("empty.gitconfig");
+    fs::write(&cfg, b"").unwrap();
+    run_git(&repo, &cfg, &["init", "--quiet"]);
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run_git(&repo, &cfg, &["add", "."]);
+    run_git(&repo, &cfg, &["commit", "--quiet", "-m", "base"]);
+    let base = run_git(&repo, &cfg, &["rev-parse", "HEAD"]);
+
+    run_git(&repo, &cfg, &["checkout", "--quiet", "-b", "branch-a"]);
+    fs::write(repo.join("a.txt"), "from-a\n").unwrap();
+    run_git(&repo, &cfg, &["add", "."]);
+    run_git(&repo, &cfg, &["commit", "--quiet", "-m", "p1"]);
+    let p1 = run_git(&repo, &cfg, &["rev-parse", "HEAD"]);
+
+    run_git(&repo, &cfg, &["checkout", "--quiet", "-b", "branch-b", &base]);
+    fs::write(repo.join("b.txt"), "from-b\n").unwrap();
+    run_git(&repo, &cfg, &["add", "."]);
+    run_git(&repo, &cfg, &["commit", "--quiet", "-m", "p2"]);
+    let p2 = run_git(&repo, &cfg, &["rev-parse", "HEAD"]);
+
+    run_git(&repo, &cfg, &["checkout", "--quiet", "branch-a"]);
+    run_git(&repo, &cfg, &["merge", "--quiet", "--no-ff", "branch-b", "-m", "compose"]);
+    let merge_sha = run_git(&repo, &cfg, &["rev-parse", "HEAD"]);
+    let merge_tree = run_git(&repo, &cfg, &["rev-parse", "HEAD^{tree}"]);
+    let bundle_path = tmp.path().join("merge.bundle");
+    run_git(&repo, &cfg, &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"]);
+    let bytes = fs::read(&bundle_path).unwrap();
+    (base, p1, p2, merge_sha, merge_tree, bytes)
+}
 
 fn now(ms: u64) -> Now {
     Now { mono_ms: ms, wall_ms: 1_700_000_000_000 + ms }
@@ -1012,7 +1092,7 @@ fn three_phase_restore_enforces_stages_open_allowance_freeze_and_blocks_bypass()
     assert_eq!(rdb.state().ws().mode, HomeMode::RestoredReadOnly);
     assert!(matches!(
         bypass_dec.send.first().map(|(_, b)| b),
-        Some(Body::Error(e)) if e.code == v1::ErrorCode::PermissionDenied as i32
+        Some(Body::Error(e)) if e.code == v1::ErrorCode::Unsupported as i32
     ));
 
     // P0 #1: Legacy one-step confirm_isolation_tx is DISABLED on restored Homes (returns Unsupported)!
@@ -2369,13 +2449,6 @@ fn monotonic_irreversible_trust_downgrade_across_host_rebindings_and_publish_gat
     );
 
     // Register task_publish + a settled build_candidate receipt (originally IndependentVerified) for task-t1.
-    let cand_sha = "4444444444444444444444444444444444444444";
-    let cand_bundle = put_raw_obj(
-        &mut db,
-        ObjectKind::CandidateBundle,
-        format!("# v2 git bundle\n{cand_sha} refs/heads/cand\n\n").as_bytes(),
-    );
-    let diff_obj = put_raw_obj(&mut db, ObjectKind::IntegrationDiff, b"diff --git a/x b/x");
     let req_obj = put_json_obj(&mut db, ObjectKind::EffectRequest, &json!({}));
     db.connection()
         .execute(
@@ -2426,8 +2499,11 @@ fn monotonic_irreversible_trust_downgrade_across_host_rebindings_and_publish_gat
         online: online.clone(),
     };
     db.claim_verification_job(&bc_lease.identity, "ver-1", &bc_facts, now(75)).unwrap().expect("claim bc");
+    let (cand_sha, cand_tree, cand_bundle_bytes) =
+        make_single_commit_bundle(&[("src/lib.rs", "pub fn ok() -> bool { true }\n")]);
+    let bc_log_bytes = b"bc ok";
     let bc_log = db
-        .commit_job_upload(&bc_lease.identity, "ver-1", ObjectKind::VerifyLog, b"bc ok", now(80))
+        .commit_job_upload(&bc_lease.identity, "ver-1", ObjectKind::VerifyLog, bc_log_bytes, now(80))
         .unwrap()
         .unwrap();
     let bc_bundle = db
@@ -2435,7 +2511,7 @@ fn monotonic_irreversible_trust_downgrade_across_host_rebindings_and_publish_gat
             &bc_lease.identity,
             "ver-1",
             ObjectKind::CandidateBundle,
-            format!("# v2 git bundle\n{cand_sha} refs/heads/cand\n\n").as_bytes(),
+            &cand_bundle_bytes,
             now(81),
         )
         .unwrap()
@@ -2446,11 +2522,11 @@ fn monotonic_irreversible_trust_downgrade_across_host_rebindings_and_publish_gat
         .unwrap();
     let bc_res = json!({
         "candidate_sha": cand_sha,
-        "tree_sha": "fedcba9876543210fedcba9876543210fedcba98",
+        "tree_sha": cand_tree,
         "candidate_bundle_sha256": bc_bundle,
         "diff_object_sha256": bc_diff,
         "diff_complete": true,
-        "test_digest": "aa".repeat(32),
+        "test_digest": hex(&compute_test_digest(&cand_sha, 0, bc_log_bytes)),
         "exit_code": 0,
         "log_object_sha256": bc_log,
         "passed": true
@@ -2512,14 +2588,14 @@ fn monotonic_irreversible_trust_downgrade_across_host_rebindings_and_publish_gat
     let pub_indep = db.connection().execute(
         "INSERT INTO publish_authorization (effect_id, send_gen, subject_kind, subject_id, subject_version, integration_gen, repo_id, publisher_device_id, target_branch, expected_target_sha, new_ref, candidate_sha, candidate_bundle_sha256, diff_object_sha256, diff_complete, test_digest, test_log_object, verification_trust, policy_generation, expires_at_ms, binding_digest)
          VALUES ('eff-pub', 1, 'task', 'tp-t1', 1, 1, 'repo-1', 'exec-1', 'main', '5555555555555555555555555555555555555555', 'refs/heads/wovra/t1', ?1, ?2, ?3, 1, zeroblob(32), ?4, 2, 1, 999999, zeroblob(32))",
-        params![cand_sha, cand_bundle, diff_obj, log_sha],
+        params![cand_sha, bc_bundle, bc_diff, bc_log],
     );
     assert!(pub_indep.is_err(), "publish gate must reject IndependentVerified after monotonic downgrade");
 
     let pub_self = db.connection().execute(
         "INSERT INTO publish_authorization (effect_id, send_gen, subject_kind, subject_id, subject_version, integration_gen, repo_id, publisher_device_id, target_branch, expected_target_sha, new_ref, candidate_sha, candidate_bundle_sha256, diff_object_sha256, diff_complete, test_digest, test_log_object, verification_trust, policy_generation, expires_at_ms, binding_digest)
          VALUES ('eff-pub', 1, 'task', 'tp-t1', 1, 1, 'repo-1', 'exec-1', 'main', '5555555555555555555555555555555555555555', 'refs/heads/wovra/t1', ?1, ?2, ?3, 1, zeroblob(32), ?4, 1, 1, 999999, zeroblob(32))",
-        params![cand_sha, cand_bundle, diff_obj, log_sha],
+        params![cand_sha, bc_bundle, bc_diff, bc_log],
     );
     assert!(
         pub_self.is_ok(),
@@ -3278,4 +3354,1078 @@ fn snapshot_reuses_matching_cursor_and_externalizes_oversized_600kib_item() {
         Some(v1::event::Kind::TaskChanged(t)) => t.task == "task-huge" && t.reason.len() == 600 * 1024,
         _ => false,
     }));
+}
+
+// =========================================================================
+// Round-2 Astra Re-review Regression Tests (P0 #1, #2, #3, #5, #6; P1 #7, #9, #11)
+// =========================================================================
+
+/// Round-2 P0 #1: `HomeDb::backup` -> `HomeDb::open_restored` MUST upsert `home_restore_origin`
+/// on first restore AND reject legacy one-step `ConfirmIsolation` unconditionally (even if
+/// `home_restore_origin` were missing).
+#[test]
+fn open_restored_upserts_origin_and_refuses_legacy_confirm_isolation_unconditionally() {
+    let tmp = TempDir::new().unwrap();
+    let orig_dir = tmp.path().join("orig");
+    let db = init_home(
+        &orig_dir,
+        "ws-r1",
+        "home-orig",
+        vec![device("mgr-1", &[Role::Manage, Role::Read, Role::Submit])],
+    );
+    let backup_dir = tmp.path().join("backup-dir");
+    db.backup(&backup_dir).unwrap();
+
+    let (mut rdb, _) =
+        HomeDb::open_restored(&backup_dir, Durability::Off, "home-restored", now(100)).unwrap();
+    assert_eq!(rdb.state().ws().mode, HomeMode::RestoredReadOnly);
+
+    // First-time restore via HomeDb::open_restored MUST have upserted home_restore_origin!
+    let origin = rdb.get_restore_origin().unwrap().expect("home_restore_origin must be upserted");
+    assert_eq!(origin.old_home_id, "home-orig");
+    assert_eq!(origin.old_home_epoch, 1);
+    assert!(!origin.restore_instance_id.is_empty());
+
+    let cmd = make_cmd(
+        "ws-r1",
+        "mgr-1",
+        "cmd-legacy-1",
+        CmdKind::ConfirmIsolation(v1::ConfirmIsolation {
+            evidence: "old_home=home-orig;epoch=1;proof=external_attestation:abc".into(),
+        }),
+    );
+    let dec = rdb.handle(&cmd, now(110)).unwrap();
+    assert_eq!(rdb.state().ws().mode, HomeMode::RestoredReadOnly);
+    assert!(matches!(
+        dec.send.first().map(|(_, b)| b),
+        Some(Body::Error(e)) if e.code == v1::ErrorCode::Unsupported as i32
+    ));
+
+    let proof = IsolationProofRecord {
+        old_home_id: "home-orig".into(),
+        old_home_epoch: 1,
+        proof_kind: "external_attestation".into(),
+        proof_json: json!({ "restore_instance_id": origin.restore_instance_id }).to_string(),
+        confirmed_at_ms: 115,
+    };
+    let dec2 = rdb.confirm_isolation_tx(&cmd, &proof, false, now(115)).unwrap();
+    assert_eq!(rdb.state().ws().mode, HomeMode::RestoredReadOnly);
+    assert!(matches!(
+        dec2.send.first().map(|(_, b)| b),
+        Some(Body::Error(e)) if e.code == v1::ErrorCode::Unsupported as i32
+    ));
+
+    // Even if home_restore_origin were manually deleted, ConfirmIsolation is STILL refused unconditionally!
+    rdb.connection().execute("DELETE FROM home_restore_origin", []).unwrap();
+    let dec3 = rdb.handle(&cmd, now(120)).unwrap();
+    assert_eq!(rdb.state().ws().mode, HomeMode::RestoredReadOnly);
+    assert!(matches!(
+        dec3.send.first().map(|(_, b)| b),
+        Some(Body::Error(e)) if e.code == v1::ErrorCode::Unsupported as i32
+    ));
+}
+
+/// Round-2 P0 #2: Proof parser MUST validate ALL typed instance fields — rejecting conflicting
+/// `restore_instance_id` vs `successor_restore_instance_id` AND requiring
+/// `successor_restore_instance_id` on `sealed_receipt`.
+#[test]
+fn restore_proof_rejects_conflicting_instance_ids_and_missing_successor_field() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_home(
+        &tmp.path().join("orig"),
+        "ws-r2",
+        "home-r2-old",
+        vec![device("mgr-1", &[Role::Manage, Role::Read])],
+    );
+    let bak = tmp.path().join("r2.wbk");
+    create_encrypted_backup(&db, &bak, "pw").unwrap();
+    let (mut rdb, _, _) =
+        restore_encrypted_backup(&bak, "pw", tmp.path().join("restored"), "home-r2-new", now(100)).unwrap();
+    let inst = rdb.restore_instance_id().unwrap().expect("inst");
+
+    // 1. Conflicting `restore_instance_id` (inst) vs `successor_restore_instance_id` ("other") on sealed_receipt -> REJECTED!
+    let conflict_sealed = IsolationProofRecord {
+        old_home_id: "home-r2-old".into(),
+        old_home_epoch: 1,
+        proof_kind: "sealed_receipt".into(),
+        proof_json: json!({
+            "restore_instance_id": inst,
+            "successor_restore_instance_id": "inst-other"
+        })
+        .to_string(),
+        confirmed_at_ms: 110,
+    };
+    assert!(matches!(
+        rdb.record_isolation_proof_tx(&inst, &conflict_sealed, true, now(110)).unwrap(),
+        Err(RestoreRefusal::InvalidProof(_))
+    ));
+
+    // 2. `sealed_receipt` missing `successor_restore_instance_id` (only `restore_instance_id`) -> REJECTED!
+    let missing_succ = IsolationProofRecord {
+        old_home_id: "home-r2-old".into(),
+        old_home_epoch: 1,
+        proof_kind: "sealed_receipt".into(),
+        proof_json: json!({ "restore_instance_id": inst }).to_string(),
+        confirmed_at_ms: 111,
+    };
+    assert!(matches!(
+        rdb.record_isolation_proof_tx(&inst, &missing_succ, true, now(111)).unwrap(),
+        Err(RestoreRefusal::InvalidProof(_))
+    ));
+
+    // 3. Conflicting fields on `external_attestation` -> REJECTED!
+    let conflict_ext = IsolationProofRecord {
+        old_home_id: "home-r2-old".into(),
+        old_home_epoch: 1,
+        proof_kind: "external_attestation".into(),
+        proof_json: json!({
+            "restore_instance_id": inst,
+            "successor_restore_instance_id": "inst-wrong"
+        })
+        .to_string(),
+        confirmed_at_ms: 112,
+    };
+    assert!(matches!(
+        rdb.record_isolation_proof_tx(&inst, &conflict_ext, false, now(112)).unwrap(),
+        Err(RestoreRefusal::InvalidProof(_))
+    ));
+    assert_eq!(rdb.restore_stage().unwrap(), Some(RestoreStage::RestoredReadOnly));
+
+    // 4. Valid `sealed_receipt` with matching `successor_restore_instance_id` succeeds!
+    let good_sealed = IsolationProofRecord {
+        old_home_id: "home-r2-old".into(),
+        old_home_epoch: 1,
+        proof_kind: "sealed_receipt".into(),
+        proof_json: json!({
+            "restore_instance_id": inst,
+            "successor_restore_instance_id": inst,
+            "sig": "ed25519:valid"
+        })
+        .to_string(),
+        confirmed_at_ms: 115,
+    };
+    rdb.record_isolation_proof_tx(&inst, &good_sealed, true, now(115))
+        .unwrap()
+        .expect("valid sealed receipt");
+    assert_eq!(rdb.restore_stage().unwrap(), Some(RestoreStage::RestoredIsolated));
+}
+
+/// Round-2 P0 #3: A restored project having ONLY a `memory_proposal` (zero `memory` rows) and
+/// NO `memory_scope_state` deletion watermark MUST be isolated across proposal listing, sync
+/// (`serve`), and snapshots until explicitly cleared!
+#[test]
+fn missing_watermark_isolates_proposal_only_scope_across_read_and_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_home(
+        &tmp.path().join("orig"),
+        "ws-r3",
+        "home-r3-old",
+        vec![device("mgr-1", &[Role::Manage, Role::Read, Role::Submit])],
+    );
+    // Insert ONLY a memory_proposal for project "proj-prop-only" (no memory rows, no watermark!).
+    db.connection()
+        .execute(
+            "INSERT INTO memory_proposal (proposal_id, scope_kind, scope_id, state, version, content_digest, memory_id, body)
+             VALUES ('prop-only-1', 'project', 'proj-prop-only', 1, 1, zeroblob(32), NULL, '{\"title\":\"Pending\",\"content\":\"secret\"}')",
+            [],
+        )
+        .unwrap();
+
+    let bak = tmp.path().join("r3.wbk");
+    create_encrypted_backup(&db, &bak, "pw").unwrap();
+    let (mut rdb, _, _) =
+        restore_encrypted_backup(&bak, "pw", tmp.path().join("restored"), "home-r3-new", now(100)).unwrap();
+    let inst = rdb.restore_instance_id().unwrap().expect("inst");
+    let proof = IsolationProofRecord {
+        old_home_id: "home-r3-old".into(),
+        old_home_epoch: 1,
+        proof_kind: "external_attestation".into(),
+        proof_json: json!({ "restore_instance_id": inst }).to_string(),
+        confirmed_at_ms: 110,
+    };
+    rdb.record_isolation_proof_tx(&inst, &proof, false, now(110)).unwrap().expect("proof");
+    let rec = rdb
+        .reconcile_restored_state_tx(
+            &inst,
+            &RestoreReconcile { operator: "mgr-1".into(), ..Default::default() },
+            now(120),
+        )
+        .unwrap()
+        .expect("reconcile");
+    assert!(rec.committed);
+    rdb.activate_restored_home_tx(&inst, "mgr-1", now(130)).unwrap().expect("activate");
+
+    assert!(rdb.is_memory_scope_isolated("project", "proj-prop-only").unwrap());
+    assert!(
+        rdb.list_shared_proposals("project", "proj-prop-only").unwrap().is_empty(),
+        "isolated proposal-only scope must not expose proposals"
+    );
+
+    let who = Identity { workspace: "ws-r3".into(), device: "mgr-1".into() };
+    let feed = Feed::MemoryProject("proj-prop-only".into());
+    let sub_out = serve(
+        rdb.connection(),
+        &who,
+        &Body::Subscribe(v1::Subscribe { feed: feed.to_string(), subscription: 1, after: None }),
+    )
+    .unwrap();
+    assert!(matches!(
+        sub_out.first(),
+        Some(Body::Error(e)) if e.code == v1::ErrorCode::PermissionDenied as i32
+    ));
+    assert_eq!(
+        rdb.open_feed_snapshot(&who, &feed, 1, 16, 500, now(140)).unwrap(),
+        Err(SnapshotRefusal::NotAuthorised)
+    );
+
+    // Clearing isolation restores proposal listing and snapshot access.
+    rdb.clear_isolated_memory_scope("project", "proj-prop-only", 1, "mgr-1", now(150)).unwrap();
+    assert!(!rdb.is_memory_scope_isolated("project", "proj-prop-only").unwrap());
+    assert_eq!(rdb.list_shared_proposals("project", "proj-prop-only").unwrap().len(), 1);
+    assert!(rdb.open_feed_snapshot(&who, &feed, 1, 16, 500, now(160)).unwrap().is_ok());
+}
+
+/// Round-2 P0 #5: Verify real Git PACK/object closure, tree_sha, ordered_parents on
+/// `ComposeBaseline`, real bundle + recomputed `test_digest` on `BuildCandidate`, and frozen
+/// `diff_object_sha256` + real bundle + recomputed `test_digest` on `IntegrateGraph`!
+#[test]
+fn verification_job_real_git_bundle_closure_ordered_parents_frozen_diff_and_recomputed_test_digest() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = init_home(
+        tmp.path(),
+        "ws-r5",
+        "home-r5",
+        vec![
+            device("exec-1", &[Role::Execute, Role::Read, Role::Submit, Role::Manage]),
+            device("ver-1", &[Role::Execute, Role::Read]),
+        ],
+    );
+    let fp1 = host_fingerprint("ws-r5", "home-r5", "macos", "r5-a");
+    let fp2 = host_fingerprint("ws-r5", "home-r5", "macos", "r5-b");
+    db.bind_device_host(
+        "exec-1",
+        &fp1,
+        &HostChoice::New { label: "h1".into(), os_family: "macos".into() },
+        "op",
+        now(12),
+    )
+    .unwrap()
+    .unwrap();
+    db.bind_device_host(
+        "ver-1",
+        &fp2,
+        &HostChoice::New { label: "h2".into(), os_family: "macos".into() },
+        "op",
+        now(14),
+    )
+    .unwrap()
+    .unwrap();
+    let online = vec![
+        OnlineVerifier { device_id: "exec-1".into(), is_mac: true, can_verify: true, toolchain_ok: true },
+        OnlineVerifier { device_id: "ver-1".into(), is_mac: true, can_verify: true, toolchain_ok: true },
+    ];
+    let graph_plan = put_json_obj(&mut db, ObjectKind::GraphPlan, &json!({ "nodes": ["n1", "n2"] }));
+    db.connection()
+        .execute(
+            "INSERT INTO budget_account (parent_budget_id, device, command_id, pricing_version, limit_units, reserved_units, used_units)
+             VALUES ('b-r5', 'exec-1', 'cmd-r5', 'v1', 1000, 0, 0)",
+            [],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO task_graph (graph_id, session, graph_version, buddy_id, project_id, rev, state, parent_budget_id, repo_id, publisher_device_id, target_branch, expected_target_sha, integration_gen, trust, body)
+             VALUES ('g-r5', 'sess-1', 1, 'b1', 'p1', 1, 2, 'b-r5', 'repo-1', 'exec-1', 'main', '5555555555555555555555555555555555555555', 1, 0, ?1)",
+            [json!({ "plan_object": graph_plan }).to_string()],
+        )
+        .unwrap();
+
+    // --- 1. ComposeBaseline: real 2-parent merge bundle + ordered_parents verification ---
+    let (_base, p1_sha, p2_sha, merge_sha, merge_tree, merge_bundle) = make_merge_commit_bundle();
+    let p1_manifest =
+        put_json_obj(&mut db, ObjectKind::ArtifactManifest, &json!({ "result_commit_or_patch": p1_sha }));
+    let p2_manifest =
+        put_json_obj(&mut db, ObjectKind::ArtifactManifest, &json!({ "result_commit_or_patch": p2_sha }));
+
+    // 1a. Header-only fake bundle (no PACK payload) MUST be rejected!
+    db.create_verification_job(
+        &NewVerificationJob {
+            job_id: "job-cb-fake".into(),
+            job_kind: VerificationJobKind::ComposeBaseline,
+            graph_id: Some("g-r5".into()),
+            graph_version: Some(1),
+            node_id: Some("n-merge-fake".into()),
+            task_publish_key: None,
+            task_id: None,
+            attempt_id: None,
+            task_rev: None,
+            manifest_digest: None,
+            integration_gen: None,
+            input: json!({
+                "ordered_parents": [
+                    { "artifact_manifest_sha256": p1_manifest, "result_commit": p1_sha },
+                    { "artifact_manifest_sha256": p2_manifest, "result_commit": p2_sha }
+                ]
+            }),
+            repo_id: "repo-1".into(),
+            allowed_paths: vec!["fake/".into()],
+            upstream_devices: vec!["exec-1".into()],
+        },
+        now(18),
+    )
+    .unwrap()
+    .expect("create cb fake");
+    let cb_fake_lease = db
+        .dispatch_verification_job(
+            &DispatchRequest {
+                job_id: "job-cb-fake".into(),
+                verifier_device_id: "ver-1".into(),
+                ttl_ms: 500,
+                runner_slots: 4,
+                online: online.clone(),
+                mac_toolchain_digest: None,
+            },
+            now(19),
+        )
+        .unwrap()
+        .unwrap();
+    let cb_fake_facts = VerifierFacts {
+        workdir_nonce: cb_fake_lease.workdir_nonce.clone(),
+        toolchain_digest: None,
+        online: online.clone(),
+    };
+    db.claim_verification_job(&cb_fake_lease.identity, "ver-1", &cb_fake_facts, now(20)).unwrap().unwrap();
+    let fake_bundle_sha = db
+        .commit_job_upload(
+            &cb_fake_lease.identity,
+            "ver-1",
+            ObjectKind::ComposedBundle,
+            format!("# v2 git bundle\n{merge_sha} refs/heads/m\n\n").as_bytes(),
+            now(21),
+        )
+        .unwrap()
+        .unwrap();
+    let fake_res = json!({
+        "outcome": "composed",
+        "composed_commit": merge_sha,
+        "tree_sha": merge_tree,
+        "composed_bundle_sha256": fake_bundle_sha
+    });
+    assert!(matches!(
+        db.report_verification_job(
+            &cb_fake_lease.identity,
+            "ver-1",
+            &JobReport {
+                result_digest: hex(&job_result_digest(&fake_res).unwrap()),
+                result: fake_res,
+                exit_evidence: ReleaseEvidence::Stopped,
+                facts: cb_fake_facts,
+            },
+            now(22),
+        )
+        .unwrap(),
+        Err(JobRefusal::InvalidMessage(_))
+    ));
+
+    // 1b. Real bundle with swapped ordered_parents [p2, p1] vs real commit parents [p1, p2] MUST fail!
+    db.create_verification_job(
+        &NewVerificationJob {
+            job_id: "job-cb-swapped".into(),
+            job_kind: VerificationJobKind::ComposeBaseline,
+            graph_id: Some("g-r5".into()),
+            graph_version: Some(1),
+            node_id: Some("n-merge".into()),
+            task_publish_key: None,
+            task_id: None,
+            attempt_id: None,
+            task_rev: None,
+            manifest_digest: None,
+            integration_gen: None,
+            input: json!({
+                "ordered_parents": [
+                    { "artifact_manifest_sha256": p2_manifest, "result_commit": p2_sha },
+                    { "artifact_manifest_sha256": p1_manifest, "result_commit": p1_sha }
+                ]
+            }),
+            repo_id: "repo-1".into(),
+            allowed_paths: vec!["swap/".into()],
+            upstream_devices: vec!["exec-1".into()],
+        },
+        now(23),
+    )
+    .unwrap()
+    .expect("create cb swapped");
+    let cb_swapped_lease = db
+        .dispatch_verification_job(
+            &DispatchRequest {
+                job_id: "job-cb-swapped".into(),
+                verifier_device_id: "ver-1".into(),
+                ttl_ms: 500,
+                runner_slots: 4,
+                online: online.clone(),
+                mac_toolchain_digest: None,
+            },
+            now(24),
+        )
+        .unwrap()
+        .unwrap();
+    let cb_swapped_facts = VerifierFacts {
+        workdir_nonce: cb_swapped_lease.workdir_nonce.clone(),
+        toolchain_digest: None,
+        online: online.clone(),
+    };
+    db.claim_verification_job(&cb_swapped_lease.identity, "ver-1", &cb_swapped_facts, now(25))
+        .unwrap()
+        .unwrap();
+    let real_bundle_sha = db
+        .commit_job_upload(
+            &cb_swapped_lease.identity,
+            "ver-1",
+            ObjectKind::ComposedBundle,
+            &merge_bundle,
+            now(26),
+        )
+        .unwrap()
+        .unwrap();
+    let swapped_res = json!({
+        "outcome": "composed",
+        "composed_commit": merge_sha,
+        "tree_sha": merge_tree,
+        "composed_bundle_sha256": real_bundle_sha
+    });
+    assert!(matches!(
+        db.report_verification_job(
+            &cb_swapped_lease.identity,
+            "ver-1",
+            &JobReport {
+                result_digest: hex(&job_result_digest(&swapped_res).unwrap()),
+                result: swapped_res,
+                exit_evidence: ReleaseEvidence::Stopped,
+                facts: cb_swapped_facts,
+            },
+            now(27),
+        )
+        .unwrap(),
+        Err(JobRefusal::InvalidMessage(_))
+    ));
+
+    // 1b. Correct ordered_parents [p1, p2] with wrong tree_sha fails, then right tree_sha succeeds!
+    db.create_verification_job(
+        &NewVerificationJob {
+            job_id: "job-cb-ok".into(),
+            job_kind: VerificationJobKind::ComposeBaseline,
+            graph_id: Some("g-r5".into()),
+            graph_version: Some(1),
+            node_id: Some("n-merge-ok".into()),
+            task_publish_key: None,
+            task_id: None,
+            attempt_id: None,
+            task_rev: None,
+            manifest_digest: None,
+            integration_gen: None,
+            input: json!({
+                "ordered_parents": [
+                    { "artifact_manifest_sha256": p1_manifest, "result_commit": p1_sha },
+                    { "artifact_manifest_sha256": p2_manifest, "result_commit": p2_sha }
+                ]
+            }),
+            repo_id: "repo-1".into(),
+            allowed_paths: vec!["ok/".into()],
+            upstream_devices: vec!["exec-1".into()],
+        },
+        now(30),
+    )
+    .unwrap()
+    .unwrap();
+    let cb_ok_lease = db
+        .dispatch_verification_job(
+            &DispatchRequest {
+                job_id: "job-cb-ok".into(),
+                verifier_device_id: "ver-1".into(),
+                ttl_ms: 500,
+                runner_slots: 4,
+                online: online.clone(),
+                mac_toolchain_digest: None,
+            },
+            now(32),
+        )
+        .unwrap()
+        .unwrap();
+    let cb_ok_facts = VerifierFacts {
+        workdir_nonce: cb_ok_lease.workdir_nonce.clone(),
+        toolchain_digest: None,
+        online: online.clone(),
+    };
+    db.claim_verification_job(&cb_ok_lease.identity, "ver-1", &cb_ok_facts, now(34)).unwrap().unwrap();
+    let ok_bundle_sha = db
+        .commit_job_upload(&cb_ok_lease.identity, "ver-1", ObjectKind::ComposedBundle, &merge_bundle, now(35))
+        .unwrap()
+        .unwrap();
+    let wrong_tree_res = json!({
+        "outcome": "composed",
+        "composed_commit": merge_sha,
+        "tree_sha": "0000000000000000000000000000000000000000",
+        "composed_bundle_sha256": ok_bundle_sha
+    });
+    assert!(matches!(
+        db.report_verification_job(
+            &cb_ok_lease.identity,
+            "ver-1",
+            &JobReport {
+                result_digest: hex(&job_result_digest(&wrong_tree_res).unwrap()),
+                result: wrong_tree_res,
+                exit_evidence: ReleaseEvidence::Stopped,
+                facts: cb_ok_facts.clone(),
+            },
+            now(36),
+        )
+        .unwrap(),
+        Err(JobRefusal::InvalidMessage(_))
+    ));
+    let good_cb_res = json!({
+        "outcome": "composed",
+        "composed_commit": merge_sha,
+        "tree_sha": merge_tree,
+        "composed_bundle_sha256": ok_bundle_sha
+    });
+    db.report_verification_job(
+        &cb_ok_lease.identity,
+        "ver-1",
+        &JobReport {
+            result_digest: hex(&job_result_digest(&good_cb_res).unwrap()),
+            result: good_cb_res,
+            exit_evidence: ReleaseEvidence::Stopped,
+            facts: cb_ok_facts,
+        },
+        now(38),
+    )
+    .unwrap()
+    .expect("valid ComposeBaseline must pass");
+
+    // --- 2. IntegrateGraph: frozen diff_object_sha256, real git bundle, recomputed test_digest ---
+    let (cand_sha, cand_tree, cand_bundle) = make_single_commit_bundle(&[("src/main.rs", "fn main() {}\n")]);
+    let frozen_bundle_sha = put_raw_obj(&mut db, ObjectKind::CandidateBundle, &cand_bundle);
+    let frozen_diff_sha = put_raw_obj(&mut db, ObjectKind::IntegrationDiff, b"diff --git a/src/main.rs");
+    let rogue_diff_sha = put_raw_obj(&mut db, ObjectKind::IntegrationDiff, b"diff --git a/evil b/evil");
+
+    db.create_verification_job(
+        &NewVerificationJob {
+            job_id: "job-ig-ok".into(),
+            job_kind: VerificationJobKind::IntegrateGraph,
+            graph_id: Some("g-r5".into()),
+            graph_version: Some(1),
+            node_id: None,
+            task_publish_key: None,
+            task_id: None,
+            attempt_id: None,
+            task_rev: None,
+            manifest_digest: None,
+            integration_gen: Some(1),
+            input: json!({
+                "candidate_sha": cand_sha,
+                "tree_sha": cand_tree,
+                "candidate_bundle_sha256": frozen_bundle_sha,
+                "diff_object_sha256": frozen_diff_sha
+            }),
+            repo_id: "repo-1".into(),
+            allowed_paths: vec!["src/".into()],
+            upstream_devices: vec!["exec-1".into()],
+        },
+        now(50),
+    )
+    .unwrap()
+    .unwrap();
+    let ig_lease = db
+        .dispatch_verification_job(
+            &DispatchRequest {
+                job_id: "job-ig-ok".into(),
+                verifier_device_id: "ver-1".into(),
+                ttl_ms: 500,
+                runner_slots: 4,
+                online: online.clone(),
+                mac_toolchain_digest: None,
+            },
+            now(52),
+        )
+        .unwrap()
+        .unwrap();
+    let ig_facts = VerifierFacts {
+        workdir_nonce: ig_lease.workdir_nonce.clone(),
+        toolchain_digest: None,
+        online: online.clone(),
+    };
+    db.claim_verification_job(&ig_lease.identity, "ver-1", &ig_facts, now(54)).unwrap().unwrap();
+    let ig_log_bytes = b"all integration tests passed";
+    let ig_log = db
+        .commit_job_upload(&ig_lease.identity, "ver-1", ObjectKind::VerifyLog, ig_log_bytes, now(55))
+        .unwrap()
+        .unwrap();
+    let ig_test_digest = hex(&compute_test_digest(&cand_sha, 0, ig_log_bytes));
+
+    // 2a. Reported diff differs from frozen input diff -> REJECTED!
+    let rogue_diff_res = json!({
+        "candidate_sha": cand_sha,
+        "passed": true,
+        "exit_code": 0,
+        "test_digest": ig_test_digest,
+        "log_object_sha256": ig_log,
+        "diff_object_sha256": rogue_diff_sha,
+        "diff_complete": true
+    });
+    assert!(matches!(
+        db.report_verification_job(
+            &ig_lease.identity,
+            "ver-1",
+            &JobReport {
+                result_digest: hex(&job_result_digest(&rogue_diff_res).unwrap()),
+                result: rogue_diff_res,
+                exit_evidence: ReleaseEvidence::Stopped,
+                facts: ig_facts.clone(),
+            },
+            now(56),
+        )
+        .unwrap(),
+        Err(JobRefusal::InvalidMessage(_))
+    ));
+
+    // 2b. Wrong test_digest (does not match VerifyLog bytes) -> REJECTED!
+    let bad_td_res = json!({
+        "candidate_sha": cand_sha,
+        "passed": true,
+        "exit_code": 0,
+        "test_digest": "ff".repeat(32),
+        "log_object_sha256": ig_log,
+        "diff_object_sha256": frozen_diff_sha,
+        "diff_complete": true
+    });
+    assert!(matches!(
+        db.report_verification_job(
+            &ig_lease.identity,
+            "ver-1",
+            &JobReport {
+                result_digest: hex(&job_result_digest(&bad_td_res).unwrap()),
+                result: bad_td_res,
+                exit_evidence: ReleaseEvidence::Stopped,
+                facts: ig_facts.clone(),
+            },
+            now(57),
+        )
+        .unwrap(),
+        Err(JobRefusal::InvalidMessage(_))
+    ));
+
+    // 2c. Valid IntegrateGraph matching frozen bundle, frozen diff, and recomputed test_digest passes!
+    let good_ig_res = json!({
+        "candidate_sha": cand_sha,
+        "passed": true,
+        "exit_code": 0,
+        "test_digest": ig_test_digest,
+        "log_object_sha256": ig_log,
+        "diff_object_sha256": frozen_diff_sha,
+        "diff_complete": true
+    });
+    db.report_verification_job(
+        &ig_lease.identity,
+        "ver-1",
+        &JobReport {
+            result_digest: hex(&job_result_digest(&good_ig_res).unwrap()),
+            result: good_ig_res,
+            exit_evidence: ReleaseEvidence::Stopped,
+            facts: ig_facts,
+        },
+        now(58),
+    )
+    .unwrap()
+    .expect("valid IntegrateGraph must pass");
+}
+
+/// Round-2 P0 #6: Operation-specific audit target classification (`memory_reject` referencing
+/// an unresolved proposal ID colliding with a shared memory ID stays local in `PrivateMemoryDb`!)
+/// AND contiguous shared-only audit IDs (`shared-audit-1`, `shared-audit-2`, ...) with zero gaps!
+#[test]
+fn m1_migration_audit_op_specific_classification_and_contiguous_shared_ids() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let m1_path = tmp.path().join("m1.db");
+    create_sample_m1_db(&m1_path, &repo_dir);
+
+    {
+        let conn = Connection::open(&m1_path).unwrap();
+        // Insert a `memory_reject` whose target is `'usr-live'` — an UNRESOLVED proposal ID that
+        // collides with the shared `m1_memory` row `'usr-live'`! Must NOT fall back to m1_memory!
+        conn.execute(
+            "INSERT INTO m1_audit (at_ms, actor, action, target, allowed, reason)
+             VALUES (60, 'user', 'memory_reject', 'usr-live', 1, 'colliding unresolved proposal id')",
+            [],
+        )
+        .unwrap();
+        // Insert a `memory_approve` targeting scope-like string `'user'` — NOT a proposal ID!
+        conn.execute(
+            "INSERT INTO m1_audit (at_ms, actor, action, target, allowed, reason)
+             VALUES (61, 'user', 'memory_approve', 'user', 1, 'scope-like string')",
+            [],
+        )
+        .unwrap();
+        // Insert a BuddyPrivate proposal approval (interleaved between shared rows).
+        conn.execute(
+            "INSERT INTO m1_audit (at_ms, actor, action, target, allowed, reason)
+             VALUES (62, 'user', 'memory_approve', 'pprop-approved', 1, 'private proposal')",
+            [],
+        )
+        .unwrap();
+        // Insert a legitimate shared proposal rejection AFTER the private/ambiguous rows.
+        conn.execute(
+            "INSERT INTO m1_audit (at_ms, actor, action, target, allowed, reason)
+             VALUES (63, 'user', 'memory_reject', 'sprop-rejected', 1, 'shared proposal')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut device_map = BTreeMap::new();
+    device_map.insert("dev-local".into(), "dev-home-1".into());
+    let ks = Arc::new(MemoryMasterKeyStore::new());
+    let mut home = init_home(
+        &tmp.path().join("home"),
+        "ws-r6",
+        "home-r6",
+        vec![device("dev-home-1", &[Role::Manage, Role::Read])],
+    );
+    let mut pdb =
+        PrivateMemoryDb::open(tmp.path().join("private.db"), "dev-home-1", Durability::Off, ks).unwrap();
+
+    let M1MigrationOutcome::Completed(report) =
+        migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, "bind-r6").unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(report.stage, "switched");
+
+    // Colliding `memory_reject` targeting `'usr-live'` MUST NOT appear in HomeDb.audit!
+    let leaked_collide: i64 = home
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE action = 'memory_reject' AND target = 'usr-live'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked_collide, 0, "memory_reject must NOT fall back to m1_memory IDs");
+
+    // Scope-like `memory_approve` targeting `'user'` MUST NOT appear in HomeDb.audit!
+    let leaked_scope: i64 = home
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE action = 'memory_approve' AND target = 'user'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked_scope, 0, "memory_approve must NOT accept scope-like strings");
+
+    // Both unresolved/private rows ARE preserved locally in PrivateMemoryDb.
+    let priv_audits = pdb.audit_rows().unwrap();
+    assert!(priv_audits.iter().any(|a| a.action == "memory_reject" && a.target == "usr-live"));
+    assert!(priv_audits.iter().any(|a| a.action == "memory_approve" && a.target == "user"));
+    assert!(priv_audits.iter().any(|a| a.action == "memory_approve" && a.target == "pprop-approved"));
+
+    // Shared exported audit import_row IDs MUST be contiguous shared-only IDs (zero private gaps)!
+    let shared_audit_ids: Vec<String> = {
+        let mut st = home
+            .connection()
+            .prepare(
+                "SELECT source_row_id FROM import_row
+                 WHERE source_binding_id = 'bind-r6' AND source_table = 'm1_audit'
+                 ORDER BY source_row_id",
+            )
+            .unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    let expected_ids: Vec<String> =
+        (1..=shared_audit_ids.len()).map(|i| format!("shared-audit-{i}")).collect();
+    assert_eq!(
+        shared_audit_ids, expected_ids,
+        "shared audit IDs must be strictly contiguous with no gaps leaking private audit rows"
+    );
+    assert_eq!(shared_audit_ids.len(), 3); // policy_revoke, memory_delete(usr-tomb), memory_reject(sprop-rejected)
+}
+
+/// Round-2 P1 #7: Legacy `UNCERTAIN` (`state = 6`) `logical_input` with NO `input_delivery_attempt`
+/// row MUST be enumerated as `delivery:<task_id>:0`, block reconcile commit, and resolve cleanly!
+#[test]
+fn restore_enumerates_and_resolves_legacy_no_delivery_uncertain_logical_input() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = init_home(
+        &tmp.path().join("orig"),
+        "ws-r7",
+        "home-r7-old",
+        vec![device("mgr-1", &[Role::Manage, Role::Read, Role::Submit, Role::Execute])],
+    );
+    let _ = insert_verifying_task(&mut db, "task-leg", "sess-1", "mgr-1");
+    // Insert UNCERTAIN logical_input with ZERO input_delivery_attempt rows!
+    db.connection()
+        .execute(
+            "INSERT INTO logical_input (task_id, input_no, logical_input_id, command_id, state, carried_to_task, updated_at_ms)
+             VALUES ('task-leg', 1, 'linp-legacy', 'cmd-leg', 6, NULL, 10)",
+            [],
+        )
+        .unwrap();
+
+    let bak = tmp.path().join("r7.wbk");
+    create_encrypted_backup(&db, &bak, "pw").unwrap();
+    let (mut rdb, _, _) =
+        restore_encrypted_backup(&bak, "pw", tmp.path().join("restored"), "home-r7-new", now(100)).unwrap();
+    let inst = rdb.restore_instance_id().unwrap().expect("inst");
+    let proof = IsolationProofRecord {
+        old_home_id: "home-r7-old".into(),
+        old_home_epoch: 1,
+        proof_kind: "external_attestation".into(),
+        proof_json: json!({ "restore_instance_id": inst }).to_string(),
+        confirmed_at_ms: 110,
+    };
+    rdb.record_isolation_proof_tx(&inst, &proof, false, now(110)).unwrap().expect("proof");
+    let scan = rdb
+        .reconcile_restored_state_tx(
+            &inst,
+            &RestoreReconcile { operator: "mgr-1".into(), ..Default::default() },
+            now(120),
+        )
+        .unwrap()
+        .expect("scan");
+    assert!(!scan.committed, "reconcile must NOT commit while legacy UNCERTAIN logical_input is unresolved");
+    assert!(scan.unresolved.iter().any(|i| {
+        i.item_kind == "intent" && i.item_id == "linp-legacy" && i.generation_key == "delivery:task-leg:0"
+    }));
+
+    rdb.record_restore_resolution_tx(
+        &inst,
+        "mgr-1",
+        &RestoreResolution {
+            item_kind: "intent".into(),
+            item_id: "linp-legacy".into(),
+            generation_key: "delivery:task-leg:0".into(),
+            resolution: Resolution::Absent,
+            evidence: "operator confirmed legacy input never reached engine".into(),
+            charged_units: None,
+        },
+        now(125),
+    )
+    .unwrap()
+    .expect("resolve legacy delivery_no=0");
+
+    let inp_state: i64 = rdb
+        .connection()
+        .query_row(
+            "SELECT state FROM logical_input WHERE task_id = 'task-leg' AND logical_input_id = 'linp-legacy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inp_state, 8);
+
+    let done = rdb
+        .reconcile_restored_state_tx(
+            &inst,
+            &RestoreReconcile { operator: "mgr-1".into(), ..Default::default() },
+            now(130),
+        )
+        .unwrap()
+        .expect("commit reconcile");
+    assert!(done.committed);
+    rdb.activate_restored_home_tx(&inst, "mgr-1", now(140)).unwrap().expect("activate");
+}
+
+/// Round-2 P1 #9: Mutating ONLY the persisted `body` of a pending OR rejected proposal after
+/// `AfterVerifyBeforeSwitch` (leaving `content_digest` column untouched!) MUST be caught on resume!
+#[test]
+fn m1_migration_rehashes_persisted_pending_and_rejected_proposal_bodies_before_switch() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let m1_path = tmp.path().join("m1.db");
+    create_sample_m1_db(&m1_path, &repo_dir);
+
+    let mut device_map = BTreeMap::new();
+    device_map.insert("dev-local".into(), "dev-home-1".into());
+
+    for (label, prop_id, tampered_body) in [
+        (
+            "pending",
+            "sprop-pending",
+            json!({
+                "title": "Tampered Pending Title",
+                "content": "Injected malicious instruction",
+                "source": "worker_proposal",
+                "version": 2,
+                "requires_reapproval": true
+            })
+            .to_string(),
+        ),
+        (
+            "rejected",
+            "sprop-rejected",
+            json!({
+                "status": "rejected",
+                "version": 1,
+                "linked_memory_id": null,
+                "tampered": true
+            })
+            .to_string(),
+        ),
+    ] {
+        let run_dir = TempDir::new().unwrap();
+        let ks = Arc::new(MemoryMasterKeyStore::new());
+        let mut home = init_home(
+            &run_dir.path().join("home"),
+            &format!("ws-r9-{label}"),
+            &format!("home-r9-{label}"),
+            vec![device("dev-home-1", &[Role::Manage, Role::Read])],
+        );
+        let mut pdb =
+            PrivateMemoryDb::open(run_dir.path().join("private.db"), "dev-home-1", Durability::Off, ks)
+                .unwrap();
+
+        let binding = format!("bind-r9-{label}");
+        assert!(
+            migrate_m1_db_scope_first_with_fault(
+                &m1_path,
+                &mut home,
+                &mut pdb,
+                &device_map,
+                &binding,
+                Some(M1MigrationFault::AfterVerifyBeforeSwitch),
+            )
+            .is_err()
+        );
+
+        // Mutate ONLY `memory_proposal.body` (leaving `content_digest`, `state`, `version` UNTOUCHED!).
+        let changed = home
+            .connection()
+            .execute(
+                "UPDATE memory_proposal SET body = ?2 WHERE proposal_id = ?1",
+                params![prop_id, tampered_body],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+
+        let resume = migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, &binding);
+        assert!(
+            resume.is_err(),
+            "resume MUST detect body-only tampering on {label} proposal '{prop_id}' even with untouched content_digest!"
+        );
+        let stage: String = home
+            .connection()
+            .query_row("SELECT stage FROM import_run WHERE source_binding_id = ?1", [&binding], |r| r.get(0))
+            .unwrap();
+        assert_ne!(stage, "switched");
+    }
+}
+
+/// Round-2 P1 #11: Reopening a feed snapshot with a SMALLER `negotiated_max_frame` (e.g. 1024 B
+/// vs cached > 1024 B pages) MUST create a separate snapshot whose every page is `<= 1024` bytes
+/// while preserving the earlier snapshot's cursor and `H+1` compaction pin!
+#[test]
+fn snapshot_reopen_with_smaller_negotiated_max_frame_creates_separate_snapshot_preserving_cursor() {
+    let tmp = TempDir::new().unwrap();
+    let home_dir = tmp.path().join("home");
+    let home = init_home(
+        &home_dir,
+        "ws-r11",
+        "home-r11",
+        vec![device("dev-1", &[Role::Read, Role::Submit, Role::Manage])],
+    );
+    let who = Identity { workspace: "ws-r11".into(), device: "dev-1".into() };
+    let feed = Feed::Directory;
+
+    {
+        let conn = home.connection();
+        // Seed 60 items (~200 bytes each => ~12 KiB on a 512 KiB page, requiring multiple <= 1024 B pages).
+        for i in 1..=60u64 {
+            let ev = v1::Event {
+                feed: feed.to_string(),
+                generation: 1,
+                seq: i,
+                cause: String::new(),
+                kind: Some(v1::event::Kind::TaskChanged(v1::TaskChanged {
+                    task: format!("task-{i:04}"),
+                    rev: 1,
+                    state: TaskState::Queued as i32,
+                    session: "s1".into(),
+                    reason: format!("Payload-{i:04}-{}", "x".repeat(120)),
+                    runner: String::new(),
+                })),
+            };
+            let bytes = wovra_protocol::encode_event(&ev);
+            let key = wovra_protocol::item_key(&ev).unwrap();
+            conn.execute(
+                "INSERT INTO event (feed, seq, at_ms, body) VALUES (?1, ?2, ?3, ?4)",
+                params![feed.to_string(), i as i64, (i * 10) as i64, &bytes],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item (feed, key, seq, body) VALUES (?1, ?2, ?3, ?4)",
+                params![feed.to_string(), key, i as i64, &bytes],
+            )
+            .unwrap();
+        }
+        let f_body = serde_json::to_string(&wovra_core::home::FeedState {
+            generation: 1,
+            seq: 60,
+            trimmed: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        conn.execute("INSERT OR REPLACE INTO feed (name, body) VALUES (?1, ?2)", [feed.to_string(), f_body])
+            .unwrap();
+    }
+    let mut home = HomeDb::open(&home_dir, Durability::Off).unwrap();
+
+    // 1. Open at 512 KiB -> single page > 1024 bytes!
+    let m_big = home
+        .open_feed_snapshot_with_max_frame(&who, &feed, 1, 64, 500, SNAPSHOT_MAX_PAGE_BYTES, now(100))
+        .unwrap()
+        .expect("open big snapshot");
+    let big_p1 = home.feed_snapshot_page(&who, &m_big.snapshot_id, "", now(110)).unwrap().expect("big p1");
+    assert!(big_p1.body.len() > 1024, "big snapshot page should exceed 1024 bytes");
+
+    // 2. Reopen SAME (device, feed, gen, sub) with negotiated_max_frame = 1024 bytes!
+    let m_small = home
+        .open_feed_snapshot_with_max_frame(&who, &feed, 1, 64, 500, 1024, now(120))
+        .unwrap()
+        .expect("open small snapshot");
+    assert_ne!(
+        m_small.snapshot_id, m_big.snapshot_id,
+        "smaller negotiated_max_frame must NOT reuse oversized cached pages"
+    );
+    assert!(m_small.page_count > 1, "1024-byte cap must split into multiple pages");
+
+    // Walk EVERY page of m_small and verify every encoded page <= 1024 bytes!
+    let mut cursor = String::new();
+    let mut seen_pages = 0u64;
+    loop {
+        let p = home
+            .feed_snapshot_page(&who, &m_small.snapshot_id, &cursor, now(125 + seen_pages))
+            .unwrap()
+            .expect("small page");
+        assert!(
+            p.body.len() <= 1024,
+            "page {} exceeded negotiated_max_frame 1024: {} bytes",
+            p.page_no,
+            p.body.len()
+        );
+        seen_pages += 1;
+        if p.last {
+            break;
+        }
+        cursor = p.last_key;
+    }
+    assert_eq!(seen_pages, m_small.page_count);
+
+    // 3. Earlier big snapshot's cursor MUST STILL be valid and readable!
+    let big_p1_again = home
+        .feed_snapshot_page(&who, &m_big.snapshot_id, "", now(200))
+        .unwrap()
+        .expect("earlier big snapshot cursor must survive smaller-frame reopen");
+    assert_eq!(big_p1_again.body, big_p1.body);
 }

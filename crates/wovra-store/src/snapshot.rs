@@ -331,20 +331,29 @@ impl HomeDb {
         // Drop only expired snapshots first.
         tx.execute("DELETE FROM feed_snapshot WHERE expires_at_mono <= ?1", [now.mono_ms as i64])?;
 
-        // Reuse an unexpired matching snapshot for (device_id, feed, generation, subscription,
-        // policy_generation) without invalidating its earlier cursor or H+1 retention!
+        // Reuse an unexpired matching snapshot for (device_id, feed, max_frame_bytes, generation,
+        // subscription, policy_generation) ONLY when every cached page fits within `frame_cap`,
+        // without invalidating any earlier cursor or H+1 retention pin!
         let existing_snap = tx
-            .prepare_cached(&format!("{MANIFEST} WHERE device_id = ?1 AND feed = ?2"))?
-            .query_row([&who.device, &name], manifest_row)
+            .prepare_cached(&format!(
+                "{MANIFEST} WHERE device_id = ?1 AND feed = ?2 AND max_frame_bytes = ?3"
+            ))?
+            .query_row(params![&who.device, &name, frame_cap as i64], manifest_row)
             .optional()?;
         if let Some(mut existing) = existing_snap {
+            let max_page_bytes: i64 = tx.query_row(
+                "SELECT coalesce(max(length(body)), 0) FROM feed_snapshot_page WHERE snapshot_id = ?1",
+                [&existing.snapshot_id],
+                |r| r.get(0),
+            )?;
             let matches = existing.home_id == ws.home_id
                 && existing.home_epoch == ws.epoch
                 && existing.generation == f.generation
                 && existing.subscription == subscription
                 && existing.policy_generation == ws.policy_generation
                 && f.trimmed <= existing.watermark_h
-                && now.mono_ms < existing.expires_at_mono;
+                && now.mono_ms < existing.expires_at_mono
+                && (max_page_bytes as usize) <= frame_cap;
             if matches {
                 existing.expires_in_ms = existing.expires_at_mono.saturating_sub(now.mono_ms);
                 existing.external_refs = load_external_refs(&tx, &existing)?;
@@ -497,8 +506,8 @@ impl HomeDb {
         }
 
         tx.execute(
-            "DELETE FROM feed_snapshot WHERE device_id = ?1 AND feed = ?2",
-            params![m.device_id, m.feed],
+            "DELETE FROM feed_snapshot WHERE device_id = ?1 AND feed = ?2 AND max_frame_bytes = ?3",
+            params![m.device_id, m.feed, frame_cap as i64],
         )?;
         loop {
             let held: i64 =
@@ -514,8 +523,8 @@ impl HomeDb {
         }
         tx.execute(
             "INSERT INTO feed_snapshot (snapshot_id, home_id, home_epoch, device_id, feed, generation, subscription, watermark_h,
-               policy_generation, expires_at_mono, page_count, total_items, snapshot_sha256, retained_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+               policy_generation, expires_at_mono, page_count, total_items, snapshot_sha256, retained_bytes, max_frame_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 m.snapshot_id,
                 m.home_id,
@@ -530,7 +539,8 @@ impl HomeDb {
                 m.page_count as i64,
                 m.total_items as i64,
                 &m.snapshot_sha256[..],
-                bytes as i64
+                bytes as i64,
+                frame_cap as i64
             ],
         )?;
         for (i, (after, last, digest, body)) in pages.iter().enumerate() {

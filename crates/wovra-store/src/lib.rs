@@ -34,7 +34,7 @@ pub use jobs::{
     NewVerificationJob, OnlineVerifier, PathLock, ReleaseEvidence, ReleaseOutcome, ReportAck, RunnerSlot,
     UnprovenStop, VerificationJob, VerificationJobIdentity, VerificationJobKind, VerificationJobLease,
     VerificationJobState, VerificationTrust, VerifierEligibility, VerifierFacts, WorkspacePolicy,
-    host_fingerprint, job_result_digest,
+    compute_test_digest, host_fingerprint, job_result_digest,
 };
 pub use m1_migrate::{
     ArchivedM1Graph, LocalQuarantineItem, M1MigrationBlocker, M1MigrationFault, M1MigrationOutcome,

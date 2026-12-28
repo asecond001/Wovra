@@ -250,18 +250,31 @@ fn scan(tx: &Transaction<'_>, instance: &str, now_wall_ms: u64) -> Result<()> {
     // Handed to an engine without a confirmation that it was taken.
     add("SELECT ?1, 'intent', logical_input_id, 'delivery:' || task_id || ':' || delivery_no, 1, NULL, '{}'
          FROM input_delivery_attempt WHERE state IN (2, 3, 6)")?;
+    // Legacy UNCERTAIN logical_input rows that have no open input_delivery_attempt row (delivery_no = 0).
+    add("SELECT ?1, 'intent', l.logical_input_id, 'delivery:' || l.task_id || ':0', 1, NULL, '{}'
+         FROM logical_input l
+         WHERE l.state = 6
+           AND NOT EXISTS (
+             SELECT 1 FROM input_delivery_attempt d
+             WHERE d.task_id = l.task_id AND d.logical_input_id = l.logical_input_id AND d.state IN (2, 3, 6)
+           )")?;
     // A permission that was used although nothing records for what.
     add("SELECT ?1, 'intent', a.approval_id, 'send:' || a.consumed_send_gen, 1, NULL, '{}'
          FROM approval_v2 a JOIN effect_v2 e USING (effect_id) WHERE a.state = 4 AND e.state IN (1, 2)")?;
     add("SELECT ?1, 'expired_approval', approval_id, 'policy:' || policy_generation, 0, NULL, '{}'
          FROM approval_v2 WHERE state IN (1, 2)")?;
     tx.execute("UPDATE approval_v2 SET state = 5 WHERE state IN (1, 2)", [])?;
-    // Isolate any memory scope lacking a verified post-backup deletion watermark:
+    // Isolate ANY memory or proposal scope lacking a verified post-backup deletion watermark:
     // persist in `isolated_memory_scope`, mark `memory.isolated = 1`, and remove from `memory_fts`
-    // so search, sync, and injection all exclude it until explicitly cleared.
+    // so search, proposals, sync, and injection all exclude it until explicitly cleared.
     let missing_scopes: Vec<(String, String)> = {
         let mut st = tx.prepare(
-            "SELECT DISTINCT m.scope_kind, m.scope_id FROM memory m
+            "SELECT DISTINCT m.scope_kind, m.scope_id
+             FROM (
+               SELECT scope_kind, scope_id FROM memory
+               UNION
+               SELECT scope_kind, scope_id FROM memory_proposal
+             ) m
              WHERE NOT EXISTS (
                SELECT 1 FROM memory_scope_state s
                WHERE s.scope_kind = m.scope_kind AND s.scope_id = m.scope_id
@@ -366,19 +379,47 @@ fn verify_live_restore_instance(
     Ok(Ok((live_instance, stage, old_home_id, old_home_epoch as u64)))
 }
 
-/// Extracts the bound restore instance ID from `proof_json`.
-/// Accepts `"restore_instance_id"` or `"successor_restore_instance_id"`.
-fn proof_bound_instance_id(proof_json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(proof_json).ok()?;
-    let obj = v.as_object()?;
-    if obj.is_empty() {
-        return None;
+/// Validates ALL instance-binding fields inside `proof_json` strictly according to `proof_kind`:
+/// - Rejects any payload where both `restore_instance_id` and `successor_restore_instance_id` are
+///   present and disagree, or where either field is present with a non-string/empty value.
+/// - For `"sealed_receipt"`: REQUIRES `successor_restore_instance_id` (and if `restore_instance_id`
+///   is also present, it MUST equal `successor_restore_instance_id`).
+/// - For `"external_attestation"`: REQUIRES at least one of `restore_instance_id` or
+///   `successor_restore_instance_id` (and if both are present, they MUST agree).
+fn proof_bound_instance_id(proof_kind: &str, proof_json: &str) -> std::result::Result<String, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(proof_json).map_err(|_| "proof_json is not valid JSON".to_owned())?;
+    let Some(obj) = v.as_object().filter(|o| !o.is_empty()) else {
+        return Err("proof_json must be a non-empty JSON object".into());
+    };
+    let extract = |field: &str| -> std::result::Result<Option<&str>, String> {
+        match obj.get(field) {
+            None => Ok(None),
+            Some(val) => match val.as_str().filter(|s| !s.trim().is_empty()) {
+                Some(s) => Ok(Some(s)),
+                None => Err(format!("{field} must be a non-empty string")),
+            },
+        }
+    };
+    let primary = extract("restore_instance_id")?;
+    let successor = extract("successor_restore_instance_id")?;
+    if let (Some(a), Some(b)) = (primary, successor)
+        && a != b
+    {
+        return Err(format!(
+            "conflicting instance bindings in proof_json: restore_instance_id='{a}' vs successor_restore_instance_id='{b}'"
+        ));
     }
-    obj.get("restore_instance_id")
-        .or_else(|| obj.get("successor_restore_instance_id"))
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
+    match proof_kind {
+        "sealed_receipt" => successor
+            .map(str::to_owned)
+            .ok_or_else(|| "sealed_receipt proof_json must bind successor_restore_instance_id".into()),
+        "external_attestation" => primary.or(successor).map(str::to_owned).ok_or_else(|| {
+            "external_attestation proof_json must bind restore_instance_id or successor_restore_instance_id"
+                .into()
+        }),
+        _ => Err("unknown proof kind".into()),
+    }
 }
 
 impl HomeDb {
@@ -436,10 +477,9 @@ impl HomeDb {
         if !matches!(proof.proof_kind.as_str(), "sealed_receipt" | "external_attestation") {
             return Ok(Err(RestoreRefusal::InvalidProof("unknown proof kind".into())));
         }
-        let Some(bound_instance) = proof_bound_instance_id(&proof.proof_json) else {
-            return Ok(Err(RestoreRefusal::InvalidProof(
-                "proof_json must bind restore_instance_id or successor_restore_instance_id".into(),
-            )));
+        let bound_instance = match proof_bound_instance_id(&proof.proof_kind, &proof.proof_json) {
+            Ok(id) => id,
+            Err(why) => return Ok(Err(RestoreRefusal::InvalidProof(why))),
         };
         if bound_instance != instance {
             return Ok(Err(RestoreRefusal::InstanceMismatch { expected: bound_instance, actual: instance }));
@@ -617,7 +657,23 @@ impl HomeDb {
             }
         }
         let left = unresolved(&tx, &instance)?;
-        let committed = left.is_empty();
+        let no_unrepresented_blockers: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM budget_allowance WHERE state <> 'settled')
+               AND NOT EXISTS (SELECT 1 FROM budget_request WHERE state <> 'settled')
+               AND NOT EXISTS (SELECT 1 FROM effect_v2 WHERE state IN (3, 4))
+               AND NOT EXISTS (SELECT 1 FROM publish_authorization WHERE outcome IS NULL OR outcome = 4)
+               AND NOT EXISTS (SELECT 1 FROM input_delivery_attempt WHERE state IN (2, 3, 6))
+               AND NOT EXISTS (SELECT 1 FROM logical_input WHERE state = 6)
+               AND NOT EXISTS (SELECT 1 FROM verification_job WHERE state IN ('assigned', 'claimed'))",
+            [],
+            |r| r.get(0),
+        )?;
+        if left.is_empty() && !no_unrepresented_blockers {
+            return Ok(Err(RestoreRefusal::InvalidResolution(
+                "cannot commit reconcile: unrepresented blocking state remains unsettled".into(),
+            )));
+        }
+        let committed = left.is_empty() && no_unrepresented_blockers;
         if committed {
             tx.execute(
                 "UPDATE restore_reconcile_stage SET stage = 'reconciled', committed = 1,
@@ -659,6 +715,7 @@ impl HomeDb {
                AND NOT EXISTS (SELECT 1 FROM budget_allowance WHERE state <> 'settled')
                AND NOT EXISTS (SELECT 1 FROM budget_request WHERE state <> 'settled')
                AND NOT EXISTS (SELECT 1 FROM effect_v2 WHERE state IN (3, 4))
+               AND NOT EXISTS (SELECT 1 FROM publish_authorization WHERE outcome IS NULL OR outcome = 4)
                AND NOT EXISTS (SELECT 1 FROM input_delivery_attempt WHERE state IN (2, 3, 6))
                AND NOT EXISTS (SELECT 1 FROM logical_input WHERE state = 6)
                AND NOT EXISTS (SELECT 1 FROM verification_job WHERE state IN ('assigned', 'claimed'))",
@@ -838,21 +895,49 @@ fn resolve(
                 };
                 // INPUT_STATE_APPLIED = 4, INPUT_STATE_USER_SKIPPED = 8 (never auto-re-executes).
                 let to_state: i64 = if happened { 4 } else { 8 };
-                let updated_del = tx.execute(
-                    "UPDATE input_delivery_attempt SET state = ?4, updated_at_ms = ?5
-                     WHERE task_id = ?1 AND logical_input_id = ?2 AND delivery_no = ?3 AND state IN (2, 3, 6)",
-                    params![task_id, r.item_id, delivery_no, to_state, now.wall_ms as i64],
-                )?;
-                if updated_del == 0 {
-                    return Ok(Err("no matching open input_delivery_attempt for intent resolution".into()));
-                }
-                let updated_inp = tx.execute(
-                    "UPDATE logical_input SET state = ?3, updated_at_ms = ?4
-                     WHERE task_id = ?1 AND logical_input_id = ?2",
-                    params![task_id, r.item_id, to_state, now.wall_ms as i64],
-                )?;
-                if updated_inp == 0 {
-                    return Ok(Err("no matching logical_input for intent resolution".into()));
+                if delivery_no == 0 {
+                    // Legacy UNCERTAIN logical_input with no open input_delivery_attempt row.
+                    let has_open_delivery: bool = tx
+                        .prepare_cached(
+                            "SELECT 1 FROM input_delivery_attempt
+                             WHERE task_id = ?1 AND logical_input_id = ?2 AND state IN (2, 3, 6)",
+                        )?
+                        .exists([task_id, &r.item_id])?;
+                    if has_open_delivery {
+                        return Ok(Err(
+                            "delivery_no=0 resolution is only valid when no open input_delivery_attempt exists"
+                                .into(),
+                        ));
+                    }
+                    let updated_inp = tx.execute(
+                        "UPDATE logical_input SET state = ?3, updated_at_ms = ?4
+                         WHERE task_id = ?1 AND logical_input_id = ?2 AND state = 6",
+                        params![task_id, r.item_id, to_state, now.wall_ms as i64],
+                    )?;
+                    if updated_inp == 0 {
+                        return Ok(Err(
+                            "no matching UNCERTAIN logical_input for delivery_no=0 resolution".into()
+                        ));
+                    }
+                } else {
+                    let updated_del = tx.execute(
+                        "UPDATE input_delivery_attempt SET state = ?4, updated_at_ms = ?5
+                         WHERE task_id = ?1 AND logical_input_id = ?2 AND delivery_no = ?3 AND state IN (2, 3, 6)",
+                        params![task_id, r.item_id, delivery_no, to_state, now.wall_ms as i64],
+                    )?;
+                    if updated_del == 0 {
+                        return Ok(Err(
+                            "no matching open input_delivery_attempt for intent resolution".into()
+                        ));
+                    }
+                    let updated_inp = tx.execute(
+                        "UPDATE logical_input SET state = ?3, updated_at_ms = ?4
+                         WHERE task_id = ?1 AND logical_input_id = ?2",
+                        params![task_id, r.item_id, to_state, now.wall_ms as i64],
+                    )?;
+                    if updated_inp == 0 {
+                        return Ok(Err("no matching logical_input for intent resolution".into()));
+                    }
                 }
             } else if let Some(send_str) = r.generation_key.strip_prefix("send:") {
                 let Ok(send_gen) = send_str.parse::<i64>() else {
