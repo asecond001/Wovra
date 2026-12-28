@@ -488,8 +488,16 @@ impl PricingSchedule {
             }
             ReportedUsage::TotalTokens(total) => {
                 let pricing = self.model_pricing(model)?;
-                let max_rate = pricing.input_unit_per_token.max(pricing.output_unit_per_token);
-                let token_cost = total.checked_mul(max_rate).ok_or_else(|| {
+                // Only price a total_tokens-only usage report when input and output rates are
+                // identical (so the unknown input/output split cannot change the cost). Under
+                // unequal rates, keep the request in CostUnknown pending verified split billing.
+                if pricing.input_unit_per_token != pricing.output_unit_per_token {
+                    return Err(ProxyError::AmbiguousUsageAccounting(format!(
+                        "total_tokens-only usage ({total}) cannot be verified under unequal input/output rates ({}/{}) for model '{model}'",
+                        pricing.input_unit_per_token, pricing.output_unit_per_token
+                    )));
+                }
+                let token_cost = total.checked_mul(pricing.input_unit_per_token).ok_or_else(|| {
                     ProxyError::BudgetArithmeticOverflow("actual total token cost overflow".into())
                 })?;
                 pricing
@@ -843,11 +851,42 @@ impl BudgetSubAllowance {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestBudgetState {
-    Reserved { amount: u64 },
-    Committed { actual_cost: u64 },
+    Reserved {
+        amount: u64,
+    },
+    Committed {
+        actual_cost: u64,
+    },
     Released,
-    CostUnknown { reserved: u64, reason: String },
-    BudgetOverflowPendingReconciliation { reserved: u64, reported_actual: u64, reason: String },
+    CostUnknown {
+        reserved: u64,
+        reason: String,
+    },
+    BudgetOverflowPendingReconciliation {
+        reserved: u64,
+        reported_actual: Option<u64>,
+        usage_evidence: Option<String>,
+        reason: String,
+    },
+    ReconciledOverflow {
+        charged_from_sub_allowance: u64,
+        verified_total_cost: u64,
+        home_escalation_ref: String,
+    },
+}
+
+/// Explicit Home settlement decision for a `CostUnknown` or `BudgetOverflowPendingReconciliation`
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReconciliationDecision {
+    /// Settle with verified actual cost `<= reserved` (commits `verified_actual_cost`, returns
+    /// unused remainder, and unfreezes the attempt once no overflow entries remain).
+    CommitWithinReserve { verified_actual_cost: u64 },
+    /// Home-authorized overflow settlement when true billing exceeded the pre-reserved bound:
+    /// charges up to `reserved` from the local sub-allowance (strictly preserving local
+    /// conservation), records `home_escalation_ref` for Home's parent budget ledger, and
+    /// unfreezes the attempt once no overflow entries remain.
+    SettleOverflowEscalated { verified_total_cost: u64, home_escalation_ref: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -927,7 +966,7 @@ impl AttemptBudgetLedger {
                 RequestBudgetState::Reserved { .. } => {
                     Err(ProxyError::DuplicateInFlightRequest { request_id: request_id.to_owned() })
                 }
-                RequestBudgetState::Committed { .. } => {
+                RequestBudgetState::Committed { .. } | RequestBudgetState::ReconciledOverflow { .. } => {
                     Err(ProxyError::DuplicateCommittedRequest { request_id: request_id.to_owned() })
                 }
                 RequestBudgetState::Released => {
@@ -967,11 +1006,54 @@ impl AttemptBudgetLedger {
         Ok(amount)
     }
 
+    /// Records an overflow/arithmetic-overflow freeze for an in-flight `Reserved` request:
+    /// moves `reserved` into `locked_unknown_units`, sets `frozen_reason = Some(...)`, preserves
+    /// raw usage evidence, guarantees `spent + reserved + locked <= total_units`, and returns
+    /// `Err(ProxyError::BudgetOverflowPendingReconciliation)`.
+    fn record_overflow_freeze(
+        &mut self,
+        request_id: &str,
+        reported_actual: Option<u64>,
+        usage_evidence: Option<String>,
+        reason: String,
+    ) -> Result<()> {
+        let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() else {
+            return Err(ProxyError::InvalidConfig(format!(
+                "cannot freeze overflow for request '{request_id}' not in Reserved state"
+            )));
+        };
+        let next_reserved = self
+            .reserved_in_flight_units
+            .checked_sub(amount)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reserved_in_flight underflow".into()))?;
+        let next_locked = self
+            .locked_unknown_units
+            .checked_add(amount)
+            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("locked_unknown overflow".into()))?;
+        self.reserved_in_flight_units = next_reserved;
+        self.locked_unknown_units = next_locked;
+        self.frozen_reason = Some(reason.clone());
+        self.requests.insert(
+            request_id.to_owned(),
+            RequestBudgetState::BudgetOverflowPendingReconciliation {
+                reserved: amount,
+                reported_actual,
+                usage_evidence,
+                reason,
+            },
+        );
+        self.accounted_total()?;
+        Err(ProxyError::BudgetOverflowPendingReconciliation {
+            request_id: request_id.to_owned(),
+            reserved: amount,
+            reported_actual,
+        })
+    }
+
     /// Commits verified `actual_cost` strictly using checked arithmetic.
     /// If `actual_cost > reserved` or any checked operation overflows/exceeds `total_units`,
-    /// NEVER truncates or violates conservation: locks `reserved` into `locked_unknown_units`,
-    /// records `BudgetOverflowPendingReconciliation`, freezes the attempt, and returns `Err`.
-    fn commit(&mut self, request_id: &str, actual_cost: u64) -> Result<()> {
+    /// NEVER truncates or violates conservation: delegates to [`Self::record_overflow_freeze`].
+    fn commit(&mut self, request_id: &str, actual_cost: u64, usage_evidence: Option<String>) -> Result<()> {
         let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() else {
             return Err(ProxyError::InvalidConfig(format!(
                 "cannot commit request '{request_id}' not in Reserved state"
@@ -1001,27 +1083,7 @@ impl AttemptBudgetLedger {
         };
 
         if let Some(reason) = overflow_reason {
-            let next_locked = self
-                .locked_unknown_units
-                .checked_add(amount)
-                .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("locked_unknown overflow".into()))?;
-            self.reserved_in_flight_units = next_reserved;
-            self.locked_unknown_units = next_locked;
-            self.frozen_reason = Some(reason.clone());
-            self.requests.insert(
-                request_id.to_owned(),
-                RequestBudgetState::BudgetOverflowPendingReconciliation {
-                    reserved: amount,
-                    reported_actual: actual_cost,
-                    reason,
-                },
-            );
-            self.accounted_total()?;
-            return Err(ProxyError::BudgetOverflowPendingReconciliation {
-                request_id: request_id.to_owned(),
-                reserved: amount,
-                reported_actual: actual_cost,
-            });
+            return self.record_overflow_freeze(request_id, Some(actual_cost), usage_evidence, reason);
         }
 
         self.reserved_in_flight_units = next_reserved;
@@ -1067,49 +1129,106 @@ impl AttemptBudgetLedger {
         Ok(())
     }
 
-    /// Explicitly settles a `CostUnknown` entry once verified upstream billing arrives.
-    fn reconcile_cost_unknown(&mut self, request_id: &str, verified_actual_cost: u64) -> Result<()> {
-        let Some(RequestBudgetState::CostUnknown { reserved, .. }) = self.requests.get(request_id).cloned()
-        else {
-            return Err(ProxyError::InvalidConfig(format!(
-                "request '{request_id}' is not in CostUnknown state"
-            )));
-        };
-        if verified_actual_cost > reserved {
-            let reason = format!(
-                "reconciled actual cost {verified_actual_cost} exceeds locked reservation {reserved}"
-            );
-            self.frozen_reason = Some(reason.clone());
-            self.requests.insert(
-                request_id.to_owned(),
-                RequestBudgetState::BudgetOverflowPendingReconciliation {
-                    reserved,
-                    reported_actual: verified_actual_cost,
-                    reason,
-                },
-            );
-            return Err(ProxyError::BudgetOverflowPendingReconciliation {
-                request_id: request_id.to_owned(),
+    fn refresh_freeze_state(&mut self) {
+        let still_overflowed = self.requests.values().find_map(|state| match state {
+            RequestBudgetState::BudgetOverflowPendingReconciliation { reason, .. } => Some(reason.clone()),
+            _ => None,
+        });
+        self.frozen_reason = still_overflowed;
+    }
+
+    /// Explicitly settles either a `CostUnknown` OR `BudgetOverflowPendingReconciliation` entry
+    /// according to Home's [`ReconciliationDecision`].
+    fn reconcile_pending_request(
+        &mut self,
+        request_id: &str,
+        decision: ReconciliationDecision,
+    ) -> Result<()> {
+        let (reserved, existing_evidence) = match self.requests.get(request_id).cloned() {
+            Some(RequestBudgetState::CostUnknown { reserved, .. }) => (reserved, None),
+            Some(RequestBudgetState::BudgetOverflowPendingReconciliation {
                 reserved,
-                reported_actual: verified_actual_cost,
-            });
+                usage_evidence,
+                ..
+            }) => (reserved, usage_evidence),
+            _ => {
+                return Err(ProxyError::InvalidConfig(format!(
+                    "request '{request_id}' is not in CostUnknown or BudgetOverflowPendingReconciliation state"
+                )));
+            }
+        };
+
+        match decision {
+            ReconciliationDecision::CommitWithinReserve { verified_actual_cost } => {
+                if verified_actual_cost > reserved {
+                    let reason = format!(
+                        "reconciled actual cost {verified_actual_cost} exceeds locked reservation {reserved}"
+                    );
+                    self.frozen_reason = Some(reason.clone());
+                    self.requests.insert(
+                        request_id.to_owned(),
+                        RequestBudgetState::BudgetOverflowPendingReconciliation {
+                            reserved,
+                            reported_actual: Some(verified_actual_cost),
+                            usage_evidence: existing_evidence,
+                            reason,
+                        },
+                    );
+                    self.accounted_total()?;
+                    return Err(ProxyError::BudgetOverflowPendingReconciliation {
+                        request_id: request_id.to_owned(),
+                        reserved,
+                        reported_actual: Some(verified_actual_cost),
+                    });
+                }
+                let next_locked = self
+                    .locked_unknown_units
+                    .checked_sub(reserved)
+                    .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile lock underflow".into()))?;
+                let next_spent = self
+                    .spent_units
+                    .checked_add(verified_actual_cost)
+                    .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile spent overflow".into()))?;
+                self.locked_unknown_units = next_locked;
+                self.spent_units = next_spent;
+                self.requests.insert(
+                    request_id.to_owned(),
+                    RequestBudgetState::Committed { actual_cost: verified_actual_cost },
+                );
+                self.refresh_freeze_state();
+                self.accounted_total()?;
+                Ok(())
+            }
+            ReconciliationDecision::SettleOverflowEscalated { verified_total_cost, home_escalation_ref } => {
+                if home_escalation_ref.trim().is_empty() {
+                    return Err(ProxyError::InvalidConfig(
+                        "home_escalation_ref cannot be empty for overflow settlement".into(),
+                    ));
+                }
+                let charge_local = verified_total_cost.min(reserved);
+                let next_locked = self
+                    .locked_unknown_units
+                    .checked_sub(reserved)
+                    .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile lock underflow".into()))?;
+                let next_spent = self
+                    .spent_units
+                    .checked_add(charge_local)
+                    .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile spent overflow".into()))?;
+                self.locked_unknown_units = next_locked;
+                self.spent_units = next_spent;
+                self.requests.insert(
+                    request_id.to_owned(),
+                    RequestBudgetState::ReconciledOverflow {
+                        charged_from_sub_allowance: charge_local,
+                        verified_total_cost,
+                        home_escalation_ref,
+                    },
+                );
+                self.refresh_freeze_state();
+                self.accounted_total()?;
+                Ok(())
+            }
         }
-        let next_locked = self
-            .locked_unknown_units
-            .checked_sub(reserved)
-            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile lock underflow".into()))?;
-        let next_spent = self
-            .spent_units
-            .checked_add(verified_actual_cost)
-            .ok_or_else(|| ProxyError::BudgetArithmeticOverflow("reconcile spent overflow".into()))?;
-        self.locked_unknown_units = next_locked;
-        self.spent_units = next_spent;
-        self.requests.insert(
-            request_id.to_owned(),
-            RequestBudgetState::Committed { actual_cost: verified_actual_cost },
-        );
-        self.accounted_total()?;
-        Ok(())
     }
 
     fn snapshot(&self) -> BudgetSnapshot {
@@ -1339,7 +1458,7 @@ struct AttemptRuntime {
     allowed_models: BTreeSet<String>,
     revoked: AtomicBool,
     stop_line_triggered: AtomicBool,
-    cancel_tx: watch::Sender<bool>,
+    cancel_tx: watch::Sender<u64>,
     ledger: Mutex<AttemptBudgetLedger>,
 }
 
@@ -1349,7 +1468,8 @@ impl AttemptRuntime {
     }
 
     fn abort_all_streams(&self) {
-        let _ = self.cancel_tx.send(true);
+        let next = self.cancel_tx.borrow().wrapping_add(1);
+        let _ = self.cancel_tx.send(next);
     }
 }
 
@@ -1450,7 +1570,7 @@ impl StrictBrokerHandle {
             }
         }
         let token = generate_ephemeral_token()?;
-        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (cancel_tx, _cancel_rx) = watch::channel(0u64);
         let runtime = Arc::new(AttemptRuntime {
             token: token.clone(),
             attempt_id: reg.attempt_id.clone(),
@@ -1470,6 +1590,9 @@ impl StrictBrokerHandle {
                 .attempts
                 .lock()
                 .map_err(|_| ProxyError::InvalidConfig("attempts lock poisoned".into()))?;
+            if attempts.contains_key(&reg.attempt_id) {
+                return Err(ProxyError::AttemptAlreadyRegistered { attempt_id: reg.attempt_id });
+            }
             attempts.insert(reg.attempt_id.clone(), runtime);
         }
         Ok(AttemptChannelToken {
@@ -1545,12 +1668,13 @@ impl StrictBrokerHandle {
         Some(ledger.snapshot())
     }
 
-    /// Explicitly reconciles a `CostUnknown` request once verified upstream billing arrives.
-    pub fn reconcile_cost_unknown(
+    /// Explicitly reconciles a `CostUnknown` OR `BudgetOverflowPendingReconciliation` request
+    /// according to Home's [`ReconciliationDecision`].
+    pub fn reconcile_pending_request(
         &self,
         attempt_id: &str,
         request_id: &str,
-        verified_actual_cost: u64,
+        decision: ReconciliationDecision,
     ) -> Result<()> {
         let attempts = self
             .inner
@@ -1562,11 +1686,25 @@ impl StrictBrokerHandle {
             .ok_or_else(|| ProxyError::AttemptInactive { attempt_id: attempt_id.to_owned() })?;
         let mut ledger =
             rt.ledger.lock().map_err(|_| ProxyError::InvalidConfig("budget lock poisoned".into()))?;
-        let res = ledger.reconcile_cost_unknown(request_id, verified_actual_cost);
+        let res = ledger.reconcile_pending_request(request_id, decision);
         if matches!(res, Err(ProxyError::BudgetOverflowPendingReconciliation { .. })) {
             rt.abort_all_streams();
         }
         res
+    }
+
+    /// Convenience wrapper to settle a `CostUnknown` request within its locked reservation.
+    pub fn reconcile_cost_unknown(
+        &self,
+        attempt_id: &str,
+        request_id: &str,
+        verified_actual_cost: u64,
+    ) -> Result<()> {
+        self.reconcile_pending_request(
+            attempt_id,
+            request_id,
+            ReconciliationDecision::CommitWithinReserve { verified_actual_cost },
+        )
     }
 
     /// Redacts all vault secrets from `text`.
@@ -2107,15 +2245,14 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
     outbound_req.extend_from_slice(&canonical_body);
 
     // 9. Connect to pinned upstream & stream with instant cutoff supervision.
-    let mut cancel_rx = attempt.cancel_tx.subscribe();
-    let mut policy_gen_rx = inner.policy_gen_tx.subscribe();
-    let mut shutdown_rx = inner.shutdown_tx.subscribe();
+    let mut cutoff = StreamCutoff::new(
+        attempt.cancel_tx.subscribe(),
+        inner.policy_gen_tx.subscribe(),
+        attempt.policy_generation,
+        inner.shutdown_tx.subscribe(),
+    );
 
-    if !attempt.is_active()
-        || *cancel_rx.borrow()
-        || *policy_gen_rx.borrow() != attempt.policy_generation
-        || *shutdown_rx.borrow()
-    {
+    if !attempt.is_active() || cutoff.is_already_triggered() {
         release_reservation(&attempt, &request_id);
         write_json_error(&mut client, 403, "attempt_cancelled", "attempt cancelled").await;
         return;
@@ -2126,7 +2263,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
     let connect_fut = connect_upstream(&inner.upstream, inner.upstream_connect_timeout);
     let upstream_res = tokio::select! {
         biased;
-        _ = wait_for_cutoff(&mut cancel_rx, &mut policy_gen_rx, attempt.policy_generation, &mut shutdown_rx) => {
+        _ = cutoff.wait() => {
             release_reservation(&attempt, &request_id);
             let _ = client.shutdown().await;
             return;
@@ -2147,7 +2284,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
     // Transmit request bytes upstream. Once write begins, ambiguous failure => CostUnknown!
     let send_res = tokio::select! {
         biased;
-        _ = wait_for_cutoff(&mut cancel_rx, &mut policy_gen_rx, attempt.policy_generation, &mut shutdown_rx) => {
+        _ = cutoff.wait() => {
             mark_cost_unknown(&attempt, &request_id, "cancelled during upstream transmit");
             let _ = upstream.shutdown().await;
             let _ = client.shutdown().await;
@@ -2174,31 +2311,45 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
     }
 
     // Read upstream response headers + stream body under instant cutoff supervision.
-    let outcome = relay_upstream_response(
-        &mut upstream,
-        &mut client,
-        &mut cancel_rx,
-        &mut policy_gen_rx,
-        attempt.policy_generation,
-        &mut shutdown_rx,
-        inner.upstream_io_timeout,
-    )
-    .await;
+    let outcome =
+        relay_upstream_response(&mut upstream, &mut client, &mut cutoff, inner.upstream_io_timeout).await;
 
     match outcome {
         RelayOutcome::Completed { status, reported_usage, verified_zero_bill, buffered_response } => {
             // Determine verifiable actual cost; NEVER fabricate `Committed(reserved)` or assume `0`!
             let settle_result: Result<bool> = if verified_zero_bill && reported_usage.is_none() {
                 match attempt.ledger.lock() {
-                    Ok(mut ledger) => ledger.commit(&request_id, 0).map(|()| true),
+                    Ok(mut ledger) => ledger.commit(&request_id, 0, None).map(|()| true),
                     Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
                 }
             } else if let Some(usage) = reported_usage {
+                let evidence = usage.evidence_string();
                 match inner.pricing_schedule.compute_actual_cost(&model, &usage) {
                     Ok(actual_cost) => match attempt.ledger.lock() {
-                        Ok(mut ledger) => ledger.commit(&request_id, actual_cost).map(|()| true),
+                        Ok(mut ledger) => {
+                            ledger.commit(&request_id, actual_cost, Some(evidence)).map(|()| true)
+                        }
                         Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
                     },
+                    Err(ProxyError::BudgetArithmeticOverflow(msg)) => {
+                        // Arithmetic overflow computing actual cost MUST follow the EXACT SAME
+                        // atomic freeze + active-stream cancellation path as representable overflow!
+                        match attempt.ledger.lock() {
+                            Ok(mut ledger) => ledger
+                                .record_overflow_freeze(
+                                    &request_id,
+                                    None,
+                                    Some(evidence),
+                                    format!("actual cost arithmetic overflow: {msg}"),
+                                )
+                                .map(|()| true),
+                            Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
+                        }
+                    }
+                    Err(ProxyError::AmbiguousUsageAccounting(msg)) => {
+                        mark_cost_unknown(&attempt, &request_id, msg);
+                        Ok(false)
+                    }
                     Err(e) => {
                         mark_cost_unknown(
                             &attempt,
@@ -2242,7 +2393,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
                             409,
                             "budget_overflow_pending_reconciliation",
                             &format!(
-                                "request '{req_id}' reported actual cost {reported_actual} exceeding reserved bound {reserved}; attempt frozen pending reconciliation"
+                                "request '{req_id}' reported actual cost {reported_actual:?} exceeding reserved bound {reserved}; attempt frozen pending reconciliation"
                             ),
                         )
                         .await;
@@ -2261,8 +2412,16 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
             }
         }
         RelayOutcome::RedirectBlocked { status } => {
-            // Redirect blocked before model execution -> release reservation cleanly.
-            release_reservation(&attempt, &request_id);
+            // Request bytes were already transmitted upstream without verifiable usage or explicit
+            // zero-charge proof -> lock reservation in CostUnknown (NEVER Released!) so
+            // same-request_id retry is strictly refused!
+            mark_cost_unknown(
+                &attempt,
+                &request_id,
+                format!(
+                    "upstream returned blocked HTTP {status} redirect after request transmit without zero-bill proof"
+                ),
+            );
             let _ = upstream.shutdown().await;
             write_json_error(
                 &mut client,
@@ -2338,31 +2497,52 @@ impl Drop for ActiveStreamGuard<'_> {
     }
 }
 
-async fn wait_for_cutoff(
-    cancel_rx: &mut watch::Receiver<bool>,
-    policy_gen_rx: &mut watch::Receiver<u64>,
+struct StreamCutoff {
+    cancel_rx: watch::Receiver<u64>,
+    start_cancel_gen: u64,
+    policy_gen_rx: watch::Receiver<u64>,
     attempt_policy_gen: u64,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) {
-    if *cancel_rx.borrow() || *policy_gen_rx.borrow() != attempt_policy_gen || *shutdown_rx.borrow() {
-        return;
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl StreamCutoff {
+    fn new(
+        cancel_rx: watch::Receiver<u64>,
+        policy_gen_rx: watch::Receiver<u64>,
+        attempt_policy_gen: u64,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let start_cancel_gen = *cancel_rx.borrow();
+        Self { cancel_rx, start_cancel_gen, policy_gen_rx, attempt_policy_gen, shutdown_rx }
     }
-    loop {
-        tokio::select! {
-            biased;
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    return;
+
+    fn is_already_triggered(&self) -> bool {
+        *self.cancel_rx.borrow() != self.start_cancel_gen
+            || *self.policy_gen_rx.borrow() != self.attempt_policy_gen
+            || *self.shutdown_rx.borrow()
+    }
+
+    async fn wait(&mut self) {
+        if self.is_already_triggered() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                res = self.cancel_rx.changed() => {
+                    if res.is_err() || *self.cancel_rx.borrow() != self.start_cancel_gen {
+                        return;
+                    }
                 }
-            }
-            res = policy_gen_rx.changed() => {
-                if res.is_err() || *policy_gen_rx.borrow() != attempt_policy_gen {
-                    return;
+                res = self.policy_gen_rx.changed() => {
+                    if res.is_err() || *self.policy_gen_rx.borrow() != self.attempt_policy_gen {
+                        return;
+                    }
                 }
-            }
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    return;
+                res = self.shutdown_rx.changed() => {
+                    if res.is_err() || *self.shutdown_rx.borrow() {
+                        return;
+                    }
                 }
             }
         }
@@ -2460,6 +2640,18 @@ enum ReportedUsage {
     TotalTokens(u64),
 }
 
+impl ReportedUsage {
+    fn evidence_string(&self) -> String {
+        match self {
+            Self::DirectUnits(u) => format!("direct_units={u}"),
+            Self::Split { input_tokens, output_tokens } => {
+                format!("input_tokens={input_tokens},output_tokens={output_tokens}")
+            }
+            Self::TotalTokens(t) => format!("total_tokens={t}"),
+        }
+    }
+}
+
 enum RelayOutcome {
     Completed {
         status: u16,
@@ -2486,10 +2678,7 @@ enum ResponseFraming {
 async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
     upstream: &mut U,
     client: &mut C,
-    cancel_rx: &mut watch::Receiver<bool>,
-    policy_gen_rx: &mut watch::Receiver<u64>,
-    attempt_policy_gen: u64,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    cutoff: &mut StreamCutoff,
     io_timeout: Duration,
 ) -> RelayOutcome {
     // 1. Read response headers.
@@ -2507,7 +2696,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
         }
         let read_step = tokio::select! {
             biased;
-            _ = wait_for_cutoff(cancel_rx, policy_gen_rx, attempt_policy_gen, shutdown_rx) => {
+            _ = cutoff.wait() => {
                 return RelayOutcome::Cancelled;
             }
             res = tokio::time::timeout(io_timeout, upstream.read(&mut tmp)) => res,
@@ -2649,7 +2838,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                 let to_read = remaining.min(tmp.len());
                 let step = tokio::select! {
                     biased;
-                    _ = wait_for_cutoff(cancel_rx, policy_gen_rx, attempt_policy_gen, shutdown_rx) => {
+                    _ = cutoff.wait() => {
                         return RelayOutcome::Cancelled;
                     }
                     res = tokio::time::timeout(io_timeout, upstream.read(&mut tmp[..to_read])) => res,
@@ -2750,7 +2939,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
 
                 let step = tokio::select! {
                     biased;
-                    _ = wait_for_cutoff(cancel_rx, policy_gen_rx, attempt_policy_gen, shutdown_rx) => {
+                    _ = cutoff.wait() => {
                         return RelayOutcome::Cancelled;
                     }
                     res = tokio::time::timeout(io_timeout, upstream.read(&mut tmp)) => res,
@@ -2794,7 +2983,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
             loop {
                 let step = tokio::select! {
                     biased;
-                    _ = wait_for_cutoff(cancel_rx, policy_gen_rx, attempt_policy_gen, shutdown_rx) => {
+                    _ = cutoff.wait() => {
                         return RelayOutcome::Cancelled;
                     }
                     res = tokio::time::timeout(io_timeout, upstream.read(&mut tmp)) => res,

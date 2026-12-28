@@ -55,6 +55,9 @@ pub enum ProxyError {
     #[error("missing or invalid attempt channel token")]
     UnauthorizedAttempt,
 
+    #[error("attempt '{attempt_id}' is already registered")]
+    AttemptAlreadyRegistered { attempt_id: String },
+
     #[error("attempt '{attempt_id}' is not active (revoked or stop-line triggered)")]
     AttemptInactive { attempt_id: String },
 
@@ -86,9 +89,12 @@ pub enum ProxyError {
     BudgetArithmeticOverflow(String),
 
     #[error(
-        "budget overflow pending reconciliation for request '{request_id}' (reserved={reserved}, reported_actual={reported_actual})"
+        "budget overflow pending reconciliation for request '{request_id}' (reserved={reserved}, reported_actual={reported_actual:?})"
     )]
-    BudgetOverflowPendingReconciliation { request_id: String, reserved: u64, reported_actual: u64 },
+    BudgetOverflowPendingReconciliation { request_id: String, reserved: u64, reported_actual: Option<u64> },
+
+    #[error("ambiguous or unverifiable usage accounting: {0}")]
+    AmbiguousUsageAccounting(String),
 
     #[error("attempt budget is frozen pending reconciliation: {reason}")]
     AttemptBudgetFrozen { reason: String },
