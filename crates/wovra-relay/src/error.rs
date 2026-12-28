@@ -32,11 +32,7 @@ pub enum RelayError {
     RateLimited { scope: &'static str },
 
     #[error("stale or out-of-order stream_gen on stream {stream_id}: got {got}, expected > {expected_gt}")]
-    StaleStreamGen {
-        stream_id: u32,
-        expected_gt: u64,
-        got: u64,
-    },
+    StaleStreamGen { stream_id: u32, expected_gt: u64, got: u64 },
 
     #[error("maximum active stream limit exceeded")]
     StreamLimitExceeded,
@@ -51,11 +47,7 @@ pub enum RelayError {
     FlowControlViolation(String),
 
     #[error("stream {stream_id} reset ({code:?}): {reason}")]
-    StreamReset {
-        stream_id: u32,
-        code: ResetCode,
-        reason: String,
-    },
+    StreamReset { stream_id: u32, code: ResetCode, reason: String },
 
     #[error("relay timeout: {0}")]
     Timeout(&'static str),

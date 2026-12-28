@@ -51,17 +51,14 @@ const HOME_REG_DOMAIN: &[u8] = b"wovra-relay-home-reg-v1\0";
 
 /// Current wall-clock timestamp in milliseconds since Unix epoch.
 pub fn now_wall_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Generate `n` cryptographically random bytes using `ring::rand::SystemRandom`.
 pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
     let rng = SystemRandom::new();
     let mut out = vec![0u8; n];
-    rng.fill(&mut out)
-        .map_err(|_| RelayError::Protocol("CSPRNG failure".into()))?;
+    rng.fill(&mut out).map_err(|_| RelayError::Protocol("CSPRNG failure".into()))?;
     Ok(out)
 }
 
@@ -103,9 +100,7 @@ pub struct RedactedTicket {
 
 impl RedactedTicket {
     pub fn new(secret: impl Into<String>) -> Self {
-        Self {
-            secret: secret.into(),
-        }
+        Self { secret: secret.into() }
     }
 
     /// Access the raw secret strictly for hashing or outbound header/frame encoding.
@@ -154,12 +149,7 @@ pub fn reject_ticket_in_query(uri: &http::Uri) -> Result<()> {
         return Ok(());
     }
     for pair in query.split('&') {
-        let key = pair
-            .split('=')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let key = pair.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
         if key.contains("ticket")
             || key.contains("token")
             || key.contains("auth")
@@ -169,9 +159,7 @@ pub fn reject_ticket_in_query(uri: &http::Uri) -> Result<()> {
             return Err(RelayError::TicketInQueryString);
         }
     }
-    Err(RelayError::Protocol(
-        "query parameters are not permitted on relay endpoints".into(),
-    ))
+    Err(RelayError::Protocol("query parameters are not permitted on relay endpoints".into()))
 }
 
 /// Strict scope separation between per-device stream tickets and temporary QR v2 pairing tickets.
@@ -197,9 +185,7 @@ impl TicketPurpose {
         match v.trim().to_ascii_lowercase().as_str() {
             "device" | "device_stream" => Ok(Self::DeviceStream),
             "pairing" => Ok(Self::Pairing),
-            other => Err(RelayError::Protocol(format!(
-                "invalid {HEADER_TICKET_PURPOSE} value '{other}'"
-            ))),
+            other => Err(RelayError::Protocol(format!("invalid {HEADER_TICKET_PURPOSE} value '{other}'"))),
         }
     }
 }
@@ -220,9 +206,7 @@ impl Drop for HomeRegistrationKey {
 
 impl fmt::Debug for HomeRegistrationKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HomeRegistrationKey")
-            .field("pubkey_b64", &self.public_key_b64())
-            .finish()
+        f.debug_struct("HomeRegistrationKey").field("pubkey_b64", &self.public_key_b64()).finish()
     }
 }
 
@@ -267,13 +251,7 @@ impl HomeRegistrationKey {
         let nonce = nonce.into();
         let pubkey_bytes = self.public_key_bytes();
         let pubkey_b64 = URL_SAFE_NO_PAD.encode(pubkey_bytes);
-        let msg = canonical_home_reg_bytes(
-            &home_route_id,
-            route_gen,
-            &pubkey_bytes,
-            timestamp_ms,
-            &nonce,
-        );
+        let msg = canonical_home_reg_bytes(&home_route_id, route_gen, &pubkey_bytes, timestamp_ms, &nonce);
         let sig = self.keypair.sign(&msg);
         HomeRegistrationProof {
             home_route_id,
@@ -305,8 +283,7 @@ fn canonical_home_reg_bytes(
     timestamp_ms: u64,
     nonce: &str,
 ) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(HOME_REG_DOMAIN.len() + home_route_id.len() + nonce.len() + 64);
+    let mut out = Vec::with_capacity(HOME_REG_DOMAIN.len() + home_route_id.len() + nonce.len() + 64);
     out.extend_from_slice(HOME_REG_DOMAIN);
     out.extend_from_slice(&(home_route_id.len() as u32).to_be_bytes());
     out.extend_from_slice(home_route_id.as_bytes());
@@ -327,10 +304,7 @@ pub struct ReplayProtector {
 
 impl ReplayProtector {
     pub fn new(ttl_ms: u64) -> Self {
-        Self {
-            seen: HashMap::new(),
-            ttl_ms,
-        }
+        Self { seen: HashMap::new(), ttl_ms }
     }
 
     /// Record `nonce` at `now_ms`, returning `Err(ReplayDetected)` if already seen.
@@ -342,12 +316,7 @@ impl ReplayProtector {
         }
         if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
             // Evict oldest entry to keep memory strictly bounded.
-            if let Some(oldest_key) = self
-                .seen
-                .iter()
-                .min_by_key(|(_, ts)| *ts)
-                .map(|(k, _)| k.clone())
-            {
+            if let Some(oldest_key) = self.seen.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone()) {
                 self.seen.remove(&oldest_key);
             }
         }
@@ -375,9 +344,7 @@ pub fn verify_home_registration(
     replay: &mut ReplayProtector,
 ) -> Result<[u8; 32]> {
     if proof.home_route_id != ctx.expected_home_route_id {
-        return Err(RelayError::AuthFailed(
-            "home_route_id mismatch in registration proof".into(),
-        ));
+        return Err(RelayError::AuthFailed("home_route_id mismatch in registration proof".into()));
     }
     if proof.route_gen == 0 || proof.route_gen < ctx.min_route_gen {
         return Err(RelayError::AuthFailed(format!(
@@ -387,9 +354,7 @@ pub fn verify_home_registration(
         )));
     }
     if proof.nonce.is_empty() || proof.nonce != ctx.expected_challenge_nonce {
-        return Err(RelayError::AuthFailed(
-            "registration challenge nonce mismatch".into(),
-        ));
+        return Err(RelayError::AuthFailed("registration challenge nonce mismatch".into()));
     }
     let skew = ctx.now_ms.abs_diff(proof.timestamp_ms);
     if skew > ctx.max_skew_ms {
@@ -457,22 +422,15 @@ impl IssuedTicketRecord {
             return Err(RelayError::Protocol("invalid ticket_id".into()));
         }
         if self.ticket_hash_sha256.len() != 64
-            || !self
-                .ticket_hash_sha256
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !self.ticket_hash_sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
-            return Err(RelayError::Protocol(
-                "ticket_hash_sha256 must be 64 lowercase hex chars".into(),
-            ));
+            return Err(RelayError::Protocol("ticket_hash_sha256 must be 64 lowercase hex chars".into()));
         }
         if self.route_gen == 0 {
             return Err(RelayError::Protocol("ticket route_gen must be >= 1".into()));
         }
         if self.max_concurrent_streams == 0 {
-            return Err(RelayError::Protocol(
-                "max_concurrent_streams must be >= 1".into(),
-            ));
+            return Err(RelayError::Protocol("max_concurrent_streams must be >= 1".into()));
         }
         if self.purpose == TicketPurpose::Pairing {
             let Some(exp) = self.expires_at_ms else {
@@ -633,9 +591,7 @@ impl TicketRegistry {
     pub fn issue_ticket(&mut self, record: IssuedTicketRecord, now_ms: u64) -> Result<()> {
         record.validate(now_ms)?;
         if self.revoked.contains(&record.ticket_id) {
-            return Err(RelayError::TicketRevoked {
-                ticket_id: record.ticket_id,
-            });
+            return Err(RelayError::TicketRevoked { ticket_id: record.ticket_id });
         }
         self.tickets.insert(record.ticket_id.clone(), record);
         Ok(())
@@ -668,11 +624,7 @@ impl TicketRegistry {
                 "overlap_window_ms {overlap_window_ms} exceeds max {MAX_ROUTE_ROTATION_OVERLAP_MS}"
             )));
         }
-        let old_gen = if self.current_route_gen > 0 {
-            Some(self.current_route_gen)
-        } else {
-            None
-        };
+        let old_gen = if self.current_route_gen > 0 { Some(self.current_route_gen) } else { None };
         let overlap_until_ms = now_ms.saturating_add(overlap_window_ms);
         self.previous_route_gen = old_gen.map(|g| (g, overlap_until_ms));
         self.current_route_gen = new_route_gen;
@@ -711,9 +663,7 @@ impl TicketRegistry {
         };
 
         if self.revoked.contains(&record.ticket_id) {
-            return Err(RelayError::TicketRevoked {
-                ticket_id: record.ticket_id.clone(),
-            });
+            return Err(RelayError::TicketRevoked { ticket_id: record.ticket_id.clone() });
         }
 
         if record.purpose != required_purpose {
@@ -726,10 +676,7 @@ impl TicketRegistry {
         if let Some(exp) = record.expires_at_ms
             && now_ms >= exp
         {
-            return Err(RelayError::AuthFailed(format!(
-                "ticket '{}' expired",
-                record.ticket_id
-            )));
+            return Err(RelayError::AuthFailed(format!("ticket '{}' expired", record.ticket_id)));
         }
 
         // Check route_gen against current or bounded overlap window.
@@ -773,11 +720,7 @@ pub fn validate_qr_v2_relay_separation(
             "QR v2 invite_token and pairing_route_ticket must be non-empty".into(),
         ));
     }
-    if bool::from(
-        invite_token
-            .as_bytes()
-            .ct_eq(pairing_route_ticket.expose_secret().as_bytes()),
-    ) {
+    if bool::from(invite_token.as_bytes().ct_eq(pairing_route_ticket.expose_secret().as_bytes())) {
         return Err(RelayError::TicketScopeViolation(
             "QR v2 invite_token and pairing_route_ticket must be strictly separated".into(),
         ));
@@ -811,18 +754,10 @@ mod tests {
     #[test]
     fn url_query_string_ticket_rejected() {
         let uri: http::Uri = "/v1/relay/client/home-1?ticket=secret123".parse().unwrap();
-        assert!(matches!(
-            reject_ticket_in_query(&uri),
-            Err(RelayError::TicketInQueryString)
-        ));
+        assert!(matches!(reject_ticket_in_query(&uri), Err(RelayError::TicketInQueryString)));
 
-        let uri2: http::Uri = "/v1/relay/client/home-1?pairing_route_ticket=abc"
-            .parse()
-            .unwrap();
-        assert!(matches!(
-            reject_ticket_in_query(&uri2),
-            Err(RelayError::TicketInQueryString)
-        ));
+        let uri2: http::Uri = "/v1/relay/client/home-1?pairing_route_ticket=abc".parse().unwrap();
+        assert!(matches!(reject_ticket_in_query(&uri2), Err(RelayError::TicketInQueryString)));
 
         let clean: http::Uri = "/v1/relay/client/home-1".parse().unwrap();
         assert!(reject_ticket_in_query(&clean).is_ok());
@@ -895,8 +830,7 @@ mod tests {
             TicketIssuer::issue_pairing_ticket("pair-1", 1, 60_000, now, 2).unwrap();
 
         let mut reg = TicketRegistry::new();
-        reg.apply_revocation_sync(1, 1, vec![], vec![dev_rec, pair_rec], now)
-            .unwrap();
+        reg.apply_revocation_sync(1, 1, vec![], vec![dev_rec, pair_rec], now).unwrap();
 
         // Pairing ticket rejected for DeviceStream!
         assert!(matches!(

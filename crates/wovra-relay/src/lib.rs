@@ -25,22 +25,20 @@ pub mod server;
 
 pub use auth::{
     AuthenticatedTicket, DEFAULT_REG_TIMESTAMP_SKEW_MS, HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE,
-    HomeRegistrationKey, HomeRegistrationProof, HomeRegistrationVerifyContext, IssuedTicketRecord, MAX_PAIRING_TICKET_TTL_MS,
-    MAX_ROUTE_ROTATION_OVERLAP_MS, RedactedTicket, ReplayProtector, RouteRotationResult,
-    TicketIssuer, TicketPurpose, TicketRegistry, now_wall_ms, redact_ticket_for_log,
+    HomeRegistrationKey, HomeRegistrationProof, HomeRegistrationVerifyContext, IssuedTicketRecord,
+    MAX_PAIRING_TICKET_TTL_MS, MAX_ROUTE_ROTATION_OVERLAP_MS, RedactedTicket, ReplayProtector,
+    RouteRotationResult, TicketIssuer, TicketPurpose, TicketRegistry, now_wall_ms, redact_ticket_for_log,
     reject_ticket_in_query, validate_qr_v2_relay_separation, verify_home_registration,
 };
 pub use client::{IncomingRelayStream, RelayClient, RelayHomeClient, TicketTransport};
 pub use do_contract::{DoHibernationStateMachine, OpenGateDecision, RelayState};
 pub use error::{RelayError, Result};
-pub use frame::{
-    ControlMessage, Frame, MAX_CONTROL_FRAME_BYTES, OpenMeta, RELAY_WIRE_VERSION, ResetCode,
-};
+pub use frame::{ControlMessage, Frame, MAX_CONTROL_FRAME_BYTES, OpenMeta, RELAY_WIRE_VERSION, ResetCode};
 pub use mux::{
-    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INITIAL_STREAM_WINDOW,
-    DEFAULT_MAX_FRAME_SLICE, DEFAULT_MAX_STREAMS, DEFAULT_MAX_TOTAL_MEMORY_BYTES,
-    DEFAULT_STALL_DISCONNECT_TIMEOUT, IncomingOpenRequest, MAX_STALL_DISCONNECT_TIMEOUT, MuxConfig,
-    MuxSession, RelayByteStream, SharedMemoryTracker, StreamResetHandle,
+    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INITIAL_STREAM_WINDOW, DEFAULT_MAX_FRAME_SLICE,
+    DEFAULT_MAX_STREAMS, DEFAULT_MAX_TOTAL_MEMORY_BYTES, DEFAULT_STALL_DISCONNECT_TIMEOUT,
+    IncomingOpenRequest, MAX_STALL_DISCONNECT_TIMEOUT, MuxConfig, MuxSession, RelayByteStream,
+    SharedMemoryTracker, StreamResetHandle,
 };
 pub use ratelimit::{BucketSpec, RelayRateLimitConfig, RelayRateLimiter};
 pub use server::{RelayMetricsSnapshot, RelayServer, RelayServerConfig};

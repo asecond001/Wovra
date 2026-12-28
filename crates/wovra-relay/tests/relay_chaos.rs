@@ -70,10 +70,7 @@ async fn chaos_full_window_bidirectional_backpressure_and_control_priority() {
     let mux_cfg = fast_mux_cfg(4096, 1024, Duration::from_secs(10));
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
@@ -82,14 +79,9 @@ async fn chaos_full_window_bidirectional_backpressure_and_control_priority() {
     let home_key = HomeRegistrationKey::generate().unwrap();
     let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-bp", 1, None, 8).unwrap();
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-bp", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    assert!(
-        home.sync_revocations(1, vec![], vec![dev_rec])
-            .await
-            .unwrap()
-    );
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-bp", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    assert!(home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap());
 
     let client = RelayClient::connect_tcp(
         addr,
@@ -158,11 +150,9 @@ async fn chaos_full_window_bidirectional_backpressure_and_control_priority() {
     let f2 = run_bidi(c_stream2, h_stream2, payload_c2h.clone(), payload_h2c.clone());
 
     let ((got_c1, got_h1), (got_c2, got_h2), ()) =
-        tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::join!(f1, f2, ctrl_fut)
-        })
-        .await
-        .expect("bidirectional full-window transfer deadlocked");
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(f1, f2, ctrl_fut) })
+            .await
+            .expect("bidirectional full-window transfer deadlocked");
 
     assert_eq!(got_h1, payload_c2h);
     assert_eq!(got_c1, payload_h2c);
@@ -181,10 +171,7 @@ async fn chaos_slow_peer_stall_disconnect_reclaims_memory_and_streams() {
     let mux_cfg = fast_mux_cfg(4096, 1024, stall_timeout);
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
@@ -193,12 +180,9 @@ async fn chaos_slow_peer_stall_disconnect_reclaims_memory_and_streams() {
     let home_key = HomeRegistrationKey::generate().unwrap();
     let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-stall", 1, None, 4).unwrap();
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-stall", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    home.sync_revocations(1, vec![], vec![dev_rec])
-        .await
-        .unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-stall", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap();
 
     let client = RelayClient::connect_tcp(
         addr,
@@ -230,10 +214,7 @@ async fn chaos_slow_peer_stall_disconnect_reclaims_memory_and_streams() {
     .expect("stalled stream must disconnect before timeout");
 
     let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(4),
-        "stall disconnect took too long: {elapsed:?}"
-    );
+    assert!(elapsed < Duration::from_secs(4), "stall disconnect took too long: {elapsed:?}");
     assert_eq!(write_err.kind(), std::io::ErrorKind::ConnectionReset);
 
     // Home side must also see reset (not hang forever) once it eventually attempts I/O.
@@ -241,10 +222,7 @@ async fn chaos_slow_peer_stall_disconnect_reclaims_memory_and_streams() {
     let home_res = tokio::time::timeout(Duration::from_secs(2), h_stream.read_to_end(&mut drain))
         .await
         .expect("home read should observe reset");
-    assert!(
-        home_res.is_err(),
-        "stalled peer must observe reset error, not clean EOF"
-    );
+    assert!(home_res.is_err(), "stalled peer must observe reset error, not clean EOF");
 
     drop(c_stream);
     drop(h_stream);
@@ -260,10 +238,7 @@ async fn chaos_half_close_fin_vs_abrupt_rst_and_tls_passthrough() {
     let mux_cfg = fast_mux_cfg(8192, 2048, Duration::from_secs(10));
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
@@ -272,12 +247,9 @@ async fn chaos_half_close_fin_vs_abrupt_rst_and_tls_passthrough() {
     let home_key = HomeRegistrationKey::generate().unwrap();
     let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-close", 1, None, 8).unwrap();
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-close", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    home.sync_revocations(1, vec![], vec![dev_rec])
-        .await
-        .unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-close", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap();
 
     let client = RelayClient::connect_tcp(
         addr,
@@ -340,9 +312,9 @@ async fn chaos_half_close_fin_vs_abrupt_rst_and_tls_passthrough() {
     {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert_der = rustls_pki_types::CertificateDer::from(cert.cert.der().to_vec());
-        let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
-            rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
-        );
+        let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+            cert.key_pair.serialize_der(),
+        ));
 
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -371,10 +343,8 @@ async fn chaos_half_close_fin_vs_abrupt_rst_and_tls_passthrough() {
         let connector = tokio_rustls::TlsConnector::from(client_cfg);
         let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
 
-        let (c_tls_res, h_tls_res) = tokio::join!(
-            connector.connect(server_name, c_raw),
-            acceptor.accept(h_raw)
-        );
+        let (c_tls_res, h_tls_res) =
+            tokio::join!(connector.connect(server_name, c_raw), acceptor.accept(h_raw));
         let mut c_tls = c_tls_res.expect("TLS 1.3 client handshake through blind relay");
         let mut h_tls = h_tls_res.expect("TLS 1.3 server handshake through blind relay");
 
@@ -408,10 +378,7 @@ async fn chaos_stale_and_out_of_order_stream_gen_rejected() {
     let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
@@ -420,12 +387,9 @@ async fn chaos_stale_and_out_of_order_stream_gen_rejected() {
     let home_key = HomeRegistrationKey::generate().unwrap();
     let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-gen", 1, None, 8).unwrap();
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-gen", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    home.sync_revocations(1, vec![], vec![dev_rec])
-        .await
-        .unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-gen", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap();
 
     let client = RelayClient::connect_tcp(
         addr,
@@ -439,10 +403,7 @@ async fn chaos_stale_and_out_of_order_stream_gen_rejected() {
     .unwrap();
 
     // Open stream 1 with stream_gen = 5 -> accepted.
-    let mut s1 = client
-        .open_stream_with_id_gen(1, 5, TicketPurpose::DeviceStream)
-        .await
-        .unwrap();
+    let mut s1 = client.open_stream_with_id_gen(1, 5, TicketPurpose::DeviceStream).await.unwrap();
     let mut h1 = home.accept_stream().await.unwrap().stream;
 
     // Out-of-order OPEN with stream_gen = 3 (< 5) -> MUST be rejected with StaleStreamGen!
@@ -452,13 +413,7 @@ async fn chaos_stale_and_out_of_order_stream_gen_rejected() {
         .err()
         .expect("out-of-order stream_gen < highest must fail");
     assert!(
-        matches!(
-            err_low,
-            RelayError::StreamReset {
-                code: ResetCode::StaleStreamGen,
-                ..
-            }
-        ),
+        matches!(err_low, RelayError::StreamReset { code: ResetCode::StaleStreamGen, .. }),
         "expected StaleStreamGen, got {err_low:?}"
     );
 
@@ -468,13 +423,7 @@ async fn chaos_stale_and_out_of_order_stream_gen_rejected() {
         .await
         .err()
         .expect("duplicate stream_gen == highest must fail");
-    assert!(matches!(
-        err_eq,
-        RelayError::StreamReset {
-            code: ResetCode::StaleStreamGen,
-            ..
-        }
-    ));
+    assert!(matches!(err_eq, RelayError::StreamReset { code: ResetCode::StaleStreamGen, .. }));
 
     // Zero stream_gen -> MUST be rejected with StaleStreamGen!
     let err_zero = client
@@ -482,13 +431,7 @@ async fn chaos_stale_and_out_of_order_stream_gen_rejected() {
         .await
         .err()
         .expect("stream_gen == 0 must fail");
-    assert!(matches!(
-        err_zero,
-        RelayError::StreamReset {
-            code: ResetCode::StaleStreamGen,
-            ..
-        }
-    ));
+    assert!(matches!(err_zero, RelayError::StreamReset { code: ResetCode::StaleStreamGen, .. }));
 
     // Inject a stale DATA frame targeting stream 1 with wrong stream_gen = 4 (current is 5).
     // Relay must reject the stale frame without corrupting stream 1's valid ciphertext!
@@ -509,10 +452,7 @@ async fn chaos_stale_and_out_of_order_stream_gen_rejected() {
     h1.shutdown().await.unwrap();
 
     // Strictly monotonic stream_gen = 6 still succeeds!
-    let mut s2 = client
-        .open_stream_with_id_gen(9, 6, TicketPurpose::DeviceStream)
-        .await
-        .unwrap();
+    let mut s2 = client.open_stream_with_id_gen(9, 6, TicketPurpose::DeviceStream).await.unwrap();
     let mut h2 = home.accept_stream().await.unwrap().stream;
     s2.write_all(b"gen-6-ok").await.unwrap();
     s2.shutdown().await.unwrap();
@@ -533,10 +473,7 @@ async fn chaos_single_device_revocation_isolates_target_only() {
     let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
@@ -550,12 +487,9 @@ async fn chaos_single_device_revocation_isolates_target_only() {
     let (offline_secret, offline_rec) =
         TicketIssuer::issue_device_ticket("dev-offline-good", 1, None, 4).unwrap();
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-rev", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    home.sync_revocations(1, vec![], vec![revoked_rec, online_rec, offline_rec])
-        .await
-        .unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-rev", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    home.sync_revocations(1, vec![], vec![revoked_rec, online_rec, offline_rec]).await.unwrap();
 
     // Connect dev-target-revoke and dev-online-good; leave dev-offline-good disconnected!
     let client_revoked = RelayClient::connect_tcp(
@@ -579,16 +513,10 @@ async fn chaos_single_device_revocation_isolates_target_only() {
     .await
     .unwrap();
 
-    let mut s_rev = client_revoked
-        .open_stream(TicketPurpose::DeviceStream)
-        .await
-        .unwrap();
+    let mut s_rev = client_revoked.open_stream(TicketPurpose::DeviceStream).await.unwrap();
     let mut h_rev = home.accept_stream().await.unwrap().stream;
 
-    let mut s_ok = client_online
-        .open_stream(TicketPurpose::DeviceStream)
-        .await
-        .unwrap();
+    let mut s_ok = client_online.open_stream(TicketPurpose::DeviceStream).await.unwrap();
     let mut h_ok = home.accept_stream().await.unwrap().stream;
 
     // Verify both active streams work prior to revocation.
@@ -602,10 +530,7 @@ async fn chaos_single_device_revocation_isolates_target_only() {
     assert_eq!(&buf, b"online-part-1");
 
     // Revoke ONLY `dev-target-revoke`!
-    let killed = home
-        .revoke_ticket("dev-target-revoke", Some("device lost".into()))
-        .await
-        .unwrap();
+    let killed = home.revoke_ticket("dev-target-revoke", Some("device lost".into())).await.unwrap();
     assert_eq!(killed, 1);
 
     // 1. Target device's active stream MUST die immediately with reset!
@@ -622,13 +547,7 @@ async fn chaos_single_device_revocation_isolates_target_only() {
         .await
         .err()
         .expect("revoked device OPEN must fail");
-    assert!(matches!(
-        reopen_err,
-        RelayError::StreamReset {
-            code: ResetCode::TicketRevoked,
-            ..
-        }
-    ));
+    assert!(matches!(reopen_err, RelayError::StreamReset { code: ResetCode::TicketRevoked, .. }));
     let reconnect_err = RelayClient::connect_tcp(
         addr,
         "home-rev",
@@ -661,10 +580,7 @@ async fn chaos_single_device_revocation_isolates_target_only() {
     )
     .await
     .unwrap();
-    let mut s_off = client_offline
-        .open_stream(TicketPurpose::DeviceStream)
-        .await
-        .unwrap();
+    let mut s_off = client_offline.open_stream(TicketPurpose::DeviceStream).await.unwrap();
     let mut h_off = home.accept_stream().await.unwrap().stream;
     s_off.write_all(b"offline-device-works").await.unwrap();
     s_off.shutdown().await.unwrap();
@@ -695,26 +611,18 @@ async fn chaos_do_hibernation_wake_blocks_all_opens_until_reregister_and_revocat
     let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
     let addr = server.local_addr();
 
     let home_key = HomeRegistrationKey::generate().unwrap();
-    let (valid_secret, valid_rec) =
-        TicketIssuer::issue_device_ticket("dev-valid", 1, None, 4).unwrap();
-    let (revoked_secret, revoked_rec) =
-        TicketIssuer::issue_device_ticket("dev-revoked", 1, None, 4).unwrap();
+    let (valid_secret, valid_rec) = TicketIssuer::issue_device_ticket("dev-valid", 1, None, 4).unwrap();
+    let (revoked_secret, revoked_rec) = TicketIssuer::issue_device_ticket("dev-revoked", 1, None, 4).unwrap();
 
     // Fresh start before Home registers: state is AwaitingHomeReregisterAndRevocationSync.
-    assert_eq!(
-        server.home_state("home-do"),
-        RelayState::AwaitingHomeReregisterAndRevocationSync
-    );
+    assert_eq!(server.home_state("home-do"), RelayState::AwaitingHomeReregisterAndRevocationSync);
     let pre_err = RelayClient::connect_tcp(
         addr,
         "home-do",
@@ -729,17 +637,10 @@ async fn chaos_do_hibernation_wake_blocks_all_opens_until_reregister_and_revocat
     assert!(matches!(pre_err, RelayError::RelayRecovering));
 
     // Initial Home registration + RevocationSync (both valid and soon-to-be-revoked connect).
-    let mut home1 = RelayHomeClient::connect_tcp(addr, "home-do", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        server.home_state("home-do"),
-        RelayState::AwaitingRevocationSync
-    );
-    home1
-        .sync_revocations(1, vec![], vec![valid_rec.clone(), revoked_rec.clone()])
-        .await
-        .unwrap();
+    let mut home1 =
+        RelayHomeClient::connect_tcp(addr, "home-do", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    assert_eq!(server.home_state("home-do"), RelayState::AwaitingRevocationSync);
+    home1.sync_revocations(1, vec![], vec![valid_rec.clone(), revoked_rec.clone()]).await.unwrap();
     assert_eq!(server.home_state("home-do"), RelayState::Active);
 
     let client_valid = RelayClient::connect_tcp(
@@ -764,19 +665,13 @@ async fn chaos_do_hibernation_wake_blocks_all_opens_until_reregister_and_revocat
     .unwrap();
 
     // Open an active stream before hibernation.
-    let mut pre_stream = client_valid
-        .open_stream(TicketPurpose::DeviceStream)
-        .await
-        .unwrap();
+    let mut pre_stream = client_valid.open_stream(TicketPurpose::DeviceStream).await.unwrap();
     let _pre_home_stream = home1.accept_stream().await.unwrap().stream;
 
     // Trigger DO hibernation wake-up!
     let killed = server.simulate_hibernation_wake("home-do");
     assert_eq!(killed, 1);
-    assert_eq!(
-        server.home_state("home-do"),
-        RelayState::AwaitingHomeReregisterAndRevocationSync
-    );
+    assert_eq!(server.home_state("home-do"), RelayState::AwaitingHomeReregisterAndRevocationSync);
 
     // Pre-existing stream MUST be reset with RELAY_RECOVERING.
     let mut tmp = Vec::new();
@@ -797,25 +692,15 @@ async fn chaos_do_hibernation_wake_blocks_all_opens_until_reregister_and_revocat
             .err()
             .expect("OPEN during hibernation wake must be hard-rejected");
         assert!(
-            matches!(
-                err,
-                RelayError::StreamReset {
-                    code: ResetCode::RelayRecovering,
-                    ..
-                }
-            ),
+            matches!(err, RelayError::StreamReset { code: ResetCode::RelayRecovering, .. }),
             "expected RelayRecovering, got {err:?}"
         );
     }
 
     // Phase 2 (Home completes Ed25519 re-registration ONLY, BEFORE RevocationSync):
-    let mut home2 = RelayHomeClient::connect_tcp(addr, "home-do", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        server.home_state("home-do"),
-        RelayState::AwaitingRevocationSync
-    );
+    let mut home2 =
+        RelayHomeClient::connect_tcp(addr, "home-do", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    assert_eq!(server.home_state("home-do"), RelayState::AwaitingRevocationSync);
 
     // STILL hard-rejected for BOTH valid and revoked clients!
     for c in [&client_valid, &client_revoked] {
@@ -825,34 +710,19 @@ async fn chaos_do_hibernation_wake_blocks_all_opens_until_reregister_and_revocat
             .err()
             .expect("OPEN before RevocationSync must still be hard-rejected");
         assert!(
-            matches!(
-                err,
-                RelayError::StreamReset {
-                    code: ResetCode::RelayRecovering,
-                    ..
-                }
-            ),
+            matches!(err, RelayError::StreamReset { code: ResetCode::RelayRecovering, .. }),
             "expected RelayRecovering before RevocationSync, got {err:?}"
         );
     }
 
     // Phase 3 (Home pushes authoritative RevocationSync marking `dev-revoked` revoked):
-    let active = home2
-        .sync_revocations(
-            2,
-            vec!["dev-revoked".into()],
-            vec![valid_rec, revoked_rec],
-        )
-        .await
-        .unwrap();
+    let active =
+        home2.sync_revocations(2, vec!["dev-revoked".into()], vec![valid_rec, revoked_rec]).await.unwrap();
     assert!(active);
     assert_eq!(server.home_state("home-do"), RelayState::Active);
 
     // Valid client OPEN now SUCCEEDS!
-    let mut post_stream = client_valid
-        .open_stream(TicketPurpose::DeviceStream)
-        .await
-        .unwrap();
+    let mut post_stream = client_valid.open_stream(TicketPurpose::DeviceStream).await.unwrap();
     let mut post_home = home2.accept_stream().await.unwrap().stream;
     post_stream.write_all(b"post-recovery-ok").await.unwrap();
     post_stream.shutdown().await.unwrap();
@@ -868,13 +738,7 @@ async fn chaos_do_hibernation_wake_blocks_all_opens_until_reregister_and_revocat
         .err()
         .expect("revoked client must remain rejected after RevocationSync");
     assert!(
-        matches!(
-            rev_open_err,
-            RelayError::StreamReset {
-                code: ResetCode::TicketRevoked,
-                ..
-            }
-        ),
+        matches!(rev_open_err, RelayError::StreamReset { code: ResetCode::TicketRevoked, .. }),
         "expected TicketRevoked, got {rev_open_err:?}"
     );
 
@@ -906,10 +770,7 @@ async fn security_ticket_redaction_and_url_query_rejection() {
     let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
@@ -932,18 +793,12 @@ async fn security_ticket_redaction_and_url_query_rejection() {
     );
     for text in [&disp, &dbg, &ctrl_dbg] {
         assert!(!text.contains(&raw_secret), "raw secret leaked in: {text}");
-        assert!(
-            !text.contains(&raw_secret[8..24]),
-            "secret substring leaked in: {text}"
-        );
+        assert!(!text.contains(&raw_secret[8..24]), "secret substring leaked in: {text}");
     }
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-log", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    home.sync_revocations(1, vec![], vec![dev_rec])
-        .await
-        .unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-log", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap();
 
     // 2. Passing ticket in URL query string MUST be hard-rejected with HTTP 400!
     for query_param in [
@@ -954,14 +809,9 @@ async fn security_ticket_redaction_and_url_query_rejection() {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let url = format!("ws://{addr}/v1/relay/client/home-log?{query_param}");
         let req = url.into_client_request().unwrap();
-        let err = client_async(req, tcp)
-            .await
-            .expect_err("URL query string ticket must be rejected");
+        let err = client_async(req, tcp).await.expect_err("URL query string ticket must be rejected");
         let err_str = err.to_string();
-        assert!(
-            err_str.contains("400"),
-            "expected HTTP 400 rejection for query ticket, got: {err_str}"
-        );
+        assert!(err_str.contains("400"), "expected HTTP 400 rejection for query ticket, got: {err_str}");
     }
 
     // 3. Connect cleanly via header and first control frame, then verify server diagnostic logs
@@ -990,14 +840,8 @@ async fn security_ticket_redaction_and_url_query_rejection() {
     let logs = server.diagnostic_logs();
     assert!(!logs.is_empty(), "expected sanitized diagnostic log entries");
     for line in &logs {
-        assert!(
-            !line.contains(&raw_secret),
-            "raw secret leaked into relay log: {line}"
-        );
-        assert!(
-            !line.contains(&raw_secret[8..24]),
-            "secret substring leaked into relay log: {line}"
-        );
+        assert!(!line.contains(&raw_secret), "raw secret leaked into relay log: {line}");
+        assert!(!line.contains(&raw_secret[8..24]), "secret substring leaked into relay log: {line}");
     }
 
     c_hdr.close();
@@ -1031,8 +875,7 @@ async fn security_pairing_ticket_scope_rate_limit_and_planned_rotation() {
     let now = now_wall_ms();
     let home_key = HomeRegistrationKey::generate().unwrap();
     let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-rot", 1, None, 4).unwrap();
-    let (pair_secret, pair_rec) =
-        TicketIssuer::issue_pairing_ticket("pair-1", 1, 60_000, now, 2).unwrap();
+    let (pair_secret, pair_rec) = TicketIssuer::issue_pairing_ticket("pair-1", 1, 60_000, now, 2).unwrap();
 
     // Validate QR v2 separation: invite_token must never equal pairing_route_ticket.
     let fp = "a".repeat(64);
@@ -1045,12 +888,9 @@ async fn security_pairing_ticket_scope_rate_limit_and_planned_rotation() {
             .is_ok()
     );
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-pair", 1, &home_key, mux_cfg.clone())
-        .await
-        .unwrap();
-    home.sync_revocations(1, vec![], vec![dev_rec, pair_rec])
-        .await
-        .unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-pair", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    home.sync_revocations(1, vec![], vec![dev_rec, pair_rec]).await.unwrap();
 
     // 1. `pairing_route_ticket` MUST NOT be usable as `DeviceStream` auth!
     let wrong_scope = RelayClient::connect_tcp(
@@ -1084,10 +924,7 @@ async fn security_pairing_ticket_scope_rate_limit_and_planned_rotation() {
         .expect("pairing session must reject DeviceStream OPEN");
     assert!(matches!(
         open_wrong_purpose,
-        RelayError::StreamReset {
-            code: ResetCode::TicketScopeViolation,
-            ..
-        }
+        RelayError::StreamReset { code: ResetCode::TicketScopeViolation, .. }
     ));
 
     // Token 1 was consumed on connect, Token 2 consumed on first Pairing OPEN -> succeeds.
@@ -1106,13 +943,7 @@ async fn security_pairing_ticket_scope_rate_limit_and_planned_rotation() {
         .await
         .err()
         .expect("pairing_route_ticket must enforce tight rate limit");
-    assert!(matches!(
-        rl_err,
-        RelayError::StreamReset {
-            code: ResetCode::RateLimited,
-            ..
-        }
-    ));
+    assert!(matches!(rl_err, RelayError::StreamReset { code: ResetCode::RateLimited, .. }));
 
     // 3. Planned rotation: gen 1 -> gen 2 with 250ms bounded overlap window.
     let rot = home.rotate_route_gen(2, 250).await.unwrap();
@@ -1176,18 +1007,14 @@ async fn chaos_stop_line_abort_and_idle_timeout() {
         mux_cfg.stop_line_timeout = Some(Duration::from_millis(250));
         let server = RelayServer::bind(
             loopback(),
-            RelayServerConfig {
-                mux: mux_cfg.clone(),
-                ..RelayServerConfig::default()
-            },
+            RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
         )
         .await
         .unwrap();
         let addr = server.local_addr();
 
         let home_key = HomeRegistrationKey::generate().unwrap();
-        let (dev_secret, dev_rec) =
-            TicketIssuer::issue_device_ticket("dev-stopline", 1, None, 4).unwrap();
+        let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-stopline", 1, None, 4).unwrap();
 
         let mut home = RelayHomeClient::connect_tcp(
             addr,
@@ -1198,9 +1025,7 @@ async fn chaos_stop_line_abort_and_idle_timeout() {
         )
         .await
         .unwrap();
-        home.sync_revocations(1, vec![], vec![dev_rec])
-            .await
-            .unwrap();
+        home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap();
 
         let client = RelayClient::connect_tcp(
             addr,
@@ -1237,18 +1062,14 @@ async fn chaos_stop_line_abort_and_idle_timeout() {
         mux_cfg.idle_timeout = Duration::from_millis(250);
         let server = RelayServer::bind(
             loopback(),
-            RelayServerConfig {
-                mux: mux_cfg.clone(),
-                ..RelayServerConfig::default()
-            },
+            RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
         )
         .await
         .unwrap();
         let addr = server.local_addr();
 
         let home_key = HomeRegistrationKey::generate().unwrap();
-        let (dev_secret, dev_rec) =
-            TicketIssuer::issue_device_ticket("dev-idle", 1, None, 4).unwrap();
+        let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-idle", 1, None, 4).unwrap();
 
         let mut home = RelayHomeClient::connect_tcp(
             addr,
@@ -1259,9 +1080,7 @@ async fn chaos_stop_line_abort_and_idle_timeout() {
         )
         .await
         .unwrap();
-        home.sync_revocations(1, vec![], vec![dev_rec])
-            .await
-            .unwrap();
+        home.sync_revocations(1, vec![], vec![dev_rec]).await.unwrap();
 
         let client = RelayClient::connect_tcp(
             addr,
@@ -1300,10 +1119,7 @@ async fn security_home_registration_pubkey_pinning_and_stale_route_gen_rejected(
     let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
     let server = RelayServer::bind(
         loopback(),
-        RelayServerConfig {
-            mux: mux_cfg.clone(),
-            ..RelayServerConfig::default()
-        },
+        RelayServerConfig { mux: mux_cfg.clone(), ..RelayServerConfig::default() },
     )
     .await
     .unwrap();
@@ -1312,9 +1128,8 @@ async fn security_home_registration_pubkey_pinning_and_stale_route_gen_rejected(
     let owner_key = HomeRegistrationKey::generate().unwrap();
     let attacker_key = HomeRegistrationKey::generate().unwrap();
 
-    let mut home = RelayHomeClient::connect_tcp(addr, "home-pin", 2, &owner_key, mux_cfg.clone())
-        .await
-        .unwrap();
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-pin", 2, &owner_key, mux_cfg.clone()).await.unwrap();
     home.sync_revocations(1, vec![], vec![]).await.unwrap();
 
     // Different Ed25519 key attempting to hijack `home-pin` MUST be rejected!

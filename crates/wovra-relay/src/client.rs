@@ -8,8 +8,8 @@
 
 use crate::{
     auth::{
-        HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE, HomeRegistrationKey, IssuedTicketRecord,
-        RedactedTicket, RouteRotationResult, TicketPurpose, now_wall_ms,
+        HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE, HomeRegistrationKey, IssuedTicketRecord, RedactedTicket,
+        RouteRotationResult, TicketPurpose, now_wall_ms,
     },
     error::{RelayError, Result},
     frame::{ControlMessage, Frame, OpenMeta, ResetCode},
@@ -22,10 +22,7 @@ use tokio::{
     sync::mpsc,
     task::JoinHandle,
 };
-use tokio_tungstenite::{
-    client_async,
-    tungstenite::client::IntoClientRequest,
-};
+use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
 
 /// How the client delivers its route ticket to the blind relay (NEVER in URL query strings!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +86,8 @@ impl RelayHomeClient {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let home_route_id = home_route_id.into();
-        let request = url
-            .into_client_request()
-            .map_err(|e| RelayError::Protocol(format!("invalid relay URL: {e}")))?;
+        let request =
+            url.into_client_request().map_err(|e| RelayError::Protocol(format!("invalid relay URL: {e}")))?;
 
         let (ws, _) = tokio::time::timeout(cfg.handshake_timeout, client_async(request, stream))
             .await
@@ -104,26 +100,17 @@ impl RelayHomeClient {
             .await
             .map_err(|_| RelayError::Timeout("home registration challenge"))?
         {
-            Some(ControlMessage::RegisterHomeChallenge {
-                challenge_nonce, ..
-            }) => challenge_nonce,
+            Some(ControlMessage::RegisterHomeChallenge { challenge_nonce, .. }) => challenge_nonce,
             Some(ControlMessage::ControlError { reason, .. }) => {
                 return Err(RelayError::AuthFailed(reason));
             }
             Some(other) => {
-                return Err(RelayError::Protocol(format!(
-                    "unexpected message before challenge: {other:?}"
-                )));
+                return Err(RelayError::Protocol(format!("unexpected message before challenge: {other:?}")));
             }
             None => return Err(RelayError::Closed),
         };
 
-        let proof = key.sign_registration(
-            home_route_id.clone(),
-            route_gen,
-            now_wall_ms(),
-            challenge_nonce,
-        );
+        let proof = key.sign_registration(home_route_id.clone(), route_gen, now_wall_ms(), challenge_nonce);
         mux.send_control(ControlMessage::RegisterHome { proof })?;
 
         // Wait for RegisterHomeAck.
@@ -163,14 +150,7 @@ impl RelayHomeClient {
             }
         });
 
-        Ok(Self {
-            home_route_id,
-            route_gen,
-            mux,
-            ctrl_rx,
-            incoming_rx,
-            accept_task,
-        })
+        Ok(Self { home_route_id, route_gen, mux, ctrl_rx, incoming_rx, accept_task })
     }
 
     /// Push the authoritative `RevocationSync` snapshot to unlock `RelayState::Active`.
@@ -190,25 +170,22 @@ impl RelayHomeClient {
         match self.ctrl_rx.recv().await {
             Some(ControlMessage::RevocationSyncAck { active, .. }) => Ok(active),
             Some(ControlMessage::ControlError { reason, .. }) => Err(RelayError::Protocol(reason)),
-            Some(other) => Err(RelayError::Protocol(format!(
-                "unexpected reply to RevocationSync: {other:?}"
-            ))),
+            Some(other) => {
+                Err(RelayError::Protocol(format!("unexpected reply to RevocationSync: {other:?}")))
+            }
             None => Err(RelayError::Closed),
         }
     }
 
     /// Register a newly issued ticket hash (`device_route_ticket` or `pairing_route_ticket`).
     pub async fn issue_ticket(&mut self, ticket: IssuedTicketRecord) -> Result<()> {
-        self.mux
-            .send_control(ControlMessage::IssueTicket { ticket })?;
+        self.mux.send_control(ControlMessage::IssueTicket { ticket })?;
         match self.ctrl_rx.recv().await {
             Some(ControlMessage::IssueTicketAck { .. }) => Ok(()),
             Some(ControlMessage::ControlError { reason, .. }) => {
                 Err(RelayError::TicketScopeViolation(reason))
             }
-            Some(other) => Err(RelayError::Protocol(format!(
-                "unexpected reply to IssueTicket: {other:?}"
-            ))),
+            Some(other) => Err(RelayError::Protocol(format!("unexpected reply to IssueTicket: {other:?}"))),
             None => Err(RelayError::Closed),
         }
     }
@@ -220,18 +197,11 @@ impl RelayHomeClient {
         ticket_id: impl Into<String>,
         reason: Option<String>,
     ) -> Result<u32> {
-        self.mux.send_control(ControlMessage::RevokeTicket {
-            ticket_id: ticket_id.into(),
-            reason,
-        })?;
+        self.mux.send_control(ControlMessage::RevokeTicket { ticket_id: ticket_id.into(), reason })?;
         match self.ctrl_rx.recv().await {
-            Some(ControlMessage::RevokeTicketAck {
-                terminated_streams, ..
-            }) => Ok(terminated_streams),
+            Some(ControlMessage::RevokeTicketAck { terminated_streams, .. }) => Ok(terminated_streams),
             Some(ControlMessage::ControlError { reason, .. }) => Err(RelayError::Protocol(reason)),
-            Some(other) => Err(RelayError::Protocol(format!(
-                "unexpected reply to RevokeTicket: {other:?}"
-            ))),
+            Some(other) => Err(RelayError::Protocol(format!("unexpected reply to RevokeTicket: {other:?}"))),
             None => Err(RelayError::Closed),
         }
     }
@@ -242,10 +212,7 @@ impl RelayHomeClient {
         new_route_gen: u64,
         overlap_window_ms: u64,
     ) -> Result<RouteRotationResult> {
-        self.mux.send_control(ControlMessage::RotateRouteGen {
-            new_route_gen,
-            overlap_window_ms,
-        })?;
+        self.mux.send_control(ControlMessage::RotateRouteGen { new_route_gen, overlap_window_ms })?;
         match self.ctrl_rx.recv().await {
             Some(ControlMessage::RotateRouteGenAck {
                 active_route_gen,
@@ -262,9 +229,9 @@ impl RelayHomeClient {
                 })
             }
             Some(ControlMessage::ControlError { reason, .. }) => Err(RelayError::Protocol(reason)),
-            Some(other) => Err(RelayError::Protocol(format!(
-                "unexpected reply to RotateRouteGen: {other:?}"
-            ))),
+            Some(other) => {
+                Err(RelayError::Protocol(format!("unexpected reply to RotateRouteGen: {other:?}")))
+            }
             None => Err(RelayError::Closed),
         }
     }
@@ -337,18 +304,16 @@ impl RelayClient {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let home_route_id = home_route_id.into();
-        let mut request = url
-            .into_client_request()
-            .map_err(|e| RelayError::Protocol(format!("invalid relay URL: {e}")))?;
+        let mut request =
+            url.into_client_request().map_err(|e| RelayError::Protocol(format!("invalid relay URL: {e}")))?;
 
         if transport == TicketTransport::Header {
             let val = http::HeaderValue::from_str(ticket.expose_secret())
                 .map_err(|_| RelayError::Protocol("invalid ticket header characters".into()))?;
             request.headers_mut().insert(HEADER_ROUTE_TICKET, val);
-            request.headers_mut().insert(
-                HEADER_TICKET_PURPOSE,
-                http::HeaderValue::from_static(purpose.as_header_value()),
-            );
+            request
+                .headers_mut()
+                .insert(HEADER_TICKET_PURPOSE, http::HeaderValue::from_static(purpose.as_header_value()));
         }
 
         let (ws, _) = tokio::time::timeout(cfg.handshake_timeout, client_async(request, stream))
@@ -359,10 +324,7 @@ impl RelayClient {
 
         let reject_opens_task = tokio::spawn(async move {
             while let Some(req) = incoming_opens.recv().await {
-                req.reject(
-                    ResetCode::ProtocolError,
-                    "relay cannot initiate inbound streams to client",
-                );
+                req.reject(ResetCode::ProtocolError, "relay cannot initiate inbound streams to client");
             }
         });
 
@@ -380,22 +342,18 @@ impl RelayClient {
             .map_err(|_| RelayError::Timeout("client auth reply"))?;
 
         let (ticket_id, route_gen, acked_purpose) = match auth_reply {
-            Some(ControlMessage::ClientAuthAck {
-                ticket_id,
-                route_gen,
-                purpose,
-            }) => (ticket_id, route_gen, purpose),
+            Some(ControlMessage::ClientAuthAck { ticket_id, route_gen, purpose }) => {
+                (ticket_id, route_gen, purpose)
+            }
             Some(ControlMessage::ClientAuthReject { code, reason }) => {
                 reject_opens_task.abort();
                 return Err(match code {
                     ResetCode::RelayRecovering => RelayError::RelayRecovering,
-                    ResetCode::TicketRevoked => RelayError::TicketRevoked {
-                        ticket_id: ticket.redacted_tag(),
-                    },
+                    ResetCode::TicketRevoked => {
+                        RelayError::TicketRevoked { ticket_id: ticket.redacted_tag() }
+                    }
                     ResetCode::TicketScopeViolation => RelayError::TicketScopeViolation(reason),
-                    ResetCode::RateLimited => RelayError::RateLimited {
-                        scope: "pairing_route_ticket",
-                    },
+                    ResetCode::RateLimited => RelayError::RateLimited { scope: "pairing_route_ticket" },
                     _ => RelayError::AuthFailed(reason),
                 });
             }
@@ -411,14 +369,7 @@ impl RelayClient {
             }
         };
 
-        Ok(Self {
-            ticket_id,
-            route_gen,
-            purpose: acked_purpose,
-            mux,
-            _ctrl_rx: ctrl_rx,
-            reject_opens_task,
-        })
+        Ok(Self { ticket_id, route_gen, purpose: acked_purpose, mux, _ctrl_rx: ctrl_rx, reject_opens_task })
     }
 
     pub fn ticket_id(&self) -> &str {
@@ -435,13 +386,7 @@ impl RelayClient {
 
     /// Open a new bidirectional ciphertext stream (`RelayByteStream`) with monotonic `stream_gen`.
     pub async fn open_stream(&self, purpose: TicketPurpose) -> Result<RelayByteStream> {
-        self.mux
-            .open_stream(OpenMeta {
-                purpose,
-                ticket_id: None,
-                route_gen: Some(self.route_gen),
-            })
-            .await
+        self.mux.open_stream(OpenMeta { purpose, ticket_id: None, route_gen: Some(self.route_gen) }).await
     }
 
     /// Open a stream with explicit `(stream_id, stream_gen)` for chaos tests verifying stale or
@@ -456,11 +401,7 @@ impl RelayClient {
             .open_stream_with_id_gen(
                 stream_id,
                 stream_gen,
-                OpenMeta {
-                    purpose,
-                    ticket_id: None,
-                    route_gen: Some(self.route_gen),
-                },
+                OpenMeta { purpose, ticket_id: None, route_gen: Some(self.route_gen) },
             )
             .await
     }

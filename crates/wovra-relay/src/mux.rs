@@ -101,9 +101,7 @@ impl Default for MuxConfig {
 impl MuxConfig {
     pub fn validate(&self) -> Result<()> {
         if self.initial_stream_window == 0 {
-            return Err(RelayError::Protocol(
-                "initial_stream_window must be > 0".into(),
-            ));
+            return Err(RelayError::Protocol("initial_stream_window must be > 0".into()));
         }
         if self.max_frame_slice == 0 {
             return Err(RelayError::Protocol("max_frame_slice must be > 0".into()));
@@ -136,10 +134,7 @@ pub struct SharedMemoryTracker {
 
 impl SharedMemoryTracker {
     pub fn new(max_bytes: usize) -> Self {
-        Self {
-            used_bytes: AtomicUsize::new(0),
-            max_bytes,
-        }
+        Self { used_bytes: AtomicUsize::new(0), max_bytes }
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -163,12 +158,7 @@ impl SharedMemoryTracker {
             if next > self.max_bytes {
                 return false;
             }
-            match self.used_bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            match self.used_bytes.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return true,
                 Err(observed) => current = observed,
             }
@@ -247,30 +237,18 @@ impl IncomingOpenRequest {
             );
             drop(state);
             self.shared.writer_notify.notify_one();
-            return Err(RelayError::StaleStreamGen {
-                stream_id,
-                expected_gt: stream_gen,
-                got: stream_gen,
-            });
+            return Err(RelayError::StaleStreamGen { stream_id, expected_gt: stream_gen, got: stream_gen });
         }
 
         let initial_recv = self.shared.cfg.initial_stream_window;
         let entry = StreamEntry::new(stream_gen, self.peer_initial_window, initial_recv);
         state.streams.insert(stream_id, entry);
         state.active_streams += 1;
-        state.ctrl_frames.push_back(Frame::Ack {
-            stream_id,
-            stream_gen,
-            initial_window: initial_recv,
-        });
+        state.ctrl_frames.push_back(Frame::Ack { stream_id, stream_gen, initial_window: initial_recv });
         drop(state);
         self.shared.writer_notify.notify_one();
 
-        Ok(RelayByteStream {
-            stream_id,
-            stream_gen,
-            shared: Arc::clone(&self.shared),
-        })
+        Ok(RelayByteStream { stream_id, stream_gen, shared: Arc::clone(&self.shared) })
     }
 
     /// Hard-reject the incoming `OPEN` frame by replying with `RST(code, reason)`.
@@ -410,12 +388,7 @@ impl MuxState {
         if self.orphan_rsts.len() >= MAX_ORPHAN_RSTS {
             self.orphan_rsts.pop_front();
         }
-        self.orphan_rsts.push_back(Frame::Rst {
-            stream_id,
-            stream_gen,
-            code,
-            reason,
-        });
+        self.orphan_rsts.push_back(Frame::Rst { stream_id, stream_gen, code, reason });
     }
 
     fn enqueue_ctrl_stream(&mut self, stream_id: u32) {
@@ -440,11 +413,7 @@ impl MuxState {
         }
     }
 
-    fn release_stream_buffers(
-        &mut self,
-        stream_id: u32,
-        global_mem: Option<&SharedMemoryTracker>,
-    ) {
+    fn release_stream_buffers(&mut self, stream_id: u32, global_mem: Option<&SharedMemoryTracker>) {
         if let Some(s) = self.streams.get_mut(&stream_id) {
             let freed = s.recv_buf.len() + s.send_buf.len();
             s.recv_buf.clear();
@@ -499,11 +468,7 @@ impl MuxState {
                 s.pending_rst = Some((code, reason.clone()));
             }
             if let Some(tx) = s.open_ack_tx.take() {
-                let _ = tx.send(Err(RelayError::StreamReset {
-                    stream_id,
-                    code,
-                    reason,
-                }));
+                let _ = tx.send(Err(RelayError::StreamReset { stream_id, code, reason }));
             }
             s.wake_both();
             true
@@ -593,11 +558,7 @@ impl MuxSession {
         cfg: MuxConfig,
         stream_id_parity: u32,
         global_mem: Option<Arc<SharedMemoryTracker>>,
-    ) -> Result<(
-        Self,
-        mpsc::Receiver<IncomingOpenRequest>,
-        mpsc::Receiver<ControlMessage>,
-    )>
+    ) -> Result<(Self, mpsc::Receiver<IncomingOpenRequest>, mpsc::Receiver<ControlMessage>)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -633,32 +594,17 @@ impl MuxSession {
         let (ctrl_tx, ctrl_rx) = mpsc::channel(cfg.control_queue_capacity.max(16));
 
         let writer_task = tokio::spawn(run_writer_loop(Arc::clone(&shared), ws_sink));
-        let reader_task = tokio::spawn(run_reader_loop(
-            Arc::clone(&shared),
-            ws_stream,
-            open_tx,
-            ctrl_tx,
-        ));
+        let reader_task = tokio::spawn(run_reader_loop(Arc::clone(&shared), ws_stream, open_tx, ctrl_tx));
         let watchdog_task = tokio::spawn(run_watchdog_loop(Arc::clone(&shared)));
 
-        Ok((
-            Self {
-                shared,
-                reader_task,
-                writer_task,
-                watchdog_task,
-            },
-            open_rx,
-            ctrl_rx,
-        ))
+        Ok((Self { shared, reader_task, writer_task, watchdog_task }, open_rx, ctrl_rx))
     }
 
     /// Open a new bidirectional ciphertext stream using the next monotonic `(stream_id, stream_gen)`.
     pub async fn open_stream(&self, meta: OpenMeta) -> Result<RelayByteStream> {
         let stream_id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);
         let stream_gen = self.shared.next_stream_gen.fetch_add(1, Ordering::Relaxed);
-        self.open_stream_with_id_gen(stream_id, stream_gen, meta)
-            .await
+        self.open_stream_with_id_gen(stream_id, stream_gen, meta).await
     }
 
     /// Open a stream with explicit `(stream_id, stream_gen)` — primarily for chaos/security tests
@@ -680,30 +626,21 @@ impl MuxSession {
                 return Err(RelayError::StreamLimitExceeded);
             }
             if state.streams.contains_key(&stream_id) {
-                return Err(RelayError::Protocol(format!(
-                    "stream_id {stream_id} already active"
-                )));
+                return Err(RelayError::Protocol(format!("stream_id {stream_id} already active")));
             }
             let mut entry = StreamEntry::new(stream_gen, 0, initial_window);
             entry.open_ack_tx = Some(ack_tx);
             state.streams.insert(stream_id, entry);
             state.active_streams += 1;
-            state.ctrl_frames.push_back(Frame::Open {
-                stream_id,
-                stream_gen,
-                initial_window,
-                meta,
-            });
+            state.ctrl_frames.push_back(Frame::Open { stream_id, stream_gen, initial_window, meta });
         }
         self.shared.writer_notify.notify_one();
 
         let ack_res = tokio::time::timeout(self.shared.cfg.handshake_timeout, ack_rx).await;
         match ack_res {
-            Ok(Ok(Ok(_peer_window))) => Ok(RelayByteStream {
-                stream_id,
-                stream_gen,
-                shared: Arc::clone(&self.shared),
-            }),
+            Ok(Ok(Ok(_peer_window))) => {
+                Ok(RelayByteStream { stream_id, stream_gen, shared: Arc::clone(&self.shared) })
+            }
             Ok(Ok(Err(err))) => {
                 // Clean up the stream entry because we never returned a handle.
                 let mut state = self.shared.lock_state();
@@ -774,13 +711,8 @@ impl MuxSession {
     /// Reset a specific stream by ID with a structured `ResetCode`.
     pub fn reset_stream(&self, stream_id: u32, code: ResetCode, reason: impl Into<String>) -> bool {
         let mut state = self.shared.lock_state();
-        let did_reset = state.reset_stream_local(
-            stream_id,
-            code,
-            reason.into(),
-            true,
-            self.shared.global_mem.as_deref(),
-        );
+        let did_reset =
+            state.reset_stream_local(stream_id, code, reason.into(), true, self.shared.global_mem.as_deref());
         drop(state);
         if did_reset {
             self.shared.writer_notify.notify_one();
@@ -795,13 +727,8 @@ impl MuxSession {
         let ids: Vec<u32> = state.streams.keys().copied().collect();
         let mut count = 0;
         for id in ids {
-            if state.reset_stream_local(
-                id,
-                code,
-                reason_str.clone(),
-                true,
-                self.shared.global_mem.as_deref(),
-            ) {
+            if state.reset_stream_local(id, code, reason_str.clone(), true, self.shared.global_mem.as_deref())
+            {
                 count += 1;
             }
         }
@@ -827,10 +754,7 @@ impl MuxSession {
     /// Gracefully shut down the mux session and its background tasks.
     pub fn close(&self) {
         let mut state = self.shared.lock_state();
-        state.close_all(
-            "mux closed by local handle".into(),
-            self.shared.global_mem.as_deref(),
-        );
+        state.close_all("mux closed by local handle".into(), self.shared.global_mem.as_deref());
         drop(state);
         self.shared.writer_notify.notify_one();
     }
@@ -947,9 +871,10 @@ impl StreamResetHandle {
 impl Drop for RelayByteStream {
     fn drop(&mut self) {
         let mut state = self.shared.lock_state();
-        let needs_rst = state.streams.get(&self.stream_id).is_some_and(|s| {
-            s.reset.is_none() && !s.sent_fin && !s.fin_requested && !state.closed
-        });
+        let needs_rst = state
+            .streams
+            .get(&self.stream_id)
+            .is_some_and(|s| s.reset.is_none() && !s.sent_fin && !s.fin_requested && !state.closed);
         if let Some(s) = state.streams.get_mut(&self.stream_id) {
             s.handle_dropped = true;
         }
@@ -970,11 +895,7 @@ impl Drop for RelayByteStream {
 }
 
 impl AsyncRead for RelayByteStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -1003,18 +924,14 @@ impl AsyncRead for RelayByteStream {
                 let mut enqueue_ctrl = false;
                 let mut mark_inactive = false;
                 if !stream.recv_fin && stream.reset.is_none() {
-                    stream.unacked_read_bytes =
-                        stream.unacked_read_bytes.saturating_add(to_copy as u32);
+                    stream.unacked_read_bytes = stream.unacked_read_bytes.saturating_add(to_copy as u32);
                     if stream.unacked_read_bytes >= threshold
-                        || (stream.recv_window_remaining <= threshold
-                            && stream.unacked_read_bytes > 0)
+                        || (stream.recv_window_remaining <= threshold && stream.unacked_read_bytes > 0)
                     {
                         let delta = stream.unacked_read_bytes;
                         stream.unacked_read_bytes = 0;
-                        stream.recv_window_remaining =
-                            stream.recv_window_remaining.saturating_add(delta);
-                        stream.pending_window_credit =
-                            stream.pending_window_credit.saturating_add(delta);
+                        stream.recv_window_remaining = stream.recv_window_remaining.saturating_add(delta);
+                        stream.pending_window_credit = stream.pending_window_credit.saturating_add(delta);
                         enqueue_ctrl = true;
                         notify_writer = true;
                     }
@@ -1059,11 +976,7 @@ impl AsyncRead for RelayByteStream {
 }
 
 impl AsyncWrite for RelayByteStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -1081,10 +994,7 @@ impl AsyncWrite for RelayByteStream {
             }
             let conn_avail = max_conn_mem.saturating_sub(state.total_buffered_bytes);
             let Some(stream) = state.streams.get_mut(&self.stream_id) else {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "relay stream missing",
-                )));
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay stream missing")));
             };
             if let Some((code, ref reason)) = stream.reset {
                 return Poll::Ready(Err(io::Error::new(
@@ -1140,10 +1050,7 @@ impl AsyncWrite for RelayByteStream {
         let mut state = self.shared.lock_state();
         let closed = state.closed;
         let Some(stream) = state.streams.get_mut(&self.stream_id) else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "relay stream missing",
-            )));
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay stream missing")));
         };
         if let Some((code, ref reason)) = stream.reset {
             return Poll::Ready(Err(io::Error::new(
@@ -1242,37 +1149,23 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
             let stream_gen = stream.stream_gen;
             state.maybe_reap_stream(stream_id);
             state.last_activity = Instant::now();
-            return Some(Frame::Rst {
-                stream_id,
-                stream_gen,
-                code,
-                reason,
-            });
+            return Some(Frame::Rst { stream_id, stream_gen, code, reason });
         }
 
         if stream.pending_window_credit > 0 && stream.reset.is_none() {
             let credit_delta = stream.pending_window_credit;
             stream.pending_window_credit = 0;
             let stream_gen = stream.stream_gen;
-            let still_needs_fin =
-                stream.fin_requested && !stream.sent_fin && stream.send_buf.is_empty();
+            let still_needs_fin = stream.fin_requested && !stream.sent_fin && stream.send_buf.is_empty();
             if still_needs_fin {
                 stream.in_ctrl_queue = true;
                 state.ctrl_ready_streams.push_back(stream_id);
             }
             state.last_activity = Instant::now();
-            return Some(Frame::Window {
-                stream_id,
-                stream_gen,
-                credit_delta,
-            });
+            return Some(Frame::Window { stream_id, stream_gen, credit_delta });
         }
 
-        if stream.fin_requested
-            && !stream.sent_fin
-            && stream.send_buf.is_empty()
-            && stream.reset.is_none()
-        {
+        if stream.fin_requested && !stream.sent_fin && stream.send_buf.is_empty() && stream.reset.is_none() {
             stream.sent_fin = true;
             stream.stalled_since = None;
             let stream_gen = stream.stream_gen;
@@ -1284,10 +1177,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
                 state.maybe_reap_stream(stream_id);
             }
             state.last_activity = Instant::now();
-            return Some(Frame::Fin {
-                stream_id,
-                stream_gen,
-            });
+            return Some(Frame::Fin { stream_id, stream_gen });
         }
     }
 
@@ -1310,11 +1200,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
         }
 
         let max_slice = shared.cfg.max_frame_slice;
-        let slice_len = stream
-            .send_buf
-            .len()
-            .min(max_slice)
-            .min(stream.send_window as usize);
+        let slice_len = stream.send_buf.len().min(max_slice).min(stream.send_window as usize);
         if slice_len == 0 {
             continue;
         }
@@ -1356,11 +1242,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> Option<Frame> {
         }
 
         state.last_activity = Instant::now();
-        return Some(Frame::Data {
-            stream_id,
-            stream_gen,
-            payload,
-        });
+        return Some(Frame::Data { stream_id, stream_gen, payload });
     }
 
     None
@@ -1381,10 +1263,7 @@ async fn run_writer_loop<S>(
             };
             if ws_sink.send(Message::Binary(encoded)).await.is_err() {
                 let mut state = shared.lock_state();
-                state.close_all(
-                    "websocket sink write failed".into(),
-                    shared.global_mem.as_deref(),
-                );
+                state.close_all("websocket sink write failed".into(), shared.global_mem.as_deref());
                 shared.flush_notify.notify_waiters();
                 break;
             }
@@ -1437,12 +1316,7 @@ async fn run_reader_loop<S>(
         shared.lock_state().last_activity = Instant::now();
 
         match frame {
-            Frame::Open {
-                stream_id,
-                stream_gen,
-                initial_window,
-                meta,
-            } => {
+            Frame::Open { stream_id, stream_gen, initial_window, meta } => {
                 let reject_code = {
                     let mut state = shared.lock_state();
                     let prev_for_id = state.last_gen_by_stream.get(&stream_id).copied().unwrap_or(0);
@@ -1490,17 +1364,10 @@ async fn run_reader_loop<S>(
                     shared.writer_notify.notify_one();
                 }
             }
-            Frame::Ack {
-                stream_id,
-                stream_gen,
-                initial_window,
-            } => {
+            Frame::Ack { stream_id, stream_gen, initial_window } => {
                 let mut notify = false;
                 let mut state = shared.lock_state();
-                let mismatch = state
-                    .streams
-                    .get(&stream_id)
-                    .is_some_and(|s| s.stream_gen != stream_gen);
+                let mismatch = state.streams.get(&stream_id).is_some_and(|s| s.stream_gen != stream_gen);
                 if mismatch {
                     state.queue_orphan_rst(
                         stream_id,
@@ -1513,9 +1380,8 @@ async fn run_reader_loop<S>(
                     && let Some(tx) = stream.open_ack_tx.take()
                 {
                     if initial_window == 0 {
-                        let _ = tx.send(Err(RelayError::FlowControlViolation(
-                            "ACK initial_window == 0".into(),
-                        )));
+                        let _ =
+                            tx.send(Err(RelayError::FlowControlViolation("ACK initial_window == 0".into())));
                         state.reset_stream_local(
                             stream_id,
                             ResetCode::FlowControlError,
@@ -1538,11 +1404,7 @@ async fn run_reader_loop<S>(
                     shared.writer_notify.notify_one();
                 }
             }
-            Frame::Data {
-                stream_id,
-                stream_gen,
-                payload,
-            } => {
+            Frame::Data { stream_id, stream_gen, payload } => {
                 let mut notify = false;
                 let mut state = shared.lock_state();
                 let Some(current_gen) = state.streams.get(&stream_id).map(|s| s.stream_gen) else {
@@ -1576,17 +1438,11 @@ async fn run_reader_loop<S>(
                     } else if s.recv_fin {
                         Some(Some((ResetCode::ProtocolError, "DATA_AFTER_FIN")))
                     } else if len as u32 > s.recv_window_remaining {
-                        Some(Some((
-                            ResetCode::FlowControlError,
-                            "RECV_WINDOW_EXCEEDED",
-                        )))
+                        Some(Some((ResetCode::FlowControlError, "RECV_WINDOW_EXCEEDED")))
                     } else if state.total_buffered_bytes.saturating_add(len)
                         > shared.cfg.max_total_memory_bytes
                     {
-                        Some(Some((
-                            ResetCode::MemoryLimitExceeded,
-                            "CONN_MEMORY_LIMIT",
-                        )))
+                        Some(Some((ResetCode::MemoryLimitExceeded, "CONN_MEMORY_LIMIT")))
                     } else {
                         None
                     }
@@ -1634,11 +1490,7 @@ async fn run_reader_loop<S>(
                 }
                 state.total_buffered_bytes += len;
             }
-            Frame::Window {
-                stream_id,
-                stream_gen,
-                credit_delta,
-            } => {
+            Frame::Window { stream_id, stream_gen, credit_delta } => {
                 let mut notify = false;
                 let mut state = shared.lock_state();
                 let Some(current_gen) = state.streams.get(&stream_id).map(|s| s.stream_gen) else {
@@ -1687,10 +1539,7 @@ async fn run_reader_loop<S>(
                     shared.writer_notify.notify_one();
                 }
             }
-            Frame::Fin {
-                stream_id,
-                stream_gen,
-            } => {
+            Frame::Fin { stream_id, stream_gen } => {
                 let mut notify = false;
                 let mut state = shared.lock_state();
                 let Some(current_gen) = state.streams.get(&stream_id).map(|s| s.stream_gen) else {
@@ -1719,31 +1568,18 @@ async fn run_reader_loop<S>(
                     shared.writer_notify.notify_one();
                 }
             }
-            Frame::Rst {
-                stream_id,
-                stream_gen,
-                code,
-                reason,
-            } => {
+            Frame::Rst { stream_id, stream_gen, code, reason } => {
                 let mut state = shared.lock_state();
                 if let Some(s) = state.streams.get(&stream_id)
                     && s.stream_gen == stream_gen
                 {
-                    state.reset_stream_local(
-                        stream_id,
-                        code,
-                        reason,
-                        false,
-                        shared.global_mem.as_deref(),
-                    );
+                    state.reset_stream_local(stream_id, code, reason, false, shared.global_mem.as_deref());
                 }
             }
             Frame::Control(ctrl) => match ctrl {
                 ControlMessage::Ping { nonce } => {
                     let mut state = shared.lock_state();
-                    state
-                        .ctrl_frames
-                        .push_back(Frame::Control(ControlMessage::Pong { nonce }));
+                    state.ctrl_frames.push_back(Frame::Control(ControlMessage::Pong { nonce }));
                     drop(state);
                     shared.writer_notify.notify_one();
                 }
@@ -1758,10 +1594,7 @@ async fn run_reader_loop<S>(
     }
 
     let mut state = shared.lock_state();
-    state.close_all(
-        "websocket stream ended".into(),
-        shared.global_mem.as_deref(),
-    );
+    state.close_all("websocket stream ended".into(), shared.global_mem.as_deref());
     drop(state);
     shared.writer_notify.notify_one();
 }
@@ -1796,10 +1629,7 @@ async fn run_watchdog_loop(shared: Arc<MuxShared>) {
                         shared.global_mem.as_deref(),
                     );
                 }
-                state.close_all(
-                    "stop-line abort reached".into(),
-                    shared.global_mem.as_deref(),
-                );
+                state.close_all("stop-line abort reached".into(), shared.global_mem.as_deref());
                 notify = true;
                 drop(state);
                 if notify {
@@ -1815,8 +1645,7 @@ async fn run_watchdog_loop(shared: Arc<MuxShared>) {
                 .filter_map(|(&id, s)| {
                     let since = s.stalled_since?;
                     if s.reset.is_none()
-                        && now.saturating_duration_since(since)
-                            >= shared.cfg.stall_disconnect_timeout
+                        && now.saturating_duration_since(since) >= shared.cfg.stall_disconnect_timeout
                     {
                         Some(id)
                     } else {

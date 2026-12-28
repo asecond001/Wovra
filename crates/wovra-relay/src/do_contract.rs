@@ -57,15 +57,8 @@ pub enum RelayState {
 /// Decision returned by the DO contract when a client attempts `OPEN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenGateDecision {
-    Allow {
-        ticket_id: String,
-        purpose: TicketPurpose,
-        route_gen: u64,
-    },
-    Reject {
-        code: ResetCode,
-        reason: String,
-    },
+    Allow { ticket_id: String, purpose: TicketPurpose, route_gen: u64 },
+    Reject { code: ResetCode, reason: String },
 }
 
 /// Pure, deterministic Durable Object hibernation recovery state machine.
@@ -193,10 +186,9 @@ impl DoHibernationStateMachine {
                 code: ResetCode::TicketRevoked,
                 reason: ResetCode::TicketRevoked.canonical_reason().into(),
             },
-            Err(RelayError::TicketScopeViolation(reason)) => OpenGateDecision::Reject {
-                code: ResetCode::TicketScopeViolation,
-                reason,
-            },
+            Err(RelayError::TicketScopeViolation(reason)) => {
+                OpenGateDecision::Reject { code: ResetCode::TicketScopeViolation, reason }
+            }
             Err(_) => OpenGateDecision::Reject {
                 code: ResetCode::TicketInvalid,
                 reason: ResetCode::TicketInvalid.canonical_reason().into(),
@@ -216,18 +208,14 @@ mod tests {
         let home_key = HomeRegistrationKey::generate().unwrap();
         let mut sm = DoHibernationStateMachine::new("home-do-1");
 
-        let (valid_secret, valid_rec) =
-            TicketIssuer::issue_device_ticket("dev-valid", 1, None, 4).unwrap();
+        let (valid_secret, valid_rec) = TicketIssuer::issue_device_ticket("dev-valid", 1, None, 4).unwrap();
         let (revoked_secret, revoked_rec) =
             TicketIssuer::issue_device_ticket("dev-revoked", 1, None, 4).unwrap();
 
         // Fresh start: OPEN rejected with RELAY_RECOVERING.
         assert_eq!(
             sm.evaluate_client_open(&valid_secret, TicketPurpose::DeviceStream, now),
-            OpenGateDecision::Reject {
-                code: ResetCode::RelayRecovering,
-                reason: "RELAY_RECOVERING".into(),
-            }
+            OpenGateDecision::Reject { code: ResetCode::RelayRecovering, reason: "RELAY_RECOVERING".into() }
         );
 
         // Initial registration + sync.
@@ -238,10 +226,7 @@ mod tests {
         // Still blocked before RevocationSync!
         assert_eq!(
             sm.evaluate_client_open(&valid_secret, TicketPurpose::DeviceStream, now),
-            OpenGateDecision::Reject {
-                code: ResetCode::RelayRecovering,
-                reason: "RELAY_RECOVERING".into(),
-            }
+            OpenGateDecision::Reject { code: ResetCode::RelayRecovering, reason: "RELAY_RECOVERING".into() }
         );
 
         sm.on_revocation_sync(
@@ -275,21 +260,12 @@ mod tests {
         assert_eq!(sm.state, RelayState::AwaitingRevocationSync);
         assert_eq!(
             sm.evaluate_client_open(&valid_secret, TicketPurpose::DeviceStream, now + 2000),
-            OpenGateDecision::Reject {
-                code: ResetCode::RelayRecovering,
-                reason: "RELAY_RECOVERING".into(),
-            }
+            OpenGateDecision::Reject { code: ResetCode::RelayRecovering, reason: "RELAY_RECOVERING".into() }
         );
 
         // Home completes RevocationSync: valid succeeds, revoked stays rejected!
-        sm.on_revocation_sync(
-            1,
-            2,
-            vec!["dev-revoked".into()],
-            vec![valid_rec, revoked_rec],
-            now + 2100,
-        )
-        .unwrap();
+        sm.on_revocation_sync(1, 2, vec!["dev-revoked".into()], vec![valid_rec, revoked_rec], now + 2100)
+            .unwrap();
         assert_eq!(sm.state, RelayState::Active);
         assert!(matches!(
             sm.evaluate_client_open(&valid_secret, TicketPurpose::DeviceStream, now + 2200),
@@ -297,10 +273,7 @@ mod tests {
         ));
         assert!(matches!(
             sm.evaluate_client_open(&revoked_secret, TicketPurpose::DeviceStream, now + 2200),
-            OpenGateDecision::Reject {
-                code: ResetCode::TicketInvalid | ResetCode::TicketRevoked,
-                ..
-            }
+            OpenGateDecision::Reject { code: ResetCode::TicketInvalid | ResetCode::TicketRevoked, .. }
         ));
     }
 }

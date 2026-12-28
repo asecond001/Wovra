@@ -221,32 +221,19 @@ pub enum ControlMessage {
 impl fmt::Debug for ControlMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ClientAuth {
-                home_route_id,
-                ticket,
-                purpose,
-            } => f
+            Self::ClientAuth { home_route_id, ticket, purpose } => f
                 .debug_struct("ClientAuth")
                 .field("home_route_id", home_route_id)
                 .field("ticket", &crate::auth::redact_ticket_for_log(ticket))
                 .field("purpose", purpose)
                 .finish(),
-            Self::RegisterHomeChallenge {
-                challenge_nonce,
-                server_time_ms,
-            } => f
+            Self::RegisterHomeChallenge { challenge_nonce, server_time_ms } => f
                 .debug_struct("RegisterHomeChallenge")
                 .field("challenge_nonce", challenge_nonce)
                 .field("server_time_ms", server_time_ms)
                 .finish(),
-            Self::RegisterHome { proof } => {
-                f.debug_struct("RegisterHome").field("proof", proof).finish()
-            }
-            Self::RegisterHomeAck {
-                home_route_id,
-                route_gen,
-                requires_revocation_sync,
-            } => f
+            Self::RegisterHome { proof } => f.debug_struct("RegisterHome").field("proof", proof).finish(),
+            Self::RegisterHomeAck { home_route_id, route_gen, requires_revocation_sync } => f
                 .debug_struct("RegisterHomeAck")
                 .field("home_route_id", home_route_id)
                 .field("route_gen", route_gen)
@@ -276,27 +263,18 @@ impl fmt::Debug for ControlMessage {
                 .field("ticket_id", &ticket.ticket_id)
                 .field("purpose", &ticket.purpose)
                 .finish(),
-            Self::IssueTicketAck { ticket_id } => f
-                .debug_struct("IssueTicketAck")
-                .field("ticket_id", ticket_id)
-                .finish(),
-            Self::RevokeTicket { ticket_id, reason } => f
-                .debug_struct("RevokeTicket")
-                .field("ticket_id", ticket_id)
-                .field("reason", reason)
-                .finish(),
-            Self::RevokeTicketAck {
-                ticket_id,
-                terminated_streams,
-            } => f
+            Self::IssueTicketAck { ticket_id } => {
+                f.debug_struct("IssueTicketAck").field("ticket_id", ticket_id).finish()
+            }
+            Self::RevokeTicket { ticket_id, reason } => {
+                f.debug_struct("RevokeTicket").field("ticket_id", ticket_id).field("reason", reason).finish()
+            }
+            Self::RevokeTicketAck { ticket_id, terminated_streams } => f
                 .debug_struct("RevokeTicketAck")
                 .field("ticket_id", ticket_id)
                 .field("terminated_streams", terminated_streams)
                 .finish(),
-            Self::RotateRouteGen {
-                new_route_gen,
-                overlap_window_ms,
-            } => f
+            Self::RotateRouteGen { new_route_gen, overlap_window_ms } => f
                 .debug_struct("RotateRouteGen")
                 .field("new_route_gen", new_route_gen)
                 .field("overlap_window_ms", overlap_window_ms)
@@ -313,26 +291,18 @@ impl fmt::Debug for ControlMessage {
                 .field("overlap_until_ms", overlap_until_ms)
                 .field("durable_ack_id", durable_ack_id)
                 .finish(),
-            Self::ClientAuthAck {
-                ticket_id,
-                route_gen,
-                purpose,
-            } => f
+            Self::ClientAuthAck { ticket_id, route_gen, purpose } => f
                 .debug_struct("ClientAuthAck")
                 .field("ticket_id", ticket_id)
                 .field("route_gen", route_gen)
                 .field("purpose", purpose)
                 .finish(),
-            Self::ClientAuthReject { code, reason } => f
-                .debug_struct("ClientAuthReject")
-                .field("code", code)
-                .field("reason", reason)
-                .finish(),
-            Self::ControlError { code, reason } => f
-                .debug_struct("ControlError")
-                .field("code", code)
-                .field("reason", reason)
-                .finish(),
+            Self::ClientAuthReject { code, reason } => {
+                f.debug_struct("ClientAuthReject").field("code", code).field("reason", reason).finish()
+            }
+            Self::ControlError { code, reason } => {
+                f.debug_struct("ControlError").field("code", code).field("reason", reason).finish()
+            }
             Self::Ping { nonce } => f.debug_struct("Ping").field("nonce", nonce).finish(),
             Self::Pong { nonce } => f.debug_struct("Pong").field("nonce", nonce).finish(),
         }
@@ -342,37 +312,12 @@ impl fmt::Debug for ControlMessage {
 /// Top-level wire frame carried inside each WebSocket binary message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    Open {
-        stream_id: u32,
-        stream_gen: u64,
-        initial_window: u32,
-        meta: OpenMeta,
-    },
-    Ack {
-        stream_id: u32,
-        stream_gen: u64,
-        initial_window: u32,
-    },
-    Data {
-        stream_id: u32,
-        stream_gen: u64,
-        payload: Bytes,
-    },
-    Window {
-        stream_id: u32,
-        stream_gen: u64,
-        credit_delta: u32,
-    },
-    Fin {
-        stream_id: u32,
-        stream_gen: u64,
-    },
-    Rst {
-        stream_id: u32,
-        stream_gen: u64,
-        code: ResetCode,
-        reason: String,
-    },
+    Open { stream_id: u32, stream_gen: u64, initial_window: u32, meta: OpenMeta },
+    Ack { stream_id: u32, stream_gen: u64, initial_window: u32 },
+    Data { stream_id: u32, stream_gen: u64, payload: Bytes },
+    Window { stream_id: u32, stream_gen: u64, credit_delta: u32 },
+    Fin { stream_id: u32, stream_gen: u64 },
+    Rst { stream_id: u32, stream_gen: u64, code: ResetCode, reason: String },
     Control(ControlMessage),
 }
 
@@ -387,12 +332,7 @@ impl Frame {
         let mut buf = BytesMut::new();
         buf.put_u8(RELAY_WIRE_VERSION);
         match self {
-            Self::Open {
-                stream_id,
-                stream_gen,
-                initial_window,
-                meta,
-            } => {
+            Self::Open { stream_id, stream_gen, initial_window, meta } => {
                 let meta_bytes = serde_json::to_vec(meta)
                     .map_err(|e| RelayError::Protocol(format!("encode open meta: {e}")))?;
                 if meta_bytes.len() > MAX_OPEN_META_BYTES {
@@ -408,26 +348,15 @@ impl Frame {
                 buf.put_u16(meta_bytes.len() as u16);
                 buf.put_slice(&meta_bytes);
             }
-            Self::Ack {
-                stream_id,
-                stream_gen,
-                initial_window,
-            } => {
+            Self::Ack { stream_id, stream_gen, initial_window } => {
                 buf.put_u8(KIND_ACK);
                 buf.put_u32(*stream_id);
                 buf.put_u64(*stream_gen);
                 buf.put_u32(*initial_window);
             }
-            Self::Data {
-                stream_id,
-                stream_gen,
-                payload,
-            } => {
+            Self::Data { stream_id, stream_gen, payload } => {
                 if payload.len() > max_data_slice {
-                    return Err(RelayError::FrameTooLarge {
-                        size: payload.len(),
-                        max: max_data_slice,
-                    });
+                    return Err(RelayError::FrameTooLarge { size: payload.len(), max: max_data_slice });
                 }
                 buf.reserve(1 + 4 + 8 + payload.len());
                 buf.put_u8(KIND_DATA);
@@ -435,11 +364,7 @@ impl Frame {
                 buf.put_u64(*stream_gen);
                 buf.put_slice(payload);
             }
-            Self::Window {
-                stream_id,
-                stream_gen,
-                credit_delta,
-            } => {
+            Self::Window { stream_id, stream_gen, credit_delta } => {
                 if *credit_delta == 0 {
                     return Err(RelayError::FlowControlViolation(
                         "WINDOW credit_delta must be non-zero".into(),
@@ -450,20 +375,12 @@ impl Frame {
                 buf.put_u64(*stream_gen);
                 buf.put_u32(*credit_delta);
             }
-            Self::Fin {
-                stream_id,
-                stream_gen,
-            } => {
+            Self::Fin { stream_id, stream_gen } => {
                 buf.put_u8(KIND_FIN);
                 buf.put_u32(*stream_id);
                 buf.put_u64(*stream_gen);
             }
-            Self::Rst {
-                stream_id,
-                stream_gen,
-                code,
-                reason,
-            } => {
+            Self::Rst { stream_id, stream_gen, code, reason } => {
                 let reason_bytes = reason.as_bytes();
                 let clamped = &reason_bytes[..reason_bytes.len().min(MAX_RST_REASON_BYTES)];
                 buf.put_u8(KIND_RST);
@@ -477,10 +394,7 @@ impl Frame {
                 let json = serde_json::to_vec(msg)
                     .map_err(|e| RelayError::Protocol(format!("encode control: {e}")))?;
                 if json.len() > MAX_CONTROL_FRAME_BYTES {
-                    return Err(RelayError::FrameTooLarge {
-                        size: json.len(),
-                        max: MAX_CONTROL_FRAME_BYTES,
-                    });
+                    return Err(RelayError::FrameTooLarge { size: json.len(), max: MAX_CONTROL_FRAME_BYTES });
                 }
                 buf.put_u8(KIND_CONTROL);
                 buf.put_slice(&json);
@@ -496,9 +410,7 @@ impl Frame {
         }
         let version = raw[0];
         if version != RELAY_WIRE_VERSION {
-            return Err(RelayError::Protocol(format!(
-                "unsupported relay wire version {version}"
-            )));
+            return Err(RelayError::Protocol(format!("unsupported relay wire version {version}")));
         }
         let kind = raw[1];
         match kind {
@@ -511,24 +423,14 @@ impl Frame {
                 let initial_window = read_u32(&raw[14..18]);
                 let meta_len = read_u16(&raw[18..20]) as usize;
                 if meta_len > MAX_OPEN_META_BYTES {
-                    return Err(RelayError::FrameTooLarge {
-                        size: meta_len,
-                        max: MAX_OPEN_META_BYTES,
-                    });
+                    return Err(RelayError::FrameTooLarge { size: meta_len, max: MAX_OPEN_META_BYTES });
                 }
                 if raw.len() != 20 + meta_len {
-                    return Err(RelayError::Protocol(
-                        "OPEN frame length mismatch with metadata".into(),
-                    ));
+                    return Err(RelayError::Protocol("OPEN frame length mismatch with metadata".into()));
                 }
                 let meta: OpenMeta = serde_json::from_slice(&raw[20..])
                     .map_err(|e| RelayError::Protocol(format!("invalid OPEN meta: {e}")))?;
-                Ok(Self::Open {
-                    stream_id,
-                    stream_gen,
-                    initial_window,
-                    meta,
-                })
+                Ok(Self::Open { stream_id, stream_gen, initial_window, meta })
             }
             KIND_ACK => {
                 if raw.len() != 18 {
@@ -546,10 +448,7 @@ impl Frame {
                 }
                 let payload_len = raw.len() - 14;
                 if payload_len > max_data_slice {
-                    return Err(RelayError::FrameTooLarge {
-                        size: payload_len,
-                        max: max_data_slice,
-                    });
+                    return Err(RelayError::FrameTooLarge { size: payload_len, max: max_data_slice });
                 }
                 Ok(Self::Data {
                     stream_id: read_u32(&raw[2..6]),
@@ -577,10 +476,7 @@ impl Frame {
                 if raw.len() != 14 {
                     return Err(RelayError::Protocol("FIN frame invalid length".into()));
                 }
-                Ok(Self::Fin {
-                    stream_id: read_u32(&raw[2..6]),
-                    stream_gen: read_u64(&raw[6..14]),
-                })
+                Ok(Self::Fin { stream_id: read_u32(&raw[2..6]), stream_gen: read_u64(&raw[6..14]) })
             }
             KIND_RST => {
                 if raw.len() < 18 {
@@ -591,40 +487,25 @@ impl Frame {
                 let code = ResetCode::from_u16(read_u16(&raw[14..16]));
                 let reason_len = read_u16(&raw[16..18]) as usize;
                 if reason_len > MAX_RST_REASON_BYTES {
-                    return Err(RelayError::FrameTooLarge {
-                        size: reason_len,
-                        max: MAX_RST_REASON_BYTES,
-                    });
+                    return Err(RelayError::FrameTooLarge { size: reason_len, max: MAX_RST_REASON_BYTES });
                 }
                 if raw.len() != 18 + reason_len {
-                    return Err(RelayError::Protocol(
-                        "RST frame length mismatch with reason".into(),
-                    ));
+                    return Err(RelayError::Protocol("RST frame length mismatch with reason".into()));
                 }
                 let reason = String::from_utf8(raw[18..].to_vec())
                     .map_err(|_| RelayError::Protocol("RST reason is not valid UTF-8".into()))?;
-                Ok(Self::Rst {
-                    stream_id,
-                    stream_gen,
-                    code,
-                    reason,
-                })
+                Ok(Self::Rst { stream_id, stream_gen, code, reason })
             }
             KIND_CONTROL => {
                 let body = &raw[2..];
                 if body.len() > MAX_CONTROL_FRAME_BYTES {
-                    return Err(RelayError::FrameTooLarge {
-                        size: body.len(),
-                        max: MAX_CONTROL_FRAME_BYTES,
-                    });
+                    return Err(RelayError::FrameTooLarge { size: body.len(), max: MAX_CONTROL_FRAME_BYTES });
                 }
                 let msg: ControlMessage = serde_json::from_slice(body)
                     .map_err(|e| RelayError::Protocol(format!("invalid CONTROL frame: {e}")))?;
                 Ok(Self::Control(msg))
             }
-            other => Err(RelayError::Protocol(format!(
-                "unknown relay frame kind 0x{other:02x}"
-            ))),
+            other => Err(RelayError::Protocol(format!("unknown relay frame kind 0x{other:02x}"))),
         }
     }
 }
@@ -658,25 +539,14 @@ mod tests {
                     route_gen: Some(3),
                 },
             },
-            Frame::Ack {
-                stream_id: 7,
-                stream_gen: 42,
-                initial_window: 65536,
-            },
+            Frame::Ack { stream_id: 7, stream_gen: 42, initial_window: 65536 },
             Frame::Data {
                 stream_id: 7,
                 stream_gen: 42,
                 payload: Bytes::from_static(b"opaque-tls-ciphertext"),
             },
-            Frame::Window {
-                stream_id: 7,
-                stream_gen: 42,
-                credit_delta: 4096,
-            },
-            Frame::Fin {
-                stream_id: 7,
-                stream_gen: 42,
-            },
+            Frame::Window { stream_id: 7, stream_gen: 42, credit_delta: 4096 },
+            Frame::Fin { stream_id: 7, stream_gen: 42 },
             Frame::Rst {
                 stream_id: 7,
                 stream_gen: 42,
@@ -694,15 +564,8 @@ mod tests {
 
     #[test]
     fn zero_window_credit_rejected() {
-        let f = Frame::Window {
-            stream_id: 1,
-            stream_gen: 1,
-            credit_delta: 0,
-        };
-        assert!(matches!(
-            f.encode(1024),
-            Err(RelayError::FlowControlViolation(_))
-        ));
+        let f = Frame::Window { stream_id: 1, stream_gen: 1, credit_delta: 0 };
+        assert!(matches!(f.encode(1024), Err(RelayError::FlowControlViolation(_))));
     }
 
     #[test]

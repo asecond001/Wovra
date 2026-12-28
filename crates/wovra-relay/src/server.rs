@@ -21,8 +21,7 @@ use crate::{
     error::{RelayError, Result},
     frame::{ControlMessage, OpenMeta, ResetCode},
     mux::{
-        IncomingOpenRequest, MuxConfig, MuxSession, RelayByteStream, SharedMemoryTracker,
-        StreamResetHandle,
+        IncomingOpenRequest, MuxConfig, MuxSession, RelayByteStream, SharedMemoryTracker, StreamResetHandle,
     },
     ratelimit::{RelayRateLimitConfig, RelayRateLimiter},
 };
@@ -165,11 +164,7 @@ impl RelayServer {
             }
         });
 
-        Ok(Self {
-            local_addr,
-            inner,
-            accept_task,
-        })
+        Ok(Self { local_addr, inner, accept_task })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -181,9 +176,7 @@ impl RelayServer {
         let homes = self.inner.lock_homes();
         homes
             .get(home_route_id)
-            .map_or(RelayState::AwaitingHomeReregisterAndRevocationSync, |s| {
-                s.do_sm.state
-            })
+            .map_or(RelayState::AwaitingHomeReregisterAndRevocationSync, |s| s.do_sm.state)
     }
 
     /// Simulate a Cloudflare Workers Durable Object hibernation eviction + wake-up for `home_route_id`.
@@ -208,12 +201,8 @@ impl RelayServer {
 
         let mut terminated = 0;
         for b in resets {
-            let r1 = b
-                .client_reset
-                .reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
-            let r2 = b
-                .home_reset
-                .reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
+            let r1 = b.client_reset.reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
+            let r2 = b.home_reset.reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
             if r1 || r2 {
                 terminated += 1;
             }
@@ -238,13 +227,7 @@ impl RelayServer {
 
     /// Return redacted diagnostic log lines (for verifying zero secret ticket leakage).
     pub fn diagnostic_logs(&self) -> Vec<String> {
-        self.inner
-            .diag_logs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect()
+        self.inner.diag_logs.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
     }
 }
 
@@ -261,14 +244,8 @@ impl Drop for RelayServer {
 }
 
 enum EndpointRoute {
-    Home {
-        home_route_id: String,
-    },
-    Client {
-        home_route_id: String,
-        header_ticket: Option<RedactedTicket>,
-        header_purpose: TicketPurpose,
-    },
+    Home { home_route_id: String },
+    Client { home_route_id: String, header_ticket: Option<RedactedTicket>, header_purpose: TicketPurpose },
 }
 
 fn build_http_error(status: http::StatusCode, msg: &str) -> ErrorResponse {
@@ -278,11 +255,7 @@ fn build_http_error(status: http::StatusCode, msg: &str) -> ErrorResponse {
         .unwrap_or_else(|_| http::Response::new(Some(msg.to_string())))
 }
 
-async fn handle_tcp_connection(
-    inner: Arc<RelayInner>,
-    tcp: TcpStream,
-    peer_addr: SocketAddr,
-) -> Result<()> {
+async fn handle_tcp_connection(inner: Arc<RelayInner>, tcp: TcpStream, peer_addr: SocketAddr) -> Result<()> {
     let _ = tcp.set_nodelay(true);
     let peer_key = peer_addr.ip().to_string();
     let route_slot: Arc<Mutex<Option<EndpointRoute>>> = Arc::new(Mutex::new(None));
@@ -297,10 +270,7 @@ async fn handle_tcp_connection(
                 inner_cb.rate_limiter.check_pre_handshake(&peer_key)
             {
                 inner_cb.record_log(format!("reject_upgrade rate_limited scope={scope}"));
-                return Err(build_http_error(
-                    http::StatusCode::TOO_MANY_REQUESTS,
-                    "rate limited",
-                ));
+                return Err(build_http_error(http::StatusCode::TOO_MANY_REQUESTS, "rate limited"));
             }
 
             // 2. STRICTLY FORBID route tickets in URL query strings!
@@ -334,20 +304,12 @@ async fn handle_tcp_connection(
             let path = req.uri().path();
             let parsed = if let Some(id) = path.strip_prefix("/v1/relay/home/") {
                 if id.is_empty() || id.contains('/') || id.len() > 128 {
-                    return Err(build_http_error(
-                        http::StatusCode::BAD_REQUEST,
-                        "invalid home_route_id",
-                    ));
+                    return Err(build_http_error(http::StatusCode::BAD_REQUEST, "invalid home_route_id"));
                 }
-                EndpointRoute::Home {
-                    home_route_id: id.to_string(),
-                }
+                EndpointRoute::Home { home_route_id: id.to_string() }
             } else if let Some(id) = path.strip_prefix("/v1/relay/client/") {
                 if id.is_empty() || id.contains('/') || id.len() > 128 {
-                    return Err(build_http_error(
-                        http::StatusCode::BAD_REQUEST,
-                        "invalid home_route_id",
-                    ));
+                    return Err(build_http_error(http::StatusCode::BAD_REQUEST, "invalid home_route_id"));
                 }
                 let header_ticket = req
                     .headers()
@@ -366,32 +328,20 @@ async fn handle_tcp_connection(
                     },
                     None => TicketPurpose::DeviceStream,
                 };
-                EndpointRoute::Client {
-                    home_route_id: id.to_string(),
-                    header_ticket,
-                    header_purpose,
-                }
+                EndpointRoute::Client { home_route_id: id.to_string(), header_ticket, header_purpose }
             } else {
-                return Err(build_http_error(
-                    http::StatusCode::NOT_FOUND,
-                    "unknown relay endpoint",
-                ));
+                return Err(build_http_error(http::StatusCode::NOT_FOUND, "unknown relay endpoint"));
             };
 
             let home_id = match &parsed {
-                EndpointRoute::Home { home_route_id }
-                | EndpointRoute::Client { home_route_id, .. } => home_route_id,
+                EndpointRoute::Home { home_route_id } | EndpointRoute::Client { home_route_id, .. } => {
+                    home_route_id
+                }
             };
-            if let Err(RelayError::RateLimited { scope }) =
-                inner_cb.rate_limiter.check_home_route(home_id)
-            {
-                inner_cb.record_log(format!(
-                    "reject_upgrade home_route_id={home_id} rate_limited scope={scope}"
-                ));
-                return Err(build_http_error(
-                    http::StatusCode::TOO_MANY_REQUESTS,
-                    "home route rate limited",
-                ));
+            if let Err(RelayError::RateLimited { scope }) = inner_cb.rate_limiter.check_home_route(home_id) {
+                inner_cb
+                    .record_log(format!("reject_upgrade home_route_id={home_id} rate_limited scope={scope}"));
+                return Err(build_http_error(http::StatusCode::TOO_MANY_REQUESTS, "home route rate limited"));
             }
 
             *route_slot_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
@@ -413,14 +363,10 @@ async fn handle_tcp_connection(
         .ok_or_else(|| RelayError::Protocol("missing parsed endpoint route".into()))?;
 
     match route {
-        EndpointRoute::Home { home_route_id } => {
-            handle_home_connection(inner, ws, home_route_id).await
+        EndpointRoute::Home { home_route_id } => handle_home_connection(inner, ws, home_route_id).await,
+        EndpointRoute::Client { home_route_id, header_ticket, header_purpose } => {
+            handle_client_connection(inner, ws, home_route_id, header_ticket, header_purpose).await
         }
-        EndpointRoute::Client {
-            home_route_id,
-            header_ticket,
-            header_purpose,
-        } => handle_client_connection(inner, ws, home_route_id, header_ticket, header_purpose).await,
     }
 }
 
@@ -429,21 +375,14 @@ async fn handle_home_connection(
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     home_route_id: String,
 ) -> Result<()> {
-    let (mux, mut incoming_opens, mut ctrl_rx) = MuxSession::spawn(
-        ws,
-        inner.cfg.mux.clone(),
-        2,
-        Some(Arc::clone(&inner.global_mem)),
-    )?;
+    let (mux, mut incoming_opens, mut ctrl_rx) =
+        MuxSession::spawn(ws, inner.cfg.mux.clone(), 2, Some(Arc::clone(&inner.global_mem)))?;
     let mux = Arc::new(mux);
 
     // Relay never accepts inbound OPEN from Home (clients initiate streams).
     let reject_opens = tokio::spawn(async move {
         while let Some(req) = incoming_opens.recv().await {
-            req.reject(
-                ResetCode::ProtocolError,
-                "home cannot initiate relay streams",
-            );
+            req.reject(ResetCode::ProtocolError, "home cannot initiate relay streams");
         }
     });
 
@@ -481,18 +420,12 @@ async fn handle_home_connection(
     let my_conn_id = inner.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (reg_result, prev_home_to_close, prev_bridges_to_reset) = {
         let mut homes = inner.lock_homes();
-        let slot = homes
-            .entry(home_route_id.clone())
-            .or_insert_with(|| HomeSlot::new(home_route_id.clone()));
-        match slot
-            .do_sm
-            .on_home_register(&proof, &challenge_nonce, now_wall_ms())
-        {
+        let slot = homes.entry(home_route_id.clone()).or_insert_with(|| HomeSlot::new(home_route_id.clone()));
+        match slot.do_sm.on_home_register(&proof, &challenge_nonce, now_wall_ms()) {
             Ok(()) => {
                 let prev_home = slot.home_mux.replace(Arc::clone(&mux));
                 slot.home_conn_id = my_conn_id;
-                let prev_bridges: Vec<ActiveBridge> =
-                    slot.bridges.drain().map(|(_, b)| b).collect();
+                let prev_bridges: Vec<ActiveBridge> = slot.bridges.drain().map(|(_, b)| b).collect();
                 (Ok(proof.route_gen), prev_home, prev_bridges)
             }
             Err(e) => (Err(e), None, Vec::new()),
@@ -504,10 +437,8 @@ async fn handle_home_connection(
         old_home.close();
     }
     for b in prev_bridges_to_reset {
-        b.client_reset
-            .reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
-        b.home_reset
-            .reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
+        b.client_reset.reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
+        b.home_reset.reset(ResetCode::RelayRecovering, "RELAY_RECOVERING");
     }
 
     let route_gen = match reg_result {
@@ -584,10 +515,8 @@ async fn handle_home_connection(
                 };
 
                 for b in revoked_bridges {
-                    b.client_reset
-                        .reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
-                    b.home_reset
-                        .reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
+                    b.client_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
+                    b.home_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
                 }
 
                 match sync_res {
@@ -595,10 +524,7 @@ async fn handle_home_connection(
                         inner.record_log(format!(
                             "revocation_sync_applied home_route_id={home_route_id} sync_seq={sync_seq} active={active}"
                         ));
-                        let _ = mux.send_control(ControlMessage::RevocationSyncAck {
-                            sync_seq,
-                            active,
-                        });
+                        let _ = mux.send_control(ControlMessage::RevocationSyncAck { sync_seq, active });
                     }
                     Err(e) => {
                         let _ = mux.send_control(ControlMessage::ControlError {
@@ -660,12 +586,8 @@ async fn handle_home_connection(
 
                 let mut terminated_streams: u32 = 0;
                 for b in to_kill {
-                    let r1 = b
-                        .client_reset
-                        .reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
-                    let r2 = b
-                        .home_reset
-                        .reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
+                    let r1 = b.client_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
+                    let r2 = b.home_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
                     if r1 || r2 {
                         terminated_streams = terminated_streams.saturating_add(1);
                     }
@@ -673,15 +595,9 @@ async fn handle_home_connection(
                 inner.record_log(format!(
                     "ticket_revoked home_route_id={home_route_id} ticket_id={ticket_id} terminated_streams={terminated_streams}"
                 ));
-                let _ = mux.send_control(ControlMessage::RevokeTicketAck {
-                    ticket_id,
-                    terminated_streams,
-                });
+                let _ = mux.send_control(ControlMessage::RevokeTicketAck { ticket_id, terminated_streams });
             }
-            ControlMessage::RotateRouteGen {
-                new_route_gen,
-                overlap_window_ms,
-            } => {
+            ControlMessage::RotateRouteGen { new_route_gen, overlap_window_ms } => {
                 let res = {
                     let mut homes = inner.lock_homes();
                     let Some(slot) = homes.get_mut(&home_route_id) else {
@@ -690,11 +606,8 @@ async fn handle_home_connection(
                     if slot.home_conn_id != my_conn_id {
                         break;
                     }
-                    let rot = slot.do_sm.tickets.rotate_route_gen(
-                        new_route_gen,
-                        overlap_window_ms,
-                        now_wall_ms(),
-                    );
+                    let rot =
+                        slot.do_sm.tickets.rotate_route_gen(new_route_gen, overlap_window_ms, now_wall_ms());
                     if let Ok(ref r) = rot {
                         slot.do_sm.durable_min_route_gen = r.active_route_gen;
                     }
@@ -756,12 +669,8 @@ async fn handle_client_connection(
     header_ticket: Option<RedactedTicket>,
     header_purpose: TicketPurpose,
 ) -> Result<()> {
-    let (mux, mut incoming_opens, mut ctrl_rx) = MuxSession::spawn(
-        ws,
-        inner.cfg.mux.clone(),
-        2,
-        Some(Arc::clone(&inner.global_mem)),
-    )?;
+    let (mux, mut incoming_opens, mut ctrl_rx) =
+        MuxSession::spawn(ws, inner.cfg.mux.clone(), 2, Some(Arc::clone(&inner.global_mem)))?;
     let mux = Arc::new(mux);
 
     // Obtain credentials either from `X-Wovra-Route-Ticket` HTTP header or from the first
@@ -770,11 +679,7 @@ async fn handle_client_connection(
         (t, header_purpose)
     } else {
         match tokio::time::timeout(inner.cfg.mux.handshake_timeout, ctrl_rx.recv()).await {
-            Ok(Some(ControlMessage::ClientAuth {
-                home_route_id: msg_home_id,
-                ticket,
-                purpose,
-            })) => {
+            Ok(Some(ControlMessage::ClientAuth { home_route_id: msg_home_id, ticket, purpose })) => {
                 if msg_home_id != home_route_id {
                     let _ = mux.send_control(ControlMessage::ClientAuthReject {
                         code: ResetCode::TicketInvalid,
@@ -791,9 +696,7 @@ async fn handle_client_connection(
                     reason: "expected ClientAuth control frame".into(),
                 });
                 mux.flush_control(std::time::Duration::from_millis(500)).await;
-                return Err(RelayError::AuthFailed(
-                    "expected ClientAuth control frame".into(),
-                ));
+                return Err(RelayError::AuthFailed("expected ClientAuth control frame".into()));
             }
             Ok(None) => return Err(RelayError::Closed),
             Err(_) => return Err(RelayError::Timeout("client auth handshake")),
@@ -802,9 +705,8 @@ async fn handle_client_connection(
 
     // Per-pairing-ticket rate limit check before authentication if purpose == Pairing.
     if claimed_purpose == TicketPurpose::Pairing
-        && let Err(RelayError::RateLimited { scope }) = inner
-            .rate_limiter
-            .check_pairing_ticket(&ticket.redacted_tag())
+        && let Err(RelayError::RateLimited { scope }) =
+            inner.rate_limiter.check_pairing_ticket(&ticket.redacted_tag())
     {
         inner.record_log(format!(
             "client_auth_reject home_route_id={home_route_id} ticket={ticket} reason=rate_limited_{scope}"
@@ -821,9 +723,7 @@ async fn handle_client_connection(
     let initial_decision = {
         let homes = inner.lock_homes();
         match homes.get(&home_route_id) {
-            Some(slot) => slot
-                .do_sm
-                .evaluate_client_open(&ticket, claimed_purpose, now_wall_ms()),
+            Some(slot) => slot.do_sm.evaluate_client_open(&ticket, claimed_purpose, now_wall_ms()),
             None => OpenGateDecision::Reject {
                 code: ResetCode::RelayRecovering,
                 reason: ResetCode::RelayRecovering.canonical_reason().into(),
@@ -832,28 +732,17 @@ async fn handle_client_connection(
     };
 
     match initial_decision {
-        OpenGateDecision::Allow {
-            ticket_id,
-            purpose,
-            route_gen,
-        } => {
+        OpenGateDecision::Allow { ticket_id, purpose, route_gen } => {
             inner.record_log(format!(
                 "client_authenticated home_route_id={home_route_id} ticket={ticket} ticket_id={ticket_id} purpose={purpose:?}"
             ));
-            mux.send_control(ControlMessage::ClientAuthAck {
-                ticket_id,
-                route_gen,
-                purpose,
-            })?;
+            mux.send_control(ControlMessage::ClientAuthAck { ticket_id, route_gen, purpose })?;
         }
         OpenGateDecision::Reject { code, reason } => {
             inner.record_log(format!(
                 "client_auth_reject home_route_id={home_route_id} ticket={ticket} code={code:?}"
             ));
-            let _ = mux.send_control(ControlMessage::ClientAuthReject {
-                code,
-                reason: reason.clone(),
-            });
+            let _ = mux.send_control(ControlMessage::ClientAuthReject { code, reason: reason.clone() });
             mux.flush_control(std::time::Duration::from_millis(500)).await;
             // Keep handling any pipelined OPEN frames briefly until client closes, rejecting
             // every single one with the authoritative code (e.g. RELAY_RECOVERING).
@@ -861,9 +750,7 @@ async fn handle_client_connection(
             mux.flush_control(std::time::Duration::from_millis(500)).await;
             return Err(match code {
                 ResetCode::RelayRecovering => RelayError::RelayRecovering,
-                ResetCode::TicketRevoked => RelayError::TicketRevoked {
-                    ticket_id: ticket.redacted_tag(),
-                },
+                ResetCode::TicketRevoked => RelayError::TicketRevoked { ticket_id: ticket.redacted_tag() },
                 ResetCode::TicketScopeViolation => RelayError::TicketScopeViolation(reason),
                 _ => RelayError::AuthFailed(reason),
             });
@@ -873,14 +760,7 @@ async fn handle_client_connection(
     // Main loop: re-evaluate every incoming `OPEN` frame against the live DO recovery gate,
     // revocation registry, ticket purpose scope, and rate limits!
     while let Some(req) = incoming_opens.recv().await {
-        handle_client_open(
-            Arc::clone(&inner),
-            &home_route_id,
-            &ticket,
-            claimed_purpose,
-            req,
-        )
-        .await;
+        handle_client_open(Arc::clone(&inner), &home_route_id, &ticket, claimed_purpose, req).await;
     }
 
     Ok(())
@@ -919,10 +799,7 @@ async fn handle_client_open(
         return;
     }
     if req.meta.purpose == TicketPurpose::Pairing
-        && inner
-            .rate_limiter
-            .check_pairing_ticket(&ticket.redacted_tag())
-            .is_err()
+        && inner.rate_limiter.check_pairing_ticket(&ticket.redacted_tag()).is_err()
     {
         req.reject(ResetCode::RateLimited, "PAIRING_TICKET_RATE_LIMITED");
         return;
@@ -941,15 +818,9 @@ async fn handle_client_open(
             req.reject(ResetCode::RelayRecovering, "RELAY_RECOVERING");
             return;
         };
-        let decision = slot
-            .do_sm
-            .evaluate_client_open(ticket, req.meta.purpose, now_wall_ms());
+        let decision = slot.do_sm.evaluate_client_open(ticket, req.meta.purpose, now_wall_ms());
         let (ticket_id, route_gen) = match decision {
-            OpenGateDecision::Allow {
-                ticket_id,
-                route_gen,
-                ..
-            } => (ticket_id, route_gen),
+            OpenGateDecision::Allow { ticket_id, route_gen, .. } => (ticket_id, route_gen),
             OpenGateDecision::Reject { code, reason } => {
                 req.reject(code, reason);
                 return;
@@ -961,11 +832,7 @@ async fn handle_client_open(
             return;
         };
 
-        let per_ticket_active = slot
-            .bridges
-            .values()
-            .filter(|b| b.ticket_id == ticket_id)
-            .count();
+        let per_ticket_active = slot.bridges.values().filter(|b| b.ticket_id == ticket_id).count();
         let max_for_ticket = slot
             .do_sm
             .tickets
@@ -1005,8 +872,7 @@ async fn handle_client_open(
         let homes = inner.lock_homes();
         homes.get(home_route_id).is_some_and(|slot| {
             matches!(
-                slot.do_sm
-                    .evaluate_client_open(ticket, req.meta.purpose, now_wall_ms()),
+                slot.do_sm.evaluate_client_open(ticket, req.meta.purpose, now_wall_ms()),
                 OpenGateDecision::Allow { .. }
             )
         })
@@ -1049,14 +915,7 @@ async fn handle_client_open(
     let slice_size = inner.cfg.mux.max_frame_slice.min(64 * 1024);
 
     tokio::spawn(async move {
-        bridge_bidirectional_streams(
-            client_stream,
-            home_stream,
-            client_reset,
-            home_reset,
-            slice_size,
-        )
-        .await;
+        bridge_bidirectional_streams(client_stream, home_stream, client_reset, home_reset, slice_size).await;
 
         bridge_inner.active_bridges.fetch_sub(1, Ordering::AcqRel);
         let mut homes = bridge_inner.lock_homes();

@@ -21,10 +21,7 @@ pub struct BucketSpec {
 
 impl BucketSpec {
     pub const fn new(capacity: f64, refill_per_sec: f64) -> Self {
-        Self {
-            capacity,
-            refill_per_sec,
-        }
+        Self { capacity, refill_per_sec }
     }
 }
 
@@ -56,16 +53,11 @@ struct TokenBucket {
 
 impl TokenBucket {
     fn new(spec: BucketSpec, now: Instant) -> Self {
-        Self {
-            tokens: spec.capacity,
-            last_refill: now,
-        }
+        Self { tokens: spec.capacity, last_refill: now }
     }
 
     fn try_consume(&mut self, spec: BucketSpec, cost: f64, now: Instant) -> bool {
-        let elapsed = now
-            .saturating_duration_since(self.last_refill)
-            .as_secs_f64();
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * spec.refill_per_sec).min(spec.capacity);
             self.last_refill = now;
@@ -114,16 +106,8 @@ impl RelayRateLimiter {
         if !inner.global.try_consume(self.cfg.global, 1.0, now) {
             return Err(RelayError::RateLimited { scope: "global" });
         }
-        if !consume_keyed(
-            &mut inner.pre_handshake,
-            peer_key,
-            self.cfg.pre_handshake,
-            1.0,
-            now,
-        ) {
-            return Err(RelayError::RateLimited {
-                scope: "pre_handshake",
-            });
+        if !consume_keyed(&mut inner.pre_handshake, peer_key, self.cfg.pre_handshake, 1.0, now) {
+            return Err(RelayError::RateLimited { scope: "pre_handshake" });
         }
         Ok(())
     }
@@ -135,16 +119,8 @@ impl RelayRateLimiter {
         if !inner.global.try_consume(self.cfg.global, 1.0, now) {
             return Err(RelayError::RateLimited { scope: "global" });
         }
-        if !consume_keyed(
-            &mut inner.per_home_route,
-            home_route_id,
-            self.cfg.per_home_route,
-            1.0,
-            now,
-        ) {
-            return Err(RelayError::RateLimited {
-                scope: "home_route_id",
-            });
+        if !consume_keyed(&mut inner.per_home_route, home_route_id, self.cfg.per_home_route, 1.0, now) {
+            return Err(RelayError::RateLimited { scope: "home_route_id" });
         }
         Ok(())
     }
@@ -156,16 +132,8 @@ impl RelayRateLimiter {
         if !inner.global.try_consume(self.cfg.global, 1.0, now) {
             return Err(RelayError::RateLimited { scope: "global" });
         }
-        if !consume_keyed(
-            &mut inner.per_pairing_ticket,
-            ticket_key,
-            self.cfg.per_pairing_ticket,
-            1.0,
-            now,
-        ) {
-            return Err(RelayError::RateLimited {
-                scope: "pairing_route_ticket",
-            });
+        if !consume_keyed(&mut inner.per_pairing_ticket, ticket_key, self.cfg.per_pairing_ticket, 1.0, now) {
+            return Err(RelayError::RateLimited { scope: "pairing_route_ticket" });
         }
         Ok(())
     }
@@ -180,17 +148,11 @@ fn consume_keyed(
 ) -> bool {
     if !map.contains_key(key) && map.len() >= MAX_TRACKED_BUCKETS {
         // Evict the stalest bucket so unbounded random keys cannot exhaust memory.
-        if let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, b)| b.last_refill)
-            .map(|(k, _)| k.clone())
-        {
+        if let Some(oldest) = map.iter().min_by_key(|(_, b)| b.last_refill).map(|(k, _)| k.clone()) {
             map.remove(&oldest);
         }
     }
-    let bucket = map
-        .entry(key.to_string())
-        .or_insert_with(|| TokenBucket::new(spec, now));
+    let bucket = map.entry(key.to_string()).or_insert_with(|| TokenBucket::new(spec, now));
     bucket.try_consume(spec, cost, now)
 }
 
@@ -211,9 +173,7 @@ mod tests {
         assert!(limiter.check_pairing_ticket("pair-1").is_ok());
         assert!(matches!(
             limiter.check_pairing_ticket("pair-1"),
-            Err(RelayError::RateLimited {
-                scope: "pairing_route_ticket"
-            })
+            Err(RelayError::RateLimited { scope: "pairing_route_ticket" })
         ));
         // Another pairing ticket still has its own independent bucket.
         assert!(limiter.check_pairing_ticket("pair-2").is_ok());
