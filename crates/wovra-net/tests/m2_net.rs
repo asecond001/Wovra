@@ -16,6 +16,13 @@ use wovra_protocol::{
     v1::{self, envelope::Body},
 };
 
+/// A Home for a project that says what its tasks may change.
+fn local_home(home_dir: impl Into<std::path::PathBuf>, workspace: &str) -> HomeServerConfig {
+    let mut cfg = HomeServerConfig::local(home_dir, workspace);
+    cfg.project_defaults.default_allowed_paths = vec!["hello.txt".into()];
+    cfg
+}
+
 async fn pair_device(
     srv: &HomeServer,
     device_name: &str,
@@ -44,7 +51,7 @@ async fn pair_device(
 #[tokio::test]
 async fn pairing_full_lifecycle_and_security_controls() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-m2");
+    let mut cfg = local_home(dir.path().join("home"), "ws-m2");
     cfg.rate_limit = RateLimitConfig {
         per_ip_capacity: 12.0,
         per_ip_refill_per_sec: 0.0,
@@ -149,7 +156,7 @@ async fn pairing_full_lifecycle_and_security_controls() {
 #[tokio::test]
 async fn mtls13_enforced_and_zero_rtt_disabled() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-tls")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "ws-tls")).await.unwrap();
     let rt = srv.runtime();
 
     assert_eq!(rt.pki().pairing_server_config().unwrap().max_early_data_size, 0);
@@ -226,7 +233,7 @@ async fn mtls13_enforced_and_zero_rtt_disabled() {
 #[tokio::test]
 async fn offline_three_level_chained_followups_drain_in_single_sync_once() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     srv.runtime().submit_as_operator("seed-task", "main", "Seed message from desktop").unwrap();
 
     let id = pair_device(
@@ -346,7 +353,7 @@ async fn offline_three_level_chained_followups_drain_in_single_sync_once() {
 #[tokio::test]
 async fn concurrent_dual_client_and_desktop_single_winner_approval() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id_a = pair_device(
@@ -550,7 +557,7 @@ async fn concurrent_dual_client_and_desktop_single_winner_approval() {
 #[tokio::test]
 async fn recreating_approval_for_same_action_atomically_invalidates_old_approval() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let ap1 =
@@ -599,7 +606,7 @@ async fn recreating_approval_for_same_action_atomically_invalidates_old_approval
 #[tokio::test]
 async fn revocation_auto_wipes_all_sessions_including_unsubscribed_drafts_with_zero_residue() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     const SECRET_MSG: &str = "TOP_SECRET_MARKER_REVOCATION_8841";
@@ -679,7 +686,7 @@ async fn revocation_auto_wipes_all_sessions_including_unsubscribed_drafts_with_z
 #[tokio::test]
 async fn empty_session_access_never_escalates_and_session_narrowing_preserves_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-s1", "s1", "Secret S1 content").unwrap();
     rt.submit_as_operator("t-s2", "s2", "Allowed S2 content").unwrap();
@@ -766,7 +773,7 @@ async fn home_stop_terminates_live_connections_and_restart_prevents_dual_adjudic
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("home-restart");
 
-    let srv1 = HomeServer::start(HomeServerConfig::local(&home_dir, "w1")).await.unwrap();
+    let srv1 = HomeServer::start(local_home(&home_dir, "w1")).await.unwrap();
     let rt1 = srv1.runtime();
     let gen1 = rt1.writer_generation().unwrap();
 
@@ -795,7 +802,7 @@ async fn home_stop_terminates_live_connections_and_restart_prevents_dual_adjudic
     assert!(!sync1.status().connected, "HomeServer::stop() must forcefully disconnect live WSS clients");
 
     // Start Home 2 on the same home_dir -> writer generation increments!
-    let srv2 = HomeServer::start(HomeServerConfig::local(&home_dir, "w1")).await.unwrap();
+    let srv2 = HomeServer::start(local_home(&home_dir, "w1")).await.unwrap();
     let rt2 = srv2.runtime();
     assert!(rt2.writer_generation().unwrap() > gen1);
 
@@ -835,7 +842,7 @@ async fn pairing_approved_expiry_lost_reply_retry_and_restart_recovery() {
 
     // 1. Approved pairing MUST still be rejected after server clock passes 120s expiry!
     {
-        let srv = HomeServer::start(HomeServerConfig::local(&home_dir, "w1")).await.unwrap();
+        let srv = HomeServer::start(local_home(&home_dir, "w1")).await.unwrap();
         let rt = srv.runtime();
         let inv = rt.create_invite(Some(60)).unwrap();
         let sess = pair_begin(&inv.qr_payload, "Late Pickup Phone").await.unwrap();
@@ -856,7 +863,7 @@ async fn pairing_approved_expiry_lost_reply_retry_and_restart_recovery() {
 
     // 2. Restart recovery + idempotent retry on lost response before expiry (with persisted ports!).
     {
-        let mut cfg = HomeServerConfig::local(dir.path().join("home-ports"), "w1");
+        let mut cfg = local_home(dir.path().join("home-ports"), "w1");
         cfg.persist_ports = true;
         let srv1 = HomeServer::start(cfg.clone()).await.unwrap();
         let p_addr1 = srv1.pairing_addr().to_owned();
@@ -897,7 +904,7 @@ async fn pairing_approved_expiry_lost_reply_retry_and_restart_recovery() {
 #[tokio::test]
 async fn chunked_object_transfer_session_scoping_resume_and_strict_digest() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id_ok = pair_device(
@@ -1078,7 +1085,7 @@ async fn local_disk_full_preserves_user_draft() {
 #[tokio::test]
 async fn offline_grant_expiry_blocks_local_ops_until_online_reconciliation_renews() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-og", "main", "Offline grant task").unwrap();
     let (diff_sha, _) = rt.put_object_for_session(b"diff-og-body", "main").unwrap();
@@ -1149,7 +1156,7 @@ async fn offline_grant_expiry_blocks_local_ops_until_online_reconciliation_renew
 #[tokio::test]
 async fn offline_session_narrowing_reconciles_all_local_sessions_and_reauthorization_unlocks() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-a1", "sess-a", "Session A content").unwrap();
     rt.submit_as_operator("t-b1", "sess-b", "Session B secret content").unwrap();
@@ -1246,7 +1253,7 @@ async fn home_failed_bind_preserves_running_writer_gen_and_atomic_takeover_sees_
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("home-atomic");
 
-    let mut cfg1 = HomeServerConfig::local(&home_dir, "w1");
+    let mut cfg1 = local_home(&home_dir, "w1");
     cfg1.persist_ports = true;
     let srv1 = HomeServer::start(cfg1).await.unwrap();
     let rt1 = srv1.runtime();
@@ -1255,7 +1262,7 @@ async fn home_failed_bind_preserves_running_writer_gen_and_atomic_takeover_sees_
     // Attempt to start Home 2 on the SAME already-bound ports while Home 1 is still running.
     let p_port: u16 = srv1.pairing_addr().rsplit(':').next().unwrap().parse().unwrap();
     let s_port: u16 = srv1.sync_addr().rsplit(':').next().unwrap().parse().unwrap();
-    let mut cfg_conflict = HomeServerConfig::local(&home_dir, "w1");
+    let mut cfg_conflict = local_home(&home_dir, "w1");
     cfg_conflict.pairing_port = p_port;
     cfg_conflict.sync_port = s_port;
     assert!(
@@ -1272,7 +1279,7 @@ async fn home_failed_bind_preserves_running_writer_gen_and_atomic_takeover_sees_
 
     // Stop Home 1 cleanly and take over with Home 2 -> single-tx takeover must see latest write!
     srv1.stop().await;
-    let mut cfg2 = HomeServerConfig::local(&home_dir, "w1");
+    let mut cfg2 = local_home(&home_dir, "w1");
     cfg2.persist_ports = true;
     let srv2 = HomeServer::start(cfg2).await.unwrap();
     let rt2 = srv2.runtime();
@@ -1287,7 +1294,7 @@ async fn pairing_single_tx_rejects_sibling_pending_and_persists_pickup_across_re
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("home-pair-tx");
 
-    let mut cfg = HomeServerConfig::local(&home_dir, "w1");
+    let mut cfg = local_home(&home_dir, "w1");
     cfg.persist_ports = true;
     let srv1 = HomeServer::start(cfg.clone()).await.unwrap();
     let inv = srv1.runtime().create_invite(Some(120)).unwrap();
@@ -1336,7 +1343,7 @@ async fn pairing_single_tx_rejects_sibling_pending_and_persists_pickup_across_re
 #[tokio::test]
 async fn cross_device_formal_cancel_task_without_local_submit_intent() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     // Desktop / operator creates a task — mobile has NO local Submit intent for it!
@@ -1385,7 +1392,7 @@ async fn cross_device_formal_cancel_task_without_local_submit_intent() {
 #[tokio::test]
 async fn sync_failure_or_incomplete_never_advances_last_sync_watermark() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-wm-1", "main", "Initial synced block").unwrap();
 
@@ -1446,7 +1453,7 @@ async fn sync_client_emits_disconnected_and_auto_reconnects_after_home_restart()
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("home-autoreconn");
 
-    let mut cfg = HomeServerConfig::local(&home_dir, "w1");
+    let mut cfg = local_home(&home_dir, "w1");
     cfg.persist_ports = true;
     let srv1 = HomeServer::start(cfg.clone()).await.unwrap();
     let id = pair_device(
@@ -1511,7 +1518,7 @@ async fn sync_client_emits_disconnected_and_auto_reconnects_after_home_restart()
 #[tokio::test]
 async fn chunked_object_head_recovers_complete_part_without_416_and_replaces_corrupt_part() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let id = pair_device(
         &srv,
         "HEAD Resume Phone",
@@ -1566,7 +1573,7 @@ async fn chunked_object_head_recovers_complete_part_without_416_and_replaces_cor
 #[tokio::test]
 async fn online_mobile_proactively_renews_grant_across_24h_while_offline_locks() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-24h", "main", "Long-lived online mobile session").unwrap();
 
@@ -1633,7 +1640,7 @@ async fn online_mobile_proactively_renews_grant_across_24h_while_offline_locks()
 #[tokio::test]
 async fn sync_once_waits_for_delayed_wss_watermark_and_returns_incomplete_on_timeout() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id = pair_device(
@@ -1697,7 +1704,7 @@ async fn pairing_concurrent_begin_approve_reject_and_restart_terminal_state() {
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("home-pair-p14");
 
-    let mut cfg = HomeServerConfig::local(&home_dir, "w1");
+    let mut cfg = local_home(&home_dir, "w1");
     cfg.persist_ports = true;
     let srv1 = HomeServer::start(cfg.clone()).await.unwrap();
     let rt1 = srv1.runtime();
@@ -1801,7 +1808,7 @@ async fn pairing_concurrent_begin_approve_reject_and_restart_terminal_state() {
 async fn sync_client_connect_failure_leaves_zero_orphan_server_connections() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id = pair_device(
@@ -1890,7 +1897,7 @@ async fn sync_client_connect_failure_leaves_zero_orphan_server_connections() {
 #[tokio::test]
 async fn disk_full_never_drops_live_session_revocation_or_renews_grant_until_wipe_commits() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     const SECRET_A: &str = "DISKFULL_SESSION_A_SECRET_7744";
@@ -2000,7 +2007,7 @@ async fn disk_full_never_drops_live_session_revocation_or_renews_grant_until_wip
 #[tokio::test]
 async fn session_revoked_carries_policy_generation_and_reauthorization_filters_stale_revocation() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-pg1", "sess-a", "Session A v1").unwrap();
     rt.submit_as_operator("t-pg2", "sess-b", "Session B v1").unwrap();
@@ -2075,7 +2082,7 @@ async fn session_revoked_carries_policy_generation_and_reauthorization_filters_s
 #[tokio::test]
 async fn disk_full_revoke_crash_offline_reopen_stays_locked_and_auto_wipes() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     const CRASH_SECRET: &str = "CRASH_SIDECAR_BLOCK_SECRET_9901";
@@ -2193,7 +2200,7 @@ async fn disk_full_revoke_crash_offline_reopen_stays_locked_and_auto_wipes() {
 #[tokio::test]
 async fn multi_session_directory_revoke_under_disk_full_locks_and_notifies_all_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-ms-a", "sess-a", "Multi-revoke secret A").unwrap();
     rt.submit_as_operator("t-ms-b", "sess-b", "Multi-revoke secret B").unwrap();
@@ -2309,7 +2316,7 @@ async fn multi_session_directory_revoke_under_disk_full_locks_and_notifies_all_s
 #[tokio::test]
 async fn out_of_order_policy_generation_rejects_stale_wss_revoke_and_stale_directory_unlock() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
     rt.submit_as_operator("t-ooo-a", "sess-a", "Session A initial").unwrap();
     rt.submit_as_operator("t-ooo-b", "sess-b", "Session B initial").unwrap();
@@ -2430,7 +2437,7 @@ async fn out_of_order_policy_generation_rejects_stale_wss_revoke_and_stale_direc
 #[tokio::test]
 async fn r6_p02_reauth_after_disk_full_failed_revoke_wipes_old_draft_and_blocks_old_outbox_intent() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id = pair_device(
@@ -2547,7 +2554,7 @@ async fn r6_p02_reauth_after_disk_full_failed_revoke_wipes_old_draft_and_blocks_
 #[tokio::test]
 async fn r6_p11_failed_reauth_unlock_on_disk_full_retries_idempotently_with_same_policy_gen_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id = pair_device(
@@ -2647,7 +2654,7 @@ async fn r6_p11_failed_reauth_unlock_on_disk_full_retries_idempotently_with_same
 async fn r7_p02_dual_sidecar_and_sqlite_failure_revoke_crash_then_home_reauth_wipes_old_intent_via_authoritative_revoked_gens()
  {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id = pair_device(
@@ -2807,7 +2814,7 @@ async fn r7_p02_dual_sidecar_and_sqlite_failure_revoke_crash_then_home_reauth_wi
 async fn r8_p02_verified_all_auth_gen_preserves_new_offline_session_after_all_restore_while_wiping_pre_narrow_stale_session()
  {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     // --- (a) Positive case: All -> Only(main) -> All -> sync -> offline new session X -> sync ---
@@ -2967,7 +2974,7 @@ async fn r8_p02_verified_all_auth_gen_preserves_new_offline_session_after_all_re
 #[tokio::test]
 async fn r8_p11_paginated_directory_revocation_history_handles_120_all_only_roundtrips_above_256kib() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let sessions_64: Vec<String> = (0..64).map(|i| format!("sess-00000000-0000-0000-0000-{i:07}")).collect();
@@ -3093,7 +3100,7 @@ async fn r8_p11_paginated_directory_revocation_history_handles_120_all_only_roun
 #[tokio::test]
 async fn r9_item2_set_active_session_paused_on_directory_page_2_never_drains_old_outbox_command() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let id = pair_device(
@@ -3200,7 +3207,7 @@ async fn r9_item2_set_active_session_paused_on_directory_page_2_never_drains_old
 #[tokio::test]
 async fn r9_item3_max_4096_sessions_64b_all_only_all_chunks_sessions_and_kept_sessions_under_64kib() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
     let rt = srv.runtime();
 
     let sessions_4096: Vec<String> = (0..4096)
@@ -3328,7 +3335,7 @@ async fn p1_concurrent_same_key_chunked_uploads_commit_cleanly_without_part_race
     use wovra_net::pki::{mtls_client_config, server_name_for_addr};
 
     let dir = tempfile::tempdir().unwrap();
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path(), "w-conc-up")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path(), "w-conc-up")).await.unwrap();
     let id = pair_device(
         &srv,
         "dev-conc-up",
@@ -3557,35 +3564,86 @@ async fn features_are_refused_unless_the_handshake_settled_on_them() {
     };
 
     let mut peer = RawPeer::connect(&id, "/v1/sync").await;
-    // Before and after a handshake without the feature.
-    for round in 0..2 {
+    let snapshot_of = |e: v1::Event| {
+        Body::Snapshot(v1::Snapshot {
+            feed: "graph:main".into(),
+            generation: 1,
+            subscription: 1,
+            watermark: 1,
+            items: vec![e],
+            ..Default::default()
+        })
+    };
+    let graph = v1::Event {
+        feed: "graph:main".into(),
+        generation: 1,
+        seq: 1,
+        cause: String::new(),
+        kind: Some(v1::event::Kind::GraphNodeDeleted(v1::GraphNodeDeleted {
+            graph_id: "g1".into(),
+            graph_version: 1,
+            node_id: "n1".into(),
+            rev: 1,
+        })),
+    };
+    // Before a handshake, after one that Home refused, and after one without the features.
+    for round in 0..3 {
         if round == 1 {
+            let refused = v1::Hello {
+                versions: vec![99],
+                features: wovra_protocol::KNOWN_FEATURES.iter().map(|f| (*f).to_owned()).collect(),
+                max_frame_bytes: 1 << 20,
+                ..Default::default()
+            };
+            peer.send(Body::Hello(refused)).await;
+            peer.error().await;
+        }
+        if round == 2 {
             assert_eq!(peer.hello(&["effects", "from-the-future"]).await, ["effects"]);
         }
-        peer.send(snapshot("memory:user")).await;
+        for (body, ref_id, feature) in [
+            (snapshot("memory:user"), "memory:user", "memory_sync_v1"),
+            (delete_memory("m1"), "c-mem", "memory_sync_v1"),
+            (snapshot_of(graph.clone()), "", "unified_graph_v1"),
+            (
+                Body::CompactedBatch(v1::CompactedBatch {
+                    feed: "graph:main".into(),
+                    generation: 1,
+                    subscription: 1,
+                    from_seq: 1,
+                    to_seq: 1,
+                    items: vec![graph.clone()],
+                    ..Default::default()
+                }),
+                "",
+                "unified_graph_v1",
+            ),
+        ] {
+            peer.send(body).await;
+            let e = peer.error().await;
+            assert_eq!((e.code, e.ref_id.as_str()), (unsupported, ref_id), "{round}: {e:?}");
+            assert!(e.message.contains(feature), "{round}: {e:?}");
+        }
+        // The envelope asks for more than its content does.
+        let mut plain = wovra_protocol::envelope("ws-feat", "declared", snapshot("approvals"));
+        plain.required_features = vec!["effect_v2".into()];
+        peer.send_raw(wovra_protocol::encode(&plain).unwrap().into()).await;
         let e = peer.error().await;
-        assert_eq!((e.code, e.ref_id.as_str()), (unsupported, "memory:user"), "{e:?}");
-        assert!(e.message.contains("memory_sync_v1"), "{e:?}");
-        peer.send(delete_memory("m1")).await;
-        let e = peer.error().await;
-        assert_eq!((e.code, e.ref_id.as_str()), (unsupported, "c-mem"), "{e:?}");
-        assert!(e.message.contains("memory_sync_v1"), "{e:?}");
+        assert_eq!((e.code, e.ref_id.as_str()), (unsupported, "approvals"), "{round}: {e:?}");
+        assert!(e.message.contains("effect_v2"), "{round}: {e:?}");
     }
 
-    assert_eq!(peer.hello(&["memory_sync_v1"]).await, ["memory_sync_v1"]);
-    peer.send(snapshot("graph:main")).await;
-    assert!(peer.error().await.message.contains("unified_graph_v1"));
-    // With it the feed is served, and the command reaches Home, which cannot execute it yet.
-    // The id is not used up by that: another payload is not a reuse.
-    peer.send(snapshot("memory:user")).await;
+    // Home reads all of these but carries out only some, and offers no more than that.
+    let offered = peer.hello(wovra_protocol::KNOWN_FEATURES).await;
+    assert_eq!(
+        std::collections::BTreeSet::from_iter(offered.iter().map(String::as_str)),
+        std::collections::BTreeSet::from_iter(wovra_protocol::HOME_ENABLED_FEATURES.iter().copied())
+    );
+    peer.send(delete_memory("m1")).await;
+    assert!(peer.error().await.message.contains("memory_sync_v1"));
+    peer.send(snapshot("approvals")).await;
     let feed = peer.wait(|b| if let Body::Snapshot(s) = b { Some(s.feed) } else { None }).await;
-    assert_eq!(feed, "memory:user");
-    for memory in ["m1", "m2"] {
-        peer.send(delete_memory(memory)).await;
-        let e = peer.error().await;
-        assert_eq!((e.code, e.ref_id.as_str()), (unsupported, "c-mem"), "{e:?}");
-        assert!(e.message.contains("does not execute"), "{e:?}");
-    }
+    assert_eq!(feed, "approvals");
     srv.stop().await;
 }
 
@@ -3608,8 +3666,8 @@ async fn runner_frames_of_another_version_are_refused_without_losing_the_connect
     for (features, text, code, message) in [
         (&["effects"][..], job(3), unsupported, "ERR_UNSUPPORTED_SCHEMA_VERSION"),
         (&["effects"], job(2), unsupported, "ERR_UNSUPPORTED_CAPABILITY"),
-        (&["verification_job_v2"], job(2), unsupported, "issued no verification job"),
-        (&["verification_job_v2"], job(2).replace("va-1", ""), invalid, "ERR_INVALID_RUNNER_FRAME"),
+        // Home does not run these jobs yet, so asking for them does not help.
+        (&["verification_job_v2"], job(2), unsupported, "ERR_UNSUPPORTED_CAPABILITY"),
         (&["verification_job_v2"], "{".into(), invalid, "ERR_INVALID_RUNNER_FRAME"),
     ] {
         peer.hello(features).await;
@@ -3618,5 +3676,110 @@ async fn runner_frames_of_another_version_are_refused_without_losing_the_connect
         assert_eq!(e.code, code, "{text}: {e:?}");
         assert!(e.message.contains(message), "{text}: {e:?}");
     }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_submit_cannot_bring_an_unchecked_payload_past_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(local_home(dir.path(), "ws-adm")).await.unwrap();
+    let id = pair_device(&srv, "Phone", "p1", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
+    let mut peer = RawPeer::connect(&id, "/v1/sync").await;
+    peer.hello(&["effects"]).await;
+    let good = serde_json::json!({
+        "task_id": "t1", "session": "main", "prompt": "p", "engine": "codex",
+        "schema_version": 2, "required_capabilities": ["task_kind_v1"], "task_kind": "code_edit",
+        "allowed_paths": ["a"], "result_kind": "git_artifact",
+        "write_policy": { "mode": "write_subset", "allowed_paths": ["a"] },
+    });
+    let mut partial = good.clone();
+    partial.as_object_mut().unwrap().remove("result_kind");
+    let mut foreign = good.clone();
+    foreign["task_id"] = "t9".into();
+    let legacy = serde_json::json!({ "task_id": "t1", "session": "main", "prompt": "p", "engine": "codex" });
+    let store = |v: &serde_json::Value| {
+        let bytes = serde_json::to_vec(v).unwrap();
+        srv.runtime().put_object_with_kind(&bytes, "main", wovra_store::ObjectKind::M3TaskPayload).unwrap().0
+    };
+    let submit = |command: &str, input: String| {
+        let kind = v1::command::Kind::Submit(v1::Submit {
+            task: "t1".into(),
+            session: "main".into(),
+            input,
+            budget_units: 1,
+            ..Default::default()
+        });
+        Body::Command(wovra_protocol::freeze_command(command, kind).unwrap())
+    };
+    for (n, (input, code)) in [
+        (store(&partial), "ERR_INCOMPLETE_TASK_TRIPLE"),
+        (store(&foreign), "ERR_INVALID_TASK_PAYLOAD"),
+        (store(&legacy), "ERR_UNSUPPORTED_SCHEMA_VERSION"),
+        ("0".repeat(64), "ERR_TASK_PAYLOAD_REQUIRED"),
+        ("input-1".into(), "ERR_TASK_PAYLOAD_REQUIRED"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        peer.send(submit(&format!("bad-{n}"), input)).await;
+        let e = peer.error().await;
+        assert_eq!(e.ref_id, format!("bad-{n}"), "{e:?}");
+        assert!(e.message.contains(code), "{e:?}");
+    }
+    peer.send(submit("ok", store(&good))).await;
+    let accepted = peer
+        .wait(|b| match b {
+            Body::Accepted(a) => Some(a.command_id),
+            Body::Error(e) => panic!("{e:?}"),
+            _ => None,
+        })
+        .await;
+    assert_eq!(accepted, "ok");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_task_without_paths_is_refused_and_a_plain_one_is_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path(), "ws-paths")).await.unwrap();
+    let spec = |paths: &[&str]| -> wovra_net::M3TaskSubmitSpec {
+        serde_json::from_value(serde_json::json!({
+            "session": "main", "prompt": "p", "engine": "codex", "allowed_paths": paths,
+        }))
+        .unwrap()
+    };
+    for (paths, code) in [
+        (&[][..], "ERR_EMPTY_WRITE_SUBSET"),
+        (&["../a"], "ERR_UNSAFE_PATH"),
+        (&["ok", ".git/config"], "ERR_UNSAFE_PATH"),
+    ] {
+        let e = srv.runtime().submit_m3_task(spec(paths)).unwrap_err().to_string();
+        assert!(e.contains(code), "{paths:?}: {e}");
+    }
+    assert!(srv.runtime().list_m3_tasks(None).unwrap().is_empty(), "nothing was frozen");
+    let task = srv.runtime().submit_m3_task(spec(&["a.txt"])).unwrap();
+    let payload = srv.runtime().get_task_payload(&task.task_id).unwrap().unwrap();
+    wovra_net::validate_task_payload(&payload).unwrap();
+    assert_eq!(payload.write_paths(), ["a.txt"]);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_queued_command_home_cannot_run_yet_waits_without_holding_up_the_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "w1")).await.unwrap();
+    let id = pair_device(&srv, "Phone", "p1", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
+    let client = Arc::new(WovraClient::open(dir.path().join("phone.db")).unwrap());
+    let kind = v1::command::Kind::DeleteMemory(v1::DeleteMemory {
+        memory_id: "m1".into(),
+        scope: Some(v1::MemoryScopeRef { scope: v1::MemoryScopeProto::User as i32, ..Default::default() }),
+        expected_version: 1,
+    });
+    client.enqueue_command("c-mem", "main", kind).unwrap();
+    let sync = SyncClient::connect(Arc::clone(&client), id, "main".into()).await.unwrap();
+    let status = sync.sync_once().await.unwrap();
+    assert_eq!(status.outcome, wovra_net::SyncOutcome::Complete, "{status:?}");
+    assert_eq!(status.pending_outbox_count, 1, "still shown as waiting");
+    assert_eq!((client.pending_outbox_count(), client.deliverable_outbox_count()), (Ok(1), Ok(0)));
     srv.stop().await;
 }

@@ -9,6 +9,13 @@ use wovra_ffi::{
 };
 use wovra_net::{HomeServer, HomeServerConfig, SessionAccessSpec};
 
+/// A Home for a project that says what its tasks may change.
+fn local_home(home_dir: impl Into<std::path::PathBuf>, workspace: &str) -> HomeServerConfig {
+    let mut cfg = HomeServerConfig::local(home_dir, workspace);
+    cfg.project_defaults.default_allowed_paths = vec!["hello.txt".into()];
+    cfg
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -17,7 +24,7 @@ fn now_ms() -> u64 {
 fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let diff_text = "--- a/app.swift\n+++ b/app.swift\n@@ -1 +1 @@\n-old\n+new\n";
@@ -278,7 +285,7 @@ fn ffi_m2_pairing_sync_approval_diff_and_revocation_end_to_end() {
 fn ffi_directory_lookup_failure_never_folds_to_empty_or_wipes_local_drafts_and_outbox() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -353,7 +360,7 @@ fn ffi_directory_lookup_failure_never_folds_to_empty_or_wipes_local_drafts_and_o
 fn ffi_incomplete_sync_never_renews_expired_offline_grant_on_disk() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -421,7 +428,7 @@ fn ffi_incomplete_sync_never_renews_expired_offline_grant_on_disk() {
 fn ffi_corrupt_sidecar_slot_returns_recoverable_reverify_required_and_recovers_online() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();
@@ -488,7 +495,7 @@ fn ffi_corrupt_sidecar_slot_returns_recoverable_reverify_required_and_recovers_o
 fn ffi_r7_p03_delayed_single_session_wipe_with_stale_gen_returns_stale_ignored_and_preserves_reauth() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let srv = rt.block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "w1"))).unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
     let home_rt = srv.runtime();
 
     let invite = home_rt.create_invite(Some(120)).unwrap();

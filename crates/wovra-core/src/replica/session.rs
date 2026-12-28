@@ -1,8 +1,9 @@
 //! Message-level entry points shared by every client shell.
 
 use super::*;
+use std::collections::BTreeSet;
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME,
+    DEFAULT_MAX_FRAME, feed_feature,
     v1::{ErrorCode, envelope::Body},
 };
 
@@ -39,6 +40,7 @@ pub fn receive<T: ReplicaTx>(tx: &mut T, body: &Body) -> Result<Next, T::Error> 
                 return Ok(Next::OutdatedHome);
             }
             on_welcome(tx, h)?;
+            tx.set_features(&w.features.iter().cloned().collect())?;
             Next::Idle
         }
         Body::Event(e) => match apply_event(tx, e)? {
@@ -89,6 +91,12 @@ pub fn receive<T: ReplicaTx>(tx: &mut T, body: &Body) -> Result<Next, T::Error> 
     })
 }
 
+/// Forgets what the last peer offered. Call it when a connection starts: until its `Welcome`,
+/// nothing that needs a feature may be sent.
+pub fn begin_connection<T: ReplicaTx>(tx: &mut T) -> Result<(), T::Error> {
+    if tx.features()?.is_empty() { Ok(()) } else { tx.set_features(&BTreeSet::new()) }
+}
+
 /// First message on every connection.
 pub fn hello<T: ReplicaTx>(tx: &T) -> Result<Body, T::Error> {
     let cursors = tx
@@ -99,7 +107,7 @@ pub fn hello<T: ReplicaTx>(tx: &T) -> Result<Body, T::Error> {
         .collect();
     Ok(Body::Hello(v1::Hello {
         versions: vec![wovra_protocol::PROTOCOL_VERSION],
-        features: wovra_protocol::FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+        features: wovra_protocol::CLIENT_ENABLED_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
         max_frame_bytes: DEFAULT_MAX_FRAME as u32,
         cursors,
         known_home: tx.home()?.map(|(home_id, epoch)| v1::HomeIdentity { home_id, epoch }),
@@ -107,7 +115,8 @@ pub fn hello<T: ReplicaTx>(tx: &T) -> Result<Body, T::Error> {
 }
 
 /// Requests that bring `feeds` up to date, in the order given (put the visible
-/// session first). Tail before history; safe to repeat at any time.
+/// session first). Tail before history; safe to repeat at any time. Feeds that need a feature
+/// the peer does not offer are left out.
 pub fn sync_requests<T: ReplicaTx>(
     tx: &mut T,
     feeds: &[Feed],
@@ -115,7 +124,11 @@ pub fn sync_requests<T: ReplicaTx>(
     page: u32,
 ) -> Result<Vec<Body>, T::Error> {
     let mut out = vec![];
+    let offered = tx.features()?;
     for feed in feeds {
+        if feed_feature(feed).is_some_and(|f| !offered.contains(f)) {
+            continue;
+        }
         let name = feed.to_string();
         let p = match tx.pos(&name)? {
             Some(p) if p.locked => continue,

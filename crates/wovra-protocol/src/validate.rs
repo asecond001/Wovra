@@ -1,6 +1,6 @@
 use crate::{
     Feed, MAX_BLOCK_BYTES, MAX_CHUNK_BYTES, MAX_GRAPH_CONCURRENCY, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES,
-    MAX_LEAD_OUTCOME_BYTES, MAX_MEMORY_BYTES, MAX_PAGE_BLOCKS, body_feature, thaw_lead_outcome,
+    MAX_LEAD_OUTCOME_BYTES, MAX_MEMORY_BYTES, MAX_PAGE_BLOCKS, body_features, thaw_lead_outcome,
     v1::{self, command::Kind, envelope::Body, event},
 };
 use prost::Message;
@@ -764,9 +764,7 @@ pub fn validate_envelope(env: &v1::Envelope) -> R {
     id("message_id", &env.message_id)?;
     opt_id("trace_id", &env.trace_id)?;
     let body = env.body.as_ref().ok_or(ProtocolError::Missing("body"))?;
-    if let Some(f) = body_feature(body)
-        && !env.required_features.iter().any(|x| x == f)
-    {
+    if body_features(body).iter().any(|f| !env.required_features.iter().any(|x| x == f)) {
         return Err(ProtocolError::Missing("required_features"));
     }
     match body {

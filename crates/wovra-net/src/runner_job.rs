@@ -492,7 +492,7 @@ mod tests {
         list.iter().map(|c| (*c).to_owned()).collect()
     }
     fn supported() -> BTreeSet<String> {
-        caps(wovra_protocol::FEATURES)
+        caps(wovra_protocol::KNOWN_FEATURES)
     }
     fn required() -> Vec<String> {
         vec![FEATURE_VERIFICATION_JOB_V2.to_owned()]

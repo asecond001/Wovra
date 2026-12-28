@@ -3,6 +3,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::{
+    collections::BTreeSet,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -137,7 +138,12 @@ CREATE TABLE IF NOT EXISTS policy_meta (
 );
 ";
 
-pub const REPLICA_SCHEMA_VERSION: i64 = 8;
+/// Added in version 9: features settled on with the peer of the current connection.
+const SCHEMA_9: &str = "
+CREATE TABLE IF NOT EXISTS peer_feature (name TEXT PRIMARY KEY) WITHOUT ROWID;
+";
+
+pub const REPLICA_SCHEMA_VERSION: i64 = 9;
 
 /// Locally projected approval record stored in the replica for offline inspection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -373,6 +379,9 @@ impl ReplicaDb {
         }
         if version < 8 {
             tx.execute_batch(SCHEMA_8)?;
+        }
+        if version < 9 {
+            tx.execute_batch(SCHEMA_9)?;
             tx.pragma_update(None, "user_version", REPLICA_SCHEMA_VERSION)?;
         }
         let recorded = read_owner(&tx)?;
@@ -606,6 +615,38 @@ impl ReplicaDb {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+}
+
+/// Whose replica a file holds and which Home its data came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplicaOrigin {
+    pub owner: Option<Owner>,
+    pub home_id: Option<String>,
+}
+
+/// Looks into a replica of any known version without changing it, for decisions that have to
+/// be made before it is opened. `None` if there is no such file.
+pub fn replica_origin(path: &Path) -> Result<Option<ReplicaOrigin>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    schema_version(&conn, REPLICA_SCHEMA_VERSION)?;
+    let has = |table: &str| -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+        Ok(conn.query_row(sql, [table], |r| r.get(0))?)
+    };
+    let owner = if has("owner")? { read_owner(&conn)? } else { None };
+    let mut home_id = None;
+    if has("replica_binding")? {
+        home_id = read_binding(&conn)?.map(|b| b.home_id);
+    }
+    if home_id.is_none() && has("home")? {
+        home_id = conn.query_row("SELECT home_id FROM home", [], |r| r.get(0)).optional()?;
+    }
+    Ok(Some(ReplicaOrigin { owner, home_id }))
 }
 
 /// Open transaction implementing the storage side of the replica rules.
@@ -1085,7 +1126,7 @@ impl SqlTx<'_> {
 
     /// Lists all distinct sessions referenced anywhere in local feeds, drafts, intents,
     /// approval caches, or object caches (used for full offline narrowing reconciliation).
-    pub fn all_local_sessions(&self) -> Result<std::collections::BTreeSet<String>> {
+    pub fn all_local_sessions(&self) -> Result<BTreeSet<String>> {
         let mut sessions = std::collections::BTreeSet::new();
         for (feed, _) in self.positions()? {
             if let Ok(Feed::Session(s)) = feed.parse::<Feed>() {
@@ -1226,6 +1267,23 @@ impl ReplicaTx for SqlTx<'_> {
         Ok(())
     }
 
+    fn item(&self, feed: &str, key: &str) -> Result<Option<v1::Event>> {
+        let body: Option<Vec<u8>> = self
+            .tx
+            .prepare_cached("SELECT body FROM item WHERE feed = ?1 AND key = ?2")?
+            .query_row([feed, key], |r| r.get(0))
+            .optional()?;
+        Ok(body.map(|b| decode_event(&b)).transpose()?)
+    }
+    fn feed_items(&self, feed: &str) -> Result<Vec<(String, v1::Event)>> {
+        let mut st = self.tx.prepare_cached("SELECT key, body FROM item WHERE feed = ?1 ORDER BY key")?;
+        let rows = st.query_map([feed], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        rows.map(|row| {
+            let (key, body) = row?;
+            Ok((key, decode_event(&body)?))
+        })
+        .collect()
+    }
     fn put_item(&mut self, feed: &str, key: &str, e: &v1::Event) -> Result<()> {
         self.tx
             .prepare_cached(
@@ -1365,6 +1423,19 @@ impl ReplicaTx for SqlTx<'_> {
         self.tx
             .prepare_cached("INSERT OR REPLACE INTO home (id, home_id, epoch) VALUES (1, ?1, ?2)")?
             .execute(params![home_id, epoch as i64])?;
+        Ok(())
+    }
+    fn features(&self) -> Result<BTreeSet<String>> {
+        let mut st = self.tx.prepare_cached("SELECT name FROM peer_feature")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+    fn set_features(&mut self, features: &BTreeSet<String>) -> Result<()> {
+        self.tx.prepare_cached("DELETE FROM peer_feature")?.execute([])?;
+        let mut st = self.tx.prepare_cached("INSERT INTO peer_feature (name) VALUES (?1)")?;
+        for f in features {
+            st.execute([f])?;
+        }
         Ok(())
     }
 }

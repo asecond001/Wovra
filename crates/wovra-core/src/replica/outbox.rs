@@ -5,8 +5,9 @@
 use super::ReplicaTx;
 use crate::incarnation;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use wovra_protocol::{
-    ProtocolError, freeze_command, thaw_command,
+    ProtocolError, command_feature, freeze_command, thaw_command,
     v1::{self, command::Kind, query_result},
 };
 
@@ -216,14 +217,42 @@ fn fail<T: ReplicaTx>(tx: &mut T, mut i: Intent, code: v1::ErrorCode, msg: &str)
     tx.put_intent(&i)
 }
 
+/// Whether the command is of a kind the connected peer does not offer.
+fn needs_more_than(i: &Intent, offered: &BTreeSet<String>) -> bool {
+    let feature = thaw_command(&i.payload).ok().and_then(|k| command_feature(&k));
+    feature.is_some_and(|f| !offered.contains(f))
+}
+
+/// Open intents the current connection can bring to an end. The others wait for a peer that
+/// offers what they need, on their own account or on that of a command they depend on.
+pub fn deliverable<T: ReplicaTx>(tx: &T) -> Result<usize, T::Error> {
+    let offered = tx.features()?;
+    let mut held = BTreeSet::new();
+    let mut count = 0;
+    for i in tx.intents(&IntentState::OPEN)? {
+        if needs_more_than(&i, &offered) || i.depends_on.as_ref().is_some_and(|d| held.contains(d)) {
+            held.insert(i.command_id);
+        } else {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Frames that may be sent now, oldest first. Each is marked `Sent` in this
 /// transaction, *before* the bytes leave, so "never sent" can be trusted later.
 pub fn take_sendable<T: ReplicaTx>(tx: &mut T, max: usize) -> Result<Vec<v1::CommandFrame>, T::Error> {
     let epoch = tx.home()?.map_or(0, |h| h.1);
+    let offered = tx.features()?;
     let mut out = vec![];
     for mut i in tx.intents(&IntentState::OPEN)? {
         if out.len() == max {
             break;
+        }
+        // Not a refusal: it waits, unchanged, for a Home that can carry it out. Commands that
+        // depend on it wait too.
+        if needs_more_than(&i, &offered) {
+            continue;
         }
         if i.state == IntentState::Saved {
             if let Some(dep) = &i.depends_on {
@@ -478,6 +507,10 @@ mod tests {
         })
     }
 
+    fn offers_all() -> BTreeSet<String> {
+        wovra_protocol::KNOWN_FEATURES.iter().map(|f| (*f).to_owned()).collect()
+    }
+
     #[test]
     fn every_command_is_either_queueable_or_online_only() {
         let d = vec![7; 32];
@@ -559,6 +592,7 @@ mod tests {
             let mut r = MemReplica::default();
             let saved = save_intent(&mut r, &format!("c{i}"), "s1", kind.clone());
             assert_eq!(saved.map(|i| i.state), Ok(IntentState::Saved), "{kind:?}");
+            r.set_features(&offers_all()).unwrap();
             assert_eq!(take_sendable(&mut r, 9).unwrap().len(), 1, "{kind:?}");
         }
         for (i, kind) in online_only.into_iter().enumerate() {
@@ -587,6 +621,7 @@ mod tests {
     #[test]
     fn a_graph_cancelled_offline_waits_for_its_creation_and_learns_the_revision() {
         let mut r = MemReplica::default();
+        r.set_features(&offers_all()).unwrap();
         save_intent(&mut r, "c1", "s1", create_graph("g1")).unwrap();
         let cancel = save_intent(&mut r, "c2", "s1", cancel_graph("g1", REV_FROM_DEPENDENCY)).unwrap();
         assert_eq!(cancel.depends_on.as_deref(), Some("c1"));

@@ -554,6 +554,8 @@ fn a_send_replaced_by_the_second_window_is_refused_when_it_arrives() {
 #[test]
 fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
     let env = Env::new();
+    fs::create_dir_all(env.repo.join(".wovra")).unwrap();
+    fs::write(env.repo.join(".wovra/m3-policy.json"), r#"{"allowed_paths":["a.txt"]}"#).unwrap();
     let _daemon = env.start();
     let mut desk = env.connect();
 
@@ -796,6 +798,7 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
                 "session": "main",
                 "prompt": "verify m3 routing contract",
                 "needs": ["linux-isolated"],
+                "allowed_paths": ["a.txt"],
                 "engine": "codex",
                 "budget_units": 1,
                 "retry_safe": false
@@ -814,6 +817,7 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
             "session": "main",
             "prompt": "verify m3 routing contract",
             "needs": ["linux-isolated"],
+            "allowed_paths": ["a.txt"],
             "engine": "codex",
             "verify_cmd": "true",
             "budget_units": 1,
@@ -919,6 +923,7 @@ fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
     let env = Env::new();
     let mut cmd = env.command();
     cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
+    cmd.args(["--mode", "embedded-home"]);
     let _daemon = Daemon::spawn(cmd);
     let mut c = env.connect();
 
@@ -1182,6 +1187,7 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
 
     let mut cmd = env.command();
     cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
+    cmd.args(["--mode", "embedded-home"]);
     let _daemon = Daemon::spawn(cmd);
     let mut c = env.connect();
 

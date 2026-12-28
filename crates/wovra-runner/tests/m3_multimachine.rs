@@ -38,6 +38,13 @@ use wovra_store::{
     restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
 };
 
+/// A Home for a project that says what its tasks may change.
+fn local_home(home_dir: impl Into<std::path::PathBuf>, workspace: &str) -> HomeServerConfig {
+    let mut cfg = HomeServerConfig::local(home_dir, workspace);
+    cfg.project_defaults.default_allowed_paths = vec!["hello.txt".into()];
+    cfg
+}
+
 async fn pair_device(
     srv: &HomeServer,
     device_id: &str,
@@ -397,7 +404,7 @@ async fn run_multimachine_scenario(vps_mode: bool) {
             residency: Some("cn-local".into()),
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline_commit.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -591,7 +598,7 @@ async fn m3_low_isolation_runner_never_receives_higher_isolation_task_and_honest
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -677,7 +684,7 @@ async fn m3_pinned_runner_offline_waits_and_model_never_silently_swaps() {
             residency: None,
             min_isolation_level: None,
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -702,7 +709,7 @@ async fn m3_pinned_runner_offline_waits_and_model_never_silently_swaps() {
             residency: None,
             min_isolation_level: None,
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -796,7 +803,7 @@ async fn m3_delayed_cancel_waits_for_real_exit_and_restart_reports_indeterminate
             residency: None,
             min_isolation_level: None,
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -1064,7 +1071,7 @@ async fn m3_verifier_disconnect_and_home_restart_reassigns_verifying_task() {
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -1308,7 +1315,7 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     // Tests P0-7, P0-8, and P1-9 together WITHOUT EVER manually copying `pki/`!
     let dir = tempfile::tempdir().unwrap();
     let old_home_dir = dir.path().join("old-home");
-    let srv_old = HomeServer::start(HomeServerConfig::local(&old_home_dir, "ws-bk")).await.unwrap();
+    let srv_old = HomeServer::start(local_home(&old_home_dir, "ws-bk")).await.unwrap();
     let old_admin = srv_old.runtime().issue_local_operator_identity().unwrap();
     let old_status = srv_old.runtime().status(true).unwrap();
     let old_home_id = old_status.home_id.clone();
@@ -1400,7 +1407,7 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     fs::remove_file(&child_file).unwrap();
 
     // Notice: NO manual `copy_dir_all("pki")`! `pki/` was restored directly from encrypted backup!
-    let srv_missing = HomeServer::start(HomeServerConfig::local(&nested_missing_dir, "ws-bk")).await.unwrap();
+    let srv_missing = HomeServer::start(local_home(&nested_missing_dir, "ws-bk")).await.unwrap();
     assert_eq!(srv_missing.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
     assert!(
         srv_missing
@@ -1428,7 +1435,7 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     assert_eq!(v2.old_home_id.as_deref(), Some(old_home_id.as_str()));
     assert_eq!(v2.old_home_epoch, Some(old_home_epoch));
 
-    let srv_new = HomeServer::start(HomeServerConfig::local(&intact_dir, "ws-bk")).await.unwrap();
+    let srv_new = HomeServer::start(local_home(&intact_dir, "ws-bk")).await.unwrap();
     let new_admin = srv_new.runtime().issue_local_operator_identity().unwrap();
     let new_status = srv_new.runtime().status(true).unwrap();
     assert_eq!(new_status.home_mode, "restored_read_only");
@@ -1549,7 +1556,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
     let dir = tempfile::tempdir().unwrap();
     let sender_repo = dir.path().join("repo");
     let baseline = init_sample_git_repo(&sender_repo);
-    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-p01")).await.unwrap();
+    let srv = HomeServer::start(local_home(dir.path().join("home"), "ws-p01")).await.unwrap();
 
     let mobile_id =
         pair_device(&srv, "mobile-user", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
@@ -1651,7 +1658,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
         use wovra_protocol::{
-            DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, encode, envelope, freeze_command,
+            DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, encode, envelope, freeze_command,
             v1::{self, command::Kind, envelope::Body},
         };
 
@@ -1672,7 +1679,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
             "m-h",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -1783,7 +1790,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
         use wovra_protocol::{
-            DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, encode, envelope, freeze_command,
+            DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, encode, envelope, freeze_command,
             v1::{self, command::Kind, envelope::Body},
         };
         let tls_cfg = wovra_net::pki::mtls_client_config(
@@ -1802,7 +1809,7 @@ async fn m3_non_admin_client_submit_freezes_input_and_corrupt_input_refuses_exec
             "m-h2",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -1958,7 +1965,7 @@ async fn m3_engine_routing_dispatches_exact_adapter_and_verifier_only_never_exec
             residency: None,
             min_isolation_level: None,
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -1986,7 +1993,7 @@ async fn m3_engine_routing_dispatches_exact_adapter_and_verifier_only_never_exec
             residency: None,
             min_isolation_level: None,
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -2194,7 +2201,7 @@ async fn m3_real_long_running_child_process_killed_on_stopline_without_upload() 
             residency: None,
             min_isolation_level: None,
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -2451,7 +2458,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -2523,7 +2530,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -3035,7 +3042,7 @@ async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof(
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
         v1::{self, command::Kind, envelope::Body},
     };
 
@@ -3073,7 +3080,7 @@ async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof(
             "h-p01",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -3452,7 +3459,7 @@ async fn m3_self_check_long_running_process_killed_on_stopline_without_upload() 
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sleep 30".into()),
             budget_units: 1,
             retry_safe: false,
@@ -3514,7 +3521,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, encode, envelope, freeze_command,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, encode, envelope, freeze_command,
         v1::{self, command::Kind, envelope::Body},
     };
 
@@ -3603,7 +3610,7 @@ async fn m3_plain_client_submit_freezes_engine_and_baseline_before_dispatch() {
             "m-p04-h",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -4034,7 +4041,7 @@ async fn m3_duplicate_task_id_submit_never_overwrites_verified_metadata() {
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -4072,7 +4079,7 @@ async fn m3_duplicate_task_id_submit_never_overwrites_verified_metadata() {
             residency: None,
             min_isolation_level: None,
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -4278,7 +4285,7 @@ async fn m3_verifier_object_transfer_outage_releases_without_failing_task_and_re
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -5017,7 +5024,7 @@ async fn m3_live_policy_reload_narrowing_update_deletion_and_corruption_without_
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
         v1::{self, command::Kind, envelope::Body},
     };
 
@@ -5057,7 +5064,7 @@ async fn m3_live_policy_reload_narrowing_update_deletion_and_corruption_without_
             "h-p03",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -5261,7 +5268,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_net::RunnerControlFrame;
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, encode, envelope,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, encode, envelope,
         v1::{self, envelope::Body},
     };
 
@@ -5428,7 +5435,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -5474,7 +5481,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -5508,7 +5515,7 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
             "v-h",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -5778,7 +5785,7 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
         v1::{self, ErrorCode, command::Kind, envelope::Body},
     };
 
@@ -5789,6 +5796,11 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
     fs::create_dir_all(&wovra_dir).unwrap();
     fs::write(wovra_dir.join("verify.json"), serde_json::json!({ "verify_cmd": "sh check.sh" }).to_string())
         .unwrap();
+    fs::write(
+        wovra_dir.join("m3-policy.json"),
+        serde_json::json!({ "allowed_paths": ["hello.txt"] }).to_string(),
+    )
+    .unwrap();
 
     let mut cfg = HomeServerConfig::local(dir.path().join("home"), "ws-r6-p01");
     cfg.project_defaults = ProjectTaskDefaults::from_workspace_dir(repo.clone());
@@ -5810,7 +5822,7 @@ async fn m3_plain_submit_lost_ack_replay_returns_accepted_after_policy_corruptio
             "h-r6-p01",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -6095,7 +6107,7 @@ async fn m3_auto_routing_applies_live_policy_isolation_and_routes_to_eligible_ru
             residency: None,
             min_isolation_level: None,
             repo_baseline: None,
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: None,
             budget_units: 1,
             retry_safe: false,
@@ -6392,7 +6404,7 @@ async fn m3_verify_parent_exit_with_background_grandchild_holding_stdout_killed_
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh grandchild_pipe.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -6441,7 +6453,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_net::RunnerControlFrame;
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
         v1::{self, command::Kind, envelope::Body},
     };
 
@@ -6623,7 +6635,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh hang_cancel.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -6660,7 +6672,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
             "h-cancel",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -6791,7 +6803,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_net::RunnerControlFrame;
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
         v1::{self, command::Kind, envelope::Body},
     };
 
@@ -6934,7 +6946,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -7035,7 +7047,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
             "h-r7-p12-c",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -7147,7 +7159,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_net::RunnerControlFrame;
     use wovra_protocol::{
-        DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
+        DEFAULT_MAX_FRAME, KNOWN_FEATURES, PROTOCOL_VERSION, decode, encode, envelope, freeze_command,
         v1::{self, command::Kind, envelope::Body},
     };
 
@@ -7266,7 +7278,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,
@@ -7312,7 +7324,7 @@ async fn m3_verify_lease_vs_cancel_pause_race_and_early_cancel_tombstone_zero_la
             "h-r7-p13-c",
             Body::Hello(v1::Hello {
                 versions: vec![PROTOCOL_VERSION],
-                features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+                features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
                 max_frame_bytes: DEFAULT_MAX_FRAME as u32,
                 known_home: None,
                 cursors: Default::default(),
@@ -7603,7 +7615,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
             residency: None,
             min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
             repo_baseline: Some(baseline),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("sh check.sh".into()),
             budget_units: 1,
             retry_safe: false,

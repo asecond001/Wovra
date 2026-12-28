@@ -127,7 +127,11 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     let listener = LocalListener::bind_with_token_dir(&socket_path, state.state_root())
         .map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
     // Only a daemon that clients can reach continues work accepted before a restart.
-    let resumed = state.engine().resume_accepted_graphs().map_err(|e| e.to_string())?;
+    // A replica has accepted nothing itself.
+    let resumed = match state.engine() {
+        Some(engine) => engine.resume_accepted_graphs().map_err(|e| e.to_string())?,
+        None => Default::default(),
+    };
     let mut ready = serde_json::json!({
         "status": "ready",
         "pid": std::process::id(),
@@ -135,10 +139,10 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         "daemon_role_mode": state.role_mode(),
         "socket": socket_path,
         "db": db_path,
-        "account_id": state.engine().account_id(),
-        "workspace_id": state.engine().workspace_id(),
-        "workspace_dir": state.engine().workspace_dir(),
-        "repo_identity": state.engine().repo_identity(),
+        "account_id": state.account_id(),
+        "workspace_id": state.workspace_id(),
+        "workspace_dir": state.workspace_dir(),
+        "repo_identity": state.engine().and_then(|e| e.repo_identity()),
         "resumed": resumed,
     });
     if let Some(tok_path) = listener.token_path() {
@@ -146,18 +150,19 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     }
     println!("{ready}");
 
-    let engine = Arc::clone(state.engine());
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(MAINTENANCE);
-        loop {
-            tick.tick().await;
-            let engine = Arc::clone(&engine);
-            let done = tokio::task::spawn_blocking(move || engine.maintain()).await;
-            if let Ok(Err(e)) = done {
-                eprintln!("wovrad: maintenance: {e}");
+    if let Some(engine) = state.engine().cloned() {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(MAINTENANCE);
+            loop {
+                tick.tick().await;
+                let engine = Arc::clone(&engine);
+                let done = tokio::task::spawn_blocking(move || engine.maintain()).await;
+                if let Ok(Err(e)) = done {
+                    eprintln!("wovrad: maintenance: {e}");
+                }
             }
-        }
-    });
+        });
+    }
 
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (ipc_stop, ipc_stopped) = tokio::sync::oneshot::channel();
@@ -169,10 +174,12 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         }
         let _ = stop.send(());
     });
-    let engine = Arc::clone(state.engine());
+    let engine = state.engine().cloned();
     serve_listener(listener, Arc::clone(&state), stopped).await;
     state.stop_m2_home().await;
-    let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
+    if let Some(engine) = engine {
+        let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
+    }
     Ok(())
 }
 

@@ -25,7 +25,8 @@ pub use objects::ObjectStore;
 pub use queue::WriteQueue;
 pub use replica::{
     CachedApproval, CachedObject, DeviceState, OfflineGrant, Owner, Page, REPLICA_SCHEMA_VERSION,
-    ReplicaBinding, ReplicaDb, SessionPolicyRow, SessionStats, SqlTx, TaskProjection,
+    ReplicaBinding, ReplicaDb, ReplicaOrigin, SessionPolicyRow, SessionStats, SqlTx, TaskProjection,
+    replica_origin,
 };
 pub use runner::RunnerDb;
 pub use serve::{HomeReader, serve, window_digest};

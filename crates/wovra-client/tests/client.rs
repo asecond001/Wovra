@@ -1261,3 +1261,75 @@ fn r6_p03_deterministic_bidirectional_single_tx_interleaving_prevents_stale_over
     let st4 = c.session_policy_state("sess-x").unwrap().unwrap();
     assert_eq!((st4.applied_gen, st4.completed_gen, st4.locked), (4, 4, false));
 }
+
+#[test]
+fn a_command_older_homes_do_not_offer_stays_saved_until_one_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.db");
+    let welcome = |features: &[&str]| {
+        make_frame(Body::Welcome(v1::Welcome {
+            version: wovra_protocol::PROTOCOL_VERSION,
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+            max_frame_bytes: DEFAULT_MAX_FRAME as u32,
+            mode: v1::HomeMode::Active as i32,
+            home: Some(v1::HomeIdentity { home_id: "h1".into(), epoch: 1 }),
+        }))
+    };
+    let commands = |client: &WovraClient| -> Vec<String> {
+        let frames = client.outgoing(None, &["memory:user".into()], 40, 200, 64).unwrap();
+        let bodies = frames.iter().map(|f| decode(f, DEFAULT_MAX_FRAME).unwrap().body.unwrap());
+        bodies.filter_map(|b| if let Body::Command(c) = b { Some(c.command_id) } else { None }).collect()
+    };
+    let state = || {
+        use wovra_core::replica::ReplicaTx;
+        let db = wovra_store::ReplicaDb::open_readonly(&path, None).unwrap();
+        db.read(|t| t.intent("c-mem")).unwrap().unwrap().state
+    };
+    let memory = make_frame(Body::Event(v1::Event {
+        feed: "memory:user".into(),
+        generation: 1,
+        seq: 1,
+        cause: String::new(),
+        kind: Some(event::Kind::MemoryChanged(Box::new(v1::MemoryChanged {
+            memory_id: "m1".into(),
+            scope: Some(v1::MemoryScopeRef {
+                scope: v1::MemoryScopeProto::User as i32,
+                ..Default::default()
+            }),
+            version: 2,
+            deleted: true,
+            ..Default::default()
+        }))),
+    }));
+
+    {
+        let client = WovraClient::open(&path).unwrap();
+        let kind = Kind::DeleteMemory(v1::DeleteMemory {
+            memory_id: "m1".into(),
+            scope: Some(v1::MemoryScopeRef {
+                scope: v1::MemoryScopeProto::User as i32,
+                ..Default::default()
+            }),
+            expected_version: 1,
+        });
+        client.enqueue_command("c-mem", "main", kind).unwrap();
+        client.connected().unwrap();
+        client.receive(&welcome(&["effects"])).unwrap();
+        assert!(commands(&client).is_empty());
+        assert_eq!(state(), wovra_core::replica::IntentState::Saved);
+        assert_eq!((client.pending_outbox_count(), client.deliverable_outbox_count()), (Ok(1), Ok(0)));
+        assert!(client.receive(&memory).is_err(), "this Home has not offered memory");
+        client.close();
+    }
+    // Also after a restart, and only once a Home offers it.
+    let client = WovraClient::open(&path).unwrap();
+    client.connected().unwrap();
+    assert!(client.peer_features().unwrap().is_empty());
+    assert!(commands(&client).is_empty());
+    client.receive(&welcome(&["effects", "memory_sync_v1"])).unwrap();
+    assert_eq!(commands(&client), ["c-mem"]);
+    assert_eq!(state(), wovra_core::replica::IntentState::Sent);
+    client.connected().unwrap();
+    client.receive(&welcome(&["effects"])).unwrap();
+    assert!(commands(&client).is_empty(), "the previous connection does not count");
+}

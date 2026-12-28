@@ -278,11 +278,10 @@ impl M2HomeManager {
                                 Some(sync) => {
                                     // R4 P1-3: Continue automatically whenever disconnected,
                                     // last outcome was `Incomplete`/`Failed`, outbox still has
-                                    // pending commands, or active session is not yet caught up!
+                                    // commands this Home can take, or active session is not yet caught up!
                                     let st = sync.status();
                                     let needs_sync = !st.connected
                                         || st.outcome != SyncOutcome::Complete
-                                        || st.pending_outbox_count > 0
                                         || sync.active_session_needs_catchup();
                                     if needs_sync {
                                         let res = if !st.connected {

@@ -15,7 +15,7 @@ mod m3_rpc;
 mod role;
 mod transport;
 
-pub use role::{DaemonRoleMode, RoleGuard};
+pub use role::{DaemonRoleMode, RoleBinding, RoleGuard};
 pub use transport::{
     LocalConnection, LocalListener, constant_time_token_eq, is_valid_windows_pipe_name,
     windows_default_pipe_name, windows_token_state_dir,
@@ -49,9 +49,10 @@ use wovra_client::{
     PendingBubble as CPendingBubble, Queued, SendRequest, WovraClient,
 };
 use wovra_m1::{
-    AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error, RunLimits,
+    AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error, RunLimits, WorkspaceGuard,
     util::{sha256_hex, validate_id},
 };
+use wovra_store::{StoreError, replica_origin};
 
 /// Upper bound for one local IPC frame (4 MiB; covers a 200-block page safely).
 pub const MAX_LOCAL_FRAME: usize = 4 * 1024 * 1024;
@@ -140,8 +141,8 @@ pub struct DaemonConfig {
     pub rebind_workspace: bool,
     /// Private state directory. Default: `wovra-state` next to the replica.
     pub state_dir: Option<PathBuf>,
-    /// Role of this daemon. Default: the one its state directory already has, or else
-    /// [`DaemonRoleMode::EmbeddedHome`].
+    /// Role of this daemon. Default: the one already recorded for this account's workspace,
+    /// or [`DaemonRoleMode::EmbeddedHome`] if nothing here points to an earlier Home.
     pub mode: Option<DaemonRoleMode>,
     /// Identity file of the remote Home this device is paired with, if any.
     pub remote_home_identity: Option<PathBuf>,
@@ -216,7 +217,10 @@ impl Default for DrainState {
 /// The open replica and workbench engine of one workspace.
 pub struct DaemonState {
     client: Arc<WovraClient>,
-    m1: Arc<M1Engine>,
+    /// The local authority over graphs, memory and policy. A replica has none.
+    m1: Option<Arc<M1Engine>>,
+    account: String,
+    workspace_dir: Option<PathBuf>,
     m2: Arc<m2_rpc::M2HomeManager>,
     m3: Arc<m3_rpc::M3Manager>,
     socket_path: PathBuf,
@@ -248,8 +252,9 @@ struct DaemonShutdownParams {
 }
 
 impl DaemonState {
-    /// Opens the replica first: if it belongs to somebody else, nothing at all is created or
-    /// recovered for this account. Then takes the workspace lock and recovers its state.
+    /// Settles the role first, before anything is opened for writing, then opens the replica.
+    /// If that belongs to somebody else, nothing is created for this account. Only a daemon
+    /// that is itself a Home then opens the workspace engine, which recovers its state.
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
         let file = config.db_path.file_name().ok_or_else(|| {
             M1Error::new(
@@ -264,6 +269,23 @@ impl DaemonState {
         let db_path = parent.join(file);
         validate_id("workspace", &config.workspace)?;
         validate_id("account", &config.account)?;
+        let state_root = config.state_dir.clone().unwrap_or_else(|| parent.join("wovra-state"));
+        let binding = RoleBinding {
+            account: &config.account,
+            workspace: &config.workspace,
+            replica_path: &db_path,
+            remote_identity: config.remote_home_identity.is_some(),
+        };
+        let home_dir = binding.home_dir(&state_root);
+        let home_id = binding.home_id();
+        let origin = replica_origin(&db_path).map_err(ClientError::from)?;
+        if let Some(o) = origin.and_then(|o| o.owner)
+            && (o.account_id != config.account || o.workspace_id != config.workspace)
+        {
+            return Err(ClientError::from(StoreError::OtherOwner).into());
+        }
+        let mut role = RoleGuard::claim(&state_root, &binding, config.mode)?;
+        let mode = role.mode();
         let owner = Owner { account_id: config.account.clone(), workspace_id: config.workspace.clone() };
         let client = Arc::new(WovraClient::open_with(
             &db_path,
@@ -276,22 +298,11 @@ impl DaemonState {
                 ..OpenConfig::default()
             },
         )?);
-        let state_root = config.state_dir.unwrap_or_else(|| parent.join("wovra-state"));
-        let has_remote = config.remote_home_identity.is_some();
-        // Also before the claim, so that a refused launch does not leave its role behind.
-        config.mode.map_or(Ok(()), |m| m.check_remote_identity(has_remote))?;
-        let role = RoleGuard::claim(&state_root, config.mode)?;
-        let mode = role.mode();
-        mode.check_remote_identity(has_remote)?;
         let draining_for_update = Arc::new(AtomicBool::new(false));
         let instance_bytes = wovra_net::pki::random_bytes(16).map_err(|e| {
             M1Error::new(ErrorCode::Internal, format!("cannot generate daemon_instance_id: {e}"))
         })?;
         let daemon_instance_id = format!("daemon-{}", wovra_protocol::hex(&instance_bytes));
-        let home_key =
-            sha256_hex(serde_json::json!([&config.account, &config.workspace]).to_string().as_bytes());
-        let home_dir = state_root.join("home").join(&home_key[..24]);
-        let home_id = format!("home-{}", &home_key[..12]);
         let m2 = Arc::new(m2_rpc::M2HomeManager::new(
             home_dir,
             config.workspace.clone(),
@@ -308,19 +319,43 @@ impl DaemonState {
             Arc::clone(&draining_for_update),
             config.remote_home_identity,
         ));
-        let m1 = M1Engine::open(EngineConfig {
-            state_root: state_root.clone(),
-            account_id: config.account,
-            workspace_id: config.workspace,
-            replica_path: db_path.clone(),
-            workspace_dir: config.workspace_dir,
-            rebind: config.rebind_workspace,
-            codex: config.codex,
-            limits: config.limits,
-        })?;
+        // Also without an engine, a daemon does not serve a directory that is none.
+        let workspace_dir = match &config.workspace_dir {
+            Some(dir) => Some(
+                WorkspaceGuard::read_only(dir)
+                    .map_err(|e| {
+                        M1Error::new(
+                            ErrorCode::WorkspaceNotConfigured,
+                            format!("{}: {}", dir.display(), e.message()),
+                        )
+                    })?
+                    .root()
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        // Whoever holds this engine decides about graphs, memory and policy, and finishes what
+        // was accepted before a restart. A replica leaves both to its Home.
+        let m1 = if mode.may_run_home() {
+            Some(Arc::new(M1Engine::open(EngineConfig {
+                state_root: state_root.clone(),
+                account_id: config.account.clone(),
+                workspace_id: config.workspace,
+                replica_path: db_path,
+                workspace_dir: config.workspace_dir,
+                rebind: config.rebind_workspace,
+                codex: config.codex,
+                limits: config.limits,
+            })?))
+        } else {
+            None
+        };
+        role.keep();
         Ok(Arc::new(Self {
             client,
-            m1: Arc::new(m1),
+            m1,
+            account: config.account,
+            workspace_dir,
             m2,
             m3,
             socket_path: config.socket_path,
@@ -336,8 +371,21 @@ impl DaemonState {
         }))
     }
 
-    pub fn engine(&self) -> &Arc<M1Engine> {
-        &self.m1
+    /// The workspace engine. `None` in mode paired-remote, where the Home elsewhere decides.
+    pub fn engine(&self) -> Option<&Arc<M1Engine>> {
+        self.m1.as_ref()
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account
+    }
+
+    pub fn workspace_id(&self) -> &str {
+        self.client.workspace()
+    }
+
+    pub fn workspace_dir(&self) -> Option<&Path> {
+        self.workspace_dir.as_deref()
     }
 
     pub fn daemon_instance_id(&self) -> &str {
@@ -374,7 +422,9 @@ impl DaemonState {
 
     fn set_draining_flags(&self, draining: bool) {
         self.draining_for_update.store(draining, Ordering::SeqCst);
-        self.m1.set_draining_for_update(draining);
+        if let Some(m1) = &self.m1 {
+            m1.set_draining_for_update(draining);
+        }
         self.m3.set_draining_for_update(draining);
     }
 
@@ -385,8 +435,9 @@ impl DaemonState {
     /// Waits for any in-flight M1/M3/Home submission or dispatch critical sections to settle after
     /// toggling `draining_for_update` (P0-2 set-before-recheck barrier).
     async fn sync_in_flight_submissions(&self) {
-        let m1 = Arc::clone(&self.m1);
-        let _ = tokio::task::spawn_blocking(move || m1.sync_draining_critical_section()).await;
+        if let Some(m1) = self.m1.clone() {
+            let _ = tokio::task::spawn_blocking(move || m1.sync_draining_critical_section()).await;
+        }
         self.m3.sync_draining_critical_section();
         if let Some(rt) = self.m2.running_runtime().await {
             let _ = tokio::task::spawn_blocking(move || rt.sync_draining_critical_section()).await;
@@ -469,10 +520,12 @@ impl DaemonState {
     }
 
     async fn collect_active_update_tasks(&self) -> Result<Vec<serde_json::Value>, M1Error> {
-        let m1 = Arc::clone(&self.m1);
-        let m1_blockers = tokio::task::spawn_blocking(move || m1.active_update_blockers())
-            .await
-            .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??;
+        let m1_blockers = match self.m1.clone() {
+            Some(m1) => tokio::task::spawn_blocking(move || m1.active_update_blockers())
+                .await
+                .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??,
+            None => Vec::new(),
+        };
         let m3_blockers = self.m3.active_transitional_tasks().await?;
         let mut active: Vec<serde_json::Value> = m1_blockers
             .into_iter()
@@ -756,8 +809,14 @@ impl DaemonState {
                 Err(e) => m1_error(&e),
             };
         }
+        // All of `m1.*` works on the local authority: also what only reads would show graphs and
+        // memory that are not those of the Home.
+        let Some(m1) = self.m1.clone() else {
+            let e = self.role_mode().check_local_home(&method).err();
+            return m1_error(&e.unwrap_or_else(|| M1Error::new(ErrorCode::Internal, "no workspace engine")));
+        };
         let done = tokio::task::spawn_blocking(move || {
-            let value = m1_rpc::call(&self.m1, &session, &method, &params)?;
+            let value = m1_rpc::call(&m1, &session, &method, &params)?;
             Ok::<_, M1Error>(serde_json::to_string(&value)?)
         })
         .await;
@@ -781,13 +840,9 @@ impl DaemonState {
                     workspace: c.workspace().to_owned(),
                     db_path: c.path().display().to_string(),
                     socket_path: self.socket_path.display().to_string(),
-                    workspace_dir: self
-                        .m1
-                        .workspace_dir()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
-                    account_id: self.m1.account_id().to_owned(),
-                    repo_identity: self.m1.repo_identity().unwrap_or_default(),
+                    workspace_dir: self.workspace_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+                    account_id: self.account.clone(),
+                    repo_identity: self.engine().and_then(|e| e.repo_identity()).unwrap_or_default(),
                     daemon_role_mode: self.role_mode().to_string(),
                 }))
             }

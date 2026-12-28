@@ -53,7 +53,7 @@ pub use runner_job::{
 pub use runner_proto::{
     IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, NetworkMode,
     ProjectM3PolicyFile, ProjectTaskDefaults, ProjectVerifyPolicyFile, ResolvedProjectPolicy,
-    RunnerCapabilities, RunnerControlFrame, RunnerSummary,
+    RunnerCapabilities, RunnerControlFrame, RunnerSummary, validate_edit_paths, validate_task_payload,
 };
 pub use server::{
     AuthorizedSessionsReply, DeviceSummary, FeedHead, HomeRuntime, HomeServer, HomeServerConfig, HomeStatus,

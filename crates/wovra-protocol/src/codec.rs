@@ -1,5 +1,5 @@
 use crate::{
-    DEFAULT_MAX_FRAME, FEATURES, MAX_LEAD_OUTCOME_BYTES, PROTOCOL_VERSION, body_feature,
+    DEFAULT_MAX_FRAME, KNOWN_FEATURES, MAX_LEAD_OUTCOME_BYTES, PROTOCOL_VERSION, body_features,
     v1::{self, Envelope, envelope::Body},
     validate::{ProtocolError, validate_command, validate_envelope, validate_lead_outcome},
 };
@@ -46,7 +46,7 @@ pub fn decode(bytes: &[u8], max_frame: usize) -> Result<Envelope, ProtocolError>
     if env.protocol_version != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(env.protocol_version));
     }
-    if let Some(f) = env.required_features.iter().find(|f| !FEATURES.contains(&f.as_str())) {
+    if let Some(f) = env.required_features.iter().find(|f| !KNOWN_FEATURES.contains(&f.as_str())) {
         return Err(ProtocolError::UnsupportedFeature(f.clone()));
     }
     validate_envelope(&env)?;
@@ -60,7 +60,7 @@ pub fn envelope(workspace: &str, message_id: impl Into<String>, body: Body) -> E
         workspace: workspace.to_owned(),
         message_id: message_id.into(),
         trace_id: String::new(),
-        required_features: body_feature(&body).into_iter().map(str::to_owned).collect(),
+        required_features: body_features(&body).into_iter().map(str::to_owned).collect(),
         body: Some(body),
     }
 }

@@ -23,7 +23,7 @@ use wovra_core::replica::{
     SaveError,
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, Feed, decode, encode, envelope, hex, sha256,
+    DEFAULT_MAX_FRAME, Feed, check_negotiated, decode, encode, envelope, hex, sha256,
     v1::{self, command::Kind, envelope::Body},
 };
 use wovra_store::{
@@ -1788,8 +1788,13 @@ impl WovraClient {
             .ok_or(ClientError::Closed)?
     }
 
-    /// Encodes the initial `Hello` frame for a new connection (read-only).
+    /// Starts a new connection: forgets what the last peer offered and encodes the `Hello`.
     pub fn connected(&self) -> Result<Vec<u8>> {
+        if !self.peer_features()?.is_empty() {
+            self.writer
+                .run(|db| db.write::<_, ClientError>(|t| Ok(replica::begin_connection(t)?)))
+                .ok_or(ClientError::Closed)??;
+        }
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
         let body = reader.read(|t| replica::hello(t))?;
         self.encode_body(body)
@@ -1799,33 +1804,36 @@ impl WovraClient {
     /// returning block-level changes relative to the tracked viewport.
     pub fn receive(&self, frame: &[u8]) -> Result<ClientNext> {
         let env = decode(frame, DEFAULT_MAX_FRAME).map_err(|e| ClientError::Invalid(e.to_string()))?;
-        let Some(body) = env.body else {
-            return Err(ClientError::Invalid("envelope missing body".into()));
-        };
-        let viewport_first_ord = feed_of_body(&body)
+        let viewport_first_ord = env
+            .body
+            .as_ref()
+            .and_then(feed_of_body)
             .and_then(|f| f.parse::<Feed>().ok())
             .and_then(|f| f.session_id().map(str::to_owned))
             .and_then(|s| self.viewport(&s));
-        self.apply_body(body, viewport_first_ord)
+        self.apply(env, viewport_first_ord)
     }
 
     /// Same as [`Self::receive`], with an explicit viewport top `ord` override.
     pub fn receive_at_viewport(&self, frame: &[u8], viewport_first_ord: Option<u64>) -> Result<ClientNext> {
         let env = decode(frame, DEFAULT_MAX_FRAME).map_err(|e| ClientError::Invalid(e.to_string()))?;
-        let Some(body) = env.body else {
-            return Err(ClientError::Invalid("envelope missing body".into()));
-        };
-        self.apply_body(body, viewport_first_ord)
+        self.apply(env, viewport_first_ord)
     }
 
-    fn apply_body(&self, body: Body, viewport_first_ord: Option<u64>) -> Result<ClientNext> {
+    fn apply(&self, env: v1::Envelope, viewport_first_ord: Option<u64>) -> Result<ClientNext> {
         self.check_disk_space()?;
         let next = self
             .writer
             .run(move |db| {
                 db.write::<_, ClientError>(|t| {
+                    check_negotiated(&t.features()?, &env)
+                        .map_err(|e| ClientError::Invalid(e.to_string()))?;
+                    let body = env
+                        .body
+                        .as_ref()
+                        .ok_or_else(|| ClientError::Invalid("envelope missing body".into()))?;
                     let mut tracker = TrackingTx::new(t);
-                    let core_next = replica::receive(&mut tracker, &body)?;
+                    let core_next = replica::receive(&mut tracker, body)?;
                     let client_next = tracker.finish(core_next, viewport_first_ord)?;
                     match &client_next {
                         ClientNext::DeviceRevoked => {
@@ -2410,6 +2418,19 @@ impl WovraClient {
         Ok(open.len() as u64)
     }
 
+    /// Unsent intents that the connected Home can take. Those that need a feature it does not
+    /// offer stay in [`Self::pending_outbox_count`] and wait; no amount of syncing sends them.
+    pub fn deliverable_outbox_count(&self) -> Result<u64> {
+        let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
+        Ok(reader.read(|t| replica::deliverable(t))? as u64)
+    }
+
+    /// Features settled on with the Home of the current connection; empty before `Welcome`.
+    pub fn peer_features(&self) -> Result<BTreeSet<String>> {
+        let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
+        Ok(reader.read(|t| t.features())?)
+    }
+
     /// Paired Home identity `(home_id, epoch)` currently stored in this replica.
     pub fn home_identity(&self) -> Result<Option<(String, u64)>> {
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
@@ -2621,6 +2642,12 @@ impl ReplicaTx for FilteredOutgoingTx<'_, '_> {
     fn set_coverage(&mut self, session: &str, c: &Coverage) -> wovra_store::Result<()> {
         self.inner.set_coverage(session, c)
     }
+    fn item(&self, feed: &str, key: &str) -> wovra_store::Result<Option<v1::Event>> {
+        self.inner.item(feed, key)
+    }
+    fn feed_items(&self, feed: &str) -> wovra_store::Result<Vec<(String, v1::Event)>> {
+        self.inner.feed_items(feed)
+    }
     fn put_item(&mut self, feed: &str, key: &str, event: &v1::Event) -> wovra_store::Result<()> {
         self.inner.put_item(feed, key, event)
     }
@@ -2669,6 +2696,12 @@ impl ReplicaTx for FilteredOutgoingTx<'_, '_> {
     }
     fn set_superseded(&mut self, command_id: &str, session: &str) -> wovra_store::Result<()> {
         self.inner.set_superseded(command_id, session)
+    }
+    fn features(&self) -> wovra_store::Result<BTreeSet<String>> {
+        self.inner.features()
+    }
+    fn set_features(&mut self, features: &BTreeSet<String>) -> wovra_store::Result<()> {
+        self.inner.set_features(features)
     }
     fn home(&self) -> wovra_store::Result<Option<(String, u64)>> {
         self.inner.home()
@@ -2873,6 +2906,12 @@ impl ReplicaTx for TrackingTx<'_, '_> {
     fn set_coverage(&mut self, session: &str, c: &Coverage) -> wovra_store::Result<()> {
         self.inner.set_coverage(session, c)
     }
+    fn item(&self, feed: &str, key: &str) -> wovra_store::Result<Option<v1::Event>> {
+        self.inner.item(feed, key)
+    }
+    fn feed_items(&self, feed: &str) -> wovra_store::Result<Vec<(String, v1::Event)>> {
+        self.inner.feed_items(feed)
+    }
     fn put_item(&mut self, feed: &str, key: &str, event: &v1::Event) -> wovra_store::Result<()> {
         self.items_changed = true;
         self.inner.put_item(feed, key, event)
@@ -2925,6 +2964,12 @@ impl ReplicaTx for TrackingTx<'_, '_> {
     }
     fn set_superseded(&mut self, command_id: &str, session: &str) -> wovra_store::Result<()> {
         self.inner.set_superseded(command_id, session)
+    }
+    fn features(&self) -> wovra_store::Result<BTreeSet<String>> {
+        self.inner.features()
+    }
+    fn set_features(&mut self, features: &BTreeSet<String>) -> wovra_store::Result<()> {
+        self.inner.set_features(features)
     }
     fn home(&self) -> wovra_store::Result<Option<(String, u64)>> {
         self.inner.home()

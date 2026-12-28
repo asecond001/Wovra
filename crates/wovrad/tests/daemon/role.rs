@@ -1,4 +1,4 @@
-//! One role per state directory (ADR-002 §1.7): who decides never depends on who is reachable.
+//! One role per account and workspace (ADR-002 §1.7): who decides never depends on who is reachable.
 
 use crate::support::{Daemon, Env, refused};
 use serde_json::json;
@@ -61,7 +61,7 @@ fn an_unknown_mode_is_refused_wherever_it_comes_from() {
 }
 
 #[test]
-fn conflicting_roles_never_share_a_state_directory() {
+fn a_workspace_keeps_its_role() {
     let modes = ["standalone-home", "embedded-home", "paired-remote"];
     for mode in modes {
         let env = Env::new();
@@ -71,8 +71,7 @@ fn conflicting_roles_never_share_a_state_directory() {
             let message = refused(in_mode(&env, other, "b"));
             assert!(message.contains("ERR_ROLE_MODE_CONFLICT"), "{other} beside {mode}: {message}");
         }
-        // A second workspace or account in the same role is fine.
-        drop(Daemon::spawn(in_mode(&env, mode, "b")));
+        assert!(refused(in_mode(&env, mode, "b")).contains("ERR_STATE_LOCKED"), "one daemon per workspace");
         // The role outlives the daemon, even one that was killed.
         daemon.kill();
         for other in modes.into_iter().filter(|m| *m != mode) {
@@ -84,6 +83,177 @@ fn conflicting_roles_never_share_a_state_directory() {
         unnamed.arg("--state-dir").arg(env.dir.join("state"));
         assert_eq!(Daemon::spawn(unnamed).ready["daemon_role_mode"], mode);
     }
+}
+
+#[test]
+fn workspaces_of_one_state_directory_have_their_own_roles() {
+    let env = Env::new();
+    let launch = |name: &str, account: &str, workspace: &str, mode: Option<&str>| {
+        let mut c = env.command();
+        c.arg("--state-dir").arg(env.dir.join("state"));
+        c.arg("--socket").arg(env.dir.join(format!("run-{name}/d.sock")));
+        c.arg("--db").arg(env.dir.join(format!("data-{name}/replica.db")));
+        c.args(["--account", account, "--workspace", workspace]);
+        mode.map(|m| c.args(["--mode", m]));
+        Daemon::spawn(c)
+    };
+    let all = [
+        ("a", "alice", "ws1", "embedded-home"),
+        ("b", "alice", "ws2", "paired-remote"),
+        ("c", "bob", "ws1", "standalone-home"),
+    ];
+    // At the same time, and again after a restart that names no mode.
+    let live = all.map(|(name, account, workspace, mode)| launch(name, account, workspace, Some(mode)));
+    drop(live);
+    let live = all.map(|(name, account, workspace, _)| launch(name, account, workspace, None));
+    for (daemon, (_, _, _, mode)) in live.iter().zip(all) {
+        assert_eq!(daemon.ready["daemon_role_mode"], mode);
+    }
+    let records = fs::read_dir(env.dir.join("state/roles")).unwrap();
+    let records = records.filter(|f| f.as_ref().unwrap().path().to_str().unwrap().ends_with(".role.json"));
+    assert_eq!(records.count(), 3);
+}
+
+/// Removes the only role record of `env`.
+fn lose_role(env: &Env) {
+    let mut lost = 0;
+    for file in fs::read_dir(env.dir.join("state/roles")).unwrap() {
+        let path = file.unwrap().path();
+        if path.to_str().unwrap().ends_with(".role.json") {
+            fs::remove_file(path).unwrap();
+            lost += 1;
+        }
+    }
+    assert_eq!(lost, 1);
+}
+
+#[test]
+fn a_lost_role_is_asked_for_instead_of_guessed() {
+    let unnamed = |env: &Env| {
+        let mut c = env.command();
+        c.arg("--state-dir").arg(env.dir.join("state"));
+        c
+    };
+    // A device paired with a remote Home.
+    let env = Env::new();
+    let remote = env.dir.join("remote.json");
+    let mut c = in_mode(&env, "paired-remote", "a");
+    c.env("WOVRA_REMOTE_HOME_IDENTITY", &remote);
+    drop(Daemon::spawn(c));
+    lose_role(&env);
+    let mut c = unnamed(&env);
+    c.env("WOVRA_REMOTE_HOME_IDENTITY", &remote);
+    assert!(refused(c).contains("ERR_ROLE_MODE_AMBIGUOUS"));
+    assert_eq!(engine_databases(&env), 0, "refused before anything was opened");
+
+    // One that ran a Home itself.
+    let env = Env::new();
+    let daemon = Daemon::spawn(unnamed(&env));
+    let start = json!({ "bind_host": "127.0.0.1", "advertise_host": "127.0.0.1" });
+    env.connect().ok("m2.home.start", start);
+    daemon.stop();
+    assert_eq!(local_homes(&env), 1);
+    lose_role(&env);
+    assert!(refused(unnamed(&env)).contains("ERR_ROLE_MODE_AMBIGUOUS"));
+    let mut c = unnamed(&env);
+    c.args(["--mode", "paired-remote"]);
+    assert!(refused(c).contains("ERR_ROLE_MODE_CONFLICT"));
+    // Naming it once is enough.
+    let mut c = unnamed(&env);
+    c.args(["--mode", "embedded-home"]);
+    drop(Daemon::spawn(c));
+    assert_eq!(Daemon::spawn(unnamed(&env)).ready["daemon_role_mode"], "embedded-home");
+}
+
+/// Databases of the local authority over graphs, memory and policy.
+fn engine_databases(env: &Env) -> usize {
+    fn count(dir: &std::path::Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else { return 0 };
+        entries
+            .map(|e| e.unwrap().path())
+            .map(|p| if p.is_dir() { count(&p) } else { usize::from(p.ends_with("m1.db")) })
+            .sum()
+    }
+    count(&env.dir.join("state"))
+}
+
+#[test]
+fn a_paired_replica_has_no_local_authority() {
+    let env = Env::new();
+    // The same workspace was used by an embedded daemon with accepted work before, in the
+    // same state directory. A replica must not pick that up.
+    let mut c = env.command();
+    c.args(["--mode", "embedded-home", "--state-dir"]).arg(env.dir.join("state"));
+    let daemon = Daemon::spawn(c);
+    env.fake_codex("sleep 60");
+    let mut client = env.connect();
+    let plan = json!({ "title": "t", "prompt": "p", "allowed_paths": ["a.txt"], "engine": "codex" });
+    let graph = client.ok("m1.graph.create", plan.clone());
+    client.ok("m1.graph.start", json!({ "graph_id": graph["id"] }));
+    daemon.kill();
+    let contents = |env: &Env| -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.file_name().unwrap().to_str().unwrap().starts_with("m1.db") {
+                    out.push((p.clone(), fs::read(&p).unwrap()));
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&env.dir.join("state"), &mut out);
+        out.sort();
+        out
+    };
+    let before = contents(&env);
+    assert!(!before.is_empty());
+    lose_role(&env);
+
+    let mut c = in_mode(&env, "paired-remote", "a");
+    c.arg("--socket").arg(&env.sock).env("WOVRA_REMOTE_HOME_IDENTITY", env.dir.join("offline.json"));
+    let daemon = Daemon::spawn(c);
+    assert!(daemon.ready["resumed"].as_array().is_none_or(Vec::is_empty), "{}", daemon.ready);
+    let mut client = env.connect();
+    for (method, params) in [
+        ("m1.graph.create", plan),
+        ("m1.graph.start", json!({ "graph_id": graph["id"] })),
+        ("m1.graph.retry_node", json!({})),
+        ("m1.graph.discard_node", json!({})),
+        ("m1.graph.integrate", json!({})),
+        ("m1.memory.propose", json!({})),
+        ("m1.memory.approve", json!({})),
+        ("m1.memory.reject", json!({})),
+        ("m1.memory.delete", json!({})),
+        ("m1.plugin.install", json!({})),
+        ("m1.terminal.exec", json!({ "command": "touch ran" })),
+        ("m1.demo.setup_dual_worker", json!({})),
+        // Reads too: what they would show is not what the Home knows.
+        ("m1.graph.list", json!({})),
+        ("m1.memory.list", json!({})),
+        ("m1.overview", json!({})),
+    ] {
+        let e = client.m1(method, params).unwrap_err();
+        assert!(e.contains("ERR_ROLE_MODE_FORBIDDEN"), "{method}: {e}");
+    }
+    assert!(!env.repo.join("ran").exists());
+    // The daemon itself works: it answers, reports its workspace and stops in order.
+    use wovrad::local_v1::{PingRequest, local_request::Body as Req, local_response::Body as Res};
+    let Res::Ping(pong) = client.request(Req::Ping(PingRequest::default())) else { panic!() };
+    assert_eq!(
+        (pong.account_id.as_str(), pong.workspace_dir.as_str()),
+        ("local", env.repo.to_str().unwrap())
+    );
+    daemon.stop();
+    assert_eq!(contents(&env), before, "nothing was recovered or written");
+
+    // On a fresh machine there is not even a database for it.
+    let env = Env::new();
+    let daemon = Daemon::spawn(in_mode(&env, "paired-remote", "a"));
+    assert_eq!(engine_databases(&env), 0);
+    daemon.stop();
+    assert_eq!(engine_databases(&env), 0);
 }
 
 #[test]

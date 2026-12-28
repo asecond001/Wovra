@@ -340,6 +340,17 @@ async fn call_m2(
     }
 }
 
+/// A daemon for a project that says what its tasks may change.
+#[cfg(unix)]
+fn project_config(dir: &std::path::Path, db: &std::path::Path, sock: &std::path::Path) -> DaemonConfig {
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join(".wovra")).unwrap();
+    std::fs::write(project.join(".wovra/m3-policy.json"), r#"{"allowed_paths":["hello.txt"]}"#).unwrap();
+    let mut cfg = DaemonConfig::new(db, "w1", sock);
+    cfg.workspace_dir = Some(project);
+    cfg
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn m2_desktop_background_attach_recovers_without_second_start_and_survives_24h_idle() {
@@ -347,7 +358,7 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
     let db_path = dir.path().join("replica.db");
     let sock_path = dir.path().join("run").join("wovrad.sock");
 
-    let state = DaemonState::open(DaemonConfig::new(&db_path, "w1", &sock_path)).unwrap();
+    let state = DaemonState::open(project_config(dir.path(), &db_path, &sock_path)).unwrap();
     let desktop_client = state.desktop_client_for_test();
     // P1-3: Inject 2 transient initial local-sync attach failures so m2.home.start initially
     // reports desktop_sync_connected=false and relies SOLELY on the lifecycle-managed background
@@ -510,7 +521,7 @@ async fn m2_desktop_background_task_continues_automatically_after_incomplete_unt
     let db_path = dir.path().join("replica.db");
     let sock_path = dir.path().join("run").join("wovrad.sock");
 
-    let state = DaemonState::open(DaemonConfig::new(&db_path, "w1", &sock_path)).unwrap();
+    let state = DaemonState::open(project_config(dir.path(), &db_path, &sock_path)).unwrap();
     // Cap desktop local sync to 1 pass and 1 command per pass so 3 queued batches FORCE
     // `SyncOutcome::Incomplete` on initial attach (connected=true, outcome=Incomplete)!
     state.set_m2_local_sync_limits_for_test(1, 1, std::time::Duration::from_secs(2));
@@ -1006,8 +1017,8 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
             },
         }],
     };
-    state.engine().create_graph(slow_plan).unwrap();
-    let ran = state.engine().run_graph("graph-slow-combo").unwrap();
+    state.engine().unwrap().create_graph(slow_plan).unwrap();
+    let ran = state.engine().unwrap().run_graph("graph-slow-combo").unwrap();
     assert_eq!(ran.status, wovra_m1::GraphStatus::ReadyToIntegrate);
 
     // Start combo test on a second IPC connection while polling preflight on connection #1!
@@ -1133,6 +1144,7 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -1350,7 +1362,7 @@ async fn send_raw_wss_command(
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
-    use wovra_protocol::{FEATURES, PROTOCOL_VERSION};
+    use wovra_protocol::{KNOWN_FEATURES, PROTOCOL_VERSION};
 
     let tls_cfg =
         wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
@@ -1365,7 +1377,7 @@ async fn send_raw_wss_command(
         format!("hello-{}", frame.command_id),
         Body::Hello(v1::Hello {
             versions: vec![PROTOCOL_VERSION],
-            features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+            features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
             max_frame_bytes: DEFAULT_MAX_FRAME as u32,
             known_home: None,
             cursors: Default::default(),
@@ -1580,6 +1592,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -1749,6 +1762,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
         serde_json::json!({ "verify_cmd": "true" }).to_string(),
     )
     .unwrap();
+    std::fs::write(repo_dir.join(".wovra/m3-policy.json"), r#"{"allowed_paths":["hello.txt"]}"#).unwrap();
     assert!(Command::new("git").args(["add", "."]).current_dir(&repo_dir).status().unwrap().success());
     assert!(
         Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).status().unwrap().success()
@@ -1873,6 +1887,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -1978,7 +1993,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
             residency: None,
             min_isolation_level: Some(wovra_net::IsolationLevel::Worktree),
             repo_baseline: Some(head_sha.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("true".into()),
             budget_units: 1,
             retry_safe: true,
@@ -2315,14 +2330,14 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
             },
         }],
     };
-    state.engine().create_graph(plan).unwrap();
-    let ran = state.engine().run_graph("graph-inflight-1").unwrap();
+    state.engine().unwrap().create_graph(plan).unwrap();
+    let ran = state.engine().unwrap().run_graph("graph-inflight-1").unwrap();
     assert_eq!(ran.status, wovra_m1::GraphStatus::ReadyToIntegrate);
 
     // (a) M1 candidate compose window: paused AFTER `begin_verification` (integration cleared!)
     //     and BEFORE `repo.compose` / `running_in = Some(...)`!
     let compose_gate = StageGate::new("compose");
-    state.engine().set_integrate_stage_hook_for_test(Some(compose_gate.hook()));
+    state.engine().unwrap().set_integrate_stage_hook_for_test(Some(compose_gate.hook()));
     let sock_a = sock_path.clone();
     let verify_task = tokio::spawn(async move {
         let mut c = UnixStream::connect(&sock_a).await.unwrap();
@@ -2360,7 +2375,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     assert!(shut_compose.contains("ERR_ACTIVE_TASKS_RUNNING"), "got: {shut_compose}");
 
     compose_gate.release();
-    state.engine().set_integrate_stage_hook_for_test(None);
+    state.engine().unwrap().set_integrate_stage_hook_for_test(None);
     let verified_res = verify_task.await.unwrap().expect("M1 verify must complete cleanly");
     let binding = serde_json::json!({
         "candidate_sha": verified_res["candidate_sha"],
@@ -2370,7 +2385,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
 
     // (b) M1 before merge-intent write: paused BEFORE `m1_merge_ledger` / `GraphStatus::Merging`!
     let merge_gate = StageGate::new("before_merge_intent");
-    state.engine().set_integrate_stage_hook_for_test(Some(merge_gate.hook()));
+    state.engine().unwrap().set_integrate_stage_hook_for_test(Some(merge_gate.hook()));
     let sock_b = sock_path.clone();
     let binding_clone = binding.clone();
     let approve_task = tokio::spawn(async move {
@@ -2413,7 +2428,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     assert!(shut_merge.contains("ERR_ACTIVE_TASKS_RUNNING"), "got: {shut_merge}");
 
     merge_gate.release();
-    state.engine().set_integrate_stage_hook_for_test(None);
+    state.engine().unwrap().set_integrate_stage_hook_for_test(None);
     let merged_res = approve_task.await.unwrap().expect("M1 approve/publish must complete cleanly");
     assert_eq!(merged_res["graph_status"], "merged");
 
@@ -2538,6 +2553,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -2758,6 +2774,7 @@ async fn drain_lease_is_bound_to_owner_conn_other_clients_cannot_clear_or_overwr
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -2932,7 +2949,7 @@ async fn daemon_update_preflight_never_deadlocks_with_concurrent_m1_db_holder_ch
 
     let db_held = Arc::new(Barrier::new(2));
     let db_held_bg = Arc::clone(&db_held);
-    let m1_bg = Arc::clone(state.engine());
+    let m1_bg = Arc::clone(state.engine().unwrap());
 
     let holder = std::thread::spawn(move || {
         m1_bg.with_db_lock_for_test(|eng| {

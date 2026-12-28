@@ -1,12 +1,13 @@
 //! M3 Runner wire types, capability descriptors, routing constraints, and independent
 //! verification messages carried over mTLS 1.3 WSS `/v1/runner`.
 
-use crate::runner_job::{ERR_EMPTY_WRITE_SUBSET, ResultKindSpec, TaskKindSpec, WritePolicySpec};
+use crate::runner_job::{RUNNER_PROTO_SCHEMA_VERSION_V2, ResultKindSpec, TaskKindSpec, WritePolicySpec};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
+use wovra_protocol::{FEATURE_TASK_KIND_V1, RUNNER_ENABLED_FEATURES};
 
 /// M1-compatible project check file `<workspace>/.wovra/verify.json` (P1-4).
 /// Strictly matches `wovra-m1`'s `ProjectChecks` schema (`#[serde(deny_unknown_fields)]`) so
@@ -460,9 +461,13 @@ pub struct M3TaskPayload {
     pub verify_cmd: Option<String>,
     #[serde(default = "default_true")]
     pub history_access: bool,
-    /// The three below are left out for plain M3 tasks, which are code edits limited to
-    /// `allowed_paths`. Runners from before `task_kind_v1` ignore them, so Home may set them
-    /// only for a runner that has announced that feature.
+    /// Version 2 of the payload: this version, what a runner must be able to do, and the triple
+    /// of kind, policy and result, all of them. Absent altogether in tasks frozen by an older
+    /// Home; [`Self::normalized`] completes those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_kind: Option<TaskKindSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,41 +477,27 @@ pub struct M3TaskPayload {
 }
 
 impl M3TaskPayload {
-    /// What this task may write. Never "anything": a payload that names no path to write is
-    /// an error, whether it says so in a policy or by an empty `allowed_paths`.
-    pub fn effective_write_policy(&self) -> std::result::Result<WritePolicySpec, String> {
-        let kind = self.task_kind.unwrap_or(TaskKindSpec::CodeEdit);
-        let policy = match &self.write_policy {
-            Some(p) => {
-                p.validate()?;
-                // Both are sent to other parties, so they must not tell different stories.
-                let listed: BTreeSet<&String> = self.allowed_paths.iter().collect();
-                let granted: BTreeSet<&String> = match p {
-                    WritePolicySpec::WriteSubset { allowed_paths, .. } => allowed_paths.iter().collect(),
-                    _ => BTreeSet::new(),
-                };
-                if !listed.is_empty() && listed != granted {
-                    return Err("ERR_WRITE_POLICY_MISMATCH: write_policy and allowed_paths differ".into());
-                }
-                p.clone()
-            }
-            None if kind != TaskKindSpec::CodeEdit => {
-                return Err(format!("ERR_WRITE_POLICY_REQUIRED: {kind:?} needs an explicit write_policy"));
-            }
-            None if self.allowed_paths.is_empty() => {
-                return Err(format!(
-                    "{ERR_EMPTY_WRITE_SUBSET}: the task names no allowed_paths; list them in the request or in .wovra/m3-policy.json"
-                ));
-            }
-            None => WritePolicySpec::WriteSubset {
+    /// The payload as version 2, checked. One from before that version is a code edit limited
+    /// to its `allowed_paths`; it gets exactly that triple. One that has only some of the new
+    /// fields is refused instead of completed.
+    pub fn normalized(mut self) -> std::result::Result<Self, String> {
+        let legacy = self.schema_version.is_none()
+            && self.required_capabilities.is_empty()
+            && self.task_kind.is_none()
+            && self.write_policy.is_none()
+            && self.result_kind.is_none();
+        if legacy {
+            self.schema_version = Some(RUNNER_PROTO_SCHEMA_VERSION_V2);
+            self.required_capabilities = vec![FEATURE_TASK_KIND_V1.to_owned()];
+            self.task_kind = Some(TaskKindSpec::CodeEdit);
+            self.write_policy = Some(WritePolicySpec::WriteSubset {
                 allowed_paths: self.allowed_paths.clone(),
                 allowed_read_paths: Vec::new(),
-            },
-        };
-        if self.write_policy.is_some() || self.result_kind.is_some() {
-            kind.check(&policy, self.result_kind.unwrap_or(kind.result_kind()))?;
+            });
+            self.result_kind = Some(ResultKindSpec::GitArtifact);
         }
-        Ok(policy)
+        validate_task_payload(&self)?;
+        Ok(self)
     }
 
     /// Paths a result of this task may touch, for whoever checks it. Empty: none.
@@ -517,6 +508,45 @@ impl M3TaskPayload {
             None => &self.allowed_paths,
         }
     }
+}
+
+/// Checks a version 2 payload. Home runs this before it freezes a task and before it has one
+/// verified, a runner before it hands one to an executor.
+pub fn validate_task_payload(p: &M3TaskPayload) -> std::result::Result<(), String> {
+    if p.schema_version != Some(RUNNER_PROTO_SCHEMA_VERSION_V2) {
+        return Err(format!(
+            "ERR_UNSUPPORTED_SCHEMA_VERSION: task payload has version {:?}",
+            p.schema_version
+        ));
+    }
+    if !p.required_capabilities.iter().any(|c| c == FEATURE_TASK_KIND_V1) {
+        return Err(format!("ERR_MISSING_CAPABILITY: task payload does not list {FEATURE_TASK_KIND_V1:?}"));
+    }
+    if let Some(c) = p.required_capabilities.iter().find(|c| !RUNNER_ENABLED_FEATURES.contains(&c.as_str())) {
+        return Err(format!("ERR_UNSUPPORTED_CAPABILITY: task payload needs {c:?}"));
+    }
+    let (Some(kind), Some(policy), Some(result)) = (p.task_kind, &p.write_policy, p.result_kind) else {
+        return Err(
+            "ERR_INCOMPLETE_TASK_TRIPLE: task_kind, write_policy and result_kind belong together".into()
+        );
+    };
+    policy.validate()?;
+    kind.check(policy, result)?;
+    // `allowed_paths` is what runners before version 2 obey, so both must say the same.
+    let listed: BTreeSet<&String> = p.allowed_paths.iter().collect();
+    let granted: BTreeSet<&String> = match policy {
+        WritePolicySpec::WriteSubset { allowed_paths, .. } => allowed_paths.iter().collect(),
+        _ => BTreeSet::new(),
+    };
+    if listed != granted {
+        return Err("ERR_WRITE_POLICY_MISMATCH: write_policy and allowed_paths differ".into());
+    }
+    Ok(())
+}
+
+/// Checks the paths a task may change: at least one, each safe on every platform.
+pub fn validate_edit_paths(paths: &[String]) -> std::result::Result<(), String> {
+    WritePolicySpec::WriteSubset { allowed_paths: paths.to_vec(), allowed_read_paths: Vec::new() }.validate()
 }
 
 fn default_engine() -> String {
@@ -652,55 +682,89 @@ mod tests {
         serde_json::from_value(v)
     }
 
+    fn v2(kind: &str, policy: serde_json::Value, result: &str, paths: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 2, "required_capabilities": ["task_kind_v1"],
+            "task_kind": kind, "write_policy": policy, "result_kind": result, "allowed_paths": paths,
+        })
+    }
+    fn subset(paths: &[&str]) -> serde_json::Value {
+        serde_json::json!({ "mode": "write_subset", "allowed_paths": paths })
+    }
+    fn refused(extra: &serde_json::Value) -> String {
+        payload(extra.clone()).unwrap().normalized().unwrap_err()
+    }
+
+    #[test]
+    fn a_plain_edit_becomes_a_complete_triple() {
+        let p = payload(serde_json::json!({ "allowed_paths": ["a", "b/c"] })).unwrap().normalized().unwrap();
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["write_policy"]["allowed_paths"],
+            serde_json::json!(["a", "b/c"])
+        );
+        assert_eq!((p.schema_version, p.task_kind), (Some(2), Some(TaskKindSpec::CodeEdit)));
+        assert_eq!(p.result_kind, Some(ResultKindSpec::GitArtifact));
+        assert_eq!(p.required_capabilities, [FEATURE_TASK_KIND_V1]);
+        assert_eq!(p.write_paths(), ["a", "b/c"]);
+        assert_eq!(p.clone().normalized().unwrap(), p, "nothing left to do");
+    }
+
     #[test]
     fn no_payload_ever_means_unrestricted() {
-        let refused =
-            |extra: serde_json::Value| payload(extra).unwrap().effective_write_policy().unwrap_err();
-        let subset =
-            |paths: serde_json::Value| serde_json::json!({ "mode": "write_subset", "allowed_paths": paths });
         for extra in [
             serde_json::json!({}),
             serde_json::json!({ "allowed_paths": [] }),
-            serde_json::json!({ "task_kind": "code_edit" }),
-            serde_json::json!({ "write_policy": subset(serde_json::json!([])) }),
+            v2("code_edit", subset(&[]), "git_artifact", &[]),
             // A filled legacy list does not make up for an empty policy.
-            serde_json::json!({ "allowed_paths": ["a"], "write_policy": subset(serde_json::json!([])) }),
+            v2("code_edit", subset(&[]), "git_artifact", &["a"]),
         ] {
-            assert!(refused(extra.clone()).starts_with(ERR_EMPTY_WRITE_SUBSET), "{extra}");
+            assert!(refused(&extra).starts_with("ERR_EMPTY_WRITE_SUBSET"), "{extra}");
+        }
+        for path in ["../a", "/a", ".git/config", "a/*", ""] {
+            assert!(
+                refused(&serde_json::json!({ "allowed_paths": ["ok", path] })).contains("ERR_UNSAFE_PATH")
+            );
         }
         for extra in [
-            serde_json::json!({ "allowed_paths": ["a", "b"], "write_policy": subset(serde_json::json!(["a"])) }),
-            serde_json::json!({ "allowed_paths": ["a"], "write_policy": { "mode": "deny_all" } }),
+            v2("code_edit", subset(&["a"]), "git_artifact", &["a", "b"]),
+            v2("code_edit", subset(&["a"]), "git_artifact", &[]),
+            v2("code_edit", serde_json::json!({ "mode": "deny_all" }), "git_artifact", &["a"]),
         ] {
-            assert!(refused(extra.clone()).starts_with("ERR_WRITE_POLICY_MISMATCH"), "{extra}");
+            assert!(refused(&extra).starts_with("ERR_WRITE_POLICY_MISMATCH"), "{extra}");
         }
-        assert!(
-            refused(serde_json::json!({ "task_kind": "lead_plan", "allowed_paths": ["a"] }))
-                .starts_with("ERR_WRITE_POLICY_REQUIRED")
-        );
-        assert!(
-            refused(serde_json::json!({
-                "task_kind": "lead_plan", "write_policy": subset(serde_json::json!(["a"]))
-            }))
-            .starts_with("ERR_TASK_KIND_MISMATCH")
-        );
         assert!(payload(serde_json::json!({ "future_limit": 1 })).is_err());
     }
 
     #[test]
-    fn write_paths_follow_the_policy() {
-        let legacy = payload(serde_json::json!({ "allowed_paths": ["a"] })).unwrap();
-        assert_eq!(legacy.write_paths(), ["a"]);
-        assert!(matches!(legacy.effective_write_policy(), Ok(WritePolicySpec::WriteSubset { .. })));
-        // The stored form, and with it the digest, of a plain M3 task is unchanged.
-        assert!(!serde_json::to_string(&legacy).unwrap().contains("write_policy"));
-        let explicit = payload(
-            serde_json::json!({ "write_policy": { "mode": "write_subset", "allowed_paths": ["b"] } }),
-        )
-        .unwrap();
-        assert_eq!(explicit.write_paths(), ["b"]);
-        let read_only =
-            payload(serde_json::json!({ "write_policy": { "mode": "read_only_snapshot" } })).unwrap();
-        assert!(read_only.write_paths().is_empty());
+    fn a_partial_or_foreign_version_2_payload_is_refused() {
+        let good = v2("code_edit", subset(&["a"]), "git_artifact", &["a"]);
+        assert!(payload(good.clone()).unwrap().normalized().is_ok());
+        for (field, code) in [
+            ("schema_version", "ERR_UNSUPPORTED_SCHEMA_VERSION"),
+            ("required_capabilities", "ERR_MISSING_CAPABILITY"),
+            ("task_kind", "ERR_INCOMPLETE_TASK_TRIPLE"),
+            ("write_policy", "ERR_INCOMPLETE_TASK_TRIPLE"),
+            ("result_kind", "ERR_INCOMPLETE_TASK_TRIPLE"),
+        ] {
+            let mut part = good.clone();
+            part.as_object_mut().unwrap().remove(field);
+            assert!(refused(&part).starts_with(code), "without {field}");
+            // One new field on its own is not a plain task either.
+            let mut single = serde_json::json!({ "allowed_paths": ["a"] });
+            single[field] = good[field].clone();
+            assert!(payload(single).unwrap().normalized().is_err(), "only {field}");
+        }
+        let mut other = good.clone();
+        other["schema_version"] = 3.into();
+        assert!(refused(&other).starts_with("ERR_UNSUPPORTED_SCHEMA_VERSION"));
+        let mut other = good.clone();
+        other["required_capabilities"] = serde_json::json!(["task_kind_v1", "verification_job_v2"]);
+        assert!(refused(&other).starts_with("ERR_UNSUPPORTED_CAPABILITY"));
+        for bad in [
+            v2("lead_plan", subset(&["a"]), "structured_lead_outcome", &["a"]),
+            v2("code_edit", subset(&["a"]), "integration_artifact", &["a"]),
+        ] {
+            assert!(refused(&bad).starts_with("ERR_TASK_KIND_MISMATCH"), "{bad}");
+        }
     }
 }

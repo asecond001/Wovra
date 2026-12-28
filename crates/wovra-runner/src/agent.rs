@@ -14,7 +14,7 @@ use crate::{
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -34,9 +34,10 @@ use wovra_core::runner::{Finish, Probe, RunnerInput, RunnerOut, Stage};
 use wovra_net::{
     M3TaskPayload, NetError, PairedIdentity, RunnerCapabilities, RunnerControlFrame,
     pki::{mtls_client_config, server_name_for_addr},
+    validate_edit_paths,
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, FEATURES, PROTOCOL_VERSION, decode, encode, envelope,
+    DEFAULT_MAX_FRAME, PROTOCOL_VERSION, RUNNER_ENABLED_FEATURES, check_negotiated, decode, encode, envelope,
     v1::{self, envelope::Body},
 };
 use wovra_store::{Durability, RunnerDb};
@@ -322,7 +323,7 @@ impl RunnerAgent {
         }
         let db = Arc::new(Mutex::new(db));
 
-        let (ws_stream, welcome_home) = connect_runner_ws(&cfg.identity).await?;
+        let (ws_stream, welcome_home, negotiated) = connect_runner_ws(&cfg.identity).await?;
         let started_mono = Instant::now();
         {
             let mut guard = db.lock().map_err(|_| RunnerError::Invalid("runner db poisoned".into()))?;
@@ -358,6 +359,7 @@ impl RunnerAgent {
                 cfg,
                 db,
                 ws_stream,
+                negotiated,
                 started_mono,
                 shutdown_rx,
                 drop_ws_clone,
@@ -390,7 +392,10 @@ impl RunnerAgent {
 
 type RunnerWsStream = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
-async fn connect_runner_ws(identity: &PairedIdentity) -> Result<(RunnerWsStream, v1::HomeIdentity)> {
+/// Connects and shakes hands. Also returns the features settled on for this connection.
+async fn connect_runner_ws(
+    identity: &PairedIdentity,
+) -> Result<(RunnerWsStream, v1::HomeIdentity, BTreeSet<String>)> {
     let tls_cfg =
         mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
     let connector = TlsConnector::from(tls_cfg);
@@ -430,7 +435,7 @@ async fn connect_runner_ws(identity: &PairedIdentity) -> Result<(RunnerWsStream,
     // Send Hello and await Welcome.
     let hello = Body::Hello(v1::Hello {
         versions: vec![PROTOCOL_VERSION],
-        features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+        features: RUNNER_ENABLED_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
         max_frame_bytes: DEFAULT_MAX_FRAME as u32,
         known_home: None,
         cursors: BTreeMap::new(),
@@ -460,7 +465,7 @@ async fn connect_runner_ws(identity: &PairedIdentity) -> Result<(RunnerWsStream,
         }
     };
     let home = welcome.home.ok_or_else(|| RunnerError::Invalid("Welcome missing home identity".into()))?;
-    Ok((ws, home))
+    Ok((ws, home, welcome.features.into_iter().collect()))
 }
 
 fn honest_caps(cfg: &RunnerConfig) -> RunnerCapabilities {
@@ -526,6 +531,7 @@ async fn run_runner_loop(
     cfg: RunnerConfig,
     db: Arc<Mutex<RunnerDb>>,
     initial_ws: RunnerWsStream,
+    mut negotiated: BTreeSet<String>,
     started_mono: Instant,
     mut shutdown_rx: watch::Receiver<bool>,
     drop_ws_notify: Arc<Notify>,
@@ -617,7 +623,8 @@ async fn run_runner_loop(
                     && Instant::now() >= next_reconnect_at
                 {
                     match connect_runner_ws(&cfg.identity).await {
-                        Ok((mut new_ws, welcome_home)) => {
+                        Ok((mut new_ws, welcome_home, features)) => {
+                            negotiated = features;
                             let now_ms = started_mono.elapsed().as_millis() as u64;
                             let welcome_out = db.lock().ok().and_then(|mut g| {
                                 g.step(
@@ -1060,7 +1067,17 @@ async fn run_runner_loop(
                                             }
                                         }
                                     });
-                                    let verify_result = verifier.verify(vctx).await;
+                                    // Without paths there is nothing to hold the result against.
+                                    let verify_result = match validate_edit_paths(&vctx.expected_allowed_paths) {
+                                        Ok(()) => verifier.verify(vctx).await,
+                                        Err(e) => Ok(TaskVerificationOutput {
+                                            passed: false,
+                                            exit_code: 1,
+                                            log_object: None,
+                                            result_commit_or_patch: String::new(),
+                                            summary: e,
+                                        }),
+                                    };
                                     let _ = renew_stop_tx.send(true);
                                     let _ = renew_task.await;
                                     // P1-3: If cancelled via Home `VerifyCancel`, stop immediately without
@@ -1139,6 +1156,9 @@ async fn run_runner_loop(
                     }
                     WsMessage::Binary(b) => {
                         let Ok(env) = decode(&b, DEFAULT_MAX_FRAME) else { continue };
+                        if check_negotiated(&negotiated, &env).is_err() {
+                            continue;
+                        }
                         let Some(body) = env.body else { continue };
                         if let Body::Lease(ref l) = body {
                             if let Some(ref r) = l.r#ref {
@@ -1239,6 +1259,15 @@ fn sync_attempt_deadlines(
     }
 }
 
+/// Reads a frozen payload. Whoever executes it sees only a complete one with a bounded policy,
+/// also if an older Home froze it. Errors fail the attempt; they are never read as "no payload".
+fn decode_task_payload(input_digest: &str, bytes: &[u8]) -> Result<M3TaskPayload> {
+    let payload: M3TaskPayload = serde_json::from_slice(bytes).map_err(|e| {
+        RunnerError::Invalid(format!("corrupt or undecodable M3TaskPayload object {input_digest}: {e}"))
+    })?;
+    payload.normalized().map_err(RunnerError::Invalid)
+}
+
 async fn download_and_decode_task_payload(
     identity: &PairedIdentity,
     session: &str,
@@ -1264,13 +1293,7 @@ async fn download_and_decode_task_payload(
         }
         match download_artifact_bytes(identity, session, input_digest, staging_dir).await {
             Ok(bytes) => {
-                // P0-1: Decode/validation errors MUST fail cleanly — NEVER swallow into `None`!
-                let payload: M3TaskPayload = serde_json::from_slice(&bytes).map_err(|e| {
-                    RunnerError::Invalid(format!(
-                        "corrupt or undecodable M3TaskPayload object {input_digest}: {e}"
-                    ))
-                })?;
-                return Ok(payload);
+                return decode_task_payload(input_digest, &bytes);
             }
             Err(RunnerError::Net(NetError::Network(_) | NetError::Io(_))) => {
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -1488,7 +1511,10 @@ async fn handle_runner_out(
                 .await
                 .map(Some)
             } else {
-                Ok(None)
+                Err(RunnerError::Invalid(
+                    "ERR_TASK_PAYLOAD_REQUIRED: the lease names no payload, so nothing says what may be written"
+                        .into(),
+                ))
             };
 
             let precheck_res: Result<Option<M3TaskPayload>> = payload_res.and_then(|opt_p| {
@@ -1499,10 +1525,6 @@ async fn handle_runner_out(
                 }
                 if let Some(ref p) = opt_p {
                     isolation.ensure_meets(p.min_isolation_level)?;
-                    // An explicit policy must hold together before any executor sees it.
-                    if p.task_kind.is_some() || p.write_policy.is_some() || p.result_kind.is_some() {
-                        p.effective_write_policy().map_err(RunnerError::Invalid)?;
-                    }
                     if !p.engine.trim().is_empty()
                         && !runner_caps
                             .supported_engines
@@ -1596,5 +1618,34 @@ async fn handle_runner_out(
             watchdog_handle.abort();
             let _ = ev_tx_done.send(RunnerInternalEvent::ExecutionFinished { attempt: att, finish });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intake_refuses_a_payload_that_does_not_bound_the_edit() {
+        let decode = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "task_id": "t1", "session": "main", "prompt": "p", "engine": "codex",
+            });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            decode_task_payload("d", &serde_json::to_vec(&v).unwrap()).map_err(|e| e.to_string())
+        };
+        // As frozen by a Home from before version 2.
+        let legacy = decode(serde_json::json!({ "allowed_paths": ["a.txt"] })).unwrap();
+        assert_eq!(legacy.write_paths(), ["a.txt"]);
+        assert!(legacy.task_kind.is_some() && legacy.write_policy.is_some() && legacy.result_kind.is_some());
+        for (extra, code) in [
+            (serde_json::json!({}), "ERR_EMPTY_WRITE_SUBSET"),
+            (serde_json::json!({ "allowed_paths": ["../a"] }), "ERR_UNSAFE_PATH"),
+            (serde_json::json!({ "allowed_paths": ["a"], "task_kind": "code_edit" }), "ERR_"),
+            (serde_json::json!({ "allowed_paths": ["a"], "unknown": 1 }), "undecodable"),
+        ] {
+            let e = decode(extra.clone()).unwrap_err();
+            assert!(e.contains(code), "{extra}: {e}");
+        }
     }
 }

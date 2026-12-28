@@ -207,7 +207,12 @@ impl HomeState {
                 let max = wovra_protocol::DEFAULT_MAX_FRAME as u32;
                 let welcome = v1::Welcome {
                     version: wovra_protocol::PROTOCOL_VERSION,
-                    features: wovra_protocol::negotiated_features(&h.features).into_iter().collect(),
+                    features: wovra_protocol::negotiated_features(
+                        wovra_protocol::HOME_ENABLED_FEATURES,
+                        &h.features,
+                    )
+                    .into_iter()
+                    .collect(),
                     max_frame_bytes: if h.max_frame_bytes == 0 { max } else { h.max_frame_bytes.min(max) },
                     home: Some(v1::HomeIdentity { home_id: w.home_id.clone(), epoch: w.epoch }),
                     mode: w.mode as i32,

@@ -3,7 +3,7 @@
 
 use crate::{
     Feed, ProtocolError,
-    v1::{command, envelope::Body, event},
+    v1::{Envelope, Event, command, envelope::Body, event},
 };
 use std::collections::BTreeSet;
 
@@ -16,8 +16,10 @@ pub const FEATURE_TASK_KIND_V1: &str = "task_kind_v1";
 pub const FEATURE_INPUT_LEDGER_V1: &str = "input_ledger_v1";
 pub const FEATURE_EFFECT_V2: &str = "effect_v2";
 
-/// Features this build understands. Anything else in `required_features` is refused.
-pub const FEATURES: &[&str] = &[
+/// Features whose messages this build can read and check. Anything else in
+/// `required_features` is refused. This says nothing about being able to act on them: what a
+/// peer announces is one of the lists below.
+pub const KNOWN_FEATURES: &[&str] = &[
     FEATURE_COMPACTED_BATCH,
     FEATURE_EFFECTS,
     FEATURE_UNIFIED_GRAPH_V1,
@@ -28,9 +30,30 @@ pub const FEATURES: &[&str] = &[
     FEATURE_EFFECT_V2,
 ];
 
-/// What both this build and a peer that announced `peer` understand.
-pub fn negotiated_features(peer: &[String]) -> BTreeSet<String> {
-    peer.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()
+/// What Home carries out today, and therefore offers in `Welcome`. Add a feature here
+/// together with its execution, never before. `task_kind_v1` stands for freezing and handing
+/// out code edits with their full (kind, policy, result) triple.
+pub const HOME_ENABLED_FEATURES: &[&str] = &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1];
+
+/// What a runner carries out today.
+pub const RUNNER_ENABLED_FEATURES: &[&str] =
+    &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1];
+
+/// What a client's replica can show and queue. Commands wait on the device until Home offers
+/// their feature, so naming more than Home can do is harmless here.
+pub const CLIENT_ENABLED_FEATURES: &[&str] = &[
+    FEATURE_COMPACTED_BATCH,
+    FEATURE_EFFECTS,
+    FEATURE_UNIFIED_GRAPH_V1,
+    FEATURE_MEMORY_SYNC_V1,
+    FEATURE_TASK_KIND_V1,
+    FEATURE_INPUT_LEDGER_V1,
+    FEATURE_EFFECT_V2,
+];
+
+/// What both a peer that announced `peer` and this side, which offers `enabled`, can use.
+pub fn negotiated_features(enabled: &[&str], peer: &[String]) -> BTreeSet<String> {
+    peer.iter().filter(|f| enabled.contains(&f.as_str())).cloned().collect()
 }
 
 pub fn require_feature(negotiated: &BTreeSet<String>, feature: &str) -> Result<(), ProtocolError> {
@@ -70,13 +93,26 @@ pub fn event_feature(kind: &event::Kind) -> Option<&'static str> {
     }
 }
 
-/// The feature an envelope with this body must list in `required_features`.
-pub fn body_feature(body: &Body) -> Option<&'static str> {
+/// Every feature this body relies on, including those of a command, a feed and the events
+/// nested in a snapshot or batch. A command or feed that does not decode adds nothing; the
+/// checks of its content refuse it.
+pub fn body_features(body: &Body) -> BTreeSet<&'static str> {
+    let feed = |name: &str| name.parse::<Feed>().ok().and_then(|f| feed_feature(&f));
+    let event = |e: &Event| feed(&e.feed).into_iter().chain(e.kind.as_ref().and_then(event_feature));
     match body {
-        Body::EffectRequestV2(_) => Some(FEATURE_EFFECT_V2),
-        Body::LeadOutcomeReport(_) => Some(FEATURE_TASK_KIND_V1),
-        Body::Event(e) => e.kind.as_ref().and_then(event_feature),
-        _ => None,
+        Body::EffectRequestV2(_) => BTreeSet::from([FEATURE_EFFECT_V2]),
+        Body::LeadOutcomeReport(_) => BTreeSet::from([FEATURE_TASK_KIND_V1]),
+        Body::Command(f) => {
+            crate::thaw_command(&f.payload).ok().and_then(|k| command_feature(&k)).into_iter().collect()
+        }
+        Body::Subscribe(m) => feed(&m.feed).into_iter().collect(),
+        Body::SnapshotRequest(m) => feed(&m.feed).into_iter().collect(),
+        Body::HistoryRequest(m) => feed(&m.feed).into_iter().collect(),
+        Body::HistoryPage(m) => feed(&m.feed).into_iter().collect(),
+        Body::Event(e) => event(e).collect(),
+        Body::Snapshot(m) => feed(&m.feed).into_iter().chain(m.items.iter().flat_map(event)).collect(),
+        Body::CompactedBatch(m) => feed(&m.feed).into_iter().chain(m.items.iter().flat_map(event)).collect(),
+        _ => BTreeSet::new(),
     }
 }
 
@@ -89,16 +125,10 @@ pub fn feed_feature(feed: &Feed) -> Option<&'static str> {
     }
 }
 
-/// Refuses a message from a peer that uses something the handshake did not settle on.
-/// Commands and feeds that do not decode are left to the checks that follow.
-pub fn check_negotiated(negotiated: &BTreeSet<String>, body: &Body) -> Result<(), ProtocolError> {
-    let feed = |name: &str| name.parse::<Feed>().ok().and_then(|f| feed_feature(&f));
-    let needed = match body {
-        Body::Command(f) => crate::thaw_command(&f.payload).ok().and_then(|k| command_feature(&k)),
-        Body::Subscribe(m) => feed(&m.feed),
-        Body::SnapshotRequest(m) => feed(&m.feed),
-        Body::HistoryRequest(m) => feed(&m.feed),
-        other => body_feature(other),
-    };
-    needed.map_or(Ok(()), |f| require_feature(negotiated, f))
+/// Refuses a message that relies on anything this connection's handshake did not settle on,
+/// whether the envelope says so or only its content does.
+pub fn check_negotiated(negotiated: &BTreeSet<String>, envelope: &Envelope) -> Result<(), ProtocolError> {
+    let declared = envelope.required_features.iter().map(String::as_str);
+    let needed = envelope.body.as_ref().map(body_features).unwrap_or_default();
+    declared.chain(needed).try_for_each(|f| require_feature(negotiated, f))
 }

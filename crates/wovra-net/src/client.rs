@@ -553,7 +553,7 @@ impl SyncClient {
 
     /// Returns `true` if the active session is not yet ready, still has gaps, or has pending outbox work.
     pub fn active_session_needs_catchup(&self) -> bool {
-        if self.client.pending_outbox_count().unwrap_or(0) > 0 {
+        if self.client.deliverable_outbox_count().unwrap_or(0) > 0 {
             return true;
         }
         let sess = self.current_active_session();
@@ -1471,7 +1471,7 @@ impl SyncClient {
                 return Err(NetError::DeviceRevoked("device revoked during sync".into()));
             }
 
-            let pending_before = self.client.pending_outbox_count().unwrap_or(0);
+            let pending_before = self.client.deliverable_outbox_count().unwrap_or(0);
             let active_opt = active_allowed.then_some(active_session.as_str());
             let frames = if pass == 0 || !sent_subscribe_pass || pending_before > 0 {
                 self.client.outgoing(active_opt, &feeds, 40, 200, max_cmds)?
@@ -1552,7 +1552,7 @@ impl SyncClient {
                 return Err(NetError::DeviceRevoked("device revoked during sync".into()));
             }
 
-            let pending_after = self.client.pending_outbox_count().unwrap_or(0);
+            let pending_after = self.client.deliverable_outbox_count().unwrap_or(0);
             let watermark_ok = check_watermark(&self.client, &active_session)?;
             if pending_after == 0 && watermark_ok {
                 break;
@@ -1584,7 +1584,7 @@ impl SyncClient {
         }
 
         let catchup_ms = t0.elapsed().as_millis() as u64;
-        let pending_outbox = self.client.pending_outbox_count().unwrap_or(0);
+        let pending_outbox = self.client.deliverable_outbox_count().unwrap_or(0);
         let watermark_ok = check_watermark(&self.client, &active_session)?;
         let recv_err = self.had_receive_error.load(Ordering::SeqCst);
         let pending_wipes = self.client.has_pending_session_wipes();
@@ -1627,7 +1627,7 @@ impl SyncClient {
         let status = {
             let mut g = self.inner.lock().map_err(|_| NetError::Storage("sync inner poisoned".into()))?;
             g.metrics.catchup_ms = catchup_ms;
-            g.status.pending_outbox_count = pending_outbox;
+            g.status.pending_outbox_count = self.client.pending_outbox_count().unwrap_or(pending_outbox);
             if is_complete {
                 // ONLY advance `last_sync_ms` and clear `last_error` on a COMPLETE sync!
                 g.status.outcome = SyncOutcome::Complete;

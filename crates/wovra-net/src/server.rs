@@ -29,7 +29,8 @@ use crate::{
     runner_job::{RunnerControlMessage, RunnerFrameError, decode_runner_control},
     runner_proto::{
         IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, NetworkMode,
-        ProjectTaskDefaults, RunnerCapabilities, RunnerControlFrame, RunnerSummary,
+        ProjectTaskDefaults, RunnerCapabilities, RunnerControlFrame, RunnerSummary, validate_edit_paths,
+        validate_task_payload,
     },
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -61,8 +62,8 @@ use wovra_core::{
     home::{Access, Action, Change, Device, Identity, Input, Limits, Role, Workspace, can_read},
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, Feed, check_negotiated, decode, encode, envelope, freeze_command, hex,
-    negotiated_features, sha256, thaw_command,
+    DEFAULT_MAX_FRAME, FEATURE_TASK_KIND_V1, Feed, check_negotiated, decode, encode, envelope,
+    freeze_command, hex, sha256, thaw_command,
     v1::{self, ApprovalState, ErrorCode, HomeMode, TaskState, Verdict, command::Kind, envelope::Body},
 };
 use wovra_store::{
@@ -352,6 +353,8 @@ pub struct HomeRuntime {
     conns: Mutex<Vec<ActiveConn>>,
     runner_conns: Mutex<Vec<ActiveRunnerConn>>,
     runner_caps: Mutex<BTreeMap<String, RunnerRegistration>>,
+    /// Features settled on with each runner on its latest connection.
+    runner_features: Mutex<BTreeMap<String, BTreeSet<String>>>,
     upload_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Test-only switch to hold outgoing session-revocation WSS frames for out-of-order tests (R5 P1-1).
     hold_session_revokes_for_test: std::sync::atomic::AtomicBool,
@@ -1819,6 +1822,7 @@ impl HomeRuntime {
         } else {
             spec.allowed_paths.clone()
         };
+        validate_edit_paths(&resolved_allowed_paths).map_err(|e| NetError::Invalid(name_paths_hint(e)))?;
 
         // 3. P1-1: Run auto-routing using the EXACT merged effective constraints!
         let effective_spec = M3TaskSubmitSpec {
@@ -1840,6 +1844,7 @@ impl HomeRuntime {
         if !core_needs.iter().any(|n| n == "role:execute") {
             core_needs.push("role:execute".to_owned());
         }
+        core_needs.push(feature_tag(FEATURE_TASK_KIND_V1));
         if !resolved_engine.trim().is_empty() {
             let eng_tag = format!("engine:{}", resolved_engine.trim().to_ascii_lowercase());
             if !core_needs.contains(&eng_tag) {
@@ -1877,10 +1882,14 @@ impl HomeRuntime {
             allowed_paths: resolved_allowed_paths,
             verify_cmd: resolved_verify_cmd,
             history_access: effective_spec.history_access,
+            schema_version: None,
+            required_capabilities: Vec::new(),
             task_kind: None,
             write_policy: None,
             result_kind: None,
-        };
+        }
+        .normalized()
+        .map_err(NetError::Invalid)?;
         let payload_bytes = serde_json::to_vec(&payload)?;
         let input_digest = hex(&sha256(&payload_bytes));
         let base_commit = resolved_baseline.unwrap_or_default();
@@ -2440,10 +2449,11 @@ impl HomeRuntime {
                         let Ok(raw) = db.objects.get(&task.input) else {
                             continue;
                         };
-                        let Ok(parsed) = serde_json::from_slice::<M3TaskPayload>(&raw) else {
+                        let parsed = serde_json::from_slice::<M3TaskPayload>(&raw).ok();
+                        let Some(valid) = parsed.and_then(|p| p.normalized().ok()) else {
                             continue;
                         };
-                        Some(parsed)
+                        Some(valid)
                     } else {
                         None
                     };
@@ -2499,6 +2509,18 @@ impl HomeRuntime {
         }
     }
 
+    /// Tags for what the runner's handshake settled on, so that work is only handed to runners
+    /// able to obey it. A runner cannot claim such a tag itself.
+    fn with_feature_tags(&self, device: &str, mut tags: Vec<String>) -> Vec<String> {
+        tags.retain(|t| !t.starts_with(&feature_tag("")));
+        if let Ok(features) = self.runner_features.lock()
+            && let Some(features) = features.get(device)
+        {
+            tags.extend(features.iter().map(|f| feature_tag(f)));
+        }
+        tags
+    }
+
     fn handle_runner_control_frame(&self, identity: &Identity, frame: RunnerControlFrame) -> Result<()> {
         match frame {
             RunnerControlFrame::RegisterCapabilities(caps) => {
@@ -2506,7 +2528,7 @@ impl HomeRuntime {
                 // P0-2: Verifier-only runners (`can_execute == false`) advertise 0 execution slots
                 // to `wovra-core` so ordinary untagged execution tasks are NEVER dispatched to them!
                 let hb = v1::Heartbeat {
-                    capabilities: caps.capability_tags(),
+                    capabilities: self.with_feature_tags(&identity.device, caps.capability_tags()),
                     slots: if caps.healthy && caps.can_execute { caps.free_slots } else { 0 },
                 };
                 if let Ok(mut regs) = self.runner_caps.lock() {
@@ -2795,7 +2817,12 @@ impl HomeRuntime {
                 is_active && authorized && !has_receipt
             };
             if should_enrich {
-                let live_policy_res = self.project_defaults.load_live_policy_snapshot();
+                // Refused like an unusable policy file: nothing is stored, so the same command
+                // goes through once the project names the paths its tasks may change.
+                let live_policy_res = self.project_defaults.load_live_policy_snapshot().and_then(|policy| {
+                    validate_edit_paths(&policy.allowed_paths).map_err(name_paths_hint)?;
+                    Ok(policy)
+                });
                 let frozen_base_res = self
                     .resolve_immutable_baseline((!s.base.is_empty()).then_some(s.base.as_str()))
                     .map_err(|e| e.to_string());
@@ -2863,6 +2890,29 @@ impl HomeRuntime {
                             code: ErrorCode::InvalidMessage as i32,
                             ref_id: frame.command_id.clone(),
                             message: "ERR_DAEMON_DRAINING_FOR_UPDATE: Home is paused for pending update installation".into(),
+                            ..Default::default()
+                        }),
+                    )],
+                    events: Vec::new(),
+                    actions: Vec::new(),
+                    disconnects: Vec::new(),
+                    narrowed_sessions: Vec::new(),
+                });
+            }
+            // A Submit that Home does not complete itself has to bring a payload as good as one
+            // Home would have frozen. Without this check it would be a way around admission.
+            if maybe_plain_submit.is_none()
+                && let Body::Command(ref frame) = body
+                && let Ok(Kind::Submit(ref s)) = thaw_command(&frame.payload)
+                && let Err(message) = check_submitted_payload(&db, from, &frame.command_id, s)
+            {
+                return Ok(HomeDispatch {
+                    replies: vec![(
+                        from.device.clone(),
+                        Body::Error(v1::Error {
+                            code: ErrorCode::InvalidMessage as i32,
+                            ref_id: frame.command_id.clone(),
+                            message,
                             ..Default::default()
                         }),
                     )],
@@ -2945,6 +2995,7 @@ impl HomeRuntime {
                 if !s.needs.iter().any(|n| n == "role:execute") {
                     s.needs.push("role:execute".to_owned());
                 }
+                s.needs.push(feature_tag(FEATURE_TASK_KIND_V1));
                 if !eng_norm.is_empty() {
                     let etag = format!("engine:{eng_norm}");
                     if !s.needs.contains(&etag) {
@@ -3001,10 +3052,14 @@ impl HomeRuntime {
                     allowed_paths: frozen_allowed_paths,
                     verify_cmd: frozen_verify_cmd,
                     history_access: true,
+                    schema_version: None,
+                    required_capabilities: Vec::new(),
                     task_kind: None,
                     write_policy: None,
                     result_kind: None,
-                };
+                }
+                .normalized()
+                .map_err(NetError::Invalid)?;
                 let payload_bytes = serde_json::to_vec(&payload)?;
                 s.input = hex(&sha256(&payload_bytes));
                 let initial_meta = M3TaskMeta {
@@ -3594,6 +3649,7 @@ impl HomeServer {
             conns: Mutex::new(Vec::new()),
             runner_conns: Mutex::new(Vec::new()),
             runner_caps: Mutex::new(BTreeMap::new()),
+            runner_features: Mutex::new(BTreeMap::new()),
             upload_locks: Mutex::new(BTreeMap::new()),
             hold_session_revokes_for_test: std::sync::atomic::AtomicBool::new(false),
             held_session_revokes_for_test: Mutex::new(Vec::new()),
@@ -4112,19 +4168,58 @@ async fn serve_business_conn(
     Ok(())
 }
 
-/// Takes over what a `Hello` announces, and refuses any other message that uses a feature the
-/// peer has not announced. The refusal names the command or feed it is about.
-fn check_peer_features(negotiated: &mut BTreeSet<String>, body: &Body) -> std::result::Result<(), v1::Error> {
-    if let Body::Hello(h) = body {
-        *negotiated = negotiated_features(&h.features);
+/// The capability tag that stands for a negotiated feature in a task's needs.
+fn feature_tag(feature: &str) -> String {
+    format!("feature:{feature}")
+}
+
+fn name_paths_hint(e: String) -> String {
+    format!("{e}; name the paths the task may change in the request or in .wovra/m3-policy.json")
+}
+
+/// Checks the frozen payload of a new Submit from a device that may submit. Anything else is
+/// left to the rules of Home, which answer repeated and unauthorised commands.
+fn check_submitted_payload(
+    db: &HomeDb,
+    from: &Identity,
+    command_id: &str,
+    submit: &v1::Submit,
+) -> std::result::Result<(), String> {
+    let state = db.state();
+    let active = state.workspace.as_ref().is_some_and(|w| w.mode == v1::HomeMode::Active);
+    let allowed = state
+        .active_device(from)
+        .is_some_and(|d| d.roles.contains(&Role::Submit) && d.access.covers(&submit.session));
+    if !active || !allowed || state.receipts.contains_key(&(from.device.clone(), command_id.to_owned())) {
         return Ok(());
     }
-    check_negotiated(negotiated, body).map_err(|e| {
-        let ref_id = match body {
-            Body::Command(f) => f.command_id.clone(),
-            Body::Subscribe(m) => m.feed.clone(),
-            Body::SnapshotRequest(m) => m.feed.clone(),
-            Body::HistoryRequest(m) => m.feed.clone(),
+    if submit.input.is_empty() {
+        return Err("ERR_TASK_PAYLOAD_REQUIRED: the task has neither a text nor an input".into());
+    }
+    let digest_ok = submit.input.len() == 64 && submit.input.bytes().all(|b| b.is_ascii_hexdigit());
+    let raw = digest_ok.then(|| db.objects.get(&submit.input).ok()).flatten();
+    let raw = raw.ok_or("ERR_TASK_PAYLOAD_REQUIRED: the input of the task is not a stored object")?;
+    let payload: M3TaskPayload =
+        serde_json::from_slice(&raw).map_err(|e| format!("ERR_INVALID_TASK_PAYLOAD: {e}"))?;
+    validate_task_payload(&payload)?;
+    if payload.task_id != submit.task || payload.session != submit.session {
+        return Err("ERR_INVALID_TASK_PAYLOAD: the input belongs to another task".into());
+    }
+    Ok(())
+}
+
+/// Refuses a message that uses anything the handshake of this connection did not settle on,
+/// a `Hello` included. The refusal names the command or feed it is about.
+fn check_peer_features(
+    negotiated: &BTreeSet<String>,
+    env: &v1::Envelope,
+) -> std::result::Result<(), v1::Error> {
+    check_negotiated(negotiated, env).map_err(|e| {
+        let ref_id = match &env.body {
+            Some(Body::Command(f)) => f.command_id.clone(),
+            Some(Body::Subscribe(m)) => m.feed.clone(),
+            Some(Body::SnapshotRequest(m)) => m.feed.clone(),
+            Some(Body::HistoryRequest(m)) => m.feed.clone(),
             _ => String::new(),
         };
         v1::Error {
@@ -4133,6 +4228,15 @@ fn check_peer_features(negotiated: &mut BTreeSet<String>, body: &Body) -> std::r
             message: e.to_string(),
             ..Default::default()
         }
+    })
+}
+
+/// What Home has granted this device in a `Welcome`. Only that ends a handshake; a `Hello`
+/// that was refused changes nothing.
+fn granted_features(replies: &[(String, Body)], device: &str) -> Option<BTreeSet<String>> {
+    replies.iter().find_map(|(to, body)| match body {
+        Body::Welcome(w) if to == device => Some(w.features.iter().cloned().collect()),
+        _ => None,
     })
 }
 
@@ -4288,13 +4392,13 @@ async fn serve_wss_sync(
             }
             break;
         }
-        let Some(mut body) = env.body else { continue };
-        if let Err(refusal) = check_peer_features(&mut negotiated, &body) {
+        if let Err(refusal) = check_peer_features(&negotiated, &env) {
             if let Ok(frame) = rt.encode_body(Body::Error(refusal)) {
                 let _ = tx.send(WsOut::Binary(frame)).await;
             }
             continue;
         }
+        let Some(mut body) = env.body else { continue };
         // Security hardening (M3): strip unsigned `Hello.known_home` on WSS so an unverified peer
         // can NEVER seal an active Home without a Workspace-CA-signed `SignedHomeDeclaration`.
         if let Body::Hello(ref mut h) = body {
@@ -4344,6 +4448,9 @@ async fn serve_wss_sync(
                     Err(e) => return Err(e),
                 };
                 let HomeDispatch { replies, events, actions, disconnects, narrowed_sessions } = dispatch;
+                if let Some(granted) = granted_features(&replies, &identity.device) {
+                    negotiated = granted;
+                }
                 for (target, reply) in replies {
                     if let Ok(frame) = rt.encode_body(reply) {
                         if target == identity.device {
@@ -4561,18 +4668,20 @@ async fn serve_wss_runner(
                     }
                     break;
                 }
-                let Some(mut body) = env.body else { continue };
-                if let Err(refusal) = check_peer_features(&mut negotiated, &body) {
+                if let Err(refusal) = check_peer_features(&negotiated, &env) {
                     if let Ok(frame) = rt.encode_body(Body::Error(refusal)) {
                         let _ = tx.send(RunnerWsOut::Binary(frame)).await;
                     }
                     continue;
                 }
+                let Some(mut body) = env.body else { continue };
                 if let Body::Hello(ref mut h) = body {
                     h.known_home = None;
                 }
                 // Refresh heartbeat timestamps when runner sends a Protobuf Heartbeat frame.
                 if let Body::Heartbeat(ref mut hb) = body {
+                    hb.capabilities =
+                        rt.with_feature_tags(&identity.device, std::mem::take(&mut hb.capabilities));
                     let now = rt.now();
                     if let Ok(mut regs) = rt.runner_caps.lock()
                         && let Some(reg) = regs.get_mut(&identity.device)
@@ -4595,6 +4704,12 @@ async fn serve_wss_runner(
                     Err(e) => return Err(e),
                 };
                 let HomeDispatch { replies, events, actions, disconnects, narrowed_sessions } = dispatch;
+                if let Some(granted) = granted_features(&replies, &identity.device) {
+                    if let Ok(mut all) = rt.runner_features.lock() {
+                        all.insert(identity.device.clone(), granted.clone());
+                    }
+                    negotiated = granted;
+                }
                 for (target, reply) in replies {
                     if let Ok(frame) = rt.encode_body(reply) {
                         if target == identity.device {

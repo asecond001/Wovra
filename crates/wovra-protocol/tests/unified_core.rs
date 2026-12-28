@@ -4,8 +4,9 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use wovra_protocol::{
     DEFAULT_MAX_FRAME, FEATURE_EFFECT_V2, FEATURE_INPUT_LEDGER_V1, FEATURE_MEMORY_SYNC_V1,
-    FEATURE_TASK_KIND_V1, FEATURE_UNIFIED_GRAPH_V1, FEATURES, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES,
-    MAX_LEAD_OUTCOME_BYTES, ProtocolError, check_negotiated, command_feature, decode, encode, freeze_command,
+    FEATURE_TASK_KIND_V1, FEATURE_UNIFIED_GRAPH_V1, FEATURE_VERIFICATION_JOB_V2, HOME_ENABLED_FEATURES,
+    KNOWN_FEATURES, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES, MAX_LEAD_OUTCOME_BYTES, ProtocolError,
+    RUNNER_ENABLED_FEATURES, check_negotiated, command_feature, decode, encode, freeze_command,
     freeze_lead_outcome, item_key, negotiated_features, raw_bytes, require_feature, thaw_command,
     thaw_lead_outcome,
     v1::{self, command::Kind, envelope::Body, event, lead_outcome::Outcome, write_policy::Policy},
@@ -85,7 +86,7 @@ const NEW_BODIES: [(&str, &str); 13] = [
 #[test]
 fn negotiation_keeps_only_what_both_sides_know() {
     let peer = ["effects", "from-the-future", FEATURE_EFFECT_V2].map(str::to_owned);
-    let both = negotiated_features(&peer);
+    let both = negotiated_features(KNOWN_FEATURES, &peer);
     assert_eq!(both, BTreeSet::from(["effects".to_owned(), FEATURE_EFFECT_V2.to_owned()]));
     assert_eq!(require_feature(&both, FEATURE_EFFECT_V2), Ok(()));
     for missing in [FEATURE_MEMORY_SYNC_V1, "from-the-future"] {
@@ -94,7 +95,7 @@ fn negotiation_keeps_only_what_both_sides_know() {
             Err(ProtocolError::UnsupportedFeature(missing.to_owned()))
         );
     }
-    assert!(negotiated_features(&[]).is_empty());
+    assert!(negotiated_features(KNOWN_FEATURES, &[]).is_empty());
 }
 
 #[test]
@@ -102,21 +103,26 @@ fn new_messages_need_their_feature_and_old_ones_none() {
     let none = BTreeSet::new();
     for (name, feature) in NEW_COMMANDS.into_iter().chain(NEW_BODIES) {
         let envelope = sample(name);
-        let body = envelope.body.as_ref().unwrap();
         assert_eq!(
-            check_negotiated(&none, body),
+            check_negotiated(&none, &envelope),
             Err(ProtocolError::UnsupportedFeature(feature.to_owned())),
             "{name}"
         );
-        let others = FEATURES.iter().filter(|f| **f != feature).map(|f| (*f).to_owned()).collect();
-        assert!(check_negotiated(&others, body).is_err(), "{name}");
-        assert_eq!(check_negotiated(&BTreeSet::from([feature.to_owned()]), body), Ok(()), "{name}");
+        let others = KNOWN_FEATURES.iter().filter(|f| **f != feature).map(|f| (*f).to_owned()).collect();
+        assert!(check_negotiated(&others, &envelope).is_err(), "{name}");
+        assert_eq!(check_negotiated(&BTreeSet::from([feature.to_owned()]), &envelope), Ok(()), "{name}");
     }
     for name in ["Submit", "Cancel", "Decide", "BlockAppended", "Chunk"] {
-        assert_eq!(check_negotiated(&none, sample(name).body.as_ref().unwrap()), Ok(()), "{name}");
+        assert_eq!(check_negotiated(&none, &sample(name)), Ok(()), "{name}");
     }
+    // Without saying so in the envelope: the content alone is enough to refuse it.
+    let bare = |body| v1::Envelope { body: Some(body), ..Default::default() };
     let snapshot = |feed: &str| {
-        Body::SnapshotRequest(v1::SnapshotRequest { feed: feed.into(), subscription: 1, tail_blocks: 1 })
+        bare(Body::SnapshotRequest(v1::SnapshotRequest {
+            feed: feed.into(),
+            subscription: 1,
+            tail_blocks: 1,
+        }))
     };
     for (feed, feature) in [
         ("graph:s1", FEATURE_UNIFIED_GRAPH_V1),
@@ -129,6 +135,56 @@ fn new_messages_need_their_feature_and_old_ones_none() {
         assert!(check_negotiated(&BTreeSet::from([feature.to_owned()]), &snapshot(feed)).is_ok(), "{feed}");
     }
     assert!(check_negotiated(&none, &snapshot("approvals")).is_ok());
+}
+
+#[test]
+fn every_requirement_of_an_envelope_counts() {
+    let nested = |e: v1::Event| {
+        [
+            Body::Snapshot(v1::Snapshot {
+                feed: "session:s1".into(),
+                items: vec![e.clone()],
+                ..Default::default()
+            }),
+            Body::CompactedBatch(v1::CompactedBatch {
+                feed: "session:s1".into(),
+                items: vec![e],
+                ..Default::default()
+            }),
+        ]
+    };
+    for (name, feature) in NEW_BODIES.into_iter().take(11) {
+        for body in nested(event_of(name)) {
+            // As a sender would build it, and as one that hides what is inside.
+            for declared in [wovra_protocol::envelope("w", "m", body.clone()).required_features, vec![]] {
+                let e = v1::Envelope {
+                    required_features: declared,
+                    body: Some(body.clone()),
+                    ..Default::default()
+                };
+                let others =
+                    KNOWN_FEATURES.iter().filter(|f| **f != feature).map(|f| (*f).to_owned()).collect();
+                assert!(check_negotiated(&others, &e).is_err(), "{name}");
+                let all = KNOWN_FEATURES.iter().map(|f| (*f).to_owned()).collect();
+                assert!(check_negotiated(&all, &e).is_ok(), "{name}");
+            }
+        }
+    }
+    let mut plain = sample("Submit");
+    plain.required_features = vec![FEATURE_EFFECT_V2.into()];
+    assert!(check_negotiated(&BTreeSet::new(), &plain).is_err(), "known here, not agreed on");
+}
+
+#[test]
+fn nothing_is_announced_before_it_can_be_done() {
+    for enabled in [HOME_ENABLED_FEATURES, RUNNER_ENABLED_FEATURES] {
+        assert!(enabled.iter().all(|f| KNOWN_FEATURES.contains(f)));
+        for later in
+            [FEATURE_UNIFIED_GRAPH_V1, FEATURE_VERIFICATION_JOB_V2, FEATURE_MEMORY_SYNC_V1, FEATURE_EFFECT_V2]
+        {
+            assert!(!enabled.contains(&later), "{later}");
+        }
+    }
 }
 
 #[test]

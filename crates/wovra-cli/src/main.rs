@@ -193,12 +193,15 @@ fn resolve_edit_paths(payload: Option<&M3TaskPayload>) -> RunnerResult<Vec<Strin
             "{ERR_EMPTY_WRITE_SUBSET}: the lease carries no task payload naming paths to write"
         )));
     };
-    let policy = payload.effective_write_policy().map_err(RunnerError::Invalid)?;
+    let payload = payload.clone().normalized().map_err(RunnerError::Invalid)?;
     if let Some(kind) = payload.task_kind.filter(|k| *k != TaskKindSpec::CodeEdit) {
         return Err(RunnerError::Invalid(format!(
             "ERR_TASK_KIND_UNSUPPORTED: this executor runs code edits only, not {kind:?}"
         )));
     }
+    let Some(policy) = payload.write_policy else {
+        return Err(RunnerError::Invalid("ERR_INCOMPLETE_TASK_TRIPLE: no write_policy".into()));
+    };
     match policy {
         WritePolicySpec::DenyAll {} | WritePolicySpec::ReadOnlySnapshot { .. } => Err(RunnerError::Invalid(
             "ERR_WRITE_POLICY_FORBIDS_EDITS: the task may not change the repository".into(),
@@ -1399,6 +1402,7 @@ fn cmd_drills_run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wovra_net::ResultKindSpec;
 
     fn payload(allowed: &[&str], policy: Option<WritePolicySpec>) -> M3TaskPayload {
         M3TaskPayload {
@@ -1412,9 +1416,11 @@ mod tests {
             allowed_paths: allowed.iter().map(|p| (*p).to_owned()).collect(),
             verify_cmd: Some("true".into()),
             history_access: true,
-            task_kind: None,
+            schema_version: policy.is_some().then_some(2),
+            required_capabilities: policy.iter().map(|_| "task_kind_v1".into()).collect(),
+            task_kind: policy.is_some().then_some(TaskKindSpec::CodeEdit),
+            result_kind: policy.is_some().then_some(ResultKindSpec::GitArtifact),
             write_policy: policy,
-            result_kind: None,
         }
     }
     fn subset(paths: &[&str], read: &[&str]) -> Option<WritePolicySpec> {
@@ -1429,13 +1435,10 @@ mod tests {
 
     #[test]
     fn an_empty_write_subset_is_refused_not_widened() {
-        let mut code_edit = payload(&[], None);
-        code_edit.task_kind = Some(TaskKindSpec::CodeEdit);
         let mut restricted = payload(&[], None);
         restricted.history_access = false;
         for p in [
             payload(&[], None),
-            code_edit,
             restricted,
             payload(&[], subset(&[], &[])),
             payload(&[], subset(&[], &["src"])),
@@ -1452,7 +1455,10 @@ mod tests {
             resolve_edit_paths(Some(&payload(&["a.txt", "b/c.rs"], None))).unwrap(),
             ["a.txt", "b/c.rs"]
         );
-        assert_eq!(resolve_edit_paths(Some(&payload(&[], subset(&["b/c.rs"], &[])))).unwrap(), ["b/c.rs"]);
+        assert_eq!(
+            resolve_edit_paths(Some(&payload(&["b/c.rs"], subset(&["b/c.rs"], &[])))).unwrap(),
+            ["b/c.rs"]
+        );
     }
 
     #[test]
@@ -1461,12 +1467,16 @@ mod tests {
         for policy in [Some(WritePolicySpec::DenyAll {}), read_only.clone()] {
             assert!(refusal(&payload(&[], policy)).contains("ERR_WRITE_POLICY_FORBIDS_EDITS"));
         }
-        assert!(refusal(&payload(&[], subset(&["../x"], &[]))).contains("ERR_UNSAFE_PATH"));
+        assert!(refusal(&payload(&["../x"], subset(&["../x"], &[]))).contains("ERR_UNSAFE_PATH"));
         assert!(refusal(&payload(&["b"], subset(&["a"], &[]))).contains("ERR_WRITE_POLICY_MISMATCH"));
-        assert!(refusal(&payload(&[], subset(&["a"], &["docs"]))).contains("ERR_READ_LIMIT_UNSUPPORTED"));
+        assert!(refusal(&payload(&["a"], subset(&["a"], &["docs"]))).contains("ERR_READ_LIMIT_UNSUPPORTED"));
         let mut plan = payload(&[], read_only);
         plan.task_kind = Some(TaskKindSpec::LeadPlan);
+        plan.result_kind = Some(ResultKindSpec::StructuredLeadOutcome);
         assert!(refusal(&plan).contains("ERR_TASK_KIND_UNSUPPORTED"));
+        let mut partial = payload(&["a"], subset(&["a"], &[]));
+        partial.result_kind = None;
+        assert!(refusal(&partial).contains("ERR_INCOMPLETE_TASK_TRIPLE"));
     }
 
     /// The whole executor, with an engine that would leave a trace if it were started.
