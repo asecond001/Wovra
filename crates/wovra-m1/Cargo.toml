@@ -8,12 +8,19 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Enables offline scripted/fake test-harness fixtures ONLY in tests; never enabled in production builds.
+test-fixtures = []
+
 [dependencies]
+ring = "0.17"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+wovra-proxy = { path = "../wovra-proxy" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["fs"] }
@@ -24,3 +31,5 @@ winapi-util = "0.1.11"
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros"] }
+wovra-m1 = { path = ".", features = ["test-fixtures"] }

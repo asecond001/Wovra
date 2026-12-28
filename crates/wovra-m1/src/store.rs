@@ -213,6 +213,136 @@ pub(crate) fn resumable_ids(conn: &Connection) -> Result<Vec<String>> {
     )
 }
 
+/// Durable table of trusted prior session resume records (ADR-002 §2.1 #2).
+/// Additive (`IF NOT EXISTS`) so existing v4 databases upgrade cleanly without breaking schema checks.
+pub(crate) const RESUME_SESSIONS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS m1_resume_sessions (
+  session_id TEXT PRIMARY KEY,
+  body TEXT NOT NULL
+) WITHOUT ROWID;
+";
+
+pub(crate) fn ensure_resume_sessions_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(RESUME_SESSIONS_SCHEMA)?;
+    Ok(())
+}
+
+/// Durable table of unresolved `Indeterminate` / unproven stop records (ADR-002 §2.4, P0 #3).
+/// Persists across engine restarts even if attempt workdirs disappear or `m1_process` reads 0,
+/// keeping slots/path locks held and blocking retry/reclaim until positive proof or explicit
+/// operator isolation.
+pub(crate) const PENDING_STOP_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS m1_pending_stop (
+  attempt_id TEXT PRIMARY KEY,
+  graph_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  requires_isolation INTEGER NOT NULL DEFAULT 1,
+  recorded_at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingStopRecord {
+    pub reason: String,
+    pub requires_isolation: bool,
+}
+
+pub(crate) fn ensure_pending_stop_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(PENDING_STOP_SCHEMA)?;
+    // Upgrade earlier databases created before `requires_isolation` column existed.
+    let has_col: bool = conn
+        .prepare("PRAGMA table_info(m1_pending_stop)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|name| name == "requires_isolation");
+    if !has_col {
+        conn.execute(
+            "ALTER TABLE m1_pending_stop ADD COLUMN requires_isolation INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn put_pending_stop(
+    conn: &Connection,
+    attempt_id: &str,
+    graph_id: &str,
+    node_id: &str,
+    reason: &str,
+    requires_isolation: bool,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO m1_pending_stop
+         (attempt_id, graph_id, node_id, reason, requires_isolation, recorded_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![attempt_id, graph_id, node_id, reason, i64::from(requires_isolation), now_wall_ms() as i64],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn get_pending_stop(conn: &Connection, attempt_id: &str) -> Result<Option<PendingStopRecord>> {
+    Ok(conn
+        .query_row(
+            "SELECT reason, requires_isolation FROM m1_pending_stop WHERE attempt_id = ?1",
+            [attempt_id],
+            |r| Ok(PendingStopRecord { reason: r.get(0)?, requires_isolation: r.get::<_, i64>(1)? != 0 }),
+        )
+        .optional()?)
+}
+
+pub(crate) fn delete_pending_stop(conn: &Connection, attempt_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM m1_pending_stop WHERE attempt_id = ?1", [attempt_id])?;
+    Ok(())
+}
+
+pub(crate) fn load_all_pending_stops(conn: &Connection) -> Result<Vec<(String, PendingStopRecord)>> {
+    let mut st = conn.prepare("SELECT attempt_id, reason, requires_isolation FROM m1_pending_stop")?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                PendingStopRecord { reason: r.get(1)?, requires_isolation: r.get::<_, i64>(2)? != 0 },
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn put_resume_session(
+    conn: &Connection,
+    session_id: &str,
+    record: &crate::adapter::PersistedSessionRecord,
+) -> Result<()> {
+    let body = serde_json::to_string(record)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO m1_resume_sessions (session_id, body) VALUES (?1, ?2)",
+        params![session_id, body],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_resume_session(conn: &Connection, session_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM m1_resume_sessions WHERE session_id = ?1", [session_id])?;
+    Ok(())
+}
+
+pub(crate) fn load_all_resume_sessions(
+    conn: &Connection,
+) -> Result<Vec<(String, crate::adapter::PersistedSessionRecord)>> {
+    let mut st = conn.prepare("SELECT session_id, body FROM m1_resume_sessions")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (sid, body) = row?;
+        if let Ok(rec) = serde_json::from_str(&body) {
+            out.push((sid, rec));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn any_graph(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM m1_graph)", [], |r| r.get(0))?)
 }

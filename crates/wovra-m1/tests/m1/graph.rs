@@ -305,6 +305,11 @@ fn an_interrupted_paid_engine_waits_for_the_user() {
         assert_eq!((g.budget.consumed, g.budget.unknown), (spent, unknown), "{phase}");
         assert_eq!(g.status, GraphStatus::Paused);
         assert!(e.resume_accepted_graphs().unwrap().is_empty(), "never billed twice on a guess");
+        // ADR-002 P0 #3: Interrupted real engine with missing PID has unproven stop persisted
+        // atomically in `m1_pending_stop`; retry & discard stay blocked until explicit isolation!
+        assert_eq!(code(e.retry_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+        assert_eq!(code(e.discard_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+        e.resolve_pending_stop_isolated("attempt-0000000000000000000000000000000a").unwrap();
         assert_eq!(e.retry_node("g", "w").unwrap().node("w").unwrap().status, NodeStatus::Queued);
     }
 }

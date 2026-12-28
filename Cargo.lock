@@ -1928,6 +1928,7 @@ dependencies = [
 name = "wovra-m1"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rusqlite",
  "rustix",
  "serde",
@@ -1935,7 +1936,10 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.24",
+ "tokio",
  "winapi-util",
+ "wovra-m1",
+ "wovra-proxy",
 ]
 
 [[package]]

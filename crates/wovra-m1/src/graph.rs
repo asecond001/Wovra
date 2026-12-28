@@ -349,11 +349,16 @@ impl TaskGraph {
         }
         self.refresh_blocked();
         let any = |s: NodeStatus| self.nodes.iter().any(|n| n.status == s);
-        self.status = if any(NodeStatus::Running) || any(NodeStatus::Pending) || any(NodeStatus::Queued) {
+        let can_progress = any(NodeStatus::Running)
+            || ((any(NodeStatus::Pending) || any(NodeStatus::Queued))
+                && (!any(NodeStatus::Reconciling) || !select_ready(self).is_empty()));
+        self.status = if can_progress {
             GraphStatus::Running
+        } else if any(NodeStatus::Reconciling) {
+            GraphStatus::Paused
         } else if any(NodeStatus::Failed) {
             GraphStatus::Failed
-        } else if any(NodeStatus::Blocked) || any(NodeStatus::Reconciling) {
+        } else if any(NodeStatus::Blocked) {
             GraphStatus::Paused
         } else {
             GraphStatus::ReadyToIntegrate
@@ -451,11 +456,16 @@ fn write_set(node: &TaskNode) -> Vec<RelPath> {
     parse_patterns(&node.allowed_paths).unwrap_or_else(|_| RelPath::parse(".").into_iter().collect())
 }
 
-/// Picks nodes to start now. Nodes that are already `Running` use up slots and paths.
+/// Picks nodes to start now. Both `Running` AND `Reconciling` (unproven-stop / unconfirmed cleanup)
+/// nodes occupy physical Runner slots and hold path locks until settled (P0 #3).
 pub fn select_ready(graph: &TaskGraph) -> Vec<String> {
     let status: BTreeMap<&str, NodeStatus> = graph.nodes.iter().map(|n| (n.id.as_str(), n.status)).collect();
-    let mut busy: Vec<Vec<RelPath>> =
-        graph.nodes.iter().filter(|n| n.status == NodeStatus::Running).map(write_set).collect();
+    let mut busy: Vec<Vec<RelPath>> = graph
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.status, NodeStatus::Running | NodeStatus::Reconciling))
+        .map(write_set)
+        .collect();
     let mut chosen = Vec::new();
     for i in graph.topological() {
         let node = &graph.nodes[i];

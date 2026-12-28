@@ -6,7 +6,10 @@
 //! command starts.
 
 use crate::{
-    adapter::{AgentEngineKind, TurnControl},
+    adapter::{
+        AgentEngineKind, AttemptIdentity, AuthoritativeResumeLaunchState, CutoffGuard, EgressLaunchConfig,
+        EgressProfile, NormalizedUsageSummary, TurnControl, can_access_private_memory,
+    },
     binding,
     codex::{self, RunContext, StreamEvent},
     engine::M1Engine,
@@ -57,17 +60,42 @@ pub(crate) struct AttemptControl {
     cancel: AtomicBool,
     /// Reaches the agent while it works on its prompt.
     turn: TurnControl,
+    /// Original stop-line deadline preserved across cutoff & exit proof (P0 #5).
+    stop_deadline: Mutex<Option<Instant>>,
+    /// Shared idempotent proxy cutoff guard triggered AT stop initiation (BEFORE waiting for exit).
+    cutoff_guard: Mutex<Option<CutoffGuard>>,
     done: Mutex<bool>,
     signal: Condvar,
 }
 
 impl AttemptControl {
+    fn set_cutoff_guard(&self, guard: CutoffGuard) {
+        *self.cutoff_guard.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+    }
+
+    fn set_default_deadline(&self, deadline: Instant) {
+        let mut dl = self.stop_deadline.lock().unwrap_or_else(PoisonError::into_inner);
+        *dl = Some(dl.map_or(deadline, |prev| prev.min(deadline)));
+    }
+
+    fn stop_deadline(&self) -> Option<Instant> {
+        *self.stop_deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn finish(&self) {
         *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.signal.notify_all();
     }
 
     fn stop(&self, deadline: Instant) -> bool {
+        {
+            let mut dl = self.stop_deadline.lock().unwrap_or_else(PoisonError::into_inner);
+            *dl = Some(dl.map_or(deadline, |prev| prev.min(deadline)));
+        }
+        // P0 #4: Initiate host proxy cutoff asynchronously AT stop initiation BEFORE waiting!
+        if let Some(guard) = self.cutoff_guard.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            guard.trigger_async();
+        }
         self.cancel.store(true, Ordering::SeqCst);
         let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         let left = deadline.saturating_duration_since(Instant::now());
@@ -139,6 +167,7 @@ struct Claim {
 #[derive(Default)]
 struct AttemptReport {
     engine_started: Cell<bool>,
+    engine_exit_confirmed: bool,
     baseline: Option<String>,
     candidate: Option<String>,
     changed_files: Vec<String>,
@@ -146,6 +175,9 @@ struct AttemptReport {
     summary: String,
     log: String,
     secrets: Vec<String>,
+    usage: Option<NormalizedUsageSummary>,
+    egress_profile: Option<EgressProfile>,
+    exit_proof: Option<process::ProcessExitProof>,
 }
 
 /// Beginning of a diff with the size and completeness of the whole.
@@ -415,14 +447,57 @@ impl M1Engine {
         on_event: &(dyn Fn(&str, &StreamEvent) + Sync),
     ) -> Result<()> {
         let mut report = AttemptReport::default();
+        // Record the engine's authoritative deadline up front so `stop_deadline` is ALWAYS
+        // preserved across execute, cancel, discard, and teardown (NEVER synthesized as a fresh 5s!).
+        claim.control.set_default_deadline(Instant::now() + self.limits.engine_timeout);
         let mut outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.execute(graph_id, &claim, &mut report, on_event)
         }))
         .unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread panicked"));
-        if let Err(e) = self.confirm_ended(&claim.attempt_id) {
+        let stop_deadline = claim.control.stop_deadline().unwrap_or_else(|| Instant::now() + STOP_DEADLINE);
+        let exit_indeterminate =
+            matches!(report.exit_proof, Some(crate::process::ProcessExitProof::Indeterminate { .. }));
+        if exit_indeterminate {
+            // P0 #3: Durably persist unresolved pending-stop state in SQLite — NEVER clear
+            // `m1_process` rows, NEVER allow `Completed`, and NEVER reclaim the attempt slot/workdir
+            // until positive proof or explicit operator isolation!
+            if let Some(crate::process::ProcessExitProof::Indeterminate { reason }) = &report.exit_proof {
+                let _ = store::put_pending_stop(
+                    &self.db(),
+                    &claim.attempt_id,
+                    graph_id,
+                    &claim.node.id,
+                    reason,
+                    true,
+                );
+                outcome = fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("attempt exit proof is Indeterminate: {reason}"),
+                );
+            }
+        } else if !(report.engine_exit_confirmed
+            && matches!(report.exit_proof, Some(crate::process::ProcessExitProof::Stopped)))
+            && let Err(e) = self.confirm_attempt_ended(
+                &claim.attempt_id,
+                !report.engine_exit_confirmed
+                    && claim.node.engine.kind() != AgentEngineKind::Scripted
+                    && report.engine_started.get(),
+                stop_deadline,
+                || {
+                    if let Some(guard) =
+                        claim.control.cutoff_guard.lock().unwrap_or_else(PoisonError::into_inner).clone()
+                    {
+                        guard.trigger_bounded(stop_deadline)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        {
             outcome = Err(e);
         }
-        let unconfirmed = matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
+        let unconfirmed =
+            exit_indeterminate || matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed);
         let stored = self.store_attempt(graph_id, &claim, outcome, report);
         // Only a stored result makes the directory disposable, and only without its processes.
         let reclaimed = if stored.is_ok() && !unconfirmed { self.reclaim(&claim.attempt_id) } else { Ok(()) };
@@ -433,8 +508,12 @@ impl M1Engine {
 
     /// Stores the identity of a child that is waiting to be let go. `phase` is the step of an
     /// attempt that begins with it.
-    pub(crate) fn register(&self, owner: &str, pid: u32, phase: Option<&str>) -> Result<()> {
-        let child = process::identify(pid)?;
+    pub(crate) fn register(
+        &self,
+        owner: &str,
+        child: process::RecordedProcess,
+        phase: Option<&str>,
+    ) -> Result<()> {
         let mut conn = self.db();
         let tx = conn.transaction()?;
         store::add_process(&tx, owner, &child)?;
@@ -447,16 +526,54 @@ impl M1Engine {
     /// Makes sure nothing recorded for `owner` is running any more. The record stays until
     /// that is certain.
     pub(crate) fn confirm_ended(&self, owner: &str) -> Result<()> {
-        if store::processes(&self.db(), owner)?.is_empty() {
-            return Ok(());
+        let recorded = store::processes(&self.db(), owner)?;
+        process::stop_owned_before_deadline(owner, &recorded, Instant::now() + STOP_DEADLINE)?;
+        store::clear_processes(&self.db(), owner)
+    }
+
+    /// Confirms an attempt's host proxy streams are closed and local recorded processes ended
+    /// strictly within the preserved `stop_deadline`.
+    fn confirm_attempt_ended<F>(
+        &self,
+        owner: &str,
+        spawned_real_engine: bool,
+        stop_deadline: Instant,
+        close_proxy_streams: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> std::result::Result<(), String>,
+    {
+        close_proxy_streams().map_err(|reason| {
+            M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                format!("proxy streams could not be proven closed: {reason}"),
+            )
+        })?;
+        let recorded = store::processes(&self.db(), owner)?;
+        if spawned_real_engine && recorded.is_empty() {
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                "real engine started without any recorded PID; process exit is unproven",
+            );
         }
-        self.stop_leftover(owner)
+        process::stop_owned_before_deadline(owner, &recorded, stop_deadline)?;
+        store::clear_processes(&self.db(), owner)
     }
 
     /// Like [`M1Engine::confirm_ended`], but searches even if nothing was recorded.
     pub(crate) fn stop_leftover(&self, owner: &str) -> Result<()> {
+        self.stop_leftover_with_spawned(owner, false)
+    }
+
+    fn stop_leftover_with_spawned(&self, owner: &str, maybe_spawned_without_record: bool) -> Result<()> {
         let recorded = store::processes(&self.db(), owner)?;
-        Result::from(process::stop_leftover(owner, &recorded))?;
+        if maybe_spawned_without_record && recorded.is_empty() {
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                "interrupted real engine had no recorded PID; process exit is unproven",
+            );
+        }
+        process::stop_owned_before_deadline(owner, &recorded, Instant::now() + STOP_DEADLINE)?;
         store::clear_processes(&self.db(), owner)
     }
 
@@ -470,6 +587,42 @@ impl M1Engine {
         let node = g.node(node_id)?;
         match &node.attempt_id {
             Some(attempt) if node.status == NodeStatus::Reconciling => {
+                // P0 #3: Block retry/discard while exit proof remains unresolved Indeterminate!
+                // - If durable `m1_pending_stop` requires operator isolation (missing PID after crash,
+                //   unclosed proxy cutoff, or unproven descendant coverage), ALWAYS block even if the
+                //   workdir vanished and `m1_process` is empty.
+                // - If `m1_pending_stop` is a live-process retryable stop (recorded PIDs exist, e.g.
+                //   transient `ps` failure), require `stop_leftover` to positively kill & verify all
+                //   recorded processes before clearing `m1_pending_stop`!
+                let pending = store::get_pending_stop(&self.db(), attempt)?;
+                if let Some(rec) = pending {
+                    if rec.requires_isolation {
+                        return fail(
+                            ErrorCode::ProcessUnconfirmed,
+                            format!(
+                                "attempt {attempt} has durable pending unproven stop; retry/reclaim blocked until explicit isolation: {}",
+                                rec.reason
+                            ),
+                        );
+                    }
+                    self.stop_leftover(attempt)?;
+                    store::delete_pending_stop(&self.db(), attempt)?;
+                    self.attempt_exit_proof
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(attempt.clone(), crate::process::ProcessExitProof::Stopped);
+                    return self.reclaim(attempt);
+                }
+                if let Some(crate::process::ProcessExitProof::Indeterminate { reason }) =
+                    self.attempt_exit_proof(attempt)
+                {
+                    return fail(
+                        ErrorCode::ProcessUnconfirmed,
+                        format!(
+                            "attempt {attempt} has unresolved Indeterminate exit proof; retry/reclaim blocked until cutoff and full descendant exit are proven: {reason}"
+                        ),
+                    );
+                }
                 self.stop_leftover(attempt)?;
                 self.reclaim(attempt)
             }
@@ -512,9 +665,112 @@ impl M1Engine {
         read.extend(parse_patterns(&node.allowed_paths)?);
         let (tree, snapshot) = repo.materialize(&baseline, &work, &dir.join("git"), &read)?;
 
-        let ran = self.adapters.run(
+        let attempt = AttemptIdentity {
+            task_id: node.id.clone(),
+            attempt_id: claim.attempt_id.clone(),
+            fence: claim.token,
+        };
+        let resolved_egress = match self.adapters.resolve_egress(&attempt, node.engine.kind()) {
+            Some(Ok(e)) => Some(e),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        let cutoff_guard =
+            resolved_egress.as_ref().map(CutoffGuard::from_egress).unwrap_or_else(CutoffGuard::noop);
+        claim.control.set_cutoff_guard(cutoff_guard.clone());
+        report.egress_profile = resolved_egress.as_ref().map(EgressLaunchConfig::profile);
+
+        // P0 #1: Derive real authoritative resume launch state from live workspace/persona policy
+        // and adapter/egress authority — NEVER substitute `provider_id` for `provider_account_id`,
+        // NEVER fabricate `policy_generation = 1`, and NEVER hardcode `accesses_buddy_private = false`!
+        let resolved_model: Option<String> = match &node.engine {
+            codex::EngineSpec::Codex { model: Some(m), .. }
+            | codex::EngineSpec::ClaudeCode { model: Some(m), .. } => Some(m.clone()),
+            codex::EngineSpec::AcpStdio { .. } => self.adapters.acp.resolved_model().map(str::to_owned),
+            _ => None,
+        }
+        .or_else(|| match resolved_egress.as_ref() {
+            Some(EgressLaunchConfig::BrokeredStrict { allowed_models, .. }) if allowed_models.len() == 1 => {
+                allowed_models.iter().next().cloned()
+            }
+            _ => None,
+        });
+
+        let provider_account_id: Option<String> = match node.engine.kind() {
+            AgentEngineKind::AcpStdio => self.adapters.acp.provider_account_id().map(str::to_owned),
+            _ => None,
+        };
+
+        let persona = self.persona(&node.policy.persona_id).ok();
+        let binding_ok = binding::require(&self.db(), &g).is_ok();
+        let memory_rev = self.memory_revision().ok();
+        let resume_launch_state = resolved_egress.as_ref().map(|eg| {
+            let policy_generation: Option<u64> = match eg {
+                EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
+                    Some(ephemeral_channel_token.policy_generation)
+                }
+                _ => match node.engine.kind() {
+                    AgentEngineKind::AcpStdio => self.adapters.acp.policy_generation(),
+                    _ => None,
+                },
+            };
+            let live_model_authorized = match (&resolved_model, &persona) {
+                (Some(m), Some(p)) => {
+                    // P0 #1: Check the ACTUAL resolved model against the current live persona's
+                    // allowed models AND the egress allowed models — NEVER fall back to `"acp"`!
+                    let persona_ok = p.allowed_models.is_empty() || p.allowed_models.iter().any(|am| am == m);
+                    let egress_ok = match eg {
+                        EgressLaunchConfig::BrokeredStrict {
+                            allowed_models,
+                            ephemeral_channel_token,
+                            ..
+                        } => allowed_models.contains(m) && ephemeral_channel_token.allowed_models.contains(m),
+                        _ => true,
+                    };
+                    persona_ok && egress_ok
+                }
+                _ => false,
+            };
+            let accesses_buddy_private: Option<bool> = match node.engine.kind() {
+                AgentEngineKind::AcpStdio => self.adapters.acp.accesses_buddy_private(),
+                _ => None,
+            };
+            let live_memory_authorized = binding_ok
+                && memory_rev.is_some()
+                && persona.is_some()
+                && accesses_buddy_private.is_some_and(|priv_mem| {
+                    !priv_mem || can_access_private_memory(eg.profile(), true).is_ok()
+                });
+
+            AuthoritativeResumeLaunchState {
+                account_id: self.engine_config().account_id.clone(),
+                workspace_id: self.engine_config().workspace_id.clone(),
+                buddy_id: g.buddy_id.clone(),
+                device_id: self.device_id().to_owned(),
+                engine_identity: node.engine.kind().as_str().to_owned(),
+                provider_account_id: provider_account_id.clone(),
+                egress_profile: eg.profile(),
+                model: resolved_model.clone(),
+                policy_generation,
+                memory_auth_version: memory_rev.unwrap_or(0),
+                baseline_digest: baseline.clone(),
+                live_model_authorized,
+                live_memory_authorized,
+                accesses_buddy_private,
+            }
+        });
+        let engine_deadline =
+            claim.control.stop_deadline().unwrap_or_else(|| Instant::now() + self.limits.engine_timeout);
+
+        let ran = self.adapters.run_with_result(
             &node.engine,
             &claim.control.turn,
+            attempt,
+            resolved_egress.clone(),
+            resume_launch_state.clone(),
+            Some(self.session_registry.clone()),
+            Some(engine_deadline),
+            Some(cutoff_guard.clone()),
             &mut RunContext {
                 work: &work,
                 private: &private,
@@ -522,17 +778,85 @@ impl M1Engine {
                 timeout: self.limits.engine_timeout,
                 cancel: &claim.control.cancel,
                 // Once the phase is stored, a crash leaves the cost undetermined.
-                on_spawn: &mut |pid| self.register(&claim.attempt_id, pid, Some("engine")),
+                on_spawn: &mut |child| self.register(&claim.attempt_id, child, Some("engine")),
                 started: &report.engine_started,
                 on_event: &mut |ev| on_event(&node.id, ev),
                 log: &mut report.log,
                 secrets: &mut report.secrets,
             },
         );
-        // Whatever the engine did: first its processes, then its login must be gone.
-        self.confirm_ended(&claim.attempt_id)?;
+        // P1 #9 & P0 #5: Capture per-attempt usage, BudgetCertainty, and honest ProcessExitProof
+        // on BOTH success AND error paths BEFORE returning any error!
+        let attempt_usage =
+            ran.as_ref().ok().and_then(|r| r.usage.clone()).or_else(|| claim.control.turn.usage_summary());
+        if let Some(usage) = attempt_usage {
+            let hard_budget_ok = resolved_egress
+                .as_ref()
+                .is_some_and(|eg| usage.allows_unattended_hard_budget(eg.profile()).is_ok());
+            report.log.push_str(&format!(
+                "[usage scope={} mode={:?} in={:?} out={:?} reports={} certainty={:?} hard_budget_allowed={}]\n",
+                usage.usage_scope_id,
+                usage.mode,
+                usage.total_input_tokens,
+                usage.total_output_tokens,
+                usage.report_count,
+                usage.certainty,
+                hard_budget_ok,
+            ));
+            self.attempt_usage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(claim.attempt_id.clone(), usage.clone());
+            report.usage = Some(usage);
+        }
+        let attempt_exit_proof =
+            ran.as_ref().ok().map(|r| r.exit_proof.clone()).or_else(|| claim.control.turn.exit_proof());
+        if let Some(proof) = attempt_exit_proof {
+            report.log.push_str(&format!("[exit_proof={proof:?}]\n"));
+            self.attempt_exit_proof
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(claim.attempt_id.clone(), proof.clone());
+            report.exit_proof = Some(proof);
+        }
+        // P0 #3: If exit_proof is Indeterminate, durably persist `m1_pending_stop`, DO NOT clear
+        // `m1_process` rows or advance to Completed; block completion/reclaim/retry across restarts!
+        if let Some(crate::process::ProcessExitProof::Indeterminate { reason }) = &report.exit_proof {
+            store::put_pending_stop(&self.db(), &claim.attempt_id, graph_id, &claim.node.id, reason, true)?;
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                format!("attempt exit proof is Indeterminate: {reason}"),
+            );
+        }
+        // Whatever the engine did: preserve original stop_deadline, close proxy streams & confirm
+        // local process exit, then remove its private directory.
+        let stop_deadline = claim.control.stop_deadline().unwrap_or(engine_deadline);
+        if matches!(report.exit_proof, Some(crate::process::ProcessExitProof::Stopped)) {
+            // The adapter already proved proxy cutoff + full descendant tree exit strictly within
+            // `stop_deadline`; confirm cached cutoff result and clear recorded process rows without
+            // re-scanning `ps` after `stop_deadline`.
+            cutoff_guard.trigger_bounded(stop_deadline).map_err(|reason| {
+                M1Error::new(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("proxy streams could not be proven closed: {reason}"),
+                )
+            })?;
+            store::clear_processes(&self.db(), &claim.attempt_id)?;
+        } else {
+            self.confirm_attempt_ended(
+                &claim.attempt_id,
+                node.engine.kind() != AgentEngineKind::Scripted && report.engine_started.get(),
+                stop_deadline,
+                || cutoff_guard.trigger_bounded(stop_deadline),
+            )?;
+        }
+        report.engine_exit_confirmed = true;
         codex::remove_private(&private)?;
-        report.summary = ran?;
+        // P0 #1: NEVER persist a resumable session record for an ephemeral attempt whose `$HOME`
+        // was just deleted by `remove_private`! Only explicitly preserved `$HOME` sessions may be
+        // stored in `m1_resume_sessions`.
+        let turn_result = ran?;
+        report.summary = turn_result.summary;
 
         // The file tree is checked before any command from the repository may run.
         let changes = tree.review(&node.allowed_paths, &snapshot.omitted)?;
@@ -563,7 +887,7 @@ impl M1Engine {
                 limits: Limits::new(self.limits.verify_timeout, codex::MAX_LOG_BYTES, codex::MAX_LOG_BYTES),
                 cancel: &claim.control.cancel,
             };
-            let out = check.run(command, &mut |pid| self.register(&claim.attempt_id, pid, None))?;
+            let out = check.run(command, &mut |child| self.register(&claim.attempt_id, child, None))?;
             report.log.push_str(&format!(
                 "[verify `{command}` exit={}]\n{}{}",
                 out.exit_code, out.stdout, out.stderr
@@ -607,7 +931,13 @@ impl M1Engine {
         let clean = |text: &str| codex::redact(text, &report.secrets);
         report.log = clean(&report.log);
         report.summary = clean(&report.summary);
-        let outcome = outcome.map_err(|e| M1Error::new(e.code(), clean(e.message())));
+        let outcome = match &report.exit_proof {
+            Some(crate::process::ProcessExitProof::Indeterminate { reason }) => Err(M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                clean(&format!("attempt exit proof is Indeterminate: {reason}")),
+            )),
+            _ => outcome.map_err(|e| M1Error::new(e.code(), clean(e.message()))),
+        };
         if report.log.len() > codex::MAX_LOG_BYTES {
             report.log.truncate(report.log.floor_char_boundary(codex::MAX_LOG_BYTES));
             report.log.push_str("\n[log truncated]\n");
@@ -617,12 +947,23 @@ impl M1Engine {
             if node.attempt_token != claim.token || node.status != NodeStatus::Running {
                 return store::finish_attempt(tx, &claim.attempt_id, "superseded", "a newer decision exists");
             }
-            store::settle(
-                tx,
-                graph_id,
-                &claim.node.id,
-                if report.engine_started.get() { Settlement::Consume } else { Settlement::Release },
-            )?;
+            // P1 #6: Enforce `BudgetCertainty::VerifiedExact` during actual budget settlement on
+            // BOTH success and error paths — real engines with missing or non-exact usage settle as
+            // `Unknown` rather than unconditionally consuming reserved budget!
+            let settlement = if !report.engine_started.get() {
+                Settlement::Release
+            } else if claim.node.engine.kind() == AgentEngineKind::Scripted {
+                Settlement::Consume
+            } else if let Some(usage) = &report.usage {
+                let profile = report.egress_profile.unwrap_or(EgressProfile::BrokeredStrict);
+                match usage.allows_unattended_hard_budget(profile) {
+                    Ok(()) => Settlement::Consume,
+                    Err(_) => Settlement::Unknown,
+                }
+            } else {
+                Settlement::Unknown
+            };
+            store::settle(tx, graph_id, &claim.node.id, settlement)?;
             node.log_total_bytes = report.log.len() as u64;
             node.changed_files.clone_from(&report.changed_files);
             node.diff_total_bytes = report.diff.total;
@@ -884,13 +1225,21 @@ impl M1Engine {
     pub(crate) fn recover_attempts(&self) -> Result<()> {
         let leftovers = store::running_attempts(&self.db())?;
         for a in leftovers {
-            let ended = self.stop_leftover(&a.id);
             let real_engine = a.engine != "scripted";
-            // Before the engine started nothing can have been charged; scripted edits are free
-            // and repeatable. Anything else must not be run or billed twice on a guess.
             let free = a.phase == "preparing" || !real_engine;
+            let had_recorded_pids = !store::processes(&self.db(), &a.id)?.is_empty();
+            let ended = self.stop_leftover_with_spawned(&a.id, !free);
+            let unproven_reason = ended.as_ref().err().map(|e| e.message().to_owned());
+            // If no PID was recorded for an interrupted real engine, `stop_leftover` can NEVER
+            // positively prove exit later — require explicit operator isolation!
+            let requires_isolation = !had_recorded_pids && !free;
             store::mutate(&mut self.db(), &a.graph_id, |tx, g| {
                 store::finish_attempt(tx, &a.id, "interrupted", &a.phase)?;
+                if let Some(reason) = &unproven_reason {
+                    // P0 #3: Atomically persist `m1_pending_stop` inside the SAME recovery
+                    // transaction whenever stop cannot be proven (e.g. crash before pending_stop)!
+                    store::put_pending_stop(tx, &a.id, &a.graph_id, &a.node_id, reason, requires_isolation)?;
+                }
                 let node = g.node_mut(&a.node_id)?;
                 if node.attempt_token != a.token || node.status != NodeStatus::Running {
                     return Ok(());
@@ -918,10 +1267,20 @@ impl M1Engine {
                 g.refresh_status();
                 Ok(())
             })?;
+            if let Some(reason) = unproven_reason {
+                self.attempt_exit_proof
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(a.id.clone(), crate::process::ProcessExitProof::Indeterminate { reason });
+            }
         }
         for kind in [WorkdirKind::Attempt, WorkdirKind::Integration] {
             let dirs = self.work.active(&self.db(), kind)?;
             for (id, graph) in dirs {
+                // P0 #3: Never silently clear or reclaim an attempt with a durable pending unproven stop!
+                if store::get_pending_stop(&self.db(), &id)?.is_some() {
+                    continue;
+                }
                 match self.stop_leftover(&id) {
                     Ok(()) => self.reclaim(&id)?,
                     Err(e) => match self.note_error(&graph, &e) {

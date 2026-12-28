@@ -1,7 +1,10 @@
 //! The engine: one workspace's durable state, opened under an exclusive lock.
 
 use crate::{
-    adapter::{AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind},
+    adapter::{
+        AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind, NormalizedUsageSummary,
+        PersistedSessionRecord, PersistedSessionRegistry,
+    },
     binding::{self, Binding},
     buddy::{self, Buddy, Persona, WORKER_PERSONA},
     codex::{AdapterCapabilities, CodexConfig, EngineSpec},
@@ -122,6 +125,12 @@ pub struct M1Engine {
     pub(crate) work: WorkRoot,
     pub(crate) adapters: AdapterSet,
     pub(crate) limits: RunLimits,
+    /// Host-owned registry of trusted prior session records for authoritative `session/resume` checks.
+    pub(crate) session_registry: PersistedSessionRegistry,
+    /// Normalized & accumulated ACP usage summary keyed by `attempt_id` (P1 #6).
+    pub(crate) attempt_usage: Mutex<HashMap<String, NormalizedUsageSummary>>,
+    /// Honest ADR-002 §2.4 stop-line exit proof keyed by `attempt_id` (P0 #3).
+    pub(crate) attempt_exit_proof: Mutex<HashMap<String, crate::process::ProcessExitProof>>,
     /// Graphs being accepted or coordinated.
     pub(crate) coordinators: Mutex<HashMap<String, Coordinator>>,
     pub(crate) controls: Mutex<HashMap<String, Arc<AttemptControl>>>,
@@ -207,10 +216,28 @@ impl M1Engine {
             workspace.as_ref(),
             config.rebind,
         )?;
+        let session_registry = PersistedSessionRegistry::new();
+        for (sid, rec) in store::load_all_resume_sessions(&conn)? {
+            if rec.ephemeral_home_path.is_dir() {
+                session_registry.insert(sid, rec);
+            } else {
+                let _ = store::delete_resume_session(&conn, &sid);
+            }
+        }
+        // P0 #3: Reload durably persisted unresolved `Indeterminate` stops BEFORE recovery runs
+        // so restart recovery NEVER silently clears them or unblocks retry/reclaim!
+        let mut initial_exit_proofs = HashMap::new();
+        for (aid, rec) in store::load_all_pending_stops(&conn)? {
+            initial_exit_proofs
+                .insert(aid, crate::process::ProcessExitProof::Indeterminate { reason: rec.reason });
+        }
         let engine = Self {
             work: WorkRoot::open(&store_dir)?,
             adapters: AdapterSet::new(config.codex.clone(), settings),
             limits: config.limits,
+            session_registry,
+            attempt_usage: Mutex::default(),
+            attempt_exit_proof: Mutex::new(initial_exit_proofs),
             config,
             workspace,
             binding: Mutex::new(binding),
@@ -239,6 +266,89 @@ impl M1Engine {
     pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         // A panic cannot leave a half-applied change: every write is a transaction.
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn engine_config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Host-owned registry of trusted persisted sessions checked before any `session/resume`.
+    pub fn session_registry(&self) -> &PersistedSessionRegistry {
+        &self.session_registry
+    }
+
+    /// Durably persists a trusted prior session resume record into SQLite (`m1_resume_sessions`)
+    /// and the in-memory registry ONLY if `record.ephemeral_home_path` currently exists on disk.
+    pub fn persist_resumable_session(&self, session_id: &str, record: PersistedSessionRecord) -> Result<()> {
+        if session_id.trim().is_empty() || record.boundary_key.session_id != session_id {
+            return fail(
+                ErrorCode::InvalidArgument,
+                "session_id must be non-empty and match boundary_key.session_id",
+            );
+        }
+        if !record.ephemeral_home_path.is_dir() {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "cannot persist resumable session whose $HOME directory does not exist on disk",
+            );
+        }
+        store::put_resume_session(&self.db(), session_id, &record)?;
+        self.session_registry.insert(session_id.to_owned(), record);
+        Ok(())
+    }
+
+    /// Removes a prior session record from BOTH durable SQLite storage and the in-memory registry.
+    pub fn delete_resumable_session(&self, session_id: &str) -> Result<()> {
+        store::delete_resume_session(&self.db(), session_id)?;
+        self.session_registry.remove(session_id);
+        Ok(())
+    }
+
+    /// Returns the normalized & accumulated ACP usage summary recorded for a specific
+    /// `attempt_id` (P1 #6).
+    pub fn attempt_usage(&self, attempt_id: &str) -> Option<NormalizedUsageSummary> {
+        self.attempt_usage.lock().unwrap_or_else(PoisonError::into_inner).get(attempt_id).cloned()
+    }
+
+    /// Returns the honest ADR-002 §2.4 stop-line exit proof recorded for a specific `attempt_id`.
+    pub fn attempt_exit_proof(&self, attempt_id: &str) -> Option<crate::process::ProcessExitProof> {
+        self.attempt_exit_proof.lock().unwrap_or_else(PoisonError::into_inner).get(attempt_id).cloned()
+    }
+
+    /// Explicit operator resolution for an unresolved `m1_pending_stop` record after verifying
+    /// isolation and confirming zero live processes for `attempt_id` (P0 #3).
+    pub fn resolve_pending_stop_isolated(&self, attempt_id: &str) -> Result<()> {
+        self.stop_leftover(attempt_id)?;
+        store::delete_pending_stop(&self.db(), attempt_id)?;
+        self.attempt_exit_proof
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(attempt_id.to_owned(), crate::process::ProcessExitProof::Stopped);
+        Ok(())
+    }
+
+    /// Returns the most recent normalized & accumulated ACP usage summary recorded for
+    /// `(graph_id, node_id)` by resolving the node's current `attempt_id`.
+    pub fn last_node_usage(&self, graph_id: &str, node_id: &str) -> Option<NormalizedUsageSummary> {
+        let g = self.get_graph(graph_id).ok()?;
+        let aid = g.node(node_id).ok()?.attempt_id.as_deref()?;
+        self.attempt_usage(aid)
+    }
+
+    /// Returns the most recent honest ADR-002 §2.4 stop-line exit proof recorded for
+    /// `(graph_id, node_id)` by resolving the node's current `attempt_id`.
+    pub fn last_node_exit_proof(
+        &self,
+        graph_id: &str,
+        node_id: &str,
+    ) -> Option<crate::process::ProcessExitProof> {
+        let g = self.get_graph(graph_id).ok()?;
+        let aid = g.node(node_id).ok()?.attempt_id.as_deref()?;
+        self.attempt_exit_proof(aid)
     }
 
     pub(crate) fn reclaim(&self, workdir: &str) -> Result<()> {
@@ -580,7 +690,7 @@ impl M1Engine {
         self.stored("m1_persona")
     }
 
-    fn persona(&self, id: &str) -> Result<Persona> {
+    pub(crate) fn persona(&self, id: &str) -> Result<Persona> {
         self.list_personas()?
             .into_iter()
             .find(|p| p.id == id)
@@ -1192,7 +1302,11 @@ fn open_database(path: &Path) -> Result<Connection> {
         ]
         .concat(),
         3 => [&revisions, store::ARTIFACT_SCHEMA, store::MIGRATE_BLOBS, store::REVOKE_APPROVALS].concat(),
-        SCHEMA_VERSION => return Ok(conn),
+        SCHEMA_VERSION => {
+            store::ensure_resume_sessions_table(&conn)?;
+            store::ensure_pending_stop_table(&conn)?;
+            return Ok(conn);
+        }
         other => {
             return fail(
                 ErrorCode::SchemaUnsupported,
@@ -1203,6 +1317,8 @@ fn open_database(path: &Path) -> Result<Connection> {
     conn.execute_batch(&format!(
         "BEGIN IMMEDIATE; {change} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
+    store::ensure_resume_sessions_table(&conn)?;
+    store::ensure_pending_stop_table(&conn)?;
     Ok(conn)
 }
 

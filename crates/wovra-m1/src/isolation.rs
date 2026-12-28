@@ -71,16 +71,6 @@ const GIT_PROFILE: &str = r#"(version 1)
 (allow file-write-data (literal "/dev/null"))
 "#;
 
-/// Outbound TCP, name lookup and public certificates. Services on this machine stay out of
-/// reach, apart from the ports added afterwards; so does every socket file but the resolver's.
-const NETWORK_RULES: &str = r#"(allow system-socket)
-(allow file-read*
-  (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf") (literal "/private/var/run/resolv.conf")
-  (subpath "/private/etc/ssl"))
-(allow network-outbound (remote tcp) (literal "/private/var/run/mDNSResponder"))
-(deny network-outbound (remote ip "localhost:*"))
-"#;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandOutput {
     pub exit_code: i32,
@@ -154,40 +144,84 @@ pub(crate) fn git_query(root: &Path, git_dir: &Path, common: &Path) -> Result<Co
     }
 }
 
+/// Network confinement mode for [`AgentBox`] (ADR-002 §2.3).
+///
+/// Under BOTH `BrokerOnly` (`BrokeredStrict`) and `ProxyOnly` (`ScopedEgressSubscription`),
+/// general outbound TCP is DENIED; the sandbox may connect ONLY to the explicitly pinned
+/// host-side broker/proxy UDS socket(s) or exact localhost port(s).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AgentNetworkMode<'a> {
+    /// Completely offline (no `system-socket`, no `network-outbound`).
+    #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
+    Disabled,
+    /// `BrokeredStrict`: strictly restricted to the attempt-exclusive host broker endpoint.
+    BrokerOnly { local_ports: &'a [u16], unix_sockets: &'a [PathBuf] },
+    /// `ScopedEgressSubscription`: strictly restricted to the host `HTTP CONNECT` proxy endpoint.
+    ProxyOnly { local_ports: &'a [u16], unix_sockets: &'a [PathBuf] },
+}
+
 /// The sandbox of one agent process: the profile of the check commands plus the agent's own
-/// program and, if it has to reach its model, the network. The user's home, other attempts and
-/// local services stay invisible. Which files in `work` may change is decided afterwards, when
-/// the whole tree is compared with the baseline.
+/// program and, if it has to reach its model, strictly the host broker/proxy endpoint. The
+/// user's home, other attempts, general internet TCP, and unrelated local services stay invisible.
 pub(crate) struct AgentBox<'a> {
     pub work: &'a Path,
-    /// Holds the agent's `home` and `tmp`, both created here.
+    /// Holds the agent's `home` and `tmp`, both created here (unless `home_override` is set).
     pub private: &'a Path,
     pub program: &'a Path,
     /// Further directories the program is loaded from.
     pub runtime: &'a [PathBuf],
-    pub network: bool,
-    /// Ports on this machine the agent may use, for a local proxy or gateway.
-    pub local_ports: &'a [u16],
+    /// Exact canonical files allowlisted for read-only access without exposing sibling files in
+    /// the same parent directory (P1 #5: pinned CLI/SDK artifacts).
+    pub allowed_files: &'a [PathBuf],
+    /// When `true` (pinned launches), disables the implicit `node_modules` ancestor directory read
+    /// grant so ONLY the exact verified pinned files are readable inside the sandbox (P1 #5).
+    pub pinned_launch: bool,
+    /// Optional preserved `$HOME` directory mounted strictly for authenticated `session/resume`
+    /// (P0 #1). When `None`, a fresh `private/home` directory is created for the attempt.
+    pub home_override: Option<&'a Path>,
+    pub network: AgentNetworkMode<'a>,
+}
+
+pub(crate) struct SeatbeltProfileSpec {
+    pub profile: String,
+    pub params: Vec<(String, PathBuf)>,
+    pub work: PathBuf,
+    pub program: PathBuf,
+    pub home: PathBuf,
+    pub tmp: PathBuf,
 }
 
 impl AgentBox<'_> {
-    /// The command line, with an environment that holds nothing of ours.
-    pub fn command<S: AsRef<std::ffi::OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Result<Command> {
-        require()?;
+    /// Generates the Seatbelt profile string and `-D` parameters (testable without spawning).
+    pub(crate) fn build_seatbelt_profile(&self) -> Result<SeatbeltProfileSpec> {
         let (work, private) = (fs::canonicalize(self.work)?, fs::canonicalize(self.private)?);
-        // Links are resolved here, because the profile compares real paths.
         let program = fs::canonicalize(self.program)?;
-        let (home, tmp) = (private.join("home"), private.join("tmp"));
-        for dir in [&home, &tmp] {
-            crate::util::create_private_dir(dir)?;
-        }
+        let (home, tmp) = match self.home_override {
+            Some(preserved_home) => {
+                let canonical_home = fs::canonicalize(preserved_home)?;
+                let tmp = private.join("tmp");
+                crate::util::create_private_dir(&tmp)?;
+                (canonical_home, tmp)
+            }
+            None => {
+                let (home, tmp) = (private.join("home"), private.join("tmp"));
+                for dir in [&home, &tmp] {
+                    crate::util::create_private_dir(dir)?;
+                }
+                (home, tmp)
+            }
+        };
         let mut runtime = Vec::new();
         for dir in self.runtime {
             runtime.push(fs::canonicalize(dir)?);
         }
-        // An npm installation loads its packages from the directories next to it.
-        runtime
-            .extend(program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned));
+        // An npm installation loads its packages from the directories next to it, EXCEPT on
+        // pinned launches where ONLY the exact verified pinned files are readable (P1 #5).
+        if !self.pinned_launch {
+            runtime.extend(
+                program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned),
+            );
+        }
 
         let mut profile = PROFILE.to_owned();
         let mut params = vec![
@@ -196,6 +230,13 @@ impl AgentBox<'_> {
             ("DEV".into(), developer_dir()),
             ("PROGRAM".into(), program.clone()),
         ];
+        if self.home_override.is_some() {
+            profile.push_str(
+                "(allow file-read* file-write* (subpath (param \"HOME_DIR\")))\n\
+                 (allow file-read-metadata (path-ancestors (param \"HOME_DIR\")))\n",
+            );
+            params.push(("HOME_DIR".to_owned(), home.clone()));
+        }
         profile.push_str("(allow file-read* (literal (param \"PROGRAM\")))\n");
         profile.push_str("(allow file-read-metadata (path-ancestors (param \"PROGRAM\")))\n");
         for (i, dir) in runtime.into_iter().enumerate() {
@@ -205,13 +246,47 @@ impl AgentBox<'_> {
             ));
             params.push((format!("RUNTIME{i}"), dir));
         }
-        if self.network {
-            profile.push_str(NETWORK_RULES);
-            for port in self.local_ports {
-                profile.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+        for (i, file) in self.allowed_files.iter().enumerate() {
+            let canonical_file = fs::canonicalize(file)?;
+            profile.push_str(&format!(
+                "(allow file-read* (literal (param \"PINFILE{i}\")))\n\
+                 (allow file-read-metadata (path-ancestors (param \"PINFILE{i}\")))\n"
+            ));
+            params.push((format!("PINFILE{i}"), canonical_file));
+        }
+        match self.network {
+            AgentNetworkMode::Disabled => {}
+            AgentNetworkMode::BrokerOnly { local_ports, unix_sockets }
+            | AgentNetworkMode::ProxyOnly { local_ports, unix_sockets } => {
+                // ADR-002 §2.3: NEVER emit `(allow network-outbound (remote tcp))`!
+                // Confine network strictly to the host broker/proxy UDS or exact localhost port(s).
+                profile.push_str("(allow system-socket)\n");
+                profile.push_str("(deny network-outbound)\n");
+                for port in local_ports {
+                    profile.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+                }
+                for (i, sock) in unix_sockets.iter().enumerate() {
+                    let canonical_sock = match (sock.parent(), sock.file_name()) {
+                        (Some(parent), Some(name)) => fs::canonicalize(parent)?.join(name),
+                        _ => sock.clone(),
+                    };
+                    profile.push_str(&format!(
+                        "(allow network-outbound (literal (param \"SOCK{i}\")))\n\
+                         (allow file-read* file-write* (literal (param \"SOCK{i}\")))\n\
+                         (allow file-read-metadata (path-ancestors (param \"SOCK{i}\")))\n"
+                    ));
+                    params.push((format!("SOCK{i}"), canonical_sock));
+                }
             }
         }
+        Ok(SeatbeltProfileSpec { profile, params, work, program, home, tmp })
+    }
 
+    /// The command line, with an environment that holds nothing of ours.
+    pub fn command<S: AsRef<std::ffi::OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Result<Command> {
+        require()?;
+        let SeatbeltProfileSpec { profile, params, work, program, home, tmp } =
+            self.build_seatbelt_profile()?;
         let mut cmd = Command::new(SANDBOX_EXEC);
         cmd.arg("-p").arg(profile);
         for (key, path) in params {
@@ -229,6 +304,131 @@ impl AgentBox<'_> {
             .env("PYTHONDONTWRITEBYTECODE", "1");
         Ok(cmd)
     }
+}
+
+/// Writes an executable POSIX wrapper script inside `dir` that clears all forbidden proxy/API
+/// environment variables (`WOVRA_ATTEMPT_TOKEN`, `WOVRA_PROXY_*`, `*_API_KEY`, `*_TOKEN`,
+/// `*_PROXY`, etc.) before `exec`ing a nested child tool command inside a turn (ADR-002 §2.3).
+#[cfg(unix)]
+pub fn write_sanitized_tool_wrapper(dir: &Path, home: &Path, tmp: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let wrapper = dir.join("wovra-sanitized-tool");
+    let env_map = wovra_proxy::SanitizedToolEnv::new(home, tmp).build_env_map();
+    let mut script = String::from("#!/bin/sh\nexec /usr/bin/env -i");
+    for (k, v) in env_map {
+        let escaped = v.replace('\'', "'\\''");
+        script.push_str(&format!(" '{k}={escaped}'"));
+    }
+    script.push_str(" \"$@\"\n");
+    fs::write(&wrapper, script)?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+    Ok(wrapper)
+}
+
+/// Resolves a bare tool program name against [`minimal_path`] so [`AgentBox`] can canonicalize
+/// and sandbox-confine it strictly without inheriting host `PATH`.
+pub(crate) fn resolve_tool_program(program: &Path) -> Result<PathBuf> {
+    if program.is_absolute() || program.components().count() > 1 {
+        return fs::canonicalize(program).map_err(|e| {
+            crate::error::M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!("tool program {:?} cannot be resolved: {e}", program),
+            )
+        });
+    }
+    let path_env = minimal_path();
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return fs::canonicalize(&candidate).map_err(Into::into);
+        }
+    }
+    fail(ErrorCode::InvalidArgument, format!("tool program {:?} not found in minimal PATH", program))
+}
+
+/// Builds a sandbox-confined, env-sanitized [`Command`] for an ACP `terminal/create` or nested
+/// child tool process (ADR-002 §2.3, P0 #2).
+///
+/// Enforces ALL of:
+/// 1. [`wovra_proxy::SanitizedToolEnv`] validation — refuses forbidden proxy/API/token env vars.
+/// 2. [`AgentBox`] Seatbelt confinement with [`AgentNetworkMode::Disabled`] (blocks outbound TCP,
+///    blocks broker UDS, blocks host `$HOME`, exposes only `work` + `tool_scratch`).
+/// 3. Clean child environment containing ZERO proxy tokens, API keys, or proxy routing vars.
+pub(crate) fn build_confined_sanitized_tool_command(
+    work: &Path,
+    tool_scratch: &Path,
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(String, String)],
+) -> Result<Command> {
+    // Validate extra_env BEFORE creating scratch subdirs or spawning anything.
+    let mut precheck =
+        wovra_proxy::SanitizedToolEnv::new(tool_scratch.join("home"), tool_scratch.join("tmp"));
+    for (k, v) in extra_env {
+        precheck.insert_safe(k.clone(), v.clone()).map_err(|e| {
+            crate::error::M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!("refused unsafe child tool env var {k:?}: {e}"),
+            )
+        })?;
+    }
+    let resolved_program = resolve_tool_program(program)?;
+    let mut cmd = AgentBox {
+        work,
+        private: tool_scratch,
+        program: &resolved_program,
+        runtime: &[],
+        allowed_files: &[],
+        pinned_launch: false,
+        home_override: None,
+        network: AgentNetworkMode::Disabled,
+    }
+    .command(args)?;
+    let canonical_scratch = fs::canonicalize(tool_scratch)?;
+    let mut sanitized =
+        wovra_proxy::SanitizedToolEnv::new(canonical_scratch.join("home"), canonical_scratch.join("tmp"));
+    for (k, v) in extra_env {
+        sanitized.insert_safe(k.clone(), v.clone()).map_err(|e| {
+            crate::error::M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!("refused unsafe child tool env var {k:?}: {e}"),
+            )
+        })?;
+    }
+    sanitized.apply_to_command(&mut cmd);
+    cmd.env("PATH", minimal_path())
+        .env("DEVELOPER_DIR", developer_dir())
+        .env("LANG", "en_US.UTF-8")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    Ok(cmd)
+}
+
+/// Runs a child tool command inside a confined [`AgentBox`] (`AgentNetworkMode::Disabled`) with
+/// [`wovra_proxy::SanitizedToolEnv`] applied directly to the spawned process so ZERO proxy tokens,
+/// API keys, or proxy routing vars can ever be inherited and the child cannot escape the attempt
+/// sandbox (ADR-002 §2.3, P0 #2).
+pub fn run_sanitized_tool(
+    work: &Path,
+    _home: &Path,
+    tmp: &Path,
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(String, String)],
+    limits: Limits,
+) -> Result<CommandOutput> {
+    static NEXT_TOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_TOOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tool_scratch = tmp.join(format!("tool-{}-{seq}", std::process::id()));
+    crate::util::create_private_dir(&tool_scratch)?;
+    let cmd = build_confined_sanitized_tool_command(work, &tool_scratch, program, args, extra_env)?;
+    let out = supervisor::run(cmd, limits, Hooks::default())?.completed("sanitized tool")?;
+    let _ = fs::remove_dir_all(&tool_scratch);
+    Ok(CommandOutput {
+        exit_code: out.exit_code.unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
 }
 
 /// Where and how one check command runs.
@@ -266,15 +466,9 @@ impl<'a> Isolated<'a> {
             cmd.arg("-D").arg(format!("{key}={}", path.display()));
         }
         // `eval` keeps this shell, and with it the tag in its arguments, alive until the end.
-        cmd.args(["/bin/sh", "-c", "eval \"$1\"; exit $?", self.tag, command])
-            .current_dir(&work)
-            .env_clear()
-            .env("HOME", &home)
-            .env("TMPDIR", &tmp)
-            .env("PATH", minimal_path())
-            .env("DEVELOPER_DIR", developer_dir())
-            .env("LANG", "en_US.UTF-8")
-            .env("PYTHONDONTWRITEBYTECODE", "1");
+        cmd.args(["/bin/sh", "-c", "eval \"$1\"; exit $?", self.tag, command]).current_dir(&work);
+        wovra_proxy::SanitizedToolEnv::new(&home, &tmp).apply_to_command(&mut cmd);
+        cmd.env("PATH", minimal_path()).env("DEVELOPER_DIR", developer_dir()).env("LANG", "en_US.UTF-8");
         let hooks = Hooks { cancel: Some(self.cancel), on_spawn: Some(on_spawn), ..Hooks::default() };
         let out = supervisor::run(cmd, self.limits, hooks)?.completed("verification command")?;
         Ok(CommandOutput {

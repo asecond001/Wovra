@@ -17,7 +17,7 @@
 
 use crate::{
     error::{ErrorCode, M1Error, Result, fail},
-    process,
+    process::{self, ProcessExitProof},
 };
 use std::{
     io::{Read, Write},
@@ -37,6 +37,10 @@ static SPAWN: Mutex<()> = Mutex::new(());
 const POLL: Duration = Duration::from_millis(20);
 /// How long pipes may stay open after the child exited, whatever still arrives through them.
 const DRAIN: Duration = Duration::from_secs(2);
+/// Teardown margin reserved before `Hooks::stop_deadline` for gated/brokered agent processes so
+/// background tree kill + reap + descendant exit proof complete strictly within `stop_deadline`
+/// even under heavy parallel load (clamped to 1/2 of the run window, P0 #4).
+const TEARDOWN_MARGIN: Duration = Duration::from_millis(300);
 /// Unread chunks per run. A full queue makes the child wait instead of filling our memory.
 const QUEUE: usize = 32;
 #[cfg(unix)]
@@ -76,11 +80,27 @@ pub struct Supervised {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub elapsed: Duration,
+    /// Error returned by `Hooks::on_cutoff` (invoked BEFORE `ChildGuard::stop` on every stop cause).
+    pub cutoff_error: Option<String>,
+    /// Recorded root child PID/start-time captured right after spawn (when available).
+    pub root_pid: Option<process::RecordedProcess>,
+    /// Always `true` once `cmd.spawn()` succeeded; distinguishes a spawned process whose PID
+    /// start-time identification failed (`Unproven`) from an attempt that never spawned a child.
+    pub spawned: bool,
+    /// `true` when child reaping or process-group signaling could not be confirmed by
+    /// `Hooks::stop_deadline`. Callers must report `ProcessExitProof::Indeterminate`.
+    pub reap_unproven: bool,
 }
 
 impl Supervised {
     /// Turns a forced stop into its error code; an ordinary exit passes through.
     pub fn completed(self, what: &str) -> Result<Self> {
+        if self.reap_unproven {
+            return fail(
+                ErrorCode::ProcessUnconfirmed,
+                format!("{what} teardown did not finish before stop_deadline"),
+            );
+        }
         let code = match self.termination {
             Termination::Exited => return Ok(self),
             Termination::TimedOut => ErrorCode::ProcessTimeout,
@@ -105,7 +125,9 @@ impl Supervised {
     }
 }
 
-pub type SpawnHook<'a> = &'a mut dyn FnMut(u32) -> Result<()>;
+pub type SpawnHook<'a> = &'a mut dyn FnMut(process::RecordedProcess) -> Result<()>;
+pub type PreReleaseHook<'a> = &'a mut dyn FnMut() -> Result<()>;
+pub type CutoffHook<'a> = &'a mut dyn FnMut() -> std::result::Result<(), String>;
 pub type OutputHook<'a> = &'a mut dyn FnMut(&[u8]);
 /// `true` stops the run as [`Termination::Cancelled`].
 pub type PollHook<'a> = &'a mut dyn FnMut() -> bool;
@@ -117,47 +139,118 @@ pub struct Hooks<'a> {
     /// Further input, written as it arrives. Standard input ends when the sender is dropped.
     pub input: Option<mpsc::Receiver<Vec<u8>>>,
     pub cancel: Option<&'a AtomicBool>,
-    /// Called once with the child's PID, which is also its process-group ID, before the child
-    /// runs anything. An error keeps it from ever starting.
+    /// Called once with the child's recorded PID and start time before releasing the start gate.
+    /// A failure to identify or register the child keeps the gate closed.
     pub on_spawn: Option<SpawnHook<'a>>,
+    /// Called AFTER spawn serialization & `on_spawn` PID registration and IMMEDIATELY BEFORE
+    /// releasing the process start gate (P0 #4). An error aborts and reaps the gated child before
+    /// the target binary ever executes.
+    pub pre_release_check: Option<PreReleaseHook<'a>>,
+    /// Called IMMEDIATELY BEFORE `ChildGuard::stop` on EVERY stop cause (cancel, timeout,
+    /// output limit, undrained, or normal exit) so host proxy streams are cut off before teardown.
+    pub on_cutoff: Option<CutoffHook<'a>>,
     pub on_stdout: Option<OutputHook<'a>>,
     /// Called on the supervising thread at least every few ten milliseconds.
     pub on_poll: Option<PollHook<'a>>,
     /// Standard output goes to `on_stdout` only. It is neither kept nor limited in size.
     pub stream_only: bool,
+    /// Optional absolute `stop_deadline` that bounds BOTH execution AND child teardown/reap so
+    /// neither cutoff nor `wait()` can overrun `stop_deadline` (P0 #4).
+    pub stop_deadline: Option<Instant>,
 }
 
 struct ChildGuard {
-    child: Child,
-    reaped: bool,
+    child: Option<Child>,
     /// Recorded children may start tools in groups of their own; those are stopped too.
     tree: bool,
+    /// Bounds fallback cleanup on unwinding.
+    stop_deadline: Option<Instant>,
 }
 
 impl ChildGuard {
-    fn stop(&mut self) {
-        if !self.reaped {
-            if self.tree {
-                process::kill_tree(self.child.id());
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child handle still present while running")
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// Terminates the child and its process group/tree, then waits for the child to be reaped.
+    fn stop_bounded(&mut self, deadline: Option<Instant>) -> bool {
+        let Some(child) = self.child.take() else {
+            return true;
+        };
+        let pid = child.id();
+        let tree = self.tree;
+        let stop = move || {
+            let mut child = child;
+            // Find detached descendants before the group leader exits and they are reparented.
+            if tree {
+                process::kill_tree_bounded(pid, deadline);
             }
-            kill_group(self.child.id());
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.reaped = true;
+            kill_group(pid);
+            let _ = child.kill();
+            child.wait().is_ok()
+        };
+        match deadline {
+            Some(deadline) => run_bounded(deadline, stop).unwrap_or(false),
+            None => stop(),
         }
+    }
+
+    fn abort(&mut self, error: M1Error, cutoff: Option<CutoffHook<'_>>, at_gate: bool) -> SupervisionError {
+        let cutoff_error = cutoff.and_then(|cutoff| cutoff().err());
+        let reaped = self.stop_bounded(self.stop_deadline);
+        let mut failure = SupervisionError { error, exit_proof: None };
+        if !reaped {
+            failure.mark_unconfirmed("child teardown unproven");
+        } else if at_gate && cfg!(unix) {
+            failure.exit_proof = Some(ProcessExitProof::Stopped);
+        } else {
+            failure.mark_unconfirmed("could not prove process tree exit");
+        }
+        if let Some(reason) = cutoff_error {
+            failure.mark_unconfirmed(&format!("proxy stream cutoff unproven: {reason}"));
+        }
+        failure
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop_bounded(self.stop_deadline);
     }
+}
+
+fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<(Instant, T)> {
+    let (send, receive) = mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let result = work();
+        let _ = send.send((Instant::now(), result));
+    });
+    receive
+}
+
+fn wait_until<T>(receive: mpsc::Receiver<(Instant, T)>, deadline: Instant) -> Option<T> {
+    let (finished, result) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+    (finished <= deadline).then_some(result)
+}
+
+/// Keeps blocking process operations off the caller thread and lets them finish after a timeout.
+pub(crate) fn run_bounded<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    wait_until(background(work), deadline)
 }
 
 /// Kills a process group we created. `std` has no safe `killpg`, so `/bin/kill` sends it.
 #[cfg(unix)]
 pub(crate) fn kill_group(pgid: u32) {
     if pgid > 1 {
+        #[cfg(test)]
+        let _ = crate::fault::hit("supervisor.kill_group", &pgid.to_string());
         let _ = Command::new("/bin/kill")
             .args(["-KILL", "--", &format!("-{pgid}")])
             .env_clear()
@@ -222,12 +315,46 @@ fn gated(cmd: &Command) -> Command {
     gate
 }
 
-pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Supervised> {
+pub fn run(cmd: Command, limits: Limits, hooks: Hooks<'_>) -> Result<Supervised> {
+    run_with_proof(cmd, limits, hooks).map_err(SupervisionError::into_error)
+}
+
+#[derive(Debug)]
+pub(crate) struct SupervisionError {
+    error: M1Error,
+    pub(crate) exit_proof: Option<ProcessExitProof>,
+}
+
+impl SupervisionError {
+    pub(crate) fn mark_unconfirmed(&mut self, reason: &str) {
+        let prior = match &self.exit_proof {
+            Some(ProcessExitProof::Indeterminate { reason }) => reason.clone(),
+            _ => self.error.to_string(),
+        };
+        self.exit_proof = Some(ProcessExitProof::Indeterminate { reason: format!("{prior}; {reason}") });
+    }
+
+    pub(crate) fn into_error(self) -> M1Error {
+        match self.exit_proof {
+            Some(ProcessExitProof::Indeterminate { reason }) => {
+                M1Error::new(ErrorCode::ProcessUnconfirmed, reason)
+            }
+            _ => self.error,
+        }
+    }
+}
+
+pub(crate) fn run_with_proof(
+    mut cmd: Command,
+    limits: Limits,
+    mut hooks: Hooks<'_>,
+) -> std::result::Result<Supervised, SupervisionError> {
     let what = cmd.get_program().to_string_lossy().into_owned();
     let mut stdin = hooks.stdin.take();
     let input = hooks.input.take();
+    let use_gate = hooks.on_spawn.is_some() || hooks.pre_release_check.is_some();
     #[cfg(unix)]
-    if hooks.on_spawn.is_some() {
+    if use_gate {
         cmd = gated(&cmd);
         stdin = Some([b"start\n", stdin.unwrap_or_default().as_slice()].concat());
     }
@@ -255,13 +382,29 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
         cmd.spawn()
     };
-    let child = spawned.map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
-    let mut guard = ChildGuard { child, reaped: false, tree: hooks.on_spawn.is_some() };
-    if let Some(on_spawn) = hooks.on_spawn.as_mut() {
-        on_spawn(guard.child.id())?;
+    let child = spawned.map_err(|e| SupervisionError {
+        error: M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")),
+        exit_proof: None,
+    })?;
+    let mut guard = ChildGuard { child: Some(child), tree: use_gate, stop_deadline: hooks.stop_deadline };
+    let mut root_pid = None;
+    let mut cutoff = hooks.on_cutoff.take();
+    let gate_result = (|| {
+        if let Some(on_spawn) = hooks.on_spawn.take() {
+            let child = process::identify_bounded(guard.pid(), hooks.stop_deadline)?;
+            root_pid = Some(child.clone());
+            on_spawn(child)?;
+        } else if use_gate || cutoff.is_some() {
+            root_pid = process::identify_bounded(guard.pid(), hooks.stop_deadline).ok();
+        }
+        // Revalidate live authorization immediately before releasing the gate.
+        hooks.pre_release_check.take().map_or(Ok(()), |check| check())
+    })();
+    if let Err(error) = gate_result {
+        return Err(guard.abort(error, cutoff, true));
     }
 
-    if let (Some(bytes), Some(mut pipe)) = (stdin, guard.child.stdin.take()) {
+    if let (Some(bytes), Some(mut pipe)) = (stdin, guard.child_mut().stdin.take()) {
         // A child that exits early closes the pipe; that is reported through its exit status.
         std::thread::spawn(move || {
             if pipe.write_all(&bytes).is_ok() {
@@ -275,11 +418,11 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     }
     let (tx, rx) = mpsc::sync_channel(QUEUE);
     let mut open = 0;
-    if let Some(p) = guard.child.stdout.take() {
+    if let Some(p) = guard.child_mut().stdout.take() {
         open += 1;
         pump(p, tx.clone(), Event::Out);
     }
-    if let Some(p) = guard.child.stderr.take() {
+    if let Some(p) = guard.child_mut().stderr.take() {
         open += 1;
         pump(p, tx.clone(), Event::Err);
     }
@@ -288,10 +431,27 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut exit: Option<std::process::ExitStatus> = None;
     let mut clean = true;
-    let deadline = started + limits.timeout;
+    let mut cutoff_error = None;
+    let mut group_reaper = None;
+    let deadline = match hooks.stop_deadline {
+        Some(dl) if use_gate || cutoff.is_some() => {
+            let window = dl.saturating_duration_since(started);
+            let margin = TEARDOWN_MARGIN.min(window / 2);
+            let reserved = dl.checked_sub(margin).unwrap_or(dl);
+            (started + limits.timeout).min(reserved)
+        }
+        Some(dl) => (started + limits.timeout).min(dl),
+        None => started + limits.timeout,
+    };
     let mut drain_until = deadline;
     let termination = loop {
-        let event = rx.recv_timeout(POLL);
+        let active_deadline = if exit.is_none() { deadline } else { drain_until };
+        let poll_wait = POLL.min(active_deadline.saturating_duration_since(Instant::now()));
+        let event = if poll_wait.is_zero() {
+            Err(mpsc::RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(poll_wait)
+        };
         let over = match event {
             Ok(Event::Out(bytes)) => {
                 let over = !hooks.stream_only && append(&mut stdout, &bytes, limits.max_stdout);
@@ -312,7 +472,7 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
                 clean &= open == 0;
                 open = 0;
                 if exit.is_none() {
-                    std::thread::sleep(POLL);
+                    std::thread::sleep(POLL.min(active_deadline.saturating_duration_since(Instant::now())));
                 }
                 false
             }
@@ -332,24 +492,47 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
             if Instant::now() >= deadline {
                 break Termination::TimedOut;
             }
-            if let Some(status) = guard.child.try_wait()? {
+            let status = match guard.child_mut().try_wait() {
+                Ok(status) => status,
+                Err(error) => return Err(guard.abort(error.into(), cutoff, false)),
+            };
+            if let Some(status) = status {
                 exit = Some(status);
-                guard.reaped = true;
-                // Background processes left in the group would keep the pipes open.
-                kill_group(guard.child.id());
+                let pid = guard.pid();
+                drop(guard.child.take());
+                // Background processes in the group could keep the output pipes open.
+                if guard.tree || open != 0 {
+                    cutoff_error = cutoff.take().and_then(|cutoff| cutoff().err());
+                    if let Some(deadline) = hooks.stop_deadline {
+                        group_reaper = Some((background(move || kill_group(pid)), deadline));
+                    } else {
+                        kill_group(pid);
+                    }
+                }
+                if open == 0 {
+                    break if clean { Termination::Exited } else { Termination::ReadError };
+                }
                 drain_until = deadline.min(Instant::now() + DRAIN);
             }
         } else if Instant::now() >= drain_until {
             break Termination::Undrained;
         }
     };
-    guard.stop();
+    // P0 #4: Initiate host-side proxy cutoff BEFORE `guard.stop_bounded` on EVERY stop cause,
+    // and bound teardown/reap strictly within `hooks.stop_deadline`!
+    let cutoff_error = cutoff_error.or_else(|| cutoff.take().and_then(|cutoff| cutoff().err()));
+    let reaped = guard.stop_bounded(hooks.stop_deadline)
+        && group_reaper.is_none_or(|(reaper, deadline)| wait_until(reaper, deadline).is_some());
     Ok(Supervised {
         termination,
         exit_code: exit.and_then(|s| s.code()),
         stdout,
         stderr,
         elapsed: started.elapsed(),
+        cutoff_error,
+        root_pid,
+        spawned: true,
+        reap_unproven: !reaped,
     })
 }
 
@@ -407,8 +590,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ran = dir.path().join("ran");
         let mut pid = 0;
-        let mut hook = |p: u32| {
-            pid = p;
+        let mut hook = |child: process::RecordedProcess| {
+            pid = child.pid;
             fail(ErrorCode::Storage, "simulated")
         };
         let hooks = Hooks { on_spawn: Some(&mut hook), ..Hooks::default() };
@@ -417,6 +600,50 @@ mod tests {
         let alive = Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status();
         assert!(!alive.unwrap().success());
         assert!(!ran.exists(), "an unrecorded child must not run anything");
+    }
+
+    #[test]
+    fn slow_group_signal_leaves_teardown_unproven_on_exit_and_gate_abort() {
+        for fail_registration in [false, true] {
+            let (release, blocked) = mpsc::channel();
+            let blocked = std::sync::Arc::new(Mutex::new(blocked));
+            let mut fault = None;
+            let mut on_spawn = |child: process::RecordedProcess| {
+                assert!(!child.start.is_empty());
+                let blocked = std::sync::Arc::clone(&blocked);
+                fault = Some(crate::fault::Fault::set(
+                    "supervisor.kill_group",
+                    &child.pid.to_string(),
+                    move || {
+                        let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                        Ok(())
+                    },
+                ));
+                if fail_registration { fail(ErrorCode::Io, "registration failed") } else { Ok(()) }
+            };
+            let deadline = Instant::now() + Duration::from_millis(600);
+            let out = run_with_proof(
+                sh("exit 0"),
+                SMALL,
+                Hooks { on_spawn: Some(&mut on_spawn), stop_deadline: Some(deadline), ..Hooks::default() },
+            );
+            let elapsed_past_deadline = deadline.elapsed();
+            let _ = release.send(());
+            assert!(fault.is_some());
+            assert!(elapsed_past_deadline < Duration::from_millis(100), "{elapsed_past_deadline:?}");
+            if fail_registration {
+                let failure = out.unwrap_err();
+                assert!(matches!(failure.exit_proof, Some(ProcessExitProof::Indeterminate { .. })));
+                let error = failure.into_error();
+                assert_eq!(error.code(), ErrorCode::ProcessUnconfirmed);
+                assert!(error.message().contains("ERR_IO: registration failed"));
+            } else {
+                let out = out.unwrap();
+                assert_eq!(out.termination, Termination::Exited);
+                assert!(out.reap_unproven);
+                assert_eq!(out.completed("test command").unwrap_err().code(), ErrorCode::ProcessUnconfirmed);
+            }
+        }
     }
 
     #[test]
@@ -533,5 +760,80 @@ mod tests {
         let limits = Limits::new(Duration::from_secs(30), 8 << 20, 4096);
         let out = run(sh("head -c 3000000 /dev/zero"), limits, hooks).unwrap().completed("x").unwrap();
         assert_eq!((out.stdout.len(), seen), (3_000_000, 3_000_000));
+    }
+
+    #[test]
+    fn pre_release_check_aborts_before_start_gate_and_cutoff_runs_before_teardown_on_timeout_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran.txt");
+
+        // 1. Failing pre_release_check AFTER on_spawn MUST kill gated child BEFORE it executes!
+        let mut spawned_pid = 0u32;
+        let mut on_spawn = |child: process::RecordedProcess| {
+            spawned_pid = child.pid;
+            Ok(())
+        };
+        let mut pre_release = || fail(ErrorCode::PolicyDenied, "revoked right before gate release");
+        let err = run(
+            sh(&format!("echo ran > '{}'", marker.display())),
+            SMALL,
+            Hooks {
+                on_spawn: Some(&mut on_spawn),
+                pre_release_check: Some(&mut pre_release),
+                ..Hooks::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PolicyDenied);
+        assert!(spawned_pid > 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!marker.exists(), "child must NEVER execute when pre_release_check fails");
+
+        // 2. On timeout AND cancel, on_cutoff runs BEFORE guard.stop() kills the child!
+        for is_cancel in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let spawned = std::sync::atomic::AtomicU32::new(0);
+            let mut cutoff_saw_alive = false;
+            let mut on_spawn = |child: process::RecordedProcess| {
+                spawned.store(child.pid, Ordering::SeqCst);
+                if is_cancel {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            };
+            let mut on_cutoff = || -> std::result::Result<(), String> {
+                // Verify child is STILL alive when on_cutoff executes (i.e. BEFORE guard.stop())!
+                let pid = spawned.load(Ordering::SeqCst);
+                let alive = Command::new("/bin/ps")
+                    .args(["-p", &pid.to_string(), "-o", "pid="])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                cutoff_saw_alive = alive;
+                Ok(())
+            };
+            let limits = Limits::new(
+                if is_cancel { Duration::from_secs(5) } else { Duration::from_millis(150) },
+                4096,
+                4096,
+            );
+            let out = run(
+                sh("sleep 30"),
+                limits,
+                Hooks {
+                    cancel: Some(&cancel),
+                    on_spawn: Some(&mut on_spawn),
+                    on_cutoff: Some(&mut on_cutoff),
+                    ..Hooks::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                out.termination,
+                if is_cancel { Termination::Cancelled } else { Termination::TimedOut }
+            );
+            assert!(cutoff_saw_alive, "on_cutoff MUST fire BEFORE guard.stop() (is_cancel={is_cancel})");
+            assert!(out.cutoff_error.is_none());
+        }
     }
 }

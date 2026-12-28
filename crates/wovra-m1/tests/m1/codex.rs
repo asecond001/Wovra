@@ -3,11 +3,19 @@
 use crate::support::*;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc};
 use wovra_m1::{
-    CodexConfig, EngineConfig, EngineSpec, ErrorCode, GraphStatus, M1Engine, NodeStatus, TaskGraph,
+    AdapterSettings, CodexConfig, EgressLaunchConfig, EgressProfile, EngineConfig, EngineSpec, ErrorCode,
+    GraphStatus, M1Engine, NodeStatus, TaskGraph,
 };
 
 const KEY: &str = "sk-test-0123456789abcdefghijklmnop";
 const OK: &str = r#"say '{"type":"turn.completed","usage":{"input_tokens":1}}'"#;
+
+fn fake_codex_settings() -> AdapterSettings {
+    AdapterSettings {
+        codex_egress: Some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
+        ..Default::default()
+    }
+}
 
 /// Installs a fake Codex whose behaviour is `body`, then returns an engine using it.
 fn with_codex(f: &Fixture, body: &str) -> Arc<M1Engine> {
@@ -22,7 +30,13 @@ fn with_codex(f: &Fixture, body: &str) -> Arc<M1Engine> {
     let auth = f.dir.join("auth");
     fs::create_dir(&auth).unwrap();
     fs::write(auth.join("auth.json"), format!("{{\"OPENAI_API_KEY\":\"{KEY}\"}}")).unwrap();
-    open(EngineConfig { codex: CodexConfig { binary: Some(bin), auth_home: Some(auth) }, ..f.config() })
+    Arc::new(
+        M1Engine::open_with(
+            EngineConfig { codex: CodexConfig { binary: Some(bin), auth_home: Some(auth) }, ..f.config() },
+            fake_codex_settings(),
+        )
+        .unwrap(),
+    )
 }
 
 fn run(f: &Fixture, e: &M1Engine, verify: Option<&str>) -> TaskGraph {
@@ -92,7 +106,10 @@ fn only_a_clean_completed_turn_counts() {
         let n = &g.nodes[0];
         assert!(n.summary.starts_with(expected.as_str()), "{body}: {}", n.summary);
         assert!(n.candidate_commit.is_none());
-        assert_eq!(g.budget.consumed, 10, "the engine ran, so it is charged");
+        assert_eq!(
+            g.budget.unknown, 10,
+            "the engine ran without verified usage, so budget settles as unknown"
+        );
     }
 }
 
@@ -109,7 +126,7 @@ fn an_engine_that_leaves_a_process_behind_waits_for_the_user() {
         "{}",
         n.summary
     );
-    assert_eq!(g.budget.consumed, 10, "the engine ran, so it is charged");
+    assert_eq!(g.budget.unknown, 10, "the engine ran without verified usage, so budget settles as unknown");
     assert!(
         e.store_dir().join("work").join(n.attempt_id.as_ref().unwrap()).exists(),
         "kept for the decision"
@@ -194,7 +211,7 @@ fn a_run_that_never_started_costs_nothing_and_can_be_repeated() {
     mode(0o700);
     g = again(&e);
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
-    assert_eq!((g.budget.consumed, g.budget.reserved), (10, 0));
+    assert_eq!((g.budget.consumed, g.budget.reserved, g.budget.unknown), (0, 0, 10));
 }
 
 /// The login has no recognisable shape, so only knowing its value can hide it.
@@ -275,7 +292,7 @@ fn a_login_copy_that_cannot_be_removed_stops_the_attempt() {
     assert_eq!(n.status, NodeStatus::Reconciling);
     assert!(n.summary.starts_with("ERR_CREDENTIAL_CLEANUP_FAILED"), "{}", n.summary);
     assert!(n.candidate_commit.is_none() && !e.node_log("g", "w").unwrap().contains("CHECK-RAN"));
-    assert_eq!((g.status, g.budget.consumed), (GraphStatus::Paused, 10));
+    assert_eq!((g.status, g.budget.unknown), (GraphStatus::Paused, 10));
     assert_eq!(
         e.list_graphs(None, None, true).unwrap()["graphs"][0]["id"],
         "g",
@@ -293,10 +310,32 @@ fn a_login_copy_that_cannot_be_removed_stops_the_attempt() {
         codex: CodexConfig { binary: Some(f.dir.join("codex")), auth_home: Some(f.dir.join("auth")) },
         ..f.config()
     };
-    let e = reopen(&config);
+    let e = Arc::new(M1Engine::open_with(config, fake_codex_settings()).unwrap());
     assert!(!left.exists());
     e.retry_node("g", "w").unwrap();
     let g = e.run_graph("g").unwrap();
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
     assert!(e.node_log("g", "w").unwrap().contains("CHECK-RAN"));
+}
+
+#[test]
+fn scheduler_refuses_unbrokered_codex_launch_without_egress_config() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let bin = f.dir.join("codex");
+    fs::write(&bin, "#!/bin/sh\necho SHOULD-NOT-RUN >&2\nexit 0\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let auth = f.dir.join("auth");
+    fs::create_dir(&auth).unwrap();
+    fs::write(auth.join("auth.json"), format!("{{\"OPENAI_API_KEY\":\"{KEY}\"}}")).unwrap();
+    // Default M1Engine::open has codex_egress == None -> MUST fail-closed with ERR_POLICY_DENIED!
+    let e =
+        open(EngineConfig { codex: CodexConfig { binary: Some(bin), auth_home: Some(auth) }, ..f.config() });
+    let g = run(&f, &e, None);
+    assert_eq!(g.nodes[0].status, NodeStatus::Failed);
+    assert!(
+        g.nodes[0].summary.starts_with("ERR_POLICY_DENIED"),
+        "expected ERR_POLICY_DENIED, got: {}",
+        g.nodes[0].summary
+    );
+    assert_eq!(g.budget.consumed, 0, "unbrokered launch refused before spawn costs nothing");
 }
