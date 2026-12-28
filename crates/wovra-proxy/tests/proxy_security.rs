@@ -2,8 +2,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -17,7 +19,7 @@ use tokio::{
 };
 use wovra_proxy::{
     AttemptRegistration, BrokerEndpoint, BudgetSubAllowance, BwrapBridgeConfig, CredentialVault, DnsResolver,
-    EgressProfile, McpToolAccess, McpToolPolicy, ModelPricing, MonotonicClock, PresenceLease,
+    EgressProfile, McpToolAccess, McpToolPolicy, ModelPricing, MonotonicClock, PreDialHook, PresenceLease,
     PricingSchedule, ProviderAuth, ProxyError, ReconciliationDecision, RequestBudgetState, ResumeBoundaryKey,
     SanitizedToolEnv, SeatbeltReadOnlyUdsConfig, SecretString, StrictBrokerConfig, StrictBrokerProxy,
     StrippedAccessToken, SubscriptionAuthGate, SubscriptionConnectProxy, SubscriptionProxyConfig,
@@ -1741,6 +1743,171 @@ async fn strict_broker_total_tokens_only_requires_equal_rates_otherwise_cost_unk
     assert!(matches!(
         snap2.requests.get("req-equal-total"),
         Some(RequestBudgetState::Committed { actual_cost: 20 })
+    ));
+
+    handle.shutdown();
+}
+
+struct PauseSingleRequestHook {
+    target_request_id: String,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl PreDialHook for PauseSingleRequestHook {
+    fn before_dial<'a>(
+        &'a self,
+        _attempt_id: &'a str,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let should_pause = request_id == self.target_request_id;
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            if should_pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn strict_broker_overflow_freeze_aborts_concurrent_reserved_request_before_dial() {
+    let observed_upstream_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let obs_bg = Arc::clone(&observed_upstream_requests);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = upstream_listener.accept().await {
+            let obs = Arc::clone(&obs_bg);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                obs.lock().unwrap().push(req_text);
+                // Return huge usage triggering u64 arithmetic overflow freeze!
+                let body = format!(
+                    r#"{{"id":"b_overflow","usage":{{"input_tokens":1,"output_tokens":{}}}}}"#,
+                    1u64 << 62
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let a_entered = Arc::new(Notify::new());
+    let a_release = Arc::new(Notify::new());
+    let hook = Arc::new(PauseSingleRequestHook {
+        target_request_id: "req-a-paused".into(),
+        entered: Arc::clone(&a_entered),
+        release: Arc::clone(&a_release),
+    });
+
+    let mut vault = CredentialVault::new();
+    vault.insert("openai", ProviderAuth::Bearer(SecretString::new("sk-barrier-race-test")));
+    let mut config = StrictBrokerConfig::new(
+        vault,
+        UpstreamTarget::HttpLocalTestOnly { addr: upstream_addr, host_header: "api.openai.com".into() },
+    );
+    config.pre_dial_hook = Some(hook);
+    let handle = StrictBrokerProxy::start_loopback(config).await.unwrap();
+
+    let mut allowed = BTreeSet::new();
+    allowed.insert("gpt-5.4".to_owned());
+    let token = handle
+        .register_attempt(AttemptRegistration {
+            attempt_id: "att-barrier".into(),
+            workspace_id: "ws-1".into(),
+            provider_id: "openai".into(),
+            fence: 1,
+            policy_generation: 1,
+            allowed_models: allowed,
+            sub_allowance: BudgetSubAllowance::new(500, 200, "pricing-v1").unwrap(),
+        })
+        .unwrap();
+    let eph = token.expose_channel_token().to_owned();
+
+    // 1. Launch Request A; wait deterministically until A holds its reservation right before dial.
+    //    input="req-a" (5+8=13) + max_output_tokens=10 (*4=40) + fixed 10 = 63 reserved.
+    let endpoint_a = handle.endpoint().clone();
+    let eph_a = eph.clone();
+    let req_a_task = tokio::spawn(async move {
+        let req_a = build_post_request(
+            "/v1/responses",
+            &eph_a,
+            1,
+            Some("req-a-paused"),
+            r#"{"model":"gpt-5.4","input":"req-a","max_output_tokens":10}"#,
+        );
+        send_raw_http_over_endpoint(&endpoint_a, &req_a).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), a_entered.notified())
+        .await
+        .expect("Request A did not reach pre-dial barrier");
+
+    // Verify A has reserved 63 units and ZERO requests have dialed upstream yet.
+    let snap_mid = handle.budget_snapshot("att-barrier").unwrap();
+    assert_eq!(snap_mid.reserved_in_flight_units, 63);
+    assert!(matches!(
+        snap_mid.requests.get("req-a-paused"),
+        Some(RequestBudgetState::Reserved { amount: 63 })
+    ));
+    assert_eq!(observed_upstream_requests.lock().unwrap().len(), 0);
+
+    // 2. While A is paused after reservation, run Request B on the SAME attempt to trigger
+    //    overflow freeze + atomic cutoff generation increment!
+    //    input="req-b" (5+8=13) + max_output_tokens=10 (*4=40) + fixed 10 = 63 reserved.
+    let req_b = build_post_request(
+        "/v1/responses",
+        &eph,
+        1,
+        Some("req-b-overflow"),
+        r#"{"model":"gpt-5.4","input":"req-b","max_output_tokens":10}"#,
+    );
+    let resp_b = send_raw_http_over_endpoint(handle.endpoint(), &req_b).await;
+    assert!(resp_b.starts_with("HTTP/1.1 409"), "resp_b={resp_b}");
+    assert!(resp_b.contains("budget_overflow_pending_reconciliation"));
+    assert_eq!(observed_upstream_requests.lock().unwrap().len(), 1);
+
+    // 3. Resume Request A -> MUST abort cleanly BEFORE dialing upstream, release ONLY A's unsent
+    //    reservation, and leave B's overflow charge locked for reconciliation!
+    a_release.notify_one();
+    let resp_a = tokio::time::timeout(Duration::from_secs(2), req_a_task)
+        .await
+        .expect("Request A did not finish after barrier release")
+        .unwrap();
+    assert!(resp_a.starts_with("HTTP/1.1 409"), "resp_a={resp_a}");
+    assert!(resp_a.contains("attempt_frozen_or_cancelled"));
+
+    // Assert ZERO upstream sends occurred for Request A (still exactly 1 — only Request B!).
+    let seen = observed_upstream_requests.lock().unwrap();
+    assert_eq!(seen.len(), 1, "Request A MUST NOT have dialed upstream after freeze!");
+    assert!(seen[0].contains("req-b") && !seen[0].contains("req-a"));
+
+    // Assert A's unsent reservation was cleanly Released, while B's overflow remains locked!
+    let snap_final = handle.budget_snapshot("att-barrier").unwrap();
+    assert_eq!(snap_final.spent_units, 0);
+    assert_eq!(snap_final.reserved_in_flight_units, 0);
+    assert_eq!(snap_final.locked_unknown_units, 63);
+    assert_eq!(snap_final.remaining_units, 437); // 500 - 63
+    assert!(snap_final.frozen_reason.is_some());
+    assert!(matches!(snap_final.requests.get("req-a-paused"), Some(RequestBudgetState::Released)));
+    assert!(matches!(
+        snap_final.requests.get("req-b-overflow"),
+        Some(RequestBudgetState::BudgetOverflowPendingReconciliation {
+            reserved: 63,
+            reported_actual: None,
+            ..
+        })
     ));
 
     handle.shutdown();

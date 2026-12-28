@@ -26,12 +26,14 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
+    future::Future,
     net::SocketAddr,
     path::PathBuf,
+    pin::Pin,
     process::Command,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -1398,6 +1400,16 @@ impl UpstreamTarget {
     }
 }
 
+/// Optional async hook invoked strictly AFTER budget reservation + cutoff capture and BEFORE
+/// dialing upstream (useful for deterministic concurrency/barrier testing).
+pub trait PreDialHook: Send + Sync {
+    fn before_dial<'a>(
+        &'a self,
+        attempt_id: &'a str,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
 /// Configuration for [`StrictBrokerProxy`].
 pub struct StrictBrokerConfig {
     pub vault: CredentialVault,
@@ -1408,6 +1420,7 @@ pub struct StrictBrokerConfig {
     pub mcp_policy: McpToolPolicy,
     pub upstream_connect_timeout: Duration,
     pub upstream_io_timeout: Duration,
+    pub pre_dial_hook: Option<Arc<dyn PreDialHook>>,
 }
 
 impl StrictBrokerConfig {
@@ -1421,6 +1434,7 @@ impl StrictBrokerConfig {
             mcp_policy: McpToolPolicy::new(),
             upstream_connect_timeout: Duration::from_secs(10),
             upstream_io_timeout: Duration::from_secs(60),
+            pre_dial_hook: None,
         }
     }
 }
@@ -1448,6 +1462,57 @@ impl BrokerEndpoint {
 // StrictBrokerProxy Runtime & Handle
 // ---------------------------------------------------------------------------
 
+/// Single lock-protected control state combining attempt liveness, freeze state, budget ledger,
+/// and cutoff generation so reservation + cutoff capture and freeze/revoke + cutoff increment are
+/// strictly atomic with zero race window.
+struct AttemptControl {
+    revoked: bool,
+    stop_line_triggered: bool,
+    cancel_tx: watch::Sender<u64>,
+    ledger: AttemptBudgetLedger,
+}
+
+impl AttemptControl {
+    fn new(sub_allowance: BudgetSubAllowance) -> Self {
+        let (cancel_tx, _cancel_rx) = watch::channel(0u64);
+        Self {
+            revoked: false,
+            stop_line_triggered: false,
+            cancel_tx,
+            ledger: AttemptBudgetLedger::new(sub_allowance),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.revoked && !self.stop_line_triggered && self.ledger.frozen_reason.is_none()
+    }
+
+    fn bump_cutoff_gen(&self) {
+        let next = self.cancel_tx.borrow().wrapping_add(1);
+        let _ = self.cancel_tx.send(next);
+    }
+
+    /// Atomically verifies liveness + freeze state, reserves budget, and subscribes to the
+    /// attempt's cutoff generation under the SAME lock!
+    fn reserve_and_subscribe(
+        &mut self,
+        attempt_id: &str,
+        request_id: &str,
+        amount: u64,
+        policy_gen_rx: watch::Receiver<u64>,
+        attempt_policy_gen: u64,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<(u64, StreamCutoff)> {
+        if self.revoked || self.stop_line_triggered {
+            return Err(ProxyError::AttemptInactive { attempt_id: attempt_id.to_owned() });
+        }
+        let reserved = self.ledger.reserve(request_id, amount)?;
+        let cancel_rx = self.cancel_tx.subscribe();
+        let cutoff = StreamCutoff::new(cancel_rx, policy_gen_rx, attempt_policy_gen, shutdown_rx);
+        Ok((reserved, cutoff))
+    }
+}
+
 struct AttemptRuntime {
     token: SecretString,
     attempt_id: String,
@@ -1456,20 +1521,18 @@ struct AttemptRuntime {
     fence: u64,
     policy_generation: u64,
     allowed_models: BTreeSet<String>,
-    revoked: AtomicBool,
-    stop_line_triggered: AtomicBool,
-    cancel_tx: watch::Sender<u64>,
-    ledger: Mutex<AttemptBudgetLedger>,
+    control: Mutex<AttemptControl>,
 }
 
 impl AttemptRuntime {
     fn is_active(&self) -> bool {
-        !self.revoked.load(Ordering::SeqCst) && !self.stop_line_triggered.load(Ordering::SeqCst)
+        self.control.lock().is_ok_and(|c| c.is_active())
     }
 
     fn abort_all_streams(&self) {
-        let next = self.cancel_tx.borrow().wrapping_add(1);
-        let _ = self.cancel_tx.send(next);
+        if let Ok(ctrl) = self.control.lock() {
+            ctrl.bump_cutoff_gen();
+        }
     }
 }
 
@@ -1481,6 +1544,7 @@ struct BrokerInner {
     pricing_schedule: PricingSchedule,
     upstream_connect_timeout: Duration,
     upstream_io_timeout: Duration,
+    pre_dial_hook: Option<Arc<dyn PreDialHook>>,
     policy_gen_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     attempts: Mutex<HashMap<String, Arc<AttemptRuntime>>>,
@@ -1570,7 +1634,6 @@ impl StrictBrokerHandle {
             }
         }
         let token = generate_ephemeral_token()?;
-        let (cancel_tx, _cancel_rx) = watch::channel(0u64);
         let runtime = Arc::new(AttemptRuntime {
             token: token.clone(),
             attempt_id: reg.attempt_id.clone(),
@@ -1579,10 +1642,7 @@ impl StrictBrokerHandle {
             fence: reg.fence,
             policy_generation: reg.policy_generation,
             allowed_models: reg.allowed_models.clone(),
-            revoked: AtomicBool::new(false),
-            stop_line_triggered: AtomicBool::new(false),
-            cancel_tx,
-            ledger: Mutex::new(AttemptBudgetLedger::new(reg.sub_allowance.clone())),
+            control: Mutex::new(AttemptControl::new(reg.sub_allowance.clone())),
         });
         {
             let mut attempts = self
@@ -1607,25 +1667,29 @@ impl StrictBrokerHandle {
         })
     }
 
-    /// Immediately revokes an attempt, aborting ALL active in-flight streams and rejecting new ones.
+    /// Immediately revokes an attempt, atomically incrementing cutoff generation under the
+    /// attempt control lock to abort ALL active streams and reject new requests.
     pub fn revoke_attempt(&self, attempt_id: &str) -> bool {
         if let Ok(attempts) = self.inner.attempts.lock()
             && let Some(rt) = attempts.get(attempt_id)
+            && let Ok(mut ctrl) = rt.control.lock()
         {
-            rt.revoked.store(true, Ordering::SeqCst);
-            rt.abort_all_streams();
+            ctrl.revoked = true;
+            ctrl.bump_cutoff_gen();
             return true;
         }
         false
     }
 
-    /// Immediately triggers the attempt stop-line, aborting ALL active streams and rejecting new ones.
+    /// Immediately triggers the attempt stop-line, atomically incrementing cutoff generation under
+    /// the attempt control lock to abort ALL active streams and reject new requests.
     pub fn trigger_stop_line(&self, attempt_id: &str) -> bool {
         if let Ok(attempts) = self.inner.attempts.lock()
             && let Some(rt) = attempts.get(attempt_id)
+            && let Ok(mut ctrl) = rt.control.lock()
         {
-            rt.stop_line_triggered.store(true, Ordering::SeqCst);
-            rt.abort_all_streams();
+            ctrl.stop_line_triggered = true;
+            ctrl.bump_cutoff_gen();
             return true;
         }
         false
@@ -1635,6 +1699,13 @@ impl StrictBrokerHandle {
     /// bound to an older generation and rejecting subsequent requests from stale attempts.
     pub fn bump_policy_generation(&self, new_generation: u64) {
         let _ = self.inner.policy_gen_tx.send(new_generation);
+        if let Ok(attempts) = self.inner.attempts.lock() {
+            for rt in attempts.values() {
+                if rt.policy_generation != new_generation {
+                    rt.abort_all_streams();
+                }
+            }
+        }
     }
 
     /// Authorizes an external MCP tool invocation on the proxy path.
@@ -1664,8 +1735,8 @@ impl StrictBrokerHandle {
     pub fn budget_snapshot(&self, attempt_id: &str) -> Option<BudgetSnapshot> {
         let attempts = self.inner.attempts.lock().ok()?;
         let rt = attempts.get(attempt_id)?;
-        let ledger = rt.ledger.lock().ok()?;
-        Some(ledger.snapshot())
+        let ctrl = rt.control.lock().ok()?;
+        Some(ctrl.ledger.snapshot())
     }
 
     /// Explicitly reconciles a `CostUnknown` OR `BudgetOverflowPendingReconciliation` request
@@ -1684,11 +1755,11 @@ impl StrictBrokerHandle {
         let rt = attempts
             .get(attempt_id)
             .ok_or_else(|| ProxyError::AttemptInactive { attempt_id: attempt_id.to_owned() })?;
-        let mut ledger =
-            rt.ledger.lock().map_err(|_| ProxyError::InvalidConfig("budget lock poisoned".into()))?;
-        let res = ledger.reconcile_pending_request(request_id, decision);
+        let mut ctrl =
+            rt.control.lock().map_err(|_| ProxyError::InvalidConfig("control lock poisoned".into()))?;
+        let res = ctrl.ledger.reconcile_pending_request(request_id, decision);
         if matches!(res, Err(ProxyError::BudgetOverflowPendingReconciliation { .. })) {
-            rt.abort_all_streams();
+            ctrl.bump_cutoff_gen();
         }
         res
     }
@@ -1743,6 +1814,7 @@ impl StrictBrokerProxy {
             pricing_schedule: config.pricing_schedule,
             upstream_connect_timeout: config.upstream_connect_timeout,
             upstream_io_timeout: config.upstream_io_timeout,
+            pre_dial_hook: config.pre_dial_hook,
             policy_gen_tx,
             shutdown_tx,
             attempts: Mutex::new(HashMap::new()),
@@ -1992,18 +2064,32 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
         return;
     };
 
-    // 2. Validate active attempt status (revocation / stop-line).
-    if !attempt.is_active() {
-        write_json_error(
-            &mut client,
-            403,
-            "attempt_inactive",
-            &format!(
-                "attempt '{}' in workspace '{}' has been revoked or stop-line triggered",
-                attempt.attempt_id, attempt.workspace_id
-            ),
-        )
-        .await;
+    // 2. Validate active attempt status (revocation / stop-line / budget overflow freeze).
+    let early_status: std::result::Result<(), (u16, &'static str, String)> = match attempt.control.lock() {
+        Ok(ctrl) => {
+            if ctrl.revoked || ctrl.stop_line_triggered {
+                Err((
+                    403,
+                    "attempt_inactive",
+                    format!(
+                        "attempt '{}' in workspace '{}' has been revoked or stop-line triggered",
+                        attempt.attempt_id, attempt.workspace_id
+                    ),
+                ))
+            } else if let Some(reason) = &ctrl.ledger.frozen_reason {
+                Err((
+                    409,
+                    "budget_overflow_frozen",
+                    format!("attempt budget is frozen pending reconciliation: {reason}"),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(_) => Err((500, "internal_error", "control lock poisoned".into())),
+    };
+    if let Err((status, code, msg)) = early_status {
+        write_json_error(&mut client, status, code, &msg).await;
         return;
     }
 
@@ -2123,12 +2209,35 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
         }
     };
 
-    let reserve_result: Result<u64> = match attempt.ledger.lock() {
-        Ok(mut ledger) => ledger.reserve(&request_id, reserve_units),
-        Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
+    // Atomically verify liveness + freeze state, reserve budget, AND capture the cutoff
+    // generation inside the SAME lock so no concurrent overflow freeze, revoke, or stop-line can
+    // slip between reservation and cutoff subscription!
+    let reserve_result: Result<(u64, StreamCutoff)> = match attempt.control.lock() {
+        Ok(mut ctrl) => ctrl.reserve_and_subscribe(
+            &attempt.attempt_id,
+            &request_id,
+            reserve_units,
+            inner.policy_gen_tx.subscribe(),
+            attempt.policy_generation,
+            inner.shutdown_tx.subscribe(),
+        ),
+        Err(_) => Err(ProxyError::InvalidConfig("control lock poisoned".into())),
     };
-    let _reserved_amount = match reserve_result {
-        Ok(amt) => amt,
+    let (_reserved_amount, mut cutoff) = match reserve_result {
+        Ok(pair) => pair,
+        Err(ProxyError::AttemptInactive { .. }) => {
+            write_json_error(
+                &mut client,
+                403,
+                "attempt_inactive",
+                &format!(
+                    "attempt '{}' in workspace '{}' has been revoked or stop-line triggered",
+                    attempt.attempt_id, attempt.workspace_id
+                ),
+            )
+            .await;
+            return;
+        }
         Err(ProxyError::AttemptBudgetFrozen { reason }) => {
             write_json_error(
                 &mut client,
@@ -2244,17 +2353,22 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
     outbound_req.extend_from_slice(b"\r\n");
     outbound_req.extend_from_slice(&canonical_body);
 
-    // 9. Connect to pinned upstream & stream with instant cutoff supervision.
-    let mut cutoff = StreamCutoff::new(
-        attempt.cancel_tx.subscribe(),
-        inner.policy_gen_tx.subscribe(),
-        attempt.policy_generation,
-        inner.shutdown_tx.subscribe(),
-    );
+    // Optional pre-dial hook (e.g. for deterministic barrier concurrency tests).
+    if let Some(hook) = &inner.pre_dial_hook {
+        hook.before_dial(&attempt.attempt_id, &request_id).await;
+    }
 
-    if !attempt.is_active() || cutoff.is_already_triggered() {
+    // 9. Verify the captured cutoff generation & active/unfrozen state BEFORE dialing upstream.
+    //    If cut off before any upstream dial, cleanly release ONLY this unsent reservation!
+    if cutoff.is_already_triggered() || !attempt.is_active() {
         release_reservation(&attempt, &request_id);
-        write_json_error(&mut client, 403, "attempt_cancelled", "attempt cancelled").await;
+        write_json_error(
+            &mut client,
+            409,
+            "attempt_frozen_or_cancelled",
+            "attempt was frozen, revoked, stop-lined, or policy-bumped before upstream dial",
+        )
+        .await;
         return;
     }
 
@@ -2317,33 +2431,47 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
     match outcome {
         RelayOutcome::Completed { status, reported_usage, verified_zero_bill, buffered_response } => {
             // Determine verifiable actual cost; NEVER fabricate `Committed(reserved)` or assume `0`!
+            // Publish cutoff generation increment INSIDE the SAME control lock on any overflow
+            // freeze BEFORE releasing the lock!
             let settle_result: Result<bool> = if verified_zero_bill && reported_usage.is_none() {
-                match attempt.ledger.lock() {
-                    Ok(mut ledger) => ledger.commit(&request_id, 0, None).map(|()| true),
-                    Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
+                match attempt.control.lock() {
+                    Ok(mut ctrl) => {
+                        let res = ctrl.ledger.commit(&request_id, 0, None);
+                        if matches!(res, Err(ProxyError::BudgetOverflowPendingReconciliation { .. })) {
+                            ctrl.bump_cutoff_gen();
+                        }
+                        res.map(|()| true)
+                    }
+                    Err(_) => Err(ProxyError::InvalidConfig("control lock poisoned".into())),
                 }
             } else if let Some(usage) = reported_usage {
                 let evidence = usage.evidence_string();
                 match inner.pricing_schedule.compute_actual_cost(&model, &usage) {
-                    Ok(actual_cost) => match attempt.ledger.lock() {
-                        Ok(mut ledger) => {
-                            ledger.commit(&request_id, actual_cost, Some(evidence)).map(|()| true)
+                    Ok(actual_cost) => match attempt.control.lock() {
+                        Ok(mut ctrl) => {
+                            let res = ctrl.ledger.commit(&request_id, actual_cost, Some(evidence));
+                            if matches!(res, Err(ProxyError::BudgetOverflowPendingReconciliation { .. })) {
+                                ctrl.bump_cutoff_gen();
+                            }
+                            res.map(|()| true)
                         }
-                        Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
+                        Err(_) => Err(ProxyError::InvalidConfig("control lock poisoned".into())),
                     },
                     Err(ProxyError::BudgetArithmeticOverflow(msg)) => {
                         // Arithmetic overflow computing actual cost MUST follow the EXACT SAME
-                        // atomic freeze + active-stream cancellation path as representable overflow!
-                        match attempt.ledger.lock() {
-                            Ok(mut ledger) => ledger
-                                .record_overflow_freeze(
+                        // atomic freeze + cutoff-generation increment under the control lock!
+                        match attempt.control.lock() {
+                            Ok(mut ctrl) => {
+                                let res = ctrl.ledger.record_overflow_freeze(
                                     &request_id,
                                     None,
                                     Some(evidence),
                                     format!("actual cost arithmetic overflow: {msg}"),
-                                )
-                                .map(|()| true),
-                            Err(_) => Err(ProxyError::InvalidConfig("budget lock poisoned".into())),
+                                );
+                                ctrl.bump_cutoff_gen();
+                                res.map(|()| true)
+                            }
+                            Err(_) => Err(ProxyError::InvalidConfig("control lock poisoned".into())),
                         }
                     }
                     Err(ProxyError::AmbiguousUsageAccounting(msg)) => {
@@ -2385,8 +2513,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client:
                     reserved,
                     reported_actual,
                 }) => {
-                    // Freeze attempt immediately from further activity!
-                    attempt.abort_all_streams();
+                    // Cutoff generation was ALREADY published atomically inside the control lock!
                     if buffered_response.is_some() {
                         write_json_error(
                             &mut client,
@@ -2471,14 +2598,14 @@ fn is_safe_forward_response_header(name: &str) -> bool {
 }
 
 fn release_reservation(attempt: &AttemptRuntime, request_id: &str) {
-    if let Ok(mut ledger) = attempt.ledger.lock() {
-        let _ = ledger.release(request_id);
+    if let Ok(mut ctrl) = attempt.control.lock() {
+        let _ = ctrl.ledger.release(request_id);
     }
 }
 
 fn mark_cost_unknown(attempt: &AttemptRuntime, request_id: &str, reason: impl Into<String>) {
-    if let Ok(mut ledger) = attempt.ledger.lock() {
-        let _ = ledger.mark_cost_unknown(request_id, reason);
+    if let Ok(mut ctrl) = attempt.control.lock() {
+        let _ = ctrl.ledger.mark_cost_unknown(request_id, reason);
     }
 }
 

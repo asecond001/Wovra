@@ -38,7 +38,7 @@ pub use probe::{MacosSeatbeltProbeReport, run_macos_seatbelt_uds_probe};
 pub use strict_broker::{
     AllowedRoute, AnthropicMessageV1, AttemptChannelToken, AttemptRegistration, BrokerEndpoint,
     BudgetSnapshot, BudgetSubAllowance, ChatCompletionsRequestV1, ChatMessageV1, CredentialVault,
-    MessagesRequestV1, ModelPricing, PricingSchedule, ProviderAuth, ReconciliationDecision,
+    MessagesRequestV1, ModelPricing, PreDialHook, PricingSchedule, ProviderAuth, ReconciliationDecision,
     RequestBudgetState, ResponsesInputV1, ResponsesMessageV1, ResponsesRequestV1, SanitizedToolEnv,
     SecretString, StrictBrokerConfig, StrictBrokerHandle, StrictBrokerProxy, UpstreamTarget,
     ValidatedRouteRequest, default_official_routes, redact_secrets,
