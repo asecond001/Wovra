@@ -4066,11 +4066,11 @@ fn m1_migration_audit_op_specific_classification_and_contiguous_shared_ids() {
 
     {
         let conn = Connection::open(&m1_path).unwrap();
-        // Insert a `memory_reject` whose target is `'usr-live'` — an UNRESOLVED proposal ID that
-        // collides with the shared `m1_memory` row `'usr-live'`! Must NOT fall back to m1_memory!
+        // Insert a `memory_reject` whose target is `'usr-1'` — an UNRESOLVED proposal ID that
+        // collides with the shared `m1_memory` row `'usr-1'`! Must NOT fall back to m1_memory!
         conn.execute(
             "INSERT INTO m1_audit (at_ms, actor, action, target, allowed, reason)
-             VALUES (60, 'user', 'memory_reject', 'usr-live', 1, 'colliding unresolved proposal id')",
+             VALUES (60, 'user', 'memory_reject', 'usr-1', 1, 'colliding unresolved proposal id')",
             [],
         )
         .unwrap();
@@ -4116,11 +4116,11 @@ fn m1_migration_audit_op_specific_classification_and_contiguous_shared_ids() {
     };
     assert_eq!(report.stage, "switched");
 
-    // Colliding `memory_reject` targeting `'usr-live'` MUST NOT appear in HomeDb.audit!
+    // Colliding `memory_reject` targeting `'usr-1'` MUST NOT appear in HomeDb.audit!
     let leaked_collide: i64 = home
         .connection()
         .query_row(
-            "SELECT COUNT(*) FROM audit WHERE action = 'memory_reject' AND target = 'usr-live'",
+            "SELECT COUNT(*) FROM audit WHERE action = 'memory_reject' AND target = 'usr-1'",
             [],
             |r| r.get(0),
         )
@@ -4140,7 +4140,7 @@ fn m1_migration_audit_op_specific_classification_and_contiguous_shared_ids() {
 
     // Both unresolved/private rows ARE preserved locally in PrivateMemoryDb.
     let priv_audits = pdb.audit_rows().unwrap();
-    assert!(priv_audits.iter().any(|a| a.action == "memory_reject" && a.target == "usr-live"));
+    assert!(priv_audits.iter().any(|a| a.action == "memory_reject" && a.target == "usr-1"));
     assert!(priv_audits.iter().any(|a| a.action == "memory_approve" && a.target == "user"));
     assert!(priv_audits.iter().any(|a| a.action == "memory_approve" && a.target == "pprop-approved"));
 
@@ -5077,4 +5077,234 @@ fn home_db_v2_to_v3_migrates_feed_snapshot_preserving_cursors_grants_and_h_plus_
         migrated.feed_snapshot_page(&who, &v2_snap.snapshot_id, "", now(150)).unwrap().is_ok(),
         "migrated v2 snapshot cursor must remain usable alongside new 1024-byte snapshot"
     );
+}
+
+// =========================================================================
+// Round-4 Astra Re-review Regression Tests (P1 #1 & P1 #2 in m1_migrate.rs)
+// =========================================================================
+
+/// Round-4 P1 #1: Final verification MUST include `m1_scrub` and `m1_memory_revision` scope
+/// accounting rows and exact total `import_row` count — deleting `m1_memory_revision`, zeroing
+/// `m1_scrub.entry_digest`, or adding an extra accounting row after `AfterVerifyBeforeSwitch`
+/// MUST block switching!
+#[test]
+fn m1_migration_verifies_scope_accounting_rows_m1_scrub_and_m1_memory_revision_before_switch() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let m1_path = tmp.path().join("m1.db");
+    create_sample_m1_db(&m1_path, &repo_dir);
+
+    let mut device_map = BTreeMap::new();
+    device_map.insert("dev-local".into(), "dev-home-1".into());
+
+    for (label, sql) in [
+        (
+            "delete-mem-rev",
+            "DELETE FROM import_row WHERE source_binding_id = ?1 AND source_table = 'm1_memory_revision'",
+        ),
+        (
+            "zero-scrub-digest",
+            "UPDATE import_row SET entry_digest = zeroblob(32)
+             WHERE source_binding_id = ?1 AND source_table = 'm1_scrub'",
+        ),
+        (
+            "extra-scrub-row",
+            "INSERT INTO import_row (source_binding_id, source_table, source_row_id, source_version, entry_digest, disposition, target_id)
+             VALUES (?1, 'm1_scrub', 'project:rogue', 1, zeroblob(32), 'split_watermark', 'project:rogue')",
+        ),
+    ] {
+        let run_dir = TempDir::new().unwrap();
+        let ks = Arc::new(MemoryMasterKeyStore::new());
+        let mut home = init_home(
+            &run_dir.path().join("home"),
+            &format!("ws-r4p1-{label}"),
+            &format!("home-r4p1-{label}"),
+            vec![device("dev-home-1", &[Role::Manage, Role::Read])],
+        );
+        let mut pdb =
+            PrivateMemoryDb::open(run_dir.path().join("private.db"), "dev-home-1", Durability::Off, ks)
+                .unwrap();
+        let binding = format!("bind-r4p1-{label}");
+        assert!(
+            migrate_m1_db_scope_first_with_fault(
+                &m1_path,
+                &mut home,
+                &mut pdb,
+                &device_map,
+                &binding,
+                Some(M1MigrationFault::AfterVerifyBeforeSwitch),
+            )
+            .is_err()
+        );
+
+        let changed = home.connection().execute(sql, [&binding]).unwrap();
+        assert!(changed >= 1, "tamper SQL for {label} should modify at least 1 row");
+
+        let resume = migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, &binding);
+        assert!(
+            resume.is_err(),
+            "resume MUST reject tampered scope accounting ({label}) before switching!"
+        );
+        let stage: String = home
+            .connection()
+            .query_row("SELECT stage FROM import_run WHERE source_binding_id = ?1", [&binding], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_ne!(stage, "switched");
+    }
+}
+
+/// Round-4 P1 #2: Relabeling an inserted row as `skipped_existing` (with or without mutating its
+/// body to `{}`) MUST be caught against immutable frozen import decisions, AND even legitimately
+/// pre-existing `skipped_existing` rows MUST have their target body hashes re-verified inside the
+/// same `BEGIN IMMEDIATE` transaction that commits `stage = 'switched'`!
+#[test]
+fn m1_migration_freezes_decisions_rejects_skipped_existing_relabel_and_verifies_preexisting_bodies() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let m1_path = tmp.path().join("m1.db");
+    create_sample_m1_db(&m1_path, &repo_dir);
+
+    let mut device_map = BTreeMap::new();
+    device_map.insert("dev-local".into(), "dev-home-1".into());
+
+    // 1. Relabel inserted memory `usr-1` -> `skipped_existing` AND mutate its body to `{}` -> REJECTED!
+    {
+        let run_dir = TempDir::new().unwrap();
+        let ks = Arc::new(MemoryMasterKeyStore::new());
+        let mut home = init_home(
+            &run_dir.path().join("home"),
+            "ws-r4p2-a",
+            "home-r4p2-a",
+            vec![device("dev-home-1", &[Role::Manage, Role::Read])],
+        );
+        let mut pdb =
+            PrivateMemoryDb::open(run_dir.path().join("private.db"), "dev-home-1", Durability::Off, ks)
+                .unwrap();
+        assert!(
+            migrate_m1_db_scope_first_with_fault(
+                &m1_path,
+                &mut home,
+                &mut pdb,
+                &device_map,
+                "bind-r4p2-a",
+                Some(M1MigrationFault::AfterVerifyBeforeSwitch),
+            )
+            .is_err()
+        );
+        let changed_imp = home
+            .connection()
+            .execute(
+                "UPDATE import_row SET disposition = 'skipped_existing'
+                 WHERE source_binding_id = 'bind-r4p2-a' AND source_table = 'm1_memory' AND source_row_id = 'usr-1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed_imp, 1);
+        let changed_mem =
+            home.connection().execute("UPDATE memory SET body = '{}' WHERE memory_id = 'usr-1'", []).unwrap();
+        assert_eq!(changed_mem, 1);
+        let resume = migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, "bind-r4p2-a");
+        assert!(resume.is_err(), "relabeling inserted row to skipped_existing + blanking body must fail");
+        let stage: String = home
+            .connection()
+            .query_row("SELECT stage FROM import_run WHERE source_binding_id = 'bind-r4p2-a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_ne!(stage, "switched");
+    }
+
+    // 2. Relabel inserted memory `usr-1` -> `skipped_existing` ALONE (body untouched) -> STILL REJECTED!
+    {
+        let run_dir = TempDir::new().unwrap();
+        let ks = Arc::new(MemoryMasterKeyStore::new());
+        let mut home = init_home(
+            &run_dir.path().join("home"),
+            "ws-r4p2-b",
+            "home-r4p2-b",
+            vec![device("dev-home-1", &[Role::Manage, Role::Read])],
+        );
+        let mut pdb =
+            PrivateMemoryDb::open(run_dir.path().join("private.db"), "dev-home-1", Durability::Off, ks)
+                .unwrap();
+        assert!(
+            migrate_m1_db_scope_first_with_fault(
+                &m1_path,
+                &mut home,
+                &mut pdb,
+                &device_map,
+                "bind-r4p2-b",
+                Some(M1MigrationFault::AfterVerifyBeforeSwitch),
+            )
+            .is_err()
+        );
+        let changed_imp = home
+            .connection()
+            .execute(
+                "UPDATE import_row SET disposition = 'skipped_existing'
+                 WHERE source_binding_id = 'bind-r4p2-b' AND source_table = 'm1_memory' AND source_row_id = 'usr-1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed_imp, 1);
+        let resume = migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, "bind-r4p2-b");
+        assert!(
+            resume.is_err(),
+            "relabeling inserted row to skipped_existing must fail against frozen decision"
+        );
+    }
+
+    // 3. Legitimately pre-existing `skipped_existing` memory: tampering its body to `{}` fails;
+    //    untampered legitimate `skipped_existing` switches cleanly!
+    {
+        let run_dir = TempDir::new().unwrap();
+        let ks = Arc::new(MemoryMasterKeyStore::new());
+        let mut home = init_home(
+            &run_dir.path().join("home"),
+            "ws-r4p2-c",
+            "home-r4p2-c",
+            vec![device("dev-home-1", &[Role::Manage, Role::Read])],
+        );
+        let pre_body =
+            json!({"title":"Pre-existing","content":"Already in Home","allowed_models":[]}).to_string();
+        home.connection()
+            .execute(
+                "INSERT INTO memory (memory_id, scope_kind, scope_id, dedup_key, version, tombstoned, expires_at_ms, scrub_gen, body)
+                 VALUES ('usr-1', 'user', '', 'dk-pre', 10, 0, NULL, NULL, ?1)",
+                [&pre_body],
+            )
+            .unwrap();
+        let mut pdb =
+            PrivateMemoryDb::open(run_dir.path().join("private.db"), "dev-home-1", Durability::Off, ks)
+                .unwrap();
+        assert!(
+            migrate_m1_db_scope_first_with_fault(
+                &m1_path,
+                &mut home,
+                &mut pdb,
+                &device_map,
+                "bind-r4p2-c",
+                Some(M1MigrationFault::AfterVerifyBeforeSwitch),
+            )
+            .is_err()
+        );
+        // Tamper the pre-existing memory body to `{}` -> resume MUST detect and block switch!
+        let changed_mem =
+            home.connection().execute("UPDATE memory SET body = '{}' WHERE memory_id = 'usr-1'", []).unwrap();
+        assert_eq!(changed_mem, 1);
+        let tampered = migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, "bind-r4p2-c");
+        assert!(tampered.is_err(), "mutating body of legitimately skipped_existing row must block switch");
+
+        // Restore original pre-existing body -> resume now switches cleanly!
+        home.connection()
+            .execute("UPDATE memory SET body = ?1 WHERE memory_id = 'usr-1'", [&pre_body])
+            .unwrap();
+        let ok =
+            migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, "bind-r4p2-c").unwrap();
+        assert!(matches!(ok, M1MigrationOutcome::Completed(r) if r.stage == "switched"));
+    }
 }

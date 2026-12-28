@@ -376,6 +376,8 @@ pub struct PrivateAuditRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateImportLedgerSummary {
     pub whole_db_digest: String,
+    #[serde(default)]
+    pub frozen_decisions_digest: String,
     pub private_memory_count: u64,
     pub private_proposal_count: u64,
     pub private_audit_count: u64,

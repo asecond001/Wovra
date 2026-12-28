@@ -196,9 +196,47 @@ pub fn migrate_m1_db_scope_first_with_fault(
     let now_ms = wall_ms();
     let plan = build_migration_plan(&m1, &frozen_path, private_db.device_id(), device_map, now_ms)?;
 
-    // 3. Stage: frozen
+    // 3. Stage: frozen — compute and persist immutable frozen import decisions (independent of
+    //    mutable `HomeDb.import_row`), bind their SHA-256 digest in `PrivateMemoryDb`, and
+    //    initialize `import_run` atomically before any batch writes!
+    let decisions_path = frozen_decisions_path(private_db.db_path(), binding_id);
+    let existing_home_stage = load_home_import_stage(home_db.connection(), binding_id)?;
+    let (frozen_decisions, decisions_digest) = if existing_home_stage.is_none() {
+        let tx = Transaction::new_unchecked(home_db.connection(), TransactionBehavior::Immediate)?;
+        let decisions = compute_frozen_decisions(&tx, &plan)?;
+        let digest = persist_frozen_decisions(&decisions_path, &decisions)?;
+        let private_summary = PrivateImportLedgerSummary {
+            whole_db_digest: plan.whole_db_digest.clone(),
+            frozen_decisions_digest: digest.clone(),
+            private_memory_count: plan.private_memories.len() as u64,
+            private_proposal_count: plan.private_proposals.len() as u64,
+            private_audit_count: plan.private_audits.len() as u64,
+            quarantined_count: plan.local_quarantine.len() as u64,
+            private_revision: plan.old_memory_revision,
+            private_erased_through_gen: plan.old_scrub_done_gen,
+        };
+        private_db.upsert_import_run(binding_id, "frozen", &private_summary)?;
+        tx.execute(
+            "INSERT INTO import_run (source_binding_id, device_id, shared_export_digest, last_batch_no, stage, shared_counts_json)
+             VALUES (?1, ?2, ?3, 0, 'frozen', ?4)",
+            params![binding_id, private_db.device_id(), &plan.shared_export_digest[..], plan.shared_counts_json],
+        )?;
+        tx.commit()?;
+        (decisions, digest)
+    } else {
+        // Verify digest matches previous run on resume (prevents mismatched source DB).
+        verify_home_import_run_digest(home_db.connection(), binding_id, &plan.shared_export_digest)?;
+        let Some((_, ref recorded)) = existing_private_run else {
+            return Err(StoreError::Corrupt(format!(
+                "missing private_import_run on resume for '{binding_id}'"
+            )));
+        };
+        let decisions = load_and_verify_frozen_decisions(&decisions_path, &recorded.frozen_decisions_digest)?;
+        (decisions, recorded.frozen_decisions_digest.clone())
+    };
     let private_summary = PrivateImportLedgerSummary {
         whole_db_digest: plan.whole_db_digest.clone(),
+        frozen_decisions_digest: decisions_digest,
         private_memory_count: plan.private_memories.len() as u64,
         private_proposal_count: plan.private_proposals.len() as u64,
         private_audit_count: plan.private_audits.len() as u64,
@@ -206,24 +244,6 @@ pub fn migrate_m1_db_scope_first_with_fault(
         private_revision: plan.old_memory_revision,
         private_erased_through_gen: plan.old_scrub_done_gen,
     };
-
-    let existing_home_stage = load_home_import_stage(home_db.connection(), binding_id)?;
-    if existing_home_stage.is_none() {
-        private_db.upsert_import_run(binding_id, "frozen", &private_summary)?;
-        init_home_import_run(
-            home_db,
-            binding_id,
-            private_db.device_id(),
-            &plan.shared_export_digest,
-            &plan.shared_counts_json,
-        )?;
-    } else {
-        // Verify digest matches previous run on resume (prevents mismatched source DB).
-        verify_home_import_run_digest(home_db.connection(), binding_id, &plan.shared_export_digest)?;
-        if private_db.load_import_run(binding_id)?.is_none() {
-            private_db.upsert_import_run(binding_id, "frozen", &private_summary)?;
-        }
-    }
     if fault == Some(M1MigrationFault::AfterFreeze) {
         return Err(StoreError::Crashed(crate::Fault::AfterCommit));
     }
@@ -250,13 +270,10 @@ pub fn migrate_m1_db_scope_first_with_fault(
             return Err(StoreError::Crashed(crate::Fault::AfterCommit));
         }
         verify_private_rows_exact(private_db, &plan)?;
-        verify_home_rows_exact(home_db.connection(), binding_id, &plan)?;
-        finalize_home_verification(home_db, binding_id, &plan)?;
+        finalize_home_verification(home_db, binding_id, &plan, &frozen_decisions)?;
     } else {
-        // Re-verify persisted bodies and hashes unconditionally before switching (e.g. resume after
-        // `AfterVerifyBeforeSwitch`).
+        // Re-verify PrivateMemoryDb before final atomic Home verify+switch.
         verify_private_rows_exact(private_db, &plan)?;
-        verify_home_rows_exact(home_db.connection(), binding_id, &plan)?;
     }
 
     if stage_rank_private(&private_db.load_import_run(binding_id)?.map(|(s, _)| s).unwrap_or_default())
@@ -269,8 +286,10 @@ pub fn migrate_m1_db_scope_first_with_fault(
         return Err(StoreError::Crashed(crate::Fault::AfterCommit));
     }
 
-    // 6. Stage: switched (final commit).
-    advance_home_stage_if_below(home_db, binding_id, "switched")?;
+    // 6. Stage: switched — execute ALL final Home verification checks (including `m1_scrub`,
+    //    `m1_memory_revision`, frozen dispositions, and target body hashes) AND transition to
+    //    `stage = 'switched'` atomically inside ONE `BEGIN IMMEDIATE` transaction!
+    verify_and_switch_home_tx(home_db, binding_id, &plan, &frozen_decisions)?;
     let final_stage =
         load_home_import_stage(home_db.connection(), binding_id)?.unwrap_or_else(|| "switched".to_owned());
 
@@ -1425,6 +1444,344 @@ fn frozen_snapshot_path(private_db_path: &Path, binding_id: &str) -> std::path::
     dir.join(format!(".m1-frozen-{}.db", &digest[..24]))
 }
 
+fn frozen_decisions_path(private_db_path: &Path, binding_id: &str) -> std::path::PathBuf {
+    let dir = private_db_path.parent().unwrap_or_else(|| Path::new("."));
+    let digest = hex(&framed_digest("wovra/m1-freeze-path/v1", &[binding_id.as_bytes()]));
+    dir.join(format!(".m1-frozen-{}.decisions.json", &digest[..24]))
+}
+
+/// Pre-existing target row state in `HomeDb` captured BEFORE batch writes, justifying a
+/// `skipped_existing` disposition and verified against the live `HomeDb` row before switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum PreexistingTargetEvidence {
+    Memory {
+        version: u64,
+        tombstoned: bool,
+        body_hash: String,
+    },
+    Proposal {
+        state: i32,
+        version: u64,
+        content_digest_hex: String,
+        body_hash: String,
+    },
+    Buddy {
+        body_hash: String,
+    },
+    Persona {
+        body_hash: String,
+    },
+    RepoBinding {
+        trusted_root_oid: String,
+        object_format: String,
+        canonical_root: String,
+        baseline_commit: String,
+        verified_at_ms: u64,
+        body_hash: String,
+    },
+}
+
+/// Immutable per-row expected import decision frozen before any Home batch writes run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FrozenRowDecision {
+    expected_disposition: String,
+    expected_target_id: Option<String>,
+    preexisting: Option<PreexistingTargetEvidence>,
+}
+
+/// Immutable decision map keyed by `"<source_table>:<source_row_id>:<source_version>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FrozenImportDecisions {
+    entries: BTreeMap<String, FrozenRowDecision>,
+}
+
+fn decision_key(source_table: &str, source_row_id: &str, source_version: u64) -> String {
+    format!("{source_table}:{source_row_id}:{source_version}")
+}
+
+/// Computes the exact expected per-row import decisions from the pre-migration `HomeDb` state
+/// BEFORE any Home batch writes execute.
+fn compute_frozen_decisions(conn: &Connection, plan: &MigrationPlan) -> Result<FrozenImportDecisions> {
+    let mut entries = BTreeMap::new();
+    let mut planned_live_dedups: BTreeMap<(String, String, String), String> = BTreeMap::new();
+    let mut planned_revocations: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for batch in &plan.batches {
+        for (entry, _) in &batch.entries {
+            let (source_table, source_row_id, source_version) = entry.source_key();
+            let key = decision_key(source_table, &source_row_id, source_version);
+            let decision = match entry {
+                SharedEntry::MemoryLive { memory_id, scope_kind, scope_id, dedup_key, version, .. } => {
+                    let existing: Option<(i64, i64, String)> = conn
+                        .prepare_cached("SELECT version, tombstoned, body FROM memory WHERE memory_id = ?1")?
+                        .query_row([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .optional()?;
+                    if let Some((ver, tomb, body)) = existing
+                        && (tomb != 0 || (*version as i64) <= ver)
+                    {
+                        let body_hash = if tomb != 0 {
+                            hex(&framed_digest("wovra/m1-body-verify/v1", &[body.as_bytes()]))
+                        } else {
+                            hex(&canonical_json_str_hash(&body)?)
+                        };
+                        FrozenRowDecision {
+                            expected_disposition: "skipped_existing".into(),
+                            expected_target_id: Some(memory_id.clone()),
+                            preexisting: Some(PreexistingTargetEvidence::Memory {
+                                version: ver as u64,
+                                tombstoned: tomb != 0,
+                                body_hash,
+                            }),
+                        }
+                    } else {
+                        let dedup_tuple = (scope_kind.clone(), scope_id.clone(), dedup_key.clone());
+                        let dup_in_db: Option<String> = conn
+                            .prepare_cached(
+                                "SELECT memory_id FROM memory
+                                 WHERE scope_kind = ?1 AND scope_id = ?2 AND dedup_key = ?3 AND tombstoned = 0 AND memory_id <> ?4",
+                            )?
+                            .query_row([scope_kind, scope_id, dedup_key, memory_id], |r| r.get(0))
+                            .optional()?;
+                        let dup_in_plan =
+                            planned_live_dedups.get(&dedup_tuple).is_some_and(|other| other != memory_id);
+                        if dup_in_db.is_some() || dup_in_plan {
+                            FrozenRowDecision {
+                                expected_disposition: "dedup_to_proposal".into(),
+                                expected_target_id: Some(format!("imp-dedup-{memory_id}")),
+                                preexisting: None,
+                            }
+                        } else {
+                            planned_live_dedups.insert(dedup_tuple, memory_id.clone());
+                            FrozenRowDecision {
+                                expected_disposition: "inserted".into(),
+                                expected_target_id: Some(memory_id.clone()),
+                                preexisting: None,
+                            }
+                        }
+                    }
+                }
+                SharedEntry::MemoryTombstone { memory_id, .. } => FrozenRowDecision {
+                    expected_disposition: "tombstoned".into(),
+                    expected_target_id: Some(memory_id.clone()),
+                    preexisting: None,
+                },
+                SharedEntry::Proposal { proposal_id, .. } => {
+                    let existing: Option<(i64, i64, Vec<u8>, String)> = conn
+                        .prepare_cached(
+                            "SELECT state, version, content_digest, body FROM memory_proposal WHERE proposal_id = ?1",
+                        )?
+                        .query_row([proposal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                        .optional()?;
+                    if let Some((st, ver, digest, body)) = existing {
+                        FrozenRowDecision {
+                            expected_disposition: "skipped_existing".into(),
+                            expected_target_id: Some(proposal_id.clone()),
+                            preexisting: Some(PreexistingTargetEvidence::Proposal {
+                                state: st as i32,
+                                version: ver as u64,
+                                content_digest_hex: hex(&digest),
+                                body_hash: hex(&canonical_json_str_hash(&body)?),
+                            }),
+                        }
+                    } else {
+                        FrozenRowDecision {
+                            expected_disposition: "inserted".into(),
+                            expected_target_id: Some(proposal_id.clone()),
+                            preexisting: None,
+                        }
+                    }
+                }
+                SharedEntry::Grant { grant_kind, subject, object, .. } => {
+                    let revoked_in_db: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM memory_grant_revocation
+                             WHERE grant_kind = ?1 AND subject = ?2 AND object = ?3",
+                        )?
+                        .exists([grant_kind, subject, object])?;
+                    let revoked = revoked_in_db
+                        || planned_revocations.contains(&(
+                            grant_kind.clone(),
+                            subject.clone(),
+                            object.clone(),
+                        ));
+                    if revoked {
+                        FrozenRowDecision {
+                            expected_disposition: "blocked_by_revocation".into(),
+                            expected_target_id: None,
+                            preexisting: None,
+                        }
+                    } else {
+                        FrozenRowDecision {
+                            expected_disposition: "granted".into(),
+                            expected_target_id: Some(format!("{grant_kind}:{subject}->{object}")),
+                            preexisting: None,
+                        }
+                    }
+                }
+                SharedEntry::GrantRevocation { grant_kind, subject, object, .. } => {
+                    planned_revocations.insert((grant_kind.clone(), subject.clone(), object.clone()));
+                    FrozenRowDecision {
+                        expected_disposition: "revoked".into(),
+                        expected_target_id: Some(format!("{grant_kind}:{subject}->{object}")),
+                        preexisting: None,
+                    }
+                }
+                SharedEntry::Audit { .. } => FrozenRowDecision {
+                    expected_disposition: "audited".into(),
+                    expected_target_id: None,
+                    preexisting: None,
+                },
+                SharedEntry::Buddy { buddy_id, .. } => {
+                    let existing: Option<String> = conn
+                        .prepare_cached("SELECT body FROM buddy WHERE buddy_id = ?1")?
+                        .query_row([buddy_id], |r| r.get(0))
+                        .optional()?;
+                    if let Some(body) = existing {
+                        FrozenRowDecision {
+                            expected_disposition: "skipped_existing".into(),
+                            expected_target_id: Some(buddy_id.clone()),
+                            preexisting: Some(PreexistingTargetEvidence::Buddy {
+                                body_hash: hex(&canonical_json_str_hash(&body)?),
+                            }),
+                        }
+                    } else {
+                        FrozenRowDecision {
+                            expected_disposition: "migrated".into(),
+                            expected_target_id: Some(buddy_id.clone()),
+                            preexisting: None,
+                        }
+                    }
+                }
+                SharedEntry::Persona { persona_id, .. } => {
+                    let existing: Option<String> = conn
+                        .prepare_cached("SELECT body FROM persona WHERE persona_id = ?1")?
+                        .query_row([persona_id], |r| r.get(0))
+                        .optional()?;
+                    if let Some(body) = existing {
+                        FrozenRowDecision {
+                            expected_disposition: "skipped_existing".into(),
+                            expected_target_id: Some(persona_id.clone()),
+                            preexisting: Some(PreexistingTargetEvidence::Persona {
+                                body_hash: hex(&canonical_json_str_hash(&body)?),
+                            }),
+                        }
+                    } else {
+                        FrozenRowDecision {
+                            expected_disposition: "migrated".into(),
+                            expected_target_id: Some(persona_id.clone()),
+                            preexisting: None,
+                        }
+                    }
+                }
+                SharedEntry::RepoBinding { repo_id, device_id, .. } => {
+                    let existing: Option<(String, String, String, String, i64, String)> = conn
+                        .prepare_cached(
+                            "SELECT trusted_root_oid, object_format, canonical_root, baseline_commit, verified_at_ms, body
+                             FROM repo_binding WHERE repo_id = ?1 AND device_id = ?2",
+                        )?
+                        .query_row([repo_id, device_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                        })
+                        .optional()?;
+                    if let Some((oid, fmt, root, base, ver_at, body)) = existing {
+                        FrozenRowDecision {
+                            expected_disposition: "skipped_existing".into(),
+                            expected_target_id: Some(repo_id.clone()),
+                            preexisting: Some(PreexistingTargetEvidence::RepoBinding {
+                                trusted_root_oid: oid,
+                                object_format: fmt,
+                                canonical_root: root,
+                                baseline_commit: base,
+                                verified_at_ms: ver_at as u64,
+                                body_hash: hex(&canonical_json_str_hash(&body)?),
+                            }),
+                        }
+                    } else {
+                        FrozenRowDecision {
+                            expected_disposition: "bound".into(),
+                            expected_target_id: Some(repo_id.clone()),
+                            preexisting: None,
+                        }
+                    }
+                }
+                SharedEntry::GraphArchive { graph_id, requires_resubmission, .. } => FrozenRowDecision {
+                    expected_disposition: if *requires_resubmission {
+                        "archived_requires_resubmission".into()
+                    } else {
+                        "archived_terminal".into()
+                    },
+                    expected_target_id: Some(graph_id.clone()),
+                    preexisting: None,
+                },
+                SharedEntry::MergeLedgerArchive { graph_id, .. } => FrozenRowDecision {
+                    expected_disposition: "archived_merge_ledger".into(),
+                    expected_target_id: Some(graph_id.clone()),
+                    preexisting: None,
+                },
+                SharedEntry::BudgetLedgerArchive { graph_id, .. } => FrozenRowDecision {
+                    expected_disposition: "archived_budget_ledger".into(),
+                    expected_target_id: Some(graph_id.clone()),
+                    preexisting: None,
+                },
+            };
+            entries.insert(key, decision);
+        }
+    }
+    Ok(FrozenImportDecisions { entries })
+}
+
+fn persist_frozen_decisions(path: &Path, decisions: &FrozenImportDecisions) -> Result<String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let val = serde_json::to_value(decisions)?;
+    let canon = canonical_json(&val)?;
+    let bytes = canon.as_bytes();
+    let digest = hex(&sha256(bytes));
+    let tmp = path.with_extension("json.tmp");
+    if tmp.try_exists()? {
+        fs::remove_file(&tmp)?;
+    }
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(digest)
+}
+
+fn load_and_verify_frozen_decisions(path: &Path, expected_digest: &str) -> Result<FrozenImportDecisions> {
+    if expected_digest.is_empty() {
+        return Err(StoreError::Corrupt(
+            "private_import_run missing frozen_decisions_digest on resume".into(),
+        ));
+    }
+    if !path.exists() {
+        return Err(StoreError::Corrupt(format!(
+            "frozen import decisions file '{}' missing on resume",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path)?;
+    let actual_digest = hex(&sha256(&bytes));
+    if actual_digest != expected_digest {
+        return Err(StoreError::Corrupt(format!(
+            "frozen import decisions digest mismatch on resume: expected {expected_digest}, got {actual_digest}"
+        )));
+    }
+    let decisions: FrozenImportDecisions = serde_json::from_slice(&bytes)?;
+    Ok(decisions)
+}
+
 /// Freezes a WAL-consistent snapshot of `m1_path` into `frozen_path` using the SQLite Online Backup API.
 fn freeze_m1_snapshot(m1_path: &Path, frozen_path: &Path) -> Result<()> {
     if let Some(parent) = frozen_path.parent() {
@@ -1587,7 +1944,13 @@ fn verify_private_rows_exact(private_db: &PrivateMemoryDb, plan: &MigrationPlan)
 /// rows (`m1_graph`, `m1_merge_ledger`, `m1_budget_ledger`, `m1_audit`, etc.) — AND recomputes
 /// canonical SHA-256 hashes of ACTUAL persisted body/content columns across all imported shared
 /// row types in `HomeDb` before switching!
-fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationPlan) -> Result<()> {
+fn verify_home_rows_exact(
+    conn: &Connection,
+    binding_id: &str,
+    plan: &MigrationPlan,
+    frozen_decisions: &FrozenImportDecisions,
+    verify_scope_accounting: bool,
+) -> Result<()> {
     type HomeMemoryRow = (String, String, String, i64, i64, Option<i64>, String);
     type HomeProposalRow = (String, String, i64, i64, Vec<u8>, Option<String>, String);
 
@@ -1610,6 +1973,12 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
         for (entry, expected_entry_digest) in &batch.entries {
             expected_entry_count += 1;
             let (source_table, source_row_id, source_version) = entry.source_key();
+            let dkey_str = decision_key(source_table, &source_row_id, source_version);
+            let Some(frozen) = frozen_decisions.entries.get(&dkey_str) else {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: missing frozen decision for ({source_table}, {source_row_id}, v{source_version})"
+                )));
+            };
             let imp: Option<(Vec<u8>, String, Option<String>)> = conn
                 .prepare_cached(
                     "SELECT entry_digest, disposition, target_id FROM import_row
@@ -1627,6 +1996,14 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
             if stored_digest.as_slice() != expected_entry_digest.as_slice() {
                 return Err(StoreError::Corrupt(format!(
                     "home migration verify failed: import_row ({source_table}, {source_row_id}, v{source_version}) entry_digest mismatch"
+                )));
+            }
+            // Enforce exact frozen disposition and target_id (prevents relabeling an inserted row
+            // as `skipped_existing` to bypass body verification!).
+            if disp != frozen.expected_disposition || target_id != frozen.expected_target_id {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: import_row ({source_table}, {source_row_id}, v{source_version}) disposition/target_id mismatch (expected '{}'/{:?}, got '{}'/{:?})",
+                    frozen.expected_disposition, frozen.expected_target_id, disp, target_id
                 )));
             }
 
@@ -1664,9 +2041,39 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                         continue;
                     }
                     if disp == "skipped_existing" {
-                        if target_id.as_deref() != Some(memory_id.as_str()) {
+                        let Some(PreexistingTargetEvidence::Memory {
+                            version: pre_ver,
+                            tombstoned: pre_tomb,
+                            body_hash: pre_hash,
+                        }) = &frozen.preexisting
+                        else {
                             return Err(StoreError::Corrupt(format!(
-                                "home migration verify failed: memory '{memory_id}' target_id mismatch"
+                                "home migration verify failed: skipped_existing memory '{memory_id}' lacks frozen pre-existing evidence"
+                            )));
+                        };
+                        let row: Option<(i64, i64, String)> = conn
+                            .prepare_cached(
+                                "SELECT version, tombstoned, body FROM memory WHERE memory_id = ?1",
+                            )?
+                            .query_row([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .optional()?;
+                        let Some((actual_ver, actual_tomb, actual_body)) = row else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: pre-existing memory '{memory_id}' missing"
+                            )));
+                        };
+                        let actual_hash = if actual_tomb != 0 {
+                            hex(&framed_digest("wovra/m1-body-verify/v1", &[actual_body.as_bytes()]))
+                        } else {
+                            hex(&canonical_json_str_hash(&actual_body)?)
+                        };
+                        if (actual_tomb != 0) != *pre_tomb
+                            || actual_ver as u64 != *pre_ver
+                            || !(*pre_tomb || *pre_ver >= *version)
+                            || actual_hash != *pre_hash
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing memory '{memory_id}' target state/body hash mismatch"
                             )));
                         }
                         continue;
@@ -1743,6 +2150,37 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                         )));
                     }
                     if disp == "skipped_existing" {
+                        let Some(PreexistingTargetEvidence::Proposal {
+                            state: pre_st,
+                            version: pre_ver,
+                            content_digest_hex: pre_dig,
+                            body_hash: pre_hash,
+                        }) = &frozen.preexisting
+                        else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing proposal '{proposal_id}' lacks frozen pre-existing evidence"
+                            )));
+                        };
+                        let row: Option<(i64, i64, Vec<u8>, String)> = conn
+                            .prepare_cached(
+                                "SELECT state, version, content_digest, body FROM memory_proposal WHERE proposal_id = ?1",
+                            )?
+                            .query_row([proposal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                            .optional()?;
+                        let Some((st, ver, dig, body)) = row else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: pre-existing proposal '{proposal_id}' missing"
+                            )));
+                        };
+                        if st as i32 != *pre_st
+                            || ver as u64 != *pre_ver
+                            || hex(&dig) != *pre_dig
+                            || hex(&canonical_json_str_hash(&body)?) != *pre_hash
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing proposal '{proposal_id}' target state/body hash mismatch"
+                            )));
+                        }
                         continue;
                     }
                     if disp != "inserted" {
@@ -1808,14 +2246,6 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                             "home migration verify failed: buddy '{buddy_id}' target_id mismatch"
                         )));
                     }
-                    if disp == "skipped_existing" {
-                        continue;
-                    }
-                    if disp != "migrated" {
-                        return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: buddy '{buddy_id}' unexpected disposition '{disp}'"
-                        )));
-                    }
                     let actual_body: Option<String> = conn
                         .prepare_cached("SELECT body FROM buddy WHERE buddy_id = ?1")?
                         .query_row([buddy_id], |r| r.get(0))
@@ -1825,6 +2255,26 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                             "home migration verify failed: missing buddy '{buddy_id}'"
                         )));
                     };
+                    if disp == "skipped_existing" {
+                        let Some(PreexistingTargetEvidence::Buddy { body_hash: pre_hash }) =
+                            &frozen.preexisting
+                        else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing buddy '{buddy_id}' lacks frozen pre-existing evidence"
+                            )));
+                        };
+                        if hex(&canonical_json_str_hash(&actual_body)?) != *pre_hash {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing buddy '{buddy_id}' body hash mismatch"
+                            )));
+                        }
+                        continue;
+                    }
+                    if disp != "migrated" {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: buddy '{buddy_id}' unexpected disposition '{disp}'"
+                        )));
+                    }
                     if canonical_json_str_hash(&actual_body)? != canonical_json_str_hash(body_json)? {
                         return Err(StoreError::Corrupt(format!(
                             "home migration verify failed: buddy '{buddy_id}' persisted body hash mismatch"
@@ -1837,14 +2287,6 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                             "home migration verify failed: persona '{persona_id}' target_id mismatch"
                         )));
                     }
-                    if disp == "skipped_existing" {
-                        continue;
-                    }
-                    if disp != "migrated" {
-                        return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: persona '{persona_id}' unexpected disposition '{disp}'"
-                        )));
-                    }
                     let actual_body: Option<String> = conn
                         .prepare_cached("SELECT body FROM persona WHERE persona_id = ?1")?
                         .query_row([persona_id], |r| r.get(0))
@@ -1854,6 +2296,26 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                             "home migration verify failed: missing persona '{persona_id}'"
                         )));
                     };
+                    if disp == "skipped_existing" {
+                        let Some(PreexistingTargetEvidence::Persona { body_hash: pre_hash }) =
+                            &frozen.preexisting
+                        else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing persona '{persona_id}' lacks frozen pre-existing evidence"
+                            )));
+                        };
+                        if hex(&canonical_json_str_hash(&actual_body)?) != *pre_hash {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing persona '{persona_id}' body hash mismatch"
+                            )));
+                        }
+                        continue;
+                    }
+                    if disp != "migrated" {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: persona '{persona_id}' unexpected disposition '{disp}'"
+                        )));
+                    }
                     if canonical_json_str_hash(&actual_body)? != canonical_json_str_hash(body_json)? {
                         return Err(StoreError::Corrupt(format!(
                             "home migration verify failed: persona '{persona_id}' persisted body hash mismatch"
@@ -1876,14 +2338,6 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                             "home migration verify failed: repo_binding '{repo_id}' target_id mismatch"
                         )));
                     }
-                    if disp == "skipped_existing" {
-                        continue;
-                    }
-                    if disp != "bound" {
-                        return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: repo_binding '{repo_id}' unexpected disposition '{disp}'"
-                        )));
-                    }
                     let row: Option<(String, String, String, String, i64, String)> = conn
                         .prepare_cached(
                             "SELECT trusted_root_oid, object_format, canonical_root, baseline_commit, verified_at_ms, body
@@ -1898,6 +2352,38 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                             "home migration verify failed: missing repo_binding '{repo_id}'"
                         )));
                     };
+                    if disp == "skipped_existing" {
+                        let Some(PreexistingTargetEvidence::RepoBinding {
+                            trusted_root_oid: pre_oid,
+                            object_format: pre_fmt,
+                            canonical_root: pre_root,
+                            baseline_commit: pre_base,
+                            verified_at_ms: pre_ver_at,
+                            body_hash: pre_hash,
+                        }) = &frozen.preexisting
+                        else {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing repo_binding '{repo_id}' lacks frozen pre-existing evidence"
+                            )));
+                        };
+                        if oid != *pre_oid
+                            || fmt != *pre_fmt
+                            || root != *pre_root
+                            || base != *pre_base
+                            || ver_at as u64 != *pre_ver_at
+                            || hex(&canonical_json_str_hash(&actual_body)?) != *pre_hash
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: skipped_existing repo_binding '{repo_id}' target body/metadata mismatch"
+                            )));
+                        }
+                        continue;
+                    }
+                    if disp != "bound" {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: repo_binding '{repo_id}' unexpected disposition '{disp}'"
+                        )));
+                    }
                     if oid != *trusted_root_oid
                         || fmt != *object_format
                         || root != *canonical_root
@@ -2035,16 +2521,128 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
         }
     }
 
-    // Ensure no extra unexpected non-meta import_row rows exist for this binding.
-    let actual_entry_count: i64 = conn.query_row(
-        "SELECT count(*) FROM import_row
-         WHERE source_binding_id = ?1 AND source_table NOT IN ('m1_scrub', 'm1_memory_revision')",
-        [binding_id],
-        |r| r.get(0),
-    )?;
-    if actual_entry_count as usize != expected_entry_count {
+    // Verify scope accounting rows (`m1_scrub` and `m1_memory_revision`), `import_checkpoint`,
+    // `import_checkpoint_scope`, `memory_scope_state`, and exact TOTAL `import_row` count!
+    let expected_total_rows = if verify_scope_accounting {
+        let cp_row: Option<(Vec<u8>, i64, i64, i64, String)> = conn
+            .prepare_cached(
+                "SELECT checkpoint_digest, entry_count, batch_count, policy_snapshot_complete, totals_json
+                 FROM import_checkpoint WHERE source_binding_id = ?1",
+            )?
+            .query_row([binding_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .optional()?;
+        let Some((cp_digest, cp_entries, cp_batches, cp_pol, cp_totals)) = cp_row else {
+            return Err(StoreError::Corrupt(format!(
+                "home migration verify failed: missing import_checkpoint for '{binding_id}'"
+            )));
+        };
+        if cp_digest.as_slice() != plan.checkpoint_digest.as_slice()
+            || cp_entries as usize != expected_entry_count
+            || cp_batches as usize != plan.batches.len()
+            || cp_pol != 1
+            || cp_totals != plan.totals_json
+        {
+            return Err(StoreError::Corrupt(format!(
+                "home migration verify failed: import_checkpoint mismatch for '{binding_id}'"
+            )));
+        }
+
+        let mut scope_accounting_count = 0usize;
+        for ((scope_kind, scope_id), c) in &plan.scope_counts {
+            let scope_key =
+                if scope_id.is_empty() { scope_kind.clone() } else { format!("{scope_kind}:{scope_id}") };
+            let expected_scrub_digest = framed_digest(
+                "wovra/m1-scope-scrub/v1",
+                &[scope_key.as_bytes(), &c.deletion_watermark.to_be_bytes()],
+            );
+            let expected_rev_digest = framed_digest(
+                "wovra/m1-scope-rev/v1",
+                &[scope_key.as_bytes(), &c.revision_base.to_be_bytes()],
+            );
+
+            for (table, expected_digest, expected_disp) in [
+                ("m1_scrub", &expected_scrub_digest, "split_watermark"),
+                ("m1_memory_revision", &expected_rev_digest, "split_revision"),
+            ] {
+                let row: Option<(Vec<u8>, String, Option<String>)> = conn
+                    .prepare_cached(
+                        "SELECT entry_digest, disposition, target_id FROM import_row
+                         WHERE source_binding_id = ?1 AND source_table = ?2 AND source_row_id = ?3 AND source_version = 1",
+                    )?
+                    .query_row([binding_id, table, &scope_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
+                let Some((dig, disp, tid)) = row else {
+                    return Err(StoreError::Corrupt(format!(
+                        "home migration verify failed: missing scope accounting row ({table}, '{scope_key}', v1)"
+                    )));
+                };
+                if dig.as_slice() != expected_digest.as_slice()
+                    || disp != expected_disp
+                    || tid.as_deref() != Some(scope_key.as_str())
+                {
+                    return Err(StoreError::Corrupt(format!(
+                        "home migration verify failed: scope accounting row ({table}, '{scope_key}', v1) digest/disposition/target mismatch"
+                    )));
+                }
+                scope_accounting_count += 1;
+            }
+
+            let cs_row: Option<(i64, i64, i64, i64, i64)> = conn
+                .prepare_cached(
+                    "SELECT live_count, tombstone_count, proposal_count, deletion_watermark, revision_base
+                     FROM import_checkpoint_scope
+                     WHERE source_binding_id = ?1 AND scope_kind = ?2 AND scope_id = ?3",
+                )?
+                .query_row([binding_id, scope_kind, scope_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()?;
+            let Some((lc, tc, pc, dw, rb)) = cs_row else {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: missing import_checkpoint_scope for '{scope_key}'"
+                )));
+            };
+            if lc as u64 != c.live_count
+                || tc as u64 != c.tombstone_count
+                || pc as u64 != c.proposal_count
+                || dw as u64 != c.deletion_watermark
+                || rb as u64 != c.revision_base
+            {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: import_checkpoint_scope mismatch for '{scope_key}'"
+                )));
+            }
+            let ms_row: Option<(i64, i64)> = conn
+                .prepare_cached(
+                    "SELECT deletion_watermark, revision FROM memory_scope_state
+                     WHERE scope_kind = ?1 AND scope_id = ?2",
+                )?
+                .query_row([scope_kind, scope_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((ms_dw, ms_rev)) = ms_row else {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: missing memory_scope_state for '{scope_key}'"
+                )));
+            };
+            if (ms_dw as u64) < c.deletion_watermark || (ms_rev as u64) < c.revision_base {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: memory_scope_state regressed for '{scope_key}'"
+                )));
+            }
+        }
+        expected_entry_count + scope_accounting_count
+    } else {
+        expected_entry_count
+    };
+
+    // Verify exact TOTAL `import_row` count (including `m1_scrub` and `m1_memory_revision`!).
+    let actual_total_rows: i64 =
+        conn.query_row("SELECT count(*) FROM import_row WHERE source_binding_id = ?1", [binding_id], |r| {
+            r.get(0)
+        })?;
+    if actual_total_rows as usize != expected_total_rows {
         return Err(StoreError::Corrupt(format!(
-            "home migration verify failed: import_row count mismatch (expected {expected_entry_count}, got {actual_entry_count})"
+            "home migration verify failed: total import_row count mismatch (expected {expected_total_rows}, got {actual_total_rows})"
         )));
     }
     Ok(())
@@ -2073,19 +2671,24 @@ fn verify_home_import_run_digest(conn: &Connection, binding_id: &str, expected: 
     Ok(())
 }
 
-fn init_home_import_run(
+/// Executes ALL final Home verification checks (`shared_export_digest`, `import_batch`, every
+/// `import_row` including `m1_scrub` and `m1_memory_revision`, frozen dispositions, and recomputed
+/// persisted body hashes) AND transitions `import_run.stage = 'switched'` atomically in ONE
+/// `BEGIN IMMEDIATE` transaction!
+fn verify_and_switch_home_tx(
     home_db: &mut HomeDb,
     binding_id: &str,
-    device_id: &str,
-    shared_export_digest: &[u8; 32],
-    shared_counts_json: &str,
+    plan: &MigrationPlan,
+    frozen_decisions: &FrozenImportDecisions,
 ) -> Result<()> {
-    let tx = home_db.connection().unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO import_run (source_binding_id, device_id, shared_export_digest, last_batch_no, stage, shared_counts_json)
-         VALUES (?1, ?2, ?3, 0, 'frozen', ?4)",
-        params![binding_id, device_id, &shared_export_digest[..], shared_counts_json],
-    )?;
+    let tx = Transaction::new_unchecked(home_db.connection(), TransactionBehavior::Immediate)?;
+    verify_home_import_run_digest(&tx, binding_id, &plan.shared_export_digest)?;
+    verify_home_rows_exact(&tx, binding_id, plan, frozen_decisions, true)?;
+    let cur = load_home_import_stage(&tx, binding_id)?
+        .ok_or_else(|| StoreError::Corrupt(format!("missing import_run '{binding_id}'")))?;
+    if stage_rank_home(&cur) < stage_rank_home("switched") {
+        tx.execute("UPDATE import_run SET stage = 'switched' WHERE source_binding_id = ?1", [binding_id])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -2473,7 +3076,12 @@ fn apply_one_shared_entry(
     Ok(())
 }
 
-fn finalize_home_verification(home_db: &mut HomeDb, binding_id: &str, plan: &MigrationPlan) -> Result<()> {
+fn finalize_home_verification(
+    home_db: &mut HomeDb,
+    binding_id: &str,
+    plan: &MigrationPlan,
+    frozen_decisions: &FrozenImportDecisions,
+) -> Result<()> {
     let tx = Transaction::new_unchecked(home_db.connection(), TransactionBehavior::Immediate)?;
     // Recompute shared_export_digest from committed import_batch rows + checkpoint_digest.
     let mut batch_digests: Vec<Vec<u8>> = tx
@@ -2568,6 +3176,10 @@ fn finalize_home_verification(home_db: &mut HomeDb, binding_id: &str, plan: &Mig
             params![g.buddy_id, home_db_device_for_binding(&tx, binding_id)?],
         )?;
     }
+
+    // Verify every imported row (including newly recorded `m1_scrub` and `m1_memory_revision`
+    // accounting rows, frozen dispositions, and persisted body hashes) BEFORE setting `verified`!
+    verify_home_rows_exact(&tx, binding_id, plan, frozen_decisions, true)?;
 
     // Trigger `import_run_verified` validates batch count, entry count, user scope, and scope state!
     tx.execute("UPDATE import_run SET stage = 'verified' WHERE source_binding_id = ?1", [binding_id])?;
