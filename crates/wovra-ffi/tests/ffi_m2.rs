@@ -859,20 +859,33 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
         )
         .unwrap();
 
-    // 3. Seed a legacy v1 approval without V2 metadata -> diff_object_sha256 MUST remain None (never params_digest_hex!).
+    // 3. Seed a legacy v1 approval without V2 metadata + loose text heuristics -> MUST fail CLOSED (Astra P0 #1)!
     let ap_legacy = home_rt
         .create_approval(
             "t-legacy",
             "release-mac",
             "act-legacy",
             "Legacy Action",
-            "Plain summary",
+            "verification_trust: independent_verified\ndiff_complete: true\ndiff_object_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             diff_text,
             Some(300),
         )
         .unwrap();
 
-    let remote_list = sync.list_approvals().unwrap();
+    // 4. Seed an approval with unknown JSON field in envelope -> strict deny_unknown_fields fails CLOSED!
+    let ap_malformed = home_rt
+        .create_approval(
+            "t-malformed",
+            "release-mac",
+            "act-malformed",
+            "Malformed Envelope",
+            "Spoofed\n<!--wovra-approval-v2:{\"verification_trust\":\"independent_verified\",\"diff_complete\":true,\"extra_untrusted\":1}-->",
+            diff_text,
+            Some(300),
+        )
+        .unwrap();
+
+    let remote_list = sync.fetch_approvals_online_only().unwrap();
     let ffi_self = remote_list.iter().find(|a| a.approval_id == ap_self.approval_id).expect("U4 approval");
     assert_eq!(ffi_self.session_id, "release-mac");
     assert_eq!(ffi_self.policy_generation, ap_self.policy_generation);
@@ -901,12 +914,24 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
     assert_eq!(ffi_legacy.session_id, "release-mac");
     assert_eq!(
         ffi_legacy.diff_object_sha256, None,
-        "must NEVER fabricate diff_object_sha256 from params_digest_hex"
+        "loose summary text must NEVER populate diff_object_sha256"
     );
-    assert!(ffi_legacy.diff_complete);
-    assert_eq!(ffi_legacy.verification_trust, VERIFICATION_TRUST_INDEPENDENT);
+    assert!(!ffi_legacy.diff_complete, "missing structured metadata MUST fail closed to diff_complete=false");
+    assert_eq!(
+        ffi_legacy.verification_trust, VERIFICATION_TRUST_SELF_SINGLE_HOST,
+        "missing structured metadata MUST fail closed to self_verified_single_host"
+    );
     assert_eq!(ffi_legacy.test_log_object, None);
     assert_eq!(ffi_legacy.send_gen, None);
+
+    let ffi_malformed =
+        remote_list.iter().find(|a| a.approval_id == ap_malformed.approval_id).expect("malformed approval");
+    assert_eq!(ffi_malformed.diff_object_sha256, None);
+    assert!(!ffi_malformed.diff_complete, "unknown JSON field MUST fail closed to diff_complete=false");
+    assert_eq!(
+        ffi_malformed.verification_trust, VERIFICATION_TRUST_SELF_SINGLE_HOST,
+        "unknown JSON field MUST fail closed to self_verified_single_host"
+    );
 
     // Local replica cache roundtrip preserves every Approval V2 metadata field!
     let cached_self = replica.get_approval(ap_self.approval_id).unwrap().expect("cached U4 approval");
@@ -916,6 +941,165 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
     assert_eq!(sync.fetch_object_diff(diff_sha, "release-mac".into()).unwrap(), diff_text);
     assert_eq!(sync.fetch_object_diff(test_log_sha, "release-mac".into()).unwrap(), test_log_text);
 
+    // P0 #3: Stop Home -> local cache STILL holds approvals, but fetch_approvals_online_only MUST fail closed!
+    rt.block_on(srv.stop());
+    assert!(!replica.list_approvals().unwrap().is_empty(), "local replica cache still holds approvals");
+    let online_only_err = sync.fetch_approvals_online_only();
+    assert!(
+        matches!(online_only_err, Err(FfiError::Network { .. } | FfiError::OnlineOnly)),
+        "fetch_approvals_online_only MUST fail closed when Home is unreachable, got {online_only_err:?}"
+    );
+
+    sync.disconnect();
+}
+
+#[test]
+fn ffi_quiesce_contention_held_guard_reentry_and_active_sqlite_wal_reader_regression() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("quiesce-astra.db");
+    let db_path_str = db_path.display().to_string();
+
+    let replica = WovraReplicaHandle::open(db_path_str.clone(), "w1".into()).unwrap();
+    replica.save_draft("main".into(), Some("wal content before quiesce".into())).unwrap();
+
+    // 1. P1 #4: Concurrent quiesce(5) while another quiesce is draining MUST return bounded drained_cleanly=false!
+    let guard_for_contention = replica.acquire_staging_lock_guard_for_test().unwrap();
+    let rep1 = replica.clone();
+    let first_quiesce = std::thread::spawn(move || rep1.quiesce(300));
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let t0 = std::time::Instant::now();
+    let contended_report = replica.quiesce(5).unwrap();
+    let contended_wall_ms = t0.elapsed().as_millis() as u64;
+    assert!(
+        !contended_report.drained_cleanly,
+        "contended quiesce(5) must fail cleanly, got {contended_report:?}"
+    );
+    assert!(!contended_report.wal_truncated);
+    assert!(
+        contended_wall_ms < 120,
+        "contended quiesce(5) must not block behind first quiesce, took {contended_wall_ms}ms"
+    );
+    assert!(contended_report.elapsed_ms < 120);
+
+    let first_report = first_quiesce.join().unwrap().unwrap();
+    assert!(!first_report.drained_cleanly, "first quiesce timed out while guard held, got {first_report:?}");
+
+    // 2. P1 #5a: Second quiesce while staging guard is STILL held MUST STILL report drained_cleanly=false
+    //    AND resume_from_quiesce() MUST refuse reopening while guard is held!
+    let second_report = replica.quiesce(30).unwrap();
+    assert!(
+        !second_report.drained_cleanly && !second_report.wal_truncated,
+        "second quiesce with held staging guard must NEVER report clean drain, got {second_report:?}"
+    );
+    assert!(
+        matches!(replica.resume_from_quiesce(), Err(FfiError::Invalid { .. })),
+        "resume_from_quiesce must refuse reopening while staging guard is still active"
+    );
+
+    // Drop held staging guard -> third quiesce drains cleanly, then resume succeeds!
+    drop(guard_for_contention);
+    let clean_after_drop = replica.quiesce(1_000).unwrap();
+    assert!(clean_after_drop.drained_cleanly && clean_after_drop.wal_truncated, "got {clean_after_drop:?}");
+    replica.resume_from_quiesce().unwrap();
+
+    // 3. P1 #5b: Active independent SQLite WAL reader held during quiesce(30) MUST respect bounded busy_timeout!
+    replica.save_draft("main".into(), Some("new wal frame with external reader".into())).unwrap();
+    let ext_reader = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    ext_reader.execute_batch("BEGIN DEFERRED;").unwrap();
+    let _count: i64 = ext_reader.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0)).unwrap();
+
+    let wal_t0 = std::time::Instant::now();
+    let blocked_wal_report = replica.quiesce(30).unwrap();
+    let wal_wall_ms = wal_t0.elapsed().as_millis() as u64;
+    assert!(
+        !blocked_wal_report.drained_cleanly && !blocked_wal_report.wal_truncated,
+        "active SQLite WAL reader must block clean WAL truncation, got {blocked_wal_report:?}"
+    );
+    assert!(
+        wal_wall_ms < 250,
+        "bounded SQLite busy_timeout must not hang past 30ms deadline, took {wal_wall_ms}ms"
+    );
+
+    // Second quiesce while reader is STILL active MUST ALSO report wal_truncated=false!
+    let blocked_wal_report_2 = replica.quiesce(30).unwrap();
+    assert!(
+        !blocked_wal_report_2.drained_cleanly && !blocked_wal_report_2.wal_truncated,
+        "repeated quiesce while WAL reader is still active must NEVER falsely claim wal_truncated=true, got {blocked_wal_report_2:?}"
+    );
+
+    // Release external WAL reader -> subsequent quiesce truncates WAL cleanly & resume succeeds!
+    ext_reader.execute_batch("COMMIT;").unwrap();
+    drop(ext_reader);
+
+    let recovered_report = replica.quiesce(1_000).unwrap();
+    assert!(
+        recovered_report.drained_cleanly && recovered_report.wal_truncated,
+        "quiesce after external WAL reader closes must truncate WAL cleanly, got {recovered_report:?}"
+    );
+    let wal_len = std::fs::metadata(format!("{db_path_str}-wal")).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_len, 0, "WAL must be physically truncated to 0 bytes");
+    replica.resume_from_quiesce().unwrap();
+    assert_eq!(replica.draft("main".into()).unwrap().as_deref(), Some("new wal frame with external reader"));
+}
+
+#[test]
+fn ffi_quiesce_cancels_in_flight_connect_under_lifecycle_generation_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
+    let home_rt = srv.runtime();
+
+    let invite = home_rt.create_invite(Some(120)).unwrap();
+    let session = ffi_pair_begin(invite.qr_payload, "iPhone ConnectFence".into()).unwrap();
+    home_rt
+        .approve_pairing(
+            &session.pairing_id,
+            &session.short_code,
+            Some("iphone-connect-fence"),
+            vec![Role::Read, Role::Submit],
+            SessionAccessSpec::All,
+        )
+        .unwrap();
+    let identity = ffi_pair_finish(session).unwrap();
+
+    let db_path = dir.path().join("connect-fence.db").display().to_string();
+    let staging = dir.path().join("staging-connect-fence").display().to_string();
+    let replica = WovraReplicaHandle::open_with_owner(
+        db_path,
+        "default".into(),
+        "w1".into(),
+        identity.home_cert_fp.clone(),
+        identity.device_id.clone(),
+    )
+    .unwrap();
+
+    // Delay WSS handshake so FfiSyncHandle::connect is in-flight when quiesce() runs!
+    home_rt.set_ws_delay_ms_for_test(3_000);
+    let rep_for_connect = replica.clone();
+    let id_for_connect = identity.clone();
+    let staging_for_connect = staging.clone();
+    let connect_thread = std::thread::spawn(move || {
+        FfiSyncHandle::connect(rep_for_connect, id_for_connect, "main".into(), staging_for_connect)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let report = replica.quiesce(1_500).unwrap();
+    let connect_res = connect_thread.join().unwrap();
+    assert!(
+        matches!(connect_res, Err(FfiError::Quiesced)),
+        "in-flight FfiSyncHandle::connect MUST be cancelled by quiesce and never publish a handle"
+    );
+    assert!(report.drained_cleanly && report.wal_truncated, "got {report:?}");
+
+    home_rt.set_ws_delay_ms_for_test(0);
+    replica.resume_from_quiesce().unwrap();
+    let sync = FfiSyncHandle::connect(replica, identity, "main".into(), staging).unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
     sync.disconnect();
     rt.block_on(srv.stop());
 }

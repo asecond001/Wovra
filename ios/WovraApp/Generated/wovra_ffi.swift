@@ -545,6 +545,13 @@ public protocol FfiSyncHandleProtocol: AnyObject, Sendable {
     
     func disconnect() 
     
+    /**
+     * Strictly online-only authoritative approval refresh directly from Home `GET /v1/approvals`
+     * over mTLS 1.3 (ADR-002 §2.5 #3 / Astra P0 #3).
+     * NEVER falls back to local SQLite cache on network, TLS, disconnect, or HTTP failure.
+     */
+    func fetchApprovalsOnlineOnly() throws  -> [FfiApproval]
+    
     func fetchObjectDiff(objectSha256: String, session: String) throws  -> String
     
     /**
@@ -565,7 +572,7 @@ public protocol FfiSyncHandleProtocol: AnyObject, Sendable {
     
     /**
      * Full-resource quiesce across this sync handle AND its underlying replica handle,
-     * strictly bounded by `deadline_ms` (ADR-002 §3.4).
+     * capturing `started`/`deadline` immediately at entry (ADR-002 §3.4 / Astra P1 #4).
      */
     func quiesce(deadlineMs: UInt64) throws  -> QuiesceReport
     
@@ -683,6 +690,18 @@ open func disconnect()  {try! rustCall() {
 }
 }
     
+    /**
+     * Strictly online-only authoritative approval refresh directly from Home `GET /v1/approvals`
+     * over mTLS 1.3 (ADR-002 §2.5 #3 / Astra P0 #3).
+     * NEVER falls back to local SQLite cache on network, TLS, disconnect, or HTTP failure.
+     */
+open func fetchApprovalsOnlineOnly()throws  -> [FfiApproval]  {
+    return try  FfiConverterSequenceTypeFfiApproval.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_method_ffisynchandle_fetch_approvals_online_only(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func fetchObjectDiff(objectSha256: String, session: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_fetch_object_diff(self.uniffiClonePointer(),
@@ -742,7 +761,7 @@ open func pollEvents(maxEvents: UInt32) -> [FfiSyncEvent]  {
     
     /**
      * Full-resource quiesce across this sync handle AND its underlying replica handle,
-     * strictly bounded by `deadline_ms` (ADR-002 §3.4).
+     * capturing `started`/`deadline` immediately at entry (ADR-002 §3.4 / Astra P1 #4).
      */
 open func quiesce(deadlineMs: UInt64)throws  -> QuiesceReport  {
     return try  FfiConverterTypeQuiesceReport_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -895,12 +914,13 @@ public protocol WovraReplicaHandleProtocol: AnyObject, Sendable {
     /**
      * Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection,
      * ADR-002 §3.4):
-     * 1. Atomically flips the quiesced gate so all new write/sync transactions immediately fail
-     * with [`FfiError::Quiesced`].
-     * 2. Cancels attached sync reconnect / polling / object-transfer tasks.
-     * 3. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
-     * 4. Runs bounded `PRAGMA wal_checkpoint(TRUNCATE)` and closes all SQLite connections so zero
-     * WAL/SHM file locks remain held during iOS suspension.
+     * 1. Captures `started`/`deadline` at entry and bounds lifecycle contention strictly within it.
+     * 2. Atomically flips the quiesced gate & bumps `lifecycle_gen` so new writes/syncs/dials
+     * immediately fail with [`FfiError::Quiesced`].
+     * 3. Cancels & awaits attached sync reconnect / polling / object-transfer tasks.
+     * 4. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
+     * 5. Closes SQLite connections and runs `PRAGMA wal_checkpoint(TRUNCATE)` with dynamically
+     * capped SQLite `busy_timeout` strictly within remaining `deadline_ms`.
      */
     func quiesce(deadlineMs: UInt64) throws  -> QuiesceReport
     
@@ -911,6 +931,7 @@ public protocol WovraReplicaHandleProtocol: AnyObject, Sendable {
     /**
      * Re-opens the local SQLite replica after background quiesce and immediately runs
      * authorization / offline-grant re-verification (ADR-002 §3.4).
+     * Refuses reopening while any pending drain or active op/staging lock remains (Astra P1 #5).
      * Even if offline grant expired or online re-verification is required, the handle is
      * reopened and un-quiesced so an online sync pass can renew authorization while local
      * reads/writes remain fail-closed until renewed.
@@ -1168,12 +1189,13 @@ open func page(session: String, before: UInt64?, limit: UInt32)throws  -> FfiPag
     /**
      * Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection,
      * ADR-002 §3.4):
-     * 1. Atomically flips the quiesced gate so all new write/sync transactions immediately fail
-     * with [`FfiError::Quiesced`].
-     * 2. Cancels attached sync reconnect / polling / object-transfer tasks.
-     * 3. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
-     * 4. Runs bounded `PRAGMA wal_checkpoint(TRUNCATE)` and closes all SQLite connections so zero
-     * WAL/SHM file locks remain held during iOS suspension.
+     * 1. Captures `started`/`deadline` at entry and bounds lifecycle contention strictly within it.
+     * 2. Atomically flips the quiesced gate & bumps `lifecycle_gen` so new writes/syncs/dials
+     * immediately fail with [`FfiError::Quiesced`].
+     * 3. Cancels & awaits attached sync reconnect / polling / object-transfer tasks.
+     * 4. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
+     * 5. Closes SQLite connections and runs `PRAGMA wal_checkpoint(TRUNCATE)` with dynamically
+     * capped SQLite `busy_timeout` strictly within remaining `deadline_ms`.
      */
 open func quiesce(deadlineMs: UInt64)throws  -> QuiesceReport  {
     return try  FfiConverterTypeQuiesceReport_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -1203,6 +1225,7 @@ open func receiveAtViewport(frame: Data, viewportFirstOrd: UInt64?)throws  -> Ff
     /**
      * Re-opens the local SQLite replica after background quiesce and immediately runs
      * authorization / offline-grant re-verification (ADR-002 §3.4).
+     * Refuses reopening while any pending drain or active op/staging lock remains (Astra P1 #5).
      * Even if offline grant expired or online re-verification is required, the handle is
      * reopened and un-quiesced so an online sync pass can renew authorization while local
      * reads/writes remain fail-closed until renewed.
@@ -4907,6 +4930,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_disconnect() != 29077) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wovra_ffi_checksum_method_ffisynchandle_fetch_approvals_online_only() != 62343) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_fetch_object_diff() != 49107) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4928,7 +4954,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_poll_events() != 53681) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_wovra_ffi_checksum_method_ffisynchandle_quiesce() != 32795) {
+    if (uniffi_wovra_ffi_checksum_method_ffisynchandle_quiesce() != 33924) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_reconnect_if_needed() != 54131) {
@@ -5000,7 +5026,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_page() != 24599) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_quiesce() != 54854) {
+    if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_quiesce() != 53137) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_receive() != 26513) {
@@ -5009,7 +5035,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_receive_at_viewport() != 23706) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_resume_from_quiesce() != 12382) {
+    if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_resume_from_quiesce() != 414) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_save_draft() != 1769) {

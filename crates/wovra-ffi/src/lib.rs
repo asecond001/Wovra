@@ -2,10 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -16,7 +16,10 @@ use wovra_client::{
 };
 use wovra_net::{
     NetError, PairedIdentity, PairingSession, SessionAccessSpec, SessionDirectory, SyncClient,
-    SyncClientOptions, SyncEvent, SyncMetrics, SyncOutcome, SyncStatus, pair_begin, pair_finish,
+    SyncClientOptions, SyncEvent, SyncMetrics, SyncOutcome, SyncStatus,
+    http1::send_http_request,
+    pair_begin, pair_finish,
+    pki::{mtls_client_config, server_name_for_addr},
 };
 
 uniffi::setup_scaffolding!();
@@ -656,63 +659,39 @@ pub const VERIFICATION_TRUST_INDEPENDENT: &str = "independent_verified";
 pub const VERIFICATION_TRUST_SELF_SINGLE_HOST: &str = "self_verified_single_host";
 
 /// Structured Approval V2 metadata carried over the FFI boundary (ADR-002 §2.5 #3, U4).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Strict typed JSON schema (`deny_unknown_fields`): unknown or malformed envelopes fail closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalV2Metadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_object_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_trust: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_log_object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_gen: Option<u64>,
 }
 
-/// Encodes structured Approval V2 metadata as a clean trailing envelope on `human_summary`
+/// Encodes structured Approval V2 metadata as a strict JSON trailing envelope on `human_summary`
 /// so Home / test harnesses can pass real `diff_object_sha256`, `diff_complete`,
 /// `verification_trust`, `test_log_object`, and `send_gen` through `ApprovalView`.
 pub fn encode_approval_v2_summary(human_summary: &str, meta: &ApprovalV2Metadata) -> String {
-    let mut fields: Vec<String> = Vec::new();
-    if let Some(ref sid) = meta.session_id {
-        fields.push(format!("\"session_id\":\"{}\"", escape_json_str(sid)));
-    }
-    if let Some(ref sha) = meta.diff_object_sha256 {
-        fields.push(format!("\"diff_object_sha256\":\"{}\"", escape_json_str(sha)));
-    }
-    if let Some(complete) = meta.diff_complete {
-        fields.push(format!("\"diff_complete\":{complete}"));
-    }
-    if let Some(ref trust) = meta.verification_trust {
-        fields.push(format!("\"verification_trust\":\"{}\"", escape_json_str(trust)));
-    }
-    if let Some(ref log_obj) = meta.test_log_object {
-        fields.push(format!("\"test_log_object\":\"{}\"", escape_json_str(log_obj)));
-    }
-    if let Some(sg) = meta.send_gen {
-        fields.push(format!("\"send_gen\":{sg}"));
-    }
-    if fields.is_empty() {
+    let Ok(json) = serde_json::to_string(meta) else {
+        return human_summary.to_owned();
+    };
+    if json == "{}" {
         return human_summary.to_owned();
     }
-    let json = format!("{{{}}}", fields.join(","));
     if human_summary.is_empty() {
         format!("{APPROVAL_V2_META_PREFIX}{json}{APPROVAL_V2_META_SUFFIX}")
     } else {
         format!("{human_summary}\n{APPROVAL_V2_META_PREFIX}{json}{APPROVAL_V2_META_SUFFIX}")
     }
-}
-
-fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn normalize_sha256_hex(raw: Option<&str>) -> Option<String> {
@@ -724,184 +703,67 @@ fn normalize_sha256_hex(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// Fail-closed verification trust normalization (ADR-002 U4 / Astra P0 #1):
+/// ONLY explicit `"independent_verified"` yields `"independent_verified"`.
+/// Absent, empty, or unrecognized values ALWAYS fail closed to `"self_verified_single_host"`
+/// so missing evidence can NEVER bypass human inspection gates.
 fn normalize_verification_trust(raw: Option<&str>) -> String {
     match raw.map(str::trim) {
-        None | Some("") => VERIFICATION_TRUST_INDEPENDENT.to_owned(),
         Some(s)
             if s.eq_ignore_ascii_case("independent_verified")
                 || s.eq_ignore_ascii_case("independentverified") =>
         {
             VERIFICATION_TRUST_INDEPENDENT.to_owned()
         }
-        Some(s)
-            if s.eq_ignore_ascii_case("self_verified_single_host")
-                || s.eq_ignore_ascii_case("selfverifiedsinglehost") =>
-        {
-            VERIFICATION_TRUST_SELF_SINGLE_HOST.to_owned()
-        }
-        // Fail-closed: unknown non-empty trust labels never masquerade as independent_verified.
-        Some(_) => VERIFICATION_TRUST_SELF_SINGLE_HOST.to_owned(),
+        _ => VERIFICATION_TRUST_SELF_SINGLE_HOST.to_owned(),
     }
 }
 
-fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0;
-    while let Some(pos) = json[search_from..].find(&needle) {
-        let after_key = search_from + pos + needle.len();
-        let rest = json[after_key..].trim_start();
-        let Some(after_colon) = rest.strip_prefix(':') else {
-            search_from = after_key;
-            continue;
-        };
-        let val = after_colon.trim_start();
-        if val.starts_with("null") {
-            return None;
-        }
-        let mut chars = val.strip_prefix('"').map(str::chars)?;
-        let mut out = String::new();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => {
-                    if let Some(esc) = chars.next() {
-                        match esc {
-                            '"' => out.push('"'),
-                            '\\' => out.push('\\'),
-                            'n' => out.push('\n'),
-                            'r' => out.push('\r'),
-                            't' => out.push('\t'),
-                            other => out.push(other),
-                        }
-                    }
-                }
-                '"' => return Some(out),
-                other => out.push(other),
-            }
-        }
-        return None;
-    }
-    None
-}
-
-fn extract_json_bool_field(json: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = json[pos + needle.len()..].trim_start();
-    let val = rest.strip_prefix(':')?.trim_start();
-    if val.starts_with("true") {
-        Some(true)
-    } else if val.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn extract_json_u64_field(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = json[pos + needle.len()..].trim_start();
-    let val = rest.strip_prefix(':')?.trim_start();
-    let digits: String = val.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()
-}
-
-fn parse_kv_line<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix(key)?;
-    let rest = rest.trim_start();
-    let val = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
-    Some(val.trim())
-}
-
-fn parse_approval_v2_metadata(summary: &str, diff_preview: &str) -> (String, ApprovalV2Metadata) {
-    let mut meta = ApprovalV2Metadata::default();
-    let mut clean_summary = summary.to_owned();
-
-    // 1. Parse structured `<!--wovra-approval-v2:{...}-->` envelope if present.
+/// Parses ONLY explicit structured typed JSON Approval V2 metadata (`<!--wovra-approval-v2:{...}-->`
+/// or a strict typed JSON object in `summary`). Never uses loose summary/diff-preview text
+/// heuristics; missing or unparseable metadata fails closed with empty/conservative defaults.
+fn parse_approval_v2_metadata(summary: &str) -> (String, ApprovalV2Metadata) {
     if let Some(start) = summary.find(APPROVAL_V2_META_PREFIX)
         && let Some(rel_end) = summary[start + APPROVAL_V2_META_PREFIX.len()..].find(APPROVAL_V2_META_SUFFIX)
     {
         let json_start = start + APPROVAL_V2_META_PREFIX.len();
         let json_end = json_start + rel_end;
         let json = summary[json_start..json_end].trim();
-        meta.session_id = extract_json_string_field(json, "session_id");
-        meta.diff_object_sha256 =
-            normalize_sha256_hex(extract_json_string_field(json, "diff_object_sha256").as_deref());
-        meta.diff_complete = extract_json_bool_field(json, "diff_complete");
-        meta.verification_trust = extract_json_string_field(json, "verification_trust");
-        meta.test_log_object =
-            normalize_sha256_hex(extract_json_string_field(json, "test_log_object").as_deref());
-        meta.send_gen = extract_json_u64_field(json, "send_gen").filter(|&g| g > 0);
 
         let before = summary[..start].trim_end_matches(['\n', '\r']);
         let after = summary[json_end + APPROVAL_V2_META_SUFFIX.len()..].trim_start_matches(['\n', '\r']);
-        clean_summary = match (before.is_empty(), after.is_empty()) {
+        let clean_summary = match (before.is_empty(), after.is_empty()) {
             (true, true) => String::new(),
             (false, true) => before.to_owned(),
             (true, false) => after.to_owned(),
             (false, false) => format!("{before}\n{after}"),
         };
-    } else if summary.trim_start().starts_with('{') && summary.trim_end().ends_with('}') {
-        let json = summary.trim();
-        meta.session_id = extract_json_string_field(json, "session_id");
-        meta.diff_object_sha256 =
-            normalize_sha256_hex(extract_json_string_field(json, "diff_object_sha256").as_deref());
-        meta.diff_complete = extract_json_bool_field(json, "diff_complete");
-        meta.verification_trust = extract_json_string_field(json, "verification_trust");
-        meta.test_log_object =
-            normalize_sha256_hex(extract_json_string_field(json, "test_log_object").as_deref());
-        meta.send_gen = extract_json_u64_field(json, "send_gen").filter(|&g| g > 0);
+
+        let meta = match serde_json::from_str::<ApprovalV2Metadata>(json) {
+            Ok(mut parsed) => {
+                parsed.diff_object_sha256 = normalize_sha256_hex(parsed.diff_object_sha256.as_deref());
+                parsed.test_log_object = normalize_sha256_hex(parsed.test_log_object.as_deref());
+                parsed.send_gen = parsed.send_gen.filter(|&g| g > 0);
+                parsed
+            }
+            Err(_) => ApprovalV2Metadata::default(),
+        };
+        return (clean_summary, meta);
     }
 
-    // 2. Fallback scan of explicit key-value metadata lines in `summary` / `diff_preview`.
-    for source in [clean_summary.as_str(), diff_preview] {
-        for line in source.lines() {
-            if meta.session_id.is_none()
-                && let Some(v) = parse_kv_line(line, "session_id")
-                && !v.is_empty()
-            {
-                meta.session_id = Some(v.to_owned());
-            }
-            if meta.diff_object_sha256.is_none()
-                && let Some(v) = parse_kv_line(line, "diff_object_sha256")
-            {
-                meta.diff_object_sha256 = normalize_sha256_hex(Some(v));
-            }
-            if meta.diff_complete.is_none()
-                && let Some(v) = parse_kv_line(line, "diff_complete")
-            {
-                if v.eq_ignore_ascii_case("true") {
-                    meta.diff_complete = Some(true);
-                } else if v.eq_ignore_ascii_case("false") {
-                    meta.diff_complete = Some(false);
-                }
-            }
-            if meta.verification_trust.is_none()
-                && let Some(v) = parse_kv_line(line, "verification_trust")
-                && !v.is_empty()
-            {
-                meta.verification_trust = Some(v.to_owned());
-            }
-            if meta.test_log_object.is_none()
-                && let Some(v) = parse_kv_line(line, "test_log_object")
-            {
-                meta.test_log_object = normalize_sha256_hex(Some(v));
-            }
-            if meta.send_gen.is_none()
-                && let Some(v) = parse_kv_line(line, "send_gen")
-                && let Ok(parsed) = v.parse::<u64>()
-                && parsed > 0
-            {
-                meta.send_gen = Some(parsed);
-            }
-        }
+    let trimmed = summary.trim();
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && let Ok(mut parsed) = serde_json::from_str::<ApprovalV2Metadata>(trimmed)
+    {
+        parsed.diff_object_sha256 = normalize_sha256_hex(parsed.diff_object_sha256.as_deref());
+        parsed.test_log_object = normalize_sha256_hex(parsed.test_log_object.as_deref());
+        parsed.send_gen = parsed.send_gen.filter(|&g| g > 0);
+        return (String::new(), parsed);
     }
 
-    (clean_summary, meta)
+    // Absent or unstructured summary -> fail closed with conservative defaults.
+    (summary.to_owned(), ApprovalV2Metadata::default())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -930,11 +792,12 @@ pub type FfiApprovalView = FfiApproval;
 
 impl From<ApprovalView> for FfiApproval {
     fn from(a: ApprovalView) -> Self {
-        let (clean_summary, meta) = parse_approval_v2_metadata(&a.summary, &a.diff_preview);
+        let (clean_summary, meta) = parse_approval_v2_metadata(&a.summary);
         let session_id =
             if !a.session.trim().is_empty() { a.session } else { meta.session_id.unwrap_or_default() };
+        // Fail-closed defaults (Astra P0 #1): missing evidence NEVER defaults to independent_verified or diff_complete=true.
         let verification_trust = normalize_verification_trust(meta.verification_trust.as_deref());
-        let diff_complete = meta.diff_complete.unwrap_or(true);
+        let diff_complete = meta.diff_complete.unwrap_or(false);
         Self {
             approval_id: a.approval_id,
             task_id: a.task_id,
@@ -1060,6 +923,12 @@ enum ReplicaOpenParams {
 }
 
 impl ReplicaOpenParams {
+    fn path(&self) -> &Path {
+        match self {
+            ReplicaOpenParams::Unbound { path, .. } | ReplicaOpenParams::Bound { path, .. } => path.as_path(),
+        }
+    }
+
     fn open_client(&self) -> Result<WovraClient, FfiError> {
         match self {
             ReplicaOpenParams::Unbound { path, workspace } => {
@@ -1072,6 +941,137 @@ impl ReplicaOpenParams {
             ReplicaOpenParams::Bound { path, binding, claim } => {
                 Ok(WovraClient::open_bound(path, binding.clone(), *claim)?)
             }
+        }
+    }
+}
+
+/// Bounded condition-variable-backed lifecycle coordinator (Astra P1 #4, P1 #5):
+/// - Bounds acquisition of the lifecycle transition lock strictly against the caller's `deadline`.
+/// - Persistently tracks whether a previous drain/WAL checkpoint completed cleanly so a second
+///   `quiesce()` never falsely reports `drained_cleanly = true, wal_truncated = true` and
+///   `resume_from_quiesce()` never re-opens while a drain/checkpoint/guard is still pending.
+struct LifecycleState {
+    busy: bool,
+    pending_drain_active: bool,
+    wal_truncated_cleanly: bool,
+}
+
+struct LifecycleCoordinator {
+    state: Mutex<LifecycleState>,
+    cv: Condvar,
+    generation: AtomicU64,
+}
+
+impl LifecycleCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LifecycleState {
+                busy: false,
+                pending_drain_active: false,
+                wal_truncated_cleanly: false,
+            }),
+            cv: Condvar::new(),
+            generation: AtomicU64::new(1),
+        }
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn bump_gen(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn try_acquire_until(&self, deadline: Instant) -> Result<Option<LifecycleGuard<'_>>, FfiError> {
+        let mut s =
+            self.state.lock().map_err(|_| FfiError::Storage { message: "lifecycle lock poisoned".into() })?;
+        while s.busy {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(s, remaining)
+                .map_err(|_| FfiError::Storage { message: "lifecycle condvar poisoned".into() })?;
+            s = guard;
+            if timeout.timed_out() && s.busy {
+                return Ok(None);
+            }
+        }
+        s.busy = true;
+        Ok(Some(LifecycleGuard { coord: self }))
+    }
+
+    fn acquire_blocking(&self) -> Result<LifecycleGuard<'_>, FfiError> {
+        let mut s =
+            self.state.lock().map_err(|_| FfiError::Storage { message: "lifecycle lock poisoned".into() })?;
+        while s.busy {
+            s = self
+                .cv
+                .wait(s)
+                .map_err(|_| FfiError::Storage { message: "lifecycle condvar poisoned".into() })?;
+        }
+        s.busy = true;
+        Ok(LifecycleGuard { coord: self })
+    }
+
+    fn is_pending_drain(&self) -> bool {
+        self.state.lock().map(|s| s.pending_drain_active).unwrap_or(true)
+    }
+
+    fn is_wal_truncated(&self) -> bool {
+        self.state.lock().map(|s| s.wal_truncated_cleanly).unwrap_or(false)
+    }
+
+    fn set_wal_truncated(&self, truncated: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.wal_truncated_cleanly = truncated;
+        }
+    }
+
+    fn set_pending_drain(&self, active: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.pending_drain_active = active;
+            if !active {
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    fn wait_pending_drain_until(&self, deadline: Instant) -> bool {
+        let Ok(mut s) = self.state.lock() else {
+            return false;
+        };
+        while s.pending_drain_active {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match self.cv.wait_timeout(s, remaining) {
+                Ok((guard, timeout)) => {
+                    s = guard;
+                    if timeout.timed_out() && s.pending_drain_active {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+struct LifecycleGuard<'a> {
+    coord: &'a LifecycleCoordinator,
+}
+
+impl Drop for LifecycleGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.coord.state.lock() {
+            s.busy = false;
+            self.coord.cv.notify_all();
         }
     }
 }
@@ -1102,6 +1102,18 @@ impl QuiesceGate {
 
     fn is_quiesced(&self) -> bool {
         self.state.lock().map(|s| s.quiesced).unwrap_or(true)
+    }
+
+    fn has_active_work(&self) -> bool {
+        self.state.lock().map(|s| s.in_flight_ops > 0 || s.in_flight_locks > 0).unwrap_or(true)
+    }
+
+    fn active_counts(&self) -> (usize, usize) {
+        self.state.lock().map(|s| (s.in_flight_ops, s.in_flight_locks)).unwrap_or((1, 0))
+    }
+
+    fn subscribe_cancel(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
     }
 
     fn enter_op(self: &Arc<Self>) -> Result<InFlightOpGuard, FfiError> {
@@ -1161,6 +1173,46 @@ impl QuiesceGate {
     }
 }
 
+/// Runs a strictly deadline-bounded `PRAGMA wal_checkpoint(TRUNCATE)` by dynamically capping
+/// SQLite `busy_timeout` to `remaining`, then immediately closing the connection so zero SQLite
+/// file descriptors or WAL/SHM locks remain open during iOS background suspension (Astra P1 #5).
+fn run_bounded_wal_truncate(db_path: &Path, deadline: Instant) -> Result<(), String> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("quiesce deadline expired before WAL checkpoint(TRUNCATE)".into());
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags)
+        .map_err(|e| format!("failed to open SQLite for WAL checkpoint: {e}"))?;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() {
+        return Err("quiesce deadline expired before setting SQLite busy_timeout".into());
+    }
+    conn.busy_timeout(timeout).map_err(|e| format!("failed to set bounded busy_timeout: {e}"))?;
+    let res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    });
+    drop(conn);
+    match res {
+        Ok((0, _, _)) => Ok(()),
+        Ok((busy, _, _)) => {
+            Err(format!("wal_checkpoint(TRUNCATE) blocked by active SQLite reader (busy={busy})"))
+        }
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            Err("wal_checkpoint(TRUNCATE) busy within bounded quiesce deadline".into())
+        }
+        Err(e) => Err(format!("wal_checkpoint(TRUNCATE) failed: {e}")),
+    }
+}
+
 /// RAII guard for an in-flight replica operation tracked by [`WovraReplicaHandle::quiesce`].
 pub struct InFlightOpGuard {
     gate: Arc<QuiesceGate>,
@@ -1197,6 +1249,8 @@ struct SyncQuiesceControl {
     sync: RwLock<Option<Arc<SyncClient>>>,
     quiesced: AtomicBool,
     active_ops: AtomicU32,
+    ops_cv_lock: Mutex<()>,
+    ops_drained_cv: Condvar,
     cancel_tx: tokio::sync::watch::Sender<bool>,
     _cancel_rx: tokio::sync::watch::Receiver<bool>,
     last_status: RwLock<FfiSyncStatus>,
@@ -1212,6 +1266,8 @@ impl SyncQuiesceControl {
             sync: RwLock::new(Some(sync)),
             quiesced: AtomicBool::new(false),
             active_ops: AtomicU32::new(0),
+            ops_cv_lock: Mutex::new(()),
+            ops_drained_cv: Condvar::new(),
             cancel_tx,
             _cancel_rx: cancel_rx,
             last_status: RwLock::new(initial_status),
@@ -1221,6 +1277,11 @@ impl SyncQuiesceControl {
 
     fn is_quiesced(&self) -> bool {
         self.quiesced.load(Ordering::SeqCst)
+    }
+
+    fn begin_quiesce(&self) {
+        self.quiesced.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send_replace(true);
     }
 
     fn subscribe_cancel(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -1236,16 +1297,40 @@ impl SyncQuiesceControl {
         }
     }
 
-    /// Cancels all active sync tasks and shuts down `SyncClient` strictly within `deadline`.
-    /// Returns `(drained_cleanly, cancelled_tasks)`.
+    fn wait_active_ops_drained(&self, deadline: Instant) -> bool {
+        let Ok(mut guard) = self.ops_cv_lock.lock() else {
+            return false;
+        };
+        while self.active_ops.load(Ordering::SeqCst) > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match self.ops_drained_cv.wait_timeout(guard, remaining) {
+                Ok((g, timeout)) => {
+                    guard = g;
+                    if timeout.timed_out() && self.active_ops.load(Ordering::SeqCst) > 0 {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Cancels all active sync/reconnect/read tasks, awaits their exit, and shuts down `SyncClient`
+    /// strictly within `deadline` (Astra P1 #6). Returns `(drained_cleanly, cancelled_tasks)`.
     fn cancel_and_shutdown(&self, deadline: Instant) -> (bool, u32) {
         self.quiesced.store(true, Ordering::SeqCst);
         let in_flight = self.active_ops.load(Ordering::SeqCst);
         let _ = self.cancel_tx.send_replace(true);
 
+        let ops_drained = self.wait_active_ops_drained(deadline);
+
         let sync_opt = self.sync.write().ok().and_then(|mut g| g.take());
         let Some(sync) = sync_opt else {
-            return (true, in_flight);
+            return (ops_drained, in_flight);
         };
 
         self.snapshot_from_live(&sync);
@@ -1253,7 +1338,7 @@ impl SyncQuiesceControl {
             st.connected = false;
         }
         // Count the active WSS background link / reconnect manager being cancelled.
-        let mut cancelled = in_flight.saturating_add(1);
+        let cancelled = in_flight.saturating_add(1);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             sync.disconnect();
@@ -1261,7 +1346,7 @@ impl SyncQuiesceControl {
             return (false, cancelled);
         }
 
-        let drained = match ffi_runtime() {
+        let shutdown_drained = match ffi_runtime() {
             Ok(rt) => {
                 let res = rt.block_on(async { tokio::time::timeout(remaining, sync.shutdown()).await });
                 if res.is_err() {
@@ -1277,11 +1362,7 @@ impl SyncQuiesceControl {
             }
         };
         drop(sync);
-        // Ensure at least 1 task counted when shutting down an active sync handle.
-        if cancelled == 0 {
-            cancelled = 1;
-        }
-        (drained, cancelled)
+        (ops_drained && shutdown_drained, cancelled)
     }
 }
 
@@ -1297,7 +1378,12 @@ impl<'a> ActiveSyncOpGuard<'a> {
         ctrl.active_ops.fetch_add(1, Ordering::SeqCst);
         // Re-check after increment so a concurrent quiesce cannot race past us.
         if ctrl.is_quiesced() {
-            ctrl.active_ops.fetch_sub(1, Ordering::SeqCst);
+            let prev = ctrl.active_ops.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1
+                && let Ok(_g) = ctrl.ops_cv_lock.lock()
+            {
+                ctrl.ops_drained_cv.notify_all();
+            }
             return Err(FfiError::Quiesced);
         }
         Ok(Self { ctrl })
@@ -1306,7 +1392,12 @@ impl<'a> ActiveSyncOpGuard<'a> {
 
 impl Drop for ActiveSyncOpGuard<'_> {
     fn drop(&mut self) {
-        self.ctrl.active_ops.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.ctrl.active_ops.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1
+            && let Ok(_g) = self.ctrl.ops_cv_lock.lock()
+        {
+            self.ctrl.ops_drained_cv.notify_all();
+        }
     }
 }
 
@@ -1317,7 +1408,7 @@ pub struct WovraReplicaHandle {
     open_params: ReplicaOpenParams,
     client: RwLock<Option<Arc<WovraClient>>>,
     gate: Arc<QuiesceGate>,
-    lifecycle_lock: Mutex<()>,
+    lifecycle: LifecycleCoordinator,
     disk_full_sim: AtomicBool,
     viewports: Mutex<BTreeMap<String, Option<u64>>>,
     attached_syncs: Mutex<Vec<Weak<SyncQuiesceControl>>>,
@@ -1330,11 +1421,15 @@ impl WovraReplicaHandle {
             open_params,
             client: RwLock::new(Some(inner)),
             gate: Arc::new(QuiesceGate::new()),
-            lifecycle_lock: Mutex::new(()),
+            lifecycle: LifecycleCoordinator::new(),
             disk_full_sim: AtomicBool::new(false),
             viewports: Mutex::new(BTreeMap::new()),
             attached_syncs: Mutex::new(Vec::new()),
         }))
+    }
+
+    fn lifecycle_gen(&self) -> u64 {
+        self.lifecycle.current_gen()
     }
 
     fn enter_op(&self) -> Result<(InFlightOpGuard, Arc<WovraClient>), FfiError> {
@@ -1348,15 +1443,21 @@ impl WovraReplicaHandle {
         Ok((guard, client))
     }
 
-    fn live_client_for_connect(&self) -> Result<Arc<WovraClient>, FfiError> {
-        if self.gate.is_quiesced() {
+    /// Acquires a tracked operation guard + live `Arc<WovraClient>` + current `lifecycle_gen`
+    /// for fenced connect/reconnect paths (Astra P1 #6).
+    fn enter_connect_op(&self) -> Result<(InFlightOpGuard, u64, Arc<WovraClient>), FfiError> {
+        let gen_before = self.lifecycle.current_gen();
+        let guard = self.gate.enter_op()?;
+        if self.lifecycle.current_gen() != gen_before {
             return Err(FfiError::Quiesced);
         }
-        self.client
+        let client = self
+            .client
             .read()
             .map_err(|_| FfiError::Storage { message: "replica client lock poisoned".into() })?
             .clone()
-            .ok_or(FfiError::Quiesced)
+            .ok_or(FfiError::Quiesced)?;
+        Ok((guard, gen_before, client))
     }
 
     fn register_sync(&self, ctrl: &Arc<SyncQuiesceControl>) {
@@ -1388,6 +1489,134 @@ impl WovraReplicaHandle {
             }
             OfflineGrantStatus::Valid { .. } | OfflineGrantStatus::Missing => Ok(()),
         }
+    }
+
+    /// Internal quiesce entry sharing the exact `started` & `deadline` captured at entry (Astra P1 #4, P1 #5, P1 #6).
+    fn quiesce_until(
+        &self,
+        started: Instant,
+        deadline: Instant,
+        deadline_ms: u64,
+    ) -> Result<QuiesceReport, FfiError> {
+        // Flip quiesce gate & advance lifecycle generation IMMEDIATELY before contending on lifecycle lock
+        // so new ops/dials are rejected right away even under contention.
+        self.lifecycle.bump_gen();
+        self.gate.flip_quiesced();
+
+        let Some(_lifecycle) = self.lifecycle.try_acquire_until(deadline)? else {
+            return Ok(QuiesceReport {
+                drained_cleanly: false,
+                wal_truncated: false,
+                cancelled_tasks: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reason: Some("quiesce deadline expired waiting for concurrent lifecycle transition".into()),
+            });
+        };
+
+        // Re-assert quiesced gate & generation under exclusive lifecycle ownership.
+        self.lifecycle.bump_gen();
+        self.gate.flip_quiesced();
+
+        // Step 1: Wait for any pending drain worker from a prior timed-out quiesce within deadline.
+        if !self.lifecycle.wait_pending_drain_until(deadline) {
+            return Ok(QuiesceReport {
+                drained_cleanly: false,
+                wal_truncated: false,
+                cancelled_tasks: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reason: Some("previous background drain still active at quiesce deadline".into()),
+            });
+        }
+
+        // Step 2: Cancel and shut down all attached sync handles strictly bounded by `deadline`.
+        let mut cancelled_tasks: u32 = 0;
+        let mut sync_drained = true;
+        let mut reasons: Vec<String> = Vec::new();
+        let live_syncs: Vec<Arc<SyncQuiesceControl>> = if let Ok(mut list) = self.attached_syncs.lock() {
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        } else {
+            Vec::new()
+        };
+        for sync_ctrl in live_syncs {
+            let (s_drained, s_cancelled) = sync_ctrl.cancel_and_shutdown(deadline);
+            cancelled_tasks = cancelled_tasks.saturating_add(s_cancelled);
+            if !s_drained {
+                sync_drained = false;
+            }
+        }
+        if !sync_drained {
+            reasons.push("sync shutdown exceeded quiesce deadline".into());
+        }
+
+        // Step 3: Wait bounded by `deadline` for ALL in-flight write-queue ops and staging/object locks.
+        // CRITICAL (Astra P1 #5): NEVER detach `self.client` or report clean drain while ANY guard remains held!
+        let (ops_drained, rem_ops, rem_locks) = self.gate.wait_drained(deadline);
+        if !ops_drained {
+            self.lifecycle.set_wal_truncated(false);
+            reasons.push(format!(
+                "quiesce deadline expired with {rem_ops} in-flight ops and {rem_locks} active staging locks"
+            ));
+            return Ok(QuiesceReport {
+                drained_cleanly: false,
+                wal_truncated: false,
+                cancelled_tasks,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reason: Some(reasons.join("; ")),
+            });
+        }
+
+        let already_closed = self.client.read().map(|g| g.is_none()).unwrap_or(false);
+        if already_closed && self.lifecycle.is_wal_truncated() && sync_drained && cancelled_tasks == 0 {
+            return Ok(QuiesceReport {
+                drained_cleanly: true,
+                wal_truncated: true,
+                cancelled_tasks: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reason: None,
+            });
+        }
+
+        // Step 4: Check deadline BEFORE closing DB & running bounded WAL TRUNCATE.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if deadline_ms == 0 || remaining.is_zero() {
+            self.lifecycle.set_wal_truncated(false);
+            reasons.push("quiesce deadline expired before closing SQLite & WAL checkpoint(TRUNCATE)".into());
+            return Ok(QuiesceReport {
+                drained_cleanly: false,
+                wal_truncated: false,
+                cancelled_tasks,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reason: Some(reasons.join("; ")),
+            });
+        }
+
+        // Step 5: Close `WovraClient` (releasing BOTH internal writer & reader SQLite connections)
+        // under persistent `pending_drain_active` tracking, then run bounded `PRAGMA wal_checkpoint(TRUNCATE)`
+        // with SQLite `busy_timeout` dynamically capped to remaining deadline!
+        self.lifecycle.set_pending_drain(true);
+        let old_client = self.client.write().ok().and_then(|mut g| g.take());
+        drop(old_client);
+
+        let wal_res = run_bounded_wal_truncate(self.open_params.path(), deadline);
+        let wal_truncated = match wal_res {
+            Ok(()) => true,
+            Err(err) => {
+                reasons.push(err);
+                false
+            }
+        };
+        self.lifecycle.set_wal_truncated(wal_truncated);
+        self.lifecycle.set_pending_drain(false);
+
+        let drained_cleanly = sync_drained && ops_drained && wal_truncated;
+        Ok(QuiesceReport {
+            drained_cleanly,
+            wal_truncated,
+            cancelled_tasks,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            reason: if drained_cleanly { None } else { Some(reasons.join("; ")) },
+        })
     }
 
     /// Rust test helper: holds an in-flight replica op guard so integration tests can verify
@@ -1447,136 +1676,38 @@ impl WovraReplicaHandle {
 
     /// Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection,
     /// ADR-002 §3.4):
-    /// 1. Atomically flips the quiesced gate so all new write/sync transactions immediately fail
-    ///    with [`FfiError::Quiesced`].
-    /// 2. Cancels attached sync reconnect / polling / object-transfer tasks.
-    /// 3. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
-    /// 4. Runs bounded `PRAGMA wal_checkpoint(TRUNCATE)` and closes all SQLite connections so zero
-    ///    WAL/SHM file locks remain held during iOS suspension.
+    /// 1. Captures `started`/`deadline` at entry and bounds lifecycle contention strictly within it.
+    /// 2. Atomically flips the quiesced gate & bumps `lifecycle_gen` so new writes/syncs/dials
+    ///    immediately fail with [`FfiError::Quiesced`].
+    /// 3. Cancels & awaits attached sync reconnect / polling / object-transfer tasks.
+    /// 4. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
+    /// 5. Closes SQLite connections and runs `PRAGMA wal_checkpoint(TRUNCATE)` with dynamically
+    ///    capped SQLite `busy_timeout` strictly within remaining `deadline_ms`.
     pub fn quiesce(&self, deadline_ms: u64) -> Result<QuiesceReport, FfiError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .map_err(|_| FfiError::Storage { message: "lifecycle lock poisoned".into() })?;
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(deadline_ms);
-
-        let already_closed =
-            self.gate.is_quiesced() && self.client.read().map(|g| g.is_none()).unwrap_or(false);
-        // Step 1: Atomically flip quiesce gate and broadcast cancellation.
-        self.gate.flip_quiesced();
-
-        // Step 2: Cancel and shut down all attached sync handles bounded by `deadline`.
-        let mut cancelled_tasks: u32 = 0;
-        let mut sync_drained = true;
-        let mut reasons: Vec<String> = Vec::new();
-        let live_syncs: Vec<Arc<SyncQuiesceControl>> = if let Ok(mut list) = self.attached_syncs.lock() {
-            list.retain(|w| w.strong_count() > 0);
-            list.iter().filter_map(Weak::upgrade).collect()
-        } else {
-            Vec::new()
-        };
-        for sync_ctrl in live_syncs {
-            let (s_drained, s_cancelled) = sync_ctrl.cancel_and_shutdown(deadline);
-            cancelled_tasks = cancelled_tasks.saturating_add(s_cancelled);
-            if !s_drained {
-                sync_drained = false;
-            }
-        }
-        if !sync_drained {
-            reasons.push("sync shutdown exceeded quiesce deadline".into());
-        }
-
-        if already_closed && cancelled_tasks == 0 {
-            return Ok(QuiesceReport {
-                drained_cleanly: true,
-                wal_truncated: true,
-                cancelled_tasks: 0,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                reason: None,
-            });
-        }
-
-        // Step 3: Wait bounded by `deadline` for in-flight write-queue ops and staging/object locks.
-        let (ops_drained, rem_ops, rem_locks) = self.gate.wait_drained(deadline);
-        if !ops_drained {
-            reasons.push(format!(
-                "quiesce deadline expired with {rem_ops} in-flight ops and {rem_locks} active staging locks"
-            ));
-            // Detach client handle without blocking past deadline.
-            if let Ok(mut guard) = self.client.write()
-                && let Some(old_client) = guard.take()
-            {
-                std::thread::spawn(move || drop(old_client));
-            }
-            return Ok(QuiesceReport {
-                drained_cleanly: false,
-                wal_truncated: false,
-                cancelled_tasks,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                reason: Some(reasons.join("; ")),
-            });
-        }
-
-        // Step 4: Bounded `PRAGMA wal_checkpoint(TRUNCATE)` + close all SQLite connections.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let old_client = self.client.write().ok().and_then(|mut g| g.take());
-        let wal_truncated = match old_client {
-            None => true,
-            Some(client) if deadline_ms == 0 || remaining.is_zero() => {
-                reasons.push("quiesce deadline expired before WAL checkpoint(TRUNCATE)".into());
-                std::thread::spawn(move || drop(client));
-                false
-            }
-            Some(client) => {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                std::thread::spawn(move || {
-                    let scrub_res = client.scrub();
-                    drop(client);
-                    let _ = tx.send(scrub_res);
-                });
-                match rx.recv_timeout(remaining) {
-                    Ok(Ok(true)) => true,
-                    Ok(Ok(false)) => {
-                        reasons.push("wal_checkpoint(TRUNCATE) blocked by busy reader".into());
-                        false
-                    }
-                    Ok(Err(e)) => {
-                        reasons.push(format!("wal_checkpoint(TRUNCATE) failed: {e}"));
-                        false
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        reasons.push("wal_checkpoint(TRUNCATE) exceeded quiesce deadline".into());
-                        false
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        reasons.push("wal_checkpoint worker exited unexpectedly".into());
-                        false
-                    }
-                }
-            }
-        };
-
-        let drained_cleanly = sync_drained && ops_drained && wal_truncated;
-        Ok(QuiesceReport {
-            drained_cleanly,
-            wal_truncated,
-            cancelled_tasks,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            reason: if drained_cleanly { None } else { Some(reasons.join("; ")) },
-        })
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(deadline_ms);
+        self.quiesce_until(started, deadline, deadline_ms)
     }
 
     /// Re-opens the local SQLite replica after background quiesce and immediately runs
     /// authorization / offline-grant re-verification (ADR-002 §3.4).
+    /// Refuses reopening while any pending drain or active op/staging lock remains (Astra P1 #5).
     /// Even if offline grant expired or online re-verification is required, the handle is
     /// reopened and un-quiesced so an online sync pass can renew authorization while local
     /// reads/writes remain fail-closed until renewed.
     pub fn resume_from_quiesce(&self) -> Result<(), FfiError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .map_err(|_| FfiError::Storage { message: "lifecycle lock poisoned".into() })?;
+        let _lifecycle = self.lifecycle.acquire_blocking()?;
+        if self.lifecycle.is_pending_drain() || self.gate.has_active_work() {
+            let (ops, locks) = self.gate.active_counts();
+            return Err(FfiError::Invalid {
+                message: format!(
+                    "cannot resume from quiesce while drain/locks are still active (ops={ops}, locks={locks})"
+                ),
+            });
+        }
+
+        self.lifecycle.bump_gen();
+        self.lifecycle.set_wal_truncated(false);
 
         let client = {
             let mut guard = self
@@ -1853,12 +1984,18 @@ pub struct FfiSyncHandle {
 }
 
 impl FfiSyncHandle {
-    fn enter_sync_op(&self) -> Result<(ActiveSyncOpGuard<'_>, InFlightOpGuard, Arc<SyncClient>), FfiError> {
+    fn enter_sync_op(
+        &self,
+    ) -> Result<(ActiveSyncOpGuard<'_>, InFlightOpGuard, u64, Arc<SyncClient>), FfiError> {
+        let gen_before = self.client.lifecycle_gen();
         if self.ctrl.is_quiesced() || self.client.is_quiesced() {
             return Err(FfiError::Quiesced);
         }
         let op_guard = ActiveSyncOpGuard::enter(&self.ctrl)?;
         let replica_guard = self.client.gate.enter_op()?;
+        if self.client.lifecycle_gen() != gen_before {
+            return Err(FfiError::Quiesced);
+        }
         let sync = self
             .ctrl
             .sync
@@ -1866,7 +2003,7 @@ impl FfiSyncHandle {
             .map_err(|_| FfiError::Storage { message: "sync handle lock poisoned".into() })?
             .clone()
             .ok_or(FfiError::Quiesced)?;
-        Ok((op_guard, replica_guard, sync))
+        Ok((op_guard, replica_guard, gen_before, sync))
     }
 
     fn run_cancellable<T, F>(&self, fut: F) -> Result<T, FfiError>
@@ -1874,44 +2011,148 @@ impl FfiSyncHandle {
         F: std::future::Future<Output = Result<T, FfiError>>,
     {
         let rt = ffi_runtime()?;
-        let mut cancel_rx = self.ctrl.subscribe_cancel();
-        if *cancel_rx.borrow() || self.ctrl.is_quiesced() || self.client.is_quiesced() {
+        let mut sync_cancel_rx = self.ctrl.subscribe_cancel();
+        let mut replica_cancel_rx = self.client.gate.subscribe_cancel();
+        if *sync_cancel_rx.borrow()
+            || *replica_cancel_rx.borrow()
+            || self.ctrl.is_quiesced()
+            || self.client.is_quiesced()
+        {
             return Err(FfiError::Quiesced);
         }
         rt.block_on(async move {
             tokio::select! {
                 biased;
-                _ = cancel_rx.wait_for(|&c| c) => Err(FfiError::Quiesced),
+                _ = sync_cancel_rx.wait_for(|&c| c) => Err(FfiError::Quiesced),
+                _ = replica_cancel_rx.wait_for(|&c| c) => Err(FfiError::Quiesced),
                 res = fut => res,
             }
         })
     }
 
+    /// Fenced reconnect (Astra P1 #6): tracks the dial with both sync + replica op guards and
+    /// checks `lifecycle_gen` before publishing the newly dialed `SyncClient`. If `quiesce()`
+    /// bumped `lifecycle_gen` mid-dial, shuts down and drops the new handle immediately.
     fn reconnect_fresh_sync_client(&self) -> Result<Arc<SyncClient>, FfiError> {
-        let client_arc = self.client.live_client_for_connect()?;
+        let _op_guard = ActiveSyncOpGuard::enter(&self.ctrl)?;
+        let (_rep_guard, gen_before, client_arc) = self.client.enter_connect_op()?;
         let active_session =
             self.active_session.read().map(|s| s.clone()).unwrap_or_else(|_| "main".to_owned());
-        let rt = ffi_runtime()?;
+        let identity: PairedIdentity = self.identity.clone().into();
         let mut opts = SyncClientOptions::mobile(self.staging_dir.clone());
         opts.shutdown_timeout = Duration::from_millis(250);
-        let new_sync = rt.block_on(SyncClient::connect_with_options(
-            client_arc,
-            self.identity.clone().into(),
-            active_session,
-            opts,
-        ))?;
+
+        let new_sync = self.run_cancellable(async move {
+            Ok(SyncClient::connect_with_options(client_arc, identity, active_session, opts).await?)
+        })?;
+
+        if self.client.lifecycle_gen() != gen_before || self.ctrl.is_quiesced() || self.client.is_quiesced() {
+            if let Ok(rt) = ffi_runtime() {
+                rt.block_on(new_sync.shutdown());
+            } else {
+                new_sync.disconnect();
+            }
+            return Err(FfiError::Quiesced);
+        }
+
         let st = new_sync.status();
         self.ctrl.snapshot_from_live(&new_sync);
         if st.revoked {
-            rt.block_on(new_sync.shutdown());
+            if let Ok(rt) = ffi_runtime() {
+                rt.block_on(new_sync.shutdown());
+            } else {
+                new_sync.disconnect();
+            }
             return Err(FfiError::DeviceRevoked {
                 message: st.last_error.unwrap_or_else(|| "device has been revoked".into()),
             });
         }
         if let Ok(mut guard) = self.ctrl.sync.write() {
+            if self.client.lifecycle_gen() != gen_before
+                || self.ctrl.is_quiesced()
+                || self.client.is_quiesced()
+            {
+                drop(guard);
+                if let Ok(rt) = ffi_runtime() {
+                    rt.block_on(new_sync.shutdown());
+                } else {
+                    new_sync.disconnect();
+                }
+                return Err(FfiError::Quiesced);
+            }
             *guard = Some(Arc::clone(&new_sync));
         }
         Ok(new_sync)
+    }
+
+    async fn fetch_approvals_http_strict(
+        identity: &PairedIdentity,
+    ) -> Result<(Vec<ApprovalView>, u64), FfiError> {
+        let tls_cfg =
+            mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
+        let sni = server_name_for_addr(&identity.sync_addr)?;
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(&identity.sync_addr),
+        )
+        .await
+        .map_err(|_| FfiError::Network { message: "approvals HTTPS connect timed out".into() })?
+        .map_err(|e| FfiError::Network { message: format!("approvals HTTPS connect failed: {e}") })?;
+
+        let mut tls = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_rustls::TlsConnector::from(tls_cfg).connect(sni, tcp),
+        )
+        .await
+        .map_err(|_| FfiError::Network { message: "approvals HTTPS mTLS handshake timed out".into() })?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("CertificateRevoked") {
+                FfiError::DeviceRevoked { message: format!("mTLS certificate revoked: {msg}") }
+            } else if msg.contains("invalid peer certificate") || msg.contains("certificate") {
+                FfiError::TlsUntrusted { message: format!("mTLS handshake rejected: {msg}") }
+            } else {
+                FfiError::Network { message: format!("approvals HTTPS mTLS handshake failed: {msg}") }
+            }
+        })?;
+
+        let resp = send_http_request(
+            &mut tls,
+            "GET",
+            "/v1/approvals",
+            &identity.sync_addr,
+            &[],
+            &[],
+            4 * 1024 * 1024,
+        )
+        .await?;
+
+        if resp.status == 401 {
+            let body_str = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
+            let header_revoked = resp.header("x-wovra-revoked") == Some("1");
+            if header_revoked || body_str.contains("revoked") {
+                return Err(FfiError::DeviceRevoked { message: "device revoked".into() });
+            }
+            return Err(FfiError::PermissionDenied { message: "unauthorized for /v1/approvals".into() });
+        }
+        if resp.status == 403 {
+            return Err(FfiError::PermissionDenied {
+                message: format!("GET /v1/approvals forbidden (HTTP {})", resp.status),
+            });
+        }
+        if resp.status != 200 {
+            return Err(FfiError::Network {
+                message: format!("GET /v1/approvals failed (HTTP {})", resp.status),
+            });
+        }
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| FfiError::Invalid {
+            message: format!("malformed /v1/approvals JSON payload: {e}"),
+        })?;
+        let approvals: Vec<ApprovalView> =
+            serde_json::from_value(v.get("approvals").cloned().unwrap_or_else(|| serde_json::json!([])))
+                .map_err(|e| FfiError::Invalid { message: format!("invalid approvals list JSON: {e}") })?;
+        let pg = v.get("policy_generation").and_then(|x| x.as_u64()).unwrap_or(0);
+        Ok((approvals, pg))
     }
 }
 
@@ -1929,17 +2170,29 @@ impl FfiSyncHandle {
                 message: "staging_dir is required for resumable object transfers".into(),
             });
         }
-        let live_client = client.live_client_for_connect()?;
+        let (_connect_guard, gen_before, live_client) = client.enter_connect_op()?;
         let rt = ffi_runtime()?;
         let staging_path = PathBuf::from(&staging_dir);
         let mut opts = SyncClientOptions::mobile(staging_path.clone());
         opts.shutdown_timeout = Duration::from_millis(250);
-        let sync = rt.block_on(SyncClient::connect_with_options(
-            live_client,
-            identity.clone().into(),
-            active_session.clone(),
-            opts,
-        ))?;
+        let mut cancel_rx = client.gate.subscribe_cancel();
+        let native_identity: PairedIdentity = identity.clone().into();
+        let session_clone = active_session.clone();
+        let sync = rt.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => Err(FfiError::Quiesced),
+                res = SyncClient::connect_with_options(live_client, native_identity, session_clone, opts) => {
+                    Ok(res?)
+                }
+            }
+        })?;
+
+        if client.lifecycle_gen() != gen_before || client.is_quiesced() {
+            rt.block_on(sync.shutdown());
+            return Err(FfiError::Quiesced);
+        }
+
         let ctrl = Arc::new(SyncQuiesceControl::new(sync));
         client.register_sync(&ctrl);
         Ok(Arc::new(Self {
@@ -1956,11 +2209,12 @@ impl FfiSyncHandle {
     }
 
     /// Full-resource quiesce across this sync handle AND its underlying replica handle,
-    /// strictly bounded by `deadline_ms` (ADR-002 §3.4).
+    /// capturing `started`/`deadline` immediately at entry (ADR-002 §3.4 / Astra P1 #4).
     pub fn quiesce(&self, deadline_ms: u64) -> Result<QuiesceReport, FfiError> {
-        self.ctrl.quiesced.store(true, Ordering::SeqCst);
-        let _ = self.ctrl.cancel_tx.send_replace(true);
-        self.client.quiesce(deadline_ms)
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(deadline_ms);
+        self.ctrl.begin_quiesce();
+        self.client.quiesce_until(started, deadline, deadline_ms)
     }
 
     /// Re-opens the underlying replica handle, re-verifies authorization / offline grant,
@@ -1969,6 +2223,9 @@ impl FfiSyncHandle {
         let replica_auth_res = self.client.resume_from_quiesce();
         if let Err(FfiError::DeviceRevoked { message }) = replica_auth_res {
             return Err(FfiError::DeviceRevoked { message });
+        }
+        if let Err(FfiError::Invalid { message }) = replica_auth_res {
+            return Err(FfiError::Invalid { message });
         }
 
         let _ = self.ctrl.cancel_tx.send_replace(false);
@@ -1996,7 +2253,7 @@ impl FfiSyncHandle {
     }
 
     pub fn set_active_session(&self, session: String) -> Result<(), FfiError> {
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         if let Ok(mut s) = self.active_session.write() {
             *s = session.clone();
         }
@@ -2009,14 +2266,14 @@ impl FfiSyncHandle {
     /// Returns the authoritative authorized session list from Home, returning an explicit
     /// `Err` on network/auth failure (NEVER folds errors into an empty vector, P0-1).
     pub fn authorized_sessions(&self) -> Result<Vec<String>, FfiError> {
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         self.run_cancellable(async move { Ok(sync.authorized_sessions().await?) })
     }
 
     /// Queries Home `GET /v1/sessions` and returns the structured `FfiSessionDirectory`
     /// (`mode`, `sessions`, `policy_generation`). Network/auth failures return `Err` (P0-1).
     pub fn get_session_directory(&self) -> Result<FfiSessionDirectory, FfiError> {
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         self.run_cancellable(async move { Ok(sync.authorized_session_directory().await?.into()) })
     }
 
@@ -2033,7 +2290,7 @@ impl FfiSyncHandle {
             let new_sync = self.reconnect_fresh_sync_client()?;
             return Ok(new_sync.status().into());
         }
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         let res: FfiSyncStatus =
             self.run_cancellable(async move { Ok(sync.reconnect_if_needed().await?.into()) })?;
         if let Ok(mut st) = self.ctrl.last_status.write() {
@@ -2043,27 +2300,21 @@ impl FfiSyncHandle {
     }
 
     pub fn poll_events(&self, max_events: u32) -> Vec<FfiSyncEvent> {
-        if self.ctrl.is_quiesced() || self.client.is_quiesced() {
-            return Vec::new();
-        }
-        let Some(sync) = self.ctrl.sync.read().ok().and_then(|g| g.clone()) else {
+        let Ok((_op_guard, _rep_guard, _gen, sync)) = self.enter_sync_op() else {
             return Vec::new();
         };
         sync.poll_events(max_events as usize).into_iter().map(FfiSyncEvent::from).collect()
     }
 
     pub fn list_session_tasks(&self, session: String) -> Vec<FfiSessionTask> {
-        if self.ctrl.is_quiesced() || self.client.is_quiesced() {
-            return Vec::new();
-        }
-        let Some(sync) = self.ctrl.sync.read().ok().and_then(|g| g.clone()) else {
+        let Ok((_op_guard, _rep_guard, _gen, sync)) = self.enter_sync_op() else {
             return Vec::new();
         };
         sync.list_session_tasks(&session).unwrap_or_default().into_iter().map(FfiSessionTask::from).collect()
     }
 
     pub fn sync_once(&self) -> Result<FfiSyncStatus, FfiError> {
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         let res: FfiSyncStatus = self.run_cancellable(async move { Ok(sync.sync_once().await?.into()) })?;
         if let Ok(mut st) = self.ctrl.last_status.write() {
             *st = res.clone();
@@ -2112,11 +2363,37 @@ impl FfiSyncHandle {
     }
 
     pub fn list_approvals(&self) -> Result<Vec<FfiApproval>, FfiError> {
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         self.run_cancellable(async move {
             let list = sync.list_approvals().await?;
             Ok(list.into_iter().map(FfiApproval::from).collect())
         })
+    }
+
+    /// Strictly online-only authoritative approval refresh directly from Home `GET /v1/approvals`
+    /// over mTLS 1.3 (ADR-002 §2.5 #3 / Astra P0 #3).
+    /// NEVER falls back to local SQLite cache on network, TLS, disconnect, or HTTP failure.
+    pub fn fetch_approvals_online_only(&self) -> Result<Vec<FfiApproval>, FfiError> {
+        let (_op_guard, _rep_guard, gen_before, sync) = self.enter_sync_op()?;
+        let st = sync.status();
+        if st.revoked {
+            return Err(FfiError::DeviceRevoked { message: "device has been revoked".into() });
+        }
+        if !st.connected {
+            return Err(FfiError::OnlineOnly);
+        }
+        let native_identity: PairedIdentity = self.identity.clone().into();
+        let (list, pg) =
+            self.run_cancellable(async move { Self::fetch_approvals_http_strict(&native_identity).await })?;
+        if self.client.lifecycle_gen() != gen_before || self.ctrl.is_quiesced() || self.client.is_quiesced() {
+            return Err(FfiError::Quiesced);
+        }
+        // Best-effort update of local cache after authoritative online fetch succeeded.
+        if let Ok((_g, client_arc)) = self.client.enter_op() {
+            let active = self.active_session.read().map(|s| s.clone()).unwrap_or_else(|_| "main".to_owned());
+            let _ = client_arc.replace_approvals(&active, pg, &list);
+        }
+        Ok(list.into_iter().map(FfiApproval::from).collect())
     }
 
     pub fn decide_approval(
@@ -2127,7 +2404,7 @@ impl FfiSyncHandle {
         policy_generation: u64,
         verdict: FfiApprovalVerdict,
     ) -> Result<FfiApproval, FfiError> {
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         self.run_cancellable(async move {
             let updated = sync
                 .decide_approval(
@@ -2143,7 +2420,7 @@ impl FfiSyncHandle {
     }
 
     pub fn fetch_object_diff(&self, object_sha256: String, session: String) -> Result<String, FfiError> {
-        let (_op_guard, _rep_guard, sync) = self.enter_sync_op()?;
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
         let _staging_guard = self.client.gate.enter_staging_lock()?;
         self.run_cancellable(async move {
             let text = sync.fetch_object_diff(&object_sha256, &session).await?;

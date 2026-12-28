@@ -287,14 +287,14 @@ enum VerificationTrust: String, Equatable, Sendable {
     case independentVerified = "independent_verified"
     case selfVerifiedSingleHost = "self_verified_single_host"
 
+    /// Fail-closed parsing (ADR-002 U4 / Astra P0 #1):
+    /// ONLY explicit `"independent_verified"` yields `.independentVerified`.
+    /// Empty, missing, or unknown values ALWAYS fail closed to `.selfVerifiedSingleHost`.
     init(rawTrust: String) {
         switch rawTrust.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "independent_verified", "independentverified", "":
+        case "independent_verified", "independentverified":
             self = .independentVerified
-        case "self_verified_single_host", "selfverifiedsinglehost":
-            self = .selfVerifiedSingleHost
         default:
-            // Fail-closed: unknown trust labels never masquerade as independent_verified.
             self = .selfVerifiedSingleHost
         }
     }
@@ -321,6 +321,17 @@ struct ApprovalBindingSnapshot: Equatable, Sendable {
     let policyGeneration: UInt64
     let diffObjectSha256: String?
     let paramsDigestHex: String
+    let expiresAtMs: UInt64
+}
+
+/// Immutable inspection key binding U4 Diff & Test Log inspection credit strictly to the exact
+/// approval snapshot `(approvalId, policyGeneration, diffObjectSha256, testLogObject, expiresAtMs)`
+/// (Astra P0 #2). Any change to any field immediately invalidates prior inspection credit.
+struct ApprovalInspectionKey: Hashable, Equatable, Sendable {
+    let approvalId: String
+    let policyGeneration: UInt64
+    let diffObjectSha256: String
+    let testLogObject: String?
     let expiresAtMs: UInt64
 }
 
@@ -354,8 +365,8 @@ struct ApprovalItem: Equatable, Sendable {
         paramsDigestHex: String,
         policyGeneration: UInt64,
         diffObjectSha256: String? = nil,
-        diffComplete: Bool = true,
-        verificationTrust: String = VerificationTrust.independentVerified.rawValue,
+        diffComplete: Bool = false,
+        verificationTrust: String = VerificationTrust.selfVerifiedSingleHost.rawValue,
         testLogObject: String? = nil,
         sendGen: UInt64? = nil,
         expiresAtMs: UInt64,
@@ -391,6 +402,31 @@ struct ApprovalItem: Equatable, Sendable {
 
     var requiresSelfVerifiedInspectionGate: Bool {
         parsedVerificationTrust.isSelfVerifiedSingleHost
+    }
+
+    var hasRequiredPublishEvidence: Bool {
+        guard diffComplete, let diffSha = diffObjectSha256, !diffSha.isEmpty else {
+            return false
+        }
+        if requiresSelfVerifiedInspectionGate {
+            guard let logSha = testLogObject, !logSha.isEmpty else {
+                return false
+            }
+        }
+        return true
+    }
+
+    var inspectionKey: ApprovalInspectionKey? {
+        guard let diffSha = diffObjectSha256, !diffSha.isEmpty else {
+            return nil
+        }
+        return ApprovalInspectionKey(
+            approvalId: approvalId,
+            policyGeneration: policyGeneration,
+            diffObjectSha256: diffSha,
+            testLogObject: testLogObject,
+            expiresAtMs: expiresAtMs
+        )
     }
 
     var bindingSnapshot: ApprovalBindingSnapshot {
@@ -571,6 +607,8 @@ protocol WovraSyncTransport: AnyObject {
     func currentStatus() async -> SyncStatusSnapshot
     func currentMetrics() async -> SyncMetricsSnapshot
     func listApprovals() async throws -> [ApprovalItem]
+    /// Strictly online-only authoritative approval refresh (NEVER falls back to local cache, Astra P0 #3).
+    func fetchApprovalsOnlineOnly() async throws -> [ApprovalItem]
     func decideApproval(approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem
     func fetchObjectDiff(objectSha256: String, session: String) async throws -> String
     /// Confirms that the Rust/transport side has durably committed prior-generation cleanup and unlock

@@ -129,9 +129,12 @@ final class MockSyncTransport: WovraSyncTransport {
     private(set) var disconnectCount = 0
     private(set) var quiesceCount = 0
     private(set) var resumeFromQuiesceCount = 0
+    private(set) var onlineApprovalsFetchCount = 0
     private(set) var lastQuiesceDeadlineMs: UInt64?
     var nextQuiesceReport: QuiesceReportSnapshot?
+    var simulatedQuiesceDelayNs: UInt64 = 0
     var failResumeFromQuiesceError: SyncTransportError?
+    var failOnlineApprovalsRefreshError: SyncTransportError?
     private(set) var decideCallCount = 0
     private(set) var diffFetchCount = 0
     private(set) var setActiveSessionCalls: [String] = []
@@ -315,6 +318,17 @@ final class MockSyncTransport: WovraSyncTransport {
         return approvals
     }
 
+    func fetchApprovalsOnlineOnly() async throws -> [ApprovalItem] {
+        onlineApprovalsFetchCount += 1
+        if let err = failOnlineApprovalsRefreshError {
+            throw err
+        }
+        guard isConnected && isReachable else {
+            throw SyncTransportError.onlineOnly
+        }
+        return approvals
+    }
+
     func decideApproval(approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem {
         decideCallCount += 1
         guard isConnected && isReachable else {
@@ -406,6 +420,9 @@ final class MockSyncTransport: WovraSyncTransport {
     func quiesce(deadlineMs: UInt64) async throws -> QuiesceReportSnapshot {
         quiesceCount += 1
         lastQuiesceDeadlineMs = deadlineMs
+        if simulatedQuiesceDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: simulatedQuiesceDelayNs)
+        }
         isConnected = false
         if let custom = nextQuiesceReport {
             return custom
