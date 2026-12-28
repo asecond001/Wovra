@@ -106,10 +106,7 @@ pub enum ProviderAuth {
     /// Injects `x-api-key: <secret>` on outbound upstream requests (Anthropic).
     AnthropicApiKey(SecretString),
     /// Injects `<header_name>: <secret>` on outbound upstream requests.
-    CustomHeader {
-        header_name: String,
-        value: SecretString,
-    },
+    CustomHeader { header_name: String, value: SecretString },
 }
 
 impl ZeroizeOnDrop for ProviderAuth {}
@@ -117,15 +114,11 @@ impl ZeroizeOnDrop for ProviderAuth {}
 impl ProviderAuth {
     fn outbound_header(&self) -> (&str, Zeroizing<String>) {
         match self {
-            Self::Bearer(s) => (
-                "Authorization",
-                Zeroizing::new(format!("Bearer {}", s.expose_secret())),
-            ),
+            Self::Bearer(s) => ("Authorization", Zeroizing::new(format!("Bearer {}", s.expose_secret()))),
             Self::AnthropicApiKey(s) => ("x-api-key", Zeroizing::new(s.expose_secret().to_owned())),
-            Self::CustomHeader { header_name, value } => (
-                header_name.as_str(),
-                Zeroizing::new(value.expose_secret().to_owned()),
-            ),
+            Self::CustomHeader { header_name, value } => {
+                (header_name.as_str(), Zeroizing::new(value.expose_secret().to_owned()))
+            }
         }
     }
 
@@ -199,11 +192,7 @@ impl CredentialVault {
 
     /// Redacts every secret stored in the vault (plus common credential shapes) from `text`.
     pub fn redact_text(&self, text: &str) -> String {
-        let secrets: Vec<&str> = self
-            .entries
-            .values()
-            .map(ProviderAuth::secret_value)
-            .collect();
+        let secrets: Vec<&str> = self.entries.values().map(ProviderAuth::secret_value).collect();
         redact_secrets(text, &secrets)
     }
 }
@@ -214,32 +203,18 @@ pub fn redact_secrets(text: &str, known_secrets: &[&str]) -> String {
     for secret in known_secrets {
         if secret.len() >= 6 {
             let slashed = secret.replace('/', "\\/");
-            out = out
-                .replace(*secret, "[REDACTED]")
-                .replace(&slashed, "[REDACTED]");
+            out = out.replace(*secret, "[REDACTED]").replace(&slashed, "[REDACTED]");
         }
     }
     // Redact common API key / JWT / Bearer token shapes as defense-in-depth.
-    for prefix in [
-        "sk-ant-",
-        "sk-proj-",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "AKIA",
-        "eyJ",
-        "wovra_att_",
-    ] {
+    for prefix in ["sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "github_pat_", "AKIA", "eyJ", "wovra_att_"] {
         let mut start_search = 0;
         while let Some(rel) = out[start_search..].find(prefix) {
             let start = start_search + rel;
             let rest = &out[start + prefix.len()..];
             let token_len = rest
                 .bytes()
-                .take_while(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/')
-                })
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/'))
                 .count();
             if token_len >= 8 {
                 let end = start + prefix.len() + token_len;
@@ -330,9 +305,7 @@ impl SanitizedToolEnv {
         if FORBIDDEN_EXACT_ENV_KEYS.contains(&upper.as_str()) {
             return true;
         }
-        FORBIDDEN_ENV_SUFFIXES
-            .iter()
-            .any(|suffix| upper.ends_with(suffix))
+        FORBIDDEN_ENV_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
     }
 
     /// Adds an extra environment variable ONLY if its key is not forbidden.
@@ -349,13 +322,8 @@ impl SanitizedToolEnv {
     }
 
     /// Strips every forbidden key from an arbitrary environment map.
-    pub fn sanitize_map(
-        env_vars: impl IntoIterator<Item = (String, String)>,
-    ) -> BTreeMap<String, String> {
-        env_vars
-            .into_iter()
-            .filter(|(k, _)| !Self::is_forbidden_key(k))
-            .collect()
+    pub fn sanitize_map(env_vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
+        env_vars.into_iter().filter(|(k, _)| !Self::is_forbidden_key(k)).collect()
     }
 
     /// Builds the complete clean environment map for a child tool subprocess.
@@ -399,25 +367,15 @@ pub struct BudgetSubAllowance {
 }
 
 impl BudgetSubAllowance {
-    pub fn new(
-        total_units: u64,
-        default_request_reserve: u64,
-        max_per_request_reserve: u64,
-    ) -> Result<Self> {
+    pub fn new(total_units: u64, default_request_reserve: u64, max_per_request_reserve: u64) -> Result<Self> {
         if total_units == 0
             || default_request_reserve == 0
             || max_per_request_reserve == 0
             || default_request_reserve > max_per_request_reserve
         {
-            return Err(ProxyError::InvalidConfig(
-                "invalid BudgetSubAllowance bounds".into(),
-            ));
+            return Err(ProxyError::InvalidConfig("invalid BudgetSubAllowance bounds".into()));
         }
-        Ok(Self {
-            total_units,
-            default_request_reserve,
-            max_per_request_reserve,
-        })
+        Ok(Self { total_units, default_request_reserve, max_per_request_reserve })
     }
 }
 
@@ -471,17 +429,13 @@ impl AttemptBudgetLedger {
         if let Some(existing) = self.requests.get(request_id) {
             return match existing {
                 RequestBudgetState::CostUnknown { .. } => {
-                    Err(ProxyError::CostUnknownRetryRefused {
-                        request_id: request_id.to_owned(),
-                    })
+                    Err(ProxyError::CostUnknownRetryRefused { request_id: request_id.to_owned() })
                 }
-                RequestBudgetState::Reserved { .. } => Err(ProxyError::DuplicateInFlightRequest {
-                    request_id: request_id.to_owned(),
-                }),
+                RequestBudgetState::Reserved { .. } => {
+                    Err(ProxyError::DuplicateInFlightRequest { request_id: request_id.to_owned() })
+                }
                 RequestBudgetState::Committed { .. } => {
-                    Err(ProxyError::DuplicateCommittedRequest {
-                        request_id: request_id.to_owned(),
-                    })
+                    Err(ProxyError::DuplicateCommittedRequest { request_id: request_id.to_owned() })
                 }
                 RequestBudgetState::Released => {
                     // Cleanly released prior to upstream dispatch; allow fresh reservation.
@@ -501,52 +455,35 @@ impl AttemptBudgetLedger {
         }
         let rem = self.remaining();
         if amount > rem {
-            return Err(ProxyError::BudgetExceeded {
-                requested: amount,
-                remaining: rem,
-            });
+            return Err(ProxyError::BudgetExceeded { requested: amount, remaining: rem });
         }
         self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_add(amount);
-        self.requests
-            .insert(request_id.to_owned(), RequestBudgetState::Reserved { amount });
+        self.requests.insert(request_id.to_owned(), RequestBudgetState::Reserved { amount });
         Ok(amount)
     }
 
     fn commit(&mut self, request_id: &str, actual_cost: u64) {
-        if let Some(RequestBudgetState::Reserved { amount }) =
-            self.requests.get(request_id).cloned()
-        {
+        if let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() {
             self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_sub(amount);
             self.spent_units = self.spent_units.saturating_add(actual_cost);
-            self.requests.insert(
-                request_id.to_owned(),
-                RequestBudgetState::Committed { actual_cost },
-            );
+            self.requests.insert(request_id.to_owned(), RequestBudgetState::Committed { actual_cost });
         }
     }
 
     fn release(&mut self, request_id: &str) {
-        if let Some(RequestBudgetState::Reserved { amount }) =
-            self.requests.get(request_id).cloned()
-        {
+        if let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() {
             self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_sub(amount);
-            self.requests
-                .insert(request_id.to_owned(), RequestBudgetState::Released);
+            self.requests.insert(request_id.to_owned(), RequestBudgetState::Released);
         }
     }
 
     fn mark_cost_unknown(&mut self, request_id: &str, reason: impl Into<String>) {
-        if let Some(RequestBudgetState::Reserved { amount }) =
-            self.requests.get(request_id).cloned()
-        {
+        if let Some(RequestBudgetState::Reserved { amount }) = self.requests.get(request_id).cloned() {
             self.reserved_in_flight_units = self.reserved_in_flight_units.saturating_sub(amount);
             self.locked_unknown_units = self.locked_unknown_units.saturating_add(amount);
             self.requests.insert(
                 request_id.to_owned(),
-                RequestBudgetState::CostUnknown {
-                    reserved: amount,
-                    reason: reason.into(),
-                },
+                RequestBudgetState::CostUnknown { reserved: amount, reason: reason.into() },
             );
         }
     }
@@ -648,10 +585,7 @@ pub struct AllowedRoute {
 
 impl AllowedRoute {
     pub fn post(path: impl Into<String>) -> Self {
-        Self {
-            method: "POST".into(),
-            path: path.into(),
-        }
+        Self { method: "POST".into(), path: path.into() }
     }
 }
 
@@ -668,26 +602,17 @@ pub fn default_official_routes() -> Vec<AllowedRoute> {
 #[derive(Clone)]
 pub enum UpstreamTarget {
     /// Production pinned HTTPS upstream with explicit TLS `ClientConfig` (official root CAs).
-    HttpsPinned {
-        host: String,
-        port: u16,
-        tls_config: Arc<ClientConfig>,
-    },
+    HttpsPinned { host: String, port: u16, tls_config: Arc<ClientConfig> },
     /// Local loopback HTTP upstream strictly restricted to `127.0.0.1` / `::1` for offline tests.
-    HttpLocalTestOnly {
-        addr: SocketAddr,
-        host_header: String,
-    },
+    HttpLocalTestOnly { addr: SocketAddr, host_header: String },
 }
 
 impl fmt::Debug for UpstreamTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::HttpsPinned { host, port, .. } => f
-                .debug_struct("UpstreamTarget::HttpsPinned")
-                .field("host", host)
-                .field("port", port)
-                .finish(),
+            Self::HttpsPinned { host, port, .. } => {
+                f.debug_struct("UpstreamTarget::HttpsPinned").field("host", host).field("port", port).finish()
+            }
             Self::HttpLocalTestOnly { addr, host_header } => f
                 .debug_struct("UpstreamTarget::HttpLocalTestOnly")
                 .field("addr", addr)
@@ -841,9 +766,7 @@ impl BrokerInner {
         if path.contains('?') || path.contains('#') || path.contains("..") || path.contains('\\') {
             return false;
         }
-        self.allowed_routes
-            .iter()
-            .any(|r| r.method == method && r.path == path)
+        self.allowed_routes.iter().any(|r| r.method == method && r.path == path)
     }
 }
 
@@ -889,9 +812,7 @@ impl StrictBrokerHandle {
                 .read()
                 .map_err(|_| ProxyError::InvalidConfig("vault lock poisoned".into()))?;
             if !vault.contains(&reg.provider_id) {
-                return Err(ProxyError::MissingCredential {
-                    provider_id: reg.provider_id,
-                });
+                return Err(ProxyError::MissingCredential { provider_id: reg.provider_id });
             }
         }
         let token = generate_ephemeral_token()?;
@@ -992,11 +913,7 @@ impl StrictBrokerHandle {
 
     /// Redacts all vault secrets from `text`.
     pub fn redact_text(&self, text: &str) -> String {
-        self.inner
-            .vault
-            .read()
-            .map(|v| v.redact_text(text))
-            .unwrap_or_else(|_| redact_secrets(text, &[]))
+        self.inner.vault.read().map(|v| v.redact_text(text)).unwrap_or_else(|_| redact_secrets(text, &[]))
     }
 
     /// Shuts down the broker listener and aborts all active streams.
@@ -1017,9 +934,7 @@ impl StrictBrokerProxy {
     fn build_inner(config: StrictBrokerConfig) -> Result<Arc<BrokerInner>> {
         config.upstream.validate()?;
         if config.allowed_routes.is_empty() {
-            return Err(ProxyError::InvalidConfig(
-                "allowed_routes must not be empty".into(),
-            ));
+            return Err(ProxyError::InvalidConfig("allowed_routes must not be empty".into()));
         }
         let (policy_gen_tx, _) = watch::channel(config.initial_policy_generation);
         let (shutdown_tx, _) = watch::channel(false);
@@ -1083,10 +998,7 @@ impl StrictBrokerProxy {
             }
         });
 
-        Ok(StrictBrokerHandle {
-            endpoint: BrokerEndpoint::UnixSocket(socket_path),
-            inner,
-        })
+        Ok(StrictBrokerHandle { endpoint: BrokerEndpoint::UnixSocket(socket_path), inner })
     }
 
     /// Starts the strict broker on a local loopback TCP listener (`127.0.0.1:0`), used on Windows
@@ -1123,10 +1035,7 @@ impl StrictBrokerProxy {
             }
         });
 
-        Ok(StrictBrokerHandle {
-            endpoint: BrokerEndpoint::Loopback(local_addr),
-            inner,
-        })
+        Ok(StrictBrokerHandle { endpoint: BrokerEndpoint::Loopback(local_addr), inner })
     }
 }
 
@@ -1143,10 +1052,7 @@ struct ParsedRequest {
 
 impl ParsedRequest {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
 
@@ -1162,10 +1068,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(
         if buf.len() >= MAX_REQUEST_HEADER_BYTES {
             return Err((431, "request headers too large".into()));
         }
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|e| (400, format!("read error: {e}")))?;
+        let n = stream.read(&mut tmp).await.map_err(|e| (400, format!("read error: {e}")))?;
         if n == 0 {
             return Err((400, "unexpected EOF reading request headers".into()));
         }
@@ -1174,20 +1077,12 @@ async fn read_http_request<S: AsyncRead + Unpin>(
 
     let mut headers_arr = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers_arr);
-    let parsed = req
-        .parse(&buf[..header_end])
-        .map_err(|e| (400, format!("malformed HTTP request: {e}")))?;
+    let parsed = req.parse(&buf[..header_end]).map_err(|e| (400, format!("malformed HTTP request: {e}")))?;
     if !parsed.is_complete() {
         return Err((400, "incomplete HTTP request headers".into()));
     }
-    let method = req
-        .method
-        .ok_or_else(|| (400, "missing HTTP method".to_owned()))?
-        .to_owned();
-    let path = req
-        .path
-        .ok_or_else(|| (400, "missing HTTP path".to_owned()))?
-        .to_owned();
+    let method = req.method.ok_or_else(|| (400, "missing HTTP method".to_owned()))?.to_owned();
+    let path = req.path.ok_or_else(|| (400, "missing HTTP path".to_owned()))?.to_owned();
 
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
@@ -1198,15 +1093,10 @@ async fn read_http_request<S: AsyncRead + Unpin>(
             .trim()
             .to_owned();
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err((
-                400,
-                "Transfer-Encoding on requests is forbidden to prevent smuggling".into(),
-            ));
+            return Err((400, "Transfer-Encoding on requests is forbidden to prevent smuggling".into()));
         }
         if name.eq_ignore_ascii_case("content-length") {
-            let parsed_len = val
-                .parse::<usize>()
-                .map_err(|_| (400, "invalid Content-Length".to_owned()))?;
+            let parsed_len = val.parse::<usize>().map_err(|_| (400, "invalid Content-Length".to_owned()))?;
             if content_length.is_some() {
                 return Err((400, "duplicate Content-Length header".into()));
             }
@@ -1237,28 +1127,16 @@ async fn read_http_request<S: AsyncRead + Unpin>(
         body.extend_from_slice(&tmp[..n]);
     }
 
-    Ok(ParsedRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Ok(ParsedRequest { method, path, headers, body })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-async fn write_json_error<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    status: u16,
-    code: &str,
-    message: &str,
-) {
-    let reason = http::StatusCode::from_u16(status)
-        .ok()
-        .and_then(|s| s.canonical_reason())
-        .unwrap_or("Error");
+async fn write_json_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, code: &str, message: &str) {
+    let reason =
+        http::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("Error");
     let body = serde_json::json!({
         "error": {
             "code": code,
@@ -1282,9 +1160,7 @@ fn extract_channel_token(req: &ParsedRequest) -> Option<String> {
         return Some(tok.to_owned());
     }
     if let Some(auth) = req.header("authorization")
-        && let Some(rest) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
+        && let Some(rest) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
     {
         let trimmed = rest.trim();
         if !trimmed.is_empty() {
@@ -1299,10 +1175,7 @@ fn extract_channel_token(req: &ParsedRequest) -> Option<String> {
     None
 }
 
-async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
-    mut client: S,
-    inner: Arc<BrokerInner>,
-) {
+async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, inner: Arc<BrokerInner>) {
     let req = match read_http_request(&mut client).await {
         Ok(r) => r,
         Err((status, msg)) => {
@@ -1313,23 +1186,11 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     // 1. Validate ephemeral channel token (constant-time scan).
     let Some(raw_token) = extract_channel_token(&req) else {
-        write_json_error(
-            &mut client,
-            401,
-            "unauthorized_attempt",
-            "missing attempt channel token",
-        )
-        .await;
+        write_json_error(&mut client, 401, "unauthorized_attempt", "missing attempt channel token").await;
         return;
     };
     let Some(attempt) = inner.find_attempt_by_token(&raw_token) else {
-        write_json_error(
-            &mut client,
-            401,
-            "unauthorized_attempt",
-            "invalid attempt channel token",
-        )
-        .await;
+        write_json_error(&mut client, 401, "unauthorized_attempt", "invalid attempt channel token").await;
         return;
     };
 
@@ -1353,8 +1214,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match fence_hdr.parse::<u64>() {
             Ok(f) if f == attempt.fence => {}
             _ => {
-                write_json_error(&mut client, 403, "fence_mismatch", "attempt fence mismatch")
-                    .await;
+                write_json_error(&mut client, 403, "fence_mismatch", "attempt fence mismatch").await;
                 return;
             }
         }
@@ -1363,13 +1223,8 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // 4. Validate live policy_generation.
     let current_gen = inner.current_policy_generation();
     if attempt.policy_generation != current_gen {
-        write_json_error(
-            &mut client,
-            403,
-            "stale_policy_generation",
-            "attempt policy generation is stale",
-        )
-        .await;
+        write_json_error(&mut client, 403, "stale_policy_generation", "attempt policy generation is stale")
+            .await;
         return;
     }
 
@@ -1399,11 +1254,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
     };
-    let Some(model) = json_body
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|m| !m.trim().is_empty())
-    else {
+    let Some(model) = json_body.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty()) else {
         write_json_error(
             &mut client,
             400,
@@ -1445,11 +1296,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 return;
             }
         },
-        None => attempt
-            .ledger
-            .lock()
-            .map(|l| l.config.default_request_reserve)
-            .unwrap_or(1),
+        None => attempt.ledger.lock().map(|l| l.config.default_request_reserve).unwrap_or(1),
     };
 
     let reserve_result: Result<u64> = match attempt.ledger.lock() {
@@ -1488,10 +1335,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
             return;
         }
-        Err(ProxyError::BudgetExceeded {
-            requested,
-            remaining,
-        }) => {
+        Err(ProxyError::BudgetExceeded { requested, remaining }) => {
             write_json_error(
                 &mut client,
                 402,
@@ -1515,10 +1359,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let (hname, hval) = auth.outbound_header();
                     Ok((hname.to_owned(), hval))
                 }
-                None => Err((
-                    "missing_credential",
-                    "provider credential missing from host vault",
-                )),
+                None => Err(("missing_credential", "provider credential missing from host vault")),
             },
             Err(_) => Err(("internal_error", "vault lock poisoned")),
         };
@@ -1615,11 +1456,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
     drop(outbound_auth);
 
     if let Err(e) = send_res {
-        mark_cost_unknown(
-            &attempt,
-            &request_id,
-            format!("upstream transmit failed ambiguously: {e}"),
-        );
+        mark_cost_unknown(&attempt, &request_id, format!("upstream transmit failed ambiguously: {e}"));
         write_json_error(
             &mut client,
             502,
@@ -1643,10 +1480,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
     .await;
 
     match outcome {
-        RelayOutcome::Completed {
-            status,
-            actual_cost_hint,
-        } => {
+        RelayOutcome::Completed { status, actual_cost_hint } => {
             let actual_cost = match actual_cost_hint {
                 Some(cost) => cost,
                 None if (400..500).contains(&status) => 0,
@@ -1680,10 +1514,7 @@ async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin>(
             let _ = upstream.shutdown().await;
             let _ = client.shutdown().await;
         }
-        RelayOutcome::AmbiguousUpstreamFailure {
-            reason,
-            headers_sent_to_client,
-        } => {
+        RelayOutcome::AmbiguousUpstreamFailure { reason, headers_sent_to_client } => {
             mark_cost_unknown(&attempt, &request_id, &reason);
             let _ = upstream.shutdown().await;
             if !headers_sent_to_client {
@@ -1745,10 +1576,7 @@ async fn wait_for_cutoff(
     attempt_policy_gen: u64,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    if *cancel_rx.borrow()
-        || *policy_gen_rx.borrow() != attempt_policy_gen
-        || *shutdown_rx.borrow()
-    {
+    if *cancel_rx.borrow() || *policy_gen_rx.borrow() != attempt_policy_gen || *shutdown_rx.borrow() {
         return;
     }
     loop {
@@ -1840,11 +1668,7 @@ async fn connect_upstream(
             let _ = stream.set_nodelay(true);
             Ok(UpstreamStream::Plain(stream))
         }
-        UpstreamTarget::HttpsPinned {
-            host,
-            port,
-            tls_config,
-        } => {
+        UpstreamTarget::HttpsPinned { host, port, tls_config } => {
             let server_name = rustls_pki_types::ServerName::try_from(host.clone())
                 .map_err(|_| format!("invalid TLS server name '{host}'"))?;
             let tcp = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), *port)))
@@ -1863,18 +1687,10 @@ async fn connect_upstream(
 }
 
 enum RelayOutcome {
-    Completed {
-        status: u16,
-        actual_cost_hint: Option<u64>,
-    },
-    RedirectBlocked {
-        status: u16,
-    },
+    Completed { status: u16, actual_cost_hint: Option<u64> },
+    RedirectBlocked { status: u16 },
     Cancelled,
-    AmbiguousUpstreamFailure {
-        reason: String,
-        headers_sent_to_client: bool,
-    },
+    AmbiguousUpstreamFailure { reason: String, headers_sent_to_client: bool },
 }
 
 enum ResponseFraming {
@@ -2042,9 +1858,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                 match step {
                     Ok(Ok(0)) => {
                         return RelayOutcome::AmbiguousUpstreamFailure {
-                            reason: format!(
-                                "upstream truncated response body ({forwarded}/{total} bytes)"
-                            ),
+                            reason: format!("upstream truncated response body ({forwarded}/{total} bytes)"),
                             headers_sent_to_client: true,
                         };
                     }
@@ -2056,9 +1870,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                             };
                         }
                         let _ = client.flush().await;
-                        if capture_usage
-                            && usage_capture.len() + n <= MAX_BUFFERED_USAGE_BODY_BYTES
-                        {
+                        if capture_usage && usage_capture.len() + n <= MAX_BUFFERED_USAGE_BODY_BYTES {
                             usage_capture.extend_from_slice(&tmp[..n]);
                         }
                         forwarded += n;
@@ -2118,9 +1930,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                         break;
                     }
                     let payload = &chunk_buf[line_end + 2..line_end + 2 + chunk_size];
-                    if capture_usage
-                        && usage_capture.len() + payload.len() <= MAX_BUFFERED_USAGE_BODY_BYTES
-                    {
+                    if capture_usage && usage_capture.len() + payload.len() <= MAX_BUFFERED_USAGE_BODY_BYTES {
                         usage_capture.extend_from_slice(payload);
                     }
                     if client.write_all(&chunk_buf[..needed]).await.is_err() {
@@ -2176,9 +1986,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                     };
                 }
                 let _ = client.flush().await;
-                if capture_usage
-                    && usage_capture.len() + leftover.len() <= MAX_BUFFERED_USAGE_BODY_BYTES
-                {
+                if capture_usage && usage_capture.len() + leftover.len() <= MAX_BUFFERED_USAGE_BODY_BYTES {
                     usage_capture.extend_from_slice(leftover);
                 }
             }
@@ -2200,9 +2008,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
                             };
                         }
                         let _ = client.flush().await;
-                        if capture_usage
-                            && usage_capture.len() + n <= MAX_BUFFERED_USAGE_BODY_BYTES
-                        {
+                        if capture_usage && usage_capture.len() + n <= MAX_BUFFERED_USAGE_BODY_BYTES {
                             usage_capture.extend_from_slice(&tmp[..n]);
                         }
                     }
@@ -2233,10 +2039,7 @@ async fn relay_upstream_response<U: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
     }
 
     let actual_cost_hint = actual_cost_header.or_else(|| extract_usage_units(&usage_capture));
-    RelayOutcome::Completed {
-        status,
-        actual_cost_hint,
-    }
+    RelayOutcome::Completed { status, actual_cost_hint }
 }
 
 fn extract_usage_units(body: &[u8]) -> Option<u64> {
@@ -2245,13 +2048,8 @@ fn extract_usage_units(body: &[u8]) -> Option<u64> {
     if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
         return Some(total);
     }
-    let input = usage
-        .get("input_tokens")
-        .or_else(|| usage.get("prompt_tokens"))
-        .and_then(Value::as_u64)?;
-    let output = usage
-        .get("output_tokens")
-        .or_else(|| usage.get("completion_tokens"))
-        .and_then(Value::as_u64)?;
+    let input = usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")).and_then(Value::as_u64)?;
+    let output =
+        usage.get("output_tokens").or_else(|| usage.get("completion_tokens")).and_then(Value::as_u64)?;
     Some(input.saturating_add(output))
 }

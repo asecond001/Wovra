@@ -27,26 +27,23 @@ pub mod subscription_proxy;
 pub use error::{ProxyError, Result};
 pub use policy::{
     EgressProfile, McpToolAccess, McpToolId, McpToolPolicy, PresenceLease, ResumeBoundaryKey,
-    SubscriptionAuthGate, TaskOperatorConfirmation, WorkspaceSensitivity,
-    can_access_private_memory,
+    SubscriptionAuthGate, TaskOperatorConfirmation, WorkspaceSensitivity, can_access_private_memory,
 };
 pub use probe::{
     BridgeProbeReport, BwrapBridgeConfig, SeatbeltReadOnlyUdsConfig, build_linux_bwrap_args,
-    build_linux_bwrap_command, build_macos_readonly_uds_seatbelt_profile,
-    run_strict_broker_bridge_probe,
+    build_linux_bwrap_command, build_macos_readonly_uds_seatbelt_profile, run_strict_broker_bridge_probe,
 };
 #[cfg(target_os = "macos")]
 pub use probe::{MacosSeatbeltProbeReport, run_macos_seatbelt_uds_probe};
 pub use strict_broker::{
     AllowedRoute, AttemptChannelToken, AttemptRegistration, BrokerEndpoint, BudgetSnapshot,
-    BudgetSubAllowance, CredentialVault, ProviderAuth, RequestBudgetState, SanitizedToolEnv,
-    SecretString, StrictBrokerConfig, StrictBrokerHandle, StrictBrokerProxy, UpstreamTarget,
-    default_official_routes, redact_secrets,
+    BudgetSubAllowance, CredentialVault, ProviderAuth, RequestBudgetState, SanitizedToolEnv, SecretString,
+    StrictBrokerConfig, StrictBrokerHandle, StrictBrokerProxy, UpstreamTarget, default_official_routes,
+    redact_secrets,
 };
 pub use subscription_proxy::{
-    ALLOWED_CONNECT_PORT, CanonicalHost, DEFAULT_SUBSCRIPTION_ALLOWLIST, DnsResolver,
-    MonotonicClock, StrippedAccessToken, SubscriptionConnectProxy, SubscriptionProxyConfig,
-    SubscriptionProxyHandle, SystemDnsResolver, SystemMonotonicClock, TcpTunnelDialer,
-    TunnelDialer, TunnelStream, canonicalize_hostname, is_globally_routable_ip,
-    validate_resolved_ips,
+    ALLOWED_CONNECT_PORT, CanonicalHost, DEFAULT_SUBSCRIPTION_ALLOWLIST, DnsResolver, MonotonicClock,
+    StrippedAccessToken, SubscriptionConnectProxy, SubscriptionProxyConfig, SubscriptionProxyHandle,
+    SystemDnsResolver, SystemMonotonicClock, TcpTunnelDialer, TunnelDialer, TunnelStream,
+    canonicalize_hostname, is_globally_routable_ip, validate_resolved_ips,
 };

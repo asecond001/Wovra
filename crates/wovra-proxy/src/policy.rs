@@ -49,10 +49,7 @@ pub struct McpToolId {
 
 impl McpToolId {
     pub fn new(server: impl Into<String>, tool: impl Into<String>) -> Self {
-        Self {
-            server: server.into(),
-            tool: tool.into(),
-        }
+        Self { server: server.into(), tool: tool.into() }
     }
 }
 
@@ -99,10 +96,9 @@ impl McpToolPolicy {
         access: McpToolAccess,
     ) -> Result<()> {
         match access {
-            McpToolAccess::Write => Err(ProxyError::McpWriteDenied {
-                server: server.to_owned(),
-                tool: tool.to_owned(),
-            }),
+            McpToolAccess::Write => {
+                Err(ProxyError::McpWriteDenied { server: server.to_owned(), tool: tool.to_owned() })
+            }
             McpToolAccess::ReadOnly => {
                 let allowed = self
                     .per_workspace_readonly_allowlist
@@ -163,12 +159,7 @@ impl TaskOperatorConfirmation {
         let confirmed_by = confirmed_by.into();
         let confirmation_digest =
             Self::compute_digest(workspace_id, &task_id, &confirmed_by, confirmed_at_ms);
-        Self {
-            task_id,
-            confirmed_by,
-            confirmed_at_ms,
-            confirmation_digest,
-        }
+        Self { task_id, confirmed_by, confirmed_at_ms, confirmation_digest }
     }
 
     /// Verifies that the confirmation binds cleanly to `(workspace_id, expected_task_id)`.
@@ -185,23 +176,11 @@ impl TaskOperatorConfirmation {
             ));
         }
         if self.confirmed_at_ms == 0 {
-            return Err(ProxyError::InvalidTaskConfirmation(
-                "confirmed_at_ms must be non-zero".into(),
-            ));
+            return Err(ProxyError::InvalidTaskConfirmation("confirmed_at_ms must be non-zero".into()));
         }
-        let expected = Self::compute_digest(
-            workspace_id,
-            &self.task_id,
-            &self.confirmed_by,
-            self.confirmed_at_ms,
-        );
-        if self
-            .confirmation_digest
-            .as_bytes()
-            .ct_eq(expected.as_bytes())
-            .unwrap_u8()
-            != 1
-        {
+        let expected =
+            Self::compute_digest(workspace_id, &self.task_id, &self.confirmed_by, self.confirmed_at_ms);
+        if self.confirmation_digest.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
             return Err(ProxyError::InvalidTaskConfirmation(
                 "confirmation_digest verification failed".into(),
             ));
@@ -232,9 +211,7 @@ impl PresenceLease {
             return Err(ProxyError::ScreenLocked);
         }
         if now_mono_ms >= self.expires_at_mono_ms {
-            return Err(ProxyError::PresenceLeaseExpired {
-                lease_id: self.lease_id.clone(),
-            });
+            return Err(ProxyError::PresenceLeaseExpired { lease_id: self.lease_id.clone() });
         }
         Ok(())
     }
@@ -296,25 +273,18 @@ impl SubscriptionAuthGate {
 
         // Layer 1: Default OFF unless explicitly enabled for this workspace.
         if !self.workspace_subscription_enabled {
-            return Err(ProxyError::SubscriptionDefaultOff {
-                workspace_id: self.workspace_id.clone(),
-            });
+            return Err(ProxyError::SubscriptionDefaultOff { workspace_id: self.workspace_id.clone() });
         }
 
         // Layer 3a: Explicit per-task operator confirmation (unlocked screen NEVER substitutes!).
-        let confirmation =
-            self.confirmation
-                .as_ref()
-                .ok_or_else(|| ProxyError::MissingTaskConfirmation {
-                    task_id: self.task_id.clone(),
-                })?;
+        let confirmation = self
+            .confirmation
+            .as_ref()
+            .ok_or_else(|| ProxyError::MissingTaskConfirmation { task_id: self.task_id.clone() })?;
         confirmation.verify(&self.workspace_id, &self.task_id)?;
 
         // Layer 3b: Short-lived online presence lease (online, unlocked, non-expired).
-        let lease = self
-            .presence_lease
-            .as_ref()
-            .ok_or(ProxyError::MissingPresenceLease)?;
+        let lease = self.presence_lease.as_ref().ok_or(ProxyError::MissingPresenceLease)?;
         lease.check_active(now_mono_ms)?;
 
         Ok(())
@@ -322,23 +292,19 @@ impl SubscriptionAuthGate {
 
     /// Returns the remaining milliseconds until the current presence lease expires, if authorized.
     pub fn remaining_lease_ms(&self, now_mono_ms: u64) -> Option<u64> {
-        self.presence_lease
-            .as_ref()
-            .map(|l| l.expires_at_mono_ms.saturating_sub(now_mono_ms))
+        self.presence_lease.as_ref().map(|l| l.expires_at_mono_ms.saturating_sub(now_mono_ms))
     }
 }
 
-/// U2xU3 Hard Isolation check (ADR-002 §1.7 #1, U2, U3):
-/// `ScopedEgressSubscription` lacks verifiable model-egress guarantees and is ALWAYS denied
-/// from reading model-restricted `BuddyPrivate` memory.
-pub fn can_access_private_memory(
-    profile: EgressProfile,
-    memory_is_model_restricted: bool,
-) -> Result<()> {
-    if memory_is_model_restricted && profile == EgressProfile::ScopedEgressSubscription {
-        return Err(ProxyError::PrivateMemoryDeniedForSubscription);
+/// U2xU3 Hard Isolation check (ADR-002 U2, U3, §1.7 #1):
+/// ALL `BuddyPrivate` memory injections to cloud models require a verifiable model egress
+/// (`BrokeredStrict`). `ScopedEgressSubscription` is ALWAYS denied for `BuddyPrivate` memory
+/// regardless of whether an additional model restriction is attached.
+pub fn can_access_private_memory(profile: EgressProfile, _memory_is_model_restricted: bool) -> Result<()> {
+    match profile {
+        EgressProfile::BrokeredStrict => Ok(()),
+        EgressProfile::ScopedEgressSubscription => Err(ProxyError::PrivateMemoryDeniedForSubscription),
     }
-    Ok(())
 }
 
 /// Session resume boundary key (ADR-002 §2.1 #2):
@@ -378,8 +344,7 @@ impl ResumeBoundaryKey {
             || self.memory_auth_version != requested.memory_auth_version
         {
             return Err(ProxyError::ResumeBoundaryViolation(
-                "workspace, session, model, policy_generation, or memory_auth_version changed"
-                    .into(),
+                "workspace, session, model, policy_generation, or memory_auth_version changed".into(),
             ));
         }
         Ok(())
@@ -394,4 +359,20 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buddy_private_memory_always_requires_brokered_strict() {
+        for restricted in [false, true] {
+            assert!(matches!(
+                can_access_private_memory(EgressProfile::ScopedEgressSubscription, restricted),
+                Err(ProxyError::PrivateMemoryDeniedForSubscription)
+            ));
+            assert!(can_access_private_memory(EgressProfile::BrokeredStrict, restricted).is_ok());
+        }
+    }
 }

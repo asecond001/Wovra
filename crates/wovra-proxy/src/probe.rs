@@ -49,9 +49,7 @@ pub struct SeatbeltReadOnlyUdsConfig {
 }
 
 fn escape_sbpl(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Generates a deny-by-default macOS Seatbelt SBPL profile for `ReadOnlySnapshot` + single-UDS
@@ -62,11 +60,7 @@ pub fn build_macos_readonly_uds_seatbelt_profile(cfg: &SeatbeltReadOnlyUdsConfig
     let tmp = escape_sbpl(&cfg.scratch_tmp_dir);
     let home = escape_sbpl(&cfg.home_dir);
     let uds = escape_sbpl(&cfg.uds_socket_path);
-    let uds_parent = cfg
-        .uds_socket_path
-        .parent()
-        .map(escape_sbpl)
-        .unwrap_or_else(|| "/".to_owned());
+    let uds_parent = cfg.uds_socket_path.parent().map(escape_sbpl).unwrap_or_else(|| "/".to_owned());
 
     let mut extra_reads = String::new();
     for p in &cfg.extra_read_paths {
@@ -145,11 +139,7 @@ pub struct BwrapBridgeConfig {
 /// `--unshare-pid`, `--die-with-parent`, read-only minimal system mounts, `--tmpfs /tmp` mounted
 /// BEFORE workdir/scratch/UDS mounts (so `/tmp`-hosted paths are never shadowed), and a single
 /// attempt-exclusive UDS bind mount.
-pub fn build_linux_bwrap_args(
-    cfg: &BwrapBridgeConfig,
-    program: &str,
-    args: &[&str],
-) -> Vec<OsString> {
+pub fn build_linux_bwrap_args(cfg: &BwrapBridgeConfig, program: &str, args: &[&str]) -> Vec<OsString> {
     let mut out: Vec<OsString> = vec![
         "--unshare-net".into(),
         "--unshare-pid".into(),
@@ -177,11 +167,7 @@ pub fn build_linux_bwrap_args(
     ]);
 
     // Mount workspace read-only for ReadOnlySnapshot, or writable when explicitly allowed.
-    let ws_flag = if cfg.read_only_workspace {
-        "--ro-bind"
-    } else {
-        "--bind"
-    };
+    let ws_flag = if cfg.read_only_workspace { "--ro-bind" } else { "--bind" };
     out.push(ws_flag.into());
     out.push(cfg.workspace_dir.as_os_str().to_os_string());
     out.push(cfg.workspace_dir.as_os_str().to_os_string());
@@ -212,11 +198,7 @@ pub fn build_linux_bwrap_args(
 
 /// Constructs a ready-to-spawn `std::process::Command` invoking `bwrap` with sanitized child
 /// environment ([`SanitizedToolEnv`]).
-pub fn build_linux_bwrap_command(
-    cfg: &BwrapBridgeConfig,
-    program: &str,
-    args: &[&str],
-) -> Command {
+pub fn build_linux_bwrap_command(cfg: &BwrapBridgeConfig, program: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("bwrap");
     cmd.args(build_linux_bwrap_args(cfg, program, args));
     let env = SanitizedToolEnv::new(&cfg.home_dir, &cfg.scratch_tmp_dir);
@@ -282,10 +264,7 @@ pub async fn run_strict_broker_bridge_probe() -> Result<BridgeProbeReport> {
 
     let config = StrictBrokerConfig::new(
         vault,
-        UpstreamTarget::HttpLocalTestOnly {
-            addr: upstream_addr,
-            host_header: "api.openai.com".into(),
-        },
+        UpstreamTarget::HttpLocalTestOnly { addr: upstream_addr, host_header: "api.openai.com".into() },
     );
 
     let _tmp_dir = tempfile::tempdir()?;
@@ -406,9 +385,7 @@ pub struct MacosSeatbeltProbeReport {
 #[cfg(target_os = "macos")]
 pub async fn run_macos_seatbelt_uds_probe() -> Result<MacosSeatbeltProbeReport> {
     if !Path::new("/usr/bin/sandbox-exec").is_file() {
-        return Err(ProxyError::ProbeFailed(
-            "/usr/bin/sandbox-exec not found on macOS host".into(),
-        ));
+        return Err(ProxyError::ProbeFailed("/usr/bin/sandbox-exec not found on macOS host".into()));
     }
 
     let root_tmp = tempfile::tempdir()?;
@@ -574,9 +551,7 @@ print(json.dumps(out))
 
     Ok(MacosSeatbeltProbeReport {
         uds_bridge_succeeded: parsed["uds_bridge_succeeded"].as_bool().unwrap_or(false),
-        unallowlisted_uds_blocked: parsed["unallowlisted_uds_blocked"]
-            .as_bool()
-            .unwrap_or(false),
+        unallowlisted_uds_blocked: parsed["unallowlisted_uds_blocked"].as_bool().unwrap_or(false),
         workspace_read_succeeded: parsed["workspace_read_succeeded"].as_bool().unwrap_or(false),
         workspace_write_blocked: parsed["workspace_write_blocked"].as_bool().unwrap_or(false)
             && ws_escape_absent,

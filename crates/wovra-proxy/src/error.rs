@@ -34,7 +34,9 @@ pub enum ProxyError {
     #[error("egress access has been revoked or stop-line triggered: {0}")]
     RevokedOrStopped(String),
 
-    #[error("U2xU3 isolation violation: model-restricted BuddyPrivate memory is denied under ScopedEgressSubscription")]
+    #[error(
+        "U2xU3 isolation violation: BuddyPrivate memory requires BrokeredStrict and is denied under ScopedEgressSubscription"
+    )]
     PrivateMemoryDeniedForSubscription,
 
     #[error("cross-mode or cross-identity session resume denied: {0}")]
@@ -44,12 +46,10 @@ pub enum ProxyError {
     #[error("write MCP tool '{server}/{tool}' is denied on the proxy egress path")]
     McpWriteDenied { server: String, tool: String },
 
-    #[error("read-only external MCP tool '{server}/{tool}' is not allowlisted for workspace '{workspace_id}'")]
-    McpToolNotAllowlisted {
-        workspace_id: String,
-        server: String,
-        tool: String,
-    },
+    #[error(
+        "read-only external MCP tool '{server}/{tool}' is not allowlisted for workspace '{workspace_id}'"
+    )]
+    McpToolNotAllowlisted { workspace_id: String, server: String, tool: String },
 
     // --- Strict Broker Authentication, Routing & Budget (ADR-002 §1.4, §2.3) ---
     #[error("missing or invalid attempt channel token")]
@@ -59,11 +59,7 @@ pub enum ProxyError {
     AttemptInactive { attempt_id: String },
 
     #[error("attempt '{attempt_id}' fence mismatch (expected {expected}, got {actual})")]
-    FenceMismatch {
-        attempt_id: String,
-        expected: u64,
-        actual: u64,
-    },
+    FenceMismatch { attempt_id: String, expected: u64, actual: u64 },
 
     #[error("policy generation stale (attempt={attempt_gen}, current={current_gen})")]
     StalePolicyGeneration { attempt_gen: u64, current_gen: u64 },

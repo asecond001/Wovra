@@ -16,15 +16,14 @@ use tokio::{
     sync::Notify,
 };
 use wovra_proxy::{
-    AttemptRegistration, BrokerEndpoint, BudgetSubAllowance, BwrapBridgeConfig, CredentialVault,
-    DnsResolver, EgressProfile, McpToolAccess, McpToolPolicy, MonotonicClock, PresenceLease,
-    ProviderAuth, ProxyError, RequestBudgetState, ResumeBoundaryKey, SanitizedToolEnv,
-    SeatbeltReadOnlyUdsConfig, SecretString, StrictBrokerConfig, StrictBrokerProxy,
-    StrippedAccessToken, SubscriptionAuthGate, SubscriptionConnectProxy, SubscriptionProxyConfig,
-    TaskOperatorConfirmation, TunnelDialer, TunnelStream, UpstreamTarget, WorkspaceSensitivity,
-    build_linux_bwrap_args, build_macos_readonly_uds_seatbelt_profile, can_access_private_memory,
-    canonicalize_hostname, is_globally_routable_ip, redact_secrets, run_strict_broker_bridge_probe,
-    subscription_proxy::BoxFuture, validate_resolved_ips,
+    AttemptRegistration, BrokerEndpoint, BudgetSubAllowance, BwrapBridgeConfig, CredentialVault, DnsResolver,
+    EgressProfile, McpToolAccess, McpToolPolicy, MonotonicClock, PresenceLease, ProviderAuth, ProxyError,
+    RequestBudgetState, ResumeBoundaryKey, SanitizedToolEnv, SeatbeltReadOnlyUdsConfig, SecretString,
+    StrictBrokerConfig, StrictBrokerProxy, StrippedAccessToken, SubscriptionAuthGate,
+    SubscriptionConnectProxy, SubscriptionProxyConfig, TaskOperatorConfirmation, TunnelDialer, TunnelStream,
+    UpstreamTarget, WorkspaceSensitivity, build_linux_bwrap_args, build_macos_readonly_uds_seatbelt_profile,
+    can_access_private_memory, canonicalize_hostname, is_globally_routable_ip, redact_secrets,
+    run_strict_broker_bridge_probe, subscription_proxy::BoxFuture, validate_resolved_ips,
 };
 
 // ---------------------------------------------------------------------------
@@ -83,10 +82,7 @@ struct MockDnsResolver {
 
 impl MockDnsResolver {
     fn new(ips: Vec<IpAddr>) -> Self {
-        Self {
-            ips: Arc::new(Mutex::new(ips)),
-            calls: Arc::new(AtomicUsize::new(0)),
-        }
+        Self { ips: Arc::new(Mutex::new(ips)), calls: Arc::new(AtomicUsize::new(0)) }
     }
 
     fn set_ips(&self, ips: Vec<IpAddr>) {
@@ -113,10 +109,7 @@ struct RecordingLoopbackDialer {
 
 impl RecordingLoopbackDialer {
     fn new(local_target: SocketAddr) -> Self {
-        Self {
-            local_target,
-            dialed_addrs: Arc::new(Mutex::new(Vec::new())),
-        }
+        Self { local_target, dialed_addrs: Arc::new(Mutex::new(Vec::new())) }
     }
 
     fn dialed(&self) -> Vec<SocketAddr> {
@@ -172,9 +165,7 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
     tokio::spawn(async move {
         while let Ok((mut s, _)) = redirect_listener.accept().await {
             redirect_hits_bg.fetch_add(1, Ordering::SeqCst);
-            let _ = s
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nNO")
-                .await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nNO").await;
         }
     });
 
@@ -203,9 +194,7 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
                     let _ = sock.shutdown().await;
                 } else if req_text.contains("\"trigger\":\"ambiguous_drop\"") {
                     // Send partial Content-Length body then abruptly drop socket -> CostUnknown!
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\npartial")
-                        .await;
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\npartial").await;
                     drop(sock);
                 } else {
                     let body = r#"{"id":"resp_1","usage":{"total_tokens":12}}"#;
@@ -228,10 +217,7 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
 
     let mut config = StrictBrokerConfig::new(
         vault,
-        UpstreamTarget::HttpLocalTestOnly {
-            addr: upstream_addr,
-            host_header: "api.openai.com".into(),
-        },
+        UpstreamTarget::HttpLocalTestOnly { addr: upstream_addr, host_header: "api.openai.com".into() },
     );
     config.mcp_policy = mcp_policy;
 
@@ -305,14 +291,8 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
 
     // 4. Disallowed paths / methods / traversal are rejected before touching upstream!
     for bad_path in ["/v1/files", "/v1/responses?foo=bar", "/v1/../v1/responses"] {
-        let bad_req = build_post_request(
-            bad_path,
-            &ephemeral,
-            7,
-            "req-bad-path",
-            Some(10),
-            r#"{"model":"gpt-5.4"}"#,
-        );
+        let bad_req =
+            build_post_request(bad_path, &ephemeral, 7, "req-bad-path", Some(10), r#"{"model":"gpt-5.4"}"#);
         let resp = send_raw_http_over_endpoint(handle.endpoint(), &bad_req).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "path={bad_path} resp={resp}");
         assert!(resp.contains("disallowed_route"));
@@ -349,11 +329,7 @@ async fn strict_broker_injects_real_key_only_upstream_and_enforces_routes_models
     let resp = send_raw_http_over_endpoint(handle.endpoint(), &redirect_req).await;
     assert!(resp.starts_with("HTTP/1.1 502"), "resp={resp}");
     assert!(resp.contains("upstream_redirect_blocked"));
-    assert_eq!(
-        redirect_target_hits.load(Ordering::SeqCst),
-        0,
-        "broker followed a 3xx redirect!"
-    );
+    assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0, "broker followed a 3xx redirect!");
     // Redirect rejected before inference -> reservation cleanly released (still 38 remaining).
     assert_eq!(handle.budget_snapshot("att-1").unwrap().remaining_units, 38);
 
@@ -440,10 +416,7 @@ async fn strict_broker_revoke_attempt_and_policy_bump_immediately_kill_active_st
 
     let config = StrictBrokerConfig::new(
         vault,
-        UpstreamTarget::HttpLocalTestOnly {
-            addr: upstream_addr,
-            host_header: "api.openai.com".into(),
-        },
+        UpstreamTarget::HttpLocalTestOnly { addr: upstream_addr, host_header: "api.openai.com".into() },
     );
     let handle = StrictBrokerProxy::start_loopback(config).await.unwrap();
     let proxy_addr = handle.endpoint().loopback_addr().expect("expected loopback endpoint");
@@ -530,10 +503,7 @@ async fn strict_broker_revoke_attempt_and_policy_bump_immediately_kill_active_st
     client_b.write_all(req_b.as_bytes()).await.unwrap();
     stream_started.notified().await;
     let mut buf_b = [0u8; 512];
-    let _ = tokio::time::timeout(Duration::from_secs(2), client_b.read(&mut buf_b))
-        .await
-        .unwrap()
-        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_b.read(&mut buf_b)).await.unwrap().unwrap();
 
     handle.bump_policy_generation(2);
     let mut rest_b = Vec::new();
@@ -556,31 +526,21 @@ fn subscription_auth_gate_enforces_three_layer_defense_and_u2_u3_isolation() {
     // Layer 1: Default OFF.
     let mut gate = SubscriptionAuthGate::new("ws-std", "task-1", WorkspaceSensitivity::Standard);
     assert!(!gate.workspace_subscription_enabled);
-    assert!(matches!(
-        gate.authorize(1_000),
-        Err(ProxyError::SubscriptionDefaultOff { .. })
-    ));
+    assert!(matches!(gate.authorize(1_000), Err(ProxyError::SubscriptionDefaultOff { .. })));
 
     // Layer 2: HighSensitivity HARD-BANNED even if opted in with confirmation & active lease!
     let mut high_gate =
         SubscriptionAuthGate::new("ws-secret", "task-2", WorkspaceSensitivity::HighSensitivity);
     high_gate.workspace_subscription_enabled = true;
-    high_gate.confirmation = Some(TaskOperatorConfirmation::create(
-        "ws-secret",
-        "task-2",
-        "alice",
-        1_700_000_000_000,
-    ));
+    high_gate.confirmation =
+        Some(TaskOperatorConfirmation::create("ws-secret", "task-2", "alice", 1_700_000_000_000));
     high_gate.presence_lease = Some(PresenceLease {
         lease_id: "lease-1".into(),
         expires_at_mono_ms: 60_000,
         screen_locked: false,
         online: true,
     });
-    assert!(matches!(
-        high_gate.authorize(1_000),
-        Err(ProxyError::HighSensitivitySubscriptionBanned { .. })
-    ));
+    assert!(matches!(high_gate.authorize(1_000), Err(ProxyError::HighSensitivitySubscriptionBanned { .. })));
 
     // Layer 3a: Unlocked screen + online presence lease NEVER substitutes for explicit per-task confirmation!
     gate.workspace_subscription_enabled = true;
@@ -590,34 +550,21 @@ fn subscription_auth_gate_enforces_three_layer_defense_and_u2_u3_isolation() {
         screen_locked: false,
         online: true,
     });
-    assert!(matches!(
-        gate.authorize(1_000),
-        Err(ProxyError::MissingTaskConfirmation { .. })
-    ));
+    assert!(matches!(gate.authorize(1_000), Err(ProxyError::MissingTaskConfirmation { .. })));
 
     // Tampered confirmation digest rejected!
     let mut bad_conf = TaskOperatorConfirmation::create("ws-std", "task-1", "alice", 1_700_000_000_000);
     bad_conf.confirmation_digest = "0".repeat(64);
     gate.confirmation = Some(bad_conf);
-    assert!(matches!(
-        gate.authorize(1_000),
-        Err(ProxyError::InvalidTaskConfirmation(_))
-    ));
+    assert!(matches!(gate.authorize(1_000), Err(ProxyError::InvalidTaskConfirmation(_))));
 
     // Valid confirmation + active unlocked online lease -> AUTHORIZED!
-    gate.confirmation = Some(TaskOperatorConfirmation::create(
-        "ws-std",
-        "task-1",
-        "alice",
-        1_700_000_000_000,
-    ));
+    gate.confirmation =
+        Some(TaskOperatorConfirmation::create("ws-std", "task-1", "alice", 1_700_000_000_000));
     assert!(gate.authorize(1_000).is_ok());
 
     // Layer 3b: Expired presence lease rejected!
-    assert!(matches!(
-        gate.authorize(60_000),
-        Err(ProxyError::PresenceLeaseExpired { .. })
-    ));
+    assert!(matches!(gate.authorize(60_000), Err(ProxyError::PresenceLeaseExpired { .. })));
 
     // Screen lock rejected!
     gate.presence_lease.as_mut().unwrap().screen_locked = true;
@@ -626,18 +573,20 @@ fn subscription_auth_gate_enforces_three_layer_defense_and_u2_u3_isolation() {
 
     // Operator offline rejected!
     gate.presence_lease.as_mut().unwrap().online = false;
-    assert!(matches!(
-        gate.authorize(1_000),
-        Err(ProxyError::OperatorOffline)
-    ));
+    assert!(matches!(gate.authorize(1_000), Err(ProxyError::OperatorOffline)));
 
-    // U2xU3 Hard Isolation: ScopedEgressSubscription ALWAYS denied for model-restricted BuddyPrivate!
+    // U2xU3 Hard Isolation: ScopedEgressSubscription is ALWAYS denied for ALL BuddyPrivate memory
+    // accesses (both model-restricted and unrestricted), whereas BrokeredStrict is permitted.
     assert!(matches!(
         can_access_private_memory(EgressProfile::ScopedEgressSubscription, true),
         Err(ProxyError::PrivateMemoryDeniedForSubscription)
     ));
+    assert!(matches!(
+        can_access_private_memory(EgressProfile::ScopedEgressSubscription, false),
+        Err(ProxyError::PrivateMemoryDeniedForSubscription)
+    ));
     assert!(can_access_private_memory(EgressProfile::BrokeredStrict, true).is_ok());
-    assert!(can_access_private_memory(EgressProfile::ScopedEgressSubscription, false).is_ok());
+    assert!(can_access_private_memory(EgressProfile::BrokeredStrict, false).is_ok());
 
     // Cross-mode session resume boundary check (ADR-002 §2.1 #2).
     let strict_key = ResumeBoundaryKey {
@@ -652,23 +601,14 @@ fn subscription_auth_gate_enforces_three_layer_defense_and_u2_u3_isolation() {
     };
     let mut sub_key = strict_key.clone();
     sub_key.egress_profile = EgressProfile::ScopedEgressSubscription;
-    assert!(matches!(
-        strict_key.ensure_compatible(&sub_key),
-        Err(ProxyError::ResumeBoundaryViolation(_))
-    ));
+    assert!(matches!(strict_key.ensure_compatible(&sub_key), Err(ProxyError::ResumeBoundaryViolation(_))));
 }
 
 #[test]
 fn hostname_canonicalization_and_public_ip_validation_block_ssrf_and_dns_rebinding() {
     // Valid canonicalizations.
-    assert_eq!(
-        canonicalize_hostname("API.OpenAI.COM.").unwrap().as_str(),
-        "api.openai.com"
-    );
-    assert_eq!(
-        canonicalize_hostname("claude.ai").unwrap().as_str(),
-        "claude.ai"
-    );
+    assert_eq!(canonicalize_hostname("API.OpenAI.COM.").unwrap().as_str(), "api.openai.com");
+    assert_eq!(canonicalize_hostname("claude.ai").unwrap().as_str(), "claude.ai");
 
     // Rejected hostnames: IP literals, punycode, whitespace, userinfo, single-label, traversal.
     for bad in [
@@ -690,10 +630,7 @@ fn hostname_canonicalization_and_public_ip_validation_block_ssrf_and_dns_rebindi
         "2130706433",
         "api.openai.com/evil",
     ] {
-        assert!(
-            canonicalize_hostname(bad).is_err(),
-            "expected '{bad}' to be rejected"
-        );
+        assert!(canonicalize_hostname(bad).is_err(), "expected '{bad}' to be rejected");
     }
 
     // Globally routable public IPs MUST pass.
@@ -703,10 +640,7 @@ fn hostname_canonicalization_and_public_ip_validation_block_ssrf_and_dns_rebindi
         IpAddr::V4(Ipv4Addr::new(104, 18, 32, 47)),
         IpAddr::V6("2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap()),
     ] {
-        assert!(
-            is_globally_routable_ip(public_ip),
-            "expected public IP {public_ip} to be allowed"
-        );
+        assert!(is_globally_routable_ip(public_ip), "expected public IP {public_ip} to be allowed");
     }
 
     // Private, loopback, link-local, CGNAT, ULA, multicast, unspecified, IPv4-mapped private IPv6 MUST fail!
@@ -733,17 +667,11 @@ fn hostname_canonicalization_and_public_ip_validation_block_ssrf_and_dns_rebindi
         IpAddr::V6("::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap()),
         IpAddr::V6("64:ff9b::127.0.0.1".parse::<Ipv6Addr>().unwrap()),
     ] {
-        assert!(
-            !is_globally_routable_ip(private_ip),
-            "expected non-public IP {private_ip} to be rejected"
-        );
+        assert!(!is_globally_routable_ip(private_ip), "expected non-public IP {private_ip} to be rejected");
     }
 
     // Mixed DNS answer (one public + one private) MUST be rejected as a whole!
-    let mixed = vec![
-        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-    ];
+    let mixed = vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))];
     assert!(matches!(
         validate_resolved_ips("api.openai.com", &mixed),
         Err(ProxyError::PrivateOrNonPublicIp { .. })
@@ -799,15 +727,10 @@ async fn subscription_connect_proxy_enforces_rules_dns_rebinding_and_instant_scr
     assert!(dialer.dialed().is_empty());
 
     // 2. Enable gate fully (Standard workspace + opted in + confirmation + active unlocked online lease).
-    let mut active_gate =
-        SubscriptionAuthGate::new("ws-sub", "task-sub-1", WorkspaceSensitivity::Standard);
+    let mut active_gate = SubscriptionAuthGate::new("ws-sub", "task-sub-1", WorkspaceSensitivity::Standard);
     active_gate.workspace_subscription_enabled = true;
-    active_gate.confirmation = Some(TaskOperatorConfirmation::create(
-        "ws-sub",
-        "task-sub-1",
-        "operator-1",
-        1_700_000_000_000,
-    ));
+    active_gate.confirmation =
+        Some(TaskOperatorConfirmation::create("ws-sub", "task-sub-1", "operator-1", 1_700_000_000_000));
     active_gate.presence_lease = Some(PresenceLease {
         lease_id: "lease-live-1".into(),
         expires_at_mono_ms: 60_000,
@@ -851,10 +774,7 @@ async fn subscription_connect_proxy_enforces_rules_dns_rebinding_and_instant_scr
         assert!(resp.starts_with("HTTP/1.1 403"), "resp={resp}");
         assert!(resp.contains("private_or_non_public_ip"));
     }
-    assert!(
-        dialer.dialed().is_empty(),
-        "dialer MUST NOT be called when DNS returns private IPs!"
-    );
+    assert!(dialer.dialed().is_empty(), "dialer MUST NOT be called when DNS returns private IPs!");
 
     // 6. Valid CONNECT with uppercase + trailing dot canonicalizes, dials exact validated SocketAddr,
     //    relays bidirectional traffic, and IMMEDIATELY tears down on screen lock!
@@ -886,12 +806,8 @@ async fn subscription_connect_proxy_enforces_rules_dns_rebinding_and_instant_scr
     // Trigger screen lock -> active tunnel MUST tear down immediately!
     handle.set_screen_locked(true);
     let mut after = Vec::new();
-    let torn_down =
-        tokio::time::timeout(Duration::from_millis(500), tunnel.read_to_end(&mut after)).await;
-    assert!(
-        torn_down.is_ok(),
-        "active CONNECT tunnel was NOT torn down immediately on screen lock!"
-    );
+    let torn_down = tokio::time::timeout(Duration::from_millis(500), tunnel.read_to_end(&mut after)).await;
+    assert!(torn_down.is_ok(), "active CONNECT tunnel was NOT torn down immediately on screen lock!");
 
     // New CONNECT while screen locked MUST be refused!
     let resp = send_raw_http_over_endpoint(
@@ -916,12 +832,8 @@ async fn subscription_connect_proxy_enforces_rules_dns_rebinding_and_instant_scr
     clock.advance(60_000);
     handle.update_gate(active_gate);
     let mut after2 = Vec::new();
-    let torn2 =
-        tokio::time::timeout(Duration::from_millis(500), tunnel2.read_to_end(&mut after2)).await;
-    assert!(
-        torn2.is_ok(),
-        "active CONNECT tunnel was NOT torn down on presence lease expiry!"
-    );
+    let torn2 = tokio::time::timeout(Duration::from_millis(500), tunnel2.read_to_end(&mut after2)).await;
+    assert!(torn2.is_ok(), "active CONNECT tunnel was NOT torn down on presence lease expiry!");
 
     handle.shutdown();
 }
@@ -958,10 +870,7 @@ fn stripped_access_token_and_sanitized_tool_env_never_leak_secrets() {
     }"#;
     let claude_tok =
         StrippedAccessToken::from_claude_credentials_json(claude_json, 1_700_000_000_000).unwrap();
-    assert_eq!(
-        claude_tok.env_pair(),
-        ("CLAUDE_CODE_OAUTH_TOKEN", "claude-short-lived-access-xyz")
-    );
+    assert_eq!(claude_tok.env_pair(), ("CLAUDE_CODE_OAUTH_TOKEN", "claude-short-lived-access-xyz"));
     assert!(!format!("{claude_tok:?}").contains("claude-short-lived-access-xyz"));
 
     // Expired access token rejected!
@@ -988,10 +897,7 @@ fn stripped_access_token_and_sanitized_tool_env_never_leak_secrets() {
         "http_proxy",
         "MY_CUSTOM_REFRESH_TOKEN",
     ] {
-        assert!(
-            tool_env.insert_safe(forbidden, "secret").is_err(),
-            "expected {forbidden} to be refused"
-        );
+        assert!(tool_env.insert_safe(forbidden, "secret").is_err(), "expected {forbidden} to be refused");
     }
     assert!(tool_env.insert_safe("RUST_LOG", "info").is_ok());
 
@@ -1016,7 +922,9 @@ fn sandbox_profile_and_bwrap_builders_enforce_readonly_and_single_uds() {
     });
     assert!(sbpl.contains("(deny default)"));
     assert!(sbpl.contains("(deny network*)"));
-    assert!(sbpl.contains("(allow network-outbound (remote unix-socket (path-literal \"/tmp/wovra/bridge/proxy.sock\")))"));
+    assert!(sbpl.contains(
+        "(allow network-outbound (remote unix-socket (path-literal \"/tmp/wovra/bridge/proxy.sock\")))"
+    ));
     // Workspace is read-only: present in file-read* but NOT in file-write*.
     let write_section = sbpl.split("(allow file-write*").nth(1).unwrap();
     assert!(!write_section.contains("/tmp/wovra/ws"));
@@ -1042,7 +950,9 @@ fn sandbox_profile_and_bwrap_builders_enforce_readonly_and_single_uds() {
     assert!(bwrap_args.contains(&"--unshare-pid".to_owned()));
     assert!(bwrap_args.contains(&"--die-with-parent".to_owned()));
     assert!(bwrap_args.windows(3).any(|w| w == ["--ro-bind", "/work/repo", "/work/repo"]));
-    assert!(bwrap_args.windows(3).any(|w| w == ["--bind", "/run/wovra/bridge.sock", "/run/wovra/bridge.sock"]));
+    assert!(
+        bwrap_args.windows(3).any(|w| w == ["--bind", "/run/wovra/bridge.sock", "/run/wovra/bridge.sock"])
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,10 +973,7 @@ async fn live_strict_broker_bridge_probe_passes() {
 async fn live_macos_sandbox_exec_uds_probe_allows_single_uds_and_blocks_tcp_and_workspace_write() {
     let report = wovra_proxy::run_macos_seatbelt_uds_probe().await.unwrap();
     assert!(report.uds_bridge_succeeded, "UDS bridge failed: {report:?}");
-    assert!(
-        report.unallowlisted_uds_blocked,
-        "unallowlisted sibling UDS was NOT blocked: {report:?}"
-    );
+    assert!(report.unallowlisted_uds_blocked, "unallowlisted sibling UDS was NOT blocked: {report:?}");
     assert!(report.workspace_read_succeeded, "workspace read failed: {report:?}");
     assert!(report.workspace_write_blocked, "workspace write was NOT blocked: {report:?}");
     assert!(report.scratch_write_succeeded, "scratch write failed: {report:?}");

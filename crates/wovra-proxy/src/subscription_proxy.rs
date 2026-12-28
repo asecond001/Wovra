@@ -89,14 +89,10 @@ impl StrippedAccessToken {
     ) -> Result<Self> {
         let token = access_token.into();
         if token.trim().is_empty() {
-            return Err(ProxyError::InvalidAccessToken(
-                "access token is empty".into(),
-            ));
+            return Err(ProxyError::InvalidAccessToken("access token is empty".into()));
         }
         if expires_at_ms <= now_ms {
-            return Err(ProxyError::InvalidAccessToken(
-                "short-lived access token is already expired".into(),
-            ));
+            return Err(ProxyError::InvalidAccessToken("short-lived access token is already expired".into()));
         }
         if env_var_name.to_ascii_uppercase().contains("REFRESH")
             || env_var_name.to_ascii_uppercase().contains("API_KEY")
@@ -105,11 +101,7 @@ impl StrippedAccessToken {
                 "forbidden target env var '{env_var_name}' for stripped subscription access token"
             )));
         }
-        Ok(Self {
-            env_var_name,
-            access_token: SecretString::new(token),
-            expires_at_ms,
-        })
+        Ok(Self { env_var_name, access_token: SecretString::new(token), expires_at_ms })
     }
 
     /// Parses a Codex `auth.json` payload, rejects long-lived `OPENAI_API_KEY` or expired access
@@ -131,9 +123,7 @@ impl StrippedAccessToken {
             .get("expires_at_ms")
             .and_then(Value::as_u64)
             .or_else(|| jwt_exp_ms(access))
-            .ok_or_else(|| {
-                ProxyError::InvalidAccessToken("missing access token expiry".into())
-            })?;
+            .ok_or_else(|| ProxyError::InvalidAccessToken("missing access token expiry".into()))?;
         let stripped = Self::new("OPENAI_ACCESS_TOKEN", access, expires_at_ms, now_ms)?;
         // Guarantee refresh_token, id_token, and OPENAI_API_KEY are completely absent!
         let sanitized_json = serde_json::json!({
@@ -147,22 +137,17 @@ impl StrippedAccessToken {
     /// Parses a Claude `.credentials.json` payload, strips `refreshToken`, validates `expiresAt`,
     /// and returns a [`StrippedAccessToken`] carrying ONLY `CLAUDE_CODE_OAUTH_TOKEN`.
     pub fn from_claude_credentials_json(raw_json: &str, now_ms: u64) -> Result<Self> {
-        let val: Value = serde_json::from_str(raw_json).map_err(|e| {
-            ProxyError::InvalidAccessToken(format!("invalid .credentials.json: {e}"))
-        })?;
+        let val: Value = serde_json::from_str(raw_json)
+            .map_err(|e| ProxyError::InvalidAccessToken(format!("invalid .credentials.json: {e}")))?;
         let access = val
             .pointer("/claudeAiOauth/accessToken")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                ProxyError::InvalidAccessToken("missing claudeAiOauth.accessToken".into())
-            })?;
+            .ok_or_else(|| ProxyError::InvalidAccessToken("missing claudeAiOauth.accessToken".into()))?;
         let expires_at_ms = val
             .pointer("/claudeAiOauth/expiresAt")
             .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                ProxyError::InvalidAccessToken("missing claudeAiOauth.expiresAt".into())
-            })?;
+            .ok_or_else(|| ProxyError::InvalidAccessToken("missing claudeAiOauth.expiresAt".into()))?;
         Self::new("CLAUDE_CODE_OAUTH_TOKEN", access, expires_at_ms, now_ms)
     }
 
@@ -178,9 +163,7 @@ fn jwt_exp_ms(token: &str) -> Option<u64> {
     let payload_b64 = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let val: Value = serde_json::from_slice(&decoded).ok()?;
-    val.get("exp")
-        .and_then(Value::as_u64)
-        .map(|s| s.saturating_mul(1000))
+    val.get("exp").and_then(Value::as_u64).map(|s| s.saturating_mul(1000))
 }
 
 // ---------------------------------------------------------------------------
@@ -211,10 +194,7 @@ impl fmt::Display for CanonicalHost {
 /// - Lowercases ASCII characters.
 pub fn canonicalize_hostname(raw: &str) -> Result<CanonicalHost> {
     if raw.is_empty() {
-        return Err(ProxyError::InvalidHostname {
-            host: raw.to_owned(),
-            reason: "empty hostname".into(),
-        });
+        return Err(ProxyError::InvalidHostname { host: raw.to_owned(), reason: "empty hostname".into() });
     }
     if raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || !b.is_ascii()) {
         return Err(ProxyError::InvalidHostname {
@@ -300,10 +280,7 @@ pub fn canonicalize_hostname(raw: &str) -> Result<CanonicalHost> {
                 reason: "punycode (xn--) labels are rejected".into(),
             });
         }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
             return Err(ProxyError::InvalidHostname {
                 host: raw.to_owned(),
                 reason: "invalid character in DNS label".into(),
@@ -314,9 +291,7 @@ pub fn canonicalize_hostname(raw: &str) -> Result<CanonicalHost> {
     // Reject all-numeric TLDs (also catches shorthand/integer IPv4 encodings such as `127.1` or
     // `0x7f.1`).
     if let Some(tld) = labels.last()
-        && (tld.bytes().all(|b| b.is_ascii_digit())
-            || tld.starts_with("0x")
-            || tld.len() < 2)
+        && (tld.bytes().all(|b| b.is_ascii_digit()) || tld.starts_with("0x") || tld.len() < 2)
     {
         return Err(ProxyError::InvalidHostname {
             host: raw.to_owned(),
@@ -401,10 +376,7 @@ fn is_globally_routable_v6(v6: Ipv6Addr) -> bool {
     }
     let seg = v6.segments();
     // Reject ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10).
-    if (seg[0] & 0xfe00) == 0xfc00
-        || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] & 0xffc0) == 0xfec0
-    {
+    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
         return false;
     }
     // Reject NAT64 (64:ff9b::/96 & 64:ff9b:1::/48) to prevent covert private IPv4 synthesis.
@@ -434,16 +406,11 @@ fn is_globally_routable_v6(v6: Ipv6Addr) -> bool {
 /// If the list is empty OR ANY single IP is non-globally-routable, rejects the entire set!
 pub fn validate_resolved_ips(host: &str, ips: &[IpAddr]) -> Result<Vec<IpAddr>> {
     if ips.is_empty() {
-        return Err(ProxyError::DnsResolutionEmpty {
-            host: host.to_owned(),
-        });
+        return Err(ProxyError::DnsResolutionEmpty { host: host.to_owned() });
     }
     for &ip in ips {
         if !is_globally_routable_ip(ip) {
-            return Err(ProxyError::PrivateOrNonPublicIp {
-                host: host.to_owned(),
-                ip,
-            });
+            return Err(ProxyError::PrivateOrNonPublicIp { host: host.to_owned(), ip });
         }
     }
     Ok(ips.to_vec())
@@ -525,9 +492,7 @@ impl Default for SystemMonotonicClock {
 
 impl SystemMonotonicClock {
     pub fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
+        Self { origin: Instant::now() }
     }
 }
 
@@ -577,9 +542,7 @@ impl SubscriptionProxyConfig {
             set.insert(canonicalize_hostname(d.as_ref())?);
         }
         if set.is_empty() {
-            return Err(ProxyError::InvalidConfig(
-                "subscription domain allowlist cannot be empty".into(),
-            ));
+            return Err(ProxyError::InvalidConfig("subscription domain allowlist cannot be empty".into()));
         }
         self.allowed_domains = set;
         Ok(self)
@@ -607,10 +570,7 @@ impl SubscriptionProxyInner {
 
     fn check_gate(&self) -> Result<Option<u64>> {
         let now = self.clock.now_mono_ms();
-        let gate = self
-            .gate
-            .read()
-            .map_err(|_| ProxyError::InvalidConfig("gate lock poisoned".into()))?;
+        let gate = self.gate.read().map_err(|_| ProxyError::InvalidConfig("gate lock poisoned".into()))?;
         gate.authorize(now)?;
         Ok(gate.remaining_lease_ms(now))
     }
@@ -718,9 +678,7 @@ pub struct SubscriptionConnectProxy;
 impl SubscriptionConnectProxy {
     fn build_inner(config: SubscriptionProxyConfig) -> Result<Arc<SubscriptionProxyInner>> {
         if config.allowed_domains.is_empty() {
-            return Err(ProxyError::InvalidConfig(
-                "allowed_domains cannot be empty".into(),
-            ));
+            return Err(ProxyError::InvalidConfig("allowed_domains cannot be empty".into()));
         }
         let (gate_version_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
@@ -738,9 +696,7 @@ impl SubscriptionConnectProxy {
     }
 
     /// Starts the `HTTP CONNECT` proxy on a loopback TCP listener (`127.0.0.1:0`).
-    pub async fn start_loopback(
-        config: SubscriptionProxyConfig,
-    ) -> Result<SubscriptionProxyHandle> {
+    pub async fn start_loopback(config: SubscriptionProxyConfig) -> Result<SubscriptionProxyHandle> {
         let inner = Self::build_inner(config)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
@@ -772,10 +728,7 @@ impl SubscriptionConnectProxy {
             }
         });
 
-        Ok(SubscriptionProxyHandle {
-            endpoint: BrokerEndpoint::Loopback(local_addr),
-            inner,
-        })
+        Ok(SubscriptionProxyHandle { endpoint: BrokerEndpoint::Loopback(local_addr), inner })
     }
 
     /// Starts the `HTTP CONNECT` proxy on a Unix domain socket (`0o600` permissions).
@@ -823,10 +776,7 @@ impl SubscriptionConnectProxy {
             }
         });
 
-        Ok(SubscriptionProxyHandle {
-            endpoint: BrokerEndpoint::UnixSocket(socket_path),
-            inner,
-        })
+        Ok(SubscriptionProxyHandle { endpoint: BrokerEndpoint::UnixSocket(socket_path), inner })
     }
 }
 
@@ -834,16 +784,9 @@ impl SubscriptionConnectProxy {
 // CONNECT Request Parsing, Enforcement & Monitored Tunnel Relay
 // ---------------------------------------------------------------------------
 
-async fn write_connect_error<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    status: u16,
-    code: &str,
-    message: &str,
-) {
-    let reason = http::StatusCode::from_u16(status)
-        .ok()
-        .and_then(|s| s.canonical_reason())
-        .unwrap_or("Error");
+async fn write_connect_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, code: &str, message: &str) {
+    let reason =
+        http::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("Error");
     let body = serde_json::json!({
         "error": {
             "code": code,
@@ -916,21 +859,14 @@ async fn handle_connect_client<S: AsyncRead + AsyncWrite + Unpin>(
     match req.parse(&buf[..header_end]) {
         Ok(p) if p.is_complete() => {}
         _ => {
-            write_connect_error(&mut client, 400, "malformed_request", "malformed HTTP CONNECT")
-                .await;
+            write_connect_error(&mut client, 400, "malformed_request", "malformed HTTP CONNECT").await;
             return;
         }
     }
 
     let method = req.method.unwrap_or("");
     if method != "CONNECT" {
-        write_connect_error(
-            &mut client,
-            405,
-            "method_not_allowed",
-            "only HTTP CONNECT is permitted",
-        )
-        .await;
+        write_connect_error(&mut client, 405, "method_not_allowed", "only HTTP CONNECT is permitted").await;
         return;
     }
 
@@ -959,10 +895,7 @@ async fn handle_connect_client<S: AsyncRead + AsyncWrite + Unpin>(
             &mut client,
             403,
             "disallowed_domain",
-            &format!(
-                "domain '{}' is not in official subscription allowlist",
-                canonical_host.as_str()
-            ),
+            &format!("domain '{}' is not in official subscription allowlist", canonical_host.as_str()),
         )
         .await;
         return;
@@ -1004,9 +937,7 @@ async fn handle_connect_client<S: AsyncRead + AsyncWrite + Unpin>(
 
     // 5. Dial the validated SocketAddr DIRECTLY (NEVER re-resolving hostname on dial!).
     let target_addr = SocketAddr::new(validated_ips[0], port);
-    let mut upstream = match tokio::time::timeout(inner.dial_timeout, inner.dialer.dial(target_addr))
-        .await
-    {
+    let mut upstream = match tokio::time::timeout(inner.dial_timeout, inner.dialer.dial(target_addr)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             write_connect_error(&mut client, 502, "upstream_dial_failed", &e.to_string()).await;
@@ -1025,11 +956,7 @@ async fn handle_connect_client<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    if client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await
-        .is_err()
-    {
+    if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
         let _ = upstream.shutdown().await;
         return;
     }
@@ -1101,9 +1028,7 @@ async fn monitor_gate_until_revoked(
 fn gate_error_code(err: &ProxyError) -> &'static str {
     match err {
         ProxyError::SubscriptionDefaultOff { .. } => "subscription_default_off",
-        ProxyError::HighSensitivitySubscriptionBanned { .. } => {
-            "high_sensitivity_subscription_banned"
-        }
+        ProxyError::HighSensitivitySubscriptionBanned { .. } => "high_sensitivity_subscription_banned",
         ProxyError::MissingTaskConfirmation { .. } => "missing_task_confirmation",
         ProxyError::InvalidTaskConfirmation(_) => "invalid_task_confirmation",
         ProxyError::MissingPresenceLease => "missing_presence_lease",
