@@ -1582,13 +1582,54 @@ fn verify_private_rows_exact(private_db: &PrivateMemoryDb, plan: &MigrationPlan)
     Ok(())
 }
 
-/// Verifies per-row identity, version, and recomputed canonical SHA-256 hashes of ACTUAL
-/// persisted body/content columns across ALL imported shared row types in `HomeDb` before switch!
+/// Verifies `(source_table, source_row_id, source_version, entry_digest, disposition, target_id)`
+/// in `import_row` against the frozen migration plan for EVERY imported entry — including archive-only
+/// rows (`m1_graph`, `m1_merge_ledger`, `m1_budget_ledger`, `m1_audit`, etc.) — AND recomputes
+/// canonical SHA-256 hashes of ACTUAL persisted body/content columns across all imported shared
+/// row types in `HomeDb` before switching!
 fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationPlan) -> Result<()> {
     type HomeMemoryRow = (String, String, String, i64, i64, Option<i64>, String);
     type HomeProposalRow = (String, String, i64, i64, Vec<u8>, Option<String>, String);
+
+    let mut expected_entry_count = 0usize;
     for batch in &plan.batches {
-        for (entry, _) in &batch.entries {
+        // Re-verify each committed batch digest against the frozen plan.
+        let stored_batch_digest: Option<Vec<u8>> = conn
+            .prepare_cached(
+                "SELECT batch_digest FROM import_batch WHERE source_binding_id = ?1 AND batch_no = ?2",
+            )?
+            .query_row(params![binding_id, batch.batch_no as i64], |r| r.get(0))
+            .optional()?;
+        if stored_batch_digest.as_deref() != Some(batch.batch_digest.as_slice()) {
+            return Err(StoreError::Corrupt(format!(
+                "home migration verify failed: import_batch ({binding_id}, {}) digest mismatch",
+                batch.batch_no
+            )));
+        }
+
+        for (entry, expected_entry_digest) in &batch.entries {
+            expected_entry_count += 1;
+            let (source_table, source_row_id, source_version) = entry.source_key();
+            let imp: Option<(Vec<u8>, String, Option<String>)> = conn
+                .prepare_cached(
+                    "SELECT entry_digest, disposition, target_id FROM import_row
+                     WHERE source_binding_id = ?1 AND source_table = ?2 AND source_row_id = ?3 AND source_version = ?4",
+                )?
+                .query_row(params![binding_id, source_table, source_row_id, source_version as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            let Some((stored_digest, disp, target_id)) = imp else {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: missing import_row ({source_table}, {source_row_id}, v{source_version})"
+                )));
+            };
+            if stored_digest.as_slice() != expected_entry_digest.as_slice() {
+                return Err(StoreError::Corrupt(format!(
+                    "home migration verify failed: import_row ({source_table}, {source_row_id}, v{source_version}) entry_digest mismatch"
+                )));
+            }
+
             match entry {
                 SharedEntry::MemoryLive {
                     memory_id,
@@ -1600,20 +1641,6 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     body_json,
                     ..
                 } => {
-                    let imp: Option<(String, Option<String>)> = conn
-                        .prepare_cached(
-                            "SELECT disposition, target_id FROM import_row
-                             WHERE source_binding_id = ?1 AND source_table = 'm1_memory' AND source_row_id = ?2 AND source_version = ?3",
-                        )?
-                        .query_row(params![binding_id, memory_id, *version as i64], |r| {
-                            Ok((r.get(0)?, r.get(1)?))
-                        })
-                        .optional()?;
-                    let Some((disp, target_id)) = imp else {
-                        return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: missing import_row for memory '{memory_id}'"
-                        )));
-                    };
                     if disp == "dedup_to_proposal" {
                         let Some(prop_id) = target_id else {
                             return Err(StoreError::Corrupt(format!(
@@ -1636,8 +1663,18 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                         }
                         continue;
                     }
-                    if disp != "inserted" {
+                    if disp == "skipped_existing" {
+                        if target_id.as_deref() != Some(memory_id.as_str()) {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: memory '{memory_id}' target_id mismatch"
+                            )));
+                        }
                         continue;
+                    }
+                    if disp != "inserted" || target_id.as_deref() != Some(memory_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: memory '{memory_id}' unexpected disposition '{disp}'"
+                        )));
                     }
                     let row: Option<HomeMemoryRow> = conn
                         .prepare_cached(
@@ -1669,6 +1706,11 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     }
                 }
                 SharedEntry::MemoryTombstone { memory_id, version, .. } => {
+                    if disp != "tombstoned" || target_id.as_deref() != Some(memory_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: tombstone '{memory_id}' unexpected disposition '{disp}'"
+                        )));
+                    }
                     let row: Option<(i64, i64, String)> = conn
                         .prepare_cached("SELECT version, tombstoned, body FROM memory WHERE memory_id = ?1")?
                         .query_row([memory_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -1689,21 +1731,24 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     scope_kind,
                     scope_id,
                     state,
-                    source_version,
                     target_version,
                     content_digest,
                     linked_memory_id,
                     body_json,
+                    ..
                 } => {
-                    let disp: Option<String> = conn
-                        .prepare_cached(
-                            "SELECT disposition FROM import_row
-                             WHERE source_binding_id = ?1 AND source_table = 'm1_memory_proposal' AND source_row_id = ?2 AND source_version = ?3",
-                        )?
-                        .query_row(params![binding_id, proposal_id, *source_version as i64], |r| r.get(0))
-                        .optional()?;
-                    if disp.as_deref() != Some("inserted") {
+                    if target_id.as_deref() != Some(proposal_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: proposal '{proposal_id}' target_id mismatch"
+                        )));
+                    }
+                    if disp == "skipped_existing" {
                         continue;
+                    }
+                    if disp != "inserted" {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: proposal '{proposal_id}' unexpected disposition '{disp}'"
+                        )));
                     }
                     let row: Option<HomeProposalRow> = conn
                         .prepare_cached(
@@ -1758,15 +1803,18 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     }
                 }
                 SharedEntry::Buddy { buddy_id, body_json } => {
-                    let disp: Option<String> = conn
-                        .prepare_cached(
-                            "SELECT disposition FROM import_row
-                             WHERE source_binding_id = ?1 AND source_table = 'm1_buddy' AND source_row_id = ?2 AND source_version = 1",
-                        )?
-                        .query_row([binding_id, buddy_id], |r| r.get(0))
-                        .optional()?;
-                    if disp.as_deref() != Some("migrated") {
+                    if target_id.as_deref() != Some(buddy_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: buddy '{buddy_id}' target_id mismatch"
+                        )));
+                    }
+                    if disp == "skipped_existing" {
                         continue;
+                    }
+                    if disp != "migrated" {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: buddy '{buddy_id}' unexpected disposition '{disp}'"
+                        )));
                     }
                     let actual_body: Option<String> = conn
                         .prepare_cached("SELECT body FROM buddy WHERE buddy_id = ?1")?
@@ -1784,15 +1832,18 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     }
                 }
                 SharedEntry::Persona { persona_id, body_json } => {
-                    let disp: Option<String> = conn
-                        .prepare_cached(
-                            "SELECT disposition FROM import_row
-                             WHERE source_binding_id = ?1 AND source_table = 'm1_persona' AND source_row_id = ?2 AND source_version = 1",
-                        )?
-                        .query_row([binding_id, persona_id], |r| r.get(0))
-                        .optional()?;
-                    if disp.as_deref() != Some("migrated") {
+                    if target_id.as_deref() != Some(persona_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: persona '{persona_id}' target_id mismatch"
+                        )));
+                    }
+                    if disp == "skipped_existing" {
                         continue;
+                    }
+                    if disp != "migrated" {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: persona '{persona_id}' unexpected disposition '{disp}'"
+                        )));
                     }
                     let actual_body: Option<String> = conn
                         .prepare_cached("SELECT body FROM persona WHERE persona_id = ?1")?
@@ -1810,7 +1861,6 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     }
                 }
                 SharedEntry::RepoBinding {
-                    source_id,
                     repo_id,
                     device_id,
                     trusted_root_oid,
@@ -1819,16 +1869,20 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     baseline_commit,
                     verified_at_ms,
                     body_json,
+                    ..
                 } => {
-                    let disp: Option<String> = conn
-                        .prepare_cached(
-                            "SELECT disposition FROM import_row
-                             WHERE source_binding_id = ?1 AND source_table = 'm1_binding' AND source_row_id = ?2 AND source_version = 1",
-                        )?
-                        .query_row([binding_id, source_id], |r| r.get(0))
-                        .optional()?;
-                    if disp.as_deref() != Some("bound") {
+                    if target_id.as_deref() != Some(repo_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: repo_binding '{repo_id}' target_id mismatch"
+                        )));
+                    }
+                    if disp == "skipped_existing" {
                         continue;
+                    }
+                    if disp != "bound" {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: repo_binding '{repo_id}' unexpected disposition '{disp}'"
+                        )));
                     }
                     let row: Option<(String, String, String, String, i64, String)> = conn
                         .prepare_cached(
@@ -1857,15 +1911,25 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                     }
                 }
                 SharedEntry::Grant { grant_kind, subject, object, granted_by, granted_at_ms } => {
-                    let disp: Option<String> = conn
-                        .prepare_cached(
-                            "SELECT disposition FROM import_row
-                             WHERE source_binding_id = ?1 AND source_table = 'm1_policy' AND source_row_id = ?2 AND source_version = 1",
-                        )?
-                        .query_row([binding_id, &format!("{grant_kind}:{subject}->{object}")], |r| r.get(0))
-                        .optional()?;
-                    if disp.as_deref() != Some("granted") {
+                    if disp == "blocked_by_revocation" {
+                        let revoked: bool = conn
+                            .prepare_cached(
+                                "SELECT 1 FROM memory_grant_revocation
+                                 WHERE grant_kind = ?1 AND subject = ?2 AND object = ?3",
+                            )?
+                            .exists([grant_kind, subject, object])?;
+                        if !revoked {
+                            return Err(StoreError::Corrupt(format!(
+                                "home migration verify failed: grant '{grant_kind}:{subject}->{object}' marked blocked without revocation"
+                            )));
+                        }
                         continue;
+                    }
+                    let expected_target = format!("{grant_kind}:{subject}->{object}");
+                    if disp != "granted" || target_id.as_deref() != Some(expected_target.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: grant '{expected_target}' unexpected disposition '{disp}'"
+                        )));
                     }
                     let revoked: bool = conn
                         .prepare_cached(
@@ -1885,11 +1949,17 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                         .exists(params![grant_kind, subject, object, granted_by, *granted_at_ms as i64])?;
                     if !exists {
                         return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: missing memory_grant '{grant_kind}:{subject}->{object}'"
+                            "home migration verify failed: missing memory_grant '{expected_target}'"
                         )));
                     }
                 }
                 SharedEntry::GrantRevocation { grant_kind, subject, object, revoked_by, revoked_at_ms } => {
+                    let expected_target = format!("{grant_kind}:{subject}->{object}");
+                    if disp != "revoked" || target_id.as_deref() != Some(expected_target.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: grant revocation '{expected_target}' unexpected disposition '{disp}'"
+                        )));
+                    }
                     let exists: bool = conn
                         .prepare_cached(
                             "SELECT 1 FROM memory_grant_revocation
@@ -1904,11 +1974,16 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                         .exists([grant_kind, subject, object])?;
                     if !exists || still_granted {
                         return Err(StoreError::Corrupt(format!(
-                            "home migration verify failed: grant revocation '{grant_kind}:{subject}->{object}' violated"
+                            "home migration verify failed: grant revocation '{expected_target}' violated"
                         )));
                     }
                 }
                 SharedEntry::Audit { source_id, at_ms, actor, action, target, allowed, reason } => {
+                    if disp != "audited" || target_id.is_some() {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: shared audit '{source_id}' unexpected disposition '{disp}'"
+                        )));
+                    }
                     let exists: bool = conn
                         .prepare_cached(
                             "SELECT 1 FROM audit
@@ -1922,11 +1997,55 @@ fn verify_home_rows_exact(conn: &Connection, binding_id: &str, plan: &MigrationP
                         )));
                     }
                 }
-                SharedEntry::GraphArchive { .. }
-                | SharedEntry::MergeLedgerArchive { .. }
-                | SharedEntry::BudgetLedgerArchive { .. } => {}
+                SharedEntry::GraphArchive { graph_id, requires_resubmission, .. } => {
+                    let expected_disp = if *requires_resubmission {
+                        "archived_requires_resubmission"
+                    } else {
+                        "archived_terminal"
+                    };
+                    if disp != expected_disp || target_id.as_deref() != Some(graph_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: graph archive '{graph_id}' disposition/target mismatch"
+                        )));
+                    }
+                    let leaked_live: bool = conn
+                        .prepare_cached("SELECT 1 FROM task_graph WHERE graph_id = ?1")?
+                        .exists([graph_id])?;
+                    if leaked_live {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: archived graph '{graph_id}' leaked into live task_graph"
+                        )));
+                    }
+                }
+                SharedEntry::MergeLedgerArchive { graph_id, .. } => {
+                    if disp != "archived_merge_ledger" || target_id.as_deref() != Some(graph_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: merge ledger archive for '{graph_id}' disposition/target mismatch"
+                        )));
+                    }
+                }
+                SharedEntry::BudgetLedgerArchive { graph_id, .. } => {
+                    if disp != "archived_budget_ledger" || target_id.as_deref() != Some(graph_id.as_str()) {
+                        return Err(StoreError::Corrupt(format!(
+                            "home migration verify failed: budget ledger archive for '{graph_id}' disposition/target mismatch"
+                        )));
+                    }
+                }
             }
         }
+    }
+
+    // Ensure no extra unexpected non-meta import_row rows exist for this binding.
+    let actual_entry_count: i64 = conn.query_row(
+        "SELECT count(*) FROM import_row
+         WHERE source_binding_id = ?1 AND source_table NOT IN ('m1_scrub', 'm1_memory_revision')",
+        [binding_id],
+        |r| r.get(0),
+    )?;
+    if actual_entry_count as usize != expected_entry_count {
+        return Err(StoreError::Corrupt(format!(
+            "home migration verify failed: import_row count mismatch (expected {expected_entry_count}, got {actual_entry_count})"
+        )));
     }
     Ok(())
 }

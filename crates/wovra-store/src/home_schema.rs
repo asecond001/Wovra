@@ -43,7 +43,11 @@ pub(crate) fn open_home(dir: &Path, durability: Durability) -> Result<Connection
     match schema_version(&conn, HOME_SCHEMA_VERSION)? {
         HOME_SCHEMA_VERSION => {}
         0 => create(&conn)?,
-        _ => migrate(&conn, dir)?,
+        1 => migrate_v1(&conn, dir)?,
+        2 => migrate_v2_to_v3(&conn)?,
+        v => {
+            return Err(StoreError::Corrupt(format!("unsupported home.db schema version {v}")));
+        }
     }
     Ok(conn)
 }
@@ -62,7 +66,7 @@ fn create(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn migrate(conn: &Connection, dir: &Path) -> Result<()> {
+fn migrate_v1(conn: &Connection, dir: &Path) -> Result<()> {
     let objects = ObjectStore::open(dir.join("objects"))?;
     let tx = immediate(conn)?;
     if schema_version(&tx, HOME_SCHEMA_VERSION)? == HOME_SCHEMA_VERSION {
@@ -89,6 +93,83 @@ fn migrate(conn: &Connection, dir: &Path) -> Result<()> {
     }
     tx.pragma_update(None, "user_version", HOME_SCHEMA_VERSION)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Transactionally migrates a v2 `home.db` to v3, rebuilding `feed_snapshot` to add
+/// `max_frame_bytes` and widen the unique key from `(device_id, feed)` to
+/// `(device_id, feed, max_frame_bytes)` while preserving all existing snapshot pages, cursors,
+/// `feed_object_grant` / `feed_object_ref` FKs, and `H+1` compaction pins.
+fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
+    // SQLite requires disabling foreign_keys OUTSIDE the transaction so dropping the old
+    // `feed_snapshot` table during rebuild does not cascade-delete `feed_snapshot_page` or
+    // `feed_object_grant` rows. We always restore `foreign_keys = ON` before returning.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let res = (|| -> Result<()> {
+        let tx = immediate(conn)?;
+        let ver = schema_version(&tx, HOME_SCHEMA_VERSION)?;
+        if ver >= HOME_SCHEMA_VERSION {
+            return Ok(());
+        }
+        let table_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'feed_snapshot'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let needs_rebuild = match table_sql.as_deref() {
+            Some(sql) => !sql.contains("max_frame_bytes"),
+            None => false,
+        };
+        if needs_rebuild {
+            tx.execute_batch(
+                "CREATE TABLE feed_snapshot_v3 (
+                   snapshot_id TEXT PRIMARY KEY,
+                   home_id TEXT NOT NULL,
+                   home_epoch INTEGER NOT NULL,
+                   device_id TEXT NOT NULL,
+                   feed TEXT NOT NULL,
+                   generation INTEGER NOT NULL,
+                   subscription INTEGER NOT NULL,
+                   watermark_h INTEGER NOT NULL,
+                   policy_generation INTEGER NOT NULL,
+                   expires_at_mono INTEGER NOT NULL,
+                   page_count INTEGER NOT NULL CHECK (page_count >= 1),
+                   total_items INTEGER NOT NULL,
+                   snapshot_sha256 BLOB NOT NULL CHECK (length(snapshot_sha256) = 32),
+                   retained_bytes INTEGER NOT NULL,
+                   max_frame_bytes INTEGER NOT NULL DEFAULT 524288 CHECK (max_frame_bytes >= 1024),
+                   UNIQUE (device_id, feed, max_frame_bytes)
+                 ) WITHOUT ROWID;
+                 INSERT INTO feed_snapshot_v3 (
+                   snapshot_id, home_id, home_epoch, device_id, feed, generation, subscription, watermark_h,
+                   policy_generation, expires_at_mono, page_count, total_items, snapshot_sha256, retained_bytes,
+                   max_frame_bytes
+                 )
+                 SELECT
+                   snapshot_id, home_id, home_epoch, device_id, feed, generation, subscription, watermark_h,
+                   policy_generation, expires_at_mono, page_count, total_items, snapshot_sha256, retained_bytes,
+                   max(524288, coalesce((SELECT max(length(p.body)) FROM feed_snapshot_page p WHERE p.snapshot_id = feed_snapshot.snapshot_id), 0))
+                 FROM feed_snapshot;
+                 DROP TABLE feed_snapshot;
+                 ALTER TABLE feed_snapshot_v3 RENAME TO feed_snapshot;
+                 CREATE TRIGGER feed_snapshot_immutable BEFORE UPDATE ON feed_snapshot
+                   BEGIN SELECT RAISE(ABORT, 'snapshot cannot change'); END;",
+            )?;
+        }
+        if let Some(table) =
+            tx.query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0)).optional()?
+        {
+            return Err(StoreError::Corrupt(format!("v2->v3 migration left dangling references in {table}")));
+        }
+        tx.pragma_update(None, "user_version", HOME_SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let fk_restore = conn.pragma_update(None, "foreign_keys", "ON");
+    res?;
+    fk_restore?;
     Ok(())
 }
 

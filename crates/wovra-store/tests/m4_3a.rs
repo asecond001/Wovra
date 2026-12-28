@@ -62,14 +62,19 @@ fn run_git(dir: &Path, empty_cfg: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// Builds a real self-contained v2 git bundle with one commit and returns `(commit_sha, tree_sha, bytes)`.
-fn make_single_commit_bundle(files: &[(&str, &str)]) -> (String, String, Vec<u8>) {
+/// Builds a real self-contained git bundle with one commit in `object_format` (`"sha1"` or `"sha256"`)
+/// and returns `(commit_sha, tree_sha, bytes)`.
+fn make_single_commit_bundle_with_format(
+    files: &[(&str, &str)],
+    object_format: &str,
+) -> (String, String, Vec<u8>) {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     let cfg = tmp.path().join("empty.gitconfig");
     fs::write(&cfg, b"").unwrap();
-    run_git(&repo, &cfg, &["init", "--quiet"]);
+    let fmt_flag = format!("--object-format={object_format}");
+    run_git(&repo, &cfg, &["init", "--quiet", &fmt_flag]);
     for (rel, body) in files {
         let p = repo.join(rel);
         if let Some(parent) = p.parent() {
@@ -85,6 +90,11 @@ fn make_single_commit_bundle(files: &[(&str, &str)]) -> (String, String, Vec<u8>
     run_git(&repo, &cfg, &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"]);
     let bytes = fs::read(&bundle_path).unwrap();
     (commit, tree, bytes)
+}
+
+/// Builds a real self-contained v2 sha1 git bundle with one commit and returns `(commit_sha, tree_sha, bytes)`.
+fn make_single_commit_bundle(files: &[(&str, &str)]) -> (String, String, Vec<u8>) {
+    make_single_commit_bundle_with_format(files, "sha1")
 }
 
 /// Builds a real 2-parent merge commit bundle and returns
@@ -318,7 +328,7 @@ fn scan_bytes_for_needle(paths: &[std::path::PathBuf], needle: &[u8]) -> usize {
 
 #[test]
 fn split_schema_versions_and_v1_migration_quarantines_unprovable_rows() {
-    assert_eq!(HOME_SCHEMA_VERSION, 2);
+    assert_eq!(HOME_SCHEMA_VERSION, 3);
     assert_eq!(RUNNER_SCHEMA_VERSION, 2);
     assert_eq!(REPLICA_SCHEMA_VERSION, 10);
     assert_eq!(PRIVATE_SCHEMA_VERSION, 1);
@@ -447,7 +457,11 @@ fn split_schema_versions_and_v1_migration_quarantines_unprovable_rows() {
         conn.pragma_update(None, "user_version", HOME_SCHEMA_VERSION + 1).unwrap();
     }
     let err = HomeDb::open(dir, Durability::Off).err().expect("newer schema must fail");
-    assert!(matches!(err, StoreError::NewerSchema { found: 3, supported: 2 }));
+    assert!(matches!(
+        err,
+        StoreError::NewerSchema { found, supported }
+            if found == HOME_SCHEMA_VERSION + 1 && supported == HOME_SCHEMA_VERSION
+    ));
 }
 
 #[test]
@@ -4428,4 +4442,639 @@ fn snapshot_reopen_with_smaller_negotiated_max_frame_creates_separate_snapshot_p
         .unwrap()
         .expect("earlier big snapshot cursor must survive smaller-frame reopen");
     assert_eq!(big_p1_again.body, big_p1.body);
+}
+
+// =========================================================================
+// Round-3 Astra Re-review Regression Tests (P0 #5; P1 #5, #9, #11)
+// =========================================================================
+
+/// Round-3 P0 #5: `ComposeBaseline` MUST require exact ordered parent equality
+/// (`actual_parents == expected_ordered_parents`) and NEVER accept an extra `baseline_commit`
+/// parent (e.g. `[p1, p2]` when `ordered_parents = [p2]` and `baseline_commit = p1`).
+#[test]
+fn compose_baseline_rejects_extra_baseline_commit_parent() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = init_home(
+        tmp.path(),
+        "ws-r3p5",
+        "home-r3p5",
+        vec![
+            device("exec-1", &[Role::Execute, Role::Read, Role::Submit, Role::Manage]),
+            device("ver-1", &[Role::Execute, Role::Read]),
+        ],
+    );
+    let fp1 = host_fingerprint("ws-r3p5", "home-r3p5", "macos", "r3p5-a");
+    let fp2 = host_fingerprint("ws-r3p5", "home-r3p5", "macos", "r3p5-b");
+    db.bind_device_host(
+        "exec-1",
+        &fp1,
+        &HostChoice::New { label: "h1".into(), os_family: "macos".into() },
+        "op",
+        now(12),
+    )
+    .unwrap()
+    .unwrap();
+    db.bind_device_host(
+        "ver-1",
+        &fp2,
+        &HostChoice::New { label: "h2".into(), os_family: "macos".into() },
+        "op",
+        now(14),
+    )
+    .unwrap()
+    .unwrap();
+    let online = vec![
+        OnlineVerifier { device_id: "exec-1".into(), is_mac: true, can_verify: true, toolchain_ok: true },
+        OnlineVerifier { device_id: "ver-1".into(), is_mac: true, can_verify: true, toolchain_ok: true },
+    ];
+    let graph_plan = put_json_obj(&mut db, ObjectKind::GraphPlan, &json!({ "nodes": ["n1", "n2"] }));
+    db.connection()
+        .execute(
+            "INSERT INTO budget_account (parent_budget_id, device, command_id, pricing_version, limit_units, reserved_units, used_units)
+             VALUES ('b-r3p5', 'exec-1', 'cmd-r3p5', 'v1', 1000, 0, 0)",
+            [],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO task_graph (graph_id, session, graph_version, buddy_id, project_id, rev, state, parent_budget_id, repo_id, publisher_device_id, target_branch, expected_target_sha, integration_gen, trust, body)
+             VALUES ('g-r3p5', 'sess-1', 1, 'b1', 'p1', 1, 2, 'b-r3p5', 'repo-1', 'exec-1', 'main', '5555555555555555555555555555555555555555', 1, 0, ?1)",
+            [json!({ "plan_object": graph_plan }).to_string()],
+        )
+        .unwrap();
+
+    // Real merge commit has parents [p1, p2], while frozen input specifies baseline_commit=p1 and ordered_parents=[p2]!
+    let (_base, p1_sha, p2_sha, merge_sha, merge_tree, merge_bundle) = make_merge_commit_bundle();
+    let p2_manifest =
+        put_json_obj(&mut db, ObjectKind::ArtifactManifest, &json!({ "result_commit_or_patch": p2_sha }));
+    db.create_verification_job(
+        &NewVerificationJob {
+            job_id: "job-cb-extra-parent".into(),
+            job_kind: VerificationJobKind::ComposeBaseline,
+            graph_id: Some("g-r3p5".into()),
+            graph_version: Some(1),
+            node_id: Some("n-merge".into()),
+            task_publish_key: None,
+            task_id: None,
+            attempt_id: None,
+            task_rev: None,
+            manifest_digest: None,
+            integration_gen: None,
+            input: json!({
+                "baseline_commit": p1_sha,
+                "ordered_parents": [
+                    { "artifact_manifest_sha256": p2_manifest, "result_commit": p2_sha }
+                ]
+            }),
+            repo_id: "repo-1".into(),
+            allowed_paths: vec!["extra/".into()],
+            upstream_devices: vec!["exec-1".into()],
+        },
+        now(20),
+    )
+    .unwrap()
+    .unwrap();
+    let lease = db
+        .dispatch_verification_job(
+            &DispatchRequest {
+                job_id: "job-cb-extra-parent".into(),
+                verifier_device_id: "ver-1".into(),
+                ttl_ms: 500,
+                runner_slots: 4,
+                online: online.clone(),
+                mac_toolchain_digest: None,
+            },
+            now(22),
+        )
+        .unwrap()
+        .unwrap();
+    let facts = VerifierFacts { workdir_nonce: lease.workdir_nonce.clone(), toolchain_digest: None, online };
+    db.claim_verification_job(&lease.identity, "ver-1", &facts, now(24)).unwrap().unwrap();
+    let bundle_sha = db
+        .commit_job_upload(&lease.identity, "ver-1", ObjectKind::ComposedBundle, &merge_bundle, now(25))
+        .unwrap()
+        .unwrap();
+    let res = json!({
+        "outcome": "composed",
+        "composed_commit": merge_sha,
+        "tree_sha": merge_tree,
+        "composed_bundle_sha256": bundle_sha
+    });
+    assert!(
+        matches!(
+            db.report_verification_job(
+                &lease.identity,
+                "ver-1",
+                &JobReport {
+                    result_digest: hex(&job_result_digest(&res).unwrap()),
+                    result: res,
+                    exit_evidence: ReleaseEvidence::Stopped,
+                    facts,
+                },
+                now(26),
+            )
+            .unwrap(),
+            Err(JobRefusal::InvalidMessage(_))
+        ),
+        "ComposeBaseline must reject commit with extra baseline_commit parent ([p1, p2] != [p2])"
+    );
+}
+
+/// Round-3 P1 #5: Bundle verification initializes its scratch bare repo with the frozen
+/// `git_object_format` (`--object-format=sha256`), verifying a real SHA-256 Git bundle on
+/// `IntegrateGraph` cleanly AND rejecting OID-length / object-format mismatches!
+#[test]
+fn integrate_graph_verifies_real_sha256_git_bundle_and_rejects_oid_format_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = init_home(
+        tmp.path(),
+        "ws-sha256",
+        "home-sha256",
+        vec![
+            device("exec-1", &[Role::Execute, Role::Read, Role::Submit, Role::Manage]),
+            device("ver-1", &[Role::Execute, Role::Read]),
+        ],
+    );
+    let fp1 = host_fingerprint("ws-sha256", "home-sha256", "macos", "s256-a");
+    let fp2 = host_fingerprint("ws-sha256", "home-sha256", "macos", "s256-b");
+    db.bind_device_host(
+        "exec-1",
+        &fp1,
+        &HostChoice::New { label: "h1".into(), os_family: "macos".into() },
+        "op",
+        now(12),
+    )
+    .unwrap()
+    .unwrap();
+    db.bind_device_host(
+        "ver-1",
+        &fp2,
+        &HostChoice::New { label: "h2".into(), os_family: "macos".into() },
+        "op",
+        now(14),
+    )
+    .unwrap()
+    .unwrap();
+    let online = vec![
+        OnlineVerifier { device_id: "exec-1".into(), is_mac: true, can_verify: true, toolchain_ok: true },
+        OnlineVerifier { device_id: "ver-1".into(), is_mac: true, can_verify: true, toolchain_ok: true },
+    ];
+    let graph_plan = put_json_obj(&mut db, ObjectKind::GraphPlan, &json!({ "nodes": ["n1"] }));
+    db.connection()
+        .execute(
+            "INSERT INTO budget_account (parent_budget_id, device, command_id, pricing_version, limit_units, reserved_units, used_units)
+             VALUES ('b-s256', 'exec-1', 'cmd-s256', 'v1', 1000, 0, 0)",
+            [],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO task_graph (graph_id, session, graph_version, buddy_id, project_id, rev, state, parent_budget_id, repo_id, publisher_device_id, target_branch, expected_target_sha, integration_gen, trust, body)
+             VALUES ('g-s256', 'sess-1', 1, 'b1', 'p1', 1, 2, 'b-s256', 'repo-s256', 'exec-1', 'main', ?1, 1, 0, ?2)",
+            params!["a".repeat(64), json!({ "plan_object": graph_plan }).to_string()],
+        )
+        .unwrap();
+
+    // Create a REAL SHA-256 Git bundle (64-hex commit + 64-hex tree + v3 bundle @object-format=sha256)!
+    let (cand_sha256, tree_sha256, bundle_sha256_bytes) = make_single_commit_bundle_with_format(
+        &[("src/sha256.rs", "pub const HASH: &str = \"sha256\";\n")],
+        "sha256",
+    );
+    assert_eq!(cand_sha256.len(), 64);
+    assert_eq!(tree_sha256.len(), 64);
+    let frozen_bundle = put_raw_obj(&mut db, ObjectKind::CandidateBundle, &bundle_sha256_bytes);
+    let frozen_diff = put_raw_obj(&mut db, ObjectKind::IntegrationDiff, b"diff --git a/src/sha256.rs");
+
+    // 1. Mismatched frozen git_object_format ("sha1") with 64-char SHA-256 commit MUST be rejected!
+    db.create_verification_job(
+        &NewVerificationJob {
+            job_id: "job-ig-bad-fmt".into(),
+            job_kind: VerificationJobKind::IntegrateGraph,
+            graph_id: Some("g-s256".into()),
+            graph_version: Some(1),
+            node_id: None,
+            task_publish_key: None,
+            task_id: None,
+            attempt_id: None,
+            task_rev: None,
+            manifest_digest: None,
+            integration_gen: Some(1),
+            input: json!({
+                "git_object_format": "sha1",
+                "candidate_sha": cand_sha256,
+                "tree_sha": tree_sha256,
+                "candidate_bundle_sha256": frozen_bundle,
+                "diff_object_sha256": frozen_diff
+            }),
+            repo_id: "repo-s256".into(),
+            allowed_paths: vec!["bad-fmt/".into()],
+            upstream_devices: vec!["exec-1".into()],
+        },
+        now(20),
+    )
+    .unwrap()
+    .unwrap();
+    let bad_lease = db
+        .dispatch_verification_job(
+            &DispatchRequest {
+                job_id: "job-ig-bad-fmt".into(),
+                verifier_device_id: "ver-1".into(),
+                ttl_ms: 500,
+                runner_slots: 4,
+                online: online.clone(),
+                mac_toolchain_digest: None,
+            },
+            now(22),
+        )
+        .unwrap()
+        .unwrap();
+    let bad_facts = VerifierFacts {
+        workdir_nonce: bad_lease.workdir_nonce.clone(),
+        toolchain_digest: None,
+        online: online.clone(),
+    };
+    db.claim_verification_job(&bad_lease.identity, "ver-1", &bad_facts, now(24)).unwrap().unwrap();
+    let log_bytes = b"sha256 tests ok";
+    let bad_log = db
+        .commit_job_upload(&bad_lease.identity, "ver-1", ObjectKind::VerifyLog, log_bytes, now(25))
+        .unwrap()
+        .unwrap();
+    let bad_res = json!({
+        "candidate_sha": cand_sha256,
+        "passed": true,
+        "exit_code": 0,
+        "test_digest": hex(&compute_test_digest(&cand_sha256, 0, log_bytes)),
+        "log_object_sha256": bad_log,
+        "diff_object_sha256": frozen_diff,
+        "diff_complete": true
+    });
+    assert!(matches!(
+        db.report_verification_job(
+            &bad_lease.identity,
+            "ver-1",
+            &JobReport {
+                result_digest: hex(&job_result_digest(&bad_res).unwrap()),
+                result: bad_res,
+                exit_evidence: ReleaseEvidence::Stopped,
+                facts: bad_facts,
+            },
+            now(26),
+        )
+        .unwrap(),
+        Err(JobRefusal::InvalidMessage(_))
+    ));
+
+    // 2. Real SHA-256 Git bundle with frozen `git_object_format: "sha256"` unbundles & verifies cleanly!
+    db.create_verification_job(
+        &NewVerificationJob {
+            job_id: "job-ig-sha256-ok".into(),
+            job_kind: VerificationJobKind::IntegrateGraph,
+            graph_id: Some("g-s256".into()),
+            graph_version: Some(1),
+            node_id: None,
+            task_publish_key: None,
+            task_id: None,
+            attempt_id: None,
+            task_rev: None,
+            manifest_digest: None,
+            integration_gen: Some(1),
+            input: json!({
+                "git_object_format": "sha256",
+                "candidate_sha": cand_sha256,
+                "tree_sha": tree_sha256,
+                "candidate_bundle_sha256": frozen_bundle,
+                "diff_object_sha256": frozen_diff
+            }),
+            repo_id: "repo-s256".into(),
+            allowed_paths: vec!["src/".into()],
+            upstream_devices: vec!["exec-1".into()],
+        },
+        now(30),
+    )
+    .unwrap()
+    .unwrap();
+    let ok_lease = db
+        .dispatch_verification_job(
+            &DispatchRequest {
+                job_id: "job-ig-sha256-ok".into(),
+                verifier_device_id: "ver-1".into(),
+                ttl_ms: 500,
+                runner_slots: 4,
+                online: online.clone(),
+                mac_toolchain_digest: None,
+            },
+            now(32),
+        )
+        .unwrap()
+        .unwrap();
+    let ok_facts =
+        VerifierFacts { workdir_nonce: ok_lease.workdir_nonce.clone(), toolchain_digest: None, online };
+    db.claim_verification_job(&ok_lease.identity, "ver-1", &ok_facts, now(34)).unwrap().unwrap();
+    let ok_log = db
+        .commit_job_upload(&ok_lease.identity, "ver-1", ObjectKind::VerifyLog, log_bytes, now(35))
+        .unwrap()
+        .unwrap();
+    let ok_res = json!({
+        "candidate_sha": cand_sha256,
+        "passed": true,
+        "exit_code": 0,
+        "test_digest": hex(&compute_test_digest(&cand_sha256, 0, log_bytes)),
+        "log_object_sha256": ok_log,
+        "diff_object_sha256": frozen_diff,
+        "diff_complete": true
+    });
+    db.report_verification_job(
+        &ok_lease.identity,
+        "ver-1",
+        &JobReport {
+            result_digest: hex(&job_result_digest(&ok_res).unwrap()),
+            result: ok_res,
+            exit_evidence: ReleaseEvidence::Stopped,
+            facts: ok_facts,
+        },
+        now(36),
+    )
+    .unwrap()
+    .expect("real sha256 git bundle IntegrateGraph must pass");
+}
+
+/// Round-3 P1 #9: Mutating `import_row.entry_digest` or `disposition` for archive-only rows
+/// (`m1_graph`) or `m1_audit` after `AfterVerifyBeforeSwitch` MUST be caught before switching!
+#[test]
+fn m1_migration_rejects_tampered_archive_and_audit_import_row_digests_before_switch() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let m1_path = tmp.path().join("m1.db");
+    create_sample_m1_db(&m1_path, &repo_dir);
+
+    let mut device_map = BTreeMap::new();
+    device_map.insert("dev-local".into(), "dev-home-1".into());
+
+    for (label, sql) in [
+        (
+            "graph-digest",
+            "UPDATE import_row SET entry_digest = zeroblob(32)
+             WHERE source_binding_id = ?1 AND source_table = 'm1_graph'",
+        ),
+        (
+            "audit-digest",
+            "UPDATE import_row SET entry_digest = zeroblob(32)
+             WHERE source_binding_id = ?1 AND source_table = 'm1_audit'",
+        ),
+        (
+            "graph-disposition",
+            "UPDATE import_row SET disposition = 'archived_terminal'
+             WHERE source_binding_id = ?1 AND source_table = 'm1_graph'
+               AND disposition = 'archived_requires_resubmission'",
+        ),
+    ] {
+        let run_dir = TempDir::new().unwrap();
+        let ks = Arc::new(MemoryMasterKeyStore::new());
+        let mut home = init_home(
+            &run_dir.path().join("home"),
+            &format!("ws-r3p9-{label}"),
+            &format!("home-r3p9-{label}"),
+            vec![device("dev-home-1", &[Role::Manage, Role::Read])],
+        );
+        let mut pdb =
+            PrivateMemoryDb::open(run_dir.path().join("private.db"), "dev-home-1", Durability::Off, ks)
+                .unwrap();
+        let binding = format!("bind-r3p9-{label}");
+        assert!(
+            migrate_m1_db_scope_first_with_fault(
+                &m1_path,
+                &mut home,
+                &mut pdb,
+                &device_map,
+                &binding,
+                Some(M1MigrationFault::AfterVerifyBeforeSwitch),
+            )
+            .is_err()
+        );
+
+        let changed = home.connection().execute(sql, [&binding]).unwrap();
+        assert!(changed >= 1, "tamper SQL for {label} should modify at least 1 row");
+
+        let resume = migrate_m1_db_scope_first(&m1_path, &mut home, &mut pdb, &device_map, &binding);
+        assert!(resume.is_err(), "resume MUST reject tampered import_row ({label}) before switching!");
+        let stage: String = home
+            .connection()
+            .query_row("SELECT stage FROM import_run WHERE source_binding_id = ?1", [&binding], |r| r.get(0))
+            .unwrap();
+        assert_ne!(stage, "switched");
+    }
+}
+
+/// Round-3 P1 #11: Reopening a prior v2 `home.db` whose `feed_snapshot` lacks `max_frame_bytes`
+/// and has `UNIQUE (device_id, feed)` MUST transactionally migrate to v3 while preserving all
+/// existing snapshot pages/cursors, `feed_object_grant`/`feed_object_ref` FKs, and `H+1` pins!
+#[test]
+fn home_db_v2_to_v3_migrates_feed_snapshot_preserving_cursors_grants_and_h_plus_1_pin() {
+    let tmp = TempDir::new().unwrap();
+    let home_dir = tmp.path().join("home");
+    let home = init_home(
+        &home_dir,
+        "ws-v2",
+        "home-v2",
+        vec![device("dev-1", &[Role::Read, Role::Submit, Role::Manage])],
+    );
+    let who = Identity { workspace: "ws-v2".into(), device: "dev-1".into() };
+    let feed = Feed::Directory;
+
+    // Seed 20 items (~200 B each) + 1 oversized 600 KiB item so snapshot creates pages + feed_object_grant/ref!
+    {
+        let conn = home.connection();
+        for i in 1..=20u64 {
+            let ev = v1::Event {
+                feed: feed.to_string(),
+                generation: 1,
+                seq: i,
+                cause: String::new(),
+                kind: Some(v1::event::Kind::TaskChanged(v1::TaskChanged {
+                    task: format!("task-{i:04}"),
+                    rev: 1,
+                    state: TaskState::Queued as i32,
+                    session: "s1".into(),
+                    reason: format!("Item-{i:04}-{}", "z".repeat(120)),
+                    runner: String::new(),
+                })),
+            };
+            let bytes = wovra_protocol::encode_event(&ev);
+            let key = wovra_protocol::item_key(&ev).unwrap();
+            conn.execute(
+                "INSERT INTO event (feed, seq, at_ms, body) VALUES (?1, ?2, ?3, ?4)",
+                params![feed.to_string(), i as i64, (i * 10) as i64, &bytes],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item (feed, key, seq, body) VALUES (?1, ?2, ?3, ?4)",
+                params![feed.to_string(), key, i as i64, &bytes],
+            )
+            .unwrap();
+        }
+        let big_ev = v1::Event {
+            feed: feed.to_string(),
+            generation: 1,
+            seq: 21,
+            cause: String::new(),
+            kind: Some(v1::event::Kind::TaskChanged(v1::TaskChanged {
+                task: "task-huge".into(),
+                rev: 1,
+                state: TaskState::Queued as i32,
+                session: "s1".into(),
+                reason: "H".repeat(600 * 1024),
+                runner: String::new(),
+            })),
+        };
+        let big_bytes = wovra_protocol::encode_event(&big_ev);
+        let big_key = wovra_protocol::item_key(&big_ev).unwrap();
+        conn.execute(
+            "INSERT INTO event (feed, seq, at_ms, body) VALUES (?1, 21, 210, ?2)",
+            params![feed.to_string(), &big_bytes],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item (feed, key, seq, body) VALUES (?1, ?2, 21, ?3)",
+            params![feed.to_string(), big_key, &big_bytes],
+        )
+        .unwrap();
+        let f_body = serde_json::to_string(&wovra_core::home::FeedState {
+            generation: 1,
+            seq: 21,
+            trimmed: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        conn.execute("INSERT OR REPLACE INTO feed (name, body) VALUES (?1, ?2)", [feed.to_string(), f_body])
+            .unwrap();
+    }
+    let mut home = HomeDb::open(&home_dir, Durability::Off).unwrap();
+    let v2_snap = home
+        .open_feed_snapshot(&who, &feed, 1, 64, 5000, now(100))
+        .unwrap()
+        .expect("open snapshot before simulating v2 schema");
+    assert_eq!(v2_snap.external_refs.len(), 1);
+    let ext_sha = v2_snap.external_refs[0].sha256.clone();
+    let orig_page =
+        home.feed_snapshot_page(&who, &v2_snap.snapshot_id, "", now(110)).unwrap().expect("orig page");
+    assert!(orig_page.body.len() > 1024);
+    drop(home);
+
+    // Downgrade `feed_snapshot` to the exact prior v2 schema (no `max_frame_bytes`, `UNIQUE(device_id, feed)`, `user_version = 2`).
+    {
+        let conn = Connection::open(home_dir.join("home.db")).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE feed_snapshot_old_v2 (
+               snapshot_id TEXT PRIMARY KEY, home_id TEXT NOT NULL, home_epoch INTEGER NOT NULL,
+               device_id TEXT NOT NULL, feed TEXT NOT NULL, generation INTEGER NOT NULL,
+               subscription INTEGER NOT NULL, watermark_h INTEGER NOT NULL,
+               policy_generation INTEGER NOT NULL, expires_at_mono INTEGER NOT NULL,
+               page_count INTEGER NOT NULL CHECK (page_count >= 1), total_items INTEGER NOT NULL,
+               snapshot_sha256 BLOB NOT NULL CHECK (length(snapshot_sha256) = 32),
+               retained_bytes INTEGER NOT NULL,
+               UNIQUE (device_id, feed)
+             ) WITHOUT ROWID;
+             INSERT INTO feed_snapshot_old_v2
+               SELECT snapshot_id, home_id, home_epoch, device_id, feed, generation, subscription,
+                 watermark_h, policy_generation, expires_at_mono, page_count, total_items,
+                 snapshot_sha256, retained_bytes
+               FROM feed_snapshot;
+             DROP TABLE feed_snapshot;
+             ALTER TABLE feed_snapshot_old_v2 RENAME TO feed_snapshot;
+             CREATE TRIGGER feed_snapshot_immutable BEFORE UPDATE ON feed_snapshot
+               BEGIN SELECT RAISE(ABORT, 'snapshot cannot change'); END;
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )
+        .unwrap();
+    }
+
+    // Reopen via `HomeDb::open` -> MUST transactionally migrate v2 -> v3!
+    let mut migrated = HomeDb::open(&home_dir, Durability::Off).unwrap();
+    let ver: i64 = migrated.connection().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(ver, HOME_SCHEMA_VERSION);
+    let fk_violations: Vec<String> = migrated
+        .connection()
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(fk_violations.is_empty(), "v2->v3 migration left FK violations: {fk_violations:?}");
+
+    // Existing v2 snapshot cursor AND externalized object grant MUST survive migration intact!
+    let page_after = migrated
+        .feed_snapshot_page(&who, &v2_snap.snapshot_id, "", now(120))
+        .unwrap()
+        .expect("migrated v2 snapshot page must still be readable");
+    assert_eq!(page_after.body, orig_page.body);
+    let ext_after = migrated
+        .fetch_snapshot_external_object(&who, &v2_snap.snapshot_id, &ext_sha, now(125))
+        .unwrap()
+        .expect("migrated v2 snapshot external object grant must remain valid");
+    assert!(ext_after.len() > SNAPSHOT_MAX_PAGE_BYTES);
+
+    // H+1 compaction pin MUST survive migration: compacting past watermark_h=21 must retain H+1 (cannot trim past watermark_h)!
+    let ev22 = v1::Event {
+        feed: feed.to_string(),
+        generation: 1,
+        seq: 22,
+        cause: String::new(),
+        kind: Some(v1::event::Kind::TaskChanged(v1::TaskChanged {
+            task: "task-0022".into(),
+            rev: 1,
+            state: TaskState::Queued as i32,
+            session: "s1".into(),
+            reason: "after-watermark".into(),
+            runner: String::new(),
+        })),
+    };
+    let ev22_bytes = wovra_protocol::encode_event(&ev22);
+    migrated
+        .connection()
+        .execute(
+            "INSERT INTO event (feed, seq, at_ms, body) VALUES (?1, 22, 220, ?2)",
+            params![feed.to_string(), &ev22_bytes],
+        )
+        .unwrap();
+    let f22 = serde_json::to_string(&wovra_core::home::FeedState {
+        generation: 1,
+        seq: 22,
+        trimmed: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    migrated
+        .connection()
+        .execute("INSERT OR REPLACE INTO feed (name, body) VALUES (?1, ?2)", [feed.to_string(), f22])
+        .unwrap();
+    let mut migrated = HomeDb::open(&home_dir, Durability::Off).unwrap();
+    let _ = migrated.compact_before(10_000, now(130)).unwrap();
+    let has_ev22: bool = migrated
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM event WHERE feed = ?1 AND seq = 22)",
+            [feed.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(has_ev22, "migrated v2 snapshot must preserve H+1 retention pin across compaction");
+
+    // Reopening at negotiated_max_frame = 1024 creates a separate concurrent snapshot WITHOUT breaking the migrated v2 snapshot!
+    let small = migrated
+        .open_feed_snapshot_with_max_frame(&who, &feed, 1, 64, 5000, 1024, now(140))
+        .unwrap()
+        .expect("reopen at 1024 bytes after v2->v3 migration");
+    assert_ne!(small.snapshot_id, v2_snap.snapshot_id);
+    let p_small =
+        migrated.feed_snapshot_page(&who, &small.snapshot_id, "", now(145)).unwrap().expect("small page 1");
+    assert!(p_small.body.len() <= 1024);
+    assert!(
+        migrated.feed_snapshot_page(&who, &v2_snap.snapshot_id, "", now(150)).unwrap().is_ok(),
+        "migrated v2 snapshot cursor must remain usable alongside new 1024-byte snapshot"
+    );
 }

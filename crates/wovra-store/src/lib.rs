@@ -98,7 +98,7 @@ pub enum StoreError {
 
 /// Version of `home.db`. Every database counts its own: see also [`RUNNER_SCHEMA_VERSION`],
 /// [`REPLICA_SCHEMA_VERSION`] and [`PRIVATE_SCHEMA_VERSION`].
-pub const HOME_SCHEMA_VERSION: i64 = 2;
+pub const HOME_SCHEMA_VERSION: i64 = 3;
 
 /// Version of `runner.db`.
 pub const RUNNER_SCHEMA_VERSION: i64 = 2;

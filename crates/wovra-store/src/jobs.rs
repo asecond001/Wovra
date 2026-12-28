@@ -1255,6 +1255,92 @@ fn is_commit(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn oid_len_for_format(object_format: &str) -> Option<usize> {
+    match object_format {
+        "sha1" => Some(40),
+        "sha256" => Some(64),
+        _ => None,
+    }
+}
+
+fn is_commit_for_format(s: &str, object_format: &str) -> bool {
+    oid_len_for_format(object_format) == Some(s.len())
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Resolves the frozen `git_object_format` (`"sha1"` or `"sha256"`) from the frozen job input,
+/// referenced `baseline_manifest`, or `repo_binding` table, falling back to `expected_commit`'s
+/// length when no explicit format was frozen — and strictly enforcing OID length consistency.
+fn resolve_object_format(
+    tx: &Transaction<'_>,
+    objects: &ObjectStore,
+    job: &VerificationJob,
+    input: &Value,
+    expected_commit: &str,
+) -> Result<std::result::Result<&'static str, String>> {
+    let mut explicit: Vec<&'static str> = vec![];
+    let mut accept_fmt = |raw: &str| -> std::result::Result<(), String> {
+        match raw {
+            "sha1" => {
+                explicit.push("sha1");
+                Ok(())
+            }
+            "sha256" => {
+                explicit.push("sha256");
+                Ok(())
+            }
+            other => Err(format!("unsupported git_object_format '{other}'")),
+        }
+    };
+    if let Some(raw) = text(input, "git_object_format").or(text(input, "object_format"))
+        && let Err(e) = accept_fmt(raw)
+    {
+        return Ok(Err(e));
+    }
+    if let Some(bm_sha) = text(input, "baseline_manifest_sha256").filter(|s| is_object_digest(s))
+        && let Ok(bm_bytes) = objects.get(bm_sha)
+        && let Ok(bm) = serde_json::from_slice::<Value>(&bm_bytes)
+        && let Some(raw) = text(&bm, "git_object_format").or(text(&bm, "object_format"))
+        && let Err(e) = accept_fmt(raw)
+    {
+        return Ok(Err(e));
+    }
+    let scope_repo: Option<String> = tx
+        .prepare_cached("SELECT repo_id FROM verification_job_scope WHERE job_id = ?1")?
+        .query_row([&job.job_id], |r| r.get(0))
+        .optional()?;
+    if let Some(repo_id) = scope_repo {
+        let bound_fmt: Option<String> = tx
+            .prepare_cached("SELECT object_format FROM repo_binding WHERE repo_id = ?1 LIMIT 1")?
+            .query_row([&repo_id], |r| r.get(0))
+            .optional()?;
+        if let Some(raw) = bound_fmt
+            && let Err(e) = accept_fmt(&raw)
+        {
+            return Ok(Err(e));
+        }
+    }
+    let fmt = if let Some(&first) = explicit.first() {
+        if explicit.iter().any(|&f| f != first) {
+            return Ok(Err("conflicting git_object_format across input, manifest, and repo_binding".into()));
+        }
+        first
+    } else if expected_commit.len() == 64 {
+        "sha256"
+    } else if expected_commit.len() == 40 {
+        "sha1"
+    } else {
+        return Ok(Err("commit OID length matches neither sha1 (40) nor sha256 (64)".into()));
+    };
+    if !is_commit_for_format(expected_commit, fmt) {
+        return Ok(Err(format!(
+            "commit OID '{}' length does not match frozen git_object_format '{}'",
+            expected_commit, fmt
+        )));
+    }
+    Ok(Ok(fmt))
+}
+
 /// Computes the canonical `test_digest` bound to `(candidate_sha, exit_code, sha256(verify_log))`.
 /// Both `BuildCandidate` and `IntegrateGraph` recompute and verify this against the committed
 /// `VerifyLog` bytes before recording a passing receipt.
@@ -1278,14 +1364,23 @@ struct VerifiedCommit {
 fn verify_git_bundle(
     bytes: &[u8],
     expected_commit: &str,
+    object_format: &str,
     exact_single_head: bool,
     prereq_bundles: &[Vec<u8>],
 ) -> std::result::Result<VerifiedCommit, String> {
+    if oid_len_for_format(object_format).is_none() {
+        return Err(format!("unsupported git_object_format '{object_format}'"));
+    }
+    if !is_commit_for_format(expected_commit, object_format) {
+        return Err(format!("expected commit OID length does not match git_object_format '{object_format}'"));
+    }
+
     // 1. Parse header lines and locate the PACK payload after the blank line separator.
     let mut pos = 0usize;
     let mut first_line = true;
     let mut heads = vec![];
     let mut pack_offset = None;
+    let mut advertised_format: Option<String> = None;
     while pos < bytes.len() {
         let rel_nl = bytes[pos..].iter().position(|b| *b == b'\n').ok_or("git bundle header truncated")?;
         let line = &bytes[pos..pos + rel_nl];
@@ -1301,19 +1396,41 @@ fn verify_git_bundle(
             pack_offset = Some(pos);
             break;
         }
-        if line.starts_with(b"-") || line.starts_with(b"@") {
+        if line.starts_with(b"@") {
+            let cap = std::str::from_utf8(line).map_err(|_| "non-utf8 git bundle capability")?;
+            if let Some(fmt) = cap.strip_prefix("@object-format=") {
+                advertised_format = Some(fmt.to_owned());
+            }
+            continue;
+        }
+        if line.starts_with(b"-") {
+            let prereq = std::str::from_utf8(&line[1..]).map_err(|_| "non-utf8 git bundle prereq")?;
+            let oid = prereq.split(' ').next().unwrap_or("");
+            if !is_commit_for_format(oid, object_format) {
+                return Err(format!("prereq oid '{oid}' does not match git_object_format '{object_format}'"));
+            }
             continue;
         }
         let s = std::str::from_utf8(line).map_err(|_| "non-utf8 git bundle head")?;
         let oid = s.split(' ').next().unwrap_or("");
-        if !is_commit(oid) {
-            return Err(format!("invalid head oid '{oid}' in git bundle"));
+        if !is_commit_for_format(oid, object_format) {
+            return Err(format!(
+                "invalid head oid '{oid}' for git_object_format '{object_format}' in git bundle"
+            ));
         }
         heads.push(oid.to_owned());
     }
     let Some(pack_start) = pack_offset else {
         return Err("git bundle missing blank-line header terminator".into());
     };
+    if let Some(adv) = advertised_format.as_deref()
+        && adv != object_format
+    {
+        return Err(format!("git bundle advertised @object-format={adv} but expected '{object_format}'"));
+    }
+    if object_format == "sha256" && advertised_format.as_deref() != Some("sha256") {
+        return Err("sha256 git bundle must advertise @object-format=sha256".into());
+    }
     if exact_single_head {
         if heads != [expected_commit] {
             return Err("git bundle does not hold exactly the expected candidate head".into());
@@ -1335,7 +1452,8 @@ fn verify_git_bundle(
         ));
     }
 
-    // 3. Verify pack integrity, full object closure, and commit tree/parents in an isolated temp bare repo.
+    // 3. Verify pack integrity, full object closure, and commit tree/parents in an isolated temp bare repo
+    //    initialized with the exact frozen `git_object_format` (`sha1` or `sha256`).
     let tmp = tempfile::tempdir().map_err(|e| format!("tempdir for git verify failed: {e}"))?;
     let repo_dir = tmp.path().join("repo.git");
     let empty_cfg = tmp.path().join("gitconfig");
@@ -1357,7 +1475,8 @@ fn verify_git_bundle(
     };
 
     let repo_str = repo_dir.to_string_lossy().into_owned();
-    git(&["init", "--bare", "--quiet", &repo_str])?;
+    let fmt_flag = format!("--object-format={object_format}");
+    git(&["init", "--bare", "--quiet", &fmt_flag, &repo_str])?;
 
     for (idx, base_bytes) in prereq_bundles.iter().enumerate() {
         let base_path = tmp.path().join(format!("base-{idx}.bundle"));
@@ -1386,11 +1505,17 @@ fn verify_git_bundle(
         if let Some(t) = line.strip_prefix("tree ") {
             tree_sha = Some(t.trim().to_owned());
         } else if let Some(p) = line.strip_prefix("parent ") {
-            parents.push(p.trim().to_owned());
+            let p_oid = p.trim();
+            if !is_commit_for_format(p_oid, object_format) {
+                return Err(format!(
+                    "parent OID '{p_oid}' does not match git_object_format '{object_format}'"
+                ));
+            }
+            parents.push(p_oid.to_owned());
         }
     }
-    let Some(tree_sha) = tree_sha.filter(|s| is_commit(s)) else {
-        return Err("commit in git bundle has no valid tree OID".into());
+    let Some(tree_sha) = tree_sha.filter(|s| is_commit_for_format(s, object_format)) else {
+        return Err(format!("commit in git bundle has no valid {object_format} tree OID"));
     };
     Ok(VerifiedCommit { tree_sha, parents })
 }
@@ -1576,29 +1701,42 @@ fn check_result(
                 let Some(composed_commit) = text(result, "composed_commit").filter(|s| is_commit(s)) else {
                     return Ok(Err("composed_commit is not a commit".into()));
                 };
-                let Some(expected_tree) = text(result, "tree_sha").filter(|s| is_commit(s)) else {
-                    return Ok(Err("tree_sha is not a tree".into()));
+                let obj_fmt = match resolve_object_format(tx, objects, job, &input, composed_commit)? {
+                    Ok(fmt) => fmt,
+                    Err(why) => return Ok(Err(why)),
                 };
+                let Some(expected_tree) =
+                    text(result, "tree_sha").filter(|s| is_commit_for_format(s, obj_fmt))
+                else {
+                    return Ok(Err(format!("tree_sha is not a valid {obj_fmt} OID")));
+                };
+                if expected_parent_commits.iter().any(|p| !is_commit_for_format(p, obj_fmt)) {
+                    return Ok(Err(format!(
+                        "ordered_parents commit OID length does not match git_object_format '{obj_fmt}'"
+                    )));
+                }
                 let bundle = object!("composed_bundle_sha256", ComposedBundle);
                 let prereqs = load_prereq_bundles(objects, &input);
-                let verified =
-                    match verify_git_bundle(&objects.get(&bundle)?, composed_commit, false, &prereqs) {
-                        Ok(v) => v,
-                        Err(why) => return Ok(Err(format!("composed_bundle invalid: {why}"))),
-                    };
+                let verified = match verify_git_bundle(
+                    &objects.get(&bundle)?,
+                    composed_commit,
+                    obj_fmt,
+                    false,
+                    &prereqs,
+                ) {
+                    Ok(v) => v,
+                    Err(why) => return Ok(Err(format!("composed_bundle invalid: {why}"))),
+                };
                 need!(
                     verified.tree_sha == expected_tree,
                     "composed_bundle commit tree_sha does not match reported tree_sha"
                 );
-                let frozen_baseline = text(&input, "baseline_commit").filter(|s| is_commit(s));
-                let exact_parents_match = verified.parents == expected_parent_commits
-                    || frozen_baseline.is_some_and(|base| {
-                        let mut with_base = Vec::with_capacity(expected_parent_commits.len() + 1);
-                        with_base.push(base.to_owned());
-                        with_base.extend(expected_parent_commits.iter().cloned());
-                        verified.parents == with_base
-                    });
-                need!(exact_parents_match, "composed_bundle commit parents do not match ordered_parents");
+                // Strictly require exact ordered parent equality (`actual_parents == ordered_parents`,
+                // contracts §1517): never accept an extra unrequested baseline_commit parent!
+                need!(
+                    verified.parents == expected_parent_commits,
+                    "composed_bundle commit parents do not match ordered_parents"
+                );
                 need!(
                     absent(&["conflict_manifest_sha256", "failure_code"]),
                     "composed, yet something failed"
@@ -1663,8 +1801,14 @@ fn check_result(
                     commit.is_some() && text(result, "result_commit") == commit,
                     "result_commit differs from the manifest"
                 );
-                let Some(res_tree) = text(result, "tree_sha").filter(|s| is_commit(s)) else {
-                    return Ok(Err("tree_sha is missing or invalid".into()));
+                let commit = commit.unwrap();
+                let obj_fmt = match resolve_object_format(tx, objects, job, &input, commit)? {
+                    Ok(fmt) => fmt,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let Some(res_tree) = text(result, "tree_sha").filter(|s| is_commit_for_format(s, obj_fmt))
+                else {
+                    return Ok(Err(format!("tree_sha is missing or not a valid {obj_fmt} OID")));
                 };
                 if let Some(m_tree) = text(&manifest, "tree_sha") {
                     need!(res_tree == m_tree, "tree_sha differs from the manifest");
@@ -1676,8 +1820,12 @@ fn check_result(
                     let bm_val: Value = serde_json::from_slice(&bm_bytes).ok()?;
                     text(&bm_val, "baseline_commit").map(str::to_owned)
                 });
-                let Some(expected_baseline) = frozen_baseline.as_deref().filter(|s| is_commit(s)) else {
-                    return Ok(Err("frozen baseline_commit is missing or invalid".into()));
+                let Some(expected_baseline) =
+                    frozen_baseline.as_deref().filter(|s| is_commit_for_format(s, obj_fmt))
+                else {
+                    return Ok(Err(format!(
+                        "frozen baseline_commit is missing or not a valid {obj_fmt} OID"
+                    )));
                 };
                 need!(
                     text(result, "baseline_commit") == Some(expected_baseline),
@@ -1699,8 +1847,14 @@ fn check_result(
                 let Some(sha) = text(result, "candidate_sha").filter(|s| is_commit(s)) else {
                     return Ok(Err("candidate_sha is not a commit".into()));
                 };
-                let Some(expected_tree) = text(result, "tree_sha").filter(|s| is_commit(s)) else {
-                    return Ok(Err("tree_sha is not a tree".into()));
+                let obj_fmt = match resolve_object_format(tx, objects, job, &input, sha)? {
+                    Ok(fmt) => fmt,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let Some(expected_tree) =
+                    text(result, "tree_sha").filter(|s| is_commit_for_format(s, obj_fmt))
+                else {
+                    return Ok(Err(format!("tree_sha is not a valid {obj_fmt} OID")));
                 };
                 need!(
                     result.get("diff_complete").and_then(Value::as_bool) == Some(true),
@@ -1716,7 +1870,7 @@ fn check_result(
                 let bundle = object!("candidate_bundle_sha256", CandidateBundle);
                 object!("diff_object_sha256", IntegrationDiff);
                 let prereqs = load_prereq_bundles(objects, &input);
-                let verified = match verify_git_bundle(&objects.get(&bundle)?, sha, true, &prereqs) {
+                let verified = match verify_git_bundle(&objects.get(&bundle)?, sha, obj_fmt, true, &prereqs) {
                     Ok(v) => v,
                     Err(why) => return Ok(Err(format!("candidate_bundle invalid: {why}"))),
                 };
@@ -1733,6 +1887,10 @@ fn check_result(
                     "candidate_sha is not the frozen candidate"
                 );
                 let sha = sha.unwrap();
+                let obj_fmt = match resolve_object_format(tx, objects, job, &input, sha)? {
+                    Ok(fmt) => fmt,
+                    Err(why) => return Ok(Err(why)),
+                };
                 // Recompute and verify test_digest directly from committed VerifyLog bytes!
                 let log_bytes = objects.get(&log_sha)?;
                 let expected_test_digest = hex(&compute_test_digest(sha, exit_code, &log_bytes));
@@ -1751,13 +1909,14 @@ fn check_result(
                     return Ok(Err("frozen input candidate_bundle_sha256 is missing".into()));
                 };
                 let prereqs = load_prereq_bundles(objects, &input);
-                let verified = match verify_git_bundle(&objects.get(bundle_sha)?, sha, true, &prereqs) {
-                    Ok(v) => v,
-                    Err(why) => return Ok(Err(format!("frozen candidate_bundle invalid: {why}"))),
-                };
-                if let Some(expected_tree) = text(&input, "tree_sha").filter(|s| is_commit(s)) {
+                let verified =
+                    match verify_git_bundle(&objects.get(bundle_sha)?, sha, obj_fmt, true, &prereqs) {
+                        Ok(v) => v,
+                        Err(why) => return Ok(Err(format!("frozen candidate_bundle invalid: {why}"))),
+                    };
+                if let Some(expected_tree) = text(&input, "tree_sha") {
                     need!(
-                        verified.tree_sha == expected_tree,
+                        is_commit_for_format(expected_tree, obj_fmt) && verified.tree_sha == expected_tree,
                         "frozen candidate_bundle tree_sha does not match frozen tree_sha"
                     );
                 }
