@@ -26,9 +26,24 @@
     running the script: that account owns them, inheritance is off, and there is no other ACE.
     An offsite sync job must therefore run as the same account.
 
-    First run: the watermark is created automatically only if BackupDir holds no backups yet. If
-    the watermark is lost later, the script stops. After checking by hand which backup is the
-    newest, pass -InitializeWatermark once.
+    FIRST RUN: pass -InitializeWatermark once. Without a trusted floor (below) this only works
+    while BackupDir holds no backups, and numbering starts at 1.
+
+    LOST WATERMARK: numbering never restarts while backups exist. Give the script a trusted floor,
+    meaning the newest backup you can prove from a source independent of the backup target:
+
+      -TrustedFloorCheckpointPath <file>    an independent copy of watermark.json, or
+      -TrustedFloorSeq <N> -TrustedFloorSha256 <hex>    as printed by an earlier Backup run
+
+      1. -Mode VerifyWatermark with the floor checks a backup without changing the watermark.
+         Use this on a replacement PC before "wovra backup restore".
+      2. -Mode Backup -InitializeWatermark with the floor recovers. The newest manifest in
+         BackupDir must be authentic and at or above the floor; the next backup is numbered after
+         it. If those backups are really gone, use a new, empty BackupDir: numbering then resumes
+         after the floor.
+
+    So keep a copy of watermark.json (or the printed values) somewhere independent of both this
+    PC and the backup target, and refresh it regularly. A floor is only as recent as that copy.
 
 .NOTES
     TASK SCHEDULER: UNATTENDED DAILY RUN, NO INTERACTIVE LOGIN
@@ -65,7 +80,10 @@
        If BackupDir is a network share, use -LogonType Password and give Register-ScheduledTask
        -User and -Password instead of -Principal.
 
-    3. Test it: Start-ScheduledTask 'Wovra Daily Backup', then check that
+    3. Run the script once by hand with the same options plus -InitializeWatermark. Do not put
+       that switch in the task.
+
+    4. Test it: Start-ScheduledTask 'Wovra Daily Backup', then check that
        (Get-ScheduledTaskInfo 'Wovra Daily Backup').LastTaskResult is 0.
 
     Requires Windows PowerShell 5.1 with .NET Framework 4.7.2+, or PowerShell 7+.
@@ -83,8 +101,12 @@ param(
     [string]$PassphraseFile = $env:WOVRA_BACKUP_PASSPHRASE_FILE,
     # VerifyWatermark only: the manifest to check. Its backup file must be in the same directory.
     [string]$ManifestPath,
-    # Backup only: accept a missing watermark although BackupDir already holds backups.
-    [switch]$InitializeWatermark
+    # Backup only: create the missing watermark (first run, or recovery with a trusted floor).
+    [switch]$InitializeWatermark,
+    # Trusted floor for a lost watermark. See LOST WATERMARK above.
+    [long]$TrustedFloorSeq,
+    [string]$TrustedFloorSha256,
+    [string]$TrustedFloorCheckpointPath
 )
 
 Set-StrictMode -Version 2
@@ -314,6 +336,112 @@ function Test-Backup([string]$Path) {
     return $summary
 }
 
+# --- Watermark floor -----------------------------------------------------------------------------
+
+# Returns the floor given on the command line, or nothing. A floor given as sequence and hash does
+# not know its Home, so those fields are null.
+function Get-TrustedFloor {
+    $hasPair = $TrustedFloorSeq -ne 0 -or $TrustedFloorSha256
+    if ($TrustedFloorCheckpointPath) {
+        if ($hasPair) { throw 'use either -TrustedFloorCheckpointPath or -TrustedFloorSeq with -TrustedFloorSha256' }
+        return Read-Record $TrustedFloorCheckpointPath $WatermarkFormat
+    }
+    if (-not $hasPair) { return $null }
+    if ($TrustedFloorSeq -lt 1 -or $TrustedFloorSha256 -notmatch '\A[0-9a-fA-F]{64}\z') {
+        throw '-TrustedFloorSeq (1 or more) and -TrustedFloorSha256 (64 hex digits) must be given together'
+    }
+    return [pscustomobject]@{
+        backup_seq = $TrustedFloorSeq; backup_sha256 = $TrustedFloorSha256.ToLowerInvariant()
+        home_id = $null; home_epoch = $null; created_at_utc = $null
+    }
+}
+
+# The local watermark, or the trusted floor if the watermark is lost. Never both: a floor must not
+# be able to override a watermark that is still there.
+function Get-Floor {
+    $trusted = Get-TrustedFloor
+    if ([System.IO.File]::Exists($WatermarkPath)) {
+        if ($trusted -or $InitializeWatermark) {
+            throw "$WatermarkPath exists; -InitializeWatermark and -TrustedFloor* are only for a missing watermark"
+        }
+        return Read-Record $WatermarkPath $WatermarkFormat
+    }
+    return $trusted
+}
+
+function Find-NewestManifest([string]$Directory) {
+    $newest = $null
+    $newestPath = $null
+    foreach ($file in [System.IO.Directory]::GetFiles($Directory, "*$ManifestSuffix")) {
+        $candidate = Read-Record $file $ManifestFormat
+        if (-not $newest -or $candidate.backup_seq -gt $newest.backup_seq -or
+            ($candidate.backup_seq -eq $newest.backup_seq -and
+            [string]::CompareOrdinal($candidate.created_at_utc, $newest.created_at_utc) -gt 0)) {
+            $newest = $candidate
+            $newestPath = $file
+        }
+    }
+    return $newestPath
+}
+
+# Returns the manifest if it is authentic and not older than the floor.
+function Read-ManifestAboveFloor([string]$Path, $Floor, [string]$Passphrase) {
+    $manifest = Read-Record $Path $ManifestFormat
+    if ($manifest.mac -cne (Get-ManifestMac $manifest $Passphrase)) {
+        throw "manifest is not authentic, or the passphrase is wrong: $Path"
+    }
+    if ($null -ne $Floor.home_id -and $manifest.home_id -cne $Floor.home_id) {
+        throw "manifest belongs to Home $($manifest.home_id), expected $($Floor.home_id)"
+    }
+    if ($manifest.backup_seq -lt $Floor.backup_seq) {
+        Stop-Rollback "manifest backup_seq $($manifest.backup_seq) is below watermark $($Floor.backup_seq)"
+    }
+    if ($null -ne $Floor.home_epoch -and $manifest.home_epoch -lt $Floor.home_epoch) {
+        Stop-Rollback "manifest home_epoch $($manifest.home_epoch) is below watermark $($Floor.home_epoch)"
+    }
+    if ($manifest.backup_seq -eq $Floor.backup_seq -and
+        ($manifest.backup_sha256 -cne $Floor.backup_sha256 -or
+        ($null -ne $Floor.home_epoch -and $manifest.home_epoch -ne $Floor.home_epoch) -or
+        ($null -ne $Floor.created_at_utc -and $manifest.created_at_utc -cne $Floor.created_at_utc))) {
+        Stop-Rollback "manifest backup_seq $($manifest.backup_seq) describes a different backup than the watermark"
+    }
+    return $manifest
+}
+
+# Checks that the ciphertext next to a manifest is the one it describes. Returns its path.
+function Confirm-ManifestBackup([string]$Path, $Manifest) {
+    if ($Manifest.backup_file -cnotmatch '\Ahome-[0-9TZ]+-\d+\.wovrabk\z') { throw 'invalid backup_file in manifest' }
+    $backup = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($Path), $Manifest.backup_file)
+    if ((Get-FileSha256 $backup) -cne $Manifest.backup_sha256) { throw "backup does not match its manifest: $backup" }
+    $identity = Test-Backup $backup
+    if ($identity.old_home_id -cne $Manifest.home_id -or $identity.old_home_epoch -ne $Manifest.home_epoch) {
+        throw "backup content does not match its manifest: $backup"
+    }
+    return $backup
+}
+
+# The record the next backup must follow, or nothing for a fresh Home.
+function Get-BackupBaseline([string]$Passphrase) {
+    $floor = Get-Floor
+    if ([System.IO.File]::Exists($WatermarkPath)) { return $floor }
+    if (-not $InitializeWatermark) {
+        throw "no watermark at $WatermarkPath; see FIRST RUN and LOST WATERMARK in this script's help"
+    }
+    $hasBackups = [System.IO.Directory]::GetFiles($BackupDir, '*.wovrabk*').Length -gt 0
+    if (-not $floor) {
+        if ($hasBackups) {
+            throw "$BackupDir already holds backups; recovering the watermark needs a trusted floor (-TrustedFloor*)"
+        }
+        return $null
+    }
+    if (-not $hasBackups) { return $floor }
+    $path = Find-NewestManifest $BackupDir
+    if (-not $path) { throw "$BackupDir holds backups but no manifest; use an empty BackupDir" }
+    $manifest = Read-ManifestAboveFloor $path $floor $Passphrase
+    [void](Confirm-ManifestBackup $path $manifest)
+    return $manifest
+}
+
 # --- Modes ---------------------------------------------------------------------------------------
 
 function Invoke-Backup([string]$Passphrase) {
@@ -321,14 +449,7 @@ function Invoke-Backup([string]$Passphrase) {
     if (-not [System.IO.File]::Exists([System.IO.Path]::Combine($HomeDir, 'home.db'))) {
         throw "no Wovra Home in $HomeDir"
     }
-    $watermark = $null
-    if ([System.IO.File]::Exists($WatermarkPath)) {
-        $watermark = Read-Record $WatermarkPath $WatermarkFormat
-    }
-    elseif (-not $InitializeWatermark -and [System.IO.Directory]::GetFiles($BackupDir, '*.wovrabk*').Length -gt 0) {
-        throw ("watermark is missing but $BackupDir already holds backups; " +
-            'check which backup is the newest, then pass -InitializeWatermark once')
-    }
+    $watermark = Get-BackupBaseline $Passphrase
 
     $now = [datetime]::UtcNow
     $sequence = [long]1
@@ -345,11 +466,11 @@ function Invoke-Backup([string]$Passphrase) {
         $sha256 = Get-FileSha256 $partial
         if ($created.sha256 -cne $sha256) { throw 'backup changed on disk after it was created' }
         if ($watermark) {
-            if ($identity.old_home_id -cne $watermark.home_id) {
+            if ($null -ne $watermark.home_id -and $identity.old_home_id -cne $watermark.home_id) {
                 throw ("HomeDir is Home $($identity.old_home_id) but the watermark belongs to " +
                     "$($watermark.home_id); use a separate BackupDir and WatermarkDir for each Home")
             }
-            if ($identity.old_home_epoch -lt $watermark.home_epoch) {
+            if ($null -ne $watermark.home_epoch -and $identity.old_home_epoch -lt $watermark.home_epoch) {
                 Stop-Rollback ("local Home is at epoch $($identity.old_home_epoch), " +
                     "below watermark epoch $($watermark.home_epoch)")
             }
@@ -385,54 +506,18 @@ function Invoke-Backup([string]$Passphrase) {
 }
 
 function Invoke-VerifyWatermark([string]$Passphrase) {
-    if (-not [System.IO.File]::Exists($WatermarkPath)) { throw "no watermark at $WatermarkPath" }
-    $watermark = Read-Record $WatermarkPath $WatermarkFormat
-
+    $floor = Get-Floor
+    if (-not $floor) { throw "no watermark at $WatermarkPath; see LOST WATERMARK in this script's help" }
     $path = $ManifestPath
     if (-not $path) {
-        $newest = $null
-        foreach ($file in [System.IO.Directory]::GetFiles($BackupDir, "*$ManifestSuffix")) {
-            $candidate = Read-Record $file $ManifestFormat
-            if (-not $newest -or $candidate.backup_seq -gt $newest.backup_seq -or
-                ($candidate.backup_seq -eq $newest.backup_seq -and
-                [string]::CompareOrdinal($candidate.created_at_utc, $newest.created_at_utc) -gt 0)) {
-                $newest = $candidate
-                $path = $file
-            }
-        }
-        if (-not $path) { Stop-Rollback "no manifest in $BackupDir, expected backup_seq $($watermark.backup_seq)" }
+        $path = Find-NewestManifest $BackupDir
+        if (-not $path) { Stop-Rollback "no manifest in $BackupDir, expected backup_seq $($floor.backup_seq)" }
     }
-
-    $manifest = Read-Record $path $ManifestFormat
-    if ($manifest.mac -cne (Get-ManifestMac $manifest $Passphrase)) {
-        throw "manifest is not authentic, or the passphrase is wrong: $path"
-    }
-    if ($manifest.home_id -cne $watermark.home_id) {
-        throw "manifest belongs to Home $($manifest.home_id), expected $($watermark.home_id)"
-    }
-    if ($manifest.backup_seq -lt $watermark.backup_seq) {
-        Stop-Rollback "manifest backup_seq $($manifest.backup_seq) is below watermark $($watermark.backup_seq)"
-    }
-    if ($manifest.home_epoch -lt $watermark.home_epoch) {
-        Stop-Rollback "manifest home_epoch $($manifest.home_epoch) is below watermark $($watermark.home_epoch)"
-    }
-    if ($manifest.backup_seq -eq $watermark.backup_seq -and
-        ($manifest.backup_sha256 -cne $watermark.backup_sha256 -or
-        $manifest.home_epoch -ne $watermark.home_epoch -or
-        $manifest.created_at_utc -cne $watermark.created_at_utc)) {
-        Stop-Rollback "manifest backup_seq $($manifest.backup_seq) describes a different backup than the watermark"
-    }
-
-    if ($manifest.backup_file -cnotmatch '\Ahome-[0-9TZ]+-\d+\.wovrabk\z') { throw 'invalid backup_file in manifest' }
-    $backup = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($path), $manifest.backup_file)
-    if ((Get-FileSha256 $backup) -cne $manifest.backup_sha256) { throw "backup does not match its manifest: $backup" }
-    $identity = Test-Backup $backup
-    if ($identity.old_home_id -cne $manifest.home_id -or $identity.old_home_epoch -ne $manifest.home_epoch) {
-        throw "backup content does not match its manifest: $backup"
-    }
+    $manifest = Read-ManifestAboveFloor $path $floor $Passphrase
+    $backup = Confirm-ManifestBackup $path $manifest
     return [ordered]@{
         ok = $true; mode = 'VerifyWatermark'; backup = $backup
-        backup_seq = $manifest.backup_seq; watermark_seq = $watermark.backup_seq
+        backup_seq = $manifest.backup_seq; watermark_seq = $floor.backup_seq
     }
 }
 
@@ -448,6 +533,9 @@ try {
     }
     $WatermarkDir = Resolve-SafePath $WatermarkDir 'WatermarkDir'
     $WatermarkPath = [System.IO.Path]::Combine($WatermarkDir, 'watermark.json')
+    if ($TrustedFloorCheckpointPath) {
+        $TrustedFloorCheckpointPath = Resolve-SafePath $TrustedFloorCheckpointPath 'TrustedFloorCheckpointPath'
+    }
     if ($Mode -eq 'Backup') {
         $HomeDir = Resolve-SafePath $HomeDir 'HomeDir'
         $BackupDir = Resolve-SafePath $BackupDir 'BackupDir'
@@ -467,8 +555,19 @@ try {
             $source = $BackupDir
         }
         Assert-Disjoint $WatermarkDir 'WatermarkDir' $source 'the backup directory'
-        # An audit reports a watermark others could have edited instead of repairing it.
+        if ($InitializeWatermark) { throw '-InitializeWatermark is only for -Mode Backup' }
+        # A replacement PC has no watermark directory yet. Otherwise an audit reports a directory
+        # others could have edited instead of repairing it.
+        if (-not [System.IO.Directory]::Exists($WatermarkDir) -and
+            ($TrustedFloorCheckpointPath -or $TrustedFloorSeq)) {
+            Initialize-PrivateDirectory $WatermarkDir
+        }
         Assert-OwnerOnly $WatermarkDir
+    }
+    if ($TrustedFloorCheckpointPath) {
+        # A checkpoint stored with the backups could be rolled back together with them.
+        $source = $(if ($Mode -eq 'Backup') { $BackupDir } else { $source })
+        Assert-Disjoint $TrustedFloorCheckpointPath 'TrustedFloorCheckpointPath' $source 'the backup directory'
     }
     if ([System.IO.File]::Exists($WatermarkPath)) { Assert-OwnerOnly $WatermarkPath }
 

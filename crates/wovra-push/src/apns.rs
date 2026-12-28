@@ -286,6 +286,9 @@ pub struct TransportError;
 
 /// Sends a prepared request to APNs. A network implementation sends
 /// [`ApnsRequest::to_http_request`] over TLS and HTTP/2.
+///
+/// The first poll of the returned future runs under the registration lock, so it must not call
+/// back into the same [`crate::PushService`] or block.
 pub trait ApnsTransport: Send + Sync + 'static {
     fn send(
         &self,

@@ -12,8 +12,8 @@ pub enum PushError {
     PushUnavailable,
     #[error("invalid {0}")]
     InvalidField(&'static str),
-    /// An older registration arrived after a newer one.
-    #[error("push registration is older than the stored one")]
+    /// Not newer than the stored decision for this binding, or than the device's revocation.
+    #[error("push registration is not newer than the stored one")]
     StaleRegistration,
     #[error("device has reached its push registration limit")]
     RegistrationLimit,

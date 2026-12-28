@@ -9,7 +9,10 @@ use crate::{
 };
 use std::{
     collections::HashMap,
+    future::{Future, poll_fn},
+    pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -241,13 +244,14 @@ impl<T: ApnsTransport> PushService<T> {
         device_id: &str,
         app_env: AppEnvironment,
         workspace_id: &str,
+        revoked_at_ms: u64,
     ) -> Result<bool> {
-        lock(&self.store).revoke(caller, device_id, app_env, workspace_id)
+        lock(&self.store).revoke(caller, device_id, app_env, workspace_id, revoked_at_ms)
     }
 
     /// Home control path. See [`PushStore::revoke_device`].
-    pub fn revoke_device(&self, device_id: &str) -> Result<usize> {
-        lock(&self.store).revoke_device(device_id)
+    pub fn revoke_device(&self, device_id: &str, revoked_at_ms: u64) -> Result<usize> {
+        lock(&self.store).revoke_device(device_id, revoked_at_ms)
     }
 
     /// Home control path. See [`PushStore::reinstate_device`].
@@ -275,9 +279,16 @@ impl<T: ApnsTransport> PushService<T> {
         }
         let payload = OpaqueWakePayload::new(workspace_id, self.next_seq(now.wall_ms), now.wall_ms);
         let mut outcome = WakeOutcome::NotRegistered;
-        for reg in registrations {
+        for env in registrations.into_iter().map(|r| r.app_env) {
+            // An earlier send may have taken seconds: read this binding again.
+            let current = match lock(&self.store).active(device_id, workspace_id) {
+                Ok(active) => active.into_iter().find(|r| r.app_env == env),
+                Err(_) => return WakeOutcome::Failed(DeliveryFailure::Store),
+            };
+            let Some(reg) = current else { continue };
             match self.send(&key, reg, &payload, now).await {
-                Ok(()) => outcome = WakeOutcome::Delivered,
+                Ok(false) => {}
+                Ok(true) => outcome = WakeOutcome::Delivered,
                 Err(failure) if outcome != WakeOutcome::Delivered => outcome = WakeOutcome::Failed(failure),
                 Err(_) => {}
             }
@@ -292,13 +303,14 @@ impl<T: ApnsTransport> PushService<T> {
         *last
     }
 
+    /// `Ok(false)` means the binding changed before the request was handed over; nothing was sent.
     async fn send(
         &self,
         (device_id, workspace_id): &WakeKey,
         reg: StoredRegistration,
         payload: &OpaqueWakePayload,
         now: PushNow,
-    ) -> std::result::Result<(), DeliveryFailure> {
+    ) -> std::result::Result<bool, DeliveryFailure> {
         let now_s = now.wall_ms / 1000;
         let request = self
             .signer
@@ -307,17 +319,34 @@ impl<T: ApnsTransport> PushService<T> {
                 ApnsRequest::background_wake(reg.app_env, reg.device_token.clone(), jwt, &self.topic, payload)
             })
             .map_err(|_| DeliveryFailure::Signing)?;
-        let response = tokio::time::timeout(self.config.send_timeout, self.transport.send(request))
+        let mut sending = pin!(self.transport.send(request));
+        let mut admitted = false;
+        // Check the binding and hand over the request under one store lock: once an opt-out,
+        // rotation or revocation has returned, no send for the old binding can start.
+        let send = poll_fn(|cx| {
+            let _store = if admitted {
+                None
+            } else {
+                let store = lock(&self.store);
+                match store.is_current(device_id, workspace_id, &reg) {
+                    Ok(true) => admitted = true,
+                    Ok(false) => return Poll::Ready(Ok(None)),
+                    Err(_) => return Poll::Ready(Err(DeliveryFailure::Store)),
+                }
+                Some(store)
+            };
+            sending.as_mut().poll(cx).map(|r| r.map(Some).map_err(|_| DeliveryFailure::Transport))
+        });
+        let response = tokio::time::timeout(self.config.send_timeout, send)
             .await
-            .map_err(|_| DeliveryFailure::Timeout)?
-            .map_err(|_| DeliveryFailure::Transport)?;
+            .map_err(|_| DeliveryFailure::Timeout)??;
+        let Some(response) = response else { return Ok(false) };
         if response.status == 200 {
-            return Ok(());
+            return Ok(true);
         }
         if response.token_is_dead() {
             // If this fails, the next wake gets the same answer and tries again.
-            let _ =
-                lock(&self.store).remove_dead_token(device_id, reg.app_env, workspace_id, &reg.device_token);
+            let _ = lock(&self.store).expire_token(device_id, workspace_id, &reg);
         } else if response.provider_token_expired() {
             self.signer.invalidate(now_s);
         }

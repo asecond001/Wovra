@@ -11,7 +11,10 @@ use ring::{
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tempfile::TempDir;
-use wovra_push::{store::MAX_REGISTRATIONS_PER_DEVICE, *};
+use wovra_push::{
+    store::{MAX_BINDINGS_PER_DEVICE, MAX_REGISTRATIONS_PER_DEVICE},
+    *,
+};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const TEAM: &str = "TEAM123456";
@@ -209,7 +212,7 @@ async fn another_device_cannot_register_update_or_revoke() {
     assert!(matches!(svc.register(&a, &update), Err(PushError::UnauthorizedDevice)));
     let opt_out = PushRegistration { push_enabled: false, ..registration("b", "w", 2) };
     assert!(matches!(svc.register(&a, &opt_out), Err(PushError::UnauthorizedDevice)));
-    assert!(matches!(svc.revoke(&a, "b", env, "w"), Err(PushError::UnauthorizedDevice)));
+    assert!(matches!(svc.revoke(&a, "b", env, "w", 9_000), Err(PushError::UnauthorizedDevice)));
     // A binding B's token to itself.
     assert!(matches!(svc.register(&a, &registration("a", "w", 2)), Err(PushError::UnauthorizedDevice)));
 
@@ -217,8 +220,8 @@ async fn another_device_cannot_register_update_or_revoke() {
     let uri = svc.transport().take_sent()[0].to_http_request().unwrap().uri().to_string();
     assert!(uri.ends_with(token(2).expose()));
 
-    assert!(svc.revoke(&b, "b", env, "w").unwrap());
-    assert!(!svc.revoke(&b, "b", env, "w").unwrap());
+    assert!(svc.revoke(&b, "b", env, "w", 2_000).unwrap());
+    assert!(!svc.revoke(&b, "b", env, "w", 2_000).unwrap());
     assert_eq!(svc.deliver_wake("b", "w", at(5_000)).await, WakeOutcome::NotRegistered);
 }
 
@@ -251,7 +254,7 @@ fn registrations_are_durable_and_keyed_by_device_environment_and_workspace() {
     assert_eq!((w1[1].app_env, &w1[1].device_token), (AppEnvironment::Production, &token(4)));
 
     // Revoking one key leaves the others; the token is wiped from the file.
-    assert!(store.revoke(&a, "a", AppEnvironment::Production, "w1").unwrap());
+    assert!(store.revoke(&a, "a", AppEnvironment::Production, "w1", 3_000).unwrap());
     assert_eq!(store.active("a", "w1").unwrap().len(), 1);
     assert_eq!(store.active("a", "w2").unwrap().len(), 1);
     let bytes = std::fs::read(&path).unwrap();
@@ -263,14 +266,71 @@ fn registrations_are_durable_and_keyed_by_device_environment_and_workspace() {
 fn revoked_device_is_cleared_and_cannot_come_back_until_reinstated() {
     let (_dir, svc) = service(config());
     let (a, b) = (device("a"), device("b"));
-    svc.register(&a, &registration("a", "w1", 1)).unwrap();
-    svc.register(&a, &registration("a", "w2", 1)).unwrap();
-    assert_eq!(svc.revoke_device("a").unwrap(), 2);
-    assert!(matches!(svc.register(&a, &registration("a", "w1", 1)), Err(PushError::UnauthorizedDevice)));
+    let reg = |w: &str, at| PushRegistration { registered_at_ms: at, ..registration("a", w, 1) };
+    svc.register(&a, &reg("w1", 1_000)).unwrap();
+    svc.register(&a, &reg("w2", 1_000)).unwrap();
+    assert_eq!(svc.revoke_device("a", 5_000).unwrap(), 2);
+    assert!(matches!(svc.register(&a, &reg("w1", 9_000)), Err(PushError::UnauthorizedDevice)));
     // The same phone re-paired under a new id can use its token again.
     svc.register(&b, &registration("b", "w1", 1)).unwrap();
     assert!(svc.reinstate_device("a").unwrap());
-    svc.register(&a, &registration("a", "w2", 1)).unwrap();
+    // Anything from before the revocation stays dead, even in a workspace never seen before.
+    for workspace in ["w2", "w3"] {
+        assert!(matches!(svc.register(&a, &reg(workspace, 5_000)), Err(PushError::StaleRegistration)));
+    }
+    svc.register(&a, &reg("w2", 5_001)).unwrap();
+}
+
+#[test]
+fn stale_activation_cannot_undo_an_opt_out_or_revocation_even_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("push.db");
+    let a = device("a");
+    let env = AppEnvironment::Production;
+    let on = |w: &str, at| PushRegistration { registered_at_ms: at, ..registration("a", w, 1) };
+    let off = |w: &str, at| PushRegistration { push_enabled: false, device_token: None, ..on(w, at) };
+    {
+        let mut store = PushStore::open(&path).unwrap();
+        store.register(&a, &on("opted-out", 1_000)).unwrap();
+        store.register(&a, &off("opted-out", 2_000)).unwrap();
+        store.register(&a, &on("revoked", 1_000)).unwrap();
+        assert!(store.revoke(&a, "a", env, "revoked", 2_000).unwrap());
+        // The opt-out overtakes the activation it answers.
+        store.register(&a, &off("never-seen", 2_000)).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!bytes.windows(64).any(|w| w == token(1).expose().as_bytes()));
+
+    for workspace in ["opted-out", "revoked", "never-seen"] {
+        let mut store = PushStore::open(&path).unwrap();
+        for stale in [1_000, 1_500, 2_000] {
+            assert!(
+                matches!(store.register(&a, &on(workspace, stale)), Err(PushError::StaleRegistration)),
+                "{workspace} t={stale}"
+            );
+        }
+        // A delayed older opt-out must not lower the recorded time.
+        store.register(&a, &off(workspace, 500)).unwrap();
+        assert!(matches!(store.register(&a, &on(workspace, 1_500)), Err(PushError::StaleRegistration)));
+        assert!(store.active("a", workspace).unwrap().is_empty());
+
+        assert_eq!(store.register(&a, &on(workspace, 2_001)).unwrap(), RegisterOutcome::Active);
+        assert!(matches!(store.register(&a, &off(workspace, 2_000)), Err(PushError::StaleRegistration)));
+        assert_eq!(store.active("a", workspace).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn equal_time_registrations_are_idempotent_or_refused_and_opt_out_wins() {
+    let (_dir, svc) = service(config());
+    let a = device("a");
+    let reg = registration("a", "w", 1);
+    svc.register(&a, &reg).unwrap();
+    assert_eq!(svc.register(&a, &reg).unwrap(), RegisterOutcome::Active);
+    assert!(matches!(svc.register(&a, &registration("a", "w", 2)), Err(PushError::StaleRegistration)));
+    let off = PushRegistration { push_enabled: false, ..reg.clone() };
+    assert_eq!(svc.register(&a, &off).unwrap(), RegisterOutcome::OptedOut);
+    assert!(matches!(svc.register(&a, &reg), Err(PushError::StaleRegistration)));
 }
 
 #[test]
@@ -282,6 +342,15 @@ fn registrations_per_device_are_bounded() {
     }
     assert!(matches!(svc.register(&a, &registration("a", "extra", 1)), Err(PushError::RegistrationLimit)));
     svc.register(&a, &registration("a", "w0", 1)).unwrap();
+    // Switching one off frees a slot, but remembered bindings are bounded as well.
+    let env = AppEnvironment::Production;
+    svc.revoke(&a, "a", env, "w0", 2_000).unwrap();
+    svc.register(&a, &registration("a", "extra", 1)).unwrap();
+    svc.revoke(&a, "a", env, "extra", 2_000).unwrap();
+    for i in 0..MAX_BINDINGS_PER_DEVICE {
+        svc.revoke(&a, "a", env, &format!("off{i}"), 2_000).unwrap();
+    }
+    assert!(matches!(svc.register(&a, &registration("a", "new", 1)), Err(PushError::RegistrationLimit)));
 }
 
 // --- payload ---
@@ -469,4 +538,75 @@ async fn worker_sends_one_trailing_wake_after_a_burst() {
     assert!(svc.transport().take_sent().is_empty());
     drop(handle);
     worker.await.unwrap();
+}
+
+/// Records tokens and holds sandbox sends until released.
+#[derive(Default)]
+struct GatedTransport {
+    sent: std::sync::Mutex<Vec<(&'static str, String)>>,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ApnsTransport for GatedTransport {
+    async fn send(&self, request: ApnsRequest) -> std::result::Result<ApnsResponse, TransportError> {
+        let uri = request.to_http_request().unwrap().uri().to_string();
+        let token = uri.rsplit('/').next().unwrap().to_owned();
+        self.sent.lock().unwrap().push((request.host(), token));
+        if request.host().contains("sandbox") {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(ApnsResponse::ok())
+    }
+}
+
+/// Runs `change` while the Development send is in flight; returns what Production received.
+async fn production_sends_after(change: impl FnOnce(&PushService<GatedTransport>)) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PushStore::open(dir.path().join("push.db")).unwrap();
+    let signer = ProviderTokenSigner::new(ApnsCredentials::from_pkcs8_der(TEAM, KEY, new_key().0).unwrap());
+    let topic = ApnsTopic::new("dev.wovra.app").unwrap();
+    let svc = Arc::new(PushService::new(store, signer, topic, GatedTransport::default(), config()));
+    let a = device("a");
+    let dev = PushRegistration { app_env: AppEnvironment::Development, ..registration("a", "w", 1) };
+    svc.register(&a, &dev).unwrap();
+    svc.register(&a, &registration("a", "w", 2)).unwrap();
+
+    let task = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.deliver_wake("a", "w", at(0)).await }
+    });
+    svc.transport().started.notified().await;
+    change(&svc);
+    svc.transport().release.notify_one();
+    assert_eq!(task.await.unwrap(), WakeOutcome::Delivered);
+    let sent = std::mem::take(&mut *svc.transport().sent.lock().unwrap());
+    assert_eq!(sent[0], ("api.sandbox.push.apple.com", token(1).expose().to_owned()));
+    sent.into_iter().skip(1).map(|(_, token)| token).collect()
+}
+
+#[tokio::test]
+async fn binding_is_rechecked_before_each_send() {
+    let a = device("a");
+    let newer = |seed| PushRegistration { registered_at_ms: 2_000, ..registration("a", "w", seed) };
+
+    let sent = production_sends_after(|svc| {
+        let off = PushRegistration { push_enabled: false, device_token: None, ..newer(2) };
+        assert_eq!(svc.register(&a, &off).unwrap(), RegisterOutcome::OptedOut);
+    })
+    .await;
+    assert!(sent.is_empty(), "sent after opt-out");
+
+    let sent = production_sends_after(|svc| {
+        assert_eq!(svc.revoke_device("a", 2_000).unwrap(), 2);
+    })
+    .await;
+    assert!(sent.is_empty(), "sent after device revocation");
+
+    let sent = production_sends_after(|svc| {
+        svc.register(&a, &newer(3)).unwrap();
+    })
+    .await;
+    assert_eq!(sent, [token(3).expose()], "only the rotated token may be used");
 }
