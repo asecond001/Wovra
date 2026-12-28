@@ -2885,6 +2885,19 @@ impl HomeDb {
         evidence: ReleaseEvidence,
         now: Now,
     ) -> Result<ReleaseOutcome> {
+        self.release_verification_job_for_connection(assignment_id, job_gen, device, evidence, true, now)
+    }
+
+    /// A superseded connection can settle an already-recorded stop, but cannot create one.
+    pub fn release_verification_job_for_connection(
+        &mut self,
+        assignment_id: &str,
+        job_gen: u64,
+        device: &str,
+        evidence: ReleaseEvidence,
+        owns_live_connection: bool,
+        now: Now,
+    ) -> Result<ReleaseOutcome> {
         let denied = |why: &str| Ok(ReleaseOutcome::Refused(JobRefusal::PermissionDenied(why.into())));
         if !self.state.devices.contains_key(device) {
             return denied("unknown device");
@@ -2899,6 +2912,9 @@ impl HomeDb {
                 && job.verifier_device_id.as_deref() == Some(device)
                 && job.job_gen == job_gen
             {
+                if !owns_live_connection {
+                    return denied("a newer Runner connection owns the live verification assignment");
+                }
                 seal(&tx, &job, "released", now)?;
                 stop = load_stop(&tx, assignment_id)?;
             }

@@ -45,7 +45,8 @@ fn usage() -> &'static str {
 
 USAGE:
   wovra home start [--home-dir DIR] [--workspace WS] [--bind HOST] [--advertise HOST]
-                   [--pairing-port PORT] [--sync-port PORT] [--vps-mode | --no-execute]
+                   [--pairing-port PORT] [--sync-port PORT] [--relay-url URL] [--relay-ca FILE]
+                   [--vps-mode | --no-execute]
                    [--repo DIR] [--verify-cmd CMD] [--default-engine ENGINE]
                    [--default-isolation LEVEL] [--persist-ports] [--ready-file FILE]
   wovra home status --home-dir DIR [--admin-identity FILE]
@@ -929,6 +930,11 @@ async fn cmd_home_start(args: &[String]) -> Result<(), String> {
         cfg.sync_port = p;
     }
     cfg.persist_ports = has_flag(args, "--persist-ports");
+    cfg.relay_url = flag_val(args, "--relay-url");
+    cfg.relay_ca_pem = flag_val(args, "--relay-ca")
+        .map(fs::read_to_string)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     // P0-1: Load trusted project defaults from `--repo` (including `.wovra/verify.json`) and
     // enforce frozen `baseline_commit` + `verify_cmd` on production Home!
     if let Some(repo) = flag_val(args, "--repo") {
@@ -1180,14 +1186,14 @@ async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
     let timeout = Duration::from_secs(timeout_secs);
     let identity = if qr_version == Some(2) {
         pair_finish_v2(&sess, timeout, None, |credentials| {
-            save_runner_identity(&out_path, &credentials.identity, credentials.device_route_ticket.as_deref())
+            save_runner_identity(&out_path, &credentials.identity)
         })
         .await
         .map_err(|e| e.to_string())?
         .identity
     } else {
         let identity = pair_finish_with_timeout(&sess, timeout).await.map_err(|e| e.to_string())?;
-        save_runner_identity(&out_path, &identity, None).map_err(|e| e.to_string())?;
+        save_runner_identity(&out_path, &identity).map_err(|e| e.to_string())?;
         identity
     };
     println!(
@@ -1202,20 +1208,12 @@ async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn save_runner_identity(
-    path: &Path,
-    identity: &PairedIdentity,
-    route_ticket: Option<&str>,
-) -> wovra_net::Result<()> {
+fn save_runner_identity(path: &Path, identity: &PairedIdentity) -> wovra_net::Result<()> {
     let directory =
         path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(directory)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    let mut record = serde_json::to_value(identity)?;
-    if let Some(ticket) = route_ticket {
-        record["device_route_ticket"] = json!(ticket);
-    }
-    serde_json::to_writer_pretty(file.as_file_mut(), &record)?;
+    serde_json::to_writer_pretty(file.as_file_mut(), identity)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
@@ -1689,6 +1687,7 @@ mod tests {
             client_key_pem: String::new(),
             sync_addr: String::new(),
             home_cert_fp: String::new(),
+            relay: None,
         }
     }
 

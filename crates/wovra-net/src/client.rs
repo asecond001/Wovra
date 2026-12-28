@@ -406,10 +406,16 @@ impl SyncClient {
         client: Arc<WovraClient>,
         identity: PairedIdentity,
         active_session: String,
-        options: SyncClientOptions,
+        mut options: SyncClientOptions,
     ) -> Result<Arc<Self>> {
         if client.is_device_revoked().unwrap_or(false) {
             return Err(NetError::DeviceRevoked("device has been revoked".into()));
+        }
+        if options.routes.is_none()
+            && let Some(credential) = identity.relay.clone()
+        {
+            options.routes =
+                Some(Arc::new(RouteSelector::configured(credential, TicketPurpose::DeviceStream, None)?));
         }
         let pending_outbox_count = client.pending_outbox_count().unwrap_or(0);
         let (home_id, home_epoch) = client.home_identity().ok().flatten().unwrap_or_default();
@@ -2448,10 +2454,19 @@ async fn connect_mtls_http(identity: &PairedIdentity) -> Result<tokio_rustls::cl
     connect_mtls_routed(identity, None).await
 }
 
-async fn connect_mtls_routed(
+pub async fn connect_mtls_routed(
     identity: &PairedIdentity,
     routes: Option<&RouteSelector>,
 ) -> Result<tokio_rustls::client::TlsStream<Transport>> {
+    let configured = if routes.is_none() {
+        identity
+            .relay
+            .clone()
+            .map(|credential| RouteSelector::configured(credential, TicketPurpose::DeviceStream, None))
+            .transpose()?
+    } else {
+        None
+    };
     let tls_cfg =
         mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
     let sni = server_name_for_addr(&identity.sync_addr)?;
@@ -2465,7 +2480,7 @@ async fn connect_mtls_routed(
                 .map_err(|e| classify_tls_handshake_error(&e))
         }
     };
-    if let Some(routes) = routes {
+    if let Some(routes) = routes.or(configured.as_ref()) {
         return routes.connect(&identity.sync_addr, TicketPurpose::DeviceStream, handshake).await;
     }
     let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))

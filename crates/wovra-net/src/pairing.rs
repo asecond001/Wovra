@@ -10,7 +10,8 @@
 //!   `SHA-256("wovra-pair-v1" || workspace || home_cert_fp || client_pubkey || pairing_nonce)`.
 //! - Approval consumes the invite and inserts the device in ONE atomic SQLite transaction.
 
-use crate::relay_transport::{RouteSelector, Transport};
+pub use crate::relay_transport::RelayRoute as PairingRelayEndpoint;
+use crate::relay_transport::{RelayCredential, RouteSelector, Transport};
 use crate::{
     error::{NetError, Result},
     http1::{MAX_PAIRING_BODY_BYTES, send_http_request},
@@ -85,13 +86,6 @@ pub struct PairingEndpoints {
     pub relay: Option<PairingRelayEndpoint>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PairingRelayEndpoint {
-    pub addr: std::net::SocketAddr,
-    pub home_route_id: String,
-}
-
 /// QR v2 carries an inner pairing invite and an independently scoped outer route ticket.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,19 +107,19 @@ impl QrPayloadV2 {
         self.direct().validate(now_ms)?;
         match (&self.endpoints.relay, &self.pairing_route_ticket) {
             (None, None) => Ok(()),
-            (Some(relay), Some(ticket))
-                if !relay.home_route_id.is_empty()
-                    && relay
-                        .home_route_id
-                        .bytes()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_')
-                    && !ticket.trim().is_empty()
-                    && ticket != &self.invite_token =>
-            {
-                Ok(())
+            (Some(relay), Some(ticket)) if !ticket.trim().is_empty() && ticket != &self.invite_token => {
+                relay.validate()
             }
             _ => Err(NetError::PairingFailed("invalid or conflated pairing relay credentials".into())),
         }
+    }
+
+    pub fn relay_credential(&self) -> Option<RelayCredential> {
+        self.endpoints
+            .relay
+            .clone()
+            .zip(self.pairing_route_ticket.clone())
+            .map(|(route, ticket)| RelayCredential { route, ticket })
     }
 
     fn direct(&self) -> QrPairingPayload {
@@ -170,6 +164,8 @@ pub struct PairingSession {
     pub sync_addr: String,
     pub client_key_pem: String,
     pub expires_at_ms: u64,
+    #[serde(default)]
+    pub relay: Option<RelayCredential>,
 }
 
 /// Completed mTLS identity returned by `pair_finish` and stored in client Keychain.
@@ -182,6 +178,8 @@ pub struct PairedIdentity {
     pub client_key_pem: String,
     pub sync_addr: String,
     pub home_cert_fp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayCredential>,
 }
 
 /// Wire request for `POST /v1/pair/begin`.
@@ -218,6 +216,8 @@ pub(crate) struct PairFinishRequest {
 pub(crate) struct PairFinishResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_route_ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<PairingRelayEndpoint>,
     pub status: String, // "pending" | "approved" | "rejected" | "expired"
     pub device_id: Option<String>,
     pub home_cert_pem: Option<String>,
@@ -423,7 +423,19 @@ pub async fn pair_begin_v2(
     {
         return Err(NetError::PairingFailed("relay does not match the v2 QR pairing credential".into()));
     }
-    begin_with_transport(qr.direct(), device_name, true, routes).await
+    let credential = qr.relay_credential();
+    let configured = if routes.is_none() { pairing_selector(credential.as_ref())? } else { None };
+    let mut session =
+        begin_with_transport(qr.direct(), device_name, true, routes.or(configured.as_ref())).await?;
+    session.relay = credential;
+    Ok(session)
+}
+
+fn pairing_selector(credential: Option<&RelayCredential>) -> Result<Option<RouteSelector>> {
+    credential
+        .cloned()
+        .map(|credential| RouteSelector::configured(credential, TicketPurpose::Pairing, None))
+        .transpose()
 }
 
 async fn begin_with_transport(
@@ -487,6 +499,7 @@ async fn begin_with_transport(
         sync_addr: qr.sync_addr,
         client_key_pem,
         expires_at_ms: parsed.expires_at_ms,
+        relay: None,
     })
 }
 
@@ -510,6 +523,8 @@ pub async fn pair_finish_v2(
     routes: Option<&RouteSelector>,
     persist: impl FnOnce(&PairedCredentialsV2) -> Result<()>,
 ) -> Result<PairedCredentialsV2> {
+    let configured = if routes.is_none() { pairing_selector(session.relay.as_ref())? } else { None };
+    let routes = routes.or(configured.as_ref());
     let credentials = finish_with_transport(session, max_wait, routes).await?;
     persist(&credentials)?;
     pair_ack_v2(session, routes).await?;
@@ -523,11 +538,14 @@ pub async fn pair_pickup_v2(
     max_wait: Duration,
     routes: Option<&RouteSelector>,
 ) -> Result<PairedCredentialsV2> {
-    finish_with_transport(session, max_wait, routes).await
+    let configured = if routes.is_none() { pairing_selector(session.relay.as_ref())? } else { None };
+    finish_with_transport(session, max_wait, routes.or(configured.as_ref())).await
 }
 
 /// Retries a lost ACK after the caller has saved the credentials.
 pub async fn pair_ack_v2(session: &PairingSession, routes: Option<&RouteSelector>) -> Result<()> {
+    let configured = if routes.is_none() { pairing_selector(session.relay.as_ref())? } else { None };
+    let routes = routes.or(configured.as_ref());
     let message =
         pop_ack_message(&session.pairing_id, &session.workspace, &session.home_cert_fp, &session.short_code);
     let request = PairAckRequest {
@@ -644,7 +662,7 @@ async fn finish_with_transport(
             Err(e) => return Err(e),
         };
 
-        if resp.status == 429 {
+        if matches!(resp.status, 429 | 503) {
             let retry_after_secs = resp
                 .header("retry-after")
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -688,8 +706,18 @@ async fn finish_with_transport(
                 ) {
                     return Err(NetError::TlsUntrusted("home_cert_fp mismatch in approved pairing".into()));
                 }
+                let scanned = session.relay.as_ref().map(|pairing| &pairing.route);
+                if let Some((issued, scanned)) = parsed.relay.as_ref().zip(scanned)
+                    && issued != scanned
+                {
+                    return Err(NetError::PairingFailed("approved relay differs from the pairing QR".into()));
+                }
+                let relay =
+                    parsed.relay.as_ref().or(scanned).zip(parsed.device_route_ticket.as_ref()).map(
+                        |(route, ticket)| RelayCredential { route: route.clone(), ticket: ticket.clone() },
+                    );
                 return Ok(PairedCredentialsV2 {
-                    device_route_ticket: parsed.device_route_ticket,
+                    device_route_ticket: parsed.device_route_ticket.clone(),
                     identity: PairedIdentity {
                         workspace: session.workspace.clone(),
                         device_id,
@@ -698,6 +726,7 @@ async fn finish_with_transport(
                         client_key_pem: session.client_key_pem.clone(),
                         sync_addr,
                         home_cert_fp: session.home_cert_fp.clone(),
+                        relay,
                     },
                 });
             }

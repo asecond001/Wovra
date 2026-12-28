@@ -37,11 +37,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    net::TcpStream,
-    sync::{Notify, mpsc, watch},
-};
-use tokio_rustls::TlsConnector;
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
 use wovra_core::runner::{Finish, Probe, RunnerInput, RunnerOut, Stage};
 use wovra_net::{
@@ -49,9 +45,7 @@ use wovra_net::{
     RunnerControlFrame, RunnerControlFrameV2, RunnerControlMessage, VerificationJobIdentity,
     VerificationJobKind, VerificationJobRelease, VerificationJobReleaseReason, VerificationJobRenew,
     VerificationJobReport, VerificationReportProof, VerificationTrustLevel, WritePolicySpec,
-    decode_runner_control,
-    pki::{mtls_client_config, server_name_for_addr},
-    validate_edit_paths,
+    decode_runner_control, validate_edit_paths,
 };
 use wovra_protocol::{
     DEFAULT_MAX_FRAME, FEATURE_VERIFICATION_JOB_V2, PROTOCOL_VERSION, RUNNER_ENABLED_FEATURES,
@@ -879,39 +873,15 @@ impl RunnerAgent {
     }
 }
 
-type RunnerWsStream = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+type RunnerWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<wovra_net::Transport>>;
 
 /// Connects and shakes hands. Also returns the features settled on for this connection.
 async fn connect_runner_ws(
     identity: &PairedIdentity,
     bound_host: bool,
 ) -> Result<(RunnerWsStream, v1::HomeIdentity, BTreeSet<String>)> {
-    let tls_cfg =
-        mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
-    let connector = TlsConnector::from(tls_cfg);
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))
-        .await
-        .map_err(|_| RunnerError::Invalid("runner TCP connect timed out".into()))??;
-    let sni = server_name_for_addr(&identity.sync_addr)?;
-    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp))
-        .await
-        .map_err(|_| RunnerError::Invalid("runner mTLS handshake timed out".into()))?
-        .map_err(|e| RunnerError::Invalid(format!("runner mTLS failed: {e}")))?;
-
-    // Verify pinned Home TLS certificate SHA-256 fingerprint before sending any frame.
-    {
-        let (_, conn) = tls.get_ref();
-        let peer_certs = conn
-            .peer_certificates()
-            .ok_or_else(|| RunnerError::Invalid("missing Home TLS certificate".into()))?;
-        let leaf = peer_certs
-            .first()
-            .ok_or_else(|| RunnerError::Invalid("empty Home TLS certificate chain".into()))?;
-        let actual_fp = wovra_net::cert_fingerprint_der(leaf.as_ref());
-        if !wovra_net::pki::constant_time_eq(actual_fp.as_bytes(), identity.home_cert_fp.as_bytes()) {
-            return Err(RunnerError::Invalid("Home TLS certificate fingerprint mismatch".into()));
-        }
-    }
+    let tls = wovra_net::client::connect_mtls_routed(identity, None).await?;
 
     let ws_url = format!("wss://{}/v1/runner", identity.sync_addr);
     let req =

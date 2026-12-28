@@ -943,6 +943,7 @@ async fn v2_verification_refuses_unbound_hosts_requires_claim_ack_and_runs_in_cl
         home_cert_pem: pki.home_cert_pem().to_owned(),
         client_cert_pem,
         client_key_pem,
+        relay: None,
     };
     let verifier = Arc::new(WorkdirRecordingVerifier { snap_bytes, observed: Arc::clone(&observed_pwds) });
     let (mut cfg, _work) =
@@ -1199,6 +1200,7 @@ async fn escaped_descendant_and_unproven_cutoff_propagate_indeterminate_never_st
         home_cert_pem: pki.home_cert_pem().to_owned(),
         client_cert_pem: cert_pem,
         client_key_pem: key_pem,
+        relay: None,
     };
     let (mut cfg_d, _) = runner_config(
         "mac-vcancel",

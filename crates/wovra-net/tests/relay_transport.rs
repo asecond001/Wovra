@@ -2,8 +2,9 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use wovra_client::{OpenConfig, WovraClient};
 use wovra_core::home::Role;
 use wovra_net::{
-    HomeServer, HomeServerConfig, NetError, PairingRelayEndpoint, QrPayloadV2, RouteSelector,
-    SessionAccessSpec, SyncClient, SyncClientOptions, pair_ack_v2, pair_begin_v2, pair_finish_v2,
+    HomeServer, HomeServerConfig, NetError, PairedIdentity, PairingRelayEndpoint, QrPayloadV2, RouteSelector,
+    SessionAccessSpec, SyncClient, SyncClientOptions, admin_approve_pairing, admin_create_invite,
+    pair_ack_v2, pair_begin_v2, pair_finish_v2,
 };
 use wovra_relay::{
     BucketSpec, HomeRegistrationKey, MuxConfig, RelayClient, RelayHomeClient, RelayRateLimitConfig,
@@ -45,7 +46,13 @@ async fn relay_pairing_v2_requires_inner_invite_and_durable_pickup_then_syncs_ov
     let invite = runtime
         .create_invite_v2(
             Some(120),
-            Some((PairingRelayEndpoint { addr: relay_addr, home_route_id: route.to_owned() }, &pair_ticket)),
+            Some((
+                PairingRelayEndpoint {
+                    relay_url: format!("ws://{relay_addr}"),
+                    home_route_id: route.to_owned(),
+                },
+                &pair_ticket,
+            )),
         )
         .unwrap();
     let pair_client = RelayClient::connect_tcp(
@@ -164,6 +171,69 @@ async fn relay_pairing_v2_requires_inner_invite_and_durable_pickup_then_syncs_ov
             .any(|block| block.text == "synced through the blind relay")
     );
     assert!(relay.metrics().active_bridged_streams > 0);
+    sync.shutdown().await;
+    home.stop().await;
+}
+
+#[tokio::test]
+async fn configured_home_issues_routes_for_pairing_and_reloads_them_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = RelayServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), Default::default()).await.unwrap();
+    let mut config = HomeServerConfig::local(dir.path().join("home"), "ws-configured-relay");
+    config.relay_url = Some(format!("ws://{}", relay.local_addr()));
+    config.advertise_host = Some("127.0.0.2".into());
+    config.project_defaults.default_allowed_paths = vec!["README.md".into()];
+    let first = HomeServer::start(config.clone()).await.unwrap();
+    let mut admin = first.runtime().issue_local_operator_identity().unwrap();
+    admin.sync_addr = admin.sync_addr.replace("127.0.0.2", "127.0.0.1");
+    let invite = admin_create_invite(&admin, Some(120)).await.unwrap();
+    let qr: QrPayloadV2 = serde_json::from_str(&invite.qr_payload).unwrap();
+    assert!(qr.endpoints.pairing_addr.starts_with("127.0.0.2:"));
+    let pairing = pair_begin_v2(&invite.qr_payload, "relay mobile", None).await.unwrap();
+    admin_approve_pairing(
+        &admin,
+        &pairing.pairing_id,
+        &pairing.short_code,
+        Some("relay-mobile"),
+        &["Read".into(), "Submit".into()],
+        SessionAccessSpec::All,
+    )
+    .await
+    .unwrap();
+    let saved_path = dir.path().join("paired.json");
+    let credentials = pair_finish_v2(&pairing, Duration::from_secs(10), None, |saved| {
+        std::fs::write(&saved_path, serde_json::to_vec(&saved.identity)?)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(credentials.identity.relay.is_some());
+    first.stop().await;
+    let home = HomeServer::start(config).await.unwrap();
+    let mut admin = home.runtime().issue_local_operator_identity().unwrap();
+    admin.sync_addr = admin.sync_addr.replace("127.0.0.2", "127.0.0.1");
+    // The production invite endpoint waits for the fresh registration and snapshot acknowledgement.
+    let fresh = admin_create_invite(&admin, Some(120)).await.unwrap();
+    let fresh: QrPayloadV2 = serde_json::from_str(&fresh.qr_payload).unwrap();
+    assert_eq!(qr.endpoints.relay, fresh.endpoints.relay);
+    let identity: PairedIdentity = serde_json::from_slice(&std::fs::read(saved_path).unwrap()).unwrap();
+    let client = Arc::new(
+        WovraClient::open_with(
+            dir.path().join("mobile.db"),
+            OpenConfig { workspace: "ws-configured-relay".into(), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    home.runtime().submit_as_operator("post-restart", "main", "reconnected over saved relay route").unwrap();
+    let sync = SyncClient::connect(Arc::clone(&client), identity, "main".into()).await.unwrap();
+    assert!(
+        client
+            .page("main", None, 20)
+            .unwrap()
+            .blocks
+            .iter()
+            .any(|block| block.text == "reconnected over saved relay route")
+    );
     sync.shutdown().await;
     home.stop().await;
 }

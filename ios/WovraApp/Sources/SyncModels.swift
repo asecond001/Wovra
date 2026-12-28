@@ -217,6 +217,7 @@ struct PairingSessionInfo: Equatable, Sendable {
     let clientKeyPem: String
     let expiresAtMs: UInt64
     var receiptAckRequired = false
+    var relay: FfiRelayCredential? = nil
 }
 
 struct PairedIdentity: Codable, Equatable, Sendable {
@@ -228,6 +229,8 @@ struct PairedIdentity: Codable, Equatable, Sendable {
     let syncAddr: String
     let homeCertFp: String
     var deviceRouteTicket: String? = nil
+    var relayURL: String? = nil
+    var relayHomeRouteID: String? = nil
 }
 
 // MARK: - Approval Models

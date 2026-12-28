@@ -8,13 +8,16 @@ use serde::Deserialize;
 use wovra_core::{
     Now,
     home::{
-        CanonicalEffectRequest, EffectKind, EffectSubject, EffectV2, HomeState, Phase, RemoteOutcome, Role,
-        binding_digest,
+        CanonicalEffectRequest, Change, EffectKind, EffectSubject, EffectV2, HomeState, Identity, Input,
+        Outcome, Phase, Receipt, Reject, RemoteOutcome, Role, binding_digest,
     },
 };
 use wovra_protocol::{
-    hex,
-    v1::{ApprovalState, EffectKindV2, EffectState, HomeMode, TaskState, VerificationTrust},
+    hex, sha256,
+    v1::{
+        self, ApprovalState, EffectKindV2, EffectState, ErrorCode, HomeMode, TaskState, Verdict,
+        VerificationTrust, envelope::Body,
+    },
 };
 
 /// Immutable contents of one external send after the approval is consumed.
@@ -42,11 +45,279 @@ impl ReviewMetadata {
 }
 
 impl HomeDb {
+    /// Opens one reviewable intent for a canonical request from the current running attempt.
+    pub fn request_external_effect_tx(
+        &mut self,
+        who: &Identity,
+        lease: &v1::LeaseRef,
+        request: CanonicalEffectRequest,
+        last_chunk: u64,
+        now: Now,
+    ) -> Result<std::result::Result<v1::EffectStatus, Reject>> {
+        let refuse = |code, message| Ok(Err(Reject::new(code, message)));
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let workspace = self.state.ws();
+        if workspace.mode != HomeMode::Active {
+            return refuse(ErrorCode::HomeReadOnly, "this Home cannot accept external effects");
+        }
+        let Some(task) = self.state.tasks.get(&lease.task).filter(|task| {
+            task.state == TaskState::Running
+                && task.active_attempt.as_deref() == Some(&lease.attempt)
+                && !task.pause_requested
+                && !task.cancel_requested
+                && task.unproven.is_empty()
+        }) else {
+            return refuse(ErrorCode::StaleLease, "there is no running attempt for this request");
+        };
+        if !self.state.active_device(who).is_some_and(|device| {
+            device.roles.contains(&Role::Execute) && device.access.covers(&task.session)
+        }) {
+            return refuse(ErrorCode::PermissionDenied, "the runner may not execute in this session");
+        }
+        if !self.state.attempts.get(&lease.attempt).is_some_and(|attempt| {
+            attempt.phase == Phase::Started
+                && attempt.runner == who.device
+                && attempt.task == task.id
+                && attempt.epoch == lease.epoch
+                && attempt.epoch == workspace.epoch
+                && attempt.fence == lease.fence
+                && now.mono_ms < attempt.expires_at
+                && last_chunk == attempt.through_chunk
+        }) {
+            return refuse(ErrorCode::StaleLease, "the external request does not match the current lease");
+        }
+        if tx.prepare_cached("SELECT 1 FROM lead_turn WHERE task_id = ?1")?.exists([&task.id])? {
+            return refuse(ErrorCode::PermissionDenied, "lead turns cannot request external effects");
+        }
+        let Ok(call_seq) = i64::try_from(request.durable_call_seq) else {
+            return refuse(ErrorCode::InvalidMessage, "external call sequence is out of range");
+        };
+        if call_seq == 0
+            || request.origin_call_id.is_empty()
+            || request.canonical_payload.is_empty()
+            || request.kind != EffectKind::ExternalRemote
+            || request.target.is_empty()
+        {
+            return refuse(ErrorCode::InvalidMessage, "a canonical ExternalRemote request is required");
+        }
+        let subject = EffectSubject::Task(task.id.clone());
+        let action_id = request.intent_key(&subject);
+        let previous = tx.query_row(
+            "SELECT e.effect_id, e.state, e.receipt FROM external_effect_origin o JOIN effect_v2 e USING (effect_id)
+             WHERE o.task_id = ?1 AND o.origin_call_id = ?2 AND o.durable_call_seq = ?3",
+            params![task.id, request.origin_call_id, call_seq],
+            |row| Ok(v1::EffectStatus {
+                action_id: row.get(0)?, state: row.get(1)?, receipt: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            }),
+        ).optional()?;
+        if let Some(previous) = previous {
+            return if previous.action_id == action_id {
+                Ok(Ok(previous))
+            } else {
+                refuse(ErrorCode::IdReused, "external call identity was used for different parameters")
+            };
+        }
+        let approval = format!("ap/{}", action_id);
+        let trust = VerificationTrust::SelfVerifiedSingleHost;
+        let expires_at_ms = now.wall_ms.saturating_add(workspace.limits.approval_ttl_ms);
+        let effect = EffectV2 {
+            action_id: action_id.clone(),
+            intent_key: action_id.clone(),
+            canonical_request: None,
+            kind: EffectKind::ExternalRemote,
+            subject,
+            session: task.session.clone(),
+            target: request.target.clone(),
+            expected_old: request.expected_old.clone(),
+            params_digest: request.canonical_params_digest(),
+            trust,
+            publish: None,
+            state: EffectState::Proposed,
+            approval: Some(approval.clone()),
+            bound_policy_generation: workspace.policy_generation,
+            bound_expires_at_ms: expires_at_ms,
+            send_gen: 0,
+            receipt: String::new(),
+        };
+        let bytes = serde_json::to_vec(&request)?;
+        let object = self.objects.put(&bytes)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO object (digest, size) VALUES (?1, ?2)",
+            params![object, bytes.len() as i64],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO object_kind (digest, kind) VALUES (?1, ?2)",
+            params![object, crate::ObjectKind::EffectRequest.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO effect_v2 (effect_id, intent_key, session, task_id, kind, state, params_digest, request_object, rev)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            params![effect.action_id, task.session, task.id, EffectKindV2::ExternalRemote as i32,
+                    EffectState::Proposed as i32, &effect.params_digest[..], object],
+        )?;
+        tx.execute(
+            "INSERT INTO external_effect_origin (task_id, origin_call_id, durable_call_seq, effect_id, attempt_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![task.id, request.origin_call_id, call_seq, effect.action_id, lease.attempt],
+        )?;
+        tx.execute(
+            "INSERT INTO approval_v2 (approval_id, effect_id, binding_digest, policy_generation, expires_at_ms, state, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![approval, effect.action_id, &binding_digest(&effect)[..], workspace.policy_generation as i64,
+                    expires_at_ms as i64, ApprovalState::Pending as i32,
+                    serde_json::json!({ "verification_trust": trust as i32 }).to_string()],
+        )?;
+        crate::jobs::commit(tx, self.fault)?;
+        Ok(Ok(v1::EffectStatus { action_id, state: EffectState::Proposed as i32, receipt: String::new() }))
+    }
+
+    /// Decisions and their original-frame receipts share the authorization transaction.
+    pub fn decide_external_effect_tx(
+        &mut self,
+        who: &Identity,
+        frame: &v1::CommandFrame,
+        decision: &v1::DecideV2,
+        now: Now,
+    ) -> Result<Body> {
+        let fail = |code, why| Ok(Body::Error(Reject::new(code, why).into_error(&frame.command_id)));
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let workspace = self.state.ws();
+        if workspace.mode != HomeMode::Active {
+            return fail(ErrorCode::HomeReadOnly, "this Home cannot accept approval decisions");
+        }
+        let Some(device) = self.state.active_device(who) else {
+            return fail(ErrorCode::Revoked, "device is not authorised");
+        };
+        if self.state.receipts.contains_key(&(who.device.clone(), frame.command_id.clone())) {
+            let replay = self
+                .state
+                .decide(&Input::Message { from: who.clone(), body: Body::Command(frame.clone()) }, now);
+            return replay
+                .send
+                .into_iter()
+                .next()
+                .map(|(_, body)| body)
+                .ok_or_else(|| StoreError::Corrupt("approval receipt produced no reply".into()));
+        }
+        if !device.roles.contains(&Role::Approve) {
+            return fail(ErrorCode::PermissionDenied, "Approve role required");
+        }
+        if decision.kind != EffectKindV2::ExternalRemote as i32 {
+            return fail(ErrorCode::Unsupported, "this Home can decide ExternalRemote approvals");
+        }
+        let row = tx.query_row(
+            "SELECT e.effect_id,e.session,e.task_id,e.state,e.params_digest,e.request_object,e.intent_key,
+                    a.state,a.binding_digest,a.policy_generation,a.expires_at_ms,a.body
+             FROM approval_v2 a JOIN effect_v2 e USING (effect_id) WHERE a.approval_id = ?1 AND e.kind = ?2",
+            params![decision.approval, EffectKindV2::ExternalRemote as i32],
+            |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?,
+                row.get::<_, i32>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?, row.get::<_, i32>(7)?, row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, i64>(9)? as u64, row.get::<_, i64>(10)? as u64, row.get::<_, String>(11)?,
+            )),
+        ).optional()?;
+        let Some((
+            action_id,
+            session,
+            Some(task_id),
+            state,
+            digest,
+            object,
+            intent_key,
+            approval_state,
+            bound_digest,
+            policy_generation,
+            expires_at_ms,
+            review,
+        )) = row
+        else {
+            return fail(ErrorCode::NotFound, "no such approval");
+        };
+        if !device.access.covers(&session)
+            || !self.state.tasks.get(&task_id).is_some_and(|task| task.session == session)
+        {
+            return fail(ErrorCode::PermissionDenied, "approval session is unavailable");
+        }
+        let request = read_request(&self.objects, &object)?;
+        let subject = EffectSubject::Task(task_id);
+        let trust = serde_json::from_str::<ReviewMetadata>(&review)?.trust();
+        let effect = EffectV2 {
+            action_id,
+            intent_key,
+            canonical_request: None,
+            kind: EffectKind::ExternalRemote,
+            subject,
+            session,
+            target: request.target.clone(),
+            expected_old: request.expected_old.clone(),
+            params_digest: request.canonical_params_digest(),
+            trust,
+            publish: None,
+            state: EffectState::Proposed,
+            approval: Some(decision.approval.clone()),
+            bound_policy_generation: policy_generation,
+            bound_expires_at_ms: expires_at_ms,
+            send_gen: 0,
+            receipt: String::new(),
+        };
+        if state != EffectState::Proposed as i32
+            || approval_state != ApprovalState::Pending as i32
+            || decision.action_id != effect.action_id
+            || request.kind != EffectKind::ExternalRemote
+            || request.intent_key(&effect.subject) != effect.intent_key
+            || effect.params_digest[..] != digest
+            || decision.params_digest != digest
+            || decision.verification_trust != trust as i32
+            || decision.expires_at_ms != expires_at_ms
+            || expires_at_ms <= now.wall_ms
+            || decision.policy_generation != policy_generation
+            || policy_generation != workspace.policy_generation
+            || binding_digest(&effect)[..] != bound_digest
+        {
+            return fail(
+                ErrorCode::VersionConflict,
+                "approval expired, was decided, or differs from the reviewed action",
+            );
+        }
+        let (next_approval, next_effect) = match Verdict::try_from(decision.verdict) {
+            Ok(Verdict::Approve) => (ApprovalState::Approved, EffectState::Authorized),
+            Ok(Verdict::Deny) => (ApprovalState::Refused, EffectState::Denied),
+            _ => return fail(ErrorCode::InvalidMessage, "approval verdict is missing"),
+        };
+        tx.execute(
+            "UPDATE approval_v2 SET state = ?2, decided_by = ?3 WHERE approval_id = ?1",
+            params![decision.approval, next_approval as i32, who.device],
+        )?;
+        tx.execute(
+            "UPDATE effect_v2 SET state = ?2, rev = rev + 1 WHERE effect_id = ?1",
+            params![decision.action_id, next_effect as i32],
+        )?;
+        let receipt = Change::Receipt(Receipt {
+            device: who.device.clone(),
+            command_id: frame.command_id.clone(),
+            digest: sha256(&frame.payload),
+            session: Some(effect.session),
+            outcome: Outcome::Accepted {
+                task: String::new(),
+                rev: 0,
+                state: TaskState::Unspecified,
+                block_id: String::new(),
+            },
+        });
+        crate::home::persist(&tx, &receipt, now)?;
+        crate::jobs::commit(tx, self.fault)?;
+        self.state.apply(&receipt);
+        Ok(Body::Accepted(v1::Accepted { command_id: frame.command_id.clone(), ..Default::default() }))
+    }
+
     pub fn list_effect_approvals(&self) -> Result<Vec<CachedApproval>> {
         let mut query = self.conn.prepare_cached(
             "SELECT a.approval_id, e.task_id, e.effect_id, e.session, e.kind, e.params_digest,
                 a.policy_generation, a.expires_at_ms, a.state, e.diff_object_sha256, e.test_log_object,
-                e.send_gen, a.body, a.decided_by, p.diff_complete, p.verification_trust
+                e.send_gen, a.body, a.decided_by, p.diff_complete, p.verification_trust, e.request_object
              FROM approval_v2 a JOIN effect_v2 e USING (effect_id)
              LEFT JOIN publish_authorization p ON p.effect_id = a.effect_id AND p.send_gen = a.consumed_send_gen
              ORDER BY a.approval_id DESC",
@@ -61,13 +332,18 @@ impl HomeDb {
                 EffectKindV2::Unspecified => continue,
             };
             let review: ReviewMetadata = serde_json::from_str(&row.get::<_, String>(12)?)?;
-            let trust: Option<i32> = row.get(15)?;
+            let trust: Option<i64> = row.get(15)?;
             let verification_trust = trust
-                .and_then(|trust| VerificationTrust::try_from(trust).ok())
+                .map(|trust| crate::jobs::VerificationTrust::from_stored(trust).to_wire())
                 .unwrap_or_else(|| review.trust());
             let diff_object_sha256: Option<String> = row.get(9)?;
             let diff_complete = row.get::<_, Option<bool>>(14)?.unwrap_or(review.diff_complete)
                 && diff_object_sha256.is_some();
+            let summary = if kind == EffectKindV2::ExternalRemote {
+                read_request(&self.objects, &row.get::<_, String>(16)?)?.target
+            } else {
+                String::new()
+            };
             let status = match ApprovalState::try_from(row.get::<_, i32>(8)?) {
                 Ok(ApprovalState::Pending) => "pending",
                 Ok(ApprovalState::Approved) => "approved",
@@ -82,7 +358,7 @@ impl HomeDb {
                 action_id: row.get(2)?,
                 session: row.get(3)?,
                 title: title.to_owned(),
-                summary: String::new(),
+                summary,
                 diff_preview: String::new(),
                 params_digest_hex: hex(&row.get::<_, Vec<u8>>(5)?),
                 policy_generation: row
@@ -172,11 +448,13 @@ impl HomeDb {
             expires_at_ms: i64,
             binding_digest: Vec<u8>,
             review: String,
+            originating_attempt: Option<String>,
         }
         let current = tx.query_row(
             "SELECT e.task_id, e.session, e.intent_key, e.params_digest, e.request_object, e.last_send_gen,
-                    a.approval_id, a.decided_by, a.policy_generation, a.expires_at_ms, a.binding_digest, a.body
-             FROM effect_v2 e JOIN approval_v2 a USING (effect_id)
+                    a.approval_id, a.decided_by, a.policy_generation, a.expires_at_ms, a.binding_digest, a.body,
+                    o.attempt_id
+             FROM effect_v2 e JOIN approval_v2 a USING (effect_id) LEFT JOIN external_effect_origin o USING (effect_id)
              WHERE e.effect_id = ?1 AND e.kind = ?2 AND e.state = ?3 AND a.state = ?4
                AND e.task_id IS NOT NULL AND a.decided_by IS NOT NULL",
             params![action_id, EffectKindV2::ExternalRemote as i32, EffectState::Authorized as i32, ApprovalState::Approved as i32],
@@ -184,6 +462,7 @@ impl HomeDb {
                 task: r.get(0)?, session: r.get(1)?, intent: r.get(2)?, digest: r.get(3)?, request: r.get(4)?,
                 send_gen: r.get(5)?, approval: r.get(6)?, approved_by: r.get(7)?, policy_generation: r.get(8)?,
                 expires_at_ms: r.get(9)?, binding_digest: r.get(10)?, review: r.get(11)?,
+                originating_attempt: r.get(12)?,
             }),
         ).optional()?;
         let Some(row) = current else { return Ok(None) };
@@ -210,6 +489,9 @@ impl HomeDb {
         else {
             return Ok(None);
         };
+        if row.originating_attempt.as_ref().is_some_and(|id| id != &attempt.id) {
+            return Ok(None);
+        }
         if !authorized || u64::try_from(row.policy_generation) != Ok(workspace.policy_generation) || u64::try_from(row.expires_at_ms).is_ok_and(|expiry| now.wall_ms >= expiry) || row.expires_at_ms <= 0
             || !self.state.devices.get(&attempt.runner).is_some_and(|runner| !runner.revoked
                 && runner.roles.contains(&Role::Execute) && runner.access.covers(&row.session))

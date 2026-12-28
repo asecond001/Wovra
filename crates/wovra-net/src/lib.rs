@@ -50,7 +50,7 @@ pub use pki::{
     HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, cert_fingerprint_der,
     detect_lan_ipv4, extract_device_identity,
 };
-pub use relay_transport::RouteSelector;
+pub use relay_transport::{RelayCredential, RelayRoute, RouteSelector, Transport};
 pub use runner_job::{
     ERR_EMPTY_WRITE_SUBSET, ERR_TASK_KIND_MISMATCH, ERR_UNSAFE_PATH, RUNNER_PROTO_SCHEMA_VERSION_V2,
     ResultKindSpec, RunnerControlFrameV2, RunnerControlMessage, RunnerFrameError, TaskKindSpec,
@@ -68,3 +68,4 @@ pub use server::{
     AuthorizedSessionsReply, DeviceSummary, FeedHead, HomeRuntime, HomeServer, HomeServerConfig, HomeStatus,
     LOCAL_OPERATOR_DEVICE, NarrowedFromAllEvent, SessionAccessSpec, parse_role, role_to_str,
 };
+pub use wovra_relay::TicketPurpose;

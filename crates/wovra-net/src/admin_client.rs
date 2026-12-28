@@ -5,9 +5,7 @@ use crate::{
     error::{NetError, Result},
     http1::send_http_request,
     pairing::{CreatedInvite, PairedIdentity, PendingPairingSummary},
-    pki::{
-        IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, mtls_client_config, server_name_for_addr,
-    },
+    pki::{IsolationProof, SignedHomeDeclaration, SignedSealedReceipt},
     runner_proto::{M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, RunnerSummary},
     server::{
         ActivateRestoreRequest, DeviceSummary, HomeStatus, ReconcileRestoreRequest, RecordIsolationRequest,
@@ -16,9 +14,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_rustls::client::TlsStream;
 use wovra_store::{DeviceHost, HostChoice, RestoreReconcile, RestoreReconciled, RestoreResolution};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,19 +23,8 @@ pub struct UploadResumeStatus {
     pub complete: bool,
 }
 
-async fn connect_mtls(identity: &PairedIdentity) -> Result<TlsStream<TcpStream>> {
-    let cfg =
-        mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
-    let connector = TlsConnector::from(cfg);
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))
-        .await
-        .map_err(|_| NetError::Network("mTLS admin TCP connect timeout".into()))??;
-    let sni = server_name_for_addr(&identity.sync_addr)?;
-    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp))
-        .await
-        .map_err(|_| NetError::Network("mTLS admin TLS handshake timeout".into()))?
-        .map_err(|e| NetError::TlsUntrusted(format!("mTLS admin handshake failed: {e}")))?;
-    Ok(tls)
+async fn connect_mtls(identity: &PairedIdentity) -> Result<TlsStream<crate::Transport>> {
+    crate::client::connect_mtls_routed(identity, None).await
 }
 
 async fn mtls_json_call(

@@ -1503,7 +1503,7 @@ public struct FfiConverterTypeFfiApproval: FfiConverterRustBuffer {
                 verificationTrust: FfiConverterString.read(from: &buf), 
                 testLogObject: FfiConverterOptionString.read(from: &buf), 
                 sendGen: FfiConverterOptionUInt64.read(from: &buf), 
-                expiresAtMs: FfiConverterUInt64.read(from: &buf), 
+                expiresAtMs: FfiConverterUInt64.read(from: &buf),
                 status: FfiConverterString.read(from: &buf), 
                 decidedBy: FfiConverterOptionString.read(from: &buf)
         )
@@ -2012,7 +2012,7 @@ public struct FfiConverterTypeFfiOfflineGrantStatus: FfiConverterRustBuffer {
         return
             try FfiOfflineGrantStatus(
                 valid: FfiConverterBool.read(from: &buf), 
-                expiresAtMs: FfiConverterUInt64.read(from: &buf), 
+                expiresAtMs: FfiConverterUInt64.read(from: &buf),
                 policyGeneration: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -2204,10 +2204,12 @@ public struct FfiPairedIdentity {
     public var clientKeyPem: String
     public var syncAddr: String
     public var homeCertFp: String
+    public var relay: FfiRelayCredential?
+    public var relayCaPem: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(workspace: String, deviceId: String, homeCertPem: String, clientCertPem: String, clientKeyPem: String, syncAddr: String, homeCertFp: String) {
+    public init(workspace: String, deviceId: String, homeCertPem: String, clientCertPem: String, clientKeyPem: String, syncAddr: String, homeCertFp: String, relay: FfiRelayCredential?, relayCaPem: String?) {
         self.workspace = workspace
         self.deviceId = deviceId
         self.homeCertPem = homeCertPem
@@ -2215,6 +2217,8 @@ public struct FfiPairedIdentity {
         self.clientKeyPem = clientKeyPem
         self.syncAddr = syncAddr
         self.homeCertFp = homeCertFp
+        self.relay = relay
+        self.relayCaPem = relayCaPem
     }
 }
 
@@ -2246,6 +2250,12 @@ extension FfiPairedIdentity: Equatable, Hashable {
         if lhs.homeCertFp != rhs.homeCertFp {
             return false
         }
+        if lhs.relay != rhs.relay {
+            return false
+        }
+        if lhs.relayCaPem != rhs.relayCaPem {
+            return false
+        }
         return true
     }
 
@@ -2257,6 +2267,8 @@ extension FfiPairedIdentity: Equatable, Hashable {
         hasher.combine(clientKeyPem)
         hasher.combine(syncAddr)
         hasher.combine(homeCertFp)
+        hasher.combine(relay)
+        hasher.combine(relayCaPem)
     }
 }
 
@@ -2275,7 +2287,9 @@ public struct FfiConverterTypeFfiPairedIdentity: FfiConverterRustBuffer {
                 clientCertPem: FfiConverterString.read(from: &buf), 
                 clientKeyPem: FfiConverterString.read(from: &buf), 
                 syncAddr: FfiConverterString.read(from: &buf), 
-                homeCertFp: FfiConverterString.read(from: &buf)
+                homeCertFp: FfiConverterString.read(from: &buf),
+                relay: FfiConverterOptionTypeFfiRelayCredential.read(from: &buf),
+                relayCaPem: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -2287,6 +2301,8 @@ public struct FfiConverterTypeFfiPairedIdentity: FfiConverterRustBuffer {
         FfiConverterString.write(value.clientKeyPem, into: &buf)
         FfiConverterString.write(value.syncAddr, into: &buf)
         FfiConverterString.write(value.homeCertFp, into: &buf)
+        FfiConverterOptionTypeFfiRelayCredential.write(value.relay, into: &buf)
+        FfiConverterOptionString.write(value.relayCaPem, into: &buf)
     }
 }
 
@@ -2385,10 +2401,11 @@ public struct FfiPairingSession {
     public var syncAddr: String
     public var clientKeyPem: String
     public var expiresAtMs: UInt64
+    public var relay: FfiRelayCredential?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(pairingId: String, workspace: String, homeCertFp: String, shortCode: String, pairingAddr: String, syncAddr: String, clientKeyPem: String, expiresAtMs: UInt64) {
+    public init(pairingId: String, workspace: String, homeCertFp: String, shortCode: String, pairingAddr: String, syncAddr: String, clientKeyPem: String, expiresAtMs: UInt64, relay: FfiRelayCredential?) {
         self.pairingId = pairingId
         self.workspace = workspace
         self.homeCertFp = homeCertFp
@@ -2397,6 +2414,7 @@ public struct FfiPairingSession {
         self.syncAddr = syncAddr
         self.clientKeyPem = clientKeyPem
         self.expiresAtMs = expiresAtMs
+        self.relay = relay
     }
 }
 
@@ -2431,6 +2449,9 @@ extension FfiPairingSession: Equatable, Hashable {
         if lhs.expiresAtMs != rhs.expiresAtMs {
             return false
         }
+        if lhs.relay != rhs.relay {
+            return false
+        }
         return true
     }
 
@@ -2443,6 +2464,7 @@ extension FfiPairingSession: Equatable, Hashable {
         hasher.combine(syncAddr)
         hasher.combine(clientKeyPem)
         hasher.combine(expiresAtMs)
+        hasher.combine(relay)
     }
 }
 
@@ -2457,12 +2479,13 @@ public struct FfiConverterTypeFfiPairingSession: FfiConverterRustBuffer {
             try FfiPairingSession(
                 pairingId: FfiConverterString.read(from: &buf), 
                 workspace: FfiConverterString.read(from: &buf), 
-                homeCertFp: FfiConverterString.read(from: &buf), 
+                homeCertFp: FfiConverterString.read(from: &buf),
                 shortCode: FfiConverterString.read(from: &buf), 
                 pairingAddr: FfiConverterString.read(from: &buf), 
                 syncAddr: FfiConverterString.read(from: &buf), 
                 clientKeyPem: FfiConverterString.read(from: &buf), 
-                expiresAtMs: FfiConverterUInt64.read(from: &buf)
+                expiresAtMs: FfiConverterUInt64.read(from: &buf),
+                relay: FfiConverterOptionTypeFfiRelayCredential.read(from: &buf)
         )
     }
 
@@ -2475,6 +2498,7 @@ public struct FfiConverterTypeFfiPairingSession: FfiConverterRustBuffer {
         FfiConverterString.write(value.syncAddr, into: &buf)
         FfiConverterString.write(value.clientKeyPem, into: &buf)
         FfiConverterUInt64.write(value.expiresAtMs, into: &buf)
+        FfiConverterOptionTypeFfiRelayCredential.write(value.relay, into: &buf)
     }
 }
 
@@ -2706,6 +2730,84 @@ public func FfiConverterTypeFfiQueuedBubble_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiQueuedBubble_lower(_ value: FfiQueuedBubble) -> RustBuffer {
     return FfiConverterTypeFfiQueuedBubble.lower(value)
+}
+
+
+public struct FfiRelayCredential {
+    public var relayUrl: String
+    public var homeRouteId: String
+    public var ticket: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(relayUrl: String, homeRouteId: String, ticket: String) {
+        self.relayUrl = relayUrl
+        self.homeRouteId = homeRouteId
+        self.ticket = ticket
+    }
+}
+
+#if compiler(>=6)
+extension FfiRelayCredential: Sendable {}
+#endif
+
+
+extension FfiRelayCredential: Equatable, Hashable {
+    public static func ==(lhs: FfiRelayCredential, rhs: FfiRelayCredential) -> Bool {
+        if lhs.relayUrl != rhs.relayUrl {
+            return false
+        }
+        if lhs.homeRouteId != rhs.homeRouteId {
+            return false
+        }
+        if lhs.ticket != rhs.ticket {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(relayUrl)
+        hasher.combine(homeRouteId)
+        hasher.combine(ticket)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiRelayCredential: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiRelayCredential {
+        return
+            try FfiRelayCredential(
+                relayUrl: FfiConverterString.read(from: &buf),
+                homeRouteId: FfiConverterString.read(from: &buf),
+                ticket: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiRelayCredential, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.relayUrl, into: &buf)
+        FfiConverterString.write(value.homeRouteId, into: &buf)
+        FfiConverterString.write(value.ticket, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRelayCredential_lift(_ buf: RustBuffer) throws -> FfiRelayCredential {
+    return try FfiConverterTypeFfiRelayCredential.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRelayCredential_lower(_ value: FfiRelayCredential) -> RustBuffer {
+    return FfiConverterTypeFfiRelayCredential.lower(value)
 }
 
 
@@ -4706,6 +4808,30 @@ fileprivate struct FfiConverterOptionTypeFfiApproval: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiRelayCredential: FfiConverterRustBuffer {
+    typealias SwiftType = FfiRelayCredential?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiRelayCredential.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiRelayCredential.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiSessionDirectory: FfiConverterRustBuffer {
     typealias SwiftType = FfiSessionDirectory?
 
@@ -4954,9 +5080,10 @@ fileprivate struct FfiConverterSequenceTypeFfiSyncEvent: FfiConverterRustBuffer 
 /**
  * The platform calls this once the credential is durable.
  */
-public func ffiPairAckV2(session: FfiPairingSession)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+public func ffiPairAckV2(session: FfiPairingSession, relayCaPem: String?)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_func_ffi_pair_ack_v2(
-        FfiConverterTypeFfiPairingSession_lower(session),$0
+        FfiConverterTypeFfiPairingSession_lower(session),
+        FfiConverterOptionString.lower(relayCaPem),$0
     )
 }
 }
@@ -4968,11 +5095,12 @@ public func ffiPairBegin(qrPayload: String, deviceName: String)throws  -> FfiPai
     )
 })
 }
-public func ffiPairBeginV2(qrPayload: String, deviceName: String)throws  -> FfiPairingSession  {
+public func ffiPairBeginV2(qrPayload: String, deviceName: String, relayCaPem: String?)throws  -> FfiPairingSession  {
     return try  FfiConverterTypeFfiPairingSession_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_func_ffi_pair_begin_v2(
         FfiConverterString.lower(qrPayload),
-        FfiConverterString.lower(deviceName),$0
+        FfiConverterString.lower(deviceName),
+        FfiConverterOptionString.lower(relayCaPem),$0
     )
 })
 }
@@ -4986,10 +5114,11 @@ public func ffiPairFinish(session: FfiPairingSession)throws  -> FfiPairedIdentit
 /**
  * Returns the credential to the platform's secure store without acknowledging it.
  */
-public func ffiPairPickupV2(session: FfiPairingSession)throws  -> FfiPairingCredentialsV2  {
+public func ffiPairPickupV2(session: FfiPairingSession, relayCaPem: String?)throws  -> FfiPairingCredentialsV2  {
     return try  FfiConverterTypeFfiPairingCredentialsV2_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_func_ffi_pair_pickup_v2(
-        FfiConverterTypeFfiPairingSession_lower(session),$0
+        FfiConverterTypeFfiPairingSession_lower(session),
+        FfiConverterOptionString.lower(relayCaPem),$0
     )
 })
 }
@@ -5009,19 +5138,19 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_wovra_ffi_checksum_func_ffi_pair_ack_v2() != 50245) {
+    if (uniffi_wovra_ffi_checksum_func_ffi_pair_ack_v2() != 2368) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_func_ffi_pair_begin() != 20621) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_wovra_ffi_checksum_func_ffi_pair_begin_v2() != 34235) {
+    if (uniffi_wovra_ffi_checksum_func_ffi_pair_begin_v2() != 8815) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_func_ffi_pair_finish() != 13447) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_wovra_ffi_checksum_func_ffi_pair_pickup_v2() != 1555) {
+    if (uniffi_wovra_ffi_checksum_func_ffi_pair_pickup_v2() != 2847) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_authorized_session_directory() != 10457) {

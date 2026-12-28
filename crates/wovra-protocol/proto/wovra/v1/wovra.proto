@@ -935,6 +935,10 @@ message EffectRequestV2 {
   VerificationTrust verification_trust = 7;
   string checkpoint = 8;
   uint64 last_chunk = 9;
+  // Canonical ExternalRemote parameters. Home computes and binds the digest itself.
+  bytes canonical_payload = 10;
+  string origin_call_id = 11;
+  uint64 durable_call_seq = 12;
 }
 
 message DirectReply {

@@ -1440,6 +1440,7 @@ fn two_phase_effect_v2_forbids_reuse_and_separates_publish_gate() {
             checkpoint: "cp".into(),
             last_chunk: 0,
             verification_trust: VerificationTrust::IndependentVerified as i32,
+            ..Default::default()
         }),
     );
     assert_eq!(error_of(&d_forbid), Some(ErrorCode::PermissionDenied));
@@ -1978,6 +1979,7 @@ fn astra_p0_2_lead_tasks_denied_external_effects_and_home_computes_canonical_int
             checkpoint: "cp".into(),
             last_chunk: 0,
             verification_trust: VerificationTrust::IndependentVerified as i32,
+            ..Default::default()
         }),
     );
     assert_eq!(error_of(&d_lead_wire), Some(ErrorCode::PermissionDenied));
@@ -3286,6 +3288,7 @@ fn astra_r2_p0_2_digest_only_wire_effect_and_zero_durable_call_seq_refused() {
             checkpoint: "cp1".into(),
             last_chunk: 0,
             verification_trust: VerificationTrust::IndependentVerified as i32,
+            ..Default::default()
         }),
     );
     assert_eq!(error_of(&d_wire), Some(ErrorCode::InvalidMessage));

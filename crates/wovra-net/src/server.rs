@@ -68,16 +68,16 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wovra_core::{
     Now,
     home::{
-        Access, Action, Change, Decision, Device, Identity, Input, Limits, RemoteOutcome, Role, Workspace,
-        can_read,
+        Access, Action, CanonicalEffectRequest, Change, Decision, Device, EffectKind, Identity, Input,
+        Limits, RemoteOutcome, Role, Workspace, can_read,
     },
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, FEATURE_COMPACTED_BATCH, FEATURE_VERIFICATION_JOB_V2, Feed, check_negotiated, decode,
-    encode, envelope, freeze_command, hex, sha256, thaw_command,
+    DEFAULT_MAX_FRAME, FEATURE_COMPACTED_BATCH, FEATURE_EFFECT_V2, FEATURE_VERIFICATION_JOB_V2, Feed,
+    check_negotiated, decode, encode, envelope, freeze_command, hex, sha256, thaw_command,
     v1::{self, ApprovalState, ErrorCode, HomeMode, TaskState, Verdict, command::Kind, envelope::Body},
 };
-use wovra_relay::{RedactedTicket, RelayHomeClient, TicketPurpose};
+use wovra_relay::RedactedTicket;
 use wovra_store::{
     BackupCreateSummary, CachedApproval, CommitVerificationOutcome, CommitVerificationParams, DeviceHost,
     DispatchRequest, Durability, HomeDb, HostChoice, IsolationProofRecord, JobRenewOutcome, JobReport,
@@ -89,6 +89,11 @@ use wovra_store::{
 
 pub const LOCAL_OPERATOR_DEVICE: &str = "home-local";
 const LEGACY_RESTORE_DISABLED: &str = "ConfirmIsolation is gone. Record isolation proof, reconcile restored state, then activate the restored Home.";
+
+#[path = "home_relay.rs"]
+mod home_relay;
+
+use home_relay::ConfiguredHomeRelay;
 
 /// Explicit session access scope (empty `Only` NEVER escalates to `All`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +160,8 @@ pub struct HomeServerConfig {
     pub external_effect_executor: Arc<ExternalEffectExecutor>,
     /// Trusted Mac-only verification commands mapped to the verified toolchain digest.
     pub mac_only_verification: BTreeMap<String, String>,
+    pub relay_url: Option<String>,
+    pub relay_ca_pem: Option<String>,
 }
 
 impl HomeServerConfig {
@@ -182,6 +189,8 @@ impl HomeServerConfig {
             draining_for_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             external_effect_executor: Arc::new(ExternalEffectExecutor::default()),
             mac_only_verification: BTreeMap::new(),
+            relay_url: None,
+            relay_ca_pem: None,
         }
     }
 
@@ -370,6 +379,7 @@ struct ActiveRunnerConn {
 
 /// Says that a report has arrived, and waits for the word to go on.
 type ReportGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+type SyncCommandGate = (ReportGate, tokio::sync::oneshot::Sender<()>);
 
 /// What a runner says about itself, as text with everything or as a short heartbeat.
 enum RunnerReport {
@@ -383,6 +393,13 @@ struct RunnerOrigin<'a> {
     negotiated: &'a BTreeSet<String>,
     tx: &'a mpsc::Sender<RunnerWsOut>,
     ctrl_tx: &'a mpsc::UnboundedSender<ControlMsg>,
+}
+
+#[derive(Clone, Copy)]
+enum MessageOrigin {
+    Operator,
+    Sync(u64),
+    Runner(u64),
 }
 
 impl RunnerOrigin<'_> {
@@ -413,6 +430,8 @@ pub struct HomeRuntime {
     verification_timeout_ms: u64,
     project_defaults: ProjectTaskDefaults,
     mac_only_verification: BTreeMap<String, String>,
+    external_effect_executor: Arc<ExternalEffectExecutor>,
+    configured_relay: Option<ConfiguredHomeRelay>,
     db: Mutex<HomeDb>,
     pki: Arc<HomePki>,
     pairing_addr: String,
@@ -454,6 +473,7 @@ pub struct HomeRuntime {
     held_verify_leases_for_test: Mutex<Vec<(String, RunnerControlFrame)>>,
     /// Test-only: holds up the next runner report between its arrival and its commit.
     runner_report_gate_for_test: Mutex<Option<ReportGate>>,
+    sync_command_gate_for_test: Mutex<Option<SyncCommandGate>>,
     /// Shared update-draining flag blocking new submits & queued lease dispatch (P0-2).
     draining_for_update: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -569,6 +589,7 @@ impl HomeRuntime {
             client_key_pem,
             sync_addr: self.sync_addr.clone(),
             home_cert_fp: self.pki.home_cert_fp().to_owned(),
+            relay: None,
         })
     }
 
@@ -650,6 +671,30 @@ impl HomeRuntime {
         Ok(invite)
     }
 
+    async fn create_configured_invite(&self, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
+        let Some(relay) = self.configured_relay.as_ref() else {
+            return self.create_invite_v2(ttl_secs, None);
+        };
+        let ttl_secs = ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
+        if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl_secs) {
+            return Err(NetError::Invalid("pairing invite TTL is out of range".into()));
+        }
+        let (secret, record) = wovra_relay::TicketIssuer::issue_pairing_ticket(
+            format!("pair-{}", hex(&random_bytes(16)?)),
+            1,
+            ttl_secs * 1_000,
+            self.wall_ms(),
+            4,
+        )
+        .map_err(|error| NetError::Invalid(error.to_string()))?;
+        {
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            db.save_pairing_relay_ticket(&record.ticket_id, &serde_json::to_string(&record)?)?;
+        }
+        relay.sync().await?;
+        self.create_invite_v2(Some(ttl_secs), Some((relay.route.clone(), &secret)))
+    }
+
     /// Operator approves a pending pairing request after verifying the 6-digit SAS short code.
     /// Runs target-pending verification, invite consumption, `AddDevice`, approved pickup record,
     /// AND sibling-pending terminal rejection inside ONE `BEGIN IMMEDIATE` SQLite transaction.
@@ -697,7 +742,7 @@ impl HomeRuntime {
         }
 
         // Pre-validate CSR and issue certificate before acquiring DB lock (re-verified inside tx!).
-        let csr_pem_preview = {
+        let (csr_pem_preview, supports_pickup) = {
             let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let rows = db.load_pairing_sessions()?;
             let raw = rows
@@ -714,8 +759,30 @@ impl HomeRuntime {
                     "short code mismatch — possible MITM or mistyped code".into(),
                 ));
             }
-            rec.csr_pem
+            (rec.csr_pem, rec.receipt_ack)
         };
+        let configured_ticket =
+            if self.configured_relay.is_some() && supports_pickup && device_route_ticket.is_none() {
+                Some(
+                    wovra_relay::TicketIssuer::issue_device_ticket(
+                        format!("device-{}", hex(&random_bytes(16)?)),
+                        1,
+                        None,
+                        32,
+                    )
+                    .map_err(|error| NetError::Invalid(error.to_string()))?,
+                )
+            } else {
+                None
+            };
+        let device_route_ticket =
+            device_route_ticket.or(configured_ticket.as_ref().map(|(ticket, _)| ticket));
+        let configured_record =
+            configured_ticket.as_ref().map(|(_, record)| serde_json::to_string(record)).transpose()?;
+        let relay_record = configured_ticket
+            .as_ref()
+            .zip(configured_record.as_deref())
+            .map(|((_, record), body)| (record.ticket_id.as_str(), body));
         let client_cert_pem = self.pki.issue_client_cert_from_csr(&csr_pem_preview, &device_id)?;
         let home_cert_pem = self.pki.home_cert_pem().to_owned();
         let sync_addr = self.sync_addr.clone();
@@ -731,57 +798,61 @@ impl HomeRuntime {
             let now = self.now();
             let now_ms = now.wall_ms;
             let device_for_tx = device.clone();
-            let res = db.approve_pairing_tx(pairing_id, now, |target_raw, all_rows| {
-                let target: PairingRecord = serde_json::from_str(target_raw)?;
-                if !matches!(target.outcome, PairingOutcome::Pending) {
-                    return Err(wovra_store::StoreError::Corrupt(
-                        "pairing request is no longer pending".into(),
-                    ));
-                }
-                if now_ms >= target.expires_at_ms {
-                    return Err(wovra_store::StoreError::Corrupt("pairing request expired".into()));
-                }
-                if !constant_time_eq(target.short_code.as_bytes(), short_code_trimmed.as_bytes()) {
-                    return Err(wovra_store::StoreError::Corrupt(
-                        "short code mismatch — possible MITM or mistyped code".into(),
-                    ));
-                }
-                if target.csr_pem != csr_pem_preview {
-                    return Err(wovra_store::StoreError::Corrupt("pairing CSR changed concurrently".into()));
-                }
-                if device_route_ticket.is_some() && !target.receipt_ack {
-                    return Err(wovra_store::StoreError::Corrupt(
-                        "device route tickets require receipt ACK support".into(),
-                    ));
-                }
-                let invite_id = target.invite_id.clone();
-                let mut updates = Vec::new();
-                let mut records = Vec::new();
-                for (pid, raw) in all_rows {
-                    let Ok(mut rec) = serde_json::from_str::<PairingRecord>(raw) else {
-                        continue;
-                    };
-                    if pid == pairing_id {
-                        rec.outcome = PairingOutcome::Approved {
-                            device_id: device_for_tx.id.clone(),
-                            client_cert_pem: client_cert_pem.clone(),
-                            home_cert_pem: home_cert_pem.clone(),
-                            sync_addr: sync_addr.clone(),
-                        };
-                        rec.device_route_ticket =
-                            device_route_ticket.map(|ticket| ticket.expose_secret().to_owned());
-                        let body = serde_json::to_string(&rec)?;
-                        updates.push((pid.clone(), body));
-                        records.push(rec);
-                    } else if rec.invite_id == invite_id && matches!(rec.outcome, PairingOutcome::Pending) {
-                        rec.outcome = PairingOutcome::Rejected("invite already consumed".into());
-                        let body = serde_json::to_string(&rec)?;
-                        updates.push((pid.clone(), body));
-                        records.push(rec);
+            let res =
+                db.approve_pairing_with_relay_tx(pairing_id, now, relay_record, |target_raw, all_rows| {
+                    let target: PairingRecord = serde_json::from_str(target_raw)?;
+                    if !matches!(target.outcome, PairingOutcome::Pending) {
+                        return Err(wovra_store::StoreError::Corrupt(
+                            "pairing request is no longer pending".into(),
+                        ));
                     }
-                }
-                Ok((invite_id, device_for_tx, updates, records))
-            });
+                    if now_ms >= target.expires_at_ms {
+                        return Err(wovra_store::StoreError::Corrupt("pairing request expired".into()));
+                    }
+                    if !constant_time_eq(target.short_code.as_bytes(), short_code_trimmed.as_bytes()) {
+                        return Err(wovra_store::StoreError::Corrupt(
+                            "short code mismatch — possible MITM or mistyped code".into(),
+                        ));
+                    }
+                    if target.csr_pem != csr_pem_preview {
+                        return Err(wovra_store::StoreError::Corrupt(
+                            "pairing CSR changed concurrently".into(),
+                        ));
+                    }
+                    if device_route_ticket.is_some() && !target.receipt_ack {
+                        return Err(wovra_store::StoreError::Corrupt(
+                            "device route tickets require receipt ACK support".into(),
+                        ));
+                    }
+                    let invite_id = target.invite_id.clone();
+                    let mut updates = Vec::new();
+                    let mut records = Vec::new();
+                    for (pid, raw) in all_rows {
+                        let Ok(mut rec) = serde_json::from_str::<PairingRecord>(raw) else {
+                            continue;
+                        };
+                        if pid == pairing_id {
+                            rec.outcome = PairingOutcome::Approved {
+                                device_id: device_for_tx.id.clone(),
+                                client_cert_pem: client_cert_pem.clone(),
+                                home_cert_pem: home_cert_pem.clone(),
+                                sync_addr: sync_addr.clone(),
+                            };
+                            rec.device_route_ticket =
+                                device_route_ticket.map(|ticket| ticket.expose_secret().to_owned());
+                            let body = serde_json::to_string(&rec)?;
+                            updates.push((pid.clone(), body));
+                            records.push(rec);
+                        } else if rec.invite_id == invite_id && matches!(rec.outcome, PairingOutcome::Pending)
+                        {
+                            rec.outcome = PairingOutcome::Rejected("invite already consumed".into());
+                            let body = serde_json::to_string(&rec)?;
+                            updates.push((pid.clone(), body));
+                            records.push(rec);
+                        }
+                    }
+                    Ok((invite_id, device_for_tx, updates, records))
+                });
             res.map_err(|e| match e {
                 wovra_store::StoreError::StaleWriter { .. } => NetError::Store(e),
                 other => NetError::PairingFailed(other.to_string()),
@@ -1673,6 +1744,44 @@ impl HomeRuntime {
         Ok(outcome)
     }
 
+    fn request_external_effect(
+        &self,
+        db: &mut HomeDb,
+        who: &Identity,
+        message: &v1::EffectRequestV2,
+    ) -> Result<Body> {
+        let fail = |code, why: &str| {
+            Ok(Body::Error(wovra_core::home::Reject::new(code, why).into_error(&message.action_id)))
+        };
+        let Some(lease) = &message.r#ref else {
+            return fail(ErrorCode::InvalidMessage, "an active task lease is required");
+        };
+        if message.kind != v1::EffectKindV2::ExternalRemote as i32 {
+            return fail(ErrorCode::PermissionDenied, "a running task can request only ExternalRemote");
+        }
+        let request = CanonicalEffectRequest {
+            kind: EffectKind::ExternalRemote,
+            target: message.target.clone(),
+            expected_old: message.expected_old.clone(),
+            canonical_payload: message.canonical_payload.clone(),
+            origin_call_id: message.origin_call_id.clone(),
+            durable_call_seq: message.durable_call_seq,
+        };
+        if message.params_digest != request.canonical_params_digest()
+            || request.origin_call_id.is_empty()
+            || request.durable_call_seq == 0
+        {
+            return fail(ErrorCode::InvalidMessage, "a bound canonical external request is required");
+        }
+        if self.external_effect_executor.prepare(&request).is_err() {
+            return fail(ErrorCode::InvalidMessage, "unsupported canonical HTTP request");
+        }
+        Ok(match db.request_external_effect_tx(who, lease, request, message.last_chunk, self.now())? {
+            Ok(status) => Body::EffectStatus(status),
+            Err(refusal) => Body::Error(refusal.into_error(&message.action_id)),
+        })
+    }
+
     /// Drives periodic lease expiration, heartbeat timeout, verification reassignment, and queued task dispatch.
     pub fn tick(&self) -> Result<()> {
         let now = self.now();
@@ -2497,6 +2606,23 @@ impl HomeRuntime {
         }
     }
 
+    /// Test-only: holds a received Sync command before it can acquire the dispatch lock.
+    #[doc(hidden)]
+    pub fn hold_next_sync_command_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+        let (go_on, resume) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished) = tokio::sync::oneshot::channel();
+        *self.sync_command_gate_for_test.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(((arrived_tx, resume), finished_tx));
+        (arrived, go_on, finished)
+    }
+
     /// If `conn_id` is the connection its runner takes work on, forgets that together with all
     /// it reported. Another connection of the same device is not affected.
     fn unroute_locked(&self, db: &mut HomeDb, device_id: &str, conn_id: u64) {
@@ -3280,11 +3406,13 @@ impl HomeRuntime {
                     VerificationJobReleaseReason::Stopped => ReleaseEvidence::Stopped,
                     VerificationJobReleaseReason::Indeterminate => ReleaseEvidence::Indeterminate,
                 };
-                if let ReleaseOutcome::Refused(reason) = db.release_verification_job(
+                let owns_live_connection = self.runner_generation(&identity.device)? == Some(origin.conn_id);
+                if let ReleaseOutcome::Refused(reason) = db.release_verification_job_for_connection(
                     &release.job.assignment_id,
                     release.job.job_gen,
                     &identity.device,
                     evidence,
+                    owns_live_connection,
                     now,
                 )? {
                     return Err(NetError::PermissionDenied(format!("{reason:?}")));
@@ -3565,14 +3693,58 @@ impl HomeRuntime {
     }
 
     fn process_home_message(&self, from: &Identity, body: Body) -> Result<HomeDispatch> {
-        self.process_home_message_with_generation(from, body, None)
+        self.process_home_message_from(from, body, MessageOrigin::Operator)
     }
 
-    fn process_home_message_with_generation(
+    fn check_sync_generation(&self, device: &str, generation: u64) -> Result<()> {
+        let conns = self.conns.lock().map_err(|_| NetError::Storage("sync connections poisoned".into()))?;
+        if conns.iter().any(|conn| conn.device_id == device && conn.conn_id == generation) {
+            Ok(())
+        } else {
+            Err(NetError::PermissionDenied("this Sync connection was replaced".into()))
+        }
+    }
+
+    // Called with the database locked. Connection takeover uses the same lock.
+    fn check_message_origin(
+        &self,
+        db: &HomeDb,
+        from: &Identity,
+        body: &Body,
+        origin: MessageOrigin,
+    ) -> Result<()> {
+        match origin {
+            MessageOrigin::Sync(generation) => {
+                self.check_sync_generation(&from.device, generation)?;
+                if runner_only(body) {
+                    return Err(NetError::PermissionDenied("runners report on /v1/runner".into()));
+                }
+            }
+            MessageOrigin::Runner(generation) => {
+                let historical_stop = matches!(body, Body::AttemptReport(report)
+                    if report.r#ref.as_ref().and_then(|lease| db.state().attempts.get(&lease.attempt))
+                        .is_some_and(|attempt| attempt.phase == wovra_core::home::Phase::Closed));
+                if matches!(body, Body::Renew(_) | Body::EffectRequestV2(_))
+                    || !matches!(body, Body::Hello(_) | Body::Query(_))
+                        && !historical_stop
+                        && self.runner_generation(&from.device)?.is_some()
+                {
+                    self.check_runner_generation(&from.device, generation)?;
+                }
+            }
+            MessageOrigin::Operator if runner_only(body) => {
+                return Err(NetError::PermissionDenied("runners report on /v1/runner".into()));
+            }
+            MessageOrigin::Operator => {}
+        }
+        Ok(())
+    }
+
+    fn process_home_message_from(
         &self,
         from: &Identity,
         body: Body,
-        runner_generation: Option<u64>,
+        origin: MessageOrigin,
     ) -> Result<HomeDispatch> {
         if let Body::Command(ref frame) = body
             && matches!(thaw_command(&frame.payload), Ok(Kind::ConfirmIsolation(_)))
@@ -3606,6 +3778,7 @@ impl HomeRuntime {
         {
             let should_enrich = {
                 let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                self.check_message_origin(&db, from, &body, origin)?;
                 let (may_enrich, reply) = db.preflight_submit(from, frame, &s.session)?;
                 if let Some(reply) = reply {
                     return Ok(HomeDispatch::with_replies(reply.send));
@@ -3652,6 +3825,7 @@ impl HomeRuntime {
                         // the receipt before returning policy/baseline error!
                         let mut db =
                             self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                        self.check_message_origin(&db, from, &body, origin)?;
                         let (_, reply) = db.preflight_submit(from, frame, &s.session)?;
                         if let Some(reply) = reply {
                             return Ok(HomeDispatch::with_replies(reply.send));
@@ -3684,9 +3858,18 @@ impl HomeRuntime {
         // Acquire DB lock BEFORE reading clock so expiration/decision ordering is strictly serialized.
         let (d, before_access, known_sessions, policy_gen_after, cancelled_verifications) = {
             let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-            if let (Body::Renew(_), Some(generation)) = (&body, runner_generation) {
-                self.check_runner_generation(&from.device, generation)?;
+            self.check_message_origin(&db, from, &body, origin)?;
+            if let Body::Command(frame) = &body
+                && let Ok(Kind::DecideV2(decision)) = thaw_command(&frame.payload)
+            {
+                let reply = db.decide_external_effect_tx(from, frame, &decision, self.now())?;
+                return Ok(HomeDispatch::with_replies(vec![(from.device.clone(), reply)]));
             }
+            if let Body::EffectRequestV2(message) = &body {
+                let reply = self.request_external_effect(&mut db, from, message)?;
+                return Ok(HomeDispatch::with_replies(vec![(from.device.clone(), reply)]));
+            }
+            let offer_effect_v2 = matches!(&body, Body::Hello(hello) if hello.features.iter().any(|feature| feature == FEATURE_EFFECT_V2));
             let draining = self.is_draining_for_update();
             db.set_dispatch_paused(draining);
             // P0-2: Re-check draining flag INSIDE the DB lock for ANY new Submit command
@@ -3785,7 +3968,7 @@ impl HomeRuntime {
             // `verify_cmd`, `engine`, `min_isolation`, AND `core_needs` BEFORE `wovra-core` dispatches!
             // Uses `Input::SubmitEnriched` so `wovra-core` enforces exact engine/isolation/model routing
             // immediately while preserving `original_digest` on the client's receipt!
-            let d = if let Some((command_id, original_digest, mut s, frozen_base, live_policy)) =
+            let mut d = if let Some((command_id, original_digest, mut s, frozen_base, live_policy)) =
                 maybe_plain_submit
             {
                 let engine = s
@@ -3899,6 +4082,13 @@ impl HomeRuntime {
                 let input = checked_submit.unwrap_or(Input::Message { from: from.clone(), body });
                 db.handle(&input, now)?
             };
+            if offer_effect_v2 {
+                for (_, reply) in &mut d.send {
+                    if let Body::Welcome(welcome) = reply {
+                        welcome.features.push(FEATURE_EFFECT_V2.into());
+                    }
+                }
+            }
 
             let mut cancelled_verifications: Vec<(String, RunnerControlFrame)> = Vec::new();
             for c in &d.changes {
@@ -4257,6 +4447,7 @@ impl HomeRuntime {
                             PairFinishResponse {
                                 status: "expired".into(),
                                 device_route_ticket: None,
+                                relay: None,
                                 device_id: None,
                                 home_cert_pem: None,
                                 client_cert_pem: None,
@@ -4276,6 +4467,7 @@ impl HomeRuntime {
                             PairFinishResponse {
                                 status: "pending".into(),
                                 device_route_ticket: None,
+                                relay: None,
                                 device_id: None,
                                 home_cert_pem: None,
                                 client_cert_pem: None,
@@ -4293,6 +4485,7 @@ impl HomeRuntime {
                             PairFinishResponse {
                                 status: "rejected".into(),
                                 device_route_ticket: None,
+                                relay: None,
                                 device_id: None,
                                 home_cert_pem: None,
                                 client_cert_pem: None,
@@ -4312,6 +4505,11 @@ impl HomeRuntime {
                         let resp = PairFinishResponse {
                             status: "approved".into(),
                             device_route_ticket: rec.device_route_ticket.clone(),
+                            relay: rec
+                                .device_route_ticket
+                                .as_ref()
+                                .and(self.configured_relay.as_ref())
+                                .map(|relay| relay.route.clone()),
                             device_id: Some(device_id.clone()),
                             home_cert_pem: Some(home_cert_pem.clone()),
                             client_cert_pem: Some(client_cert_pem.clone()),
@@ -4358,6 +4556,9 @@ pub struct HomeServer {
 
 impl HomeServer {
     pub async fn start(cfg: HomeServerConfig) -> Result<Self> {
+        if let Some(url) = &cfg.relay_url {
+            crate::RelayRoute { relay_url: url.clone(), home_route_id: "unregistered".into() }.validate()?;
+        }
         fs::create_dir_all(&cfg.home_dir)?;
 
         // P1-1: Perform ALL fallible setup (PKI, TLS config, TCP port binding) BEFORE acquiring
@@ -4422,7 +4623,7 @@ impl HomeServer {
         let hb_timeout_ms = cfg.heartbeat_timeout_ms.max(100);
         let lease_ttl_ms = cfg.lease_ttl_ms.max(200);
         let now = Now { mono_ms: 0, wall_ms: now_wall_ms() };
-        let db = HomeDb::open_and_takeover(
+        let mut db = HomeDb::open_and_takeover(
             &cfg.home_dir,
             Durability::Full,
             move || {
@@ -4452,6 +4653,13 @@ impl HomeServer {
             },
             now,
         )?;
+        let (configured_relay, relay_controller) = if let Some(url) = cfg.relay_url.as_ref() {
+            let (relay, controller) =
+                ConfiguredHomeRelay::new(&mut db, &cfg.home_dir, url, cfg.relay_ca_pem.clone())?;
+            (Some(relay), Some(controller))
+        } else {
+            (None, None)
+        };
 
         if cfg.persist_ports {
             let persisted = PersistedPorts { pairing_port: p_local.port(), sync_port: s_local.port() };
@@ -4495,6 +4703,8 @@ impl HomeServer {
             verification_timeout_ms,
             project_defaults: cfg.project_defaults.clone(),
             mac_only_verification: cfg.mac_only_verification.clone(),
+            external_effect_executor: Arc::clone(&cfg.external_effect_executor),
+            configured_relay,
             db: Mutex::new(db),
             pki: Arc::clone(&pki),
             pairing_addr,
@@ -4522,6 +4732,7 @@ impl HomeServer {
             hold_verify_leases_for_test: std::sync::atomic::AtomicBool::new(false),
             held_verify_leases_for_test: Mutex::new(Vec::new()),
             runner_report_gate_for_test: Mutex::new(None),
+            sync_command_gate_for_test: Mutex::new(None),
             draining_for_update: Arc::clone(&cfg.draining_for_update),
         });
 
@@ -4661,7 +4872,7 @@ impl HomeServer {
             }
         });
 
-        Ok(Self {
+        let mut server = Self {
             runtime,
             shutdown_tx,
             pairing_task: Some(pairing_task),
@@ -4670,7 +4881,11 @@ impl HomeServer {
             relay_task: None,
             effect_task: Some(effect_task),
             conn_tasks,
-        })
+        };
+        if let Some(controller) = relay_controller {
+            server.start_configured_relay(controller)?;
+        }
+        Ok(server)
     }
 
     pub fn runtime(&self) -> Arc<HomeRuntime> {
@@ -4687,58 +4902,6 @@ impl HomeServer {
 
     pub fn home_cert_fp(&self) -> &str {
         self.runtime.home_cert_fp()
-    }
-
-    /// Adds a registered, revocation-synchronized blind relay to this Home.
-    pub fn attach_relay(&mut self, mut relay: RelayHomeClient) -> Result<()> {
-        if self.relay_task.is_some() {
-            return Err(NetError::Invalid("Home already has a relay connection".into()));
-        }
-        let pairing = TlsAcceptor::from(self.runtime.pki.pairing_server_config()?);
-        let active = Arc::clone(&self.runtime);
-        let business = TlsAcceptor::from(
-            self.runtime
-                .pki
-                .business_server_config(Arc::new(move |device| active.is_device_active(device)))?,
-        );
-        let runtime = Arc::clone(&self.runtime);
-        let tasks = Arc::clone(&self.conn_tasks);
-        let mut stop = self.shutdown_tx.subscribe();
-        self.relay_task = Some(tokio::spawn(async move {
-            loop {
-                let incoming = tokio::select! {
-                    _ = stop.changed() => break,
-                    incoming = relay.accept_stream() => incoming,
-                };
-                let Some(incoming) = incoming else { break };
-                let stream = Transport::Relay(Box::new(incoming.stream));
-                let runtime = Arc::clone(&runtime);
-                let mut conn_stop = stop.clone();
-                let acceptor = match incoming.purpose {
-                    TicketPurpose::Pairing => pairing.clone(),
-                    TicketPurpose::DeviceStream => business.clone(),
-                };
-                let mut set = tasks.lock().await;
-                while set.try_join_next().is_some() {}
-                set.spawn(async move {
-                    match incoming.purpose {
-                        TicketPurpose::Pairing => {
-                            // The outer relay cannot attest to the client's IP address.
-                            let peer = SocketAddr::from(([0, 0, 0, 0], 0));
-                            tokio::select! {
-                                _ = conn_stop.changed() => {}
-                                _ = serve_pairing_conn(stream, peer, acceptor, runtime) => {}
-                            }
-                        }
-                        TicketPurpose::DeviceStream => {
-                            let _ = serve_business_conn(stream, acceptor, runtime, conn_stop).await;
-                        }
-                    }
-                });
-            }
-            relay.close();
-        }));
-        Ok(())
     }
 
     /// Gracefully stops accept loops, sends immediate shutdown to every live WSS/HTTP connection,
@@ -4850,7 +5013,22 @@ async fn serve_pairing_conn(
         },
         "/v1/pair/finish" => match serde_json::from_slice::<PairFinishRequest>(&body) {
             Ok(req) => match rt.handle_pair_finish(req) {
-                Ok(resp) => write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?,
+                Ok(resp) => {
+                    if let Some(relay) = rt.configured_relay.as_ref()
+                        && resp.device_route_ticket.is_some()
+                        && relay.sync().await.is_err()
+                    {
+                        write_json_response(
+                            &mut tls,
+                            503,
+                            "Service Unavailable",
+                            &json!({"error": "relay route is synchronizing"}),
+                        )
+                        .await?;
+                    } else {
+                        write_json_response(&mut tls, 200, "OK", &serde_json::to_value(resp)?).await?;
+                    }
+                }
                 Err((status, msg)) => {
                     write_json_response(&mut tls, status, "Forbidden", &json!({ "error": msg })).await?
                 }
@@ -5339,6 +5517,24 @@ fn granted_features(replies: &[(String, Body)], device: &str) -> Option<BTreeSet
     })
 }
 
+fn runner_only(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::Heartbeat(_)
+            | Body::Claimed(_)
+            | Body::Started(_)
+            | Body::Chunk(_)
+            | Body::Renew(_)
+            | Body::Wait(_)
+            | Body::EffectRequest(_)
+            | Body::EffectRequestV2(_)
+            | Body::Complete(_)
+            | Body::AttemptReport(_)
+            | Body::InputRead(_)
+            | Body::LeadOutcomeReport(_)
+    )
+}
+
 async fn serve_wss_sync(
     stream: PrefixedStream<TlsStream<Transport>>,
     identity: Identity,
@@ -5355,21 +5551,27 @@ async fn serve_wss_sync(
     let feeds = Arc::new(RwLock::new(BTreeSet::<String>::new()));
     // Until a `Hello` arrives, only what every peer of this protocol version knows.
     let mut negotiated = BTreeSet::<String>::new();
-    let conn_id = rt.conn_seq.fetch_add(1, Ordering::Relaxed);
-    {
-        if let Ok(mut conns) = rt.conns.lock() {
-            for previous in conns.iter().filter(|conn| conn.device_id == identity.device) {
+    let conn_id = {
+        let _db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        let conn_id = rt.conn_seq.fetch_add(1, Ordering::Relaxed);
+        let mut conns = rt.conns.lock().map_err(|_| NetError::Storage("sync connections poisoned".into()))?;
+        conns.retain(|previous| {
+            if previous.device_id == identity.device {
                 let _ = previous.ctrl_tx.send(ControlMsg::Shutdown);
+                false
+            } else {
+                true
             }
-            conns.push(ActiveConn {
-                conn_id,
-                device_id: identity.device.clone(),
-                tx: tx.clone(),
-                ctrl_tx: ctrl_tx.clone(),
-                feeds: Arc::clone(&feeds),
-            });
-        }
-    }
+        });
+        conns.push(ActiveConn {
+            conn_id,
+            device_id: identity.device.clone(),
+            tx: tx.clone(),
+            ctrl_tx: ctrl_tx.clone(),
+            feeds: Arc::clone(&feeds),
+        });
+        conn_id
+    };
 
     let writer = tokio::spawn(async move {
         loop {
@@ -5494,6 +5696,16 @@ async fn serve_wss_sync(
             }
             break;
         }
+        if env.body.as_ref().is_some_and(runner_only) {
+            if let Ok(frame) = rt.encode_body(Body::Error(v1::Error {
+                code: ErrorCode::PermissionDenied as i32,
+                message: "runners report on /v1/runner".into(),
+                ..Default::default()
+            })) {
+                let _ = tx.send(WsOut::Binary(frame)).await;
+            }
+            continue;
+        }
         if let Err(refusal) = check_peer_features(&negotiated, &env) {
             if let Ok(frame) = rt.encode_body(Body::Error(refusal)) {
                 let _ = tx.send(WsOut::Binary(frame)).await;
@@ -5506,6 +5718,18 @@ async fn serve_wss_sync(
         if let Body::Hello(ref mut h) = body {
             h.known_home = None;
         }
+        let command_finished = if matches!(body, Body::Command(_)) {
+            let gate = rt.sync_command_gate_for_test.lock().unwrap_or_else(|error| error.into_inner()).take();
+            if let Some(((arrived, resume), finished)) = gate {
+                let _ = arrived.send(());
+                let _ = resume.await;
+                Some(finished)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         match &body {
             Body::Subscribe(_) | Body::SnapshotRequest(_) | Body::HistoryRequest(_) => {
@@ -5516,6 +5740,9 @@ async fn serve_wss_sync(
                 };
                 let (mut replies, policy_gen) = {
                     let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+                    if rt.check_sync_generation(&identity.device, conn_id).is_err() {
+                        break;
+                    }
                     (db.serve(&identity, &body)?, db.state().ws().policy_generation)
                 };
                 // Stamp authoritative policy_generation on any REVOKED error returned by db.serve (R5 P1-1).
@@ -5552,22 +5779,17 @@ async fn serve_wss_sync(
                     }
                 }
             }
-            // Only the runner endpoint knows what a runner can do. Accepted here, a device could
-            // claim any capability and draw work it cannot be trusted with.
-            Body::Heartbeat(_) => {
-                let err_body = Body::Error(v1::Error {
-                    code: ErrorCode::PermissionDenied as i32,
-                    message: "runners report on /v1/runner".into(),
-                    ..Default::default()
-                });
-                if let Ok(frame) = rt.encode_body(err_body) {
-                    let _ = tx.send(WsOut::Binary(frame)).await;
-                }
-            }
             _ => {
-                let dispatch = match rt.process_home_message(&identity, body) {
+                let result = rt.process_home_message_from(&identity, body, MessageOrigin::Sync(conn_id));
+                if let Some(finished) = command_finished {
+                    let _ = finished.send(());
+                }
+                let dispatch = match result {
                     Ok(d) => d,
-                    Err(NetError::Store(wovra_store::StoreError::StaleWriter { .. })) => {
+                    Err(
+                        NetError::PermissionDenied(_)
+                        | NetError::Store(wovra_store::StoreError::StaleWriter { .. }),
+                    ) => {
                         let _ = ctrl_tx.send(ControlMsg::Shutdown);
                         break;
                     }
@@ -5810,6 +6032,9 @@ async fn serve_wss_runner(
                 }
                 match decode_runner_control(txt.as_str(), negotiated) {
                     Ok(RunnerControlMessage::V2(frame)) => {
+                        if matches!(*frame, RunnerControlFrameV2::VerificationJobRelease(_)) {
+                            rt.pass_runner_report_gate().await;
+                        }
                         if let Err(error) = rt.handle_v2_verification(&identity, &origin, *frame)
                             && let Ok(frame) = rt.encode_body(Body::Error(v1::Error {
                                 code: ErrorCode::PermissionDenied as i32,
@@ -5907,7 +6132,7 @@ async fn serve_wss_runner(
                         let negotiated = handshake.clone().unwrap_or_default();
                         rt.commit_runner_report(&identity, conn_id, &negotiated, RunnerReport::Heartbeat(hb))
                     }
-                    body => rt.process_home_message_with_generation(&identity, body, Some(conn_id)),
+                    body => rt.process_home_message_from(&identity, body, MessageOrigin::Runner(conn_id)),
                 };
                 let dispatch = match outcome {
                     Ok(d) => d,
@@ -6193,14 +6418,18 @@ async fn serve_admin_http(
                 version: Option<u32>,
             }
             let body = read_body(tls, head, 16 * 1024).await?;
-            let invite =
-                serde_json::from_slice::<InviteBody>(&body).map_err(NetError::from).and_then(|request| {
-                    match request.version.unwrap_or(1) {
-                        1 => rt.create_invite(request.ttl_secs),
-                        2 => rt.create_invite_v2(request.ttl_secs, None),
-                        _ => Err(NetError::Invalid("unsupported pairing QR version".into())),
+            let invite = match serde_json::from_slice::<InviteBody>(&body) {
+                Ok(request) => match request.version {
+                    Some(1) => rt.create_invite(request.ttl_secs),
+                    Some(2) => rt.create_configured_invite(request.ttl_secs).await,
+                    None if rt.configured_relay.is_some() => {
+                        rt.create_configured_invite(request.ttl_secs).await
                     }
-                });
+                    None => rt.create_invite(request.ttl_secs),
+                    _ => Err(NetError::Invalid("unsupported pairing QR version".into())),
+                },
+                Err(error) => Err(error.into()),
+            };
             match invite {
                 Ok(inv) => write_json_response(tls, 200, "OK", &serde_json::to_value(inv)?).await?,
                 Err(e) => {

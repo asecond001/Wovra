@@ -95,6 +95,7 @@ fn effect() -> v1::EffectRequestV2 {
         verification_trust: VerificationTrust::IndependentVerified as i32,
         checkpoint: "ck1".into(),
         last_chunk: 7,
+        ..Default::default()
     }
 }
 
