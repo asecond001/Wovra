@@ -1,7 +1,9 @@
 use crate::support::*;
 use rusqlite::Connection;
 use std::{fs, sync::Arc};
-use wovra_m1::{ApprovalBinding, EngineConfig, ErrorCode, GraphStatus, IntegrationOutcome as Outcome, M1Engine, TaskGraph};
+use wovra_m1::{
+    ApprovalBinding, EngineConfig, ErrorCode, GraphStatus, IntegrationOutcome as Outcome, M1Engine, TaskGraph,
+};
 
 impl Fixture {
     /// Runs and verifies a one-file change for `target`, which must already exist.
@@ -42,7 +44,11 @@ fn a_semantic_conflict_blocks_the_merge_until_a_worker_is_discarded() {
             "python3 -c 'import lib; assert lib.calc(2) == 20'",
         ),
         verified(
-            node("caller", &[], &[("caller.py", "from lib import calc\nassert calc(4) == 5, 'combo-broke'\n")]),
+            node(
+                "caller",
+                &[],
+                &[("caller.py", "from lib import calc\nassert calc(4) == 5, 'combo-broke'\n")],
+            ),
             "python3 caller.py",
         ),
     ];
@@ -92,7 +98,8 @@ fn approval_must_quote_all_three_parts() {
     }
     assert_eq!(f.sha("release"), before);
     assert!(e.merge_history("g").unwrap().is_empty(), "a refused approval is not a merge attempt");
-    let refusals = e.audit_log(50).unwrap().into_iter().filter(|a| a.action == "merge_approve" && !a.allowed).count();
+    let refusals =
+        e.audit_log(50).unwrap().into_iter().filter(|a| a.action == "merge_approve" && !a.allowed).count();
     assert_eq!(refusals, wrong.len());
 
     // The named branch exists, so the user takes the published candidate over themselves.
@@ -113,7 +120,12 @@ fn approval_must_quote_all_three_parts() {
 /// No test, a failing test and a passing test, each up to the approval.
 #[test]
 fn only_a_candidate_whose_combo_test_passed_can_be_approved() {
-    for (command, name) in [(None, "unverified"), (Some("  "), "unverified"), (Some("exit 9"), "failed"), (Some("true"), "passed")] {
+    for (command, name) in [
+        (None, "unverified"),
+        (Some("  "), "unverified"),
+        (Some("exit 9"), "failed"),
+        (Some("true"), "passed"),
+    ] {
         let f = fixture(&[("a.txt", "a\n")]);
         let e = f.open();
         let mut p = plan(&f, "g", vec![node("w", &[], &[("a.txt", "b\n")])]);
@@ -137,9 +149,17 @@ fn only_a_candidate_whose_combo_test_passed_can_be_approved() {
                     assert_eq!(code(approve(b)), ErrorCode::ComboTestRequired);
                 }
                 let detail = e.graph_detail("g").unwrap();
-                assert_eq!((&detail["integration"]["status"], &detail["integration"]["tests_run"]), (&"unverified".into(), &false.into()));
+                assert_eq!(
+                    (&detail["integration"]["status"], &detail["integration"]["tests_run"]),
+                    (&"unverified".into(), &false.into())
+                );
                 assert!(detail["pending_approval_candidate_sha"].is_null());
-                assert!(e.audit_log(9).unwrap().iter().any(|a| !a.allowed && a.reason == "ERR_COMBO_TEST_REQUIRED"));
+                assert!(
+                    e.audit_log(9)
+                        .unwrap()
+                        .iter()
+                        .any(|a| !a.allowed && a.reason == "ERR_COMBO_TEST_REQUIRED")
+                );
             }
             "failed" => {
                 assert!(matches!(outcome, Outcome::SemanticConflict { exit_code: 9, .. }), "{outcome:?}");
@@ -172,7 +192,10 @@ fn a_target_that_moved_since_verification_is_never_overwritten() {
     f.git(&["checkout", "-q", "main"]);
 
     let (g, outcome) = e.integrate_graph("g", true, Some(&b)).unwrap();
-    assert_eq!(outcome, Outcome::BaseMoved { expected: b.expected_target_sha.clone(), actual: theirs.clone() });
+    assert_eq!(
+        outcome,
+        Outcome::BaseMoved { expected: b.expected_target_sha.clone(), actual: theirs.clone() }
+    );
     assert_eq!(g.status, GraphStatus::Conflict);
     assert_eq!(f.sha("release"), theirs);
     assert_eq!(code(e.integrate_graph("g", true, Some(&b))), ErrorCode::ApprovalBindingMismatch);
@@ -201,7 +224,10 @@ fn a_worktree_sitting_on_the_new_branch_name_pauses_and_keeps_the_candidate() {
     let b = binding(&f.candidate(&e, "g", None, "a.txt"));
     f.git(&["symbolic-ref", "HEAD", "refs/heads/wovra/g"]);
     let (g, outcome) = e.integrate_graph("g", true, Some(&b)).unwrap();
-    assert!(matches!(outcome, Outcome::TargetCheckedOut { ref branch, .. } if branch == "wovra/g"), "{outcome:?}");
+    assert!(
+        matches!(outcome, Outcome::TargetCheckedOut { ref branch, .. } if branch == "wovra/g"),
+        "{outcome:?}"
+    );
     assert_eq!((g.status, binding(&g)), (GraphStatus::ReadyToIntegrate, b.clone()));
     f.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
     e.integrate_graph_approved("g", &b);
@@ -301,7 +327,8 @@ fn crash_during_merge_of(id: &str, e: Arc<M1Engine>, b: &ApprovalBinding) {
         [key.as_str(), &b.expected_target_sha, &b.candidate_sha, &b.test_digest, id],
     )
     .unwrap();
-    raw.execute("UPDATE m1_graph SET status = 'merging', body = json_set(body, '$.status', 'merging')", []).unwrap();
+    raw.execute("UPDATE m1_graph SET status = 'merging', body = json_set(body, '$.status', 'merging')", [])
+        .unwrap();
 }
 
 fn prepared() -> (Fixture, Arc<M1Engine>, ApprovalBinding) {
@@ -455,17 +482,29 @@ fn a_diff_larger_than_the_stored_part_is_read_completely_and_by_fixed_source() {
     let candidate = r.candidate_sha.clone().unwrap();
     let (text, last) = whole_diff(&e, serde_json::json!({ "candidate_id": candidate }));
     assert!(text.len() > 9_600_000 && text.lines().filter(|l| l.starts_with("+一行")).count() == 400_000);
-    assert_eq!((last["total_bytes"].as_u64(), r.diff_total_bytes), (Some(text.len() as u64), text.len() as u64));
+    assert_eq!(
+        (last["total_bytes"].as_u64(), r.diff_total_bytes),
+        (Some(text.len() as u64), text.len() as u64)
+    );
     assert_eq!((&last["complete"], &last["truncated"]), (&true.into(), &false.into()));
-    assert_eq!((&last["candidate_id"], last["version"].as_u64()), (&candidate.clone().into(), Some(r.version)));
+    assert_eq!(
+        (&last["candidate_id"], last["version"].as_u64()),
+        (&candidate.clone().into(), Some(r.version))
+    );
     let attempt = n.attempt_id.clone().unwrap();
     let (same, last) = whole_diff(&e, serde_json::json!({ "attempt_id": attempt }));
     assert_eq!((same.len(), &last["attempt_id"]), (text.len(), &attempt.into()));
 
     let query = |q: serde_json::Value| e.diff_chunk(&serde_json::from_value(q).unwrap());
     let nobody = "0".repeat(40);
-    assert_eq!(code(query(serde_json::json!({ "graph_id": "g", "candidate_id": nobody }))), ErrorCode::NotFound);
-    assert_eq!(code(query(serde_json::json!({ "graph_id": "g", "attempt_id": "attempt-x" }))), ErrorCode::NotFound);
+    assert_eq!(
+        code(query(serde_json::json!({ "graph_id": "g", "candidate_id": nobody }))),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(query(serde_json::json!({ "graph_id": "g", "attempt_id": "attempt-x" }))),
+        ErrorCode::NotFound
+    );
 
     // Once published, the private repository is gone. What is left says that it is a part.
     e.integrate_graph_approved("g", &r.pending_approval().unwrap());
@@ -520,13 +559,22 @@ fn a_later_attempt_never_shows_what_an_earlier_one_made() {
 
     let empty = |attempt: &str| {
         let (d, l) = (diff(latest.clone()), e.log_chunk("g", "w", None, 0, 1000).unwrap());
-        assert_eq!((&d["ready"], &d["chunk"], &d["total_bytes"], &d["complete"]), (&false.into(), &"".into(), &0.into(), &false.into()));
+        assert_eq!(
+            (&d["ready"], &d["chunk"], &d["total_bytes"], &d["complete"]),
+            (&false.into(), &"".into(), &0.into(), &false.into())
+        );
         assert_eq!((&l["ready"], &l["text"], &l["total_bytes"]), (&false.into(), &"".into(), &0.into()));
         for v in [&d, &l] {
-            assert_eq!((v["attempt_id"].as_str(), v["attempt_status"].as_str()), (Some(attempt), Some("running")));
+            assert_eq!(
+                (v["attempt_id"].as_str(), v["attempt_status"].as_str()),
+                (Some(attempt), Some("running"))
+            );
         }
         let n = &e.graph_detail("g").unwrap()["nodes"][0];
-        assert_eq!((&n["ready"], &n["diff"], &n["changed_files"]), (&false.into(), &"".into(), &serde_json::json!([])));
+        assert_eq!(
+            (&n["ready"], &n["diff"], &n["changed_files"]),
+            (&false.into(), &"".into(), &serde_json::json!([]))
+        );
         assert_eq!((&n["diff_total_bytes"], &n["log_total_bytes"]), (&0.into(), &0.into()));
     };
     e.retry_node("g", "w").unwrap();
@@ -542,7 +590,9 @@ fn a_later_attempt_never_shows_what_an_earlier_one_made() {
     // The first one stays readable for whoever asks for it by name.
     let named = diff(serde_json::json!({ "graph_id": "g", "attempt_id": old }));
     assert!(named["ready"] == true && named["chunk"].as_str().unwrap().contains("+first"));
-    assert!(e.log_chunk("g", "w", Some(&old), 0, 1000).unwrap()["text"].as_str().unwrap().contains("LOG-first"));
+    assert!(
+        e.log_chunk("g", "w", Some(&old), 0, 1000).unwrap()["text"].as_str().unwrap().contains("LOG-first")
+    );
     assert_eq!(code(e.log_chunk("g", "w", Some("attempt-x"), 0, 10)), ErrorCode::NotFound);
     wait_for("its end", || (diff(latest.clone())["ready"] == true).then_some(()));
     assert_eq!(diff(latest.clone())["attempt_id"], new);
@@ -553,7 +603,11 @@ fn a_later_attempt_never_shows_what_an_earlier_one_made() {
 fn integration_details_are_read_at_one_moment() {
     let f = fixture(&[("a.txt", "a\n")]);
     let e = f.open();
-    let mut p = tested(plan(&f, "g", vec![node("one", &[], &[("one.txt", "one\n")]), node("two", &[], &[("two.txt", "two\n")])]));
+    let mut p = tested(plan(
+        &f,
+        "g",
+        vec![node("one", &[], &[("one.txt", "one\n")]), node("two", &[], &[("two.txt", "two\n")])],
+    ));
     p.budget_total = 100;
     e.create_graph(p).unwrap();
     e.run_graph("g").unwrap();

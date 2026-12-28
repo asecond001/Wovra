@@ -82,7 +82,13 @@ impl WorkRoot {
 
     /// `id` must come from [`WorkRoot::new_id`]; it is generated early so an attempt can be
     /// recorded before its directory exists.
-    pub(crate) fn create_named(&self, conn: &Connection, kind: WorkdirKind, graph_id: &str, id: String) -> Result<Workdir> {
+    pub(crate) fn create_named(
+        &self,
+        conn: &Connection,
+        kind: WorkdirKind,
+        graph_id: &str,
+        id: String,
+    ) -> Result<Workdir> {
         ensure_private_dir(&self.root)?;
         let path = self.root.join(&id);
         // Fails for anything already there, including a dangling symlink.
@@ -114,7 +120,12 @@ impl WorkRoot {
     }
 
     /// Like [`WorkRoot::find`] without looking at the disk.
-    pub(crate) fn registered(&self, conn: &Connection, kind: WorkdirKind, graph_id: &str) -> Result<Option<Workdir>> {
+    pub(crate) fn registered(
+        &self,
+        conn: &Connection,
+        kind: WorkdirKind,
+        graph_id: &str,
+    ) -> Result<Option<Workdir>> {
         let id: Option<String> = conn
             .query_row(
                 "SELECT id FROM m1_workdir WHERE graph_id = ?1 AND kind = ?2 AND state IN ('active', 'cleanup')
@@ -154,7 +165,11 @@ impl WorkRoot {
     /// files alone; it never fails the task that owned them.
     ///
     /// `db` is locked only for the bookkeeping, not while files are being removed.
-    pub(crate) fn reclaim<G: std::ops::Deref<Target = Connection>>(&self, db: impl Fn() -> G, id: &str) -> Result<()> {
+    pub(crate) fn reclaim<G: std::ops::Deref<Target = Connection>>(
+        &self,
+        db: impl Fn() -> G,
+        id: &str,
+    ) -> Result<()> {
         let path = self.verified_path(&db(), id);
         let removed = path.and_then(|path| Ok(remove_tree(&path)?));
         let (state, detail) = match removed {
@@ -198,15 +213,19 @@ impl WorkRoot {
             "SELECT id FROM m1_workdir WHERE state IN ('cleanup', 'retained')
              AND (due_at_ms <= ?1 OR (?2 AND state = 'retained')) ORDER BY id",
         )?;
-        let ids = st.query_map(params![now_ms as i64, retry_all], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        let ids = st
+            .query_map(params![now_ms as i64, retry_all], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
         Ok(ids)
     }
 
     /// `(id, graph)` of the directories of `kind` that are still in use.
     pub fn active(&self, conn: &Connection, kind: WorkdirKind) -> Result<Vec<(String, String)>> {
-        let mut st = conn.prepare("SELECT id, graph_id FROM m1_workdir WHERE kind = ?1 AND state = 'active'")?;
+        let mut st =
+            conn.prepare("SELECT id, graph_id FROM m1_workdir WHERE kind = ?1 AND state = 'active'")?;
         let ids = st
-            .query_map([kind.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+            .query_map([kind.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
         Ok(ids)
     }
 }
@@ -230,7 +249,9 @@ fn unlock_dirs(root: &Path) {
         }
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         if let Ok(entries) = fs::read_dir(&dir) {
-            stack.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+            stack.extend(
+                entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()),
+            );
         }
     }
 }

@@ -11,9 +11,10 @@
 //! logged, previewed, stored or put into an error, whatever shape it has.
 
 use crate::{
-    adapter::{EgressLaunchConfig, SanitizedToolEnv, TurnControl},
+    adapter::{EgressLaunchConfig, ResumeGuardContext, SanitizedToolEnv, TurnControl},
     error::{ErrorCode, M1Error, Result, fail},
     isolation::minimal_path,
+    process::ProcessExitProof,
     sandbox::WorkspaceGuard,
     supervisor::{self, Hooks, Limits},
     util::clip,
@@ -74,10 +75,12 @@ pub enum EngineSpec {
     #[serde(rename = "acp", alias = "acp_stdio")]
     AcpStdio {
         prompt: String,
-        /// Continues this session of the agent. An agent that cannot do that refuses; a new
-        /// session never takes its place.
+        /// Continues this session of the agent. Requires an authenticated [`ResumeGuardContext`]
+        /// bound to the actual launch; unguarded resume always forces a fresh `session/new`.
         #[serde(default)]
         resume_session: Option<String>,
+        #[serde(default)]
+        resume_guard: Option<Box<ResumeGuardContext>>,
     },
     /// Fixed edits applied through [`WorkspaceGuard`]; free of external effects and cost.
     Scripted {
@@ -166,6 +169,10 @@ impl CodexAdapter {
         self.egress = egress;
     }
 
+    pub fn egress(&self) -> Option<&EgressLaunchConfig> {
+        self.egress.as_ref()
+    }
+
     /// Returns a [`SanitizedToolEnv`] for any child tool subprocess spawned inside a Codex
     /// attempt sandbox so tool subprocesses inherit ZERO proxy auth or API keys.
     pub fn sanitized_tool_env(home_dir: &Path, tmp_dir: &Path) -> SanitizedToolEnv {
@@ -181,7 +188,8 @@ impl CodexAdapter {
         let version = self.version.get_or_init(|| {
             let mut cmd = Command::new(binary?);
             cmd.arg("--version").env_clear().env("PATH", minimal_path()).env("HOME", "/var/empty");
-            let out = supervisor::run(cmd, Limits::new(Duration::from_secs(5), 4096, 4096), Hooks::default()).ok()?;
+            let out = supervisor::run(cmd, Limits::new(Duration::from_secs(5), 4096, 4096), Hooks::default())
+                .ok()?;
             let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             (out.exit_code == Some(0) && !text.is_empty()).then_some(text)
         });
@@ -200,8 +208,15 @@ impl CodexAdapter {
     /// Arguments of `codex exec`. The prompt is not among them.
     pub fn exec_args(work: &Path, last_message: &Path, model: Option<&str>) -> Vec<String> {
         let mut args: Vec<String> = [
-            "exec", "--json", "--ephemeral", "--no-subagents", "--skip-git-repo-check", "--ignore-rules",
-            "--color", "never", "-C",
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--no-subagents",
+            "--skip-git-repo-check",
+            "--ignore-rules",
+            "--color",
+            "never",
+            "-C",
         ]
         .map(String::from)
         .into();
@@ -256,7 +271,10 @@ impl CodexAdapter {
     /// Whether a run could start now: a program that can be executed and a login (or valid egress).
     pub(crate) fn ready(&self) -> Result<()> {
         if self.binary.as_deref().is_none_or(|b| !crate::adapter::is_executable(b)) {
-            return fail(ErrorCode::CodexUnavailable, "codex binary not found; set WOVRA_CODEX_BIN or install Codex");
+            return fail(
+                ErrorCode::CodexUnavailable,
+                "codex binary not found; set WOVRA_CODEX_BIN or install Codex",
+            );
         }
         if let Some(egress) = &self.egress {
             return egress.validate_for_launch(None, false);
@@ -276,26 +294,29 @@ impl CodexAdapter {
     ///   ban, writes/injects ONLY the [`wovra_proxy::StrippedAccessToken`] (never refresh tokens
     ///   or long-lived API/proxy keys), and routes via `connect_proxy_endpoint`.
     pub fn prepare_launch(&self, spec: &CodexLaunchSpec<'_>) -> Result<(Command, Vec<String>, PathBuf)> {
-        let effective_egress = spec.egress_override.or(self.egress.as_ref());
-        if let Some(egress) = effective_egress {
-            egress.validate_for_launch(spec.model, spec.accesses_buddy_private)?;
-        }
+        // ADR-002 §2.3 (P0 #2): Mandatory authorized EgressLaunchConfig; NEVER fall back to raw API keys!
+        let Some(effective_egress) = spec.egress_override.or(self.egress.as_ref()) else {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "Codex launch refused: missing authorized EgressLaunchConfig",
+            );
+        };
+        effective_egress.validate_for_launch(spec.model, spec.accesses_buddy_private)?;
 
         let (home, tmp) = (spec.private.join("home"), spec.private.join("tmp"));
         for dir in [&home, &tmp] {
             crate::util::create_private_dir(dir)?;
         }
         let mut config_toml = Self::exec_config(spec.work, &tmp, spec.allowed_write)?;
-        if effective_egress.is_some() {
-            config_toml.push_str(
-                "exclude = [\"WOVRA_ATTEMPT_TOKEN\", \"WOVRA_PROXY_TOKEN\", \"WOVRA_PROXY_URL\", \
-                 \"WOVRA_PROXY_SOCKET\", \"OPENAI_API_KEY\", \"OPENAI_BASE_URL\", \
-                 \"ANTHROPIC_API_KEY\", \"ANTHROPIC_BASE_URL\", \"HTTPS_PROXY\", \"HTTP_PROXY\", \"ALL_PROXY\"]\n",
-            );
-        }
+        config_toml.push_str(
+            "exclude = [\"WOVRA_ATTEMPT_TOKEN\", \"WOVRA_PROXY_TOKEN\", \"WOVRA_PROXY_URL\", \
+             \"WOVRA_PROXY_SOCKET\", \"OPENAI_API_KEY\", \"OPENAI_BASE_URL\", \
+             \"ANTHROPIC_API_KEY\", \"ANTHROPIC_BASE_URL\", \"HTTPS_PROXY\", \"HTTP_PROXY\", \"ALL_PROXY\"]\n",
+        );
         fs::write(home.join("config.toml"), config_toml)?;
 
-        let secrets = write_private_auth_for_egress(effective_egress, self.auth_home.as_deref(), &home, spec.timeout)?;
+        let secrets =
+            write_private_auth_for_egress(effective_egress, self.auth_home.as_deref(), &home, spec.timeout)?;
 
         let last_message = spec.private.join("last-message.txt");
         let mut cmd = Command::new(spec.bin);
@@ -310,18 +331,22 @@ impl CodexAdapter {
             .env("PYTHONDONTWRITEBYTECODE", "1");
 
         match effective_egress {
-            Some(EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. }) => {
+            EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. } => {
                 // ADR-002 §2.3 #2: ZERO real API keys in files or env; ONLY ephemeral channel token + proxy endpoint.
                 let url = EgressLaunchConfig::endpoint_url(proxy_endpoint);
                 cmd.env("OPENAI_BASE_URL", &url)
                     .env("WOVRA_PROXY_URL", &url)
                     .env("WOVRA_ATTEMPT_TOKEN", ephemeral_channel_token.expose_channel_token());
+                #[cfg(unix)]
+                if let wovra_proxy::BrokerEndpoint::UnixSocket(sock) = proxy_endpoint {
+                    cmd.env("WOVRA_PROXY_SOCKET", sock);
+                }
             }
-            Some(EgressLaunchConfig::ScopedEgressSubscription {
+            EgressLaunchConfig::ScopedEgressSubscription {
                 connect_proxy_endpoint,
                 stripped_access_token,
                 ..
-            }) => {
+            } => {
                 // ADR-002 §2.3 #3: ONLY stripped short-lived access token + verified CONNECT proxy.
                 let url = EgressLaunchConfig::endpoint_url(connect_proxy_endpoint);
                 let (env_var, token_val) = stripped_access_token.env_pair();
@@ -330,13 +355,8 @@ impl CodexAdapter {
                     .env("WOVRA_SUBSCRIPTION_CONNECT_PROXY", &url)
                     .env(env_var, token_val);
             }
-            None => {
-                // Legacy M1 fallback: needed to reach the API behind a proxy; the shell policy keeps them from tools.
-                for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"] {
-                    if let Some(value) = env::var_os(key).or_else(|| env::var_os(key.to_ascii_lowercase())) {
-                        cmd.env(key, value);
-                    }
-                }
+            EgressLaunchConfig::TestFake { .. } => {
+                // Offline scripted test fixture ONLY (network disabled in config.toml).
             }
         }
         Ok((cmd, secrets, last_message))
@@ -362,7 +382,16 @@ impl CodexAdapter {
         ctx: &mut RunContext<'_>,
     ) -> Result<String> {
         let Some(bin) = self.usable_binary() else {
-            return fail(ErrorCode::CodexUnavailable, "codex binary not found; set WOVRA_CODEX_BIN or install Codex");
+            return fail(
+                ErrorCode::CodexUnavailable,
+                "codex binary not found; set WOVRA_CODEX_BIN or install Codex",
+            );
+        };
+        let Some(effective_egress) = egress_override.or(self.egress.as_ref()) else {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "Codex launch refused: missing authorized EgressLaunchConfig",
+            );
         };
         let (cmd, prepared_secrets, last_message) = self.prepare_launch(&CodexLaunchSpec {
             bin,
@@ -371,7 +400,7 @@ impl CodexAdapter {
             allowed_write: ctx.allowed_write,
             model,
             timeout: ctx.timeout,
-            egress_override,
+            egress_override: Some(effective_egress),
             accesses_buddy_private,
         })?;
         *ctx.secrets = prepared_secrets;
@@ -397,6 +426,7 @@ impl CodexAdapter {
             ..Hooks::default()
         };
         let out = supervisor::run(cmd, Limits::new(ctx.timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
+        let cutoff_result = effective_egress.invoke_cutoff();
         events.finish(started, &mut *ctx.on_event);
         ctx.log.push_str(&events.log);
         let out = out?;
@@ -404,15 +434,32 @@ impl CodexAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
+        let exit_proof = match cutoff_result {
+            Ok(()) => {
+                ProcessExitProof::from_supervised_termination(out.termination, ProcessExitProof::Stopped)
+            }
+            Err(reason) => {
+                ProcessExitProof::Indeterminate { reason: format!("proxy stream cutoff unproven: {reason}") }
+            }
+        };
+        if let ProcessExitProof::Indeterminate { reason } = exit_proof {
+            return fail(ErrorCode::ProcessUnconfirmed, reason);
+        }
         let out = out.completed("codex")?;
         // What a shell reports when it cannot execute the program at all.
         if matches!(out.exit_code, Some(126 | 127)) && out.stdout.is_empty() {
             ran.set(false);
-            return fail(ErrorCode::CodexUnavailable, format!("codex cannot be executed: {}", clip(stderr.trim(), 600)));
+            return fail(
+                ErrorCode::CodexUnavailable,
+                format!("codex cannot be executed: {}", clip(stderr.trim(), 600)),
+            );
         }
         if out.exit_code != Some(0) {
             let reason = events.failure.as_deref().unwrap_or(stderr.trim());
-            return fail(ErrorCode::CodexFailed, format!("codex exited with {:?}: {}", out.exit_code, clip(reason, 600)));
+            return fail(
+                ErrorCode::CodexFailed,
+                format!("codex exited with {:?}: {}", out.exit_code, clip(reason, 600)),
+            );
         }
         events.verdict()?;
         let summary = fs::read_to_string(&last_message)
@@ -485,7 +532,11 @@ fn run_scripted(edits: &[FileEdit], delay_ms: u64, ctx: &mut RunContext<'_>) -> 
         guard.write_string(&edit.path, &edit.content)?;
     }
     let names: Vec<&str> = edits.iter().map(|e| e.path.as_str()).collect();
-    (ctx.on_event)(&StreamEvent { elapsed_ms: 0, event_type: "scripted.done".into(), preview: names.join(", ") });
+    (ctx.on_event)(&StreamEvent {
+        elapsed_ms: 0,
+        event_type: "scripted.done".into(),
+        preview: names.join(", "),
+    });
     ctx.log.push_str(&format!("[scripted-worker] wrote {}\n", names.join(", ")));
     Ok(format!("updated {} file(s): {}", names.len(), names.join(", ")))
 }
@@ -565,7 +616,10 @@ impl<'a> EventReader<'a> {
 
     fn verdict(&self) -> Result<()> {
         if let Some(line) = &self.malformed {
-            return fail(ErrorCode::CodexProtocol, format!("codex printed a line that is not an event: {line:?}"));
+            return fail(
+                ErrorCode::CodexProtocol,
+                format!("codex printed a line that is not an event: {line:?}"),
+            );
         }
         match self.last_turn.as_deref() {
             Some("turn.completed") => Ok(()),
@@ -613,32 +667,22 @@ fn preview(event: &Value, secrets: &[String]) -> String {
 /// Egress-aware private auth preparation (ADR-002 §2.3):
 /// - `BrokeredStrict`: NEVER writes `auth.json` into the sandbox (long-lived API keys remain
 ///   strictly outside the sandbox in the host proxy's `CredentialVault`).
-/// - `ScopedEgressSubscription`: verifies `auth_gate_verified`, writes ONLY the stripped
+/// - `ScopedEgressSubscription`: live grant is already re-validated; writes ONLY the stripped
 ///   short-lived access token (`{"tokens":{"access_token": ...}}`) with zero refresh tokens or
 ///   long-lived API keys.
-/// - `None` (legacy M1 mode): delegates to [`write_private_auth`].
+/// - `TestFake`: offline test-harness mode only (delegates to [`write_private_auth`]).
 pub(crate) fn write_private_auth_for_egress(
-    egress: Option<&EgressLaunchConfig>,
+    egress: &EgressLaunchConfig,
     auth_home: Option<&Path>,
     home: &Path,
     needed_for: Duration,
 ) -> Result<Vec<String>> {
     match egress {
-        Some(EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. }) => {
+        EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
             // Strictly zero auth.json written into the sandbox!
             Ok(vec![ephemeral_channel_token.expose_channel_token().to_owned()])
         }
-        Some(EgressLaunchConfig::ScopedEgressSubscription {
-            stripped_access_token,
-            auth_gate_verified,
-            ..
-        }) => {
-            if !auth_gate_verified {
-                return fail(
-                    ErrorCode::PolicyDenied,
-                    "ScopedEgressSubscription auth refused: 3-layer SubscriptionAuthGate not verified",
-                );
-            }
+        EgressLaunchConfig::ScopedEgressSubscription { stripped_access_token, .. } => {
             let token_val = stripped_access_token.env_pair().1;
             let sanitized = json!({
                 "tokens": {
@@ -655,7 +699,7 @@ pub(crate) fn write_private_auth_for_egress(
             serde_json::to_writer(options.open(home.join("auth.json"))?, &sanitized)?;
             Ok(vec![token_val.to_owned()])
         }
-        None => write_private_auth(auth_home, home, needed_for),
+        EgressLaunchConfig::TestFake { .. } => write_private_auth(auth_home, home, needed_for),
     }
 }
 
@@ -669,17 +713,24 @@ fn write_private_auth(auth_home: Option<&Path>, home: &Path, needed_for: Duratio
     };
     let mut auth: Value = serde_json::from_slice(&fs::read(&source)?)
         .map_err(|_| M1Error::new(ErrorCode::CodexAuth, "Codex auth.json is not valid JSON"))?;
-    let api_key = auth.get("OPENAI_API_KEY").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_owned);
+    let api_key =
+        auth.get("OPENAI_API_KEY").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_owned);
     let mut secrets: Vec<String> = api_key.iter().cloned().collect();
     if let Some(tokens) = auth.get_mut("tokens").and_then(Value::as_object_mut) {
         for key in ["access_token", "id_token", "refresh_token"] {
-            secrets.extend(tokens.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
+            secrets
+                .extend(tokens.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
         }
         tokens.insert("refresh_token".into(), json!(""));
         let access = tokens.get("access_token").and_then(Value::as_str).unwrap_or("");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if api_key.is_none() && jwt_expiry(access).is_some_and(|exp| exp < now + needed_for.as_secs().min(3600)) {
-            return fail(ErrorCode::CodexAuth, "the Codex login expires too soon; run any `codex` command to renew it");
+        if api_key.is_none()
+            && jwt_expiry(access).is_some_and(|exp| exp < now + needed_for.as_secs().min(3600))
+        {
+            return fail(
+                ErrorCode::CodexAuth,
+                "the Codex login expires too soon; run any `codex` command to renew it",
+            );
         }
     } else if api_key.is_none() {
         return fail(ErrorCode::CodexAuth, "Codex auth.json holds no usable login");
@@ -821,7 +872,10 @@ mod tests {
             format!("{{\"no_type\":\"{escaped}\"}}"),
             format!("{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"bad key {escaped}\"}}}}"),
             format!("{{\"type\":\"error\",\"message\":\"bad key {slashed}\"}}"),
-            format!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"x\",\"text\":\"{}{FAKE}\"}}}}", "a".repeat(150)),
+            format!(
+                "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"x\",\"text\":\"{}{FAKE}\"}}}}",
+                "a".repeat(150)
+            ),
             format!("{{\"type\":\"{FAKE}\",\"{FAKE}\":1}}"),
         ] {
             let mut r = EventReader::new(&secrets);
@@ -831,7 +885,10 @@ mod tests {
             let error = r.verdict().unwrap_err().to_string();
             for text in [&seen, &r.log, &error] {
                 // Not even a part that survived clipping.
-                assert!(!text.contains("FAKE") && !text.contains("0123456789") && !text.contains("\\u0046"), "{line} -> {text}");
+                assert!(
+                    !text.contains("FAKE") && !text.contains("0123456789") && !text.contains("\\u0046"),
+                    "{line} -> {text}"
+                );
             }
             assert!(!r.log.is_empty());
         }
@@ -844,8 +901,10 @@ mod tests {
         assert!(args.contains(&"--ephemeral".into()) && args.contains(&"--no-subagents".into()));
         assert!(!args.iter().any(|a| a.contains("danger")));
 
-        let cfg = CodexAdapter::exec_config(Path::new("/w"), Path::new("/s/t"), &["src/a b.rs".into()]).unwrap();
-        let expected_write = serde_json::to_string(&Path::new("/w").join("src/a b.rs").display().to_string()).unwrap();
+        let cfg =
+            CodexAdapter::exec_config(Path::new("/w"), Path::new("/s/t"), &["src/a b.rs".into()]).unwrap();
+        let expected_write =
+            serde_json::to_string(&Path::new("/w").join("src/a b.rs").display().to_string()).unwrap();
         assert!(
             cfg.contains("\"/w\" = \"read\"\n") && cfg.contains(&format!("{expected_write} = \"write\"\n")),
             "{cfg}"
@@ -869,7 +928,8 @@ mod tests {
         // {"exp":9999999999} and {"exp":1}
         let (fresh, stale) = ("h.eyJleHAiOjk5OTk5OTk5OTl9.s", "h.eyJleHAiOjF9.s");
         assert_eq!(jwt_expiry(fresh), Some(9_999_999_999));
-        let secrets = copy(json!({"tokens": {"access_token": fresh, "refresh_token": "REFRESH-VALUE"}})).unwrap();
+        let secrets =
+            copy(json!({"tokens": {"access_token": fresh, "refresh_token": "REFRESH-VALUE"}})).unwrap();
         assert!(secrets.contains(&"REFRESH-VALUE".to_owned()));
         let written = fs::read_to_string(private.join("auth.json")).unwrap();
         assert!(!written.contains("REFRESH-VALUE") && written.contains(fresh));
@@ -897,7 +957,8 @@ mod tests {
 
     #[test]
     fn an_explicit_binary_is_never_replaced_by_discovery() {
-        let adapter = CodexAdapter::new(CodexConfig { binary: Some("/nonexistent/codex".into()), auth_home: None });
+        let adapter =
+            CodexAdapter::new(CodexConfig { binary: Some("/nonexistent/codex".into()), auth_home: None });
         let caps = adapter.capabilities();
         assert_eq!(caps.binary_path.as_deref(), Some("/nonexistent/codex"));
         assert!(!caps.available && caps.version.is_none() && !caps.supports_resume);
@@ -917,9 +978,8 @@ mod tests {
             addr: "127.0.0.1:1".parse().unwrap(),
             host_header: "api.openai.com".into(),
         };
-        let handle = StrictBrokerProxy::start_loopback(StrictBrokerConfig::new(vault, upstream))
-            .await
-            .unwrap();
+        let handle =
+            StrictBrokerProxy::start_loopback(StrictBrokerConfig::new(vault, upstream)).await.unwrap();
         let allowed_models: BTreeSet<String> = ["gpt-5.4".to_owned()].into_iter().collect();
         let channel_token = handle
             .register_attempt(AttemptRegistration {
@@ -934,11 +994,7 @@ mod tests {
             .unwrap();
         let raw_channel = channel_token.expose_channel_token().to_owned();
 
-        let egress = EgressLaunchConfig::BrokeredStrict {
-            proxy_endpoint: handle.endpoint().clone(),
-            ephemeral_channel_token: channel_token,
-            allowed_models,
-        };
+        let egress = EgressLaunchConfig::brokered_strict_with_handle(handle.clone(), channel_token);
         let dir = tempfile::tempdir().unwrap();
         let (work, private, host_auth) =
             (dir.path().join("work"), dir.path().join("private"), dir.path().join("host-auth"));
@@ -947,6 +1003,26 @@ mod tests {
         fs::create_dir_all(&host_auth).unwrap();
         fs::write(host_auth.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-proj-HOST-SHOULD-NEVER-BE-COPIED"}"#)
             .unwrap();
+
+        // Missing EgressLaunchConfig MUST fail-closed (P0 #2) and write ZERO auth.json!
+        let unbrokered = CodexAdapter::new(CodexConfig {
+            binary: Some(dir.path().join("codex")),
+            auth_home: Some(host_auth.clone()),
+        });
+        let err = unbrokered
+            .prepare_launch(&CodexLaunchSpec {
+                bin: &dir.path().join("codex"),
+                work: &work,
+                private: &private.join("unbrokered"),
+                allowed_write: &["a.txt".into()],
+                model: Some("gpt-5.4"),
+                timeout: Duration::from_secs(30),
+                egress_override: None,
+                accesses_buddy_private: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PolicyDenied);
+        assert!(!private.join("unbrokered/home/auth.json").exists());
 
         let adapter = CodexAdapter::with_egress(
             CodexConfig { binary: Some(dir.path().join("codex")), auth_home: Some(host_auth) },
@@ -1003,11 +1079,23 @@ mod tests {
     }
 
     #[test]
-    fn scoped_egress_subscription_requires_gate_strips_refresh_and_bans_buddy_private() {
+    fn scoped_egress_subscription_requires_non_forgeable_grant_live_revalidation_and_bans_buddy_private() {
+        use crate::adapter::VerifiedSubscriptionGrant;
+        use std::sync::{
+            Arc, RwLock,
+            atomic::{AtomicU64, Ordering},
+        };
         use wovra_proxy::{
-            BrokerEndpoint, PresenceLease, StrippedAccessToken, SubscriptionAuthGate,
+            BrokerEndpoint, MonotonicClock, PresenceLease, StrippedAccessToken, SubscriptionAuthGate,
             TaskOperatorConfirmation, WorkspaceSensitivity,
         };
+
+        struct ManualClock(AtomicU64);
+        impl MonotonicClock for ManualClock {
+            fn now_mono_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
 
         let endpoint = BrokerEndpoint::Loopback("127.0.0.1:43210".parse().unwrap());
         let (stripped, _) = StrippedAccessToken::from_codex_auth_json(
@@ -1016,16 +1104,25 @@ mod tests {
         )
         .unwrap();
 
-        // Unverified gate (auth_gate_verified = false) MUST fail!
-        let unverified = EgressLaunchConfig::ScopedEgressSubscription {
-            connect_proxy_endpoint: endpoint.clone(),
-            stripped_access_token: stripped.clone(),
-            auth_gate_verified: false,
-        };
-        assert_eq!(unverified.validate_for_launch(None, false).unwrap_err().code(), ErrorCode::PolicyDenied);
-
-        // Full 3-layer SubscriptionAuthGate verification.
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
         let mut gate = SubscriptionAuthGate::new("ws-std", "task-1", WorkspaceSensitivity::Standard);
+        // Default OFF gate MUST refuse minting a VerifiedSubscriptionGrant!
+        let gate_arc = Arc::new(RwLock::new(gate.clone()));
+        assert_eq!(
+            VerifiedSubscriptionGrant::mint(
+                Arc::clone(&gate_arc),
+                clock.clone(),
+                "task-1",
+                &stripped,
+                1_000,
+                false,
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // Full 3-layer SubscriptionAuthGate verification mints a non-forgeable grant.
         gate.workspace_subscription_enabled = true;
         gate.confirmation = Some(TaskOperatorConfirmation::create("ws-std", "task-1", "alice", 100));
         gate.presence_lease = Some(PresenceLease {
@@ -1034,13 +1131,22 @@ mod tests {
             screen_locked: false,
             online: true,
         });
-        let verified = EgressLaunchConfig::from_verified_subscription_gate(
-            &gate,
+        *gate_arc.write().unwrap() = gate;
+        let grant = VerifiedSubscriptionGrant::mint(
+            Arc::clone(&gate_arc),
+            clock.clone(),
+            "task-1",
+            &stripped,
             1_000,
-            endpoint,
-            stripped,
+            false,
         )
         .unwrap();
+        let verified = EgressLaunchConfig::ScopedEgressSubscription {
+            connect_proxy_endpoint: endpoint,
+            stripped_access_token: stripped,
+            grant,
+            cutoff_hook: None,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let (work, private) = (dir.path().join("work"), dir.path().join("private"));
@@ -1081,7 +1187,11 @@ mod tests {
             .unwrap();
         let written = fs::read_to_string(private.join("home/auth.json")).unwrap();
         assert!(written.contains("sub-access-123"));
-        assert!(!written.contains("refresh_token") && !written.contains("OPENAI_API_KEY") && !written.contains("sk-live-never"));
+        assert!(
+            !written.contains("refresh_token")
+                && !written.contains("OPENAI_API_KEY")
+                && !written.contains("sk-live-never")
+        );
         let envs: Vec<(String, String)> = cmd
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
@@ -1090,5 +1200,38 @@ mod tests {
         assert!(envs.iter().any(|(k, v)| k == "OPENAI_ACCESS_TOKEN" && v == "sub-access-123"));
         assert!(envs.iter().any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:43210"));
         assert_eq!(secrets, vec!["sub-access-123".to_owned()]);
+
+        // Live launch re-validation (P0 #4): if screen locks OR lease expires AFTER minting,
+        // subsequent launch MUST fail-closed!
+        gate_arc.write().unwrap().presence_lease.as_mut().unwrap().screen_locked = true;
+        let locked_err = adapter
+            .prepare_launch(&CodexLaunchSpec {
+                bin: &dir.path().join("codex"),
+                work: &work,
+                private: &private.join("after-lock"),
+                allowed_write: &["a.txt".into()],
+                model: None,
+                timeout: Duration::from_secs(30),
+                egress_override: None,
+                accesses_buddy_private: false,
+            })
+            .unwrap_err();
+        assert_eq!(locked_err.code(), ErrorCode::PolicyDenied);
+
+        gate_arc.write().unwrap().presence_lease.as_mut().unwrap().screen_locked = false;
+        clock.0.store(6_000, Ordering::SeqCst); // Past expires_at_mono_ms (5_000)
+        let expired_err = adapter
+            .prepare_launch(&CodexLaunchSpec {
+                bin: &dir.path().join("codex"),
+                work: &work,
+                private: &private.join("after-expiry"),
+                allowed_write: &["a.txt".into()],
+                model: None,
+                timeout: Duration::from_secs(30),
+                egress_override: None,
+                accesses_buddy_private: false,
+            })
+            .unwrap_err();
+        assert_eq!(expired_err.code(), ErrorCode::PolicyDenied);
     }
 }

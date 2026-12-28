@@ -5,13 +5,15 @@
 //! that received the same PID. Whenever the answer is not certain the result is
 //! [`Leftover::Unconfirmed`], and callers must keep the directory and must not run again.
 
+#[cfg(any(windows, test))]
+use crate::error::M1Error;
+#[cfg(unix)]
+use crate::supervisor::{self, Hooks, Limits};
 use crate::{
-    error::{ErrorCode, M1Error, Result, fail},
+    error::{ErrorCode, Result, fail},
     fault,
     supervisor::Termination,
 };
-#[cfg(unix)]
-use crate::supervisor::{self, Hooks, Limits};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::collections::BTreeSet;
@@ -23,7 +25,7 @@ use std::{
 /// Marks our own Git helpers: `-c wovra.owner=<directory>` has no effect besides being
 /// visible in the process list.
 pub(crate) const OWNER_CONFIG: &str = "wovra.owner=";
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 const EXIT_DEADLINE: Duration = Duration::from_secs(5);
 /// A group that was just killed may be visible for a moment without its leader.
 #[cfg(unix)]
@@ -48,12 +50,25 @@ pub struct RecordedProcess {
 
 pub(crate) type Recorded = RecordedProcess;
 
+/// Whether complete descendant containment/coverage is positively known for an exit check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DescendantCoverage {
+    /// Complete descendant visibility is proven (e.g., PID namespace / cgroup v2 termination,
+    /// or full OS process-table walk over recorded process-group leaders with clean pipe drain).
+    VerifiedComplete,
+    /// Descendant coverage is NOT proven (e.g., partial/missing PID recording, detached `setsid`
+    /// survivor without containment, or platform without start-time verification).
+    /// ALWAYS yields [`ProcessExitProof::Indeterminate`].
+    Unproven,
+}
+
 /// Explicit stop-line exit proof for a terminated attempt process tree (ADR-002 §2.4).
 ///
 /// After closing proxy streams and terminating the process group + descendants, this returns
-/// [`ProcessExitProof::Stopped`] ONLY when full descendant exit is positively verified.
+/// [`ProcessExitProof::Stopped`] ONLY when proxy cutoff succeeded, full descendant coverage is
+/// [`DescendantCoverage::VerifiedComplete`], AND zero surviving processes remain.
 /// Whenever full descendant exit cannot be proven (e.g., `setsid` survivor, wait timeout,
-/// unclosed proxy streams, or unavailable process table), it ALWAYS returns
+/// unclosed proxy streams, unproven coverage, or unavailable process table), it ALWAYS returns
 /// [`ProcessExitProof::Indeterminate`] — never fabricating `Stopped`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcessExitProof {
@@ -72,18 +87,22 @@ impl ProcessExitProof {
     pub fn from_supervised_termination(termination: Termination, descendant_proof: Self) -> Self {
         match termination {
             Termination::Undrained => Self::Indeterminate {
-                reason: "child exited but a descendant still held output pipes open (possible setsid survivor)".into(),
+                reason:
+                    "child exited but a descendant still held output pipes open (possible setsid survivor)"
+                        .into(),
             },
             Termination::ReadError => Self::Indeterminate {
                 reason: "output stream ended with a read error; full descendant exit is unproven".into(),
             },
-            Termination::Exited | Termination::TimedOut | Termination::Cancelled | Termination::OutputLimit => {
-                descendant_proof
-            }
+            Termination::Exited
+            | Termination::TimedOut
+            | Termination::Cancelled
+            | Termination::OutputLimit => descendant_proof,
         }
     }
 }
 
+#[cfg(all(test, unix))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Leftover {
     /// Nothing of it is running.
@@ -91,6 +110,7 @@ pub(crate) enum Leftover {
     Unconfirmed(String),
 }
 
+#[cfg(all(test, unix))]
 impl From<Leftover> for ProcessExitProof {
     fn from(leftover: Leftover) -> Self {
         match leftover {
@@ -164,7 +184,8 @@ fn table() -> Result<Vec<Entry>> {
 /// Start time of a live child of ours, recorded before the child may do any work.
 #[cfg(unix)]
 pub(crate) fn identify(pid: u32) -> Result<Recorded> {
-    let start = ps(&["-o", "lstart=", "-p", &pid.to_string()])?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start =
+        ps(&["-o", "lstart=", "-p", &pid.to_string()])?.split_whitespace().collect::<Vec<_>>().join(" ");
     if start.is_empty() {
         return fail(ErrorCode::ProcessUnconfirmed, format!("process {pid} has no start time"));
     }
@@ -180,10 +201,7 @@ fn query_windows_pid_alive(pid: u32) -> Result<bool> {
         .output()
         .map_err(|e| M1Error::new(ErrorCode::ProcessUnconfirmed, format!("tasklist failed: {e}")))?;
     if !out.status.success() {
-        return fail(
-            ErrorCode::ProcessUnconfirmed,
-            format!("tasklist exited with {:?}", out.status.code()),
-        );
+        return fail(ErrorCode::ProcessUnconfirmed, format!("tasklist exited with {:?}", out.status.code()));
     }
     Ok(parse_tasklist_pid_present(&String::from_utf8_lossy(&out.stdout), pid))
 }
@@ -201,10 +219,7 @@ pub(crate) fn identify(pid: u32) -> Result<Recorded> {
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn identify(pid: u32) -> Result<Recorded> {
-    fail(
-        ErrorCode::ProcessUnconfirmed,
-        format!("cannot probe process {pid} on this platform"),
-    )
+    fail(ErrorCode::ProcessUnconfirmed, format!("cannot probe process {pid} on this platform"))
 }
 
 #[cfg(unix)]
@@ -223,7 +238,8 @@ fn kill(target: &str) {
 fn with_descendants(table: &[Entry], members: BTreeSet<u32>) -> BTreeSet<u32> {
     let mut all = members;
     loop {
-        let more: Vec<u32> = table.iter().filter(|e| all.contains(&e.ppid) && !all.contains(&e.pid)).map(|e| e.pid).collect();
+        let more: Vec<u32> =
+            table.iter().filter(|e| all.contains(&e.ppid) && !all.contains(&e.pid)).map(|e| e.pid).collect();
         if more.is_empty() {
             return all;
         }
@@ -275,7 +291,9 @@ fn owned(table: &[Entry], owner: &str, recorded: &[Recorded]) -> std::result::Re
             None => {}
         }
     }
-    members.extend(table.iter().filter(|e| e.command.contains(OWNER_CONFIG) && e.command.contains(owner)).map(|e| e.pid));
+    members.extend(
+        table.iter().filter(|e| e.command.contains(OWNER_CONFIG) && e.command.contains(owner)).map(|e| e.pid),
+    );
     let members = with_descendants(table, members);
     match table.iter().find(|e| e.command.contains(owner) && !members.contains(&e.pid)) {
         Some(e) => Err(format!("process {} mentions this attempt but was not recorded", e.pid)),
@@ -285,7 +303,7 @@ fn owned(table: &[Entry], owner: &str, recorded: &[Recorded]) -> std::result::Re
 
 /// Stops whatever a crashed daemon left running for `owner`, a random directory name, and
 /// confirms that it is gone. Only processes proven to be ours are ever signalled.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn stop_leftover(owner: &str, recorded: &[Recorded]) -> Leftover {
     let started = Instant::now();
     loop {
@@ -312,48 +330,15 @@ pub(crate) fn stop_leftover(owner: &str, recorded: &[Recorded]) -> Leftover {
     }
 }
 
-/// Windows crash-recovery probe: uses `tasklist /FI "PID eq <pid>"` to check each recorded PID.
-/// Never blindly reports `Gone` when probing fails or a recorded PID is still present (fail-closed
-/// `Unconfirmed` / Indeterminate so an unrelated reused PID is never killed on a guess!).
-#[cfg(windows)]
-pub(crate) fn stop_leftover(owner: &str, recorded: &[Recorded]) -> Leftover {
-    if let Err(e) = fault::hit("process.table", owner) {
-        return Leftover::Unconfirmed(e.to_string());
-    }
-    if recorded.is_empty() {
-        return Leftover::Gone;
-    }
-    for r in recorded {
-        match query_windows_pid_alive(r.pid) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Leftover::Unconfirmed(format!(
-                    "Windows PID {} is still present after restart; refusing to kill without native start-time verification",
-                    r.pid
-                ));
-            }
-            Err(e) => return Leftover::Unconfirmed(e.to_string()),
-        }
-    }
-    Leftover::Gone
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn stop_leftover(_owner: &str, recorded: &[Recorded]) -> Leftover {
-    if recorded.is_empty() {
-        Leftover::Gone
-    } else {
-        Leftover::Unconfirmed("cannot confirm process exit on this platform".into())
-    }
-}
-
+#[cfg(all(test, unix))]
 impl From<Leftover> for Result<()> {
     fn from(l: Leftover) -> Self {
         match l {
             Leftover::Gone => Ok(()),
-            Leftover::Unconfirmed(why) => {
-                Err(M1Error::new(ErrorCode::ProcessUnconfirmed, format!("an earlier process may still be running: {why}")))
-            }
+            Leftover::Unconfirmed(why) => Err(M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                format!("an earlier process may still be running: {why}"),
+            )),
         }
     }
 }
@@ -361,13 +346,15 @@ impl From<Leftover> for Result<()> {
 /// Closes proxy streams first, terminates the recorded process group and descendants, and proves
 /// full descendant exit strictly within `stop_deadline` (ADR-002 §2.4).
 ///
-/// If closing proxy streams fails, any known descendant (including a `setsid` survivor) remains
-/// alive past `stop_deadline`, or process verification fails, this ALWAYS returns
-/// [`ProcessExitProof::Indeterminate`] — never fabricating [`ProcessExitProof::Stopped`].
+/// If closing proxy streams fails, `coverage` is [`DescendantCoverage::Unproven`], any recorded
+/// process or known descendant (including a `setsid` survivor) remains alive past `stop_deadline`,
+/// or process verification fails, this ALWAYS returns [`ProcessExitProof::Indeterminate`] — never
+/// fabricating [`ProcessExitProof::Stopped`].
 pub fn terminate_and_prove_exit<F>(
     owner: &str,
     recorded: &[RecordedProcess],
     known_descendants: &[RecordedProcess],
+    coverage: DescendantCoverage,
     close_proxy_streams: F,
     stop_deadline: Instant,
 ) -> ProcessExitProof
@@ -385,25 +372,34 @@ where
             reason: format!("proxy streams could not be proven closed: {reason}"),
         };
     }
-    prove_descendant_tree_exit(owner, recorded, known_descendants, true, stop_deadline)
+    prove_descendant_tree_exit(owner, recorded, known_descendants, coverage, true, stop_deadline)
 }
 
 /// Verifies full descendant exit after proxy streams have been closed.
 ///
 /// `known_descendants` allows callers (such as live probes or tracked subprocesses) to include
-/// children that may have detached via `setsid()`. If ANY recorded leader or known descendant
-/// cannot be proven gone before `stop_deadline`, returns [`ProcessExitProof::Indeterminate`].
+/// children that may have detached via `setsid()`. If `coverage != DescendantCoverage::VerifiedComplete`,
+/// `proxy_streams_closed == false`, or ANY recorded leader / known descendant cannot be proven gone
+/// before `stop_deadline`, returns [`ProcessExitProof::Indeterminate`].
 #[cfg(unix)]
 pub fn prove_descendant_tree_exit(
     owner: &str,
     recorded: &[RecordedProcess],
     known_descendants: &[RecordedProcess],
+    coverage: DescendantCoverage,
     proxy_streams_closed: bool,
     stop_deadline: Instant,
 ) -> ProcessExitProof {
     if !proxy_streams_closed {
+        return ProcessExitProof::Indeterminate { reason: "proxy streams are not proven closed".into() };
+    }
+    if coverage != DescendantCoverage::VerifiedComplete {
+        // Still attempt best-effort kill of any known PIDs, but NEVER fabricate Stopped.
+        for r in recorded.iter().chain(known_descendants.iter()) {
+            kill_tree(r.pid);
+        }
         return ProcessExitProof::Indeterminate {
-            reason: "proxy streams are not proven closed".into(),
+            reason: "full descendant tree coverage is unproven; refusing to claim Stopped".into(),
         };
     }
     let started = Instant::now();
@@ -461,9 +457,8 @@ pub fn prove_descendant_tree_exit(
         for pid in &members {
             kill(&pid.to_string());
         }
-        let sleep_for = stop_deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(25));
+        let sleep_for =
+            stop_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
         if !sleep_for.is_zero() {
             std::thread::sleep(sleep_for);
         }
@@ -471,19 +466,26 @@ pub fn prove_descendant_tree_exit(
 }
 
 /// Windows fail-closed descendant exit proof: closes/terminates tracked trees and checks via
-/// `tasklist` within `stop_deadline`. Never fabricates `Stopped` when probing fails or any PID
-/// remains visible.
+/// `tasklist` within `stop_deadline`. Never fabricates `Stopped` when coverage is unproven,
+/// probing fails, or any PID remains visible.
 #[cfg(windows)]
 pub fn prove_descendant_tree_exit(
     owner: &str,
     recorded: &[RecordedProcess],
     known_descendants: &[RecordedProcess],
+    coverage: DescendantCoverage,
     proxy_streams_closed: bool,
     stop_deadline: Instant,
 ) -> ProcessExitProof {
     if !proxy_streams_closed {
+        return ProcessExitProof::Indeterminate { reason: "proxy streams are not proven closed".into() };
+    }
+    if coverage != DescendantCoverage::VerifiedComplete {
+        for r in recorded.iter().chain(known_descendants.iter()) {
+            kill_tree(r.pid);
+        }
         return ProcessExitProof::Indeterminate {
-            reason: "proxy streams are not proven closed".into(),
+            reason: "full descendant tree coverage is unproven on Windows; refusing to claim Stopped".into(),
         };
     }
     if let Err(e) = fault::hit("process.table", owner) {
@@ -506,15 +508,11 @@ pub fn prove_descendant_tree_exit(
         }
         if Instant::now() >= stop_deadline {
             return ProcessExitProof::Indeterminate {
-                reason: format!(
-                    "Windows process(es) {:?} still present at stop_deadline",
-                    still_alive
-                ),
+                reason: format!("Windows process(es) {:?} still present at stop_deadline", still_alive),
             };
         }
-        let sleep_for = stop_deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(25));
+        let sleep_for =
+            stop_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
         if !sleep_for.is_zero() {
             std::thread::sleep(sleep_for);
         }
@@ -526,20 +524,19 @@ pub fn prove_descendant_tree_exit(
     _owner: &str,
     recorded: &[RecordedProcess],
     known_descendants: &[RecordedProcess],
+    coverage: DescendantCoverage,
     proxy_streams_closed: bool,
     _stop_deadline: Instant,
 ) -> ProcessExitProof {
-    if !proxy_streams_closed {
+    if !proxy_streams_closed || coverage != DescendantCoverage::VerifiedComplete {
         return ProcessExitProof::Indeterminate {
-            reason: "proxy streams are not proven closed".into(),
+            reason: "proxy cutoff or descendant coverage unproven".into(),
         };
     }
     if recorded.is_empty() && known_descendants.is_empty() {
         ProcessExitProof::Stopped
     } else {
-        ProcessExitProof::Indeterminate {
-            reason: "cannot prove descendant exit on this platform".into(),
-        }
+        ProcessExitProof::Indeterminate { reason: "cannot prove descendant exit on this platform".into() }
     }
 }
 
@@ -567,7 +564,12 @@ mod tests {
     const OWNER: &str = "attempt-00000000000000000000000000000abc";
 
     fn group(script: &str, tag: &str) -> Child {
-        Command::new("/bin/sh").args(["-c", script, tag]).process_group(0).stdout(Stdio::null()).spawn().unwrap()
+        Command::new("/bin/sh")
+            .args(["-c", script, tag])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
     }
 
     fn alive(pid: u32) -> bool {
@@ -582,7 +584,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         let before = table().unwrap();
         let tree = with_descendants(&before, [c.id()].into());
-        assert!(tree.len() >= 3 && before.iter().any(|e| tree.contains(&e.pid) && e.pgid != c.id()), "{tree:?}");
+        assert!(
+            tree.len() >= 3 && before.iter().any(|e| tree.contains(&e.pid) && e.pgid != c.id()),
+            "{tree:?}"
+        );
         assert_eq!(stop_leftover(tag, &[r]), Leftover::Gone);
         assert!(tree.iter().all(|p| !alive(*p)));
         c.wait().unwrap();
@@ -612,7 +617,8 @@ mod tests {
     #[test]
     fn an_unavailable_process_list_confirms_nothing() {
         let owner = "attempt-0000000000000000000000000000002b";
-        let _fault = fault::Fault::set("process.table", owner, || fail(ErrorCode::ProcessTimeout, "simulated"));
+        let _fault =
+            fault::Fault::set("process.table", owner, || fail(ErrorCode::ProcessTimeout, "simulated"));
         assert!(matches!(stop_leftover(owner, &[]), Leftover::Unconfirmed(_)));
     }
 
@@ -624,16 +630,26 @@ mod tests {
             tag,
             &[],
             &[],
+            DescendantCoverage::VerifiedComplete,
             || Err("active proxy tunnel hung".into()),
             Instant::now() + Duration::from_secs(2),
         );
         assert!(matches!(proof, ProcessExitProof::Indeterminate { .. }), "{proof:?}");
 
-        // 2. Undrained supervised termination (e.g. setsid survivor holding pipe) ALWAYS yields Indeterminate.
-        let undrained = ProcessExitProof::from_supervised_termination(
-            Termination::Undrained,
-            ProcessExitProof::Stopped,
+        // 1b. Unproven descendant coverage ALWAYS yields Indeterminate even with empty recorded list!
+        let unproven = prove_descendant_tree_exit(
+            tag,
+            &[],
+            &[],
+            DescendantCoverage::Unproven,
+            true,
+            Instant::now() + Duration::from_secs(2),
         );
+        assert!(matches!(unproven, ProcessExitProof::Indeterminate { .. }), "{unproven:?}");
+
+        // 2. Undrained supervised termination (e.g. setsid survivor holding pipe) ALWAYS yields Indeterminate.
+        let undrained =
+            ProcessExitProof::from_supervised_termination(Termination::Undrained, ProcessExitProof::Stopped);
         assert!(matches!(undrained, ProcessExitProof::Indeterminate { .. }));
 
         // 3. Real process group with setsid child: when proxy streams close and deadline allows kill,
@@ -645,6 +661,7 @@ mod tests {
             tag,
             &[r],
             &[],
+            DescendantCoverage::VerifiedComplete,
             || Ok(()),
             Instant::now() + Duration::from_secs(5),
         );
@@ -661,7 +678,14 @@ mod tests {
             .unwrap();
         let desc = identify(survivor.id()).unwrap();
         // Already-expired stop_deadline -> cannot kill/prove exit within deadline -> Indeterminate!
-        let timed_out = prove_descendant_tree_exit(tag2, &[], &[desc], true, Instant::now());
+        let timed_out = prove_descendant_tree_exit(
+            tag2,
+            &[],
+            &[desc],
+            DescendantCoverage::VerifiedComplete,
+            true,
+            Instant::now(),
+        );
         assert!(matches!(timed_out, ProcessExitProof::Indeterminate { .. }), "{timed_out:?}");
         survivor.kill().unwrap();
         survivor.wait().unwrap();

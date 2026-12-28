@@ -1,16 +1,21 @@
 //! The Codex adapter against a scripted stand-in for the `codex` binary.
 
 use crate::support::*;
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    process::Command,
-    sync::Arc,
+use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc};
+use wovra_m1::{
+    AdapterSettings, CodexConfig, EgressLaunchConfig, EgressProfile, EngineConfig, EngineSpec, ErrorCode,
+    GraphStatus, M1Engine, NodeStatus, TaskGraph,
 };
-use wovra_m1::{CodexConfig, EngineConfig, EngineSpec, ErrorCode, GraphStatus, M1Engine, NodeStatus, TaskGraph};
 
 const KEY: &str = "sk-test-0123456789abcdefghijklmnop";
 const OK: &str = r#"say '{"type":"turn.completed","usage":{"input_tokens":1}}'"#;
+
+fn fake_codex_settings() -> AdapterSettings {
+    AdapterSettings {
+        codex_egress: Some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
+        ..Default::default()
+    }
+}
 
 /// Installs a fake Codex whose behaviour is `body`, then returns an engine using it.
 fn with_codex(f: &Fixture, body: &str) -> Arc<M1Engine> {
@@ -25,7 +30,13 @@ fn with_codex(f: &Fixture, body: &str) -> Arc<M1Engine> {
     let auth = f.dir.join("auth");
     fs::create_dir(&auth).unwrap();
     fs::write(auth.join("auth.json"), format!("{{\"OPENAI_API_KEY\":\"{KEY}\"}}")).unwrap();
-    open(EngineConfig { codex: CodexConfig { binary: Some(bin), auth_home: Some(auth) }, ..f.config() })
+    Arc::new(
+        M1Engine::open_with(
+            EngineConfig { codex: CodexConfig { binary: Some(bin), auth_home: Some(auth) }, ..f.config() },
+            fake_codex_settings(),
+        )
+        .unwrap(),
+    )
 }
 
 fn run(f: &Fixture, e: &M1Engine, verify: Option<&str>) -> TaskGraph {
@@ -49,21 +60,30 @@ fn the_child_gets_a_private_home_and_the_prompt_on_stdin_only() {
     let g = run(&f, &e, None);
     let log = e.node_log("g", "w").unwrap();
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{} {log}", g.nodes[0].summary);
-    assert_eq!((g.nodes[0].summary.as_str(), &g.nodes[0].changed_files[..]), ("finished", &["a.txt".to_owned()][..]));
+    assert_eq!(
+        (g.nodes[0].summary.as_str(), &g.nodes[0].changed_files[..]),
+        ("finished", &["a.txt".to_owned()][..])
+    );
 
     let args = log.lines().find(|l| l.contains("[env] args=")).unwrap();
     assert!(!args.contains("PROMPT-TEXT-42") && args.ends_with(" -"), "{args}");
     let real_home = std::env::var("HOME").unwrap();
     for name in ["HOME", "CODEX_HOME", "TMPDIR"] {
         let line = log.lines().find(|l| l.starts_with(&format!("{name}="))).unwrap();
-        assert!(line.contains(&*f.dir.join("state").to_string_lossy()) && !line.contains(&real_home), "{line}");
+        assert!(
+            line.contains(&*f.dir.join("state").to_string_lossy()) && !line.contains(&real_home),
+            "{line}"
+        );
     }
     assert!(!log.contains(KEY) && log.contains("key="), "credentials are redacted");
     assert!(!log.lines().any(|l| l == ".env" || l == ".git"), "protected files are withheld: {log}");
     assert!(!tree_contains(&f.dir.join("state"), KEY), "no credential copy or log survives");
     assert_eq!(f.git(&["status", "--porcelain"]), "", "the user's workspace is untouched");
     let c = e.codex_capabilities();
-    assert_eq!((c.version.as_deref(), c.supports_resume, c.supports_cancel), (Some("codex-cli 9.9.9-fake"), false, true));
+    assert_eq!(
+        (c.version.as_deref(), c.supports_resume, c.supports_cancel),
+        (Some("codex-cli 9.9.9-fake"), false, true)
+    );
 }
 
 #[test]
@@ -71,7 +91,10 @@ fn only_a_clean_completed_turn_counts() {
     let cases = [
         ("exit 0".to_owned(), ErrorCode::CodexProtocol),
         (format!("say 'not json'\n{OK}"), ErrorCode::CodexProtocol),
-        (r#"say '{"type":"turn.failed","error":{"message":"quota reached"}}'"#.into(), ErrorCode::CodexFailed),
+        (
+            r#"say '{"type":"turn.failed","error":{"message":"quota reached"}}'"#.into(),
+            ErrorCode::CodexFailed,
+        ),
         (format!("{OK}\nexit 3"), ErrorCode::CodexFailed),
         (format!("{OK}\nsay '{{\"type\":\"error\",\"message\":\"lost\"}}'"), ErrorCode::CodexFailed),
     ];
@@ -95,9 +118,16 @@ fn an_engine_that_leaves_a_process_behind_waits_for_the_user() {
     let g = run(&f, &e, None);
     let n = &g.nodes[0];
     assert_eq!((g.status, n.status), (GraphStatus::Paused, NodeStatus::Reconciling));
-    assert!(n.summary.starts_with("ERR_PROCESS_UNCONFIRMED") && n.candidate_commit.is_none(), "{}", n.summary);
+    assert!(
+        n.summary.starts_with("ERR_PROCESS_UNCONFIRMED") && n.candidate_commit.is_none(),
+        "{}",
+        n.summary
+    );
     assert_eq!(g.budget.consumed, 10, "the engine ran, so it is charged");
-    assert!(e.store_dir().join("work").join(n.attempt_id.as_ref().unwrap()).exists(), "kept for the decision");
+    assert!(
+        e.store_dir().join("work").join(n.attempt_id.as_ref().unwrap()).exists(),
+        "kept for the decision"
+    );
 }
 
 #[test]
@@ -188,9 +218,17 @@ fn a_login_printed_in_any_form_reaches_neither_events_nor_the_store() {
     let show = "k=$(sed 's/.*:\"//;s/\".*//' \"$CODEX_HOME/auth.json\")";
     let cases = [
         ("say \"broken line $k\"", NodeStatus::Failed, "ERR_CODEX_PROTOCOL"),
-        ("say \"{\\\"type\\\":\\\"turn.failed\\\",\\\"error\\\":{\\\"message\\\":\\\"bad $k\\\"}}\"", NodeStatus::Failed, "ERR_CODEX_FAILED"),
+        (
+            "say \"{\\\"type\\\":\\\"turn.failed\\\",\\\"error\\\":{\\\"message\\\":\\\"bad $k\\\"}}\"",
+            NodeStatus::Failed,
+            "ERR_CODEX_FAILED",
+        ),
         ("echo \"fatal: $k\" >&2; exit 4", NodeStatus::Failed, "ERR_CODEX_FAILED"),
-        ("say \"{\\\"type\\\":\\\"item.completed\\\",\\\"item\\\":{\\\"type\\\":\\\"m\\\",\\\"text\\\":\\\"$k\\\"}}\"; echo \"done $k\" > \"$out\"; printf %s \"$k\" | tee a.txt >/dev/null; echo x > a.txt; OK", NodeStatus::Completed, "done [redacted]"),
+        (
+            "say \"{\\\"type\\\":\\\"item.completed\\\",\\\"item\\\":{\\\"type\\\":\\\"m\\\",\\\"text\\\":\\\"$k\\\"}}\"; echo \"done $k\" > \"$out\"; printf %s \"$k\" | tee a.txt >/dev/null; echo x > a.txt; OK",
+            NodeStatus::Completed,
+            "done [redacted]",
+        ),
     ];
     for (body, status, summary) in cases {
         let f = fixture(&[("a.txt", "a\n")]);
@@ -200,7 +238,9 @@ fn a_login_printed_in_any_form_reaches_neither_events_nor_the_store() {
         n.engine = EngineSpec::Codex { prompt: "p".into(), model: None };
         e.create_graph(plan(&f, "g", vec![n])).unwrap();
         let events = std::sync::Mutex::new(String::new());
-        let g = e.run_graph_with_stream("g", |_, ev| events.lock().unwrap().push_str(&format!("{ev:?}"))).unwrap();
+        let g = e
+            .run_graph_with_stream("g", |_, ev| events.lock().unwrap().push_str(&format!("{ev:?}")))
+            .unwrap();
         let n = &g.nodes[0];
         assert_eq!(n.status, status, "{}", n.summary);
         assert!(n.summary.starts_with(summary), "{}", n.summary);
@@ -239,7 +279,10 @@ fn a_login_copy_that_cannot_be_removed_stops_the_attempt() {
     fs::write(&lock, "").unwrap();
     let e = with_codex(
         &f,
-        &format!("[ -e '{}' ] && /usr/bin/chflags uchg \"$CODEX_HOME/auth.json\"\necho x > a.txt\n{OK}", lock.display()),
+        &format!(
+            "[ -e '{}' ] && /usr/bin/chflags uchg \"$CODEX_HOME/auth.json\"\necho x > a.txt\n{OK}",
+            lock.display()
+        ),
     );
     let g = run(&f, &e, Some("echo CHECK-RAN"));
     let n = &g.nodes[0];
@@ -247,7 +290,11 @@ fn a_login_copy_that_cannot_be_removed_stops_the_attempt() {
     assert!(n.summary.starts_with("ERR_CREDENTIAL_CLEANUP_FAILED"), "{}", n.summary);
     assert!(n.candidate_commit.is_none() && !e.node_log("g", "w").unwrap().contains("CHECK-RAN"));
     assert_eq!((g.status, g.budget.consumed), (GraphStatus::Paused, 10));
-    assert_eq!(e.list_graphs(None, None, true).unwrap()["graphs"][0]["id"], "g", "listed as waiting for the user");
+    assert_eq!(
+        e.list_graphs(None, None, true).unwrap()["graphs"][0]["id"],
+        "g",
+        "listed as waiting for the user"
+    );
     let left = e.store_dir().join("work").join(n.attempt_id.as_ref().unwrap());
     assert!(left.join("codex/home/auth.json").exists());
 
@@ -260,10 +307,32 @@ fn a_login_copy_that_cannot_be_removed_stops_the_attempt() {
         codex: CodexConfig { binary: Some(f.dir.join("codex")), auth_home: Some(f.dir.join("auth")) },
         ..f.config()
     };
-    let e = reopen(&config);
+    let e = Arc::new(M1Engine::open_with(config, fake_codex_settings()).unwrap());
     assert!(!left.exists());
     e.retry_node("g", "w").unwrap();
     let g = e.run_graph("g").unwrap();
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
     assert!(e.node_log("g", "w").unwrap().contains("CHECK-RAN"));
+}
+
+#[test]
+fn scheduler_refuses_unbrokered_codex_launch_without_egress_config() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let bin = f.dir.join("codex");
+    fs::write(&bin, "#!/bin/sh\necho SHOULD-NOT-RUN >&2\nexit 0\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let auth = f.dir.join("auth");
+    fs::create_dir(&auth).unwrap();
+    fs::write(auth.join("auth.json"), format!("{{\"OPENAI_API_KEY\":\"{KEY}\"}}")).unwrap();
+    // Default M1Engine::open has codex_egress == None -> MUST fail-closed with ERR_POLICY_DENIED!
+    let e =
+        open(EngineConfig { codex: CodexConfig { binary: Some(bin), auth_home: Some(auth) }, ..f.config() });
+    let g = run(&f, &e, None);
+    assert_eq!(g.nodes[0].status, NodeStatus::Failed);
+    assert!(
+        g.nodes[0].summary.starts_with("ERR_POLICY_DENIED"),
+        "expected ERR_POLICY_DENIED, got: {}",
+        g.nodes[0].summary
+    );
+    assert_eq!(g.budget.consumed, 0, "unbrokered launch refused before spawn costs nothing");
 }

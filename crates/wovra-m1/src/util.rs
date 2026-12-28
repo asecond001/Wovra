@@ -52,11 +52,7 @@ pub fn is_valid_canonical_windows_sid(sid: &str) -> bool {
 pub fn parse_whoami_user_sid(csv: &str) -> Option<String> {
     let line = csv.lines().find(|l| !l.trim().is_empty())?.trim();
     let sid = line.rsplit(',').next()?.trim().trim_matches('"').trim();
-    if is_valid_canonical_windows_sid(sid) {
-        Some(sid.to_owned())
-    } else {
-        None
-    }
+    if is_valid_canonical_windows_sid(sid) { Some(sid.to_owned()) } else { None }
 }
 
 /// Extracts the full canonical Owner SID (`OWNER=S-1-...`) from a structured Windows ACL report
@@ -146,9 +142,7 @@ pub fn verify_windows_owner_only_acl(report: &str, expected_sid: &str) -> std::r
             match inherited {
                 "false" | "False" => {}
                 "true" | "True" => {
-                    return Err(format!(
-                        "ERR_UNSAFE_DIR_ACL: inherited ACE still present in DACL: {line}"
-                    ));
+                    return Err(format!("ERR_UNSAFE_DIR_ACL: inherited ACE still present in DACL: {line}"));
                 }
                 other => {
                     return Err(format!(
@@ -168,9 +162,7 @@ pub fn verify_windows_owner_only_acl(report: &str, expected_sid: &str) -> std::r
             }
             own_allow_aces += 1;
         } else {
-            return Err(format!(
-                "ERR_UNSAFE_DIR_ACL: unrecognized line in Windows ACL report: {line:?}"
-            ));
+            return Err(format!("ERR_UNSAFE_DIR_ACL: unrecognized line in Windows ACL report: {line:?}"));
         }
     }
 
@@ -181,7 +173,9 @@ pub fn verify_windows_owner_only_acl(report: &str, expected_sid: &str) -> std::r
         ));
     }
     if protected != Some(true) {
-        return Err("ERR_UNSAFE_DIR_ACL: DACL inheritance is not protected (AreAccessRulesProtected != true)".into());
+        return Err(
+            "ERR_UNSAFE_DIR_ACL: DACL inheritance is not protected (AreAccessRulesProtected != true)".into(),
+        );
     }
     if own_allow_aces == 0 {
         return Err("ERR_UNSAFE_DIR_ACL: current user SID has no Allow ACE in DACL".into());
@@ -328,10 +322,7 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     let whoami_exe = windows_system_exe("whoami.exe", "whoami.exe");
     let icacls_exe = windows_system_exe("icacls.exe", "icacls.exe");
     let ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
-    let who = Command::new(&whoami_exe)
-        .args(["/user", "/fo", "csv", "/nh"])
-        .stdin(Stdio::null())
-        .output()?;
+    let who = Command::new(&whoami_exe).args(["/user", "/fo", "csv", "/nh"]).stdin(Stdio::null()).output()?;
     if !who.status.success() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -397,9 +388,8 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     }
     // Independently read back final canonical Owner SID + complete DACL and require exact full-SID equality!
     let report = read_windows_acl_report(&norm, is_dir)?;
-    verify_windows_owner_only_acl(&report, &sid).map_err(|msg| {
-        io::Error::new(io::ErrorKind::PermissionDenied, format!("{msg} ({})", norm.display()))
-    })
+    verify_windows_owner_only_acl(&report, &sid)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, format!("{msg} ({})", norm.display())))
 }
 
 pub fn now_wall_ms() -> u64 {
@@ -538,10 +528,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
     }
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() {
-        return fail(
-            ErrorCode::StateDirUnsafe,
-            format!("{} is not a real directory", path.display()),
-        );
+        return fail(ErrorCode::StateDirUnsafe, format!("{} is not a real directory", path.display()));
     }
     #[cfg(windows)]
     {
@@ -552,9 +539,8 @@ pub fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
                 format!("{} is a Windows reparse point / junction", path.display()),
             );
         }
-        tighten_windows_acl(path, true).map_err(|e| {
-            M1Error::new(ErrorCode::StateDirUnsafe, format!("{}: {e}", path.display()))
-        })?;
+        tighten_windows_acl(path, true)
+            .map_err(|e| M1Error::new(ErrorCode::StateDirUnsafe, format!("{}: {e}", path.display())))?;
     }
     #[cfg(unix)]
     {
@@ -569,17 +555,13 @@ pub fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
         // Only an owner can create here, so a successful probe also proves ownership.
         let probe = path.join(format!(".probe-{}", std::process::id()));
         let _ = fs::remove_dir(&probe);
-        create_private_dir(&probe).map_err(|e| {
-            M1Error::new(ErrorCode::StateDirUnsafe, format!("{}: {e}", path.display()))
-        })?;
+        create_private_dir(&probe)
+            .map_err(|e| M1Error::new(ErrorCode::StateDirUnsafe, format!("{}: {e}", path.display())))?;
         use std::os::unix::fs::MetadataExt;
         let owner = fs::symlink_metadata(&probe)?.uid();
         fs::remove_dir(&probe)?;
         if owner != meta.uid() {
-            return fail(
-                ErrorCode::StateDirUnsafe,
-                format!("{} belongs to another user", path.display()),
-            );
+            return fail(ErrorCode::StateDirUnsafe, format!("{} belongs to another user", path.display()));
         }
     }
     Ok(fs::canonicalize(path)?)
@@ -609,13 +591,7 @@ pub fn lock_exclusive_path(path: &Path) -> io::Result<Option<File>> {
         use std::os::windows::fs::OpenOptionsExt;
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
-            match File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .share_mode(0)
-                .open(path)
-            {
+            match File::options().create(true).truncate(false).write(true).share_mode(0).open(path) {
                 Ok(f) => return Ok(Some(f)),
                 Err(e) if e.raw_os_error() == Some(32) || e.kind() == io::ErrorKind::PermissionDenied => {
                     if Instant::now() >= deadline {
@@ -630,11 +606,7 @@ pub fn lock_exclusive_path(path: &Path) -> io::Result<Option<File>> {
     #[cfg(not(windows))]
     {
         let f = File::options().create(true).truncate(false).write(true).open(path)?;
-        if lock_exclusive(&f)? {
-            Ok(Some(f))
-        } else {
-            Ok(None)
-        }
+        if lock_exclusive(&f)? { Ok(Some(f)) } else { Ok(None) }
     }
 }
 
@@ -645,7 +617,9 @@ mod windows_helper_tests {
     #[test]
     fn parses_whoami_sid_and_rejects_malformed() {
         assert_eq!(
-            parse_whoami_user_sid("\"COLUMBULA\\asecond\",\"S-1-5-21-3623811015-3361044348-30300820-1013\"\r\n"),
+            parse_whoami_user_sid(
+                "\"COLUMBULA\\asecond\",\"S-1-5-21-3623811015-3361044348-30300820-1013\"\r\n"
+            ),
             Some("S-1-5-21-3623811015-3361044348-30300820-1013".into())
         );
         assert_eq!(parse_whoami_user_sid(""), None);
@@ -657,8 +631,8 @@ mod windows_helper_tests {
     fn reparse_point_attribute_bit_matches_ntfs_flag() {
         assert!(!is_windows_reparse_point_attr(0x0010)); // FILE_ATTRIBUTE_DIRECTORY
         assert!(!is_windows_reparse_point_attr(0x0020)); // FILE_ATTRIBUTE_ARCHIVE
-        assert!(is_windows_reparse_point_attr(0x0400));  // FILE_ATTRIBUTE_REPARSE_POINT
-        assert!(is_windows_reparse_point_attr(0x0410));  // DIRECTORY | REPARSE_POINT (junction/symlink)
+        assert!(is_windows_reparse_point_attr(0x0400)); // FILE_ATTRIBUTE_REPARSE_POINT
+        assert!(is_windows_reparse_point_attr(0x0410)); // DIRECTORY | REPARSE_POINT (junction/symlink)
     }
 
     #[test]
@@ -672,12 +646,9 @@ mod windows_helper_tests {
             PathBuf::from(r"d:\work\repo")
         );
         // UNC extended paths, normal Windows paths, drive-relative paths, and Unix paths stay untouched.
-        for unchanged in [
-            r"\\?\UNC\server\share\dir",
-            r"\\?\C:relative",
-            r"C:\Users\dev\state",
-            "/tmp/wovra-state",
-        ] {
+        for unchanged in
+            [r"\\?\UNC\server\share\dir", r"\\?\C:relative", r"C:\Users\dev\state", "/tmp/wovra-state"]
+        {
             assert_eq!(
                 normalize_windows_drive_path(Path::new(unchanged)),
                 PathBuf::from(unchanged),
@@ -704,11 +675,15 @@ mod windows_helper_tests {
         assert!(WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("PurgeAccessRules("));
         assert!(WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("[System.IO.Directory]::SetAccessControl"));
         assert!(WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("[System.IO.File]::SetAccessControl"));
-        assert!(!WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("S-1-5-18"), "must purge dynamically without hardcoding allow/deny SIDs");
+        assert!(
+            !WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("S-1-5-18"),
+            "must purge dynamically without hardcoding allow/deny SIDs"
+        );
     }
 
     #[test]
-    fn windows_owner_only_acl_verifier_requires_exact_full_sid_and_rejects_domain_rid500_collision_and_extra_aces() {
+    fn windows_owner_only_acl_verifier_requires_exact_full_sid_and_rejects_domain_rid500_collision_and_extra_aces()
+     {
         let me = "S-1-5-21-3623811015-3361044348-30300820-1013";
         // Exclusive protected DACL owned by exact full current user SID -> PASS
         let ok_report = format!("OWNER={me}\r\nPROTECTED=true\r\nACE={me}|Allow|false\r\n");
@@ -732,13 +707,9 @@ mod windows_helper_tests {
 
         // Owner extraction identifies `BUILTIN\Administrators` (`S-1-5-32-544`) for `/setowner` normalization,
         // while `verify_windows_owner_only_acl` strictly rejects `S-1-5-32-544` as final owner!
-        let ba_report = format!(
-            "OWNER={WINDOWS_BUILTIN_ADMINISTRATORS_SID}\nPROTECTED=true\nACE={me}|Allow|false\n"
-        );
-        assert_eq!(
-            parse_windows_acl_owner_sid(&ba_report),
-            Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID)
-        );
+        let ba_report =
+            format!("OWNER={WINDOWS_BUILTIN_ADMINISTRATORS_SID}\nPROTECTED=true\nACE={me}|Allow|false\n");
+        assert_eq!(parse_windows_acl_owner_sid(&ba_report), Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID));
         assert!(verify_windows_owner_only_acl(&ba_report, me).is_err());
 
         // Short aliases (`LA`, `BA`), extra explicit ACEs (`Users` S-1-5-32-545, `Everyone` S-1-1-0,
@@ -750,10 +721,16 @@ mod windows_helper_tests {
             format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-5-32-545|Allow|false\n"),
             format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-1-0|Allow|false\n"),
             format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-5-11|Allow|false\n"),
-            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE={WINDOWS_BUILTIN_ADMINISTRATORS_SID}|Allow|false\n"),
-            format!("OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-5-21-3623811015-3361044348-30300820-1099|Allow|false\n"),
+            format!(
+                "OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE={WINDOWS_BUILTIN_ADMINISTRATORS_SID}|Allow|false\n"
+            ),
+            format!(
+                "OWNER={me}\nPROTECTED=true\nACE={me}|Allow|false\nACE=S-1-5-21-3623811015-3361044348-30300820-1099|Allow|false\n"
+            ),
             // Wrong owner SID
-            format!("OWNER=S-1-5-21-3623811015-3361044348-30300820-9999\nPROTECTED=true\nACE={me}|Allow|false\n"),
+            format!(
+                "OWNER=S-1-5-21-3623811015-3361044348-30300820-9999\nPROTECTED=true\nACE={me}|Allow|false\n"
+            ),
             // Deny ACE
             format!("OWNER={me}\nPROTECTED=true\nACE={me}|Deny|false\n"),
             // Unprotected inheritance

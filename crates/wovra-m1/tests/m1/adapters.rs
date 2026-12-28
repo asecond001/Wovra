@@ -13,9 +13,10 @@ use std::{
 };
 use wovra_m1::{
     AcpAdapter, AcpConfig, AdapterInfo, AdapterSettings, AgentAdapter, AgentEngineKind, AgentTurnRequest,
-    AgentTurnResult, ClaudeAdapter, ClaudeConfig, CodexAdapter, CodexConfig, EngineConfig, EngineSpec, ErrorCode,
-    GraphStatus, M1Engine, M1Error, NewTask, NodeStatus, RunLimits, TaskGraph, TurnControl, codex::RunContext,
-    discover_all_adapters,
+    AgentTurnResult, ClaudeAdapter, ClaudeConfig, CodexAdapter, CodexConfig, EgressLaunchConfig,
+    EgressProfile, EngineConfig, EngineSpec, ErrorCode, GraphStatus, M1Engine, M1Error, NewTask, NodeStatus,
+    ResumeAuthRecheck, ResumeBoundaryKey, ResumeGuardContext, RunLimits, TaskGraph, TurnControl,
+    codex::RunContext, discover_all_adapters,
 };
 
 const KEY: &str = "sk-ant-api03-0123456789abcdefghijkl";
@@ -78,23 +79,67 @@ fn agent_with(f: &Fixture, init: &str, body: &str) -> AcpConfig {
     let bin = f.dir.join("agent.py");
     let body: String = body.lines().map(|l| format!("    {l}\n")).collect();
     script(&bin, &AGENT.replace("@BODY@", &body).replace("@INIT@", init));
-    AcpConfig { binary: Some(bin), env: vec![("AGENT_KEY".into(), PLAIN_KEY.into())], ..AcpConfig::default() }
+    AcpConfig {
+        binary: Some(bin),
+        env: vec![("AGENT_KEY".into(), PLAIN_KEY.into())],
+        egress: Some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
+        ..AcpConfig::default()
+    }
 }
 
 fn agent(f: &Fixture, capabilities: &str, body: &str) -> AcpConfig {
-    agent_with(f, &format!("{{\"protocolVersion\": 1, \"capabilities\": {capabilities}}}"), body)
+    let resume_cap = if capabilities.contains("\"resume\": True") {
+        r#", "agentCapabilities": {"sessionCapabilities": {"resume": {}}}"#
+    } else {
+        ""
+    };
+    agent_with(f, &format!("{{\"protocolVersion\": 1, \"capabilities\": {capabilities}{resume_cap}}}"), body)
 }
 
 fn no_claude(f: &Fixture) -> ClaudeConfig {
-    ClaudeConfig { binary: Some(f.dir.join("no-claude")), auth_home: Some(f.dir.join("no-auth")), ..Default::default() }
+    ClaudeConfig {
+        binary: Some(f.dir.join("no-claude")),
+        auth_home: Some(f.dir.join("no-auth")),
+        ..Default::default()
+    }
 }
 
 fn with_acp(f: &Fixture, acp: AcpConfig) -> Arc<M1Engine> {
-    Arc::new(M1Engine::open_with(f.config(), AdapterSettings { acp, claude: no_claude(f) }).unwrap())
+    Arc::new(
+        M1Engine::open_with(f.config(), AdapterSettings { acp, claude: no_claude(f), ..Default::default() })
+            .unwrap(),
+    )
+}
+
+fn valid_resume_guard(session_id: &str) -> ResumeGuardContext {
+    let key = ResumeBoundaryKey {
+        account_id: "acct-test".into(),
+        workspace_id: "ws-test".into(),
+        buddy_id: "buddy-test".into(),
+        session_id: session_id.into(),
+        device_id: "dev-test".into(),
+        engine_identity: "acp-test-0.4.0".into(),
+        provider_account_id: "prov-test".into(),
+        egress_profile: EgressProfile::BrokeredStrict,
+        model: "default".into(),
+        policy_generation: 1,
+        memory_auth_version: 1,
+        baseline_digest: "sha256:test-baseline".into(),
+    };
+    ResumeGuardContext {
+        prior: key.clone(),
+        current: key,
+        ephemeral_home_destroyed: false,
+        auth_recheck: ResumeAuthRecheck::verified(false),
+    }
 }
 
 fn acp_spec(resume: Option<&str>) -> EngineSpec {
-    EngineSpec::AcpStdio { prompt: "PROMPT-TEXT-42".into(), resume_session: resume.map(str::to_owned) }
+    EngineSpec::AcpStdio {
+        prompt: "PROMPT-TEXT-42".into(),
+        resume_session: resume.map(str::to_owned),
+        resume_guard: resume.map(|sid| Box::new(valid_resume_guard(sid))),
+    }
 }
 
 fn create(f: &Fixture, e: &M1Engine, engine: EngineSpec, verify: Option<&str>) {
@@ -208,7 +253,8 @@ done()";
 
     // Nothing of the host's environment, the protected file or the login copy is there.
     let env = log.lines().find(|l| l.starts_with("env ")).unwrap();
-    let names = "['AGENT_KEY', 'HOME', 'LANG', 'PATH', 'PWD', 'PYTHONDONTWRITEBYTECODE', 'SHLVL', 'TMPDIR', '_'";
+    let names =
+        "['AGENT_KEY', 'HOME', 'LANG', 'PATH', 'PWD', 'PYTHONDONTWRITEBYTECODE', 'SHLVL', 'TMPDIR', '_'";
     assert!(env.contains(names) && env.contains("/agent/home") && env.contains("['a.txt']"), "{env}");
     assert_eq!(f.git(&["status", "--porcelain"]), "", "the user's workspace is untouched");
     assert_eq!(code(e.steer_node("g", "w", "late")), ErrorCode::TurnNotActive);
@@ -219,11 +265,17 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
     let f = fixture(&[("a.txt", "a\n")]);
     let e = with_acp(&f, agent(&f, ALL, "say('continued ' + SESSION)\ndone()"));
     let (g, log, _) = run(&f, &e, acp_spec(Some("sess-old")), None);
-    assert_eq!((g.nodes[0].status, g.nodes[0].summary.as_str()), (NodeStatus::Completed, "continued sess-old"));
+    assert_eq!(
+        (g.nodes[0].status, g.nodes[0].summary.as_str()),
+        (NodeStatus::Completed, "continued sess-old")
+    );
     assert_eq!(received(&log), ["initialize", "session/resume", "session/prompt"]);
 
     // Both the explicit and the standard way of not offering it.
-    for init in [format!("{{'protocolVersion': 1, 'capabilities': {NONE}}}"), "{'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}".into()] {
+    for init in [
+        format!("{{'protocolVersion': 1, 'capabilities': {NONE}}}"),
+        "{'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}".into(),
+    ] {
         let f = fixture(&[("a.txt", "a\n")]);
         let e = with_acp(&f, agent_with(&f, &init, "write('a.txt', 'x')\ndone()"));
         let (g, log, _) = run(&f, &e, acp_spec(Some("sess-old")), Some("echo CHECK-RAN"));
@@ -262,7 +314,10 @@ fn missing_abilities_are_refused_and_nothing_is_sent() {
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
     let refused = refused.into_inner().unwrap();
     assert_eq!(refused.len(), 1);
-    assert_eq!((refused[0].code(), refused[0].message()), (ErrorCode::CapabilityUnsupported, "the agent does not support \"steer\""));
+    assert_eq!(
+        (refused[0].code(), refused[0].message()),
+        (ErrorCode::CapabilityUnsupported, "the agent does not support \"steer\"")
+    );
     assert_eq!(received(&e.node_log("g", "w").unwrap()), ["initialize", "session/new", "session/prompt"]);
 
     let f = fixture(&[]);
@@ -277,7 +332,9 @@ fn missing_abilities_are_refused_and_nothing_is_sent() {
     });
     assert_eq!(result.unwrap().session_id.as_deref(), Some("sess-1"));
     assert_eq!(answers.len(), 1);
-    assert!(answers[0].0 == ErrorCode::CapabilityUnsupported && !answers[0].1.cancel && answers[0].1.streaming);
+    assert!(
+        answers[0].0 == ErrorCode::CapabilityUnsupported && !answers[0].1.cancel && answers[0].1.streaming
+    );
     assert!(!log.contains("session/cancel"));
 
     let request = AgentTurnRequest { model: Some("m".into()), ..Default::default() };
@@ -332,7 +389,8 @@ time.sleep(300)";
                     }
                 })
             });
-            let found = wait_for("the agent", || Some(pids.lock().unwrap().clone()).filter(|p| !p.is_empty()));
+            let found =
+                wait_for("the agent", || Some(pids.lock().unwrap().clone()).filter(|p| !p.is_empty()));
             assert!(found.split(' ').all(alive), "{found}");
             let g = e.discard_node("g", "w").unwrap();
             assert_eq!(g.nodes[0].status, NodeStatus::Discarded);
@@ -348,7 +406,11 @@ time.sleep(300)";
 fn an_agent_that_hangs_is_stopped_in_time() {
     let f = fixture(&[("a.txt", "a\n")]);
     let limits = RunLimits { engine_timeout: Duration::from_secs(4), ..f.config().limits };
-    let settings = AdapterSettings { acp: agent(&f, ALL, "read()\ntime.sleep(300)"), claude: no_claude(&f) };
+    let settings = AdapterSettings {
+        acp: agent(&f, ALL, "read()\ntime.sleep(300)"),
+        claude: no_claude(&f),
+        ..Default::default()
+    };
     let e = Arc::new(M1Engine::open_with(EngineConfig { limits, ..f.config() }, settings).unwrap());
     let begun = Instant::now();
     let (g, log, _) = run(&f, &e, acp_spec(None), None);
@@ -366,15 +428,24 @@ fn only_a_valid_final_answer_counts_whatever_the_exit_code() {
         ("raw('not json')\ndone()", "ERR_ACP_PROTOCOL"),
         ("raw(json.dumps({'id': ask['id'], 'result': {'stopReason': 'end_turn'}}))", "ERR_ACP_PROTOCOL"),
         ("raw('[]')\ndone()", "ERR_ACP_PROTOCOL"),
-        ("send(id=ask['id'], result={'stopReason': 'end_turn'}, error={'code': 1, 'message': 'x'})", "ERR_ACP_PROTOCOL"),
+        (
+            "send(id=ask['id'], result={'stopReason': 'end_turn'}, error={'code': 1, 'message': 'x'})",
+            "ERR_ACP_PROTOCOL",
+        ),
         ("send(id=99, result={'stopReason': 'end_turn'})", "ERR_ACP_PROTOCOL"),
         ("reply(ask, {})", "ERR_ACP_PROTOCOL"),
         ("done('something_new')", "ERR_ACP_PROTOCOL"),
         ("send(id=ask['id'], error={'message': 'no code'})", "ERR_ACP_PROTOCOL"),
-        ("send(method='session/update', params={'sessionId': 'other', 'update': {'sessionUpdate': 'plan'}})\ndone()", "ERR_ACP_PROTOCOL"),
+        (
+            "send(method='session/update', params={'sessionId': 'other', 'update': {'sessionUpdate': 'plan'}})\ndone()",
+            "ERR_ACP_PROTOCOL",
+        ),
         ("done()\ndone()", "ERR_ACP_PROTOCOL"),
         ("done()\nraw('trailing')", "ERR_ACP_PROTOCOL"),
-        ("send(id=ask['id'], error={'code': -32603, 'message': 'model gone'})", "ERR_ACP_FAILED: session/prompt failed with -32603: model gone"),
+        (
+            "send(id=ask['id'], error={'code': -32603, 'message': 'model gone'})",
+            "ERR_ACP_FAILED: session/prompt failed with -32603: model gone",
+        ),
         ("done('refusal')", "ERR_ACP_FAILED: the agent stopped early: refusal"),
         ("done('cancelled')", "ERR_ACP_FAILED: the agent stopped early: cancelled"),
         ("done()\nsys.exit(3)", "ERR_ACP_FAILED: the agent exited with Some(3)"),
@@ -405,7 +476,10 @@ fn an_agent_that_does_not_leave_after_its_answer_is_stopped() {
 fn a_run_that_never_reached_the_prompt_costs_nothing() {
     let ok = "{'protocolVersion': 1}";
     let cases = [
-        ("{'protocolVersion': 1, 'requiredCapabilities': ['steer', 'teleport']}", "ERR_CAPABILITY_UNSUPPORTED: the agent does not support \"teleport\""),
+        (
+            "{'protocolVersion': 1, 'requiredCapabilities': ['steer', 'teleport']}",
+            "ERR_CAPABILITY_UNSUPPORTED: the agent does not support \"teleport\"",
+        ),
         ("{'protocolVersion': 2}", "ERR_ACP_PROTOCOL"),
         ("sys.exit(0)", "ERR_ACP_PROTOCOL"),
         ("sys.exit(5)", "ERR_ACP_FAILED"),
@@ -422,7 +496,13 @@ fn a_run_that_never_reached_the_prompt_costs_nothing() {
     let acp = agent_with(&f, ok, "done()");
     let bin = acp.binary.clone().unwrap();
     let text = fs::read_to_string(&bin).unwrap();
-    script(&bin, &text.replace(r#"reply(m, {"sessionId": SESSION})"#, "send(id=m['id'], error={'code': -32000, 'message': 'log in'})"));
+    script(
+        &bin,
+        &text.replace(
+            r#"reply(m, {"sessionId": SESSION})"#,
+            "send(id=m['id'], error={'code': -32000, 'message': 'log in'})",
+        ),
+    );
     let e = with_acp(&f, acp);
     let expect = |g: TaskGraph, code: &str| {
         assert!(g.nodes[0].summary.starts_with(code), "{}", g.nodes[0].summary);
@@ -463,8 +543,15 @@ done()"
     let e = with_acp(&f, agent(&f, ALL, &body));
     let (g, log, events) = run(&f, &e, acp_spec(None), None);
     let n = &g.nodes[0];
-    assert_eq!((n.status, n.summary.as_str()), (NodeStatus::Completed, "final [redacted] ([redacted]"), "{log}");
-    assert!(events.contains("key [redacted] and [redacted] end") && events.contains("tool_call: run [redacted]"), "{events}");
+    assert_eq!(
+        (n.status, n.summary.as_str()),
+        (NodeStatus::Completed, "final [redacted] ([redacted]"),
+        "{log}"
+    );
+    assert!(
+        events.contains("key [redacted] and [redacted] end") && events.contains("tool_call: run [redacted]"),
+        "{events}"
+    );
     for text in [&n.summary, &log, &events] {
         for gone in ["0123456789", "FakeLogin", "WithoutShape", "abcdefgh", "MII"] {
             assert!(!text.contains(gone), "{gone} in {text}");
@@ -529,7 +616,10 @@ done()",
     let e = with_acp(&f, agent(&f, ALL, &body));
     let (g, log, _) = run(&f, &e, acp_spec(None), Some("echo CHECK-RAN"));
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
-    assert!(log.matches(" refused").count() == 5 && !log.contains("WORKED") && !log.contains(MARKER), "{log}");
+    assert!(
+        log.matches(" refused").count() == 5 && !log.contains("WORKED") && !log.contains(MARKER),
+        "{log}"
+    );
     assert!(!f.dir.join("escaped").exists() && fs::read_to_string(f.repo.join("a.txt")).unwrap() == "a\n");
 }
 
@@ -558,13 +648,21 @@ done()";
     let refused = |c: &str| format!("{c} reject_once-id");
     assert_eq!(
         decisions,
-        ["announced allow_once-id", &refused("shell"), &refused("outside"), &refused("up"), &refused("unknown"), "file -32601"]
+        [
+            "announced allow_once-id",
+            &refused("shell"),
+            &refused("outside"),
+            &refused("up"),
+            &refused("unknown"),
+            "file -32601"
+        ]
     );
 }
 
 // ------------------------------------------------------------------- Claude Code
 
-const DONE: &str = r#"say '{"type":"result","subtype":"success","is_error":false,"result":"finished","session_id":"s1"}'"#;
+const DONE: &str =
+    r#"say '{"type":"result","subtype":"success","is_error":false,"result":"finished","session_id":"s1"}'"#;
 
 /// Installs a fake Claude Code whose behaviour is `body`.
 fn claude(f: &Fixture, body: &str) -> ClaudeConfig {
@@ -588,7 +686,18 @@ fn claude(f: &Fixture, body: &str) -> ClaudeConfig {
 }
 
 fn with_claude(f: &Fixture, claude: ClaudeConfig) -> Arc<M1Engine> {
-    Arc::new(M1Engine::open_with(f.config(), AdapterSettings { claude, acp: AcpConfig::default() }).unwrap())
+    Arc::new(
+        M1Engine::open_with(
+            f.config(),
+            AdapterSettings {
+                claude,
+                acp: AcpConfig::default(),
+                claude_egress: Some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
+                codex_egress: None,
+            },
+        )
+        .unwrap(),
+    )
 }
 
 fn claude_spec() -> EngineSpec {
@@ -607,14 +716,27 @@ fn claude_gets_a_private_home_and_the_prompt_on_stdin_only() {
     let (g, log, events) = run(&f, &e, claude_spec(), None);
     let n = &g.nodes[0];
     assert_eq!(n.status, NodeStatus::Completed, "{} {log}", n.summary);
-    assert_eq!((n.summary.as_str(), &n.changed_files[..], spent(&g)), ("finished", &["a.txt".to_owned()][..], (10, 0, 0)));
+    assert_eq!(
+        (n.summary.as_str(), &n.changed_files[..], spent(&g)),
+        ("finished", &["a.txt".to_owned()][..], (10, 0, 0))
+    );
     assert_eq!(events, "system.init: \nassistant: looking Edit a.txt\nresult.success: finished\n");
 
     let args = log.lines().find(|l| l.contains("[env] args=")).unwrap();
-    for wanted in ["--print", "--output-format stream-json", "--verbose", "--permission-mode acceptEdits", "--restricted", "--tools Read,Edit,Write,Glob,Grep"] {
+    for wanted in [
+        "--print",
+        "--output-format stream-json",
+        "--verbose",
+        "--permission-mode acceptEdits",
+        "--restricted",
+        "--tools Read,Edit,Write,Glob,Grep",
+    ] {
         assert!(args.contains(wanted), "{wanted} in {args}");
     }
-    assert!(!args.contains("PROMPT-TEXT-42") && !args.contains("dangerously") && !args.contains("--no-chrome"), "{args}");
+    assert!(
+        !args.contains("PROMPT-TEXT-42") && !args.contains("dangerously") && !args.contains("--no-chrome"),
+        "{args}"
+    );
     let real_home = std::env::var("HOME").unwrap();
     for name in ["HOME", "CLAUDE_CONFIG_DIR", "TMPDIR", "CLAUDE_CODE_TMPDIR"] {
         let line = log.lines().find(|l| l.starts_with(&format!("{name}="))).unwrap();
@@ -633,8 +755,15 @@ fn claude_succeeds_only_with_a_final_result() {
         (r#"say '{"type":"assistant","message":{"content":[]}}'"#.into(), "ERR_CLAUDE_PROTOCOL"),
         (format!("say 'not json'\n{DONE}"), "ERR_CLAUDE_PROTOCOL"),
         (format!("{DONE}\nsay '{{\"type\":\"user\"}}'"), "ERR_CLAUDE_PROTOCOL"),
-        (r#"say '{"type":"result","subtype":"success","is_error":true,"result":"no credit left"}'"#.into(), "ERR_CLAUDE_FAILED: success: no credit left"),
-        (r#"say '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["lost"]}'"#.into(), "ERR_CLAUDE_FAILED: error_during_execution: lost"),
+        (
+            r#"say '{"type":"result","subtype":"success","is_error":true,"result":"no credit left"}'"#.into(),
+            "ERR_CLAUDE_FAILED: success: no credit left",
+        ),
+        (
+            r#"say '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["lost"]}'"#
+                .into(),
+            "ERR_CLAUDE_FAILED: error_during_execution: lost",
+        ),
         (format!("{DONE}\nexit 3"), "ERR_CLAUDE_FAILED: claude exited with Some(3)"),
     ];
     for (body, expected) in cases {
@@ -644,7 +773,11 @@ fn claude_succeeds_only_with_a_final_result() {
         let n = &g.nodes[0];
         assert!(n.summary.starts_with(expected), "{body}: {}", n.summary);
         assert!(n.candidate_commit.is_none() && !log.contains("CHECK-RAN"), "{body}");
-        assert_eq!((g.status, spent(&g)), (GraphStatus::Failed, (10, 0, 0)), "the engine ran, so it is charged");
+        assert_eq!(
+            (g.status, spent(&g)),
+            (GraphStatus::Failed, (10, 0, 0)),
+            "the engine ran, so it is charged"
+        );
     }
 }
 
@@ -653,12 +786,20 @@ fn claude_succeeds_only_with_a_final_result() {
 fn a_claude_success_without_its_result_text_is_refused_before_any_check() {
     let run_with = |field: &str| {
         let f = fixture(&[("a.txt", "a\n")]);
-        let event = format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"s1"{field}}}"#);
+        let event =
+            format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"s1"{field}}}"#);
         let e = with_claude(&f, claude(&f, &format!("echo x > a.txt\nsay '{event}'")));
         let (g, log, _) = run(&f, &e, claude_spec(), Some("echo CHECK-RAN"));
         (g, log.contains("CHECK-RAN"))
     };
-    for field in ["", r#","result":42"#, r#","result":{"text":"finished"}"#, r#","result":null"#, r#","result":["finished"]"#, r#","result":true"#] {
+    for field in [
+        "",
+        r#","result":42"#,
+        r#","result":{"text":"finished"}"#,
+        r#","result":null"#,
+        r#","result":["finished"]"#,
+        r#","result":true"#,
+    ] {
         let (g, checked) = run_with(field);
         let n = &g.nodes[0];
         assert!(n.summary.starts_with("ERR_CLAUDE_PROTOCOL"), "{field:?}: {}", n.summary);
@@ -667,7 +808,10 @@ fn a_claude_success_without_its_result_text_is_refused_before_any_check() {
     }
     // The same event with its text passes and is checked, so the field made the difference.
     let (g, checked) = run_with(r#","result":"finished""#);
-    assert_eq!((g.nodes[0].status, g.nodes[0].summary.as_str(), checked), (NodeStatus::Completed, "finished", true));
+    assert_eq!(
+        (g.nodes[0].status, g.nodes[0].summary.as_str(), checked),
+        (NodeStatus::Completed, "finished", true)
+    );
 }
 
 #[test]
@@ -768,7 +912,8 @@ fn a_claude_home_that_cannot_be_removed_stops_the_attempt() {
 fn claude_without_a_program_or_login_costs_nothing() {
     let f = fixture(&[("a.txt", "a\n")]);
     let config = claude(&f, &format!("echo x > a.txt\n{DONE}"));
-    let (bin, login) = (config.binary.clone().unwrap(), config.auth_home.clone().unwrap().join(".credentials.json"));
+    let (bin, login) =
+        (config.binary.clone().unwrap(), config.auth_home.clone().unwrap().join(".credentials.json"));
     let away = f.dir.join("away");
     let e = with_claude(&f, config);
     create(&f, &e, claude_spec(), None);
@@ -812,7 +957,8 @@ fn claude_and_codex_state_what_they_cannot_do() {
         s.spawn(|| {
             e.run_graph_with_stream("g", |_, ev| {
                 if let Some(p) = ev.preview.strip_prefix("pids ") {
-                    *seen.lock().unwrap() = Some((p.to_owned(), e.steer_node("g", "w", "hurry").unwrap_err().code()));
+                    *seen.lock().unwrap() =
+                        Some((p.to_owned(), e.steer_node("g", "w", "hurry").unwrap_err().code()));
                 }
             })
         });
@@ -824,7 +970,8 @@ fn claude_and_codex_state_what_they_cannot_do() {
     });
 
     let resume = AgentTurnRequest { resume_session: Some("s".into()), ..Default::default() };
-    let codex = CodexAdapter::new(CodexConfig { binary: Some(f.dir.join("no")), auth_home: Some(f.dir.join("no")) });
+    let codex =
+        CodexAdapter::new(CodexConfig { binary: Some(f.dir.join("no")), auth_home: Some(f.dir.join("no")) });
     let claude = ClaudeAdapter::new(claude(&f, DONE));
     for adapter in [&codex as &dyn AgentAdapter, &claude] {
         let _ = fs::remove_dir_all(f.dir.join("turn"));
@@ -852,9 +999,18 @@ fn a_task_can_be_given_to_any_agent() {
     let g = e.create_task_for(AgentEngineKind::ClaudeCode, task(None)).unwrap();
     assert_eq!(g.nodes[0].policy.models, ["claude"]);
     assert_eq!(e.run_graph(&g.id).unwrap().nodes[0].status, NodeStatus::Completed);
-    assert_eq!(e.create_task_for(AgentEngineKind::AcpStdio, task(None)).unwrap().nodes[0].policy.models, ["acp"]);
-    assert_eq!(code(e.create_task_for(AgentEngineKind::AcpStdio, task(Some("m")))), ErrorCode::CapabilityUnsupported);
-    assert_eq!(code(e.create_task_for(AgentEngineKind::ClaudeCode, task(Some("m")))), ErrorCode::PolicyDenied);
+    assert_eq!(
+        e.create_task_for(AgentEngineKind::AcpStdio, task(None)).unwrap().nodes[0].policy.models,
+        ["acp"]
+    );
+    assert_eq!(
+        code(e.create_task_for(AgentEngineKind::AcpStdio, task(Some("m")))),
+        ErrorCode::CapabilityUnsupported
+    );
+    assert_eq!(
+        code(e.create_task_for(AgentEngineKind::ClaudeCode, task(Some("m")))),
+        ErrorCode::PolicyDenied
+    );
     assert_eq!(code(e.create_task_for(AgentEngineKind::Scripted, task(None))), ErrorCode::InvalidArgument);
 }
 
@@ -897,7 +1053,11 @@ fn discovery_follows_the_environment() {
     let found = discover(&home, &[]);
     let names: Vec<&str> = found.iter().map(|a| a.engine.as_str()).collect();
     assert_eq!(names, ["codex", "claude", "acp"]);
-    assert_eq!((found[1].available, found[1].version.as_deref()), (true, Some("1.0.0 (usual place)")), "{found:?}");
+    assert_eq!(
+        (found[1].available, found[1].version.as_deref()),
+        (true, Some("1.0.0 (usual place)")),
+        "{found:?}"
+    );
     assert_eq!((found[2].available, found[2].error_code.as_deref()), (false, Some("ERR_ACP_UNAVAILABLE")));
     let acp = &found[2].capabilities;
     assert!(!found[2].capabilities_known && !acp.resume && !acp.cancel && !acp.steer && !acp.streaming);
@@ -911,7 +1071,10 @@ fn discovery_follows_the_environment() {
     fs::set_permissions(&explicit, fs::Permissions::from_mode(0o600)).unwrap();
     for bin in [explicit, f.dir.join("missing")] {
         let found = discover(&home, &[("WOVRA_CLAUDE_BIN", &bin)]);
-        assert_eq!((found[1].available, found[1].error_code.as_deref()), (false, Some("ERR_CLAUDE_UNAVAILABLE")));
+        assert_eq!(
+            (found[1].available, found[1].error_code.as_deref()),
+            (false, Some("ERR_CLAUDE_UNAVAILABLE"))
+        );
         assert_eq!((found[1].binary_path.as_deref(), &found[1].version), (bin.to_str(), &None));
     }
     fs::remove_file(home.join(".claude/.credentials.json")).unwrap();
@@ -1016,45 +1179,92 @@ fn cross_mode_resume_guard_forces_session_new_instead_of_resume() {
         prompt: "p".into(),
         resume_session: Some("sess-old".into()),
         resume_guard: Some(wovra_m1::ResumeGuardContext {
-            prior,
+            prior: prior.clone(),
             current,
             ephemeral_home_destroyed: false,
-            auth_recheck: wovra_m1::ResumeAuthRecheck::default(),
+            auth_recheck: wovra_m1::ResumeAuthRecheck::verified(false),
         }),
         ..Default::default()
     };
     let (res, _, log) = turn(&adapter, &f, &request, |_, _| {});
     assert_eq!(res.unwrap().summary, "fresh sess-1");
     assert_eq!(received(&log), ["initialize", "session/new", "session/prompt"]);
+
+    // P0 #1: Unguarded `resume_session` (resume_guard == None) MUST ALWAYS force `session/new`!
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let unguarded = AgentTurnRequest {
+        prompt: "p".into(),
+        resume_session: Some("sess-old".into()),
+        resume_guard: None,
+        ..Default::default()
+    };
+    let (res, _, log) = turn(&adapter, &f, &unguarded, |_, _| {});
+    assert_eq!(res.unwrap().summary, "fresh sess-1");
+    assert_eq!(received(&log), ["initialize", "session/new", "session/prompt"]);
+
+    // P0 #1: Guard whose current.egress_profile mismatches the actual launch egress MUST force `session/new`!
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let mut sub_key = prior;
+    sub_key.egress_profile = wovra_m1::EgressProfile::ScopedEgressSubscription;
+    let mismatched_actual = AgentTurnRequest {
+        prompt: "p".into(),
+        resume_session: Some("sess-old".into()),
+        resume_guard: Some(wovra_m1::ResumeGuardContext {
+            prior: sub_key.clone(),
+            current: sub_key,
+            ephemeral_home_destroyed: false,
+            auth_recheck: wovra_m1::ResumeAuthRecheck::verified(false),
+        }),
+        ..Default::default()
+    };
+    let (res, _, log) = turn(&adapter, &f, &mismatched_actual, |_, _| {});
+    assert_eq!(res.unwrap().summary, "fresh sess-1");
+    assert_eq!(received(&log), ["initialize", "session/new", "session/prompt"]);
 }
 
 #[test]
 fn session_cancel_grace_never_overruns_stop_deadline_and_pin_blocks_tampered_adapter() {
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+
     let f = fixture(&[]);
     let body = "say('started\\n')\nwhile True: time.sleep(10)";
     let acp_cfg = agent(&f, ALL, body);
     let bin = acp_cfg.binary.clone().unwrap();
 
-    // Valid artifact pin passes verification; tampered/wrong pin blocks execution before spawn.
+    // Real cryptographic Ed25519 pin passes for genuine binary and blocks tampered/forged pin before spawn!
     let bin_bytes = fs::read(&bin).unwrap();
     let digest = <sha2::Sha256 as sha2::Digest>::digest(&bin_bytes);
     let actual_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let valid_pin = wovra_m1::AdapterArtifactPin {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let trusted_pub: [u8; 32] = key_pair.public_key().as_ref().try_into().unwrap();
+
+    let host_platform = wovra_m1::current_artifact_platform();
+    let mut valid_pin = wovra_m1::AdapterArtifactPin {
         adapter_name: "test-acp".into(),
         version: "0.4.0".into(),
-        platform: "darwin-arm64".into(),
+        platform: host_platform.clone(),
         binary_sha256: actual_sha,
-        signature_verified: true,
+        cli_version: Some("cli-1.0".into()),
+        sdk_version: Some("0.4.0".into()),
+        ed25519_signature_hex: String::new(),
     };
-    wovra_m1::verify_adapter_artifact_pin(&bin, &valid_pin).unwrap();
+    let sig = key_pair.sign(&valid_pin.canonical_signing_bytes());
+    valid_pin.ed25519_signature_hex = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    wovra_m1::verify_adapter_artifact_pin(&bin, &valid_pin, &trusted_pub, &host_platform).unwrap();
 
     let mut pinned_cfg = acp_cfg.clone();
-    pinned_cfg.artifact_pin = Some(wovra_m1::AdapterArtifactPin {
-        binary_sha256: "0".repeat(64),
-        ..valid_pin
+    pinned_cfg.artifact_pin = Some(wovra_m1::PinnedAdapterArtifact {
+        pin: wovra_m1::AdapterArtifactPin { binary_sha256: "0".repeat(64), ..valid_pin },
+        trusted_ed25519_pubkey: trusted_pub,
     });
     let pinned_adapter = AcpAdapter::new(pinned_cfg);
-    let (pin_res, started, _) = turn(&pinned_adapter, &f, &AgentTurnRequest { prompt: "p".into(), ..Default::default() }, |_, _| {});
+    let (pin_res, started, _) =
+        turn(&pinned_adapter, &f, &AgentTurnRequest { prompt: "p".into(), ..Default::default() }, |_, _| {});
     assert_eq!((code(pin_res), started), (ErrorCode::PolicyDenied, false));
 
     // Real stop_deadline: cancel triggered with ~400ms remaining MUST stop near stop_deadline (well under 2s!).
@@ -1077,4 +1287,282 @@ fn session_cancel_grace_never_overruns_stop_deadline_and_pin_blocks_tampered_ada
     assert_eq!(code(res), ErrorCode::ProcessCancelled);
     // Must complete well under the old unbounded 2s+ grace window.
     assert!(begun.elapsed() < Duration::from_millis(1800), "overran stop_deadline: {:?}", begun.elapsed());
+}
+
+#[test]
+fn typed_steer_refuses_legacy_peer_and_rejects_duplicate_steer_id_before_wire() {
+    let f = fixture(&[]);
+    let body = "say('ready\\n')\ntime.sleep(0.4)\ndone()";
+    let adapter = AcpAdapter::new(agent(&f, ALL, body));
+    let control = TurnControl::default();
+    let request = AgentTurnRequest { prompt: "p".into(), control: control.clone(), ..Default::default() };
+    let mut err_code = None;
+    let (res, _, log) = turn(&adapter, &f, &request, |_, text| {
+        if text == "ready" && err_code.is_none() {
+            err_code = Some(control.steer_lody("st-1", "in-1", "typed").unwrap_err().code());
+        }
+    });
+    assert!(res.is_ok(), "{res:?} {log}");
+    assert_eq!(err_code, Some(ErrorCode::CapabilityUnsupported));
+    assert!(!received(&log).contains(&"_lody/session/steer") && !received(&log).contains(&"session/steer"));
+
+    // Duplicate steer_id on a Lody peer is rejected before hitting the wire.
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let init = r#"{
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "_meta": {"lody": {"version": "0.4.0", "transport": "stdio", "steering": True}}
+        }
+    }"#;
+    let body = "\
+say('ready\\n')
+s1 = read()
+reply(s1, {'accepted': True})
+send(method='steer_applied', params={'sessionId': SESSION, 'steerId': s1['params']['steerId']})
+done()";
+    let lody_adapter = AcpAdapter::new(agent_with(&f, init, body));
+    let control2 = TurnControl::default();
+    let req2 = AgentTurnRequest { prompt: "p".into(), control: control2.clone(), ..Default::default() };
+    let mut dup_code = None;
+    let (res2, _, _) = turn(&lody_adapter, &f, &req2, |_, text| {
+        if text == "ready" && dup_code.is_none() {
+            control2.steer_lody("st-dup", "in-1", "first").unwrap();
+            dup_code = Some(control2.steer_lody("st-dup", "in-2", "second").unwrap_err().code());
+        }
+    });
+    assert!(res2.is_ok(), "{res2:?}");
+    assert_eq!(dup_code, Some(ErrorCode::InvalidArgument));
+}
+
+#[test]
+fn live_acp_usage_normalization_handles_exact_missing_and_late_reports() {
+    let f = fixture(&[]);
+    let init = r#"{
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "_meta": {"lody": {"version": "0.4.0", "transport": "stdio", "steering": True, "usage": True}}
+        }
+    }"#;
+
+    // 1. Live in-turn usage notification -> VerifiedExact.
+    let body_exact = "\
+send(method='_lody/session/usage', params={'usage': {'inputTokens': 210, 'outputTokens': 55}})
+done()";
+    let adapter = AcpAdapter::new(agent_with(&f, init, body_exact));
+    let req = AgentTurnRequest {
+        prompt: "p".into(),
+        usage_source: Some(wovra_m1::UpstreamUsageSource::ClaudeAcp {
+            session_id: "sess-1".into(),
+            scope_kind: wovra_m1::ClaudeUsageScope::TurnDelta,
+        }),
+        ..Default::default()
+    };
+    let (res, _, _) = turn(&adapter, &f, &req, |_, _| {});
+    let usage = res.unwrap().usage.expect("live usage must be populated");
+    assert_eq!(usage.usage_scope_id, "claude:turn:sess-1");
+    assert_eq!(usage.mode, wovra_m1::UsageReportMode::Delta);
+    assert_eq!((usage.input_tokens, usage.output_tokens), (Some(210), Some(55)));
+    assert!(!usage.missing_report && !usage.late_report);
+    assert_eq!(usage.certainty, wovra_m1::BudgetCertainty::VerifiedExact);
+    usage.allows_unattended_hard_budget(EgressProfile::BrokeredStrict).unwrap();
+    assert_eq!(
+        usage.allows_unattended_hard_budget(EgressProfile::ScopedEgressSubscription).unwrap_err().code(),
+        ErrorCode::PolicyDenied
+    );
+
+    // 2. Missing usage report -> MissingUnknown (prohibited for unattended hard budgets).
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let adapter_missing = AcpAdapter::new(agent_with(&f, init, "done()"));
+    let (res, _, _) = turn(&adapter_missing, &f, &req, |_, _| {});
+    let missing = res.unwrap().usage.expect("missing usage must be materialized");
+    assert!(missing.missing_report);
+    assert_eq!(missing.certainty, wovra_m1::BudgetCertainty::MissingUnknown);
+    assert_eq!(
+        missing.allows_unattended_hard_budget(EgressProfile::BrokeredStrict).unwrap_err().code(),
+        ErrorCode::PolicyDenied
+    );
+
+    // 3. Late usage notification arriving AFTER `end_turn` -> ApproximateNoHardBudget.
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let body_late = "\
+done()
+send(method='_lody/session/usage', params={'usage': {'inputTokens': 99, 'outputTokens': 11}})";
+    let adapter_late = AcpAdapter::new(agent_with(&f, init, body_late));
+    let (res, _, _) = turn(&adapter_late, &f, &req, |_, _| {});
+    let late = res.unwrap().usage.expect("late usage must be captured");
+    assert!(late.late_report);
+    assert_eq!(late.certainty, wovra_m1::BudgetCertainty::ApproximateNoHardBudget);
+    assert_eq!(
+        late.allows_unattended_hard_budget(EgressProfile::BrokeredStrict).unwrap_err().code(),
+        ErrorCode::PolicyDenied
+    );
+}
+
+#[test]
+fn unbrokered_adapters_refuse_launch_fail_closed_without_egress_config() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let mut acp_cfg = agent(&f, ALL, "done()");
+    acp_cfg.egress = None;
+    let acp = AcpAdapter::new(acp_cfg);
+    let (res, started, _) =
+        turn(&acp, &f, &AgentTurnRequest { prompt: "p".into(), ..Default::default() }, |_, _| {});
+    assert_eq!((code(res), started), (ErrorCode::PolicyDenied, false));
+
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let claude = ClaudeAdapter::new(claude(&f, DONE));
+    let (res, started, _) =
+        turn(&claude, &f, &AgentTurnRequest { prompt: "p".into(), ..Default::default() }, |_, _| {});
+    assert_eq!((code(res), started), (ErrorCode::PolicyDenied, false));
+}
+
+#[test]
+fn brokered_strict_e2e_through_real_proxy_with_request_id_and_sanitized_nested_tool() {
+    use std::collections::BTreeSet;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wovra_proxy::{
+        AttemptRegistration, BudgetSubAllowance, CredentialVault, ProviderAuth, SecretString,
+        StrictBrokerConfig, StrictBrokerProxy, UpstreamTarget,
+    };
+
+    const VAULT_SECRET: &str = "sk-ant-REAL-VAULT-SECRET-E2E-4242";
+    const REQ_ID: &str = "req-m5-e2e-stable-001";
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = fixture(&[("a.txt", "a\n")]);
+
+    let (handle, token, upstream_captured) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_bg = Arc::clone(&captured);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                *captured_bg.lock().unwrap() = req_text;
+                let resp_body =
+                    r#"{"id":"msg_1","type":"message","usage":{"input_tokens":12,"output_tokens":7}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut vault = CredentialVault::new();
+        vault.insert("anthropic", ProviderAuth::AnthropicApiKey(SecretString::new(VAULT_SECRET)));
+        let upstream = UpstreamTarget::HttpLocalTestOnly {
+            addr: upstream_addr,
+            host_header: "api.anthropic.com".into(),
+        };
+        let sock_path = f.dir.join("broker.sock");
+        let handle = StrictBrokerProxy::start_uds(&sock_path, StrictBrokerConfig::new(vault, upstream))
+            .unwrap();
+        let allowed_models: BTreeSet<String> = ["claude-sonnet-4-5".to_owned()].into_iter().collect();
+        let token = handle
+            .register_attempt(AttemptRegistration {
+                attempt_id: "att-e2e-1".into(),
+                workspace_id: "ws-e2e".into(),
+                provider_id: "anthropic".into(),
+                fence: 1,
+                policy_generation: 1,
+                allowed_models,
+                sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
+            })
+            .unwrap();
+        (handle, token, captured)
+    });
+
+    let body = format!(
+        "\
+import socket
+assert 'ANTHROPIC_API_KEY' not in os.environ and 'OPENAI_API_KEY' not in os.environ
+assert '{VAULT_SECRET}' not in repr(dict(os.environ))
+# General outbound TCP MUST be blocked by Seatbelt BrokerOnly confinement!
+try:
+    socket.create_connection(('1.1.1.1', 443), 1)
+    raise RuntimeError('general outbound TCP unexpectedly succeeded')
+except OSError:
+    pass
+# Call host StrictBrokerProxy over attempt-exclusive UDS with ephemeral token + stable X-Wovra-Request-Id!
+sock_path = os.environ['WOVRA_PROXY_SOCKET']
+tok = os.environ['WOVRA_ATTEMPT_TOKEN']
+payload = json.dumps({{'model': 'claude-sonnet-4-5', 'max_tokens': 32, 'messages': [{{'role': 'user', 'content': 'hi'}}]}})
+http_req = (
+    'POST /v1/messages HTTP/1.1\\r\\n'
+    'Host: api.anthropic.com\\r\\n'
+    'Content-Type: application/json\\r\\n'
+    'X-Wovra-Attempt-Token: ' + tok + '\\r\\n'
+    'X-Wovra-Request-Id: {REQ_ID}\\r\\n'
+    'Content-Length: ' + str(len(payload)) + '\\r\\n'
+    'Connection: close\\r\\n\\r\\n' + payload
+)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.sendall(http_req.encode())
+resp = b''
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    resp += chunk
+s.close()
+assert b'200 OK' in resp and b'msg_1' in resp, resp
+say('broker-e2e-ok')
+done()"
+    );
+    let mut cfg = agent(&f, ALL, &body);
+    cfg.egress = Some(EgressLaunchConfig::brokered_strict_with_handle(handle.clone(), token));
+    let adapter = AcpAdapter::new(cfg);
+
+    let (res, _, log) =
+        turn(&adapter, &f, &AgentTurnRequest { prompt: "p".into(), ..Default::default() }, |_, _| {});
+    assert_eq!(res.unwrap().summary, "broker-e2e-ok", "{log}");
+    assert!(!log.contains(VAULT_SECRET), "vault secret must never appear in adapter logs");
+
+    // Verify upstream received the real vault key (injected ONLY by host proxy) and zero Wovra internal tokens!
+    let upstream_req = upstream_captured.lock().unwrap().clone();
+    assert!(
+        upstream_req.contains(VAULT_SECRET),
+        "host broker must inject vault key upstream: {upstream_req}"
+    );
+    assert!(!upstream_req.contains("WOVRA_ATTEMPT_TOKEN") && !upstream_req.contains("wovra_att_"));
+
+    // Verify `StrictBrokerProxy` tracked and committed the exact stable `X-Wovra-Request-Id` in its budget ledger!
+    let snapshot = handle.budget_snapshot("att-e2e-1").expect("attempt ledger must exist");
+    assert!(
+        matches!(snapshot.requests.get(REQ_ID), Some(wovra_proxy::RequestBudgetState::Committed { .. })),
+        "expected Committed budget entry for stable X-Wovra-Request-Id {REQ_ID}: {:?}",
+        snapshot.requests
+    );
+
+    // Verify a nested child tool launched via `run_sanitized_tool` inherits ZERO proxy tokens/API keys!
+    let tool_out = wovra_m1::isolation::run_sanitized_tool(
+        &f.dir,
+        &f.dir.join("tool-home"),
+        &f.dir.join("tool-tmp"),
+        Path::new("/usr/bin/env"),
+        &[],
+        &[],
+        wovra_m1::supervisor::Limits::new(Duration::from_secs(5), 64 * 1024, 64 * 1024),
+    )
+    .unwrap();
+    assert_eq!(tool_out.exit_code, 0);
+    for forbidden in [
+        "WOVRA_ATTEMPT_TOKEN",
+        "WOVRA_PROXY_URL",
+        "WOVRA_PROXY_SOCKET",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ] {
+        assert!(
+            !tool_out.stdout.contains(forbidden),
+            "{forbidden} leaked into nested tool env: {}",
+            tool_out.stdout
+        );
+    }
+
+    handle.shutdown();
 }

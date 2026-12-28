@@ -31,7 +31,11 @@ fn a_restart_requeues_free_work_and_never_reruns_completed_nodes() {
     });
     assert_eq!(g.node("first").unwrap().run_count, 1);
     assert_eq!(g.node("second").unwrap().run_count, 2);
-    assert_eq!((g.budget.consumed, g.budget.reserved, g.budget.unknown), (20, 0, 0), "nothing was charged twice");
+    assert_eq!(
+        (g.budget.consumed, g.budget.reserved, g.budget.unknown),
+        (20, 0, 0),
+        "nothing was charged twice"
+    );
 }
 
 #[test]
@@ -66,7 +70,9 @@ fn racing_start_requests_run_every_node_once() {
         calls.into_iter().map(|c| c.join().unwrap()).sum()
     });
     assert_eq!(fresh, 1);
-    let g = wait_for("completion", || Some(e.get_graph("g").unwrap()).filter(|g| g.status != GraphStatus::Running));
+    let g = wait_for("completion", || {
+        Some(e.get_graph("g").unwrap()).filter(|g| g.status != GraphStatus::Running)
+    });
     assert!(g.nodes.iter().all(|n| n.status == NodeStatus::Completed && n.run_count == 1));
     // A request in the instant before the coordinator leaves still counts as "running".
     let late = wait_for("the coordinator to leave", || e.start_graph("g").err());
@@ -98,7 +104,10 @@ fn plans_beyond_policy_are_refused_before_anything_is_stored() {
     let cases = [
         (one(wovra_m1::TaskNodeSpec { budget_units: 31, ..base() }), ErrorCode::PolicyDenied),
         (one(wovra_m1::TaskNodeSpec { engine: codex("gpt-unlisted"), ..base() }), ErrorCode::PolicyDenied),
-        (wovra_m1::TaskGraphPlan { buddy_id: "buddy-reviewer".into(), ..one(base()) }, ErrorCode::PolicyDenied),
+        (
+            wovra_m1::TaskGraphPlan { buddy_id: "buddy-reviewer".into(), ..one(base()) },
+            ErrorCode::PolicyDenied,
+        ),
         (wovra_m1::TaskGraphPlan { buddy_id: "nobody".into(), ..one(base()) }, ErrorCode::NotFound),
         (wovra_m1::TaskGraphPlan { budget_total: 101, ..one(base()) }, ErrorCode::PolicyDenied),
         (wovra_m1::TaskGraphPlan { budget_total: 5, ..one(base()) }, ErrorCode::BudgetExceeded),
@@ -107,13 +116,19 @@ fn plans_beyond_policy_are_refused_before_anything_is_stored() {
         (plan(&f, "a/b", vec![base()]), ErrorCode::InvalidId),
         (one(node("w", &[], &[("../out.txt", "x")])), ErrorCode::PatternInvalid),
         (one(node("w", &[], &[(".git/hooks", "x")])), ErrorCode::PatternInvalid),
-        (wovra_m1::TaskGraphPlan { target_branch: Some("nope".into()), ..one(base()) }, ErrorCode::TargetBranchInvalid),
+        (
+            wovra_m1::TaskGraphPlan { target_branch: Some("nope".into()), ..one(base()) },
+            ErrorCode::TargetBranchInvalid,
+        ),
         (
             wovra_m1::TaskGraphPlan { target_branch: Some("--force".into()), ..one(base()) },
             ErrorCode::TargetBranchInvalid,
         ),
         (
-            wovra_m1::TaskGraphPlan { max_depth: Some(1), ..plan(&f, "g", vec![base(), node("x", &["w"], &[("b", "")])]) },
+            wovra_m1::TaskGraphPlan {
+                max_depth: Some(1),
+                ..plan(&f, "g", vec![base(), node("x", &["w"], &[("b", "")])])
+            },
             ErrorCode::DepthExceeded,
         ),
     ];
@@ -130,18 +145,29 @@ fn downstream_nodes_build_on_upstream_results_in_any_listing_order() {
     let e = f.open();
     let api = "def calc(x):\n    return x + 1\n\ndef triple(x):\n    return x * 3\n";
     let nodes = vec![
-        verified(node("last", &["middle"], &[("top.py", "from mid import six\nassert six() == 6\n")]), "python3 top.py"),
         verified(
-            node("middle", &["first"], &[("mid.py", "from lib import triple\ndef six():\n    return triple(2)\n")]),
+            node("last", &["middle"], &[("top.py", "from mid import six\nassert six() == 6\n")]),
+            "python3 top.py",
+        ),
+        verified(
+            node(
+                "middle",
+                &["first"],
+                &[("mid.py", "from lib import triple\ndef six():\n    return triple(2)\n")],
+            ),
             "python3 -c 'import mid; assert mid.six() == 6'",
         ),
-        verified(node("first", &[], &[("lib.py", api)]), "python3 -c 'import lib; assert lib.triple(1) == 3'"),
+        verified(
+            node("first", &[], &[("lib.py", api)]),
+            "python3 -c 'import lib; assert lib.triple(1) == 3'",
+        ),
     ];
     let mut p = plan(&f, "g", nodes);
     p.combo_test_cmd = Some("python3 top.py && python3 caller.py".into());
     e.create_graph(p).unwrap();
     let g = e.run_graph("g").unwrap();
-    let summary: Vec<_> = g.nodes.iter().map(|n| (n.id.as_str(), n.depth, n.status, n.summary.as_str())).collect();
+    let summary: Vec<_> =
+        g.nodes.iter().map(|n| (n.id.as_str(), n.depth, n.status, n.summary.as_str())).collect();
     assert_eq!(g.status, GraphStatus::ReadyToIntegrate, "{summary:?}");
     assert_eq!(g.nodes.iter().map(|n| n.depth).collect::<Vec<_>>(), [3, 2, 1]);
     // With a single upstream, the baseline is exactly the upstream commit.
@@ -189,7 +215,8 @@ fn discarding_stops_the_worker_first_and_blocks_what_depended_on_it() {
     e.start_graph("g").unwrap();
     wait_for("the running node", || {
         let g = e.get_graph("g").unwrap();
-        (g.node("up").unwrap().status == NodeStatus::Running && g.node("free").unwrap().status == NodeStatus::Completed)
+        (g.node("up").unwrap().status == NodeStatus::Running
+            && g.node("free").unwrap().status == NodeStatus::Completed)
             .then_some(())
     });
     assert_eq!(code(e.integrate_graph("g", false, None)), ErrorCode::GraphNotReady);
@@ -301,7 +328,11 @@ fn directories_of_finished_graphs_are_removed_in_every_ending() {
     for n in &g.nodes {
         e.discard_node(&g.id, &n.id).unwrap();
     }
-    assert_eq!((left("active").len(), left("cleanup").len(), on_disk()), (0, 1, 1), "the demo repository waits");
+    assert_eq!(
+        (left("active").len(), left("cleanup").len(), on_disk()),
+        (0, 1, 1),
+        "the demo repository waits"
+    );
     e.maintain().unwrap();
     assert_eq!(on_disk(), 1);
     raw.execute("UPDATE m1_workdir SET due_at_ms = 0 WHERE state = 'cleanup'", []).unwrap();

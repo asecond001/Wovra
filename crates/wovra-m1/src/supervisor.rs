@@ -89,11 +89,16 @@ impl Supervised {
             Termination::Undrained => {
                 return fail(
                     ErrorCode::ProcessUnconfirmed,
-                    format!("{what} exited, but a process it started still holds its output open and may be running"),
+                    format!(
+                        "{what} exited, but a process it started still holds its output open and may be running"
+                    ),
                 );
             }
             Termination::ReadError => {
-                return fail(ErrorCode::ProcessStream, format!("{what} exited, but its output could not be read to the end"));
+                return fail(
+                    ErrorCode::ProcessStream,
+                    format!("{what} exited, but its output could not be read to the end"),
+                );
             }
         };
         fail(code, format!("{what} was stopped after {} ms", self.elapsed.as_millis()))
@@ -250,8 +255,7 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
         cmd.spawn()
     };
-    let child =
-        spawned.map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
+    let child = spawned.map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
     let mut guard = ChildGuard { child, reaped: false, tree: hooks.on_spawn.is_some() };
     if let Some(on_spawn) = hooks.on_spawn.as_mut() {
         on_spawn(guard.child.id())?;
@@ -419,14 +423,16 @@ mod tests {
     fn a_recorded_child_waits_at_the_gate_and_keeps_its_input() {
         let dir = tempfile::tempdir().unwrap();
         let ran = dir.path().join("ran");
-        let mut cmd = sh(&format!("echo x > '{}'; cat; echo \"$KEEP\"; echo \"[${{USER:-none}}]\"", ran.display()));
+        let mut cmd =
+            sh(&format!("echo x > '{}'; cat; echo \"$KEEP\"; echo \"[${{USER:-none}}]\"", ran.display()));
         cmd.env_clear().env("KEEP", "a b\"c").env("PATH", "/usr/bin:/bin");
         let mut hook = |_| {
             std::thread::sleep(Duration::from_millis(200));
             assert!(!ran.exists(), "started before it was recorded");
             Ok(())
         };
-        let hooks = Hooks { on_spawn: Some(&mut hook), stdin: Some(b"line 1\nstart\n".to_vec()), ..Hooks::default() };
+        let hooks =
+            Hooks { on_spawn: Some(&mut hook), stdin: Some(b"line 1\nstart\n".to_vec()), ..Hooks::default() };
         let out = run(cmd, SMALL, hooks).unwrap().completed("x").unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "line 1\nstart\na b\"c\n[none]\n");
         assert!(ran.exists());
@@ -437,7 +443,8 @@ mod tests {
     fn the_gate_opens_for_nobody_but_a_living_daemon() {
         let dir = tempfile::tempdir().unwrap();
         let ran = dir.path().join("ran");
-        let mut child = gated(&sh(&format!("echo x > '{}'", ran.display()))).stdin(Stdio::piped()).spawn().unwrap();
+        let mut child =
+            gated(&sh(&format!("echo x > '{}'", ran.display()))).stdin(Stdio::piped()).spawn().unwrap();
         drop(child.stdin.take());
         assert_eq!(child.wait().unwrap().code(), Some(125));
         assert!(!ran.exists());
@@ -446,7 +453,9 @@ mod tests {
     #[test]
     fn output_held_open_or_unreadable_is_not_a_clean_end() {
         // The background process leaves the group first, so it survives the group's end.
-        let out = run(sh("perl -MPOSIX -e 'setsid(); sleep 6' & sleep 0.5; echo done"), SMALL, Hooks::default()).unwrap();
+        let out =
+            run(sh("perl -MPOSIX -e 'setsid(); sleep 6' & sleep 0.5; echo done"), SMALL, Hooks::default())
+                .unwrap();
         assert_eq!((out.termination, out.exit_code), (Termination::Undrained, Some(0)));
         assert_eq!(out.completed("x").unwrap_err().code(), ErrorCode::ProcessUnconfirmed);
 
@@ -477,7 +486,9 @@ mod tests {
                 Err(std::io::Error::other("simulated"))
             }
         }
-        for (clean, source) in [(false, Box::new(Broken) as Box<dyn Read + Send>), (true, Box::new(std::io::empty()))] {
+        for (clean, source) in
+            [(false, Box::new(Broken) as Box<dyn Read + Send>), (true, Box::new(std::io::empty()))]
+        {
             let (tx, rx) = mpsc::sync_channel(1);
             pump(source, tx, Event::Out);
             assert!(matches!(rx.recv(), Ok(Event::End(c)) if c == clean));

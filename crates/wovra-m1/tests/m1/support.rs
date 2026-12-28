@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 use wovra_m1::{
-    ApprovalBinding, AuthenticatedSession, CodexConfig, EngineConfig, EngineSpec, ErrorCode, FileEdit, M1Engine,
-    Result, RunLimits, TaskGraph, TaskGraphPlan, TaskNodeSpec, UserSession,
+    ApprovalBinding, AuthenticatedSession, CodexConfig, EngineConfig, EngineSpec, ErrorCode, FileEdit,
+    M1Engine, Result, RunLimits, TaskGraph, TaskGraphPlan, TaskNodeSpec, UserSession,
 };
 
 pub const PROJECT: &str = "proj-a";
@@ -46,15 +46,24 @@ pub fn python_fixture() -> Fixture {
 pub fn git_in(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
-            "-c", "user.name=Test",
-            "-c", "user.email=test@wovra.invalid",
-            "-c", "commit.gpgsign=false",
-            "-c", "gc.auto=0",
-            "-c", "maintenance.auto=false",
-            "-c", "maintenance.autoDetach=false",
-            "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "init.templateDir=",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@wovra.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "init.templateDir=",
         ])
         .args(args)
         .current_dir(dir)
@@ -98,7 +107,10 @@ impl Fixture {
             workspace_dir: Some(self.repo.clone()),
             rebind: false,
             // Tests never discover or run an installed Codex.
-            codex: CodexConfig { binary: Some(self.dir.join("no-codex")), auth_home: Some(self.dir.join("no-auth")) },
+            codex: CodexConfig {
+                binary: Some(self.dir.join("no-codex")),
+                auth_home: Some(self.dir.join("no-auth")),
+            },
             limits: RunLimits {
                 engine_timeout: Duration::from_secs(60),
                 verify_timeout: Duration::from_secs(60),

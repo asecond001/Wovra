@@ -37,7 +37,9 @@ pub(crate) struct Binding {
 }
 
 fn load(conn: &Connection) -> Result<Vec<(Binding, bool)>> {
-    let mut st = conn.prepare("SELECT id, account_id, workspace_id, root, ino, repo, current FROM m1_binding ORDER BY id")?;
+    let mut st = conn.prepare(
+        "SELECT id, account_id, workspace_id, root, ino, repo, current FROM m1_binding ORDER BY id",
+    )?;
     let rows = st.query_map([], |r| {
         Ok((
             Binding {
@@ -102,7 +104,10 @@ impl Binding {
         if let Some(known) = &self.repo
             && !found.as_ref().is_some_and(|f| f.same_place(known))
         {
-            return fail(ErrorCode::RepoIdentityMismatch, "the repository of this workspace was removed or replaced");
+            return fail(
+                ErrorCode::RepoIdentityMismatch,
+                "the repository of this workspace was removed or replaced",
+            );
         }
         if found != self.repo {
             let body = found.as_ref().map(serde_json::to_string).transpose()?;
@@ -137,7 +142,10 @@ pub(crate) fn open(
 ) -> Result<Binding> {
     let known = load(conn)?;
     if known.iter().any(|(b, _)| b.account_id != account || b.workspace_id != workspace) {
-        return fail(ErrorCode::WorkspaceBindingMismatch, "this store belongs to another account or workspace");
+        return fail(
+            ErrorCode::WorkspaceBindingMismatch,
+            "this store belongs to another account or workspace",
+        );
     }
     if let Some((current, _)) = known.iter().find(|(_, current)| *current) {
         if current.still_holds(guard)? {
@@ -187,7 +195,14 @@ pub(crate) fn open(
         let id = tx.last_insert_rowid();
         Binding { id, account_id: account.into(), workspace_id: workspace.into(), root, ino, repo }
     };
-    crate::memory::audit(&tx, "user", "workspace_bind", &binding.root, true, if rebind { "rebind" } else { "first use" })?;
+    crate::memory::audit(
+        &tx,
+        "user",
+        "workspace_bind",
+        &binding.root,
+        true,
+        if rebind { "rebind" } else { "first use" },
+    )?;
     tx.commit().map_err(M1Error::from)?;
     Ok(binding)
 }

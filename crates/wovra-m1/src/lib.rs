@@ -43,16 +43,17 @@ pub mod workdir;
 pub use acp::{
     AcpAdapter, AcpConfig, AdapterArtifactPin, JSON_RPC_INVALID_REQUEST, LODY_CAPABILITY_STEERING,
     LODY_SPEC_REF, LODY_STEER_METHOD, LodyCapabilities, MAX_CANCEL_GRACE, NegotiatedCapabilities,
-    SteerOutcome, SteerRequest, SteerTracker, TurnParkAction, TurnParkPolicy, bounded_cancel_grace,
-    negotiate_with_lody, verify_adapter_artifact_pin,
+    PinnedAdapterArtifact, SteerOutcome, SteerRequest, SteerTracker, TurnParkAction, TurnParkPolicy,
+    bounded_cancel_grace, current_artifact_platform, negotiate_with_lody, verify_adapter_artifact_pin,
 };
 pub use adapter::{
-    AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent,
-    AgentTurnRequest, AgentTurnResult, AttemptChannelToken, BrokerEndpoint, BudgetCertainty,
-    ClaudeUsageScope, EgressLaunchConfig, EgressProfile, EngineCapabilities, NormalizedUsageRecord,
-    ResumeAuthRecheck, ResumeBoundaryKey, ResumeDecision, ResumeGuardContext, SanitizedToolEnv,
-    SessionResumeGate, StrippedAccessToken, SubscriptionAuthGate, TurnControl, UpstreamUsageSource,
-    UsageReportMode, can_access_private_memory, discover_all_adapters,
+    ActualLaunchContext, AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind,
+    AgentStreamEvent, AgentTurnRequest, AgentTurnResult, AttemptChannelToken, BrokerEndpoint,
+    BudgetCertainty, ClaudeUsageScope, EgressLaunchConfig, EgressProfile, EngineCapabilities, MonotonicClock,
+    NormalizedUsageRecord, ProxyCutoffHook, ResumeAuthRecheck, ResumeBoundaryKey, ResumeDecision,
+    ResumeGuardContext, SanitizedToolEnv, SessionResumeGate, StrictBrokerHandle, StrippedAccessToken,
+    SubscriptionAuthGate, SubscriptionProxyHandle, SystemMonotonicClock, TurnControl, UpstreamUsageSource,
+    UsageReportMode, VerifiedSubscriptionGrant, can_access_private_memory, discover_all_adapters,
     ensure_unattended_hard_budget_allowed, normalize_upstream_usage,
 };
 pub use buddy::{Buddy, Persona};
@@ -60,18 +61,23 @@ pub use claude::{ClaudeAdapter, ClaudeConfig, PreparedClaudeEnv};
 pub use codex::{
     AdapterCapabilities, CodexAdapter, CodexConfig, CodexLaunchSpec, EngineSpec, FileEdit, StreamEvent,
 };
-pub use process::{ProcessExitProof, RecordedProcess, prove_descendant_tree_exit, terminate_and_prove_exit};
 pub use config::{LayoutConfig, PluginManifest, ThemeConfig, ThemeLoadResult};
 pub use demo::DemoMode;
 pub use engine::{ActiveUpdateBlocker, EngineConfig, M1Engine, NewTask, PluginView, RunLimits, StageHook};
 pub use error::{ErrorCode, M1Error, Result};
 pub use git_iso::{IntegrationOutcome, RepoIdentity};
 pub use graph::{
-    ApprovalBinding, GraphStatus, IntegrationRecord, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode, TaskNodeSpec,
+    ApprovalBinding, GraphStatus, IntegrationRecord, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode,
+    TaskNodeSpec,
 };
 pub use isolation::CommandOutput;
 pub use memory::{
-    AuditEvent, MemoryDeletion, MemoryEntry, MemoryProposal, MemoryScope, MemorySource, NewProposal, ProposalStatus,
+    AuditEvent, MemoryDeletion, MemoryEntry, MemoryProposal, MemoryScope, MemorySource, NewProposal,
+    ProposalStatus,
+};
+pub use process::{
+    DescendantCoverage, ProcessExitProof, RecordedProcess, prove_descendant_tree_exit,
+    terminate_and_prove_exit,
 };
 pub use sandbox::WorkspaceGuard;
 pub use scheduler::StartReceipt;

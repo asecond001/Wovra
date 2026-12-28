@@ -19,15 +19,18 @@
 
 use crate::{
     adapter::{
-        self, ActiveTurn, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
-        EgressLaunchConfig, EngineCapabilities, Lines, Log, Proxies, ResumeDecision, SessionResumeGate,
+        self, ActiveTurn, ActualLaunchContext, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest,
+        AgentTurnResult, ClaudeUsageScope, EgressLaunchConfig, EgressProfile, EngineCapabilities, Lines, Log,
+        NormalizedUsageRecord, ResumeDecision, SessionResumeGate, UpstreamUsageSource,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
-    isolation::{self, AgentBox},
+    isolation::{self, AgentBox, AgentNetworkMode},
+    process::ProcessExitProof,
     supervisor::{self, Hooks, Limits, Termination},
     util::clip,
 };
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -138,24 +141,37 @@ impl LodyCapabilities {
         Value::Object(obj)
     }
 
-    /// Item-by-item negotiation intersection between agent-advertised and client-supported
-    /// `_meta.lody` capabilities.
-    pub fn intersect(&self, other: &Self) -> Self {
+    /// Item-by-item negotiation intersection between agent-advertised (`self`) and client-supported
+    /// (`client`) `_meta.lody` capabilities (ADR-002 §2.1).
+    ///
+    /// Enforces strict version and transport compatibility: incompatible major version (or `0.x`
+    /// minor version mismatch) or mismatched transport cleanly disables ALL Lody extensions!
+    pub fn intersect(&self, client: &Self) -> Self {
+        let Some(agent_ver) = self.version.as_deref() else {
+            return Self::default();
+        };
+        let Some(client_ver) = client.version.as_deref() else {
+            return Self::default();
+        };
+        if !lody_versions_compatible(agent_ver, client_ver) {
+            return Self::default();
+        }
+        let (Some(agent_tr), Some(client_tr)) = (self.transport.as_deref(), client.transport.as_deref())
+        else {
+            return Self::default();
+        };
+        if agent_tr != client_tr {
+            return Self::default();
+        }
         Self {
-            version: match (&self.version, &other.version) {
-                (Some(a), Some(_)) => Some(a.clone()),
-                _ => None,
-            },
-            transport: match (&self.transport, &other.transport) {
-                (Some(a), Some(b)) if a == b => Some(a.clone()),
-                _ => None,
-            },
-            steering: self.steering && other.steering,
-            upstream_turn: self.upstream_turn && other.upstream_turn,
-            config_policy: self.config_policy && other.config_policy,
-            usage: self.usage && other.usage,
-            subagent_events: self.subagent_events && other.subagent_events,
-            fork_at_turn: self.fork_at_turn && other.fork_at_turn,
+            version: Some(agent_ver.to_owned()),
+            transport: Some(agent_tr.to_owned()),
+            steering: self.steering && client.steering,
+            upstream_turn: self.upstream_turn && client.upstream_turn,
+            config_policy: self.config_policy && client.config_policy,
+            usage: self.usage && client.usage,
+            subagent_events: self.subagent_events && client.subagent_events,
+            fork_at_turn: self.fork_at_turn && client.fork_at_turn,
         }
     }
 
@@ -171,12 +187,7 @@ impl LodyCapabilities {
         } else {
             None
         }
-        .or_else(|| {
-            answer
-                .get("_meta")
-                .and_then(Value::as_object)
-                .and_then(|meta| meta.get("lody"))
-        });
+        .or_else(|| answer.get("_meta").and_then(Value::as_object).and_then(|meta| meta.get("lody")));
 
         let Some(lody_val) = lody_val else {
             return Ok(None);
@@ -192,7 +203,9 @@ impl LodyCapabilities {
             match obj.get(key) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-                Some(_) => fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} must be a non-empty string")),
+                Some(_) => {
+                    fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} must be a non-empty string"))
+                }
             }
         };
         let cap_flag = |key: &str| -> Result<bool> {
@@ -202,9 +215,13 @@ impl LodyCapabilities {
                 Some(Value::Object(inner)) => match inner.get("enabled").or_else(|| inner.get("supported")) {
                     None | Some(Value::Null) => Ok(true),
                     Some(Value::Bool(b)) => Ok(*b),
-                    Some(_) => fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} enabled flag is not boolean")),
+                    Some(_) => {
+                        fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} enabled flag is not boolean"))
+                    }
                 },
-                Some(_) => fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} is not a boolean or object")),
+                Some(_) => {
+                    fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} is not a boolean or object"))
+                }
             }
         };
 
@@ -219,6 +236,32 @@ impl LodyCapabilities {
             fork_at_turn: cap_flag("forkAtTurn")?,
         }))
     }
+}
+
+/// Parses `"MAJOR.MINOR(.PATCH)?"` semver prefix and enforces strict compatibility:
+/// - Major versions MUST match.
+/// - For `0.x` pre-1.0 versions, minor versions MUST also match.
+fn lody_versions_compatible(agent_version: &str, client_version: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64)> {
+        let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let mut parts = s.split('.');
+        let major: u64 = parts.next()?.parse().ok()?;
+        let minor: u64 = parts.next()?.split(['-', '+']).next()?.parse().ok()?;
+        if let Some(patch_part) = parts.next() {
+            let _: u64 = patch_part.split(['-', '+']).next()?.parse().ok()?;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor))
+    };
+    let (Some((a_maj, a_min)), Some((c_maj, c_min))) = (parse(agent_version), parse(client_version)) else {
+        return false;
+    };
+    if a_maj != c_maj {
+        return false;
+    }
+    if a_maj == 0 { a_min == c_min } else { true }
 }
 
 /// Complete negotiated capabilities combining standard ACP v1 and `_meta.lody`.
@@ -247,11 +290,7 @@ pub struct SteerRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SteerOutcome {
     /// Confirmed ONLY by an exact `(sessionId, steerId)` match on `steer_applied` notification.
-    Applied {
-        session_id: String,
-        steer_id: String,
-        logical_input_id: String,
-    },
+    Applied { session_id: String, steer_id: String, logical_input_id: String },
     /// Confirmed NOT executed ONLY by an explicit JSON-RPC invalid-request rejection (`code == -32600`).
     RejectedNotExecuted {
         session_id: String,
@@ -262,12 +301,7 @@ pub enum SteerOutcome {
     },
     /// Cannot prove non-execution (`failed`, disconnect, cancel, timeout, non-`-32600` error, or
     /// unmatched `(sessionId, steerId)`). MUST NEVER be automatically retried.
-    Uncertain {
-        session_id: String,
-        steer_id: String,
-        logical_input_id: String,
-        reason: String,
-    },
+    Uncertain { session_id: String, steer_id: String, logical_input_id: String, reason: String },
 }
 
 impl SteerOutcome {
@@ -451,36 +485,99 @@ impl SteerTracker {
 
 // ------------------------------------------------ adapter artifact pinning (ADR-002 §2.1 #3)
 
-/// Locked adapter artifact pin verified before launching an ACP adapter binary (ADR-002 §2.1 #3).
+/// Returns the canonical platform identifier for the currently running host (`"<os>-<arch>"`).
+pub fn current_artifact_platform() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Locked adapter artifact pin verified cryptographically before launching an ACP adapter binary
+/// (ADR-002 §2.1 #3).
+///
+/// Carries an Ed25519 signature over the canonical binding payload covering
+/// `(adapter_name, version, platform, binary_sha256, cli_version, sdk_version)` verified against
+/// a caller-supplied trusted pinned public key (NEVER trusting a self-asserted boolean!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdapterArtifactPin {
     pub adapter_name: String,
     pub version: String,
     pub platform: String,
     /// Expected 64-character hex-encoded SHA-256 digest of the adapter binary.
     pub binary_sha256: String,
-    /// Must be `true` to confirm cryptographic signature verification succeeded.
-    pub signature_verified: bool,
+    /// Optional pinned CLI binary version bound under the signature (e.g. Claude/Codex CLI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    /// Optional pinned SDK version bound under the signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<String>,
+    /// 128-character hex-encoded 64-byte Ed25519 signature over [`Self::canonical_signing_bytes`].
+    pub ed25519_signature_hex: String,
 }
 
-/// Verifies `binary_path` against `pin`, enforcing BOTH verified signature flag AND exact SHA-256
-/// digest match before launching a locked adapter.
-pub fn verify_adapter_artifact_pin(binary_path: &Path, pin: &AdapterArtifactPin) -> Result<()> {
-    if pin.adapter_name.trim().is_empty()
-        || pin.version.trim().is_empty()
-        || pin.platform.trim().is_empty()
-    {
+impl AdapterArtifactPin {
+    /// Deterministic domain-separated byte payload covered by `ed25519_signature_hex`.
+    pub fn canonical_signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"wovra.adapter_artifact_pin.v1\0");
+        out.extend_from_slice(self.adapter_name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.version.as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.platform.as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.binary_sha256.trim().to_ascii_lowercase().as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.cli_version.as_deref().unwrap_or("").as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.sdk_version.as_deref().unwrap_or("").as_bytes());
+        out
+    }
+}
+
+/// Pair of an [`AdapterArtifactPin`] and the pinned 32-byte Ed25519 trusted public key configured
+/// by Wovra (never deserialized from untrusted pin payloads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedAdapterArtifact {
+    pub pin: AdapterArtifactPin,
+    pub trusted_ed25519_pubkey: [u8; 32],
+}
+
+fn decode_hex_bytes(hex: &str, expected_len: usize) -> Option<Vec<u8>> {
+    let hex = hex.trim();
+    if hex.len() != expected_len * 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Cryptographically verifies `binary_path` against `pin` and `trusted_ed25519_pubkey`, enforcing:
+/// 1. Non-empty adapter metadata and exact platform binding (`pin.platform == current_platform`).
+/// 2. Valid Ed25519 signature over `pin.canonical_signing_bytes()` against `trusted_ed25519_pubkey`.
+/// 3. Exact SHA-256 digest match of the actual `binary_path` bytes on disk.
+pub fn verify_adapter_artifact_pin(
+    binary_path: &Path,
+    pin: &AdapterArtifactPin,
+    trusted_ed25519_pubkey: &[u8; 32],
+    current_platform: &str,
+) -> Result<()> {
+    if pin.adapter_name.trim().is_empty() || pin.version.trim().is_empty() || pin.platform.trim().is_empty() {
         return fail(
             ErrorCode::PolicyDenied,
             "adapter artifact pin requires non-empty adapter_name, version, and platform",
         );
     }
-    if !pin.signature_verified {
+    if pin.platform != current_platform {
         return fail(
             ErrorCode::PolicyDenied,
             format!(
-                "refused to launch adapter {}@{}: artifact signature is not verified",
-                pin.adapter_name, pin.version
+                "adapter artifact pin platform {:?} does not match running platform {:?}",
+                pin.platform, current_platform
             ),
         );
     }
@@ -491,6 +588,23 @@ pub fn verify_adapter_artifact_pin(binary_path: &Path, pin: &AdapterArtifactPin)
             format!("adapter artifact pin for {} has invalid SHA-256 digest format", pin.adapter_name),
         );
     }
+    let Some(sig_bytes) = decode_hex_bytes(&pin.ed25519_signature_hex, 64) else {
+        return fail(
+            ErrorCode::PolicyDenied,
+            format!("adapter artifact pin for {} has invalid Ed25519 signature hex", pin.adapter_name),
+        );
+    };
+    let payload = pin.canonical_signing_bytes();
+    UnparsedPublicKey::new(&ED25519, trusted_ed25519_pubkey).verify(&payload, &sig_bytes).map_err(|_| {
+        M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "adapter artifact Ed25519 signature verification failed for {}@{} ({})",
+                pin.adapter_name, pin.version, pin.platform
+            ),
+        )
+    })?;
+
     let bytes = fs::read(binary_path).map_err(|e| {
         M1Error::new(
             ErrorCode::AcpUnavailable,
@@ -572,11 +686,11 @@ pub struct AcpConfig {
     pub network: bool,
     /// Why the configuration cannot be used. Reported instead of running something else.
     pub invalid: Option<String>,
-    /// Optional locked artifact pin enforced via [`verify_adapter_artifact_pin`] before launch.
-    pub artifact_pin: Option<AdapterArtifactPin>,
+    /// Optional locked artifact pin + trusted Ed25519 key enforced before launch.
+    pub artifact_pin: Option<PinnedAdapterArtifact>,
     /// M5 turn parking policy (forbids `ApprovalParked`).
     pub park_policy: TurnParkPolicy,
-    /// Optional credential-zero egress launch configuration (ADR-002 §2.3).
+    /// Mandatory credential-zero egress launch configuration (ADR-002 §2.3; fail-closed if `None`).
     pub egress: Option<EgressLaunchConfig>,
 }
 
@@ -599,7 +713,9 @@ impl AcpConfig {
     pub(crate) fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Self {
         let mut out = Self {
             binary: var("WOVRA_ACP_BIN").map(Into::into),
-            runtime_dirs: var("WOVRA_ACP_RUNTIME_DIRS").map(|v| env::split_paths(&v).collect()).unwrap_or_default(),
+            runtime_dirs: var("WOVRA_ACP_RUNTIME_DIRS")
+                .map(|v| env::split_paths(&v).collect())
+                .unwrap_or_default(),
             network: var("WOVRA_ACP_NETWORK").is_some_and(|v| v == "1"),
             ..Self::default()
         };
@@ -629,6 +745,10 @@ impl AcpAdapter {
         Self { config }
     }
 
+    pub fn egress(&self) -> Option<&EgressLaunchConfig> {
+        self.config.egress.as_ref()
+    }
+
     fn usable_binary(&self) -> Result<&Path> {
         let binary = match (&self.config.invalid, self.config.binary.as_deref()) {
             (Some(why), _) => return fail(ErrorCode::AcpUnavailable, why.clone()),
@@ -636,10 +756,17 @@ impl AcpAdapter {
             (None, Some(b)) => {
                 return fail(ErrorCode::AcpUnavailable, format!("{} is not an executable file", b.display()));
             }
-            (None, None) => return fail(ErrorCode::AcpUnavailable, "no ACP agent is configured; set WOVRA_ACP_BIN"),
+            (None, None) => {
+                return fail(ErrorCode::AcpUnavailable, "no ACP agent is configured; set WOVRA_ACP_BIN");
+            }
         };
-        if let Some(pin) = &self.config.artifact_pin {
-            verify_adapter_artifact_pin(binary, pin)?;
+        if let Some(pinned) = &self.config.artifact_pin {
+            verify_adapter_artifact_pin(
+                binary,
+                &pinned.pin,
+                &pinned.trusted_ed25519_pubkey,
+                &current_artifact_platform(),
+            )?;
         }
         Ok(binary)
     }
@@ -647,7 +774,10 @@ impl AcpAdapter {
     fn ready(&self) -> Result<()> {
         self.usable_binary()?;
         if !isolation::available() {
-            return fail(ErrorCode::IsolationUnavailable, "no verified sandbox for ACP agents on this platform");
+            return fail(
+                ErrorCode::IsolationUnavailable,
+                "no verified sandbox for ACP agents on this platform",
+            );
         }
         Ok(())
     }
@@ -659,7 +789,8 @@ impl AgentAdapter for AcpAdapter {
     }
 
     fn info(&self) -> AdapterInfo {
-        let unknown = EngineCapabilities { protocol_version: PROTOCOL_VERSION.to_string(), ..Default::default() };
+        let unknown =
+            EngineCapabilities { protocol_version: PROTOCOL_VERSION.to_string(), ..Default::default() };
         AdapterInfo {
             capabilities_known: false,
             ..adapter::describe(self.kind(), self.config.binary.as_deref(), None, unknown, self.ready())
@@ -671,29 +802,35 @@ impl AgentAdapter for AcpAdapter {
             return Err(M1Error::capability_unsupported("model"));
         }
         let binary = self.usable_binary()?;
-        let effective_egress = request.egress.as_ref().or(self.config.egress.as_ref());
-        if let Some(egress) = effective_egress {
-            egress.validate_for_launch(request.model.as_deref(), request.accesses_buddy_private)?;
-        }
-        let mut proxies = if effective_egress.is_none() && self.config.network {
-            Proxies::from_env()
-        } else {
-            Proxies::default()
+        // ADR-002 §2.3 (P0 #2): EgressLaunchConfig is MANDATORY; fail-closed if absent!
+        let Some(effective_egress) = request.egress.as_ref().or(self.config.egress.as_ref()) else {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "ACP launch refused: missing authorized EgressLaunchConfig",
+            );
         };
-        let mut local_ports = proxies.ports.clone();
-        if let Some(egress) = effective_egress {
-            local_ports.extend(egress.local_ports());
-            match egress {
-                EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
-                    *ctx.secrets = vec![ephemeral_channel_token.expose_channel_token().to_owned()];
-                }
-                EgressLaunchConfig::ScopedEgressSubscription { stripped_access_token, .. } => {
-                    *ctx.secrets = vec![stripped_access_token.env_pair().1.to_owned()];
-                }
+        effective_egress.validate_for_launch(request.model.as_deref(), request.accesses_buddy_private)?;
+        let local_ports = effective_egress.local_ports();
+        let unix_sockets = effective_egress.unix_sockets();
+        let network_mode = match effective_egress {
+            EgressLaunchConfig::BrokeredStrict { .. } => {
+                AgentNetworkMode::BrokerOnly { local_ports: &local_ports, unix_sockets: &unix_sockets }
             }
-        } else {
-            *ctx.secrets = self.config.env.iter().map(|(_, value)| value.clone()).collect();
-            ctx.secrets.append(&mut proxies.secrets);
+            EgressLaunchConfig::ScopedEgressSubscription { .. } => {
+                AgentNetworkMode::ProxyOnly { local_ports: &local_ports, unix_sockets: &unix_sockets }
+            }
+            EgressLaunchConfig::TestFake { .. } => AgentNetworkMode::Disabled,
+        };
+        match effective_egress {
+            EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
+                *ctx.secrets = vec![ephemeral_channel_token.expose_channel_token().to_owned()];
+            }
+            EgressLaunchConfig::ScopedEgressSubscription { stripped_access_token, .. } => {
+                *ctx.secrets = vec![stripped_access_token.env_pair().1.to_owned()];
+            }
+            EgressLaunchConfig::TestFake { .. } => {
+                *ctx.secrets = self.config.env.iter().map(|(_, value)| value.clone()).collect();
+            }
         }
         let secrets = &*ctx.secrets;
 
@@ -702,35 +839,44 @@ impl AgentAdapter for AcpAdapter {
             private: ctx.private,
             program: binary,
             runtime: &self.config.runtime_dirs,
-            network: self.config.network || effective_egress.is_some(),
-            local_ports: &local_ports,
+            network: network_mode,
         }
         .command(&self.config.args)?;
-        if let Some(egress) = effective_egress {
-            match egress {
-                EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. } => {
-                    let url = EgressLaunchConfig::endpoint_url(proxy_endpoint);
-                    cmd.env("WOVRA_PROXY_URL", &url)
-                        .env("WOVRA_ATTEMPT_TOKEN", ephemeral_channel_token.expose_channel_token());
-                }
-                EgressLaunchConfig::ScopedEgressSubscription {
-                    connect_proxy_endpoint,
-                    stripped_access_token,
-                    ..
-                } => {
-                    let url = EgressLaunchConfig::endpoint_url(connect_proxy_endpoint);
-                    let (var, val) = stripped_access_token.env_pair();
-                    cmd.env("HTTPS_PROXY", &url).env("HTTP_PROXY", &url).env(var, val);
+        match effective_egress {
+            EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. } => {
+                let url = EgressLaunchConfig::endpoint_url(proxy_endpoint);
+                cmd.env("WOVRA_PROXY_URL", &url)
+                    .env("WOVRA_ATTEMPT_TOKEN", ephemeral_channel_token.expose_channel_token());
+                #[cfg(unix)]
+                if let wovra_proxy::BrokerEndpoint::UnixSocket(sock) = proxy_endpoint {
+                    cmd.env("WOVRA_PROXY_SOCKET", sock);
                 }
             }
-        } else {
-            proxies.apply(&mut cmd);
-            cmd.envs(self.config.env.iter().filter(|(k, _)| !RESERVED.contains(&k.as_str())).map(|(k, v)| (k, v)));
+            EgressLaunchConfig::ScopedEgressSubscription {
+                connect_proxy_endpoint,
+                stripped_access_token,
+                ..
+            } => {
+                let url = EgressLaunchConfig::endpoint_url(connect_proxy_endpoint);
+                let (var, val) = stripped_access_token.env_pair();
+                cmd.env("HTTPS_PROXY", &url).env("HTTP_PROXY", &url).env(var, val);
+            }
+            EgressLaunchConfig::TestFake { .. } => {
+                // Offline test fixture only (AgentNetworkMode::Disabled).
+                cmd.envs(
+                    self.config
+                        .env
+                        .iter()
+                        .filter(|(k, _)| !RESERVED.contains(&k.as_str()))
+                        .map(|(k, v)| (k, v)),
+                );
+            }
         }
 
         let started = Instant::now();
         let timeout_deadline = started + ctx.timeout;
         let stop_deadline = request.stop_deadline.map_or(timeout_deadline, |dl| dl.min(timeout_deadline));
+        let actual_egress_profile = effective_egress.profile();
         let (tx, input) = mpsc::channel();
         let client = RefCell::new(Client {
             request,
@@ -742,6 +888,7 @@ impl AgentAdapter for AcpAdapter {
             timeout: ctx.timeout,
             started,
             stop_deadline,
+            actual_egress_profile,
             lines: Lines::default(),
             received: 0,
             log: Log::new(secrets),
@@ -758,6 +905,8 @@ impl AgentAdapter for AcpAdapter {
             park_policy: self.config.park_policy,
             steer_tracker: SteerTracker::new(),
             session: None,
+            resumed_session: false,
+            usage_record: None,
             turn: None,
             tools: HashMap::new(),
             cancel_sent: None,
@@ -778,15 +927,29 @@ impl AgentAdapter for AcpAdapter {
             ..Hooks::default()
         };
         let out = supervisor::run(cmd, Limits::new(ctx.timeout, 0, 1024 * 1024), hooks);
+        // ADR-002 §2.4 (P0 #5): Always invoke host-side proxy stream cutoff on turn termination!
+        let cutoff_result = effective_egress.invoke_cutoff();
         let mut client = client.into_inner();
         client.end();
-        let Client { log, received, outcome, answer, session, cancelled, .. } = client;
+        let Client { log, received, outcome, answer, session, cancelled, usage_record, .. } = client;
         let cancelled = cancelled || ctx.cancel.load(Ordering::SeqCst);
         ctx.log.push_str(&log.text);
         let out = out?;
         let stderr = redact(&String::from_utf8_lossy(&out.stderr), secrets);
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
+        }
+        // Fail-closed exit proof: proxy cutoff failure or Undrained/ReadError ALWAYS yields ProcessUnconfirmed!
+        let exit_proof = match cutoff_result {
+            Ok(()) => {
+                ProcessExitProof::from_supervised_termination(out.termination, ProcessExitProof::Stopped)
+            }
+            Err(reason) => {
+                ProcessExitProof::Indeterminate { reason: format!("proxy stream cutoff unproven: {reason}") }
+            }
+        };
+        if let ProcessExitProof::Indeterminate { reason } = exit_proof {
+            return fail(ErrorCode::ProcessUnconfirmed, reason);
         }
         // `Cancelled` means that the client ended the run and is explained by `outcome`.
         let exit_code = out.exit_code;
@@ -803,6 +966,7 @@ impl AgentAdapter for AcpAdapter {
                 Ok(AgentTurnResult {
                     summary: clip(summary, 4000).to_owned(),
                     session_id: session.filter(|s| redact(s, secrets) == *s),
+                    usage: usage_record,
                 })
             }
             _ => {
@@ -813,13 +977,19 @@ impl AgentAdapter for AcpAdapter {
                 if exit_code == Some(0) {
                     return fail(ErrorCode::AcpProtocol, "the agent exited without completing the prompt");
                 }
-                fail(ErrorCode::AcpFailed, format!("the agent exited with {exit_code:?}: {}", clip(stderr.trim(), 600)))
+                fail(
+                    ErrorCode::AcpFailed,
+                    format!("the agent exited with {exit_code:?}: {}", clip(stderr.trim(), 600)),
+                )
             }
         }
     }
 }
 
 /// Reads the answer to `initialize`, negotiating standard ACP v1 and `_meta.lody` item-by-item.
+///
+/// Standard ACP `resume` is derived STRICTLY from `agentCapabilities.sessionCapabilities.resume`
+/// and is NEVER overridden by legacy `capabilities.resume` in either direction.
 pub fn negotiate_with_lody(answer: &Value, client_lody: &LodyCapabilities) -> Result<NegotiatedCapabilities> {
     let version = answer.get("protocolVersion").and_then(Value::as_u64);
     if version != Some(PROTOCOL_VERSION) {
@@ -843,16 +1013,23 @@ pub fn negotiate_with_lody(answer: &Value, client_lody: &LodyCapabilities) -> Re
                         if CAPABILITIES.contains(&known)
                             || (known == LODY_CAPABILITY_STEERING && client_lody.steering) => {}
                     Some(unknown) => return Err(M1Error::capability_unsupported(clip(unknown, 80))),
-                    None => return fail(ErrorCode::AcpProtocol, "requiredCapabilities holds something else than names"),
+                    None => {
+                        return fail(
+                            ErrorCode::AcpProtocol,
+                            "requiredCapabilities holds something else than names",
+                        );
+                    }
                 }
             }
         }
         Some(_) => return fail(ErrorCode::AcpProtocol, "requiredCapabilities is not a list"),
     }
     let standard = object("agentCapabilities")?;
-    // Standard ACP `resume` is judged independently via `sessionCapabilities.resume`.
+    // Standard ACP `resume` is judged STRICTLY via `sessionCapabilities.resume` (never overridden).
+    let standard_resume =
+        standard.and_then(|c| c.pointer("/sessionCapabilities/resume")).is_some_and(Value::is_object);
     let mut engine = EngineCapabilities {
-        resume: standard.and_then(|c| c.pointer("/sessionCapabilities/resume")).is_some_and(Value::is_object),
+        resume: standard_resume,
         cancel: true,
         steer: false,
         streaming: true,
@@ -866,12 +1043,14 @@ pub fn negotiate_with_lody(answer: &Value, client_lody: &LodyCapabilities) -> Re
         uses_lody_steer = true;
     }
     if let Some(own) = object("capabilities")? {
-        let [resume, cancel, steer, streaming] = CAPABILITIES.map(|name| match own.get(name) {
+        let [resume_flag, cancel, steer, streaming] = CAPABILITIES.map(|name| match own.get(name) {
             None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(b)) => Ok(*b),
             Some(_) => fail(ErrorCode::AcpProtocol, format!("capability {name:?} is not true or false")),
         });
-        (engine.resume, engine.cancel, engine.steer, engine.streaming) = (resume?, cancel?, steer?, streaming?);
+        // Validate type of legacy `resume` field, but NEVER let it override `standard_resume`!
+        let _ = resume_flag?;
+        (engine.cancel, engine.steer, engine.streaming) = (cancel?, steer?, streaming?);
         if lody.steering {
             engine.steer = true;
             uses_lody_steer = true;
@@ -929,6 +1108,7 @@ struct Client<'a> {
     timeout: Duration,
     started: Instant,
     stop_deadline: Instant,
+    actual_egress_profile: EgressProfile,
     lines: Lines,
     received: usize,
     log: Log<'a>,
@@ -947,6 +1127,8 @@ struct Client<'a> {
     park_policy: TurnParkPolicy,
     steer_tracker: SteerTracker,
     session: Option<String>,
+    resumed_session: bool,
+    usage_record: Option<NormalizedUsageRecord>,
     turn: Option<ActiveTurn>,
     /// Kind and affected paths of the tool calls announced so far.
     tools: HashMap<String, (String, Vec<String>)>,
@@ -998,10 +1180,69 @@ impl Client<'_> {
     fn record_steer_outcome(&mut self, outcome: SteerOutcome) {
         match &outcome {
             SteerOutcome::Applied { steer_id, .. } => self.event("steer.applied", steer_id),
-            SteerOutcome::RejectedNotExecuted { reason, .. } => self.event("steer.rejected_not_executed", reason),
+            SteerOutcome::RejectedNotExecuted { reason, .. } => {
+                self.event("steer.rejected_not_executed", reason)
+            }
             SteerOutcome::Uncertain { reason, .. } => self.event("steer.uncertain", reason),
         }
         self.request.control.record_steer_outcome(outcome);
+    }
+
+    fn effective_usage_source(&self) -> UpstreamUsageSource {
+        if let Some(src) = &self.request.usage_source {
+            return src.clone();
+        }
+        let session_id = self.session.clone().unwrap_or_else(|| "unknown".into());
+        if self.resumed_session {
+            UpstreamUsageSource::CodexAcp { session_id, resumed_session: true, includes_subagents: false }
+        } else {
+            UpstreamUsageSource::ClaudeAcp { session_id, scope_kind: ClaudeUsageScope::TurnDelta }
+        }
+    }
+
+    fn record_usage_payload(&mut self, payload: &Value, late: bool) {
+        let source = self.effective_usage_source();
+        let record = NormalizedUsageRecord::from_acp_json(&source, Some(payload), late);
+        let event_name = if late {
+            "usage.late"
+        } else if record.missing_report {
+            "usage.missing"
+        } else {
+            "usage.recorded"
+        };
+        let preview = format!(
+            "scope={} mode={:?} certainty={:?}",
+            record.usage_scope_id, record.mode, record.certainty
+        );
+        self.usage_record = Some(record);
+        self.event(event_name, &preview);
+    }
+
+    fn drain_queued_steers_as_uncertain(&mut self, reason: &str) {
+        if let Some(turn) = self.turn.take() {
+            let session_id = self.session.clone().unwrap_or_default();
+            let mut legacy_unsent = 0usize;
+            for queued in turn.messages.try_iter() {
+                if self.uses_lody_steer || queued.steer_id.is_some() {
+                    self.next_steer_seq += 1;
+                    let steer_id =
+                        queued.steer_id.unwrap_or_else(|| format!("steer-{}", self.next_steer_seq));
+                    let logical_input_id = queued.logical_input_id.unwrap_or_else(|| steer_id.clone());
+                    self.record_steer_outcome(SteerOutcome::Uncertain {
+                        session_id: session_id.clone(),
+                        steer_id,
+                        logical_input_id,
+                        reason: reason.to_owned(),
+                    });
+                } else {
+                    legacy_unsent += 1;
+                }
+            }
+            let unanswered = self.pending.values().filter(|c| **c == Call::LegacySteer).count();
+            for _ in 0..legacy_unsent + unanswered {
+                self.event("steer.unconfirmed", "the turn ended first");
+            }
+        }
     }
 
     // ------------------------------------------------------------------- ending
@@ -1016,17 +1257,12 @@ impl Client<'_> {
             self.outcome = Some(outcome);
         }
         self.flush();
-        let uncertain = self.steer_tracker.settle_remaining_uncertain("the turn ended before steer confirmation");
+        let uncertain =
+            self.steer_tracker.settle_remaining_uncertain("the turn ended before steer confirmation");
         for u in uncertain {
             self.record_steer_outcome(u);
         }
-        if let Some(turn) = self.turn.take() {
-            let unsent = turn.messages.try_iter().count();
-            let unanswered = self.pending.values().filter(|c| **c == Call::LegacySteer).count();
-            for _ in 0..unsent + unanswered {
-                self.event("steer.unconfirmed", "the turn ended first");
-            }
-        }
+        self.drain_queued_steers_as_uncertain("the turn ended before queued steer could be confirmed");
         self.out = None;
     }
 
@@ -1045,7 +1281,18 @@ impl Client<'_> {
         for u in uncertain {
             self.record_steer_outcome(u);
         }
-        self.turn = None;
+        self.drain_queued_steers_as_uncertain("process ended or disconnected");
+        // If usage reporting was negotiated or explicitly requested, materialize a missing-report
+        // record when no usage payload arrived so callers never mistake missing usage for exact.
+        if self.usage_record.is_none()
+            && self.session.is_some()
+            && (self.lody_capabilities.usage || self.request.usage_source.is_some())
+        {
+            let source = self.effective_usage_source();
+            let missing = NormalizedUsageRecord::from_acp_json(&source, None, false);
+            self.usage_record = Some(missing);
+            self.event("usage.missing", "no usage report received before turn end");
+        }
         self.out = None;
     }
 
@@ -1105,19 +1352,44 @@ impl Client<'_> {
                 self.next_steer_seq += 1;
                 let steer_id = queued.steer_id.unwrap_or_else(|| format!("steer-{}", self.next_steer_seq));
                 let logical_input_id = queued.logical_input_id.unwrap_or_else(|| steer_id.clone());
+                let next_rpc_id = self.next_id + 1;
+                // P1 #7: Reserve `(session_id, steer_id, logical_input_id)` in SteerTracker BEFORE
+                // transmitting the RPC so duplicates are NEVER sent on the wire!
+                if let Err(err) = self.steer_tracker.register_inflight(
+                    next_rpc_id,
+                    SteerRequest {
+                        session_id: session_id.clone(),
+                        steer_id: steer_id.clone(),
+                        logical_input_id: logical_input_id.clone(),
+                        text: queued.text.clone(),
+                    },
+                ) {
+                    self.event("steer.rejected_duplicate", err.message());
+                    continue;
+                }
                 let params = json!({
                     "sessionId": session_id,
                     "steerId": steer_id,
                     "logicalInputId": logical_input_id,
                     "prompt": [{ "type": "text", "text": queued.text }],
                 });
-                let rpc_id = self.call(Call::LodySteer, params);
-                let _ = self.steer_tracker.register_inflight(
-                    rpc_id,
-                    SteerRequest { session_id, steer_id, logical_input_id, text: queued.text },
-                );
+                let sent_id = self.call(Call::LodySteer, params);
+                debug_assert_eq!(sent_id, next_rpc_id);
             } else {
-                let params = json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": queued.text }] });
+                // Typed steers with explicit steer_id require negotiated `_meta.lody.steering`.
+                if let Some(steer_id) = queued.steer_id {
+                    let logical_input_id = queued.logical_input_id.unwrap_or_else(|| steer_id.clone());
+                    self.record_steer_outcome(SteerOutcome::RejectedNotExecuted {
+                        session_id: self.session.clone().unwrap_or_default(),
+                        steer_id,
+                        logical_input_id,
+                        code: JSON_RPC_INVALID_REQUEST,
+                        reason: "peer did not negotiate _meta.lody.steering".into(),
+                    });
+                    continue;
+                }
+                let params =
+                    json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": queued.text }] });
                 self.call(Call::LegacySteer, params);
             }
         }
@@ -1141,7 +1413,9 @@ impl Client<'_> {
             return;
         }
         let message = serde_json::from_slice::<Value>(raw).ok();
-        let shown = message.as_ref().map_or_else(|| String::from_utf8_lossy(raw).into_owned(), |m| self.clean(m).to_string());
+        let shown = message
+            .as_ref()
+            .map_or_else(|| String::from_utf8_lossy(raw).into_owned(), |m| self.clean(m).to_string());
         if !message.as_ref().is_some_and(is_text_piece) {
             self.flush();
             self.log.line(&shown);
@@ -1152,7 +1426,10 @@ impl Client<'_> {
         };
         if !understood {
             let shown = redact(&shown, self.secrets);
-            self.fail(ErrorCode::AcpProtocol, format!("not a valid JSON-RPC 2.0 message: {:?}", clip(&shown, 160)));
+            self.fail(
+                ErrorCode::AcpProtocol,
+                format!("not a valid JSON-RPC 2.0 message: {:?}", clip(&shown, 160)),
+            );
         }
     }
 
@@ -1183,6 +1460,12 @@ impl Client<'_> {
                     self.handle_steer_failed_notification(params);
                     true
                 }
+                None if method == "session/usage" || method == "_lody/session/usage" => {
+                    let late = self.outcome.is_some();
+                    let usage_val = params.get("usage").unwrap_or(params);
+                    self.record_usage_payload(usage_val, late);
+                    true
+                }
                 // Notifications nobody has to understand.
                 None => true,
             };
@@ -1206,8 +1489,11 @@ impl Client<'_> {
                             self.record_steer_outcome(outcome);
                         }
                     }
-                    _ if code == AUTH_REQUIRED => self.fail(ErrorCode::AcpAuth, format!("the agent is not logged in: {why}")),
-                    _ => self.fail(ErrorCode::AcpFailed, format!("{} failed with {code}: {why}", call.method())),
+                    _ if code == AUTH_REQUIRED => {
+                        self.fail(ErrorCode::AcpAuth, format!("the agent is not logged in: {why}"))
+                    }
+                    _ => self
+                        .fail(ErrorCode::AcpFailed, format!("{} failed with {code}: {why}", call.method())),
                 }
                 true
             }
@@ -1257,6 +1543,7 @@ impl Client<'_> {
                     self.fail(ErrorCode::AcpProtocol, "the agent resumed a different session");
                     return true;
                 }
+                self.resumed_session = true;
                 self.prompt(asked);
             }
             Call::Prompt => return self.stopped(result),
@@ -1275,7 +1562,8 @@ impl Client<'_> {
         self.lody_capabilities = negotiated.lody;
         self.uses_lody_steer = negotiated.uses_lody_steer;
         let c = &capabilities;
-        let shown = format!("resume={} cancel={} steer={} streaming={}", c.resume, c.cancel, c.steer, c.streaming);
+        let shown =
+            format!("resume={} cancel={} steer={} streaming={}", c.resume, c.cancel, c.steer, c.streaming);
         self.event("session.negotiated", &shown);
         let can_resume = capabilities.resume;
         self.capabilities = capabilities;
@@ -1285,27 +1573,28 @@ impl Client<'_> {
                 self.call(Call::New, params);
             }
             Some(session) => {
-                if let Some(guard) = &self.request.resume_guard {
-                    match SessionResumeGate::check_resume_with_auth(
-                        &guard.prior,
-                        &guard.current,
-                        guard.ephemeral_home_destroyed,
-                        &guard.auth_recheck,
-                    ) {
-                        ResumeDecision::FreshSessionRequired(reason) => {
-                            self.event("resume.fresh_required", &reason);
-                            self.call(Call::New, params);
+                // P0 #1: ALWAYS enforce launch-bound SessionResumeGate; NEVER permit unguarded resume!
+                let actual = ActualLaunchContext {
+                    requested_session_id: session,
+                    egress_profile: Some(self.actual_egress_profile),
+                    requested_model: self.request.model.as_deref(),
+                    accesses_buddy_private: self.request.accesses_buddy_private,
+                };
+                match SessionResumeGate::check_resume_for_launch(self.request.resume_guard.as_ref(), &actual)
+                {
+                    ResumeDecision::FreshSessionRequired(reason) => {
+                        self.event("resume.fresh_required", &reason);
+                        self.call(Call::New, params);
+                    }
+                    ResumeDecision::AllowResume { session_id } => {
+                        if !can_resume {
+                            self.part(Err(M1Error::capability_unsupported("resume")));
                             return;
                         }
-                        ResumeDecision::AllowResume { .. } => {}
+                        params["sessionId"] = json!(session_id);
+                        self.call(Call::Resume, params);
                     }
                 }
-                if !can_resume {
-                    self.part(Err(M1Error::capability_unsupported("resume")));
-                    return;
-                }
-                params["sessionId"] = json!(session);
-                self.call(Call::Resume, params);
             }
         }
     }
@@ -1313,20 +1602,27 @@ impl Client<'_> {
     fn prompt(&mut self, session: String) {
         // From here on the turn may cost something.
         self.ran.set(true);
-        let params = json!({ "sessionId": session, "prompt": [{ "type": "text", "text": self.request.prompt }] });
+        let params =
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": self.request.prompt }] });
         self.event("session.ready", &session);
         self.session = Some(session);
-        self.turn = Some(self.request.control.begin(self.capabilities.clone()));
+        self.turn =
+            Some(self.request.control.begin_with_lody(self.capabilities.clone(), self.uses_lody_steer));
         self.call(Call::Prompt, params);
     }
 
     /// The prompt was answered. This alone decides how the turn ended.
     fn stopped(&mut self, result: &Value) -> bool {
         let Some(reason) = result.get("stopReason").and_then(Value::as_str) else { return false };
+        if let Some(usage_val) = result.get("usage").or_else(|| result.pointer("/_meta/lody/usage")) {
+            self.record_usage_payload(usage_val, false);
+        }
         let outcome = match reason {
             "end_turn" => Ok(()),
             "cancelled" if self.cancelled => fail(ErrorCode::ProcessCancelled, "the turn was cancelled"),
-            "cancelled" if self.cancel_sent.is_some() => fail(ErrorCode::ProcessTimeout, "the turn ran out of time"),
+            "cancelled" if self.cancel_sent.is_some() => {
+                fail(ErrorCode::ProcessTimeout, "the turn ran out of time")
+            }
             "cancelled" | "max_tokens" | "max_turn_requests" | "refusal" => {
                 fail(ErrorCode::AcpFailed, format!("the agent stopped early: {reason}"))
             }
@@ -1337,7 +1633,9 @@ impl Client<'_> {
     }
 
     fn update(&mut self, params: &Value) -> bool {
-        let (Some(session), Some(update)) = (params.get("sessionId").and_then(Value::as_str), params.get("update")) else {
+        let (Some(session), Some(update)) =
+            (params.get("sessionId").and_then(Value::as_str), params.get("update"))
+        else {
             return false;
         };
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else { return false };
@@ -1375,6 +1673,12 @@ impl Client<'_> {
             }
             return true;
         }
+        if kind == "usage" || kind == "usage_update" {
+            let late = self.outcome.is_some();
+            let usage_val = update.get("usage").unwrap_or(update);
+            self.record_usage_payload(usage_val, late);
+            return true;
+        }
         if kind == "approval_parked"
             && let Err(e) = self.park_policy.validate_action(TurnParkAction::ApprovalParked)
         {
@@ -1388,8 +1692,10 @@ impl Client<'_> {
             self.note_tool(id, update);
         }
         let update = self.clean(update);
-        let shown: Vec<&str> =
-            ["title", "kind", "status"].iter().filter_map(|k| update.get(k).and_then(Value::as_str)).collect();
+        let shown: Vec<&str> = ["title", "kind", "status"]
+            .iter()
+            .filter_map(|k| update.get(k).and_then(Value::as_str))
+            .collect();
         self.event(kind, &shown.join(" "));
         true
     }
@@ -1402,7 +1708,10 @@ impl Client<'_> {
             kind.clone_into(&mut tool.0);
         }
         if let Some(places) = update.get("locations").and_then(Value::as_array) {
-            tool.1 = places.iter().map(|l| l.get("path").and_then(Value::as_str).unwrap_or("..").to_owned()).collect();
+            tool.1 = places
+                .iter()
+                .map(|l| l.get("path").and_then(Value::as_str).unwrap_or("..").to_owned())
+                .collect();
         }
     }
 
@@ -1428,7 +1737,8 @@ impl Client<'_> {
         let (kind, places) = self.tools[&id].clone();
         let inside = |p: &String| {
             let path = Path::new(p);
-            (path.is_relative() || path.starts_with(&self.work)) && !path.components().any(|c| c == Component::ParentDir)
+            (path.is_relative() || path.starts_with(&self.work))
+                && !path.components().any(|c| c == Component::ParentDir)
         };
         let allowed = matches!(kind.as_str(), "read" | "edit" | "delete" | "move" | "search" | "think")
             && places.iter().all(inside);
@@ -1439,7 +1749,10 @@ impl Client<'_> {
             .filter(|o| o.get("kind").is_some_and(|k| k == wanted))
             .find_map(|o| o.get("optionId").and_then(Value::as_str))
             .filter(|_| self.cancel_sent.is_none());
-        self.event(if allowed && option.is_some() { "permission.allowed" } else { "permission.refused" }, &shown);
+        self.event(
+            if allowed && option.is_some() { "permission.allowed" } else { "permission.refused" },
+            &shown,
+        );
         match option {
             Some(option) => json!({ "outcome": "selected", "optionId": option }),
             None => json!({ "outcome": "cancelled" }),
@@ -1538,15 +1851,32 @@ mod tests {
         // The standard: cancelling and streaming are part of every agent.
         assert_eq!(flags(json!({ "protocolVersion": 1 })), [false, true, false, true]);
         let standard = json!({ "sessionCapabilities": { "resume": {} } });
-        assert_eq!(flags(json!({ "protocolVersion": 1, "agentCapabilities": standard })), [true, true, false, true]);
+        assert_eq!(
+            flags(json!({ "protocolVersion": 1, "agentCapabilities": standard })),
+            [true, true, false, true]
+        );
         let without = json!({ "sessionCapabilities": { "resume": null } });
-        assert_eq!(flags(json!({ "protocolVersion": 1, "agentCapabilities": without })), [false, true, false, true]);
-        assert_eq!(flags(json!({ "protocolVersion": 1, "agentCapabilities": null, "capabilities": {} })), [false; 4]);
-        // An explicit statement replaces the standard one.
+        assert_eq!(
+            flags(json!({ "protocolVersion": 1, "agentCapabilities": without })),
+            [false, true, false, true]
+        );
+        assert_eq!(
+            flags(json!({ "protocolVersion": 1, "agentCapabilities": null, "capabilities": {} })),
+            [false; 4]
+        );
+        // Standard ACP `resume` is STRICTLY derived from `agentCapabilities.sessionCapabilities.resume`
+        // and is NEVER overridden by legacy `capabilities.resume` in either direction!
         let own = json!({ "resume": false, "steer": true, "new-thing": 7 });
         assert_eq!(
             flags(json!({ "protocolVersion": 1, "agentCapabilities": standard, "capabilities": own })),
-            [false, false, true, false]
+            [true, false, true, false]
+        );
+        let legacy_resume_only = json!({ "resume": true, "cancel": true, "steer": false, "streaming": true });
+        assert_eq!(
+            flags(
+                json!({ "protocolVersion": 1, "agentCapabilities": without, "capabilities": legacy_resume_only })
+            ),
+            [false, true, false, true]
         );
 
         let code = |v: Value| negotiate(&v).unwrap_err().code();
@@ -1585,9 +1915,7 @@ mod tests {
         let vars = |list: &[(&str, &str)]| {
             let owned: Vec<(String, String)> =
                 list.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
-            move |name: &str| {
-                owned.iter().find(|(n, _)| n == name).map(|(_, v)| OsString::from(v))
-            }
+            move |name: &str| owned.iter().find(|(n, _)| n == name).map(|(_, v)| OsString::from(v))
         };
         let c = AcpConfig::from_vars(vars(&[
             ("WOVRA_ACP_BIN", existing_bin.as_str()),
@@ -1660,7 +1988,7 @@ mod tests {
             "protocolVersion": 1,
             "agentCapabilities": {
                 "sessionCapabilities": { "resume": null },
-                "_meta": { "lody": { "steer": true, "usage": true } }
+                "_meta": { "lody": { "version": "0.4.0", "transport": "stdio", "steer": true, "usage": true } }
             }
         });
         let neg2 = negotiate_with_lody(&wrong_key, &client_lody).unwrap();
@@ -1669,6 +1997,34 @@ mod tests {
         assert!(!neg2.lody.steering);
         assert!(!neg2.uses_lody_steer);
         assert!(neg2.lody.usage);
+
+        // Incompatible major version (e.g. "999.0") or mismatched transport MUST disable ALL Lody extensions!
+        let bad_ver = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": { "resume": {} },
+                "_meta": { "lody": { "version": "999.0.0", "transport": "stdio", "steering": true, "usage": true } }
+            }
+        });
+        let neg_bad_ver = negotiate_with_lody(&bad_ver, &client_lody).unwrap();
+        assert!(neg_bad_ver.engine.resume, "standard ACP resume stays independent");
+        assert!(!neg_bad_ver.engine.steer);
+        assert!(!neg_bad_ver.lody.steering);
+        assert!(!neg_bad_ver.lody.usage);
+        assert!(!neg_bad_ver.uses_lody_steer);
+        assert_eq!(neg_bad_ver.lody, LodyCapabilities::default());
+
+        let bad_transport = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "_meta": { "lody": { "version": "0.4.0", "transport": "websocket", "steering": true, "usage": true } }
+            }
+        });
+        let neg_bad_tr = negotiate_with_lody(&bad_transport, &client_lody).unwrap();
+        assert!(!neg_bad_tr.engine.steer);
+        assert!(!neg_bad_tr.lody.steering);
+        assert!(!neg_bad_tr.uses_lody_steer);
+        assert_eq!(neg_bad_tr.lody, LodyCapabilities::default());
 
         // Malformed `_meta.lody` is rejected with AcpProtocol.
         let bad = json!({
@@ -1774,33 +2130,76 @@ mod tests {
     }
 
     #[test]
-    fn adapter_artifact_pin_enforces_sha256_and_verified_signature() {
+    fn adapter_artifact_pin_enforces_ed25519_signature_platform_and_sha256() {
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("adapter-bin");
         fs::write(&bin, b"locked-adapter-payload-v1").unwrap();
         let digest = Sha256::digest(b"locked-adapter-payload-v1");
         let sha_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
 
-        let valid_pin = AdapterArtifactPin {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let trusted_pub: [u8; 32] = key_pair.public_key().as_ref().try_into().unwrap();
+        let other_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let other_key_pair = Ed25519KeyPair::from_pkcs8(other_pkcs8.as_ref()).unwrap();
+        let untrusted_pub: [u8; 32] = other_key_pair.public_key().as_ref().try_into().unwrap();
+
+        let host_platform = current_artifact_platform();
+        let mut valid_pin = AdapterArtifactPin {
             adapter_name: "acp-extension-codex".into(),
             version: "1.12.0".into(),
-            platform: "darwin-arm64".into(),
-            binary_sha256: sha_hex.clone(),
-            signature_verified: true,
+            platform: host_platform.clone(),
+            binary_sha256: sha_hex,
+            cli_version: Some("codex-0.1.0".into()),
+            sdk_version: Some("0.4.0".into()),
+            ed25519_signature_hex: String::new(),
         };
-        verify_adapter_artifact_pin(&bin, &valid_pin).unwrap();
+        let sig = key_pair.sign(&valid_pin.canonical_signing_bytes());
+        valid_pin.ed25519_signature_hex = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
 
-        // Unverified signature MUST be rejected even with matching hash.
-        let unsigned = AdapterArtifactPin { signature_verified: false, ..valid_pin.clone() };
-        assert_eq!(verify_adapter_artifact_pin(&bin, &unsigned).unwrap_err().code(), ErrorCode::PolicyDenied);
+        verify_adapter_artifact_pin(&bin, &valid_pin, &trusted_pub, &host_platform).unwrap();
 
-        // Hash mismatch MUST be rejected even with signature_verified == true.
-        let wrong_hash = AdapterArtifactPin { binary_sha256: "0".repeat(64), ..valid_pin.clone() };
-        assert_eq!(verify_adapter_artifact_pin(&bin, &wrong_hash).unwrap_err().code(), ErrorCode::PolicyDenied);
+        // Wrong trusted public key MUST fail Ed25519 verification!
+        assert_eq!(
+            verify_adapter_artifact_pin(&bin, &valid_pin, &untrusted_pub, &host_platform).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
 
-        // Tampering with the binary after pinning MUST be rejected.
+        // Tampered CLI/SDK version metadata MUST fail Ed25519 verification!
+        let mut tampered_cli = valid_pin.clone();
+        tampered_cli.cli_version = Some("codex-9.9.9".into());
+        assert_eq!(
+            verify_adapter_artifact_pin(&bin, &tampered_cli, &trusted_pub, &host_platform)
+                .unwrap_err()
+                .code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // Wrong running platform MUST fail!
+        assert_eq!(
+            verify_adapter_artifact_pin(&bin, &valid_pin, &trusted_pub, "wrong-os-arch").unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // Forged/zeroed signature MUST fail!
+        let forged = AdapterArtifactPin { ed25519_signature_hex: "00".repeat(64), ..valid_pin.clone() };
+        assert_eq!(
+            verify_adapter_artifact_pin(&bin, &forged, &trusted_pub, &host_platform).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // Tampering with the binary on disk after signing MUST fail SHA-256 verification!
         fs::write(&bin, b"tampered-payload").unwrap();
-        assert_eq!(verify_adapter_artifact_pin(&bin, &valid_pin).unwrap_err().code(), ErrorCode::PolicyDenied);
+        assert_eq!(
+            verify_adapter_artifact_pin(&bin, &valid_pin, &trusted_pub, &host_platform).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
     }
 
     #[test]

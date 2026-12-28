@@ -71,16 +71,6 @@ const GIT_PROFILE: &str = r#"(version 1)
 (allow file-write-data (literal "/dev/null"))
 "#;
 
-/// Outbound TCP, name lookup and public certificates. Services on this machine stay out of
-/// reach, apart from the ports added afterwards; so does every socket file but the resolver's.
-const NETWORK_RULES: &str = r#"(allow system-socket)
-(allow file-read*
-  (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf") (literal "/private/var/run/resolv.conf")
-  (subpath "/private/etc/ssl"))
-(allow network-outbound (remote tcp) (literal "/private/var/run/mDNSResponder"))
-(deny network-outbound (remote ip "localhost:*"))
-"#;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandOutput {
     pub exit_code: i32,
@@ -93,7 +83,10 @@ pub(crate) fn developer_dir() -> PathBuf {
     fs::read_link("/var/db/xcode_select_link")
         .ok()
         .into_iter()
-        .chain(["/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"].map(PathBuf::from))
+        .chain(
+            ["/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
+                .map(PathBuf::from),
+        )
         .find(|p| p.join("usr/bin").is_dir())
         .unwrap_or_else(|| PathBuf::from("/usr"))
 }
@@ -107,7 +100,10 @@ pub(crate) fn minimal_path() -> String {
     }
     #[cfg(not(windows))]
     {
-        format!("{}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", developer_dir().display())
+        format!(
+            "{}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
+            developer_dir().display()
+        )
     }
 }
 
@@ -148,10 +144,24 @@ pub(crate) fn git_query(root: &Path, git_dir: &Path, common: &Path) -> Result<Co
     }
 }
 
+/// Network confinement mode for [`AgentBox`] (ADR-002 §2.3).
+///
+/// Under BOTH `BrokerOnly` (`BrokeredStrict`) and `ProxyOnly` (`ScopedEgressSubscription`),
+/// general outbound TCP is DENIED; the sandbox may connect ONLY to the explicitly pinned
+/// host-side broker/proxy UDS socket(s) or exact localhost port(s).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AgentNetworkMode<'a> {
+    /// Completely offline (no `system-socket`, no `network-outbound`).
+    Disabled,
+    /// `BrokeredStrict`: strictly restricted to the attempt-exclusive host broker endpoint.
+    BrokerOnly { local_ports: &'a [u16], unix_sockets: &'a [PathBuf] },
+    /// `ScopedEgressSubscription`: strictly restricted to the host `HTTP CONNECT` proxy endpoint.
+    ProxyOnly { local_ports: &'a [u16], unix_sockets: &'a [PathBuf] },
+}
+
 /// The sandbox of one agent process: the profile of the check commands plus the agent's own
-/// program and, if it has to reach its model, the network. The user's home, other attempts and
-/// local services stay invisible. Which files in `work` may change is decided afterwards, when
-/// the whole tree is compared with the baseline.
+/// program and, if it has to reach its model, strictly the host broker/proxy endpoint. The
+/// user's home, other attempts, general internet TCP, and unrelated local services stay invisible.
 pub(crate) struct AgentBox<'a> {
     pub work: &'a Path,
     /// Holds the agent's `home` and `tmp`, both created here.
@@ -159,17 +169,22 @@ pub(crate) struct AgentBox<'a> {
     pub program: &'a Path,
     /// Further directories the program is loaded from.
     pub runtime: &'a [PathBuf],
-    pub network: bool,
-    /// Ports on this machine the agent may use, for a local proxy or gateway.
-    pub local_ports: &'a [u16],
+    pub network: AgentNetworkMode<'a>,
+}
+
+pub(crate) struct SeatbeltProfileSpec {
+    pub profile: String,
+    pub params: Vec<(String, PathBuf)>,
+    pub work: PathBuf,
+    pub program: PathBuf,
+    pub home: PathBuf,
+    pub tmp: PathBuf,
 }
 
 impl AgentBox<'_> {
-    /// The command line, with an environment that holds nothing of ours.
-    pub fn command<S: AsRef<std::ffi::OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Result<Command> {
-        require()?;
+    /// Generates the Seatbelt profile string and `-D` parameters (testable without spawning).
+    pub(crate) fn build_seatbelt_profile(&self) -> Result<SeatbeltProfileSpec> {
         let (work, private) = (fs::canonicalize(self.work)?, fs::canonicalize(self.private)?);
-        // Links are resolved here, because the profile compares real paths.
         let program = fs::canonicalize(self.program)?;
         let (home, tmp) = (private.join("home"), private.join("tmp"));
         for dir in [&home, &tmp] {
@@ -180,7 +195,8 @@ impl AgentBox<'_> {
             runtime.push(fs::canonicalize(dir)?);
         }
         // An npm installation loads its packages from the directories next to it.
-        runtime.extend(program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned));
+        runtime
+            .extend(program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned));
 
         let mut profile = PROFILE.to_owned();
         let mut params = vec![
@@ -198,13 +214,39 @@ impl AgentBox<'_> {
             ));
             params.push((format!("RUNTIME{i}"), dir));
         }
-        if self.network {
-            profile.push_str(NETWORK_RULES);
-            for port in self.local_ports {
-                profile.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+        match self.network {
+            AgentNetworkMode::Disabled => {}
+            AgentNetworkMode::BrokerOnly { local_ports, unix_sockets }
+            | AgentNetworkMode::ProxyOnly { local_ports, unix_sockets } => {
+                // ADR-002 §2.3: NEVER emit `(allow network-outbound (remote tcp))`!
+                // Confine network strictly to the host broker/proxy UDS or exact localhost port(s).
+                profile.push_str("(allow system-socket)\n");
+                profile.push_str("(deny network-outbound)\n");
+                for port in local_ports {
+                    profile.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+                }
+                for (i, sock) in unix_sockets.iter().enumerate() {
+                    let canonical_sock = match (sock.parent(), sock.file_name()) {
+                        (Some(parent), Some(name)) => fs::canonicalize(parent)?.join(name),
+                        _ => sock.clone(),
+                    };
+                    profile.push_str(&format!(
+                        "(allow network-outbound (literal (param \"SOCK{i}\")))\n\
+                         (allow file-read* file-write* (literal (param \"SOCK{i}\")))\n\
+                         (allow file-read-metadata (path-ancestors (param \"SOCK{i}\")))\n"
+                    ));
+                    params.push((format!("SOCK{i}"), canonical_sock));
+                }
             }
         }
+        Ok(SeatbeltProfileSpec { profile, params, work, program, home, tmp })
+    }
 
+    /// The command line, with an environment that holds nothing of ours.
+    pub fn command<S: AsRef<std::ffi::OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Result<Command> {
+        require()?;
+        let SeatbeltProfileSpec { profile, params, work, program, home, tmp } =
+            self.build_seatbelt_profile()?;
         let mut cmd = Command::new(SANDBOX_EXEC);
         cmd.arg("-p").arg(profile);
         for (key, path) in params {
@@ -222,6 +264,39 @@ impl AgentBox<'_> {
             .env("PYTHONDONTWRITEBYTECODE", "1");
         Ok(cmd)
     }
+}
+
+/// Runs a child tool command with [`wovra_proxy::SanitizedToolEnv`] applied directly to the
+/// spawned process so ZERO proxy tokens, API keys, or proxy routing vars can ever be inherited
+/// (ADR-002 §2.3).
+pub fn run_sanitized_tool(
+    work: &Path,
+    home: &Path,
+    tmp: &Path,
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(String, String)],
+    limits: Limits,
+) -> Result<CommandOutput> {
+    let mut sanitized = wovra_proxy::SanitizedToolEnv::new(home, tmp);
+    for (k, v) in extra_env {
+        sanitized.insert_safe(k.clone(), v.clone()).map_err(|e| {
+            crate::error::M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!("refused unsafe child tool env var {k:?}: {e}"),
+            )
+        })?;
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(work);
+    sanitized.apply_to_command(&mut cmd);
+    cmd.env("PATH", minimal_path());
+    let out = supervisor::run(cmd, limits, Hooks::default())?.completed("sanitized tool")?;
+    Ok(CommandOutput {
+        exit_code: out.exit_code.unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
 }
 
 /// Where and how one check command runs.
@@ -253,19 +328,15 @@ impl<'a> Isolated<'a> {
 
         let mut cmd = Command::new(SANDBOX_EXEC);
         cmd.arg("-p").arg([PROFILE, DENIED_RULE].concat());
-        for (key, path) in [("WORK", &work), ("SCRATCH", &scratch), ("DENIED", &denied), ("DEV", &developer_dir())] {
+        for (key, path) in
+            [("WORK", &work), ("SCRATCH", &scratch), ("DENIED", &denied), ("DEV", &developer_dir())]
+        {
             cmd.arg("-D").arg(format!("{key}={}", path.display()));
         }
         // `eval` keeps this shell, and with it the tag in its arguments, alive until the end.
-        cmd.args(["/bin/sh", "-c", "eval \"$1\"; exit $?", self.tag, command])
-            .current_dir(&work)
-            .env_clear()
-            .env("HOME", &home)
-            .env("TMPDIR", &tmp)
-            .env("PATH", minimal_path())
-            .env("DEVELOPER_DIR", developer_dir())
-            .env("LANG", "en_US.UTF-8")
-            .env("PYTHONDONTWRITEBYTECODE", "1");
+        cmd.args(["/bin/sh", "-c", "eval \"$1\"; exit $?", self.tag, command]).current_dir(&work);
+        wovra_proxy::SanitizedToolEnv::new(&home, &tmp).apply_to_command(&mut cmd);
+        cmd.env("PATH", minimal_path()).env("DEVELOPER_DIR", developer_dir()).env("LANG", "en_US.UTF-8");
         let hooks = Hooks { cancel: Some(self.cancel), on_spawn: Some(on_spawn), ..Hooks::default() };
         let out = supervisor::run(cmd, self.limits, hooks)?.completed("verification command")?;
         Ok(CommandOutput {
@@ -296,9 +367,16 @@ mod tests {
         let limits = Limits::new(Duration::from_secs(20), 65536, 65536);
         let cancel = AtomicBool::new(false);
         let sh = |c: &str| {
-            Isolated { work: &work, scratch: &scratch, denied: &engine, tag: "attempt-test", limits, cancel: &cancel }
-                .run(c, &mut |_| Ok(()))
-                .unwrap()
+            Isolated {
+                work: &work,
+                scratch: &scratch,
+                denied: &engine,
+                tag: "attempt-test",
+                limits,
+                cancel: &cancel,
+            }
+            .run(c, &mut |_| Ok(()))
+            .unwrap()
         };
 
         let ok = sh("echo hi > a.txt && cat a.txt && python3 -c 'print(6*7)'");
@@ -334,7 +412,8 @@ mod tests {
         assert_ne!(sh(&format!("ls '{home}'")).exit_code, 0);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let net = sh(&format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 2)'"));
+        let net =
+            sh(&format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 2)'"));
         assert_ne!(net.exit_code, 0);
         assert!(net.stderr.contains("Operation not permitted"), "{}", net.stderr);
 

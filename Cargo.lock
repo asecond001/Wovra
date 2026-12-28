@@ -1924,6 +1924,7 @@ dependencies = [
 name = "wovra-m1"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rusqlite",
  "rustix",
  "serde",

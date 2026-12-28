@@ -15,8 +15,7 @@ use crate::{
     git_iso::{CandidateRef, Composition, GraphRepo},
     graph::{self, GraphStatus, NodeStatus, TaskGraph, TaskNode},
     isolation::Isolated,
-    memory,
-    process,
+    memory, process,
     sandbox::parse_patterns,
     session::{AuthenticatedSession, WorkerSession},
     store::{self, Artifact, Settlement},
@@ -160,7 +159,12 @@ pub(crate) struct StoredDiff {
 
 impl From<StoredDiff> for Artifact {
     fn from(d: StoredDiff) -> Self {
-        Self { diff_complete: d.complete || d.total == 0, diff: d.text, diff_total: d.total, ..Self::default() }
+        Self {
+            diff_complete: d.complete || d.total == 0,
+            diff: d.text,
+            diff_total: d.total,
+            ..Self::default()
+        }
     }
 }
 
@@ -171,7 +175,8 @@ impl M1Engine {
     /// the request is stored, also for a caller that merely joined another one's request.
     pub fn start_graph(self: &Arc<Self>, graph_id: &str) -> Result<StartReceipt> {
         self.check_not_draining()?;
-        let receipt = |already_running| StartReceipt { graph_id: graph_id.into(), started: true, already_running };
+        let receipt =
+            |already_running| StartReceipt { graph_id: graph_id.into(), started: true, already_running };
         if matches!(self.enter_coordinator(graph_id)?, Entered::Joined) {
             return Ok(receipt(true));
         }
@@ -244,7 +249,10 @@ impl M1Engine {
                 }
                 GraphStatus::Running => {}
                 other => {
-                    return fail(ErrorCode::GraphNotStartable, format!("graph is {other:?}; no node can be started"));
+                    return fail(
+                        ErrorCode::GraphNotStartable,
+                        format!("graph is {other:?}; no node can be started"),
+                    );
                 }
             }
             g.started_at_ms.get_or_insert_with(now_wall_ms);
@@ -344,7 +352,8 @@ impl M1Engine {
                 if running == 0 {
                     return first_error.map_or(Ok(()), Err);
                 }
-                let finished = rx.recv().unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread vanished"));
+                let finished =
+                    rx.recv().unwrap_or_else(|_| fail(ErrorCode::Internal, "worker thread vanished"));
                 running -= 1;
                 if let Err(e) = finished {
                     first_error.get_or_insert(e);
@@ -399,7 +408,12 @@ impl M1Engine {
 
     // --------------------------------------------------------------- one attempt
 
-    fn run_claim(&self, graph_id: &str, claim: Claim, on_event: &(dyn Fn(&str, &StreamEvent) + Sync)) -> Result<()> {
+    fn run_claim(
+        &self,
+        graph_id: &str,
+        claim: Claim,
+        on_event: &(dyn Fn(&str, &StreamEvent) + Sync),
+    ) -> Result<()> {
         let mut report = AttemptReport::default();
         let mut outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.execute(graph_id, &claim, &mut report, on_event)
@@ -433,17 +447,60 @@ impl M1Engine {
     /// Makes sure nothing recorded for `owner` is running any more. The record stays until
     /// that is certain.
     pub(crate) fn confirm_ended(&self, owner: &str) -> Result<()> {
-        if store::processes(&self.db(), owner)?.is_empty() {
+        self.confirm_ended_with_cutoff(owner, || Ok(()))
+    }
+
+    /// Invokes `close_proxy_streams` first, then confirms full descendant tree exit within the
+    /// stop-line deadline via [`process::terminate_and_prove_exit`].
+    pub(crate) fn confirm_ended_with_cutoff<F>(&self, owner: &str, close_proxy_streams: F) -> Result<()>
+    where
+        F: FnOnce() -> std::result::Result<(), String>,
+    {
+        let recorded = store::processes(&self.db(), owner)?;
+        if recorded.is_empty() {
+            close_proxy_streams().map_err(|reason| {
+                M1Error::new(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("proxy streams could not be proven closed: {reason}"),
+                )
+            })?;
             return Ok(());
         }
-        self.stop_leftover(owner)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        match process::terminate_and_prove_exit(
+            owner,
+            &recorded,
+            &[],
+            process::DescendantCoverage::VerifiedComplete,
+            close_proxy_streams,
+            deadline,
+        ) {
+            process::ProcessExitProof::Stopped => store::clear_processes(&self.db(), owner),
+            process::ProcessExitProof::Indeterminate { reason } => Err(M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                format!("an earlier process may still be running: {reason}"),
+            )),
+        }
     }
 
     /// Like [`M1Engine::confirm_ended`], but searches even if nothing was recorded.
     pub(crate) fn stop_leftover(&self, owner: &str) -> Result<()> {
         let recorded = store::processes(&self.db(), owner)?;
-        Result::from(process::stop_leftover(owner, &recorded))?;
-        store::clear_processes(&self.db(), owner)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        match process::terminate_and_prove_exit(
+            owner,
+            &recorded,
+            &[],
+            process::DescendantCoverage::VerifiedComplete,
+            || Ok(()),
+            deadline,
+        ) {
+            process::ProcessExitProof::Stopped => store::clear_processes(&self.db(), owner),
+            process::ProcessExitProof::Indeterminate { reason } => Err(M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                format!("an earlier process may still be running: {reason}"),
+            )),
+        }
     }
 
     /// Before the user's decision about an uncertain node counts, its last attempt must have
@@ -472,7 +529,10 @@ impl M1Engine {
     ) -> Result<()> {
         let node = &claim.node;
         let g = self.get_graph(graph_id)?;
-        let dir = self.work.create_named(&self.db(), WorkdirKind::Attempt, graph_id, claim.attempt_id.clone())?.path;
+        let dir = self
+            .work
+            .create_named(&self.db(), WorkdirKind::Attempt, graph_id, claim.attempt_id.clone())?
+            .path;
         let own = match node.engine.kind() {
             AgentEngineKind::Codex | AgentEngineKind::Scripted => "codex",
             AgentEngineKind::ClaudeCode | AgentEngineKind::AcpStdio => "agent",
@@ -512,8 +572,12 @@ impl M1Engine {
                 secrets: &mut report.secrets,
             },
         );
-        // Whatever the engine did: first its processes, then its login must be gone.
-        self.confirm_ended(&claim.attempt_id)?;
+        // Whatever the engine did: first close proxy streams & confirm all processes exited,
+        // then remove its private directory.
+        let egress_cutoff = self.adapters.egress_for(node.engine.kind());
+        self.confirm_ended_with_cutoff(&claim.attempt_id, || {
+            if let Some(egress) = egress_cutoff { egress.invoke_cutoff() } else { Ok(()) }
+        })?;
         codex::remove_private(&private)?;
         report.summary = ran?;
 
@@ -547,7 +611,10 @@ impl M1Engine {
                 cancel: &claim.control.cancel,
             };
             let out = check.run(command, &mut |pid| self.register(&claim.attempt_id, pid, None))?;
-            report.log.push_str(&format!("[verify `{command}` exit={}]\n{}{}", out.exit_code, out.stdout, out.stderr));
+            report.log.push_str(&format!(
+                "[verify `{command}` exit={}]\n{}{}",
+                out.exit_code, out.stdout, out.stderr
+            ));
             if out.exit_code != 0 {
                 return fail(ErrorCode::VerifyFailed, format!("verification exited with {}", out.exit_code));
             }
@@ -572,7 +639,13 @@ impl M1Engine {
     }
 
     /// Stores one result if the attempt still owns its node.
-    fn store_attempt(&self, graph_id: &str, claim: &Claim, outcome: Result<()>, mut report: AttemptReport) -> Result<()> {
+    fn store_attempt(
+        &self,
+        graph_id: &str,
+        claim: &Claim,
+        outcome: Result<()>,
+        mut report: AttemptReport,
+    ) -> Result<()> {
         if self.is_shutting_down() && matches!(&outcome, Err(e) if e.code() == ErrorCode::ProcessCancelled) {
             // Stopped by the daemon itself: startup recovery decides, exactly as after a crash.
             return fail(ErrorCode::ProcessCancelled, "daemon is shutting down");
@@ -601,7 +674,8 @@ impl M1Engine {
             node.changed_files.clone_from(&report.changed_files);
             node.diff_total_bytes = report.diff.total;
             node.diff_complete = report.diff.complete || report.diff.total == 0;
-            let made = Artifact { changed_files: report.changed_files, log: report.log, ..report.diff.into() };
+            let made =
+                Artifact { changed_files: report.changed_files, log: report.log, ..report.diff.into() };
             store::put_artifact(tx, graph_id, &claim.attempt_id, &made)?;
             match &outcome {
                 Ok(()) => {
@@ -613,7 +687,8 @@ impl M1Engine {
                 }
                 Err(e) => {
                     // With a login copy or a process left behind the user has to look first.
-                    let uncertain = matches!(e.code(), ErrorCode::CredentialCleanup | ErrorCode::ProcessUnconfirmed);
+                    let uncertain =
+                        matches!(e.code(), ErrorCode::CredentialCleanup | ErrorCode::ProcessUnconfirmed);
                     node.status = if uncertain { NodeStatus::Reconciling } else { NodeStatus::Failed };
                     node.candidate_commit = None;
                     node.summary = e.to_string();
@@ -638,7 +713,10 @@ impl M1Engine {
                 return Ok(repo);
             }
             if g.nodes.iter().any(|n| n.candidate_commit.is_some()) {
-                return fail(ErrorCode::UpstreamUnavailable, "the graph's private repository lost its base commit");
+                return fail(
+                    ErrorCode::UpstreamUnavailable,
+                    "the graph's private repository lost its base commit",
+                );
             }
             // Creation was interrupted before any result existed: start over.
             self.reclaim(&dir.id)?;
@@ -717,7 +795,14 @@ impl M1Engine {
                 if g.is_finished() {
                     WorkRoot::schedule(tx, graph_id)?;
                 }
-                memory::audit(tx, "user", "node_discard", &format!("{graph_id}/{node_id}"), true, "discarded")?;
+                memory::audit(
+                    tx,
+                    "user",
+                    "node_discard",
+                    &format!("{graph_id}/{node_id}"),
+                    true,
+                    "discarded",
+                )?;
                 Ok(vec![])
             })?;
             if running.is_empty() {
@@ -725,10 +810,14 @@ impl M1Engine {
                 return Ok(graph);
             }
             for attempt in running {
-                let control = self.controls.lock().unwrap_or_else(PoisonError::into_inner).get(&attempt).cloned();
+                let control =
+                    self.controls.lock().unwrap_or_else(PoisonError::into_inner).get(&attempt).cloned();
                 match control {
                     Some(c) if !c.stop(deadline) => {
-                        return fail(ErrorCode::StopTimeout, format!("node {node_id} did not stop; nothing was discarded"));
+                        return fail(
+                            ErrorCode::StopTimeout,
+                            format!("node {node_id} did not stop; nothing was discarded"),
+                        );
                     }
                     Some(_) => {}
                     // Claimed but not registered yet, or just finishing.
@@ -736,7 +825,10 @@ impl M1Engine {
                 }
             }
             if Instant::now() >= deadline {
-                return fail(ErrorCode::StopTimeout, format!("node {node_id} did not stop; nothing was discarded"));
+                return fail(
+                    ErrorCode::StopTimeout,
+                    format!("node {node_id} did not stop; nothing was discarded"),
+                );
             }
         }
     }
@@ -753,7 +845,10 @@ impl M1Engine {
             }
             let node = g.node(node_id)?;
             if !matches!(node.status, NodeStatus::Failed | NodeStatus::Reconciling) {
-                return fail(ErrorCode::GraphNotStartable, format!("node {node_id} is {:?}, not failed", node.status));
+                return fail(
+                    ErrorCode::GraphNotStartable,
+                    format!("node {node_id} is {:?}, not failed", node.status),
+                );
             }
             store::reserve(tx, g, node)?;
             let node = g.node_mut(node_id)?;
@@ -795,7 +890,10 @@ impl M1Engine {
     /// Lists something that runs child processes, so that a shutdown stops it and waits.
     pub(crate) fn enlist(&self, id: &str) -> Enlisted<'_> {
         let control = Arc::<AttemptControl>::default();
-        self.controls.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned(), Arc::clone(&control));
+        self.controls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned(), Arc::clone(&control));
         if self.is_shutting_down() {
             control.cancel.store(true, Ordering::SeqCst);
         }
@@ -853,11 +951,15 @@ impl M1Engine {
                     } else if a.phase == "verify" {
                         (Settlement::Consume, "restart during verification; the engine had finished")
                     } else {
-                        (Settlement::Unknown, "restart while the engine was running; cost and progress are unknown")
+                        (
+                            Settlement::Unknown,
+                            "restart while the engine was running; cost and progress are unknown",
+                        )
                     };
                     store::settle(tx, &a.graph_id, &a.node_id, cost)?;
                     node.status = NodeStatus::Reconciling;
-                    let doubt = ended.as_ref().err().map(|e| format!(" {}.", e.message())).unwrap_or_default();
+                    let doubt =
+                        ended.as_ref().err().map(|e| format!(" {}.", e.message())).unwrap_or_default();
                     node.summary = format!("{what}.{doubt} Retry or discard this node");
                 }
                 g.refresh_status();

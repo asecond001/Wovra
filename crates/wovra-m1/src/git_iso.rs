@@ -56,18 +56,44 @@ const NEUTRAL_ATTRIBUTES: &str = "* -text -eol -ident -filter !working-tree-enco
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IntegrationOutcome {
     /// The candidate was published on its own new branch, which is what the user asked for.
-    Merged { new_head: String, merged_nodes: Vec<String> },
+    Merged {
+        new_head: String,
+        merged_nodes: Vec<String>,
+    },
     /// The candidate was published on its own new branch, but the user asked for an existing
     /// one. That branch was not touched; taking the candidate over is up to the user.
-    HandOffRequired { candidate_sha: String, published_ref: String, target_branch: String },
-    VerifiedCandidate { candidate_sha: String, merged_nodes: Vec<String> },
+    HandOffRequired {
+        candidate_sha: String,
+        published_ref: String,
+        target_branch: String,
+    },
+    VerifiedCandidate {
+        candidate_sha: String,
+        merged_nodes: Vec<String>,
+    },
     /// The candidate was built, but no combo test exists. It can never be approved.
-    Unverified { candidate_sha: String, merged_nodes: Vec<String> },
-    TextConflict { node_id: String, conflicting_files: Vec<String>, message: String },
-    SemanticConflict { command: String, exit_code: i32 },
-    BaseMoved { expected: String, actual: String },
+    Unverified {
+        candidate_sha: String,
+        merged_nodes: Vec<String>,
+    },
+    TextConflict {
+        node_id: String,
+        conflicting_files: Vec<String>,
+        message: String,
+    },
+    SemanticConflict {
+        command: String,
+        exit_code: i32,
+    },
+    BaseMoved {
+        expected: String,
+        actual: String,
+    },
     /// A worktree already sits on the name of the new branch.
-    TargetCheckedOut { branch: String, worktree: String },
+    TargetCheckedOut {
+        branch: String,
+        worktree: String,
+    },
     NothingToMerge,
 }
 
@@ -106,7 +132,15 @@ pub struct Git {
 impl Git {
     fn new(cwd: &Path) -> Self {
         let ceiling = cwd.parent().unwrap_or(cwd).display().to_string();
-        Self { cwd: cwd.to_path_buf(), env: vec![("GIT_CEILING_DIRECTORIES".into(), ceiling), ("GIT_LITERAL_PATHSPECS".into(), "1".into())], config: vec![], confined: None }
+        Self {
+            cwd: cwd.to_path_buf(),
+            env: vec![
+                ("GIT_CEILING_DIRECTORIES".into(), ceiling),
+                ("GIT_LITERAL_PATHSPECS".into(), "1".into()),
+            ],
+            config: vec![],
+            confined: None,
+        }
     }
 
     fn with_env(&self, key: &str, value: impl AsRef<Path>) -> Self {
@@ -186,14 +220,11 @@ impl Git {
                 cmd.env("ComSpec", cs);
             }
             let tmp = std::env::temp_dir();
-            cmd.env("USERPROFILE", &self.cwd)
-                .env("TEMP", &tmp)
-                .env("TMP", &tmp);
+            cmd.env("USERPROFILE", &self.cwd).env("TEMP", &tmp).env("TMP", &tmp);
         }
         #[cfg(not(windows))]
         {
-            cmd.env("HOME", "/var/empty")
-                .env("GIT_ASKPASS", "/usr/bin/false");
+            cmd.env("HOME", "/var/empty").env("GIT_ASKPASS", "/usr/bin/false");
         }
         for (k, v) in &self.env {
             cmd.env(k, v);
@@ -223,8 +254,12 @@ impl Git {
         let names: String = wanted.iter().map(|o| format!("{}\n", o.oid)).collect();
         let mut batch = Batch::new(wanted);
         let mut feed = |bytes: &[u8]| batch.feed(bytes);
-        let hooks =
-            Hooks { stdin: Some(names.into_bytes()), on_stdout: Some(&mut feed), stream_only: true, ..Hooks::default() };
+        let hooks = Hooks {
+            stdin: Some(names.into_bytes()),
+            on_stdout: Some(&mut feed),
+            stream_only: true,
+            ..Hooks::default()
+        };
         let out = supervisor::run(self.command(&["cat-file", "--batch", "--buffer"])?, GIT_LIMITS, hooks)?;
         let out = out.completed("git cat-file")?;
         let found = batch.finish();
@@ -307,7 +342,13 @@ pub struct RepoIdentity {
 impl RepoIdentity {
     /// Short form for display and comparison.
     pub fn id(&self) -> String {
-        let place = serde_json::json!([self.root, self.root_ino, self.common_dir, self.common_ino, self.initial_commit]);
+        let place = serde_json::json!([
+            self.root,
+            self.root_ino,
+            self.common_dir,
+            self.common_ino,
+            self.initial_commit
+        ]);
         let initial = self.initial_commit.as_deref().map_or("empty", |c| clip(c, 12));
         format!("{initial}@{}", &sha256_hex(place.to_string().as_bytes())[..16])
     }
@@ -336,12 +377,14 @@ pub struct SourceRepo {
 
 impl SourceRepo {
     pub fn open(path: &Path) -> Result<Self> {
-        let unavailable = |e: std::io::Error| M1Error::new(ErrorCode::Git, format!("repository is unavailable: {e}"));
+        let unavailable =
+            |e: std::io::Error| M1Error::new(ErrorCode::Git, format!("repository is unavailable: {e}"));
         let root = fs::canonicalize(path).map_err(unavailable)?;
         // Git would otherwise look for a repository in the directories above.
         fs::symlink_metadata(root.join(".git")).map_err(unavailable)?;
         let git = Git::new(&root);
-        let dirs = git.text(&["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir"])?;
+        let dirs =
+            git.text(&["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir"])?;
         let Some((git_dir, common)) = dirs.split_once('\n') else {
             return fail(ErrorCode::Git, "git did not name its directories");
         };
@@ -392,7 +435,11 @@ impl SourceRepo {
         if self.git.try_run(&["cat-file", "-e", &format!("{first}^{{commit}}")], None)?.exit_code != Some(0) {
             return fail(
                 ErrorCode::RepoIdentityMismatch,
-                format!("{} does not contain the commit {} it was bound to", self.root.display(), clip(first, 12)),
+                format!(
+                    "{} does not contain the commit {} it was bound to",
+                    self.root.display(),
+                    clip(first, 12)
+                ),
             );
         }
         Ok(())
@@ -420,11 +467,16 @@ impl SourceRepo {
         let ok = !branch.starts_with('-')
             && !branch.contains("@{")
             && !branch.eq_ignore_ascii_case("HEAD")
-            && self.git.try_run(&["check-ref-format", &format!("refs/heads/{branch}")], None)?.exit_code == Some(0);
+            && self.git.try_run(&["check-ref-format", &format!("refs/heads/{branch}")], None)?.exit_code
+                == Some(0);
         if !ok {
-            return fail(ErrorCode::TargetBranchInvalid, format!("{:?} is not a branch name", clip(branch, 120)));
+            return fail(
+                ErrorCode::TargetBranchInvalid,
+                format!("{:?} is not a branch name", clip(branch, 120)),
+            );
         }
-        let symbolic = self.git.try_run(&["symbolic-ref", "--quiet", &format!("refs/heads/{branch}")], None)?;
+        let symbolic =
+            self.git.try_run(&["symbolic-ref", "--quiet", &format!("refs/heads/{branch}")], None)?;
         if symbolic.exit_code == Some(0) {
             return fail(ErrorCode::TargetBranchInvalid, format!("{branch:?} is an alias of another branch"));
         }
@@ -435,7 +487,11 @@ impl SourceRepo {
         let stderr = String::from_utf8_lossy(&out.stderr);
         fail(
             ErrorCode::MergeIndeterminate,
-            format!("{what} cannot be determined (git exited with {:?}: {})", out.exit_code, clip(stderr.trim(), 300)),
+            format!(
+                "{what} cannot be determined (git exited with {:?}: {})",
+                out.exit_code,
+                clip(stderr.trim(), 300)
+            ),
         )
     }
 
@@ -495,7 +551,9 @@ impl SourceRepo {
 
     /// Whether the name of the new branch is free. A worktree may sit on it before it exists.
     pub fn publish_blocked(&self, branch: &str) -> Result<Option<IntegrationOutcome>> {
-        Ok(self.checked_out(branch)?.map(|worktree| IntegrationOutcome::TargetCheckedOut { branch: branch.into(), worktree }))
+        Ok(self
+            .checked_out(branch)?
+            .map(|worktree| IntegrationOutcome::TargetCheckedOut { branch: branch.into(), worktree }))
     }
 
     /// Holds the directory all writes of a publication go to and makes sure that it is the
@@ -511,7 +569,10 @@ impl SourceRepo {
         self.verify()?;
         let (held, there) = (dir.stat()?.id(), path_dev_ino(Path::new(&self.identity.common_dir))?);
         if held != there || held.1 != self.identity.common_ino {
-            return fail(ErrorCode::RepoIdentityMismatch, "the repository was replaced while publishing to it");
+            return fail(
+                ErrorCode::RepoIdentityMismatch,
+                "the repository was replaced while publishing to it",
+            );
         }
         Ok(())
     }
@@ -521,7 +582,12 @@ impl SourceRepo {
     /// Loose files are read through the handle and decompressed in `scratch`. Only for what
     /// is packed or borrowed from another object store Git is asked by path, so the caller
     /// has to compare path and handle afterwards.
-    fn read_held(&self, objects: &Dir, wanted: &[Object], scratch: &Path) -> Result<Vec<(String, Vec<Object>)>> {
+    fn read_held(
+        &self,
+        objects: &Dir,
+        wanted: &[Object],
+        scratch: &Path,
+    ) -> Result<Vec<(String, Vec<Object>)>> {
         let mut found = Vec::new();
         for part in wanted.chunks(CHECK_BATCH) {
             let format = if part[0].oid.len() == 64 { "sha256" } else { "sha1" };
@@ -583,10 +649,20 @@ impl SourceRepo {
     /// [`MANAGED_PREFIX`] and must not exist. The branch is only created once all of the
     /// candidate was read back intact. The caller reads the branch afterwards to learn what
     /// really happened. `scratch` is an empty directory for temporary files.
-    pub fn publish(&self, graph: &GraphRepo, branch: &str, base: &str, candidate: &str, scratch: &Path) -> Result<()> {
+    pub fn publish(
+        &self,
+        graph: &GraphRepo,
+        branch: &str,
+        base: &str,
+        candidate: &str,
+        scratch: &Path,
+    ) -> Result<()> {
         let name = branch.strip_prefix(MANAGED_PREFIX).filter(|n| validate_id("branch", n).is_ok());
         let Some(name) = name else {
-            return fail(ErrorCode::TargetBranchInvalid, format!("{branch:?} is not a branch this engine may write"));
+            return fail(
+                ErrorCode::TargetBranchInvalid,
+                format!("{branch:?} is not a branch this engine may write"),
+            );
         };
         let held = self.pin()?;
         let staged = graph.stage_objects(base, candidate)?;
@@ -701,11 +777,17 @@ fn text_names(dir: &Dir) -> Result<Vec<String>> {
 /// Creates `refs/heads/wovra/<name>` in one step, following Git's own locking, and never
 /// touches a reference that exists in any form.
 fn create_branch(git_dir: &Dir, name: &str, commit: &str) -> Result<()> {
-    let taken = || M1Error::new(ErrorCode::Git, format!("branch {MANAGED_PREFIX}{name} already exists or is being created"));
+    let taken = || {
+        M1Error::new(
+            ErrorCode::Git,
+            format!("branch {MANAGED_PREFIX}{name} already exists or is being created"),
+        )
+    };
     let unusable = |e: std::io::Error| match e.kind() {
-        ErrorKind::NotADirectory => {
-            M1Error::new(ErrorCode::Git, "the repository does not keep its branches as files; publishing is not possible")
-        }
+        ErrorKind::NotADirectory => M1Error::new(
+            ErrorCode::Git,
+            "the repository does not keep its branches as files; publishing is not possible",
+        ),
         _ => e.into(),
     };
     let heads = git_dir.child("refs").and_then(|r| r.child("heads")).map_err(unusable)?;
@@ -735,7 +817,8 @@ fn create_branch(git_dir: &Dir, name: &str, commit: &str) -> Result<()> {
         file.sync_all()?;
         // Explicitly close our own lock file handle BEFORE `rename_new` on Windows (P0-1)!
         drop(file);
-        dir.rename_new(&lock, name).map_err(|e| if e.kind() == ErrorKind::AlreadyExists { taken() } else { e.into() })
+        dir.rename_new(&lock, name)
+            .map_err(|e| if e.kind() == ErrorKind::AlreadyExists { taken() } else { e.into() })
     })();
     if created.is_err() {
         let _ = dir.unlink(&lock);
@@ -806,7 +889,15 @@ impl GraphRepo {
         fs::write(dir.join("info/attributes"), NEUTRAL_ATTRIBUTES)?;
         let repo = Self::open(dir);
         repo.git.bytes(
-            &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", &source.root.display().to_string(), base],
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--depth=1",
+                &source.root.display().to_string(),
+                base,
+            ],
             None,
         )?;
         // The path was read a second time by the fetch.
@@ -833,7 +924,9 @@ impl GraphRepo {
             crate::workdir::remove_tree(&staged)?;
         }
         create_private_dir(&staged)?;
-        self.git.with_env("GIT_OBJECT_DIRECTORY", &staged).bytes(&["unpack-objects", "-q"], Some(pack.stdout))?;
+        self.git
+            .with_env("GIT_OBJECT_DIRECTORY", &staged)
+            .bytes(&["unpack-objects", "-q"], Some(pack.stdout))?;
         Ok(staged)
     }
 
@@ -852,7 +945,10 @@ impl GraphRepo {
     }
 
     pub fn commit_count(&self) -> Result<usize> {
-        self.git.text(&["rev-list", "--all", "--count"])?.parse().map_err(|_| M1Error::new(ErrorCode::Git, "bad count"))
+        self.git
+            .text(&["rev-list", "--all", "--count"])?
+            .parse()
+            .map_err(|_| M1Error::new(ErrorCode::Git, "bad count"))
     }
 
     fn list_tree(&self, commit: &str) -> Result<Vec<(String, String, String)>> {
@@ -872,7 +968,13 @@ impl GraphRepo {
 
     /// Writes the permitted regular files of `commit` into the empty directory `dest`.
     /// `git_dir` receives a standalone index and baseline commit kept outside `dest`.
-    pub fn materialize(&self, commit: &str, dest: &Path, git_dir: &Path, read: &[RelPath]) -> Result<(Worktree, Snapshot)> {
+    pub fn materialize(
+        &self,
+        commit: &str,
+        dest: &Path,
+        git_dir: &Path,
+        read: &[RelPath],
+    ) -> Result<(Worktree, Snapshot)> {
         let mut index = Vec::new();
         let mut omitted = BTreeSet::new();
         let mut files = 0;
@@ -889,7 +991,13 @@ impl GraphRepo {
         }
         let format = if commit.len() == 64 { "sha256" } else { "sha1" };
         Git::new(git_dir.parent().unwrap_or(git_dir)).text(&[
-            "init", "--quiet", "--bare", "--template=", "--object-format", format, &git_dir.display().to_string(),
+            "init",
+            "--quiet",
+            "--bare",
+            "--template=",
+            "--object-format",
+            format,
+            &git_dir.display().to_string(),
         ])?;
         fs::create_dir_all(git_dir.join("info"))?;
         fs::write(git_dir.join("info/attributes"), NEUTRAL_ATTRIBUTES)?;
@@ -907,7 +1015,13 @@ impl GraphRepo {
     }
 
     /// Commits `changes` on top of the full tree of `parent`.
-    pub fn commit_changes(&self, parent: &str, changes: &[TreeChange], message: &str, scratch: &Path) -> Result<String> {
+    pub fn commit_changes(
+        &self,
+        parent: &str,
+        changes: &[TreeChange],
+        message: &str,
+        scratch: &Path,
+    ) -> Result<String> {
         let git = self.git.with_env("GIT_INDEX_FILE", scratch.join("candidate-index"));
         git.bytes(&["read-tree", parent], None)?;
         let zero = zero_oid(parent);
@@ -945,7 +1059,8 @@ impl GraphRepo {
     }
 
     pub fn pinned(&self, name: &str) -> Result<Option<String>> {
-        let out = self.git.try_run(&["rev-parse", "--verify", "--quiet", &format!("refs/wovra/{name}")], None)?;
+        let out =
+            self.git.try_run(&["rev-parse", "--verify", "--quiet", &format!("refs/wovra/{name}")], None)?;
         Ok((out.exit_code == Some(0)).then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
     }
 
@@ -967,7 +1082,15 @@ impl GraphRepo {
                 continue;
             }
             let out = self.git.try_run(
-                &["merge-tree", "--write-tree", "-z", "--name-only", &format!("--merge-base={}", c.baseline), &acc, &c.candidate],
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "-z",
+                    "--name-only",
+                    &format!("--merge-base={}", c.baseline),
+                    &acc,
+                    &c.candidate,
+                ],
                 None,
             )?;
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -975,7 +1098,11 @@ impl GraphRepo {
             let tree = fields.next().unwrap_or("").to_owned();
             match out.exit_code {
                 Some(0) => {
-                    acc = self.commit_tree(&check_oid(tree)?, &acc, &format!("wovra({}): integrate candidate", c.node_id))?;
+                    acc = self.commit_tree(
+                        &check_oid(tree)?,
+                        &acc,
+                        &format!("wovra({}): integrate candidate", c.node_id),
+                    )?;
                 }
                 Some(1) => {
                     let files: Vec<String> =
@@ -1013,7 +1140,8 @@ impl GraphRepo {
         let (raw, text) = (tempname(&dir), tempname(&dir));
         let output = format!("--output={}", raw.display());
         let result = (|| {
-            let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", &output, from, to];
+            let args =
+                ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", &output, from, to];
             self.git.bytes(&args, None)?;
             let mut out = BufWriter::new(File::create(&text)?);
             escape_non_utf8(&mut File::open(&raw)?, &mut out)?;
@@ -1102,7 +1230,14 @@ impl Worktree {
         }
 
         let status = self.git.bytes(
-            &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames"],
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--no-renames",
+            ],
             None,
         )?;
         for entry in split_nul(&status)? {
@@ -1114,7 +1249,16 @@ impl Worktree {
 
         self.git.bytes(&["add", "--all", "--", "."], None)?;
         let raw = self.git.bytes(
-            &["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", &self.baseline],
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                "--no-ext-diff",
+                &self.baseline,
+            ],
             None,
         )?;
         let changes = parse_raw_diff(&raw)?;
@@ -1199,7 +1343,10 @@ pub(crate) fn query_workspace(
         }
         links = withheld.len();
         if links > MAX_WITHHELD_LINKS {
-            return fail(ErrorCode::LinkDenied, format!("{links} tracked symbolic links; name the paths you need"));
+            return fail(
+                ErrorCode::LinkDenied,
+                format!("{links} tracked symbolic links; name the paths you need"),
+            );
         }
         specs.extend(withheld);
         files.dedup();

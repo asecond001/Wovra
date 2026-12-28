@@ -8,27 +8,25 @@ use crate::{
     claude::{ClaudeAdapter, ClaudeConfig},
     codex::{self, CodexAdapter, CodexConfig, EngineSpec, RunContext, StreamEvent},
     error::{ErrorCode, M1Error, Result, fail},
-    util::clip,
+    util::{clip, now_wall_ms},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
-    env,
-    ffi::OsString,
-    fmt,
+    collections::{BTreeSet, HashSet},
+    env, fmt,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Instant,
 };
 pub use wovra_proxy::{
-    AttemptChannelToken, BrokerEndpoint, EgressProfile, ResumeBoundaryKey, SanitizedToolEnv,
-    StrippedAccessToken, SubscriptionAuthGate, can_access_private_memory,
+    AttemptChannelToken, BrokerEndpoint, EgressProfile, MonotonicClock, ResumeBoundaryKey, SanitizedToolEnv,
+    StrictBrokerHandle, StrippedAccessToken, SubscriptionAuthGate, SubscriptionProxyHandle,
+    SystemMonotonicClock, can_access_private_memory,
 };
 
 /// Longest message that can be put into a running turn.
@@ -95,7 +93,11 @@ pub enum ResumeDecision {
 }
 
 /// Live model & memory authorization re-checks that MUST succeed on every resume or checkpoint load.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Defaults fail-closed (`model_authorized = false`, `memory_authorized = false`) so callers
+/// must explicitly attest positive live authorization via [`ResumeAuthRecheck::verified`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResumeAuthRecheck {
     pub model_authorized: bool,
     pub memory_authorized: bool,
@@ -103,15 +105,17 @@ pub struct ResumeAuthRecheck {
     pub carries_private_memory: bool,
 }
 
-impl Default for ResumeAuthRecheck {
-    fn default() -> Self {
-        Self { model_authorized: true, memory_authorized: true, carries_private_memory: false }
+impl ResumeAuthRecheck {
+    /// Constructs a positive live authorization re-check result.
+    pub fn verified(carries_private_memory: bool) -> Self {
+        Self { model_authorized: true, memory_authorized: true, carries_private_memory }
     }
 }
 
 /// Complete context passed on an [`AgentTurnRequest`] to guard `session/resume` against cross-mode
 /// or cross-boundary context reuse.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResumeGuardContext {
     pub prior: ResumeBoundaryKey,
     pub current: ResumeBoundaryKey,
@@ -119,16 +123,29 @@ pub struct ResumeGuardContext {
     pub auth_recheck: ResumeAuthRecheck,
 }
 
+/// Actual launch parameters bound to the current turn, verified against [`ResumeGuardContext`]
+/// before any ACP `session/resume` or `session/load` is permitted (ADR-002 §2.1 #2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActualLaunchContext<'a> {
+    pub requested_session_id: &'a str,
+    pub egress_profile: Option<EgressProfile>,
+    pub requested_model: Option<&'a str>,
+    pub accesses_buddy_private: bool,
+}
+
 /// Cross-mode `resume` boundary guard (ADR-002 §2.1 #2).
 ///
 /// Enforces that ANY change across the 12-field [`ResumeBoundaryKey`]—especially
-/// `BrokeredStrict` <-> `ScopedEgressSubscription` or provider/engine switches—OR
-/// `ephemeral_home_destroyed == true` OR failed live model/memory auth re-check ALWAYS returns
+/// `BrokeredStrict` <-> `ScopedEgressSubscription` or provider/engine switches—OR missing guard
+/// evidence, mismatch against the actual launch profile/model/session_id,
+/// `ephemeral_home_destroyed == true`, OR failed live model/memory auth re-check ALWAYS returns
 /// [`ResumeDecision::FreshSessionRequired`].
 pub struct SessionResumeGate;
 
 impl SessionResumeGate {
-    /// Checks whether `prior` may be resumed under `current` boundary parameters.
+    /// Checks whether `prior` may be resumed under `current` boundary parameters assuming positive
+    /// live model & memory auth without private memory. Prefer [`Self::check_resume_for_launch`]
+    /// at actual launch boundaries.
     pub fn check_resume(
         prior: &ResumeBoundaryKey,
         current: &ResumeBoundaryKey,
@@ -138,7 +155,7 @@ impl SessionResumeGate {
             prior,
             current,
             ephemeral_home_destroyed,
-            &ResumeAuthRecheck::default(),
+            &ResumeAuthRecheck::verified(false),
         )
     }
 
@@ -155,14 +172,10 @@ impl SessionResumeGate {
             );
         }
         if !auth.model_authorized {
-            return ResumeDecision::FreshSessionRequired(
-                "live model authorization re-check failed".into(),
-            );
+            return ResumeDecision::FreshSessionRequired("live model authorization re-check failed".into());
         }
         if !auth.memory_authorized {
-            return ResumeDecision::FreshSessionRequired(
-                "live memory authorization re-check failed".into(),
-            );
+            return ResumeDecision::FreshSessionRequired("live memory authorization re-check failed".into());
         }
         if auth.carries_private_memory
             && let Err(e) = can_access_private_memory(current.egress_profile, true)
@@ -175,6 +188,62 @@ impl SessionResumeGate {
             return ResumeDecision::FreshSessionRequired(e.to_string());
         }
         ResumeDecision::AllowResume { session_id: current.session_id.clone() }
+    }
+
+    /// Mandatory launch-bound resume gate: NEVER permits an unguarded `resume_session` to pass
+    /// through. Requires authenticated `(prior, current)` keys bound to the ACTUAL launch
+    /// `egress_profile`, `model`, `requested_session_id`, positive live auth, and intact home.
+    pub fn check_resume_for_launch(
+        guard: Option<&ResumeGuardContext>,
+        actual: &ActualLaunchContext<'_>,
+    ) -> ResumeDecision {
+        let Some(guard) = guard else {
+            return ResumeDecision::FreshSessionRequired(
+                "unguarded session/resume refused: missing authenticated ResumeGuardContext".into(),
+            );
+        };
+        if actual.requested_session_id.trim().is_empty()
+            || guard.prior.session_id != actual.requested_session_id
+            || guard.current.session_id != actual.requested_session_id
+        {
+            return ResumeDecision::FreshSessionRequired(
+                "resume_session does not match authenticated ResumeBoundaryKey.session_id".into(),
+            );
+        }
+        match actual.egress_profile {
+            None => {
+                return ResumeDecision::FreshSessionRequired(
+                    "missing actual launch egress_profile for resume verification".into(),
+                );
+            }
+            Some(actual_profile) if actual_profile != guard.current.egress_profile => {
+                return ResumeDecision::FreshSessionRequired(format!(
+                    "actual launch egress_profile {:?} differs from resume guard {:?}",
+                    actual_profile, guard.current.egress_profile
+                ));
+            }
+            Some(_) => {}
+        }
+        if let Some(req_model) = actual.requested_model
+            && req_model != guard.current.model
+        {
+            return ResumeDecision::FreshSessionRequired(format!(
+                "actual launch model {:?} differs from resume guard {:?}",
+                req_model, guard.current.model
+            ));
+        }
+        let effective_auth = ResumeAuthRecheck {
+            model_authorized: guard.auth_recheck.model_authorized,
+            memory_authorized: guard.auth_recheck.memory_authorized,
+            carries_private_memory: guard.auth_recheck.carries_private_memory
+                || actual.accesses_buddy_private,
+        };
+        Self::check_resume_with_auth(
+            &guard.prior,
+            &guard.current,
+            guard.ephemeral_home_destroyed,
+            &effective_auth,
+        )
     }
 }
 
@@ -212,17 +281,10 @@ pub enum ClaudeUsageScope {
 pub enum UpstreamUsageSource {
     /// `acp-extension-codex@7ff0aa3f9a15`: resumed sessions are approximate and root usage
     /// excludes subagents unless explicitly included.
-    CodexAcp {
-        session_id: String,
-        resumed_session: bool,
-        includes_subagents: bool,
-    },
+    CodexAcp { session_id: String, resumed_session: bool, includes_subagents: bool },
     /// `acp-extension-claude@97bf87944c39`: differs between turn delta, cumulative session, and
     /// subagent-scoped usage reports.
-    ClaudeAcp {
-        session_id: String,
-        scope_kind: ClaudeUsageScope,
-    },
+    ClaudeAcp { session_id: String, scope_kind: ClaudeUsageScope },
 }
 
 /// Normalized upstream ACP usage record (ADR-002 §1.4 #3).
@@ -246,22 +308,13 @@ impl NormalizedUsageRecord {
 
     /// Parses raw JSON usage payload from an ACP notification/result and normalizes it according
     /// to `source`.
-    pub fn from_acp_json(
-        source: &UpstreamUsageSource,
-        payload: Option<&Value>,
-        late_report: bool,
-    ) -> Self {
+    pub fn from_acp_json(source: &UpstreamUsageSource, payload: Option<&Value>, late_report: bool) -> Self {
         let Some(obj) = payload.and_then(Value::as_object) else {
             return normalize_upstream_usage(source, None, None, true, late_report);
         };
-        let input_tokens = obj
-            .get("inputTokens")
-            .or_else(|| obj.get("input_tokens"))
-            .and_then(Value::as_u64);
-        let output_tokens = obj
-            .get("outputTokens")
-            .or_else(|| obj.get("output_tokens"))
-            .and_then(Value::as_u64);
+        let input_tokens = obj.get("inputTokens").or_else(|| obj.get("input_tokens")).and_then(Value::as_u64);
+        let output_tokens =
+            obj.get("outputTokens").or_else(|| obj.get("output_tokens")).and_then(Value::as_u64);
         let missing = input_tokens.is_none() && output_tokens.is_none();
         normalize_upstream_usage(source, input_tokens, output_tokens, missing, late_report)
     }
@@ -312,11 +365,9 @@ pub fn normalize_upstream_usage(
                 ClaudeUsageScope::SessionCumulative => {
                     (format!("claude:session:{session_id}"), UsageReportMode::Cumulative, false)
                 }
-                ClaudeUsageScope::SubagentScoped(sub_id) => (
-                    format!("claude:subagent:{session_id}:{sub_id}"),
-                    UsageReportMode::Cumulative,
-                    true,
-                ),
+                ClaudeUsageScope::SubagentScoped(sub_id) => {
+                    (format!("claude:subagent:{session_id}:{sub_id}"), UsageReportMode::Cumulative, true)
+                }
             };
             let certainty = if missing {
                 BudgetCertainty::MissingUnknown
@@ -363,86 +414,289 @@ pub fn ensure_unattended_hard_budget_allowed(
 
 // ------------------------------------------------ credential-zero egress launch (ADR-002 §2.3)
 
-/// Egress launch configuration shared across Codex, Claude, and ACP adapters (ADR-002 §2.3).
+/// Host-side proxy stream/tunnel cutoff hook invoked on cancel, timeout, stop-line, or turn end.
+#[derive(Clone)]
+pub struct ProxyCutoffHook(Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>);
+
+impl ProxyCutoffHook {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn() -> std::result::Result<(), String> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Binds a cutoff hook directly to a live [`StrictBrokerHandle`] for `attempt_id`.
+    pub fn for_strict_broker(handle: StrictBrokerHandle, attempt_id: impl Into<String>) -> Self {
+        let attempt_id = attempt_id.into();
+        Self::new(move || {
+            let _ = handle.trigger_stop_line(&attempt_id);
+            let _ = handle.revoke_attempt(&attempt_id);
+            Ok(())
+        })
+    }
+
+    /// Binds a cutoff hook directly to a live [`SubscriptionProxyHandle`].
+    pub fn for_subscription_proxy(handle: SubscriptionProxyHandle) -> Self {
+        Self::new(move || {
+            handle.trigger_stop_line();
+            handle.revoke();
+            Ok(())
+        })
+    }
+
+    pub fn invoke(&self) -> std::result::Result<(), String> {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for ProxyCutoffHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProxyCutoffHook(<fn>)")
+    }
+}
+
+/// Non-forgeable, attempt-bound authorization grant for `ScopedEgressSubscription` (ADR-002 §2.3).
+///
+/// All fields are strictly private; constructible ONLY via [`VerifiedSubscriptionGrant::mint`],
+/// which validates a live [`SubscriptionAuthGate`] (3-layer defense), `TaskOperatorConfirmation`,
+/// `PresenceLease`, [`StrippedAccessToken`] expiry, and authoritative non-`BuddyPrivate` state.
+/// Retains the live gate and monotonic clock and RE-VALIDATES right at actual process launch.
+#[derive(Clone)]
+pub struct VerifiedSubscriptionGrant {
+    gate: Arc<RwLock<SubscriptionAuthGate>>,
+    clock: Arc<dyn MonotonicClock>,
+    task_id: String,
+    token_expires_at_ms: u64,
+    buddy_private_allowed: bool,
+    _sealed: (),
+}
+
+impl fmt::Debug for VerifiedSubscriptionGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedSubscriptionGrant")
+            .field("task_id", &self.task_id)
+            .field("token_expires_at_ms", &self.token_expires_at_ms)
+            .field("buddy_private_allowed", &self.buddy_private_allowed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedSubscriptionGrant {
+    /// Mints a non-forgeable grant ONLY after validating the live 3-layer [`SubscriptionAuthGate`],
+    /// task binding, [`StrippedAccessToken`] expiry, and U2xU3 non-`BuddyPrivate` constraint.
+    pub fn mint(
+        gate: Arc<RwLock<SubscriptionAuthGate>>,
+        clock: Arc<dyn MonotonicClock>,
+        task_id: impl Into<String>,
+        token: &StrippedAccessToken,
+        now_wall_ms: u64,
+        accesses_buddy_private: bool,
+    ) -> Result<Self> {
+        if accesses_buddy_private {
+            can_access_private_memory(EgressProfile::ScopedEgressSubscription, true).map_err(|e| {
+                M1Error::new(ErrorCode::PolicyDenied, format!("U2xU3 private memory isolation denied: {e}"))
+            })?;
+        }
+        let task_id = task_id.into();
+        if task_id.trim().is_empty() {
+            return fail(ErrorCode::PolicyDenied, "VerifiedSubscriptionGrant requires non-empty task_id");
+        }
+        if token.expires_at_ms <= now_wall_ms {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "StrippedAccessToken is already expired at grant mint time",
+            );
+        }
+        let grant = Self {
+            gate,
+            clock,
+            task_id,
+            token_expires_at_ms: token.expires_at_ms,
+            buddy_private_allowed: false,
+            _sealed: (),
+        };
+        grant.revalidate_at_launch(now_wall_ms, accesses_buddy_private)?;
+        Ok(grant)
+    }
+
+    /// Re-validates the live [`SubscriptionAuthGate`], `task_id` binding, `PresenceLease` / screen
+    /// lock / revocation / stop-line, `StrippedAccessToken` expiry, and U2xU3 `BuddyPrivate` ban
+    /// right at actual process launch.
+    pub fn revalidate_at_launch(&self, now_wall_ms: u64, accesses_buddy_private: bool) -> Result<()> {
+        if accesses_buddy_private || self.buddy_private_allowed {
+            can_access_private_memory(EgressProfile::ScopedEgressSubscription, true).map_err(|e| {
+                M1Error::new(ErrorCode::PolicyDenied, format!("U2xU3 private memory isolation denied: {e}"))
+            })?;
+            return fail(
+                ErrorCode::PolicyDenied,
+                "BuddyPrivate memory is unconditionally forbidden under ScopedEgressSubscription",
+            );
+        }
+        if self.token_expires_at_ms <= now_wall_ms {
+            return fail(
+                ErrorCode::PolicyDenied,
+                "StrippedAccessToken expired before launch; refusing ScopedEgressSubscription",
+            );
+        }
+        let now_mono_ms = self.clock.now_mono_ms();
+        let gate = self
+            .gate
+            .read()
+            .map_err(|_| M1Error::new(ErrorCode::PolicyDenied, "SubscriptionAuthGate lock poisoned"))?;
+        if gate.task_id != self.task_id {
+            return fail(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "SubscriptionAuthGate task_id {:?} does not match grant task_id {:?}",
+                    gate.task_id, self.task_id
+                ),
+            );
+        }
+        gate.authorize(now_mono_ms).map_err(|e| {
+            M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!("ScopedEgressSubscription live launch re-validation failed: {e}"),
+            )
+        })
+    }
+
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+}
+
+/// Mandatory egress launch configuration shared across Codex, Claude, and ACP adapters (ADR-002 §2.3).
 ///
 /// - [`EgressLaunchConfig::BrokeredStrict`]: Long-lived real API keys NEVER enter the sandbox
 ///   (neither written to `auth.json` nor injected as `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
-///   The sandbox receives ONLY the per-attempt ephemeral channel token + proxy endpoint, and any
-///   child tool subprocess uses [`SanitizedToolEnv`] so it inherits ZERO proxy auth.
-/// - [`EgressLaunchConfig::ScopedEgressSubscription`]: Requires verified 3-layer
-///   [`SubscriptionAuthGate`], injects ONLY [`StrippedAccessToken`] (never refresh tokens or
-///   long-lived proxy keys), and hard-bans `BuddyPrivate` memory (U2xU3).
+///   The sandbox receives ONLY the per-attempt ephemeral channel token + proxy endpoint, network
+///   is restricted strictly to the host broker endpoint, and child tools use [`SanitizedToolEnv`].
+/// - [`EgressLaunchConfig::ScopedEgressSubscription`]: Requires a non-forgeable
+///   [`VerifiedSubscriptionGrant`] re-validated live at launch, injects ONLY
+///   [`StrippedAccessToken`] (never refresh tokens or long-lived keys), and hard-bans `BuddyPrivate`.
+/// - [`EgressLaunchConfig::TestFake`]: Offline test-fixture mode ONLY (network completely disabled;
+///   zero real network egress). Production paths MUST NEVER default to this variant.
 #[derive(Clone)]
 pub enum EgressLaunchConfig {
     BrokeredStrict {
         proxy_endpoint: BrokerEndpoint,
         ephemeral_channel_token: AttemptChannelToken,
         allowed_models: BTreeSet<String>,
+        cutoff_hook: Option<ProxyCutoffHook>,
     },
     ScopedEgressSubscription {
         connect_proxy_endpoint: BrokerEndpoint,
         stripped_access_token: StrippedAccessToken,
-        auth_gate_verified: bool,
+        grant: VerifiedSubscriptionGrant,
+        cutoff_hook: Option<ProxyCutoffHook>,
     },
+    /// Offline scripted/fake test-harness mode with network strictly disabled (`AgentNetworkMode::Disabled`).
+    TestFake { profile: EgressProfile },
 }
 
 impl fmt::Debug for EgressLaunchConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, allowed_models } => f
-                .debug_struct("EgressLaunchConfig::BrokeredStrict")
-                .field("proxy_endpoint", proxy_endpoint)
-                .field("ephemeral_channel_token", ephemeral_channel_token)
-                .field("allowed_models", allowed_models)
-                .finish(),
+            Self::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, allowed_models, cutoff_hook } => {
+                f.debug_struct("EgressLaunchConfig::BrokeredStrict")
+                    .field("proxy_endpoint", proxy_endpoint)
+                    .field("ephemeral_channel_token", ephemeral_channel_token)
+                    .field("allowed_models", allowed_models)
+                    .field("cutoff_hook", cutoff_hook)
+                    .finish()
+            }
             Self::ScopedEgressSubscription {
                 connect_proxy_endpoint,
                 stripped_access_token,
-                auth_gate_verified,
+                grant,
+                cutoff_hook,
             } => f
                 .debug_struct("EgressLaunchConfig::ScopedEgressSubscription")
                 .field("connect_proxy_endpoint", connect_proxy_endpoint)
                 .field("stripped_access_token", stripped_access_token)
-                .field("auth_gate_verified", auth_gate_verified)
+                .field("grant", grant)
+                .field("cutoff_hook", cutoff_hook)
                 .finish(),
+            Self::TestFake { profile } => {
+                f.debug_struct("EgressLaunchConfig::TestFake").field("profile", profile).finish()
+            }
         }
     }
 }
 
 impl EgressLaunchConfig {
+    /// Convenience constructor for [`EgressLaunchConfig::BrokeredStrict`] bound directly to a live
+    /// [`StrictBrokerHandle`] with automatic stream cutoff on termination.
+    pub fn brokered_strict_with_handle(
+        handle: StrictBrokerHandle,
+        ephemeral_channel_token: AttemptChannelToken,
+    ) -> Self {
+        let proxy_endpoint = handle.endpoint().clone();
+        let allowed_models = ephemeral_channel_token.allowed_models.clone();
+        let attempt_id = ephemeral_channel_token.attempt_id.clone();
+        Self::BrokeredStrict {
+            proxy_endpoint,
+            ephemeral_channel_token,
+            allowed_models,
+            cutoff_hook: Some(ProxyCutoffHook::for_strict_broker(handle, attempt_id)),
+        }
+    }
+
+    /// Convenience constructor for [`EgressLaunchConfig::ScopedEgressSubscription`] bound directly
+    /// to a live [`SubscriptionProxyHandle`] and a non-forgeable [`VerifiedSubscriptionGrant`].
+    pub fn scoped_subscription_with_handle(
+        handle: SubscriptionProxyHandle,
+        stripped_access_token: StrippedAccessToken,
+        grant: VerifiedSubscriptionGrant,
+    ) -> Self {
+        let connect_proxy_endpoint = handle.endpoint().clone();
+        Self::ScopedEgressSubscription {
+            connect_proxy_endpoint,
+            stripped_access_token,
+            grant,
+            cutoff_hook: Some(ProxyCutoffHook::for_subscription_proxy(handle)),
+        }
+    }
+
     pub fn profile(&self) -> EgressProfile {
         match self {
             Self::BrokeredStrict { .. } => EgressProfile::BrokeredStrict,
             Self::ScopedEgressSubscription { .. } => EgressProfile::ScopedEgressSubscription,
+            Self::TestFake { profile } => *profile,
         }
     }
 
-    /// Evaluates a live 3-layer [`SubscriptionAuthGate`] and constructs a verified
-    /// [`EgressLaunchConfig::ScopedEgressSubscription`].
-    pub fn from_verified_subscription_gate(
-        gate: &SubscriptionAuthGate,
-        now_mono_ms: u64,
-        connect_proxy_endpoint: BrokerEndpoint,
-        stripped_access_token: StrippedAccessToken,
-    ) -> Result<Self> {
-        gate.authorize(now_mono_ms).map_err(|e| {
-            M1Error::new(
-                ErrorCode::PolicyDenied,
-                format!("ScopedEgressSubscription 3-layer gate denied: {e}"),
-            )
-        })?;
-        Ok(Self::ScopedEgressSubscription {
-            connect_proxy_endpoint,
-            stripped_access_token,
-            auth_gate_verified: true,
-        })
+    /// Invokes the bound host-side proxy stream/tunnel cutoff hook.
+    /// Returns `Err` if a real proxy profile has no bound cutoff hook (fail-closed -> `Indeterminate`).
+    pub fn invoke_cutoff(&self) -> std::result::Result<(), String> {
+        match self {
+            Self::BrokeredStrict { cutoff_hook, .. } | Self::ScopedEgressSubscription { cutoff_hook, .. } => {
+                match cutoff_hook {
+                    Some(hook) => hook.invoke(),
+                    None => Err("no proxy cutoff hook bound to attempt egress".into()),
+                }
+            }
+            Self::TestFake { .. } => Ok(()),
+        }
     }
 
-    /// Validates egress launch invariants before spawning any sandboxed adapter process.
+    /// Validates egress launch invariants right before spawning any sandboxed adapter process,
+    /// including live re-validation of [`VerifiedSubscriptionGrant`] under `ScopedEgressSubscription`.
     pub fn validate_for_launch(
         &self,
         requested_model: Option<&str>,
         accesses_buddy_private: bool,
+    ) -> Result<()> {
+        self.validate_for_launch_at(requested_model, accesses_buddy_private, now_wall_ms())
+    }
+
+    /// Deterministic-wall-clock variant of [`Self::validate_for_launch`].
+    pub fn validate_for_launch_at(
+        &self,
+        requested_model: Option<&str>,
+        accesses_buddy_private: bool,
+        now_wall: u64,
     ) -> Result<()> {
         if accesses_buddy_private {
             can_access_private_memory(self.profile(), true).map_err(|e| {
@@ -475,13 +729,8 @@ impl EgressLaunchConfig {
                 }
                 Ok(())
             }
-            Self::ScopedEgressSubscription { stripped_access_token, auth_gate_verified, .. } => {
-                if !auth_gate_verified {
-                    return fail(
-                        ErrorCode::PolicyDenied,
-                        "ScopedEgressSubscription launch refused: 3-layer SubscriptionAuthGate not verified",
-                    );
-                }
+            Self::ScopedEgressSubscription { stripped_access_token, grant, .. } => {
+                grant.revalidate_at_launch(now_wall, accesses_buddy_private)?;
                 let (env_name, token_val) = stripped_access_token.env_pair();
                 if token_val.trim().is_empty() {
                     return fail(ErrorCode::PolicyDenied, "StrippedAccessToken is empty");
@@ -495,6 +744,7 @@ impl EgressLaunchConfig {
                 }
                 Ok(())
             }
+            Self::TestFake { .. } => Ok(()),
         }
     }
 
@@ -509,11 +759,34 @@ impl EgressLaunchConfig {
 
     /// Returns any localhost TCP ports that the sandbox must permit to reach the host proxy.
     pub fn local_ports(&self) -> Vec<u16> {
-        let endpoint = match self {
-            Self::BrokeredStrict { proxy_endpoint, .. } => proxy_endpoint,
-            Self::ScopedEgressSubscription { connect_proxy_endpoint, .. } => connect_proxy_endpoint,
-        };
-        endpoint.loopback_addr().map(|addr| vec![addr.port()]).unwrap_or_default()
+        match self {
+            Self::BrokeredStrict { proxy_endpoint, .. } => {
+                proxy_endpoint.loopback_addr().map(|addr| vec![addr.port()]).unwrap_or_default()
+            }
+            Self::ScopedEgressSubscription { connect_proxy_endpoint, .. } => {
+                connect_proxy_endpoint.loopback_addr().map(|addr| vec![addr.port()]).unwrap_or_default()
+            }
+            Self::TestFake { .. } => Vec::new(),
+        }
+    }
+
+    /// Returns any Unix domain socket paths that the sandbox must permit to reach the host proxy.
+    pub fn unix_sockets(&self) -> Vec<PathBuf> {
+        #[cfg(unix)]
+        {
+            match self {
+                Self::BrokeredStrict { proxy_endpoint: BrokerEndpoint::UnixSocket(p), .. }
+                | Self::ScopedEgressSubscription {
+                    connect_proxy_endpoint: BrokerEndpoint::UnixSocket(p),
+                    ..
+                } => vec![p.clone()],
+                _ => Vec::new(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
     }
 
     /// Returns a [`SanitizedToolEnv`] for any child tool subprocess spawned inside the sandbox,
@@ -532,14 +805,16 @@ pub struct AgentTurnRequest {
     pub resume_session: Option<String>,
     /// Keep a clone to reach the turn while it runs.
     pub control: TurnControl,
-    /// Optional 12-field cross-mode `resume` boundary guard (ADR-002 §2.1 #2).
+    /// Authenticated 12-field cross-mode `resume` boundary guard (MANDATORY for `session/resume`).
     pub resume_guard: Option<ResumeGuardContext>,
-    /// Optional per-turn credential-zero egress configuration (ADR-002 §2.3).
+    /// Credential-zero egress configuration (MANDATORY for live launches; fail-closed if absent).
     pub egress: Option<EgressLaunchConfig>,
     /// Set to `true` when this turn injects or accesses `BuddyPrivate` memory (enforces U2xU3).
     pub accesses_buddy_private: bool,
     /// Explicit stop-line deadline; `session/cancel` grace (`<= 2s`) never overruns this instant.
     pub stop_deadline: Option<Instant>,
+    /// Optional upstream usage normalization source for live ACP usage tracking (ADR-002 §1.4 #3).
+    pub usage_source: Option<UpstreamUsageSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,6 +822,8 @@ pub struct AgentTurnResult {
     pub summary: String,
     /// The agent's own name of the session, for [`AgentTurnRequest::resume_session`].
     pub session_id: Option<String>,
+    /// Normalized upstream ACP usage record when usage reporting is active (including missing/late).
+    pub usage: Option<NormalizedUsageRecord>,
 }
 
 /// What is known about an agent without running a turn.
@@ -616,10 +893,18 @@ pub(crate) struct QueuedSteer {
 #[derive(Debug, Clone, Default)]
 pub struct TurnControl(Arc<ControlState>);
 
+#[derive(Debug)]
+struct ActiveTurnState {
+    capabilities: EngineCapabilities,
+    uses_lody_steer: bool,
+    tx: mpsc::Sender<QueuedSteer>,
+    reserved_steer_ids: HashSet<String>,
+}
+
 #[derive(Debug, Default)]
 struct ControlState {
     cancel: AtomicBool,
-    turn: Mutex<Option<(EngineCapabilities, mpsc::Sender<QueuedSteer>)>>,
+    turn: Mutex<Option<ActiveTurnState>>,
     steer_outcomes: Mutex<Vec<SteerOutcome>>,
 }
 
@@ -637,8 +922,17 @@ impl Drop for ActiveTurn {
 
 impl TurnControl {
     pub(crate) fn begin(&self, capabilities: EngineCapabilities) -> ActiveTurn {
+        self.begin_with_lody(capabilities, false)
+    }
+
+    pub(crate) fn begin_with_lody(
+        &self,
+        capabilities: EngineCapabilities,
+        uses_lody_steer: bool,
+    ) -> ActiveTurn {
         let (tx, messages) = mpsc::channel();
-        *self.0.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some((capabilities, tx));
+        *self.0.turn.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(ActiveTurnState { capabilities, uses_lody_steer, tx, reserved_steer_ids: HashSet::new() });
         ActiveTurn { control: self.clone(), messages }
     }
 
@@ -647,35 +941,24 @@ impl TurnControl {
     }
 
     pub(crate) fn record_steer_outcome(&self, outcome: SteerOutcome) {
-        self.0
-            .steer_outcomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(outcome);
+        self.0.steer_outcomes.lock().unwrap_or_else(PoisonError::into_inner).push(outcome);
     }
 
     /// Returns all typed [`SteerOutcome`] records observed during this turn.
     pub fn steer_outcomes(&self) -> Vec<SteerOutcome> {
-        self.0
-            .steer_outcomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.0.steer_outcomes.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    fn active<T>(
-        &self,
-        then: impl FnOnce(&EngineCapabilities, &mpsc::Sender<QueuedSteer>) -> Result<T>,
-    ) -> Result<T> {
-        match &*self.0.turn.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some((capabilities, tx)) => then(capabilities, tx),
+    fn active_mut<T>(&self, then: impl FnOnce(&mut ActiveTurnState) -> Result<T>) -> Result<T> {
+        match &mut *self.0.turn.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(state) => then(state),
             None => fail(ErrorCode::TurnNotActive, "the agent is not working on a prompt right now"),
         }
     }
 
     /// What the agent of the running turn declared.
     pub fn capabilities(&self) -> Result<EngineCapabilities> {
-        self.active(|c, _| Ok(c.clone()))
+        self.active_mut(|s| Ok(s.capabilities.clone()))
     }
 
     /// Puts a message into the running turn. `Ok` means that it is on its way; whether the
@@ -685,17 +968,18 @@ impl TurnControl {
         if text.trim().is_empty() || text.len() > MAX_STEER {
             return fail(ErrorCode::InvalidArgument, format!("a message must have 1..={MAX_STEER} bytes"));
         }
-        self.active(|c, tx| {
-            if !c.steer {
+        self.active_mut(|s| {
+            if !s.capabilities.steer {
                 return Err(M1Error::capability_unsupported("steer"));
             }
-            tx.send(QueuedSteer { steer_id: None, logical_input_id: None, text: text.to_owned() })
+            s.tx.send(QueuedSteer { steer_id: None, logical_input_id: None, text: text.to_owned() })
                 .map_err(|_| M1Error::new(ErrorCode::TurnNotActive, "the turn just ended"))
         })
     }
 
     /// Sends a typed Lody `_lody/session/steer` message with explicit durable `steer_id` and
-    /// `logical_input_id`.
+    /// `logical_input_id`. Requires negotiated `_meta.lody.steering` (refuses legacy-only peers)
+    /// and reserves `steer_id` before queuing so duplicate IDs are rejected immediately.
     pub fn steer_lody(&self, steer_id: &str, logical_input_id: &str, text: &str) -> Result<()> {
         if steer_id.trim().is_empty() || logical_input_id.trim().is_empty() {
             return fail(ErrorCode::InvalidArgument, "steer_id and logical_input_id must be non-empty");
@@ -703,11 +987,17 @@ impl TurnControl {
         if text.trim().is_empty() || text.len() > MAX_STEER {
             return fail(ErrorCode::InvalidArgument, format!("a message must have 1..={MAX_STEER} bytes"));
         }
-        self.active(|c, tx| {
-            if !c.steer {
-                return Err(M1Error::capability_unsupported("steer"));
+        self.active_mut(|s| {
+            if !s.uses_lody_steer {
+                return Err(M1Error::capability_unsupported("lody.steering"));
             }
-            tx.send(QueuedSteer {
+            if !s.reserved_steer_ids.insert(steer_id.to_owned()) {
+                return fail(
+                    ErrorCode::InvalidArgument,
+                    format!("duplicate steer_id {steer_id:?} already reserved for this turn"),
+                );
+            }
+            s.tx.send(QueuedSteer {
                 steer_id: Some(steer_id.to_owned()),
                 logical_input_id: Some(logical_input_id.to_owned()),
                 text: text.to_owned(),
@@ -720,8 +1010,8 @@ impl TurnControl {
     /// [`ErrorCode::ProcessCancelled`]. An agent without this ability can still be stopped
     /// through [`RunContext::cancel`], which ends its processes.
     pub fn cancel(&self) -> Result<()> {
-        self.active(|c, _| {
-            if !c.cancel {
+        self.active_mut(|s| {
+            if !s.capabilities.cancel {
                 return Err(M1Error::capability_unsupported("cancel"));
             }
             self.0.cancel.store(true, Ordering::SeqCst);
@@ -776,7 +1066,7 @@ impl AgentAdapter for CodexAdapter {
             request.accesses_buddy_private,
             ctx,
         )?;
-        Ok(AgentTurnResult { summary, session_id: None })
+        Ok(AgentTurnResult { summary, session_id: None, usage: None })
     }
 }
 
@@ -787,12 +1077,21 @@ impl AgentAdapter for CodexAdapter {
 pub struct AdapterSettings {
     pub claude: ClaudeConfig,
     pub acp: AcpConfig,
+    /// Mandatory egress launch configuration for Codex turns (fail-closed if `None`).
+    pub codex_egress: Option<EgressLaunchConfig>,
+    /// Mandatory egress launch configuration for Claude turns (fail-closed if `None`).
+    pub claude_egress: Option<EgressLaunchConfig>,
 }
 
 impl AdapterSettings {
     pub fn from_env() -> Self {
         let var = |name: &str| env::var_os(name).filter(|v| !v.is_empty());
-        Self { claude: ClaudeConfig::from_vars(var), acp: AcpConfig::from_vars(var) }
+        Self {
+            claude: ClaudeConfig::from_vars(var),
+            acp: AcpConfig::from_vars(var),
+            codex_egress: None,
+            claude_egress: None,
+        }
     }
 }
 
@@ -804,16 +1103,26 @@ pub struct AdapterSet {
 
 impl AdapterSet {
     pub fn new(codex: CodexConfig, settings: AdapterSettings) -> Self {
-        Self {
-            codex: CodexAdapter::new(codex),
-            claude: ClaudeAdapter::new(settings.claude),
-            acp: AcpAdapter::new(settings.acp),
-        }
+        let mut codex = CodexAdapter::new(codex);
+        codex.set_egress(settings.codex_egress);
+        let mut claude = ClaudeAdapter::new(settings.claude);
+        claude.set_egress(settings.claude_egress);
+        Self { codex, claude, acp: AcpAdapter::new(settings.acp) }
     }
 
     pub fn from_env() -> Self {
         let binary = env::var_os("WOVRA_CODEX_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
         Self::new(CodexConfig { binary, auth_home: None }, AdapterSettings::from_env())
+    }
+
+    /// Returns the configured [`EgressLaunchConfig`] for `kind`, if any.
+    pub fn egress_for(&self, kind: AgentEngineKind) -> Option<&EgressLaunchConfig> {
+        match kind {
+            AgentEngineKind::Codex => self.codex.egress(),
+            AgentEngineKind::ClaudeCode => self.claude.egress(),
+            AgentEngineKind::AcpStdio => self.acp.egress(),
+            AgentEngineKind::Scripted => None,
+        }
     }
 
     /// `None` for scripted edits, which need no agent.
@@ -839,9 +1148,10 @@ impl AdapterSet {
                 request.prompt.clone_from(prompt);
                 request.model.clone_from(model);
             }
-            EngineSpec::AcpStdio { prompt, resume_session } => {
+            EngineSpec::AcpStdio { prompt, resume_session, resume_guard } => {
                 request.prompt.clone_from(prompt);
                 request.resume_session.clone_from(resume_session);
+                request.resume_guard = resume_guard.as_deref().cloned();
             }
             EngineSpec::Scripted { .. } => {}
         }
@@ -981,37 +1291,29 @@ pub(crate) fn not_run(exit_code: Option<i32>, stderr: &str, unavailable: ErrorCo
     let reason = clip(stderr.trim(), 600);
     match exit_code {
         // What a shell reports when it cannot execute a program.
-        Some(126 | 127) => Some(M1Error::new(unavailable, format!("the program cannot be executed: {reason}"))),
-        Some(c) if c != 0 && reason.starts_with("sandbox-exec:") => {
-            Some(M1Error::new(ErrorCode::IsolationUnavailable, format!("the sandbox could not be set up: {reason}")))
+        Some(126 | 127) => {
+            Some(M1Error::new(unavailable, format!("the program cannot be executed: {reason}")))
         }
+        Some(c) if c != 0 && reason.starts_with("sandbox-exec:") => Some(M1Error::new(
+            ErrorCode::IsolationUnavailable,
+            format!("the sandbox could not be set up: {reason}"),
+        )),
         _ => None,
     }
 }
 
-/// The user's proxy settings, which an agent needs to reach its model.
+/// The user's proxy settings helper (retained for unit tests of local-port / credential parsing).
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Proxies {
-    vars: Vec<(&'static str, OsString)>,
     /// Ports of proxies on this machine.
     pub ports: Vec<u16>,
     /// Logins contained in the settings.
     pub secrets: Vec<String>,
 }
 
+#[cfg(test)]
 impl Proxies {
-    pub fn from_env() -> Self {
-        let mut out = Self::default();
-        for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"] {
-            let Some(value) = env::var_os(key).or_else(|| env::var_os(key.to_ascii_lowercase())) else { continue };
-            if key != "NO_PROXY" {
-                out.note(&value.to_string_lossy());
-            }
-            out.vars.push((key, value));
-        }
-        out
-    }
-
     /// Takes the local port and the login out of an address the agent is going to use.
     pub fn note(&mut self, url: &str) {
         self.ports.extend(local_port(url));
@@ -1020,17 +1322,15 @@ impl Proxies {
             self.secrets.extend(login.split_once(':').map(|(_, password)| password.to_owned()));
         }
     }
-
-    pub fn apply(&self, cmd: &mut Command) {
-        cmd.envs(self.vars.iter().map(|(k, v)| (k, v)));
-    }
 }
 
+#[cfg(test)]
 fn authority(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#']).next().unwrap_or("")
 }
 
+#[cfg(test)]
 fn local_port(url: &str) -> Option<u16> {
     let place = authority(url).rsplit('@').next()?;
     let (host, port) = match place.rsplit_once(':') {
@@ -1049,7 +1349,8 @@ mod tests {
     fn lines_are_found_however_they_were_cut() {
         for size in [1, 2, 5, 100] {
             let mut lines = Lines::default();
-            let found: Vec<Vec<u8>> = b"one\n\nthree\nrest".chunks(size).flat_map(|c| lines.push(c)).collect();
+            let found: Vec<Vec<u8>> =
+                b"one\n\nthree\nrest".chunks(size).flat_map(|c| lines.push(c)).collect();
             assert_eq!(found, [&b"one"[..], b"", b"three"]);
             assert_eq!((lines.pending(), lines.rest()), (4, b"rest".to_vec()));
         }
@@ -1110,7 +1411,10 @@ mod tests {
             let spec: EngineSpec = serde_json::from_str(json).unwrap();
             assert_eq!(spec.kind(), kind);
             let stored = serde_json::to_value(&spec).unwrap();
-            assert_eq!((stored["kind"].as_str(), serde_json::to_value(kind).unwrap().as_str()), (Some(kind.as_str()), Some(kind.as_str())));
+            assert_eq!(
+                (stored["kind"].as_str(), serde_json::to_value(kind).unwrap().as_str()),
+                (Some(kind.as_str()), Some(kind.as_str()))
+            );
         }
     }
 
@@ -1175,23 +1479,76 @@ mod tests {
         }
 
         // Failed live model or memory auth re-check forces a fresh session.
-        let model_fail = ResumeAuthRecheck { model_authorized: false, ..Default::default() };
+        let model_fail = ResumeAuthRecheck {
+            model_authorized: false,
+            memory_authorized: true,
+            carries_private_memory: false,
+        };
         assert!(matches!(
             SessionResumeGate::check_resume_with_auth(&base, &base, false, &model_fail),
             ResumeDecision::FreshSessionRequired(_)
         ));
-        let mem_fail = ResumeAuthRecheck { memory_authorized: false, ..Default::default() };
+        let mem_fail = ResumeAuthRecheck {
+            model_authorized: true,
+            memory_authorized: false,
+            carries_private_memory: false,
+        };
         assert!(matches!(
             SessionResumeGate::check_resume_with_auth(&base, &base, false, &mem_fail),
+            ResumeDecision::FreshSessionRequired(_)
+        ));
+        // Default ResumeAuthRecheck is fail-closed!
+        assert!(matches!(
+            SessionResumeGate::check_resume_with_auth(&base, &base, false, &ResumeAuthRecheck::default()),
             ResumeDecision::FreshSessionRequired(_)
         ));
 
         // U2xU3: carrying private memory under ScopedEgressSubscription forces fresh session!
         let mut sub_key = base.clone();
         sub_key.egress_profile = EgressProfile::ScopedEgressSubscription;
-        let private_recheck = ResumeAuthRecheck { carries_private_memory: true, ..Default::default() };
+        let private_recheck = ResumeAuthRecheck::verified(true);
         assert!(matches!(
             SessionResumeGate::check_resume_with_auth(&sub_key, &sub_key, false, &private_recheck),
+            ResumeDecision::FreshSessionRequired(_)
+        ));
+
+        // Launch-bound check_resume_for_launch: missing guard OR mismatched actual egress/model/session MUST force fresh!
+        let valid_guard = ResumeGuardContext {
+            prior: base.clone(),
+            current: base.clone(),
+            ephemeral_home_destroyed: false,
+            auth_recheck: ResumeAuthRecheck::verified(false),
+        };
+        let actual_ok = ActualLaunchContext {
+            requested_session_id: "sess-1",
+            egress_profile: Some(EgressProfile::BrokeredStrict),
+            requested_model: Some("gpt-5.4"),
+            accesses_buddy_private: false,
+        };
+        assert_eq!(
+            SessionResumeGate::check_resume_for_launch(Some(&valid_guard), &actual_ok),
+            ResumeDecision::AllowResume { session_id: "sess-1".into() }
+        );
+        assert!(matches!(
+            SessionResumeGate::check_resume_for_launch(None, &actual_ok),
+            ResumeDecision::FreshSessionRequired(_)
+        ));
+        let wrong_egress = ActualLaunchContext {
+            egress_profile: Some(EgressProfile::ScopedEgressSubscription),
+            ..actual_ok.clone()
+        };
+        assert!(matches!(
+            SessionResumeGate::check_resume_for_launch(Some(&valid_guard), &wrong_egress),
+            ResumeDecision::FreshSessionRequired(_)
+        ));
+        let wrong_model = ActualLaunchContext { requested_model: Some("gpt-other"), ..actual_ok.clone() };
+        assert!(matches!(
+            SessionResumeGate::check_resume_for_launch(Some(&valid_guard), &wrong_model),
+            ResumeDecision::FreshSessionRequired(_)
+        ));
+        let wrong_sid = ActualLaunchContext { requested_session_id: "sess-other", ..actual_ok };
+        assert!(matches!(
+            SessionResumeGate::check_resume_for_launch(Some(&valid_guard), &wrong_sid),
             ResumeDecision::FreshSessionRequired(_)
         ));
     }

@@ -7,8 +7,8 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
 };
 use wovra_m1::{
-    DemoMode, EngineConfig, ErrorCode, GraphStatus, IntegrationOutcome as Outcome, M1Engine, MemoryScope, MemorySource,
-    NewProposal, NewTask, NodeStatus,
+    DemoMode, EngineConfig, ErrorCode, GraphStatus, IntegrationOutcome as Outcome, M1Engine, MemoryScope,
+    MemorySource, NewProposal, NewTask, NodeStatus,
 };
 
 #[test]
@@ -111,7 +111,10 @@ fn terminal_is_confined_and_its_audit_rows_hold_no_command_text() {
 
     engine.run_terminal("curl https://user:hunter2-token@example.invalid/").unwrap_err();
     let rows = engine.audit_log(50).unwrap();
-    assert!(rows.iter().any(|r| r.action == "terminal_exec" && !r.allowed && r.reason.starts_with("ERR_SANDBOX_")));
+    assert!(
+        rows.iter()
+            .any(|r| r.action == "terminal_exec" && !r.allowed && r.reason.starts_with("ERR_SANDBOX_"))
+    );
     let text = serde_json::to_string(&rows).unwrap();
     assert!(!text.contains("hunter2") && !text.contains("marker.txt"), "{text}");
 }
@@ -159,7 +162,8 @@ fn overview_stays_small_with_a_lot_of_stored_text() {
     let (mut offset, mut text) = (0, String::new());
     loop {
         let c = {
-            let q = serde_json::json!({ "graph_id": "g0", "node_id": "w", "offset": offset, "limit": 100_000 });
+            let q =
+                serde_json::json!({ "graph_id": "g0", "node_id": "w", "offset": offset, "limit": 100_000 });
             engine.diff_chunk(&serde_json::from_value(q).unwrap()).unwrap()
         };
         text.push_str(c["chunk"].as_str().unwrap());
@@ -216,7 +220,10 @@ fn a_store_bound_to_one_directory_needs_confirmation_for_another() {
     close(e);
     let other = EngineConfig { workspace_dir: Some(b.clone()), ..f.config() };
     assert_eq!(code(M1Engine::open(other.clone())), ErrorCode::WorkspaceRebindRequired);
-    assert_eq!(code(M1Engine::open(EngineConfig { workspace_dir: None, ..f.config() })), ErrorCode::WorkspaceRebindRequired);
+    assert_eq!(
+        code(M1Engine::open(EngineConfig { workspace_dir: None, ..f.config() })),
+        ErrorCode::WorkspaceRebindRequired
+    );
 
     let e = open(EngineConfig { rebind: true, ..other.clone() });
     assert_eq!(e.workspace_dir().unwrap(), b);
@@ -225,7 +232,10 @@ fn a_store_bound_to_one_directory_needs_confirmation_for_another() {
     assert_eq!((ov["account_id"].as_str(), ov["workspace_dir"].as_str()), (Some("local"), b.to_str()));
     assert_eq!(ov["repo_identity"].as_str(), e.repo_identity().as_deref());
     let old = ov["graphs"].as_array().unwrap().iter().find(|g| g["id"] == "g").unwrap();
-    assert_eq!((&old["workspace_bound"], old["repo_identity"].as_str()), (&false.into(), Some(first.as_str())));
+    assert_eq!(
+        (&old["workspace_bound"], old["repo_identity"].as_str()),
+        (&false.into(), Some(first.as_str()))
+    );
     // The first directory still exists and is intact, but it is not this workspace any more.
     assert_closed(&e, ErrorCode::WorkspaceBindingMismatch);
     assert!(e.resume_accepted_graphs().unwrap().is_empty());
@@ -267,11 +277,22 @@ fn decisions_about_graphs_of_the_earlier_directory_change_nothing() {
     let everything = || {
         let raw = Connection::open(&path).unwrap();
         let mut all = Vec::new();
-        for table in ["m1_graph", "m1_node", "m1_budget_ledger", "m1_attempt", "m1_artifact", "m1_workdir", "m1_process", "m1_merge_ledger"] {
+        for table in [
+            "m1_graph",
+            "m1_node",
+            "m1_budget_ledger",
+            "m1_attempt",
+            "m1_artifact",
+            "m1_workdir",
+            "m1_process",
+            "m1_merge_ledger",
+        ] {
             let mut st = raw.prepare(&format!("SELECT * FROM {table}")).unwrap();
             let columns = st.column_count();
             let rows = st
-                .query_map([], |r| Ok((0..columns).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>()))
+                .query_map([], |r| {
+                    Ok((0..columns).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>())
+                })
                 .unwrap();
             all.extend(rows.map(|r| (table, r.unwrap())));
         }
@@ -331,7 +352,13 @@ fn only_the_bound_repository_takes_new_graphs() {
     symlink(&outside, f.dir.join("link")).unwrap();
     // Registered for its own graph only, not as a place for others.
     let demo = e.create_demo_graph(DemoMode::CleanMerge, 0).unwrap();
-    for path in [&outside, &f.dir.join("link"), &f.repo.join("sub"), &f.dir.join("nowhere"), &demo.repo_path.clone().into()] {
+    for path in [
+        &outside,
+        &f.dir.join("link"),
+        &f.repo.join("sub"),
+        &f.dir.join("nowhere"),
+        &demo.repo_path.clone().into(),
+    ] {
         assert_eq!(code(at(path, "x")), ErrorCode::WorkspaceBindingMismatch, "{path:?}");
         assert_eq!(code(e.get_graph("x")), ErrorCode::NotFound);
     }
@@ -340,7 +367,11 @@ fn only_the_bound_repository_takes_new_graphs() {
 
     // A graph stored for an outside repository by an earlier version does not run either.
     let raw = Connection::open(db(&e)).unwrap();
-    raw.execute("UPDATE m1_graph SET body = json_set(body, '$.repo_path', ?1) WHERE id = 'x'", [outside.to_str()]).unwrap();
+    raw.execute(
+        "UPDATE m1_graph SET body = json_set(body, '$.repo_path', ?1) WHERE id = 'x'",
+        [outside.to_str()],
+    )
+    .unwrap();
     assert_eq!(code(e.run_graph("x")), ErrorCode::WorkspaceBindingMismatch);
     assert_eq!(git_in(&outside, &["status", "--porcelain"]), "");
 }
@@ -440,22 +471,36 @@ fn an_older_store_keeps_its_texts_under_the_attempts_they_came_from() {
         )
         .unwrap();
     }
-    raw.execute("UPDATE m1_graph SET status = 'paused', body = json_set(body, '$.status', 'paused')", []).unwrap();
+    raw.execute("UPDATE m1_graph SET status = 'paused', body = json_set(body, '$.status', 'paused')", [])
+        .unwrap();
     drop(raw);
 
     let e = f.open();
     let after = e.graph_detail("g").unwrap();
     for (i, id) in nodes.iter().enumerate() {
         let (old, new, log) = (&before["nodes"][i], &after["nodes"][i], log(&e, id));
-        assert_eq!((&old["ready"], &old["changed_files"]), (&true.into(), &serde_json::json!([format!("{id}.txt")])));
+        assert_eq!(
+            (&old["ready"], &old["changed_files"]),
+            (&true.into(), &serde_json::json!([format!("{id}.txt")]))
+        );
         if i < 2 {
             assert_eq!((new, &log["text"], &log["ready"]), (old, &logs[i], &true.into()), "{id}");
             continue;
         }
-        let empty = (&new["ready"], &new["diff"], &new["changed_files"], &new["diff_total_bytes"], &new["log_total_bytes"]);
+        let empty = (
+            &new["ready"],
+            &new["diff"],
+            &new["changed_files"],
+            &new["diff_total_bytes"],
+            &new["log_total_bytes"],
+        );
         assert_eq!(empty, (&false.into(), &"".into(), &serde_json::json!([]), &0.into(), &0.into()), "{id}");
         assert!(new["candidate_sha"].is_null(), "{id}");
-        assert_eq!((&log["ready"], &log["text"], &log["attempt_id"]), (&false.into(), &"".into(), &new["attempt_id"]), "{id}");
+        assert_eq!(
+            (&log["ready"], &log["text"], &log["attempt_id"]),
+            (&false.into(), &"".into(), &new["attempt_id"]),
+            "{id}"
+        );
         let query = serde_json::json!({ "graph_id": "g", "node_id": id });
         let diff = e.diff_chunk(&serde_json::from_value(query).unwrap()).unwrap();
         assert_eq!((&diff["ready"], &diff["chunk"]), (&false.into(), &"".into()), "{id}");
@@ -514,21 +559,32 @@ fn an_approval_from_an_older_store_has_to_be_earned_again() {
     drop(raw);
 
     let e = f.open();
-    assert_eq!(e.merge_history("merging").unwrap()[0].0, "failed", "settled from the branch, which does not exist");
+    assert_eq!(
+        e.merge_history("merging").unwrap()[0].0,
+        "failed",
+        "settled from the branch, which does not exist"
+    );
     let ov = e.overview(&user()).unwrap();
     assert!(ov["pending_graphs"].as_array().unwrap().is_empty(), "{}", ov["pending_graphs"]);
     for (id, old) in ids.iter().zip(&bindings).take(3) {
         let g = e.get_graph(id).unwrap();
         let r = g.integration.as_ref().unwrap();
         assert_eq!((g.status, r.pending_approval()), (GraphStatus::ReadyToIntegrate, None), "{id}");
-        assert!(matches!(&r.outcome, Outcome::Unverified { candidate_sha, merged_nodes }
-            if *candidate_sha == old.candidate_sha && merged_nodes.len() == 1), "{id}: {:?}", r.outcome);
+        assert!(
+            matches!(&r.outcome, Outcome::Unverified { candidate_sha, merged_nodes }
+            if *candidate_sha == old.candidate_sha && merged_nodes.len() == 1),
+            "{id}: {:?}",
+            r.outcome
+        );
         assert_eq!(code(e.integrate_graph(id, true, Some(old))), ErrorCode::ComboTestRequired, "{id}");
         assert_eq!(f.git(&["for-each-ref", &format!("refs/heads/wovra/{id}")]), "");
     }
     // What was built stays visible, and what is finished stays finished.
     let now = e.graph_detail("open").unwrap()["integration"].clone();
-    assert_eq!((&now["status"], &now["diff"], &now["candidate_sha"]), (&"unverified".into(), &shown["diff"], &shown["candidate_sha"]));
+    assert_eq!(
+        (&now["status"], &now["diff"], &now["candidate_sha"]),
+        (&"unverified".into(), &shown["diff"], &shown["candidate_sha"])
+    );
     assert!(now["test_digest"].is_null() && now["message"].as_str().unwrap().contains("verify it again"));
     assert_eq!(e.get_graph("merged").unwrap().status, GraphStatus::Merged);
     assert_eq!(e.merge_history("merged").unwrap()[0].0, "applied");
@@ -656,7 +712,10 @@ fn waiting_graphs_stay_visible_behind_any_number_of_newer_ones() {
     let ov = e.overview(&user()).unwrap();
     assert!(ov["graphs"].as_array().unwrap().iter().all(|g| g["id"] != "waiting"));
     let pending = ov["pending_graphs"].as_array().unwrap();
-    assert_eq!((pending.len(), &pending[0]["id"], &ov["pending_graph_total"]), (1, &"waiting".into(), &1.into()));
+    assert_eq!(
+        (pending.len(), &pending[0]["id"], &ov["pending_graph_total"]),
+        (1, &"waiting".into(), &1.into())
+    );
     assert_eq!(pending[0]["target_ref"], "refs/heads/wovra/waiting");
 
     let (mut ids, mut cursor) = (Vec::new(), None::<String>);

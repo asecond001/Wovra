@@ -66,7 +66,10 @@ impl Files<'_> {
             match file.read(&mut buf)? {
                 0 => return Ok(()),
                 n if n > self.left => {
-                    return fail(ErrorCode::ProcessOutputLimit, format!("a command may read at most {MAX_READ} bytes"));
+                    return fail(
+                        ErrorCode::ProcessOutputLimit,
+                        format!("a command may read at most {MAX_READ} bytes"),
+                    );
                 }
                 n => {
                     self.left -= n;
@@ -81,14 +84,29 @@ impl Files<'_> {
 
 /// Keeps `git diff` and `git log` from printing files the guard would refuse.
 const GIT_HIDDEN: &[&str] = &[
-    ":(exclude,icase,glob)**/.env", ":(exclude,icase,glob)**/.env.*", ":(exclude,icase,glob)**/*.pem",
-    ":(exclude,icase,glob)**/*.key", ":(exclude,icase,glob)**/*.p12", ":(exclude,icase,glob)**/*.p8",
-    ":(exclude,icase,glob)**/*.pfx", ":(exclude,icase,glob)**/*.keystore", ":(exclude,icase,glob)**/*.jks",
-    ":(exclude,icase,glob)**/*.mobileprovision", ":(exclude,icase,glob)**/.netrc", ":(exclude,icase,glob)**/.pypirc",
-    ":(exclude,icase,glob)**/.git-credentials", ":(exclude,icase,glob)**/id_rsa", ":(exclude,icase,glob)**/id_dsa",
-    ":(exclude,icase,glob)**/id_ecdsa", ":(exclude,icase,glob)**/id_ed25519", ":(exclude,icase,glob)**/.ssh/**",
-    ":(exclude,icase,glob)**/.aws/**", ":(exclude,icase,glob)**/.gnupg/**", ":(exclude,icase,glob)**/.kube/**",
-    ":(exclude,icase,glob)**/.docker/**", ":(exclude,icase,glob)**/.codex/**",
+    ":(exclude,icase,glob)**/.env",
+    ":(exclude,icase,glob)**/.env.*",
+    ":(exclude,icase,glob)**/*.pem",
+    ":(exclude,icase,glob)**/*.key",
+    ":(exclude,icase,glob)**/*.p12",
+    ":(exclude,icase,glob)**/*.p8",
+    ":(exclude,icase,glob)**/*.pfx",
+    ":(exclude,icase,glob)**/*.keystore",
+    ":(exclude,icase,glob)**/*.jks",
+    ":(exclude,icase,glob)**/*.mobileprovision",
+    ":(exclude,icase,glob)**/.netrc",
+    ":(exclude,icase,glob)**/.pypirc",
+    ":(exclude,icase,glob)**/.git-credentials",
+    ":(exclude,icase,glob)**/id_rsa",
+    ":(exclude,icase,glob)**/id_dsa",
+    ":(exclude,icase,glob)**/id_ecdsa",
+    ":(exclude,icase,glob)**/id_ed25519",
+    ":(exclude,icase,glob)**/.ssh/**",
+    ":(exclude,icase,glob)**/.aws/**",
+    ":(exclude,icase,glob)**/.gnupg/**",
+    ":(exclude,icase,glob)**/.kube/**",
+    ":(exclude,icase,glob)**/.docker/**",
+    ":(exclude,icase,glob)**/.codex/**",
     ":(exclude,icase,glob)**/.tokenvane-signing/**",
 ];
 
@@ -100,7 +118,10 @@ pub struct CommandLine(Vec<String>);
 impl CommandLine {
     pub fn parse(line: &str) -> Result<Self> {
         if line.len() > MAX_LINE {
-            return fail(ErrorCode::InvalidArgument, format!("a command line may hold at most {MAX_LINE} bytes"));
+            return fail(
+                ErrorCode::InvalidArgument,
+                format!("a command line may hold at most {MAX_LINE} bytes"),
+            );
         }
         let words = split(line)?;
         if words.len() > MAX_ARGS {
@@ -112,7 +133,8 @@ impl CommandLine {
     /// The program if it is a plain name. Used for audit rows, which never store the full command.
     pub fn label(&self) -> &str {
         let word = self.0.first().map_or("", String::as_str);
-        let plain = word.len() <= 24 && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        let plain =
+            word.len() <= 24 && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
         if plain { word } else { "(other)" }
     }
 }
@@ -144,8 +166,8 @@ fn split(line: &str) -> Result<Vec<String>> {
                     }
                 }
             }
-            '|' | '&' | ';' | '<' | '>' | '`' | '$' | '(' | ')' | '{' | '}' | '*' | '?' | '\\' | '\n' | '\r' | '\0' | '#'
-            | '!' => return shell(c),
+            '|' | '&' | ';' | '<' | '>' | '`' | '$' | '(' | ')' | '{' | '}' | '*' | '?' | '\\' | '\n'
+            | '\r' | '\0' | '#' | '!' => return shell(c),
             c if c.is_whitespace() => words.extend(word.take()),
             c => word.get_or_insert_default().push(c),
         }
@@ -231,15 +253,17 @@ fn options<'a>(args: &[&'a str], flags: &[&str], valued: &[&str]) -> Result<(Opt
 }
 
 fn need(paths: &[&str]) -> Result<()> {
-    if paths.is_empty() { fail(ErrorCode::InvalidArgument, "a file inside the workspace is required") } else { Ok(()) }
+    if paths.is_empty() {
+        fail(ErrorCode::InvalidArgument, "a file inside the workspace is required")
+    } else {
+        Ok(())
+    }
 }
 
 fn number(value: &str) -> Result<usize> {
-    value
-        .parse()
-        .ok()
-        .filter(|n| *n <= 100_000)
-        .ok_or_else(|| M1Error::new(ErrorCode::InvalidArgument, format!("{:?} is not a valid count", clip(value, 20))))
+    value.parse().ok().filter(|n| *n <= 100_000).ok_or_else(|| {
+        M1Error::new(ErrorCode::InvalidArgument, format!("{:?} is not a valid count", clip(value, 20)))
+    })
 }
 
 fn ls(guard: &WorkspaceGuard, args: &[&str], out: &mut Sink) -> Result<()> {
@@ -387,7 +411,8 @@ fn find(guard: &WorkspaceGuard, args: &[&str], out: &mut Sink) -> Result<()> {
                 return Ok(());
             }
             let path = e.path.display();
-            let wanted = get("-name").is_none_or(|n| wildcard(n, &e.name)) && kind.is_none_or(|k| k == e.kind);
+            let wanted =
+                get("-name").is_none_or(|n| wildcard(n, &e.name)) && kind.is_none_or(|k| k == e.kind);
             if wanted && !out.push(format!("{path}\n").as_bytes()) {
                 return Ok(());
             }
@@ -419,7 +444,10 @@ fn git(guard: &WorkspaceGuard, repo: BoundRepo<'_>, args: &[&str]) -> Result<Com
         return fail(ErrorCode::CommandDenied, "use git status, git diff or git log");
     };
     let (fixed, allowed): (&[&str], &[&str]) = match sub {
-        "status" => (&["--ignore-submodules=all", "--untracked-files=normal"], &["-s", "--short", "-b", "--branch", "--porcelain"]),
+        "status" => (
+            &["--ignore-submodules=all", "--untracked-files=normal"],
+            &["-s", "--short", "-b", "--branch", "--porcelain"],
+        ),
         "diff" => (
             &["--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all"],
             &["--stat", "--cached", "--staged", "--name-only", "--name-status"],
@@ -465,7 +493,10 @@ fn git(guard: &WorkspaceGuard, repo: BoundRepo<'_>, args: &[&str]) -> Result<Com
     let (out, links) = git_iso::query_workspace(guard, &repo()?, &argv, specs, sub != "log", limits)?;
     let truncated = out.termination == Termination::OutputLimit;
     if !truncated && out.termination != Termination::Exited {
-        return Err(out.completed("git").err().unwrap_or_else(|| M1Error::new(ErrorCode::Internal, "git stopped")));
+        return Err(out
+            .completed("git")
+            .err()
+            .unwrap_or_else(|| M1Error::new(ErrorCode::Internal, "git stopped")));
     }
     let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if truncated {
@@ -475,11 +506,7 @@ fn git(guard: &WorkspaceGuard, repo: BoundRepo<'_>, args: &[&str]) -> Result<Com
     if links > 0 {
         stderr.push_str(&format!("{links} tracked symbolic link(s) are not shown\n"));
     }
-    Ok(CommandOutput {
-        exit_code: if truncated { 0 } else { out.exit_code.unwrap_or(-1) },
-        stdout,
-        stderr,
-    })
+    Ok(CommandOutput { exit_code: if truncated { 0 } else { out.exit_code.unwrap_or(-1) }, stdout, stderr })
 }
 
 /// Whether nothing is there. An entry the guard would not open is an error, as it is for `cat`.
@@ -534,19 +561,53 @@ mod tests {
         std::os::unix::fs::symlink(&marker, ws.join("src/link")).unwrap();
 
         for line in [
-            "ls | cat", "ls; pwd", "ls && pwd", "echo $HOME", "echo `id`", "echo $(id)", "cat < x", "echo x > y", "ls *",
-            "echo \"$HOME\"", "ls\npwd", "echo {a,b}", "ls &", "cat src\\/a.txt",
+            "ls | cat",
+            "ls; pwd",
+            "ls && pwd",
+            "echo $HOME",
+            "echo `id`",
+            "echo $(id)",
+            "cat < x",
+            "echo x > y",
+            "ls *",
+            "echo \"$HOME\"",
+            "ls\npwd",
+            "echo {a,b}",
+            "ls &",
+            "cat src\\/a.txt",
         ] {
             assert_eq!(code(&ws, line), ErrorCode::ShellDisabled, "{line}");
         }
-        for line in ["sh -c ls", "/bin/sh", "python3 x", "rm x", "curl x", "env", "git push", "git -c a=b status",
-            "git diff --no-index a b", "git diff --output=x", "git log -p", "find . -exec rm", "find . -delete", "ls -R"]
-        {
+        for line in [
+            "sh -c ls",
+            "/bin/sh",
+            "python3 x",
+            "rm x",
+            "curl x",
+            "env",
+            "git push",
+            "git -c a=b status",
+            "git diff --no-index a b",
+            "git diff --output=x",
+            "git log -p",
+            "find . -exec rm",
+            "find . -delete",
+            "ls -R",
+        ] {
             assert_eq!(code(&ws, line), ErrorCode::CommandDenied, "{line}");
         }
-        for line in ["cat /etc/passwd", "cat ../marker", "cat ~/x", "ls /", "stat ..", "find /", "head .env", "cat .ENV",
-            "git diff -- ../marker", "git diff -- /etc/passwd /etc/hosts"]
-        {
+        for line in [
+            "cat /etc/passwd",
+            "cat ../marker",
+            "cat ~/x",
+            "ls /",
+            "stat ..",
+            "find /",
+            "head .env",
+            "cat .ENV",
+            "git diff -- ../marker",
+            "git diff -- /etc/passwd /etc/hosts",
+        ] {
             assert_eq!(code(&ws, line), ErrorCode::PathDenied, "{line}");
         }
         assert_eq!(code(&ws, "cat src/link"), ErrorCode::LinkDenied);
@@ -567,7 +628,10 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let fired = dir.path().join("fired");
         let git = |args: &[&str]| {
-            assert!(Command::new("git").args(args).current_dir(&ws).output().unwrap().status.success(), "{args:?}");
+            assert!(
+                Command::new("git").args(args).current_dir(&ws).output().unwrap().status.success(),
+                "{args:?}"
+            );
         };
         git(&["init", "-q", "-b", "main"]);
         git(&["config", "user.name", "t"]);
@@ -579,9 +643,16 @@ mod tests {
         git(&["commit", "-q", "-m", "first"]);
 
         let touch = format!("touch '{}'; cat", fired.display());
-        for key in ["filter.evil.clean", "filter.evil.smudge", "diff.evil.textconv", "diff.evil.command", "diff.external",
-            "core.fsmonitor", "core.pager", "gpg.program"]
-        {
+        for key in [
+            "filter.evil.clean",
+            "filter.evil.smudge",
+            "diff.evil.textconv",
+            "diff.evil.command",
+            "diff.external",
+            "core.fsmonitor",
+            "core.pager",
+            "gpg.program",
+        ] {
             git(&["config", key, &touch]);
         }
         git(&["config", "log.showSignature", "true"]);
@@ -624,7 +695,14 @@ mod tests {
         let file = ws.join("d/b.txt");
 
         let refused = |code_: ErrorCode| {
-            for line in ["cat d/b.txt", "git diff", "git diff -- d/b.txt", "git diff d/b.txt", "git diff HEAD", "git status"] {
+            for line in [
+                "cat d/b.txt",
+                "git diff",
+                "git diff -- d/b.txt",
+                "git diff d/b.txt",
+                "git diff HEAD",
+                "git status",
+            ] {
                 assert_eq!(code(&ws, line), code_, "{line}");
             }
         };
@@ -671,7 +749,9 @@ mod tests {
         // The same root now holds another repository.
         fs::rename(ws.join(".git"), base.join("git-a")).unwrap();
         fs::rename(other.join(".git"), ws.join(".git")).unwrap();
-        for line in ["git log", "git status", "git diff", "\"git\" log", "'git' status", "g'i't diff", " gi\"t\" log"] {
+        for line in
+            ["git log", "git status", "git diff", "\"git\" log", "'git' status", "g'i't diff", " gi\"t\" log"]
+        {
             assert_eq!(run(line).unwrap_err().code(), ErrorCode::RepoIdentityMismatch, "{line}");
         }
         fs::rename(ws.join(".git"), other.join(".git")).unwrap();
@@ -722,7 +802,10 @@ mod tests {
         // The files stop being read once the output is full, so the read budget is not touched.
         out(ws, &format!("cat{}", " big".repeat(50)));
         assert_eq!(code(ws, &format!("wc{}", " big".repeat(6))), ErrorCode::ProcessOutputLimit);
-        assert_eq!(out(ws, "wc big").split_whitespace().take(3).collect::<Vec<_>>(), ["200000", "200000", "3200000"]);
+        assert_eq!(
+            out(ws, "wc big").split_whitespace().take(3).collect::<Vec<_>>(),
+            ["200000", "200000", "3200000"]
+        );
         assert_eq!(out(ws, "head -n 2 big"), "0123456789abcde\n".repeat(2));
         assert_eq!(out(ws, "tail -n 2 big"), "0123456789abcde\n".repeat(2));
         assert_eq!(code(ws, &format!("cat{}", " big".repeat(MAX_ARGS))), ErrorCode::InvalidArgument);

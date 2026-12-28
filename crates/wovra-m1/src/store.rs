@@ -148,10 +148,12 @@ fn load_row(conn: &Connection, id: &str) -> Result<Loaded> {
     value["version"] = version.into();
     value["updated_at_ms"] = updated.into();
     let mut graph: TaskGraph = serde_json::from_value(value)?;
-    let mut st = conn.prepare_cached("SELECT version, body FROM m1_node WHERE graph_id = ?1 ORDER BY position")?;
+    let mut st =
+        conn.prepare_cached("SELECT version, body FROM m1_node WHERE graph_id = ?1 ORDER BY position")?;
     let nodes: Vec<(i64, String)> =
         st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
-    graph.nodes = nodes.iter().map(|(_, b)| Ok(serde_json::from_str::<TaskNode>(b)?)).collect::<Result<_>>()?;
+    graph.nodes =
+        nodes.iter().map(|(_, b)| Ok(serde_json::from_str::<TaskNode>(b)?)).collect::<Result<_>>()?;
     graph.budget = budget(conn, id, graph.budget_total(conn)?)?;
     Ok(Loaded { graph_body: graph_body(&graph)?, graph, nodes })
 }
@@ -204,7 +206,11 @@ pub(crate) fn attention_count(conn: &Connection) -> Result<u64> {
 
 /// Every graph whose start was accepted and that is not finished, however many there are.
 pub(crate) fn resumable_ids(conn: &Connection) -> Result<Vec<String>> {
-    ids(conn, "SELECT id FROM m1_graph WHERE status = 'running' AND started = 1 ORDER BY created_at_ms, id", [])
+    ids(
+        conn,
+        "SELECT id FROM m1_graph WHERE status = 'running' AND started = 1 ORDER BY created_at_ms, id",
+        [],
+    )
 }
 
 pub(crate) fn any_graph(conn: &Connection) -> Result<bool> {
@@ -358,7 +364,14 @@ pub(crate) struct RunningAttempt {
     pub engine: String,
 }
 
-pub(crate) fn insert_attempt(tx: &Connection, id: &str, graph: &str, node: &str, token: u64, engine: &str) -> Result<()> {
+pub(crate) fn insert_attempt(
+    tx: &Connection,
+    id: &str,
+    graph: &str,
+    node: &str,
+    token: u64,
+    engine: &str,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO m1_attempt (id, graph_id, node_id, token, phase, engine, status, started_at_ms)
          VALUES (?1, ?2, ?3, ?4, 'preparing', ?5, 'running', ?6)",
@@ -433,7 +446,14 @@ pub(crate) fn running_attempts(conn: &Connection) -> Result<Vec<RunningAttempt>>
 // ------------------------------------------------------------------------- budget
 
 /// Appends one entry. Repeating it is a no-op, so recovery may settle twice.
-fn ledger(conn: &Connection, graph: &str, node: &str, reservation: u64, kind: &str, units: u64) -> Result<()> {
+fn ledger(
+    conn: &Connection,
+    graph: &str,
+    node: &str,
+    reservation: u64,
+    kind: &str,
+    units: u64,
+) -> Result<()> {
     let Ok(units) = i64::try_from(units) else {
         return fail(ErrorCode::BudgetOverflow, "budget exceeds the supported range");
     };
@@ -509,7 +529,8 @@ fn budget(conn: &Connection, graph: &str, total: u64) -> Result<BudgetView> {
         Ok(units as u64)
     };
     let (consumed, unknown) = (sum("consume")?, sum("unknown")?);
-    let reserved = sum("reserve")?.saturating_sub(sum("release")?).saturating_sub(consumed).saturating_sub(unknown);
+    let reserved =
+        sum("reserve")?.saturating_sub(sum("release")?).saturating_sub(consumed).saturating_sub(unknown);
     Ok(BudgetView { total, reserved, consumed, unknown })
 }
 
@@ -574,7 +595,8 @@ pub(crate) fn pending_merges(conn: &Connection) -> Result<Vec<MergeIntent>> {
 
 /// `(status, candidate_sha)` of every ledger row of a graph, oldest first.
 pub(crate) fn merge_history(conn: &Connection, graph: &str) -> Result<Vec<(String, String)>> {
-    let mut st = conn.prepare("SELECT status, candidate_sha FROM m1_merge_ledger WHERE graph_id = ?1 ORDER BY id")?;
+    let mut st =
+        conn.prepare("SELECT status, candidate_sha FROM m1_merge_ledger WHERE graph_id = ?1 ORDER BY id")?;
     let rows = st.query_map([graph], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
