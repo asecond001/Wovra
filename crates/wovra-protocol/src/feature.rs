@@ -32,15 +32,16 @@ pub const KNOWN_FEATURES: &[&str] = &[
     FEATURE_LEAD_OUTCOME_V1,
 ];
 
-/// What Home carries out today, and therefore offers in `Welcome`. Add a feature here
-/// together with its execution, never before. `task_kind_v1` stands for freezing and handing
+/// What the core can offer in `Welcome` without a transport or storage adapter. A host
+/// adds adapter-backed features, such as the durable ExternalRemote subset of `effect_v2`,
+/// when it handles those commands itself. `task_kind_v1` stands for freezing and handing
 /// out code edits with their full (kind, policy, result) triple; what a lead decides is
 /// `lead_outcome_v1`, which nobody offers yet.
 pub const HOME_ENABLED_FEATURES: &[&str] = &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1];
 
 /// What a runner carries out today.
 pub const RUNNER_ENABLED_FEATURES: &[&str] =
-    &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1];
+    &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1, FEATURE_EFFECT_V2];
 
 /// What a client's replica can show and queue. Commands wait on the device until Home offers
 /// their feature, so naming more than Home can do is harmless here.

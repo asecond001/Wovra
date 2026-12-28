@@ -1020,6 +1020,7 @@ async fn chunked_object_transfer_session_scoping_resume_and_strict_digest() {
             client_key_pem: c_key,
             sync_addr: addr.to_string(),
             home_cert_fp: pki.home_cert_fp().to_owned(),
+            relay: None,
         };
         let err = fetch_object_chunked(&mock_id, &expected_sha, Some("main"), None).await.unwrap_err();
         assert!(
@@ -3540,6 +3541,371 @@ impl RawPeer {
         .await;
         self.wait(|b| if let Body::Welcome(w) = b { Some(w.features) } else { None }).await
     }
+
+    async fn barrier(&mut self) {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        self.sent += 1;
+        let payload = format!("after-queued-frames-{}", self.sent);
+        self.send_raw(Message::Ping(payload.as_bytes().to_vec().into())).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Message::Pong(value) = self.ws.next().await.unwrap().unwrap()
+                    && value.as_ref() == payload.as_bytes()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn wait_text(&mut self, kind: &str) -> serde_json::Value {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Message::Text(value) = self.ws.next().await.unwrap().unwrap() {
+                    let frame: serde_json::Value = serde_json::from_str(value.as_str()).unwrap();
+                    if frame["type"] == kind {
+                        return frame;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn queued_sync_command_cannot_commit_after_takeover_and_runner_frames_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(local_home(dir.path(), "ws-sync-takeover")).await.unwrap();
+    let id = pair_device(
+        &srv,
+        "Device",
+        "dual",
+        vec![Role::Read, Role::Submit, Role::Execute],
+        SessionAccessSpec::All,
+    )
+    .await;
+    let runtime = srv.runtime();
+    let mut old = RawPeer::connect(&id, "/v1/sync").await;
+    old.hello(&["effects"]).await;
+    let (arrived, go_on, finished) = runtime.hold_next_sync_command_for_test();
+    let queued = submit_input("same-receipt", "stale-sync", "");
+    old.send(queued.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), arrived).await.unwrap().unwrap();
+    let mut new = RawPeer::connect(&id, "/v1/sync").await;
+    new.hello(&["effects"]).await;
+    go_on.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), finished).await.unwrap().unwrap();
+    new.send(queued).await;
+    let accepted = new
+        .wait(|body| match body {
+            Body::Accepted(accepted) => Some(accepted),
+            Body::Error(error) => panic!("{error:?}"),
+            _ => None,
+        })
+        .await;
+    assert_eq!(accepted.command_id, "same-receipt");
+    assert!(!accepted.replayed);
+    let lease = v1::LeaseRef { task: accepted.task, attempt: "attempt".into(), epoch: 1, fence: 1 };
+    for frame in [
+        Body::Heartbeat(v1::Heartbeat { capabilities: vec![], slots: 1 }),
+        Body::Claimed(v1::Claimed { r#ref: Some(lease.clone()), echo: 1 }),
+        Body::Started(v1::Started { r#ref: Some(lease.clone()), echo: 1 }),
+        Body::Renew(v1::Renew { r#ref: Some(lease.clone()), ..Default::default() }),
+        Body::AttemptReport(v1::AttemptReport {
+            r#ref: Some(lease.clone()),
+            evidence: v1::ProcessEvidence::Stopped as i32,
+        }),
+        Body::InputRead(v1::InputRead { r#ref: Some(lease), through: 1 }),
+    ] {
+        new.send(frame).await;
+        assert_eq!(new.error().await.code, v1::ErrorCode::PermissionDenied as i32);
+    }
+    srv.stop().await;
+}
+
+async fn running_raw_attempt(srv: &HomeServer, runner: &mut RawPeer, task: &str) -> v1::LeaseRef {
+    let spec = serde_json::json!({
+        "task_id": task, "session": "main", "prompt": "fixture", "engine": "codex",
+        "allowed_paths": ["a"], "repo_baseline": "1".repeat(40), "verify_cmd": "true",
+    });
+    srv.runtime().submit_m3_task(serde_json::from_value(spec).unwrap()).unwrap();
+    let lease = runner
+        .wait(|body| match body {
+            Body::Lease(lease) => lease.r#ref,
+            Body::Error(error) => panic!("{error:?}"),
+            _ => None,
+        })
+        .await;
+    let echo = 1;
+    runner.send(Body::Claimed(v1::Claimed { r#ref: Some(lease.clone()), echo })).await;
+    runner.send(Body::Started(v1::Started { r#ref: Some(lease.clone()), echo })).await;
+    runner.barrier().await;
+    lease
+}
+
+#[tokio::test]
+async fn queued_runner_release_cannot_close_a_live_job_after_takeover() {
+    use serde_json::json;
+    use wovra_net::RunnerCapabilities;
+    use wovra_protocol::FEATURE_VERIFICATION_JOB_V2;
+    use wovra_store::HostChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(local_home(dir.path(), "ws-job-takeover")).await.unwrap();
+    let runtime = srv.runtime();
+    let executor =
+        pair_device(&srv, "Executor", "exec-live", vec![Role::Read, Role::Execute], SessionAccessSpec::All)
+            .await;
+    let verifier =
+        pair_device(&srv, "Verifier", "verify-live", vec![Role::Read, Role::Execute], SessionAccessSpec::All)
+            .await;
+    for device in ["exec-live", "verify-live"] {
+        let status = runtime.status(false).unwrap();
+        let fingerprint = wovra_store::host_fingerprint("ws-job-takeover", &status.home_id, "macos", device);
+        runtime
+            .bind_runner_host(
+                device,
+                &fingerprint,
+                &HostChoice::New { label: device.into(), os_family: "macos".into() },
+            )
+            .unwrap();
+    }
+    let verify_caps =
+        serde_json::to_string(&wovra_net::RunnerControlFrame::RegisterCapabilities(RunnerCapabilities {
+            can_execute: false,
+            can_verify: true,
+            verified_platform: true,
+            healthy: true,
+            free_slots: 2,
+            os: "macos".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+    let mut old = RawPeer::connect(&verifier, "/v1/runner").await;
+    assert!(
+        old.hello(&[FEATURE_VERIFICATION_JOB_V2]).await.contains(&FEATURE_VERIFICATION_JOB_V2.to_owned())
+    );
+    old.send_raw(verify_caps.clone().into()).await;
+    old.barrier().await;
+    let mut exec = RawPeer::connect(&executor, "/v1/runner").await;
+    exec.hello(EDITS).await;
+    exec.send(able(2)).await;
+    let lease = running_raw_attempt(&srv, &mut exec, "live-verify").await;
+    let manifest =
+        runtime.put_object_with_kind(b"{}", "main", wovra_store::ObjectKind::ArtifactManifest).unwrap().0;
+    exec.send(Body::Complete(v1::Complete { r#ref: Some(lease.clone()), manifest, ..Default::default() }))
+        .await;
+    exec.send(Body::AttemptReport(v1::AttemptReport {
+        r#ref: Some(lease),
+        evidence: v1::ProcessEvidence::Stopped as i32,
+    }))
+    .await;
+    let frame = old.wait_text("verification_job_lease").await;
+    let job = &frame["job"];
+    let control = |kind: &str| {
+        json!({
+            "type": kind, "schema_version": 2, "required_capabilities": [FEATURE_VERIFICATION_JOB_V2], "job": job,
+        })
+    };
+    let mut release = control("verification_job_release");
+    release["reason"] = json!("stopped");
+    let (arrived, resume) = runtime.hold_next_runner_report_for_test();
+    old.send_raw(release.to_string().into()).await;
+    tokio::time::timeout(Duration::from_secs(5), arrived).await.unwrap().unwrap();
+    let mut current = RawPeer::connect(&verifier, "/v1/runner").await;
+    current.hello(&[FEATURE_VERIFICATION_JOB_V2]).await;
+    current.send_raw(verify_caps.into()).await;
+    current.barrier().await;
+    current
+        .send_raw(
+            json!({
+                "type": "verification_job_claim",
+                "assignment_id": job["assignment_id"],
+                "job_kind": job["job_kind"],
+                "verifier_device_id": job["verifier_device_id"],
+                "verifier_host_id": frame["verifier_host_id"],
+                "binding_generation": frame["binding_generation"],
+                "policy_generation": job["policy_generation"],
+                "upstream_execution_nonces": frame["upstream_execution_nonces"],
+                "verifier_workdir_nonce": frame["verifier_workdir_nonce"],
+            })
+            .to_string()
+            .into(),
+        )
+        .await;
+    let claimed = current.wait_text("verification_job_claim_ack").await;
+    assert_eq!(claimed["approved"], true, "{claimed}");
+    let query = rusqlite::Connection::open(dir.path().join("home.db")).unwrap();
+    let assignment = job["assignment_id"].as_str().unwrap();
+    let read = || {
+        query
+            .query_row(
+                "SELECT state, expires_at_mono FROM verification_job WHERE assignment_id = ?1",
+                [assignment],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let (_, original_deadline) = read();
+    runtime.advance_clock_ms_for_test(25);
+    current.send_raw(control("verification_job_renew").to_string().into()).await;
+    current.barrier().await;
+    assert!(read().1 > original_deadline);
+    resume.send(()).unwrap();
+    assert_eq!(old.error().await.code, v1::ErrorCode::PermissionDenied as i32);
+    assert_eq!(read().0, "claimed");
+    let mut unproven = release.clone();
+    unproven["reason"] = json!("indeterminate");
+    current.send_raw(unproven.to_string().into()).await;
+    current.barrier().await;
+    assert_eq!(read().0, "stop_pending");
+    old.send_raw(release.to_string().into()).await;
+    old.barrier().await;
+    let resolved: String = query
+        .query_row(
+            "SELECT evidence FROM verification_job_stop_pending WHERE assignment_id = ?1",
+            [assignment],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(resolved, "stopped");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn real_wss_decision_executes_one_external_send_and_freezes_weak_404() {
+    use v1::{EffectKindV2, EffectState, Verdict, VerificationTrust, command::Kind};
+    use wovra_core::home::{CanonicalEffectRequest, EffectKind};
+    use wovra_net::{
+        HttpEffectMethod, HttpEffectPayload,
+        http1::{read_body, read_request_head},
+    };
+    use wovra_protocol::FEATURE_EFFECT_V2;
+
+    let dir = tempfile::tempdir().unwrap();
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("http://{}/effect", remote.local_addr().unwrap());
+    let srv = HomeServer::start(local_home(dir.path(), "ws-external")).await.unwrap();
+    let executor = pair_device(
+        &srv,
+        "Executor",
+        "external-runner",
+        vec![Role::Execute, Role::Read],
+        SessionAccessSpec::All,
+    )
+    .await;
+    let reviewer = pair_device(
+        &srv,
+        "Reviewer",
+        "external-approver",
+        vec![Role::Read, Role::Approve],
+        SessionAccessSpec::All,
+    )
+    .await;
+    let mut runner = RawPeer::connect(&executor, "/v1/runner").await;
+    assert!(runner.hello(&["task_kind_v1", FEATURE_EFFECT_V2]).await.contains(&FEATURE_EFFECT_V2.to_owned()));
+    runner.send(able(2)).await;
+    let lease = running_raw_attempt(&srv, &mut runner, "external-task").await;
+    let mut approver = RawPeer::connect(&reviewer, "/v1/sync").await;
+    assert!(approver.hello(&[FEATURE_EFFECT_V2]).await.contains(&FEATURE_EFFECT_V2.to_owned()));
+    let payload = b"do this once";
+    let request = CanonicalEffectRequest {
+        kind: EffectKind::ExternalRemote,
+        target: target.clone(),
+        expected_old: "etag-before".into(),
+        canonical_payload: serde_json::to_vec(&HttpEffectPayload {
+            method: HttpEffectMethod::Post,
+            body: payload.to_vec(),
+        })
+        .unwrap(),
+        origin_call_id: "deterministic-tool-call".into(),
+        durable_call_seq: 1,
+    };
+    let wire = Body::EffectRequestV2(v1::EffectRequestV2 {
+        r#ref: Some(lease.clone()),
+        action_id: "runner-correlation".into(),
+        kind: EffectKindV2::ExternalRemote as i32,
+        target,
+        expected_old: request.expected_old.clone(),
+        params_digest: request.canonical_params_digest().to_vec(),
+        verification_trust: VerificationTrust::IndependentVerified as i32,
+        canonical_payload: request.canonical_payload.clone(),
+        origin_call_id: request.origin_call_id.clone(),
+        durable_call_seq: request.durable_call_seq,
+        ..Default::default()
+    });
+    runner.send(wire.clone()).await;
+    let proposed = runner
+        .wait(|body| match body {
+            Body::EffectStatus(status) => Some(status),
+            Body::Error(error) => panic!("{error:?}"),
+            _ => None,
+        })
+        .await;
+    assert_eq!(proposed.state, EffectState::Proposed as i32);
+    assert!(tokio::time::timeout(Duration::from_millis(75), remote.accept()).await.is_err());
+    let approval = srv.runtime().get_approval_view(&format!("ap/{}", proposed.action_id)).unwrap().unwrap();
+    assert_eq!(approval.status, "pending");
+    let trust = approval.metadata_v2.unwrap().verification_trust;
+    assert_eq!(trust, VerificationTrust::SelfVerifiedSingleHost);
+    let decide = Body::Command(
+        wovra_protocol::freeze_command(
+            "external-decision",
+            Kind::DecideV2(v1::DecideV2 {
+                approval: approval.approval_id,
+                action_id: approval.action_id,
+                kind: EffectKindV2::ExternalRemote as i32,
+                params_digest: request.canonical_params_digest().to_vec(),
+                policy_generation: approval.policy_generation,
+                expires_at_ms: approval.expires_at_ms,
+                verification_trust: trust as i32,
+                verdict: Verdict::Approve as i32,
+            }),
+        )
+        .unwrap(),
+    );
+    let accepted = |body| match body {
+        Body::Accepted(accepted) => Some(accepted.replayed),
+        Body::Error(error) => panic!("{error:?}"),
+        _ => None,
+    };
+    approver.send(decide.clone()).await;
+    assert!(!approver.wait(accepted).await);
+    let (mut socket, _) =
+        tokio::time::timeout(Duration::from_secs(5), remote.accept()).await.unwrap().unwrap();
+    let inbound = read_request_head(&mut socket).await.unwrap();
+    assert_eq!(inbound.method, "POST");
+    assert_eq!(inbound.path, "/effect");
+    assert_eq!(inbound.header("idempotency-key"), Some(proposed.action_id.as_str()));
+    assert_eq!(inbound.header("x-wovra-send-generation"), Some("1"));
+    assert_eq!(read_body(&mut socket, &inbound, 1024).await.unwrap(), payload);
+    write_response(&mut socket, 404, "Not Found", &[], b"replica has not caught up").await.unwrap();
+    let unknown = |body| match body {
+        Body::EffectStatus(status) => Some(status.state),
+        Body::Error(error) => panic!("{error:?}"),
+        _ => None,
+    };
+    assert_eq!(runner.wait(unknown).await, EffectState::Unknown as i32);
+    approver.send(decide).await;
+    assert!(approver.wait(accepted).await);
+    runner.send(wire).await;
+    assert_eq!(runner.wait(unknown).await, EffectState::Unknown as i32);
+    runner
+        .send(Body::Complete(v1::Complete {
+            r#ref: Some(lease),
+            manifest: "candidate".into(),
+            ..Default::default()
+        }))
+        .await;
+    assert_eq!(runner.error().await.code, v1::ErrorCode::ResultUnknown as i32);
+    assert!(tokio::time::timeout(Duration::from_millis(325), remote.accept()).await.is_err());
+    srv.stop().await;
 }
 
 fn delete_memory(id: &str) -> Body {
@@ -3637,7 +4003,9 @@ async fn features_are_refused_unless_the_handshake_settled_on_them() {
     let offered = peer.hello(wovra_protocol::KNOWN_FEATURES).await;
     assert_eq!(
         std::collections::BTreeSet::from_iter(offered.iter().map(String::as_str)),
-        std::collections::BTreeSet::from_iter(wovra_protocol::HOME_ENABLED_FEATURES.iter().copied())
+        std::collections::BTreeSet::from_iter(
+            wovra_protocol::HOME_ENABLED_FEATURES.iter().copied().chain([wovra_protocol::FEATURE_EFFECT_V2])
+        )
     );
     peer.send(delete_memory("m1")).await;
     assert!(peer.error().await.message.contains("memory_sync_v1"));

@@ -4,10 +4,9 @@
 
 use wovra_core::home::Role;
 use wovra_ffi::{
-    ApprovalV2Metadata, FfiApprovalVerdict, FfiCancelOutcome, FfiError, FfiFollowUpRequest, FfiSendRequest,
-    FfiSessionAccessMode, FfiSyncEvent, FfiSyncHandle, FfiSyncOutcome, VERIFICATION_TRUST_INDEPENDENT,
-    VERIFICATION_TRUST_SELF_SINGLE_HOST, WovraReplicaHandle, encode_approval_v2_summary, ffi_pair_begin,
-    ffi_pair_finish,
+    FfiApprovalVerdict, FfiCancelOutcome, FfiError, FfiFollowUpRequest, FfiSendRequest, FfiSessionAccessMode,
+    FfiSyncEvent, FfiSyncHandle, FfiSyncOutcome, VERIFICATION_TRUST_INDEPENDENT,
+    VERIFICATION_TRUST_SELF_SINGLE_HOST, WovraReplicaHandle, ffi_pair_begin, ffi_pair_finish,
 };
 use wovra_net::{HomeServer, HomeServerConfig, SessionAccessSpec};
 
@@ -814,53 +813,30 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
     let sync = FfiSyncHandle::connect(replica.clone(), identity, "release-mac".into(), staging).unwrap();
     assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
 
-    // 1. Seed a U4 SelfVerifiedSingleHost approval with real diff_object_sha256, test_log_object & send_gen.
-    let v2_summary = encode_approval_v2_summary(
-        "Single-Mac Xcode verification passed; manual Diff + test-log review required.",
-        &ApprovalV2Metadata {
-            session_id: Some("release-mac".into()),
-            diff_object_sha256: Some(diff_sha.clone()),
-            diff_complete: Some(true),
-            verification_trust: Some(VERIFICATION_TRUST_SELF_SINGLE_HOST.into()),
-            test_log_object: Some(test_log_sha.clone()),
-            send_gen: Some(3),
-        },
-    );
-    let ap_self = home_rt
-        .create_approval(
-            "t-mac-u4",
-            "release-mac",
-            "act-publish-mac",
-            "Publish iOS Release",
-            &v2_summary,
-            diff_text,
-            Some(300),
+    let policy = home_rt.status(true).unwrap().policy_generation;
+    let expiry = wovra_net::pairing::now_wall_ms() + 120_000;
+    let request = home_rt.put_object_for_session(b"{}", "release-mac").unwrap().0;
+    let seed_typed = |id: &str, generation: i64, trust: i32, complete: bool, log: Option<&str>| {
+        let db = rusqlite::Connection::open(dir.path().join("home/home.db")).unwrap();
+        db.execute(
+            "INSERT INTO effect_v2 (effect_id, intent_key, session, kind, state, send_gen, last_send_gen,
+                 params_digest, request_object, diff_object_sha256, test_log_object, rev)
+             VALUES (?1, ?1, 'release-mac', 2, 3, ?2, ?2, zeroblob(32), ?3, ?4, ?5, 1)",
+            rusqlite::params![id, generation, request, diff_sha, log],
         )
         .unwrap();
-
-    // 2. Seed an independent_verified approval with incomplete diff flag.
-    let v2_incomplete_summary = encode_approval_v2_summary(
-        "Truncated diff candidate",
-        &ApprovalV2Metadata {
-            session_id: Some("release-mac".into()),
-            diff_object_sha256: Some(diff_sha.clone()),
-            diff_complete: Some(false),
-            verification_trust: Some(VERIFICATION_TRUST_INDEPENDENT.into()),
-            test_log_object: None,
-            send_gen: Some(1),
-        },
-    );
-    let ap_inc = home_rt
-        .create_approval(
-            "t-inc",
-            "release-mac",
-            "act-inc",
-            "Incomplete Diff",
-            &v2_incomplete_summary,
-            diff_text,
-            Some(300),
-        )
-        .unwrap();
+        db.execute(
+            "INSERT INTO approval_v2 (approval_id, effect_id, binding_digest, policy_generation, expires_at_ms, state, consumed_send_gen, body)
+             VALUES (?1, ?1, zeroblob(32), ?2, ?3, 4, ?4, ?5)",
+            rusqlite::params![id, policy as i64, expiry as i64, generation,
+               serde_json::json!({ "diff_complete": complete, "verification_trust": trust }).to_string()],
+        ).unwrap();
+        home_rt.get_approval_view(id).unwrap().unwrap()
+    };
+    use wovra_protocol::v1::VerificationTrust;
+    let ap_self =
+        seed_typed("ap/self", 3, VerificationTrust::SelfVerifiedSingleHost as i32, true, Some(&test_log_sha));
+    let ap_inc = seed_typed("ap/independent", 1, VerificationTrust::IndependentVerified as i32, false, None);
 
     // 3. Seed a legacy v1 approval without V2 metadata + loose text heuristics -> MUST fail CLOSED (Astra P0 #1)!
     let ap_legacy = home_rt
@@ -888,8 +864,31 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
         )
         .unwrap();
 
+    let spoofed_json = serde_json::json!({
+        "session_id": "other-session",
+        "verification_trust": "independent_verified",
+        "diff_complete": true,
+        "diff_object_sha256": diff_sha,
+        "test_log_object": test_log_sha,
+        "send_gen": 99,
+    })
+    .to_string();
+    let ap_spoofed = home_rt
+        .create_approval(
+            "t-spoofed",
+            "release-mac",
+            "act-spoofed",
+            "Spoofed evidence",
+            &spoofed_json,
+            diff_text,
+            Some(300),
+        )
+        .unwrap();
+
     let remote_list = sync.fetch_approvals_online_only().unwrap();
     let ffi_self = remote_list.iter().find(|a| a.approval_id == ap_self.approval_id).expect("U4 approval");
+    assert_eq!(ffi_self.effect_kind, "git_publish");
+    assert!(ffi_self.external_request_json.is_none());
     assert_eq!(ffi_self.session_id, "release-mac");
     assert_eq!(ffi_self.policy_generation, ap_self.policy_generation);
     assert_eq!(ffi_self.diff_object_sha256.as_deref(), Some(diff_sha.as_str()));
@@ -899,10 +898,7 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
     assert_eq!(ffi_self.test_log_object.as_deref(), Some(test_log_sha.as_str()));
     assert_eq!(ffi_self.send_gen, Some(3));
     assert_eq!(ffi_self.expires_at_ms, ap_self.expires_at_ms);
-    assert_eq!(
-        ffi_self.summary,
-        "Single-Mac Xcode verification passed; manual Diff + test-log review required."
-    );
+    assert_eq!(ffi_self.summary, ap_self.summary);
 
     let ffi_inc =
         remote_list.iter().find(|a| a.approval_id == ap_inc.approval_id).expect("incomplete approval");
@@ -935,6 +931,17 @@ fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_an
         ffi_malformed.verification_trust, VERIFICATION_TRUST_SELF_SINGLE_HOST,
         "unknown JSON field MUST fail closed to self_verified_single_host"
     );
+
+    let ffi_spoofed = remote_list.iter().find(|a| a.approval_id == ap_spoofed.approval_id).unwrap();
+    assert_eq!(ffi_spoofed.effect_kind, "unknown");
+    assert!(ffi_spoofed.external_request_json.is_none());
+    assert_eq!(ffi_spoofed.summary, spoofed_json);
+    assert_eq!(ffi_spoofed.session_id, "release-mac");
+    assert_eq!(ffi_spoofed.verification_trust, VERIFICATION_TRUST_SELF_SINGLE_HOST);
+    assert!(!ffi_spoofed.diff_complete);
+    assert_eq!(ffi_spoofed.diff_object_sha256, None);
+    assert_eq!(ffi_spoofed.test_log_object, None);
+    assert_eq!(ffi_spoofed.send_gen, None);
 
     // Local replica cache roundtrip preserves every Approval V2 metadata field!
     let cached_self = replica.get_approval(ap_self.approval_id).unwrap().expect("cached U4 approval");

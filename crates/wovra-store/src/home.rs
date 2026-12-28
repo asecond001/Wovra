@@ -8,8 +8,8 @@ use std::{
 use wovra_core::{
     Now,
     home::{
-        Access, Approval, Change, Clearance, Decision, Device, Effect, HomeState, Identity, Input, Task,
-        is_terminal,
+        Access, Approval, Change, Clearance, Decision, Device, Effect, HomeState, Identity, Input, Receipt,
+        Role, Task, is_terminal,
     },
 };
 use wovra_protocol::{
@@ -21,6 +21,25 @@ use wovra_protocol::{
 };
 
 pub(crate) const M2_EXTRA_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS external_effect_origin (
+    task_id TEXT NOT NULL,
+    origin_call_id TEXT NOT NULL,
+    durable_call_seq INTEGER NOT NULL,
+    effect_id TEXT NOT NULL UNIQUE REFERENCES effect_v2(effect_id),
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, origin_call_id, durable_call_seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS home_relay_state (
+    home_id TEXT PRIMARY KEY,
+    sync_seq INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS home_relay_ticket (
+    home_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    device_id TEXT,
+    body TEXT NOT NULL,
+    PRIMARY KEY (home_id, ticket_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pairing_invite (
     invite_id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
@@ -479,6 +498,8 @@ impl HomeDb {
         )?;
 
         let mut state = load(&tx)?;
+        tx.execute("UPDATE effect_v2 SET state = 4, rev = rev + 1 WHERE kind = 1 AND state = 3", [])?;
+        crate::effect_exec::restore_external_send_fences(&tx, &mut state)?;
         let input = if state.workspace.is_none() {
             let (ws, devices) = init_if_empty();
             Input::Init { workspace: Box::new(ws), devices }
@@ -571,6 +592,58 @@ impl HomeDb {
         self.handle_inner(input, None, None, now)
     }
 
+    /// Fences a Submit before the caller consults dynamic project policy or its Git worktree.
+    pub fn preflight_submit(
+        &mut self,
+        who: &Identity,
+        frame: &v1::CommandFrame,
+        session: &str,
+    ) -> Result<(bool, Option<Decision>)> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let input = || Input::Message { from: who.clone(), body: Body::Command(frame.clone()) };
+        if self.state.ws().mode != HomeMode::Active {
+            return Ok((false, Some(self.state.decide(&input(), Now::default()))));
+        }
+        let Some(device) = self.state.active_device(who) else {
+            return Ok((false, Some(self.state.decide(&input(), Now::default()))));
+        };
+        let body: Option<String> = tx
+            .query_row(
+                "SELECT body FROM receipt WHERE device = ?1 AND command_id = ?2",
+                params![who.device, frame.command_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let receipt = body.as_deref().map(serde_json::from_str::<Receipt>).transpose()?;
+        let cached = self.state.receipts.get(&(who.device.clone(), frame.command_id.clone()));
+        if receipt.as_ref() != cached {
+            return Err(StoreError::Corrupt("Submit receipt disagrees with the durable record".into()));
+        }
+        if receipt.is_some() {
+            // Decide checks the original frame digest and the receipt's visibility using the same identity.
+            return Ok((false, Some(self.state.decide(&input(), Now::default()))));
+        }
+        Ok((device.roles.contains(&Role::Submit) && device.access.covers(session), None))
+    }
+
+    /// Resolves session ownership from the authoritative task row on a cache miss.
+    pub fn task_session(&self, task_id: &str) -> Result<Option<String>> {
+        if let Some(task) = self.state.tasks.get(task_id) {
+            return Ok(Some(task.session.clone()).filter(|session| !session.is_empty()));
+        }
+        let body: Option<String> = self
+            .conn
+            .query_row("SELECT body FROM task WHERE id = ?1", [task_id], |row| row.get(0))
+            .optional()?;
+        Ok(body
+            .as_deref()
+            .map(serde_json::from_str::<Task>)
+            .transpose()?
+            .filter(|task| task.id == task_id && !task.session.is_empty())
+            .map(|task| task.session))
+    }
+
     /// Executes `Submit` / `SubmitEnriched` inside ONE `BEGIN IMMEDIATE` transaction, atomically
     /// persisting `frozen_payload` (if provided) and `INSERT OR IGNORE INTO m3_task_meta` ONLY
     /// when `self.state.decide` actually created the new `Change::Task` (P0-4 + P1-7).
@@ -618,6 +691,8 @@ impl HomeDb {
             }
             other => other,
         };
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
         let mut d = self.state.decide(input, now);
         let mut frozen_obj: Option<(String, u64, String, u64)> = None;
         if let Some((task_id, session, payload_bytes)) = frozen_payload {
@@ -626,7 +701,8 @@ impl HomeDb {
             });
             if task_created {
                 let digest = self.objects.put(payload_bytes)?;
-                let generation = self.session_feed_generation(session);
+                let feed = Feed::session(session).to_string();
+                let generation = self.state.feeds.get(&feed).map_or(1, |feed| feed.generation);
                 for c in &mut d.changes {
                     if let Change::Task(t) = c
                         && t.id == task_id
@@ -653,8 +729,6 @@ impl HomeDb {
                 && d.changes.iter().any(|c| matches!(c, Change::Task(t) if t.id == m.task_id))
         });
         if d.changes.iter().any(|c| !matches!(c, Change::Liveness(..))) {
-            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            verify_run_gen(&tx, self.run_gen)?;
             if let Some((ref digest, size, ref session, generation)) = frozen_obj {
                 tx.execute(
                     "INSERT OR IGNORE INTO object (digest, size) VALUES (?1, ?2)",
@@ -747,7 +821,7 @@ impl HomeDb {
                 Body::Error(v1::Error {
                     code: ErrorCode::Unsupported as i32,
                     ref_id: f.command_id.clone(),
-                    message: "legacy one-step ConfirmIsolation is disabled for restored Homes; complete record_isolation_proof_tx, reconcile_restored_state_tx, and activate_restored_home_tx".into(),
+                    message: "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
                     ..Default::default()
                 }),
             )],
@@ -1049,7 +1123,7 @@ impl HomeDb {
                     Body::Error(v1::Error {
                         code: ErrorCode::Unsupported as i32,
                         ref_id,
-                        message: "legacy one-step ConfirmIsolation is disabled for restored Homes; complete record_isolation_proof_tx, reconcile_restored_state_tx, and activate_restored_home_tx".into(),
+                        message: "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
                         ..Default::default()
                     }),
                 )],
@@ -1986,8 +2060,25 @@ impl HomeDb {
             &[(String, String)],
         ) -> std::result::Result<(String, Device, Vec<(String, String)>, R), StoreError>,
     ) -> Result<R> {
+        self.approve_pairing_with_relay_tx(pairing_id, now, None, plan)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn approve_pairing_with_relay_tx<R>(
+        &mut self,
+        pairing_id: &str,
+        now: Now,
+        relay_record: Option<(&str, &str)>,
+        plan: impl FnOnce(
+            &str,
+            &[(String, String)],
+        ) -> std::result::Result<(String, Device, Vec<(String, String)>, R), StoreError>,
+    ) -> Result<R> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_run_gen(&tx, self.run_gen)?;
+        if self.state.ws().mode != v1::HomeMode::Active {
+            return Err(StoreError::Corrupt("only an active Home can approve pairing".into()));
+        }
         let all_rows: Vec<(String, String)> = {
             let mut st = tx.prepare_cached("SELECT pairing_id, body FROM pairing_session")?;
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -2021,9 +2112,77 @@ impl HomeDb {
                 params![pid, body],
             )?;
         }
+        if let Some((ticket, body)) = relay_record {
+            tx.execute(
+                "INSERT INTO home_relay_ticket VALUES (?1, ?2, ?3, ?4)",
+                params![self.state.ws().home_id, ticket, device.id, body],
+            )?;
+        }
         tx.commit()?;
         d.changes.iter().for_each(|c| self.state.apply(c));
         Ok(out)
+    }
+
+    pub fn initialize_relay_state(&mut self) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let home = &self.state.ws().home_id;
+        tx.execute("INSERT OR IGNORE INTO home_relay_state (home_id) VALUES (?1)", [home])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn next_relay_sync_seq(&mut self) -> Result<u64> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let sequence: i64 = tx.query_row(
+            "UPDATE home_relay_state SET sync_seq = sync_seq + 1 WHERE home_id = ?1 RETURNING sync_seq",
+            [&self.state.ws().home_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(sequence as u64)
+    }
+
+    pub fn check_relay_writer(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        verify_run_gen(&tx, self.run_gen)?;
+        Ok(())
+    }
+
+    pub fn save_pairing_relay_ticket(&mut self, ticket: &str, body: &str) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        if self.state.ws().mode != v1::HomeMode::Active {
+            return Err(StoreError::Corrupt("only an active Home can issue relay tickets".into()));
+        }
+        tx.execute(
+            "INSERT INTO home_relay_ticket VALUES (?1, ?2, NULL, ?3)",
+            params![self.state.ws().home_id, ticket, body],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn relay_ticket_snapshot(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT ticket_id, device_id, body FROM home_relay_ticket WHERE home_id = ?1 ORDER BY ticket_id",
+        )?;
+        let rows = statement.query_map([&self.state.ws().home_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut revoked = Vec::new();
+        let mut active = Vec::new();
+        for row in rows {
+            let (ticket, device, body) = row?;
+            if device.as_ref().is_some_and(|device| self.state.devices.get(device).is_none_or(|d| d.revoked))
+            {
+                revoked.push(ticket);
+            } else {
+                active.push(body);
+            }
+        }
+        Ok((revoked, active))
     }
 
     /// Atomically verifies inside ONE `BEGIN IMMEDIATE` transaction that `pairing_id` is still
@@ -2701,5 +2860,6 @@ pub(crate) fn load(conn: &Connection) -> Result<HomeState> {
             digest: digest.try_into().map_err(|_| StoreError::Corrupt("chunk digest".into()))?,
         });
     }
+    crate::jobs::load_host_bindings(conn, &mut s)?;
     Ok(s)
 }

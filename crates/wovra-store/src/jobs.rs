@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use wovra_core::{
     Now,
-    home::{Change, Decision, HomeState, Input, Role},
+    home::{Change, Decision, HomeState, HostBinding, Input, Role},
 };
 use wovra_protocol::{
     hex, sha256, unhex,
@@ -257,6 +257,21 @@ pub struct VerificationJobLease {
     pub trust: VerificationTrust,
 }
 
+/// Frozen identity and verified device/host facts for an assigned job.
+pub struct VerificationAssignmentView {
+    pub identity: VerificationJobIdentity,
+    pub session: String,
+    pub input_object: String,
+    pub allowed_paths: Vec<String>,
+    pub workdir_nonce: String,
+    pub verifier_host_id: String,
+    pub binding_generation: u64,
+    pub upstream_host_ids: BTreeSet<String>,
+    pub upstream_execution_nonces: Vec<String>,
+    pub first_upstream_device: Option<String>,
+    pub self_verify_grant: Option<Value>,
+}
+
 /// Whom to tell that an assignment is over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelTarget {
@@ -370,7 +385,7 @@ pub struct WorkspacePolicy {
 
 /// Which machine a device runs on. Only an administrator says so; the fingerprint can show that
 /// two devices share a machine, never that they do not.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceHost {
     pub device_id: String,
     pub host_id: String,
@@ -378,7 +393,7 @@ pub struct DeviceHost {
     pub binding_gen: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostChoice {
     /// The administrator confirmed that this is another physical machine.
     New {
@@ -891,11 +906,51 @@ fn upstream_hosts(conn: &Connection, job_id: &str) -> Result<Option<BTreeSet<Str
             None => return Ok(None),
         };
     }
+    let frozen: Option<(String, String, u64)> = conn
+        .query_row(
+            "SELECT json_extract(a.body, '$.runner'), json_extract(a.body, '$.host_id'),
+                json_extract(a.body, '$.host_binding_gen')
+         FROM verification_job j JOIN attempt a ON a.id = j.attempt_id WHERE j.job_id = ?1",
+            [job_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, Option<i64>>(2)?.unwrap_or_default() as u64,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((device, host, generation)) = frozen
+        && !host.is_empty()
+        && host_of(conn, &device)? != Some((host, generation))
+    {
+        return Ok(None);
+    }
     Ok((!hosts.is_empty()).then_some(hosts))
 }
 
-/// The only place that decides who may verify what. It answers two different questions: which
-/// machines could do it independently, and whether this workspace has a single Mac at all.
+pub(crate) fn load_host_bindings(conn: &Connection, state: &mut HomeState) -> Result<()> {
+    let mut statement = conn.prepare_cached(
+        "SELECT d.device_id, d.host_id, d.binding_gen, h.os_family FROM device_host d JOIN host h USING (host_id)",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(HostBinding {
+            device: row.get(0)?,
+            host_id: row.get(1)?,
+            binding_gen: row.get::<_, i64>(2)? as u64,
+            is_mac: row.get::<_, String>(3)? == "macos",
+            can_verify: false,
+            history_access: false,
+        })
+    })?;
+    for binding in rows {
+        let binding = binding?;
+        state.unified.hosts.insert(binding.device.clone(), binding);
+    }
+    Ok(())
+}
+
 fn eligibility(
     conn: &Connection,
     state: &HomeState,
@@ -918,7 +973,7 @@ fn eligibility(
         }
         let Some((h, _)) = host_of(conn, &o.device_id)? else { continue };
         independent |= !upstream.contains(&h);
-        if o.is_mac {
+        if o.is_mac && state.unified.hosts.get(&o.device_id).is_some_and(|binding| binding.is_mac) {
             macs.insert(h);
         }
     }
@@ -1794,41 +1849,55 @@ fn check_result(
                     Ok(bytes) => serde_json::from_slice(&bytes)?,
                     Err(_) => return Ok(Err("the manifest is not available".into())),
                 };
-                let commit = text(&manifest, "result_commit_or_patch")
-                    .or(text(&manifest, "result_commit"))
-                    .filter(|s| is_commit(s));
-                need!(
-                    commit.is_some() && text(result, "result_commit") == commit,
-                    "result_commit differs from the manifest"
-                );
-                let commit = commit.unwrap();
-                let obj_fmt = match resolve_object_format(tx, objects, job, &input, commit)? {
-                    Ok(fmt) => fmt,
-                    Err(why) => return Ok(Err(why)),
-                };
-                let Some(res_tree) = text(result, "tree_sha").filter(|s| is_commit_for_format(s, obj_fmt))
-                else {
-                    return Ok(Err(format!("tree_sha is missing or not a valid {obj_fmt} OID")));
-                };
-                if let Some(m_tree) = text(&manifest, "tree_sha") {
-                    need!(res_tree == m_tree, "tree_sha differs from the manifest");
-                }
-                // Verify frozen baseline_commit (from frozen input or baseline_manifest object).
                 let frozen_baseline = text(&input, "baseline_commit").map(str::to_owned).or_else(|| {
                     let bm_sha = text(&input, "baseline_manifest_sha256")?;
                     let bm_bytes = objects.get(bm_sha).ok()?;
                     let bm_val: Value = serde_json::from_slice(&bm_bytes).ok()?;
                     text(&bm_val, "baseline_commit").map(str::to_owned)
                 });
-                let Some(expected_baseline) =
-                    frozen_baseline.as_deref().filter(|s| is_commit_for_format(s, obj_fmt))
-                else {
-                    return Ok(Err(format!(
-                        "frozen baseline_commit is missing or not a valid {obj_fmt} OID"
-                    )));
-                };
+                let artifact = text(&manifest, "result_commit_or_patch").or(text(&manifest, "result_commit"));
+                if text(&manifest, "handoff_kind") == Some("restricted_snapshot") {
+                    need!(
+                        input["history_access"].as_bool() == Some(false),
+                        "job did not freeze a restricted snapshot"
+                    );
+                    let sha = text(&manifest, "bundle_or_patch_object").filter(|s| is_object_digest(s));
+                    need!(
+                        sha.is_some() && sha == artifact && sha == text(result, "result_commit"),
+                        "restricted snapshot digest differs from the manifest"
+                    );
+                    need!(absent(&["tree_sha"]), "a restricted snapshot has no Git tree OID");
+                    need!(
+                        frozen_baseline.as_deref().is_some_and(is_commit)
+                            && text(&manifest, "baseline_commit") == frozen_baseline.as_deref(),
+                        "restricted snapshot differs from the frozen baseline"
+                    );
+                } else {
+                    let commit = artifact.filter(|s| is_commit(s));
+                    need!(
+                        commit.is_some() && text(result, "result_commit") == commit,
+                        "result_commit differs from the manifest"
+                    );
+                    let commit = commit.unwrap();
+                    let obj_fmt = match resolve_object_format(tx, objects, job, &input, commit)? {
+                        Ok(fmt) => fmt,
+                        Err(why) => return Ok(Err(why)),
+                    };
+                    let Some(res_tree) =
+                        text(result, "tree_sha").filter(|s| is_commit_for_format(s, obj_fmt))
+                    else {
+                        return Ok(Err(format!("tree_sha is missing or not a valid {obj_fmt} OID")));
+                    };
+                    if let Some(m_tree) = text(&manifest, "tree_sha") {
+                        need!(res_tree == m_tree, "tree_sha differs from the manifest");
+                    }
+                    need!(
+                        frozen_baseline.as_deref().is_some_and(|s| is_commit_for_format(s, obj_fmt)),
+                        "frozen baseline_commit is missing or not a valid OID"
+                    );
+                }
                 need!(
-                    text(result, "baseline_commit") == Some(expected_baseline),
+                    text(result, "baseline_commit") == frozen_baseline.as_deref(),
                     "baseline_commit differs from frozen baseline"
                 );
                 // Verify frozen template_digest.
@@ -2104,6 +2173,7 @@ impl HomeDb {
         audit(&tx, now, operator, "bind_device_host", device_id, true, &host_id)?;
         commit(tx, self.fault)?;
         self.state.apply(&change);
+        load_host_bindings(&self.conn, &mut self.state)?;
         Ok(Ok(DeviceHost {
             device_id: device_id.to_owned(),
             host_id,
@@ -2262,6 +2332,76 @@ impl HomeDb {
         audit(&tx, now, "home", "job_create", &job.job_id, true, job.job_kind.as_str())?;
         commit(tx, self.fault)?;
         Ok(Ok(()))
+    }
+
+    pub fn verification_assignment_identity(
+        &self,
+        assignment_id: &str,
+    ) -> Result<Option<VerificationJobIdentity>> {
+        Ok(load_job(&self.conn, "assignment_id", assignment_id)?
+            .as_ref()
+            .map(|job| identity_of(job, &self.state.ws().home_id)))
+    }
+
+    pub fn verification_assignment_view(
+        &self,
+        assignment_id: &str,
+    ) -> Result<Option<VerificationAssignmentView>> {
+        let Some(job) = load_job(&self.conn, "assignment_id", assignment_id)? else {
+            return Ok(None);
+        };
+        let Some((session, workdir_nonce, verifier)) = session_of(&self.conn, &self.state, &job)?
+            .zip(job.workdir_nonce.clone())
+            .zip(job.verifier_device_id.as_deref())
+            .map(|((s, w), v)| (s, w, v))
+        else {
+            return Ok(None);
+        };
+        let Some((verifier_host_id, binding_generation)) = host_of(&self.conn, verifier)? else {
+            return Ok(None);
+        };
+        let Some(upstream_host_ids) = upstream_hosts(&self.conn, &job.job_id)? else {
+            return Ok(None);
+        };
+        let paths: String = self.conn.query_row(
+            "SELECT allowed_paths_json FROM verification_job_scope WHERE job_id = ?1",
+            [&job.job_id],
+            |row| row.get(0),
+        )?;
+        let grant: Option<(String, Vec<u8>)> = self.conn.query_row(
+            "SELECT grant_id, toolchain_digest FROM self_verify_grant WHERE assignment_id = ?1 AND state IN ('issued', 'claimed')",
+            [assignment_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let upstream_execution_nonces = execution_nonces(&self.conn, &job)?.unwrap_or_default();
+        let self_verify_grant = grant.map(|(grant_id, toolchain)| {
+            serde_json::json!({
+                "grant_id": grant_id,
+                "assignment_id": assignment_id,
+                "job_kind": job.job_kind,
+                "verifier_device_id": verifier,
+                "host_id": verifier_host_id,
+                "binding_generation": binding_generation,
+                "policy_generation": job.policy_generation,
+                "trusted_toolchain_digest": hex(&toolchain),
+                "upstream_host_ids": upstream_host_ids,
+                "upstream_execution_nonces": upstream_execution_nonces,
+                "verifier_workdir_nonce": workdir_nonce,
+            })
+        });
+        Ok(Some(VerificationAssignmentView {
+            identity: identity_of(&job, &self.state.ws().home_id),
+            session,
+            input_object: job.input_object,
+            allowed_paths: serde_json::from_str(&paths)?,
+            workdir_nonce,
+            verifier_host_id,
+            binding_generation,
+            upstream_host_ids,
+            upstream_execution_nonces,
+            first_upstream_device: upstream_devices(&self.conn, &job.job_id)?.into_iter().next(),
+            self_verify_grant,
+        }))
     }
 
     pub fn verification_job(&self, job_id: &str) -> Result<Option<VerificationJob>> {
@@ -2745,6 +2885,19 @@ impl HomeDb {
         evidence: ReleaseEvidence,
         now: Now,
     ) -> Result<ReleaseOutcome> {
+        self.release_verification_job_for_connection(assignment_id, job_gen, device, evidence, true, now)
+    }
+
+    /// A superseded connection can settle an already-recorded stop, but cannot create one.
+    pub fn release_verification_job_for_connection(
+        &mut self,
+        assignment_id: &str,
+        job_gen: u64,
+        device: &str,
+        evidence: ReleaseEvidence,
+        owns_live_connection: bool,
+        now: Now,
+    ) -> Result<ReleaseOutcome> {
         let denied = |why: &str| Ok(ReleaseOutcome::Refused(JobRefusal::PermissionDenied(why.into())));
         if !self.state.devices.contains_key(device) {
             return denied("unknown device");
@@ -2759,6 +2912,9 @@ impl HomeDb {
                 && job.verifier_device_id.as_deref() == Some(device)
                 && job.job_gen == job_gen
             {
+                if !owns_live_connection {
+                    return denied("a newer Runner connection owns the live verification assignment");
+                }
                 seal(&tx, &job, "released", now)?;
                 stop = load_stop(&tx, assignment_id)?;
             }
@@ -3069,6 +3225,21 @@ fn apply_verdict(
     for c in &d.changes {
         persist(tx, c, now)?;
     }
+    let verification_status = if outcome != "passed" {
+        "failed"
+    } else if receipt_trust(tx, job.assignment_id.as_deref().unwrap_or_default())?
+        == Some(VerificationTrust::IndependentVerified)
+    {
+        "verified"
+    } else {
+        // A legacy CAS path cannot publish a self-verified result.
+        "self_verified_single_host"
+    };
+    tx.execute(
+        "UPDATE m3_task_meta SET body = json_set(body, '$.verification_status', ?2, '$.verifier_runner', ?3)
+         WHERE task_id = ?1",
+        params![task, verification_status, job.verifier_device_id],
+    )?;
     left_verifying(tx, task, "verified", now)?;
     Ok(Some(d))
 }

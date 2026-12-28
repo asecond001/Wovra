@@ -1,5 +1,17 @@
 import Foundation
 
+private enum RelayTrust {
+    static func bundledCA() throws -> String? {
+        if let override = ProcessInfo.processInfo.environment["WOVRA_RELAY_CA_FILE"] {
+            return try String(contentsOfFile: override, encoding: .utf8)
+        }
+        guard let resource = Bundle.main.url(forResource: "WovraRelayCA", withExtension: "pem") else {
+            return nil
+        }
+        return try String(contentsOf: resource, encoding: .utf8)
+    }
+}
+
 /// Production UniFFI pairing provider directly invoking Rust `wovra-net` / `wovra-ffi`
 /// (`ffiPairBegin` and `ffiPairFinish`) off the main thread.
 final class LiveFfiPairingProvider: WovraPairingProvider {
@@ -10,7 +22,11 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
             queue.async {
                 assert(!Thread.isMainThread, "LiveFfiPairingProvider.beginPairing must never run on main thread")
                 do {
-                    let s = try ffiPairBegin(qrPayload: qrPayload, deviceName: deviceName)
+                    let qr = (try? JSONSerialization.jsonObject(with: Data(qrPayload.utf8))) as? [String: Any]
+                    let version2 = (qr?["v"] as? Int) == 2
+                    let s = try version2
+                        ? ffiPairBeginV2(qrPayload: qrPayload, deviceName: deviceName, relayCaPem: RelayTrust.bundledCA())
+                        : ffiPairBegin(qrPayload: qrPayload, deviceName: deviceName)
                     cont.resume(returning: PairingSessionInfo(
                         pairingId: s.pairingId,
                         workspace: s.workspace,
@@ -19,7 +35,9 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
                         pairingAddr: s.pairingAddr,
                         syncAddr: s.syncAddr,
                         clientKeyPem: s.clientKeyPem,
-                        expiresAtMs: s.expiresAtMs
+                        expiresAtMs: s.expiresAtMs,
+                        receiptAckRequired: version2,
+                        relay: s.relay
                     ))
                 } catch {
                     cont.resume(throwing: LiveFfiErrorMapper.map(error))
@@ -33,17 +51,17 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
             queue.async {
                 assert(!Thread.isMainThread, "LiveFfiPairingProvider.finishPairing must never run on main thread")
                 do {
-                    let ffiSession = FfiPairingSession(
-                        pairingId: session.pairingId,
-                        workspace: session.workspace,
-                        homeCertFp: session.homeCertFp,
-                        shortCode: session.shortCode,
-                        pairingAddr: session.pairingAddr,
-                        syncAddr: session.syncAddr,
-                        clientKeyPem: session.clientKeyPem,
-                        expiresAtMs: session.expiresAtMs
-                    )
-                    let id = try ffiPairFinish(session: ffiSession)
+                    let ffiSession = Self.nativeSession(session)
+                    let id: FfiPairedIdentity
+                    let routeTicket: String?
+                    if session.receiptAckRequired {
+                        let credentials = try ffiPairPickupV2(session: ffiSession, relayCaPem: RelayTrust.bundledCA())
+                        id = credentials.identity
+                        routeTicket = credentials.deviceRouteTicket
+                    } else {
+                        id = try ffiPairFinish(session: ffiSession)
+                        routeTicket = nil
+                    }
                     cont.resume(returning: PairedIdentity(
                         workspace: id.workspace,
                         deviceId: id.deviceId,
@@ -51,7 +69,10 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
                         clientCertPem: id.clientCertPem,
                         clientKeyPem: id.clientKeyPem,
                         syncAddr: id.syncAddr,
-                        homeCertFp: id.homeCertFp
+                        homeCertFp: id.homeCertFp,
+                        deviceRouteTicket: routeTicket,
+                        relayURL: id.relay?.relayUrl,
+                        relayHomeRouteID: id.relay?.homeRouteId
                     ))
                 } catch {
                     cont.resume(throwing: LiveFfiErrorMapper.map(error))
@@ -59,6 +80,35 @@ final class LiveFfiPairingProvider: WovraPairingProvider {
             }
         }
     }
+
+    func acknowledgePairing(session: PairingSessionInfo) async throws {
+        guard session.receiptAckRequired else { return }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try ffiPairAckV2(session: Self.nativeSession(session), relayCaPem: RelayTrust.bundledCA())
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error))
+                }
+            }
+        }
+    }
+
+    private static func nativeSession(_ session: PairingSessionInfo) -> FfiPairingSession {
+        FfiPairingSession(
+            pairingId: session.pairingId,
+            workspace: session.workspace,
+            homeCertFp: session.homeCertFp,
+            shortCode: session.shortCode,
+            pairingAddr: session.pairingAddr,
+            syncAddr: session.syncAddr,
+            clientKeyPem: session.clientKeyPem,
+            expiresAtMs: session.expiresAtMs,
+            relay: session.relay
+        )
+    }
+
 }
 
 /// Production UniFFI sync transport directly wrapping `FfiSyncHandle`.
@@ -122,6 +172,13 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                     let prev = self.snapshotHandles().sync
                     prev?.disconnect()
 
+                    let relay: FfiRelayCredential?
+                    if let url = identity.relayURL, let route = identity.relayHomeRouteID,
+                       let ticket = identity.deviceRouteTicket {
+                        relay = FfiRelayCredential(relayUrl: url, homeRouteId: route, ticket: ticket)
+                    } else {
+                        relay = nil
+                    }
                     let ffiIdentity = FfiPairedIdentity(
                         workspace: identity.workspace,
                         deviceId: identity.deviceId,
@@ -129,7 +186,9 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
                         clientCertPem: identity.clientCertPem,
                         clientKeyPem: identity.clientKeyPem,
                         syncAddr: identity.syncAddr,
-                        homeCertFp: identity.homeCertFp
+                        homeCertFp: identity.homeCertFp,
+                        relay: relay,
+                        relayCaPem: try RelayTrust.bundledCA()
                     )
                     let newSync = try FfiSyncHandle.connect(
                         client: client,
@@ -521,6 +580,8 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
             diffPreview: a.diffPreview,
             paramsDigestHex: a.paramsDigestHex,
             policyGeneration: a.policyGeneration,
+            effectKind: ApprovalEffectKind(rawValue: a.effectKind) ?? .unknown,
+            externalRequestJSON: a.externalRequestJson,
             diffObjectSha256: a.diffObjectSha256,
             diffComplete: a.diffComplete,
             verificationTrust: a.verificationTrust,

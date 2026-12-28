@@ -10,19 +10,24 @@
 pub mod admin_client;
 pub mod client;
 pub mod discovery;
+pub mod effect_exec;
 pub mod error;
 pub mod http1;
 pub mod pairing;
 pub mod pki;
+pub mod relay_transport;
 pub mod runner_job;
 pub mod runner_proto;
 pub mod server;
 
 pub use admin_client::{
-    UploadResumeStatus, admin_approve_pairing, admin_confirm_isolation, admin_create_invite,
-    admin_get_task_payload, admin_home_status, admin_list_m3_tasks, admin_list_pending_pairings,
-    admin_list_runners, admin_precheck_isolation, admin_submit_m3_task, fetch_signed_home_declaration,
-    observe_signed_home_over_mtls, query_upload_status_mtls,
+    UploadResumeStatus, admin_activate_restored_home, admin_approve_pairing, admin_bind_runner_host,
+    admin_confirm_isolation, admin_create_invite, admin_create_invite_v2, admin_get_task_payload,
+    admin_home_status, admin_list_m3_tasks, admin_list_pending_pairings, admin_list_runners,
+    admin_precheck_isolation, admin_reconcile_restored_state, admin_record_isolation_proof,
+    admin_record_restore_resolution, admin_submit_m3_task, fetch_signed_home_declaration,
+    fetch_verification_job_object, observe_signed_home_over_mtls, query_upload_status_mtls,
+    runner_host_binding, upload_verification_job_log,
 };
 pub use client::{
     DEFAULT_GRANT_REFRESH_MARGIN_MS, DEFAULT_OFFLINE_GRANT_TTL_MS, DirectoryPagePauseHook, FetchedObject,
@@ -32,23 +37,27 @@ pub use client::{
     upload_object_chunked_from_cancellable, upload_object_mtls,
 };
 pub use discovery::{BONJOUR_SERVICE_TYPE, DiscoveryBeacon};
+pub use effect_exec::{ExternalEffectExecutor, HttpEffectMethod, HttpEffectPayload};
 pub use error::{NetError, Result};
 pub use http1::OBJECT_CHUNK_BYTES;
 pub use pairing::{
-    CreatedInvite, PairedIdentity, PairingSession, PendingPairingSummary, QrPairingPayload, RateLimitConfig,
-    compute_short_code, pair_begin, pair_finish, pair_finish_with_timeout,
+    CreatedInvite, PairedCredentialsV2, PairedIdentity, PairingEndpoints, PairingRelayEndpoint,
+    PairingSession, PendingPairingSummary, QrPairingPayload, QrPayloadV2, RateLimitConfig,
+    compute_short_code, pair_ack_v2, pair_begin, pair_begin_v2, pair_finish, pair_finish_v2,
+    pair_finish_with_timeout, pair_pickup_v2,
 };
 pub use pki::{
     HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, cert_fingerprint_der,
     detect_lan_ipv4, extract_device_identity,
 };
+pub use relay_transport::{RelayCredential, RelayRoute, RouteSelector, Transport};
 pub use runner_job::{
     ERR_EMPTY_WRITE_SUBSET, ERR_TASK_KIND_MISMATCH, ERR_UNSAFE_PATH, RUNNER_PROTO_SCHEMA_VERSION_V2,
     ResultKindSpec, RunnerControlFrameV2, RunnerControlMessage, RunnerFrameError, TaskKindSpec,
-    VerificationJobCancel, VerificationJobIdentity, VerificationJobKind, VerificationJobLease,
-    VerificationJobRelease, VerificationJobReleaseReason, VerificationJobRenew, VerificationJobReport,
-    VerificationJobReportAck, VerificationTrustLevel, WritePolicySpec, decode_runner_control,
-    validate_runner_frame_capabilities,
+    VerificationJobCancel, VerificationJobClaim, VerificationJobClaimAck, VerificationJobIdentity,
+    VerificationJobKind, VerificationJobLease, VerificationJobRelease, VerificationJobReleaseReason,
+    VerificationJobRenew, VerificationJobReport, VerificationJobReportAck, VerificationReportProof,
+    VerificationTrustLevel, WritePolicySpec, decode_runner_control, validate_runner_frame_capabilities,
 };
 pub use runner_proto::{
     IsolationLevel, M3TaskPayload, M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, NetworkMode,
@@ -59,3 +68,4 @@ pub use server::{
     AuthorizedSessionsReply, DeviceSummary, FeedHead, HomeRuntime, HomeServer, HomeServerConfig, HomeStatus,
     LOCAL_OPERATOR_DEVICE, NarrowedFromAllEvent, SessionAccessSpec, parse_role, role_to_str,
 };
+pub use wovra_relay::TicketPurpose;

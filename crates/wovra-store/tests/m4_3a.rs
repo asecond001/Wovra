@@ -260,6 +260,11 @@ fn make_task(
 }
 
 fn insert_verifying_task(db: &mut HomeDb, task_id: &str, session: &str, executor: &str) -> (String, String) {
+    let (host_id, host_binding_gen) = db
+        .device_host(executor)
+        .unwrap()
+        .map(|binding| (binding.host_id, binding.binding_gen))
+        .unwrap_or_default();
     let input_obj = put_json_obj(
         db,
         ObjectKind::M3TaskPayload,
@@ -305,8 +310,8 @@ fn insert_verifying_task(db: &mut HomeDb, task_id: &str, session: &str, executor
         started: true,
         operator_isolated: false,
         inputs: Default::default(),
-        host_id: format!("host-{executor}"),
-        host_binding_gen: 1,
+        host_id,
+        host_binding_gen,
     };
     db.connection()
         .execute(

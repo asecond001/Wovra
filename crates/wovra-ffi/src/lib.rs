@@ -15,11 +15,10 @@ use wovra_client::{
     PageView, PendingBubble, ReplicaStats, SendRequest, TaskView, WovraClient,
 };
 use wovra_net::{
-    NetError, PairedIdentity, PairingSession, SessionAccessSpec, SessionDirectory, SyncClient,
-    SyncClientOptions, SyncEvent, SyncMetrics, SyncOutcome, SyncStatus,
-    http1::send_http_request,
-    pair_begin, pair_finish,
-    pki::{mtls_client_config, server_name_for_addr},
+    NetError, PairedIdentity, PairingSession, QrPayloadV2, RelayCredential, RelayRoute, RouteSelector,
+    SessionAccessSpec, SessionDirectory, SyncClient, SyncClientOptions, SyncEvent, SyncMetrics, SyncOutcome,
+    SyncStatus, TicketPurpose, client::connect_mtls_routed, http1::send_http_request, pair_ack_v2,
+    pair_begin, pair_begin_v2, pair_finish, pair_pickup_v2,
 };
 
 uniffi::setup_scaffolding!();
@@ -560,6 +559,40 @@ impl From<SyncEvent> for FfiSyncEvent {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRelayCredential {
+    pub relay_url: String,
+    pub home_route_id: String,
+    pub ticket: String,
+}
+
+impl std::fmt::Debug for FfiRelayCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiRelayCredential")
+            .field("home_route_id", &self.home_route_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<RelayCredential> for FfiRelayCredential {
+    fn from(value: RelayCredential) -> Self {
+        Self {
+            relay_url: value.route.relay_url,
+            home_route_id: value.route.home_route_id,
+            ticket: value.ticket,
+        }
+    }
+}
+
+impl From<FfiRelayCredential> for RelayCredential {
+    fn from(value: FfiRelayCredential) -> Self {
+        Self {
+            route: RelayRoute { relay_url: value.relay_url, home_route_id: value.home_route_id },
+            ticket: value.ticket,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPairingSession {
     pub pairing_id: String,
@@ -570,6 +603,7 @@ pub struct FfiPairingSession {
     pub sync_addr: String,
     pub client_key_pem: String,
     pub expires_at_ms: u64,
+    pub relay: Option<FfiRelayCredential>,
 }
 
 impl From<PairingSession> for FfiPairingSession {
@@ -583,6 +617,7 @@ impl From<PairingSession> for FfiPairingSession {
             sync_addr: s.sync_addr,
             client_key_pem: s.client_key_pem,
             expires_at_ms: s.expires_at_ms,
+            relay: s.relay.map(Into::into),
         }
     }
 }
@@ -598,6 +633,7 @@ impl From<FfiPairingSession> for PairingSession {
             sync_addr: s.sync_addr,
             client_key_pem: s.client_key_pem,
             expires_at_ms: s.expires_at_ms,
+            relay: s.relay.map(Into::into),
         }
     }
 }
@@ -611,6 +647,8 @@ pub struct FfiPairedIdentity {
     pub client_key_pem: String,
     pub sync_addr: String,
     pub home_cert_fp: String,
+    pub relay: Option<FfiRelayCredential>,
+    pub relay_ca_pem: Option<String>,
 }
 
 impl From<PairedIdentity> for FfiPairedIdentity {
@@ -623,6 +661,8 @@ impl From<PairedIdentity> for FfiPairedIdentity {
             client_key_pem: id.client_key_pem,
             sync_addr: id.sync_addr,
             home_cert_fp: id.home_cert_fp,
+            relay: id.relay.map(Into::into),
+            relay_ca_pem: None,
         }
     }
 }
@@ -637,6 +677,7 @@ impl From<FfiPairedIdentity> for PairedIdentity {
             client_key_pem: id.client_key_pem,
             sync_addr: id.sync_addr,
             home_cert_fp: id.home_cert_fp,
+            relay: id.relay.map(Into::into),
         }
     }
 }
@@ -653,46 +694,8 @@ pub struct QuiesceReport {
     pub reason: Option<String>,
 }
 
-pub const APPROVAL_V2_META_PREFIX: &str = "<!--wovra-approval-v2:";
-pub const APPROVAL_V2_META_SUFFIX: &str = "-->";
 pub const VERIFICATION_TRUST_INDEPENDENT: &str = "independent_verified";
 pub const VERIFICATION_TRUST_SELF_SINGLE_HOST: &str = "self_verified_single_host";
-
-/// Structured Approval V2 metadata carried over the FFI boundary (ADR-002 §2.5 #3, U4).
-/// Strict typed JSON schema (`deny_unknown_fields`): unknown or malformed envelopes fail closed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalV2Metadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_object_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_complete: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verification_trust: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test_log_object: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub send_gen: Option<u64>,
-}
-
-/// Encodes structured Approval V2 metadata as a strict JSON trailing envelope on `human_summary`
-/// so Home / test harnesses can pass real `diff_object_sha256`, `diff_complete`,
-/// `verification_trust`, `test_log_object`, and `send_gen` through `ApprovalView`.
-pub fn encode_approval_v2_summary(human_summary: &str, meta: &ApprovalV2Metadata) -> String {
-    let Ok(json) = serde_json::to_string(meta) else {
-        return human_summary.to_owned();
-    };
-    if json == "{}" {
-        return human_summary.to_owned();
-    }
-    if human_summary.is_empty() {
-        format!("{APPROVAL_V2_META_PREFIX}{json}{APPROVAL_V2_META_SUFFIX}")
-    } else {
-        format!("{human_summary}\n{APPROVAL_V2_META_PREFIX}{json}{APPROVAL_V2_META_SUFFIX}")
-    }
-}
 
 fn normalize_sha256_hex(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
@@ -701,69 +704,6 @@ fn normalize_sha256_hex(raw: Option<&str>) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Fail-closed verification trust normalization (ADR-002 U4 / Astra P0 #1):
-/// ONLY explicit `"independent_verified"` yields `"independent_verified"`.
-/// Absent, empty, or unrecognized values ALWAYS fail closed to `"self_verified_single_host"`
-/// so missing evidence can NEVER bypass human inspection gates.
-fn normalize_verification_trust(raw: Option<&str>) -> String {
-    match raw.map(str::trim) {
-        Some(s)
-            if s.eq_ignore_ascii_case("independent_verified")
-                || s.eq_ignore_ascii_case("independentverified") =>
-        {
-            VERIFICATION_TRUST_INDEPENDENT.to_owned()
-        }
-        _ => VERIFICATION_TRUST_SELF_SINGLE_HOST.to_owned(),
-    }
-}
-
-/// Parses ONLY explicit structured typed JSON Approval V2 metadata (`<!--wovra-approval-v2:{...}-->`
-/// or a strict typed JSON object in `summary`). Never uses loose summary/diff-preview text
-/// heuristics; missing or unparseable metadata fails closed with empty/conservative defaults.
-fn parse_approval_v2_metadata(summary: &str) -> (String, ApprovalV2Metadata) {
-    if let Some(start) = summary.find(APPROVAL_V2_META_PREFIX)
-        && let Some(rel_end) = summary[start + APPROVAL_V2_META_PREFIX.len()..].find(APPROVAL_V2_META_SUFFIX)
-    {
-        let json_start = start + APPROVAL_V2_META_PREFIX.len();
-        let json_end = json_start + rel_end;
-        let json = summary[json_start..json_end].trim();
-
-        let before = summary[..start].trim_end_matches(['\n', '\r']);
-        let after = summary[json_end + APPROVAL_V2_META_SUFFIX.len()..].trim_start_matches(['\n', '\r']);
-        let clean_summary = match (before.is_empty(), after.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => before.to_owned(),
-            (true, false) => after.to_owned(),
-            (false, false) => format!("{before}\n{after}"),
-        };
-
-        let meta = match serde_json::from_str::<ApprovalV2Metadata>(json) {
-            Ok(mut parsed) => {
-                parsed.diff_object_sha256 = normalize_sha256_hex(parsed.diff_object_sha256.as_deref());
-                parsed.test_log_object = normalize_sha256_hex(parsed.test_log_object.as_deref());
-                parsed.send_gen = parsed.send_gen.filter(|&g| g > 0);
-                parsed
-            }
-            Err(_) => ApprovalV2Metadata::default(),
-        };
-        return (clean_summary, meta);
-    }
-
-    let trimmed = summary.trim();
-    if trimmed.starts_with('{')
-        && trimmed.ends_with('}')
-        && let Ok(mut parsed) = serde_json::from_str::<ApprovalV2Metadata>(trimmed)
-    {
-        parsed.diff_object_sha256 = normalize_sha256_hex(parsed.diff_object_sha256.as_deref());
-        parsed.test_log_object = normalize_sha256_hex(parsed.test_log_object.as_deref());
-        parsed.send_gen = parsed.send_gen.filter(|&g| g > 0);
-        return (String::new(), parsed);
-    }
-
-    // Absent or unstructured summary -> fail closed with conservative defaults.
-    (summary.to_owned(), ApprovalV2Metadata::default())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -777,6 +717,8 @@ pub struct FfiApproval {
     pub diff_preview: String,
     pub params_digest_hex: String,
     pub policy_generation: u64,
+    pub effect_kind: String,
+    pub external_request_json: Option<String>,
     pub diff_object_sha256: Option<String>,
     pub diff_complete: bool,
     pub verification_trust: String,
@@ -792,38 +734,40 @@ pub type FfiApprovalView = FfiApproval;
 
 impl From<ApprovalView> for FfiApproval {
     fn from(a: ApprovalView) -> Self {
-        let (clean_summary, meta) = parse_approval_v2_metadata(&a.summary);
-        let session_id = {
-            let trimmed = a.session.trim();
-            if !trimmed.is_empty() {
-                trimmed.to_owned()
-            } else {
-                meta.session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_default()
-                    .to_owned()
-            }
+        let metadata = a.metadata_v2.as_ref();
+        let effect_kind = match metadata.map(|meta| meta.kind) {
+            Some(wovra_protocol::v1::EffectKindV2::ExternalRemote) => "external_remote",
+            Some(wovra_protocol::v1::EffectKindV2::GitPublish) => "git_publish",
+            _ => "unknown",
         };
-        // Fail-closed defaults (Astra P0 #1): missing evidence NEVER defaults to independent_verified or diff_complete=true.
-        let verification_trust = normalize_verification_trust(meta.verification_trust.as_deref());
-        let diff_complete = meta.diff_complete.unwrap_or(false);
+        let verification_trust = if metadata.is_some_and(|meta| {
+            meta.verification_trust == wovra_protocol::v1::VerificationTrust::IndependentVerified
+        }) {
+            VERIFICATION_TRUST_INDEPENDENT
+        } else {
+            VERIFICATION_TRUST_SELF_SINGLE_HOST
+        };
+        let diff_object_sha256 =
+            normalize_sha256_hex(metadata.and_then(|meta| meta.diff_object_sha256.as_deref()));
         Self {
             approval_id: a.approval_id,
             task_id: a.task_id,
             action_id: a.action_id,
-            session_id,
+            session_id: a.session,
             title: a.title,
-            summary: clean_summary,
+            summary: a.summary,
             diff_preview: a.diff_preview,
             params_digest_hex: a.params_digest_hex,
             policy_generation: a.policy_generation,
-            diff_object_sha256: meta.diff_object_sha256,
-            diff_complete,
-            verification_trust,
-            test_log_object: meta.test_log_object,
-            send_gen: meta.send_gen.filter(|&g| g > 0),
+            effect_kind: effect_kind.to_owned(),
+            external_request_json: metadata
+                .filter(|meta| meta.kind == wovra_protocol::v1::EffectKindV2::ExternalRemote)
+                .and_then(|meta| meta.external_request_json.clone()),
+            diff_complete: diff_object_sha256.is_some() && metadata.is_some_and(|meta| meta.diff_complete),
+            diff_object_sha256,
+            verification_trust: verification_trust.to_owned(),
+            test_log_object: normalize_sha256_hex(metadata.and_then(|meta| meta.test_log_object.as_deref())),
+            send_gen: metadata.and_then(|meta| meta.send_gen).filter(|&generation| generation > 0),
             expires_at_ms: a.expires_at_ms,
             status: a.status,
             decided_by: a.decided_by,
@@ -923,6 +867,57 @@ pub fn ffi_pair_finish(session: FfiPairingSession) -> Result<FfiPairedIdentity, 
     let native: PairingSession = session.into();
     let identity = rt.block_on(pair_finish(&native))?;
     Ok(identity.into())
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiPairingCredentialsV2 {
+    pub identity: FfiPairedIdentity,
+    pub device_route_ticket: Option<String>,
+}
+
+#[uniffi::export]
+pub fn ffi_pair_begin_v2(
+    qr_payload: String,
+    device_name: String,
+    relay_ca_pem: Option<String>,
+) -> Result<FfiPairingSession, FfiError> {
+    let qr: QrPayloadV2 = serde_json::from_str(&qr_payload).map_err(NetError::from)?;
+    let routes = ffi_relay_selector(qr.relay_credential(), TicketPurpose::Pairing, relay_ca_pem)?;
+    let session = ffi_runtime()?.block_on(pair_begin_v2(&qr_payload, &device_name, routes.as_ref()))?;
+    Ok(session.into())
+}
+
+/// Returns the credential to the platform's secure store without acknowledging it.
+#[uniffi::export]
+pub fn ffi_pair_pickup_v2(
+    session: FfiPairingSession,
+    relay_ca_pem: Option<String>,
+) -> Result<FfiPairingCredentialsV2, FfiError> {
+    let native: PairingSession = session.into();
+    let routes = ffi_relay_selector(native.relay.clone(), TicketPurpose::Pairing, relay_ca_pem)?;
+    let credentials =
+        ffi_runtime()?.block_on(pair_pickup_v2(&native, Duration::from_secs(120), routes.as_ref()))?;
+    Ok(FfiPairingCredentialsV2 {
+        identity: credentials.identity.into(),
+        device_route_ticket: credentials.device_route_ticket,
+    })
+}
+
+/// The platform calls this once the credential is durable.
+#[uniffi::export]
+pub fn ffi_pair_ack_v2(session: FfiPairingSession, relay_ca_pem: Option<String>) -> Result<(), FfiError> {
+    let native: PairingSession = session.into();
+    let routes = ffi_relay_selector(native.relay.clone(), TicketPurpose::Pairing, relay_ca_pem)?;
+    ffi_runtime()?.block_on(pair_ack_v2(&native, routes.as_ref()))?;
+    Ok(())
+}
+
+fn ffi_relay_selector(
+    relay: Option<RelayCredential>,
+    purpose: TicketPurpose,
+    relay_ca_pem: Option<String>,
+) -> Result<Option<RouteSelector>, FfiError> {
+    Ok(relay.map(|credential| RouteSelector::configured(credential, purpose, relay_ca_pem)).transpose()?)
 }
 
 // ------------------------------------------------------------------ Quiesce Coordination (ADR-002 §3.4)
@@ -2503,6 +2498,7 @@ impl WovraReplicaHandle {
 
 #[derive(uniffi::Object)]
 pub struct FfiSyncHandle {
+    routes: Option<Arc<RouteSelector>>,
     client: Arc<WovraReplicaHandle>,
     identity: FfiPairedIdentity,
     active_session: RwLock<String>,
@@ -2567,6 +2563,7 @@ impl FfiSyncHandle {
             self.active_session.read().map(|s| s.clone()).unwrap_or_else(|_| "main".to_owned());
         let identity: PairedIdentity = self.identity.clone().into();
         let mut opts = SyncClientOptions::mobile(self.staging_dir.clone());
+        opts.routes = self.routes.clone();
         opts.shutdown_timeout = Duration::from_millis(250);
 
         let new_sync = self.run_cancellable(async move {
@@ -2589,34 +2586,9 @@ impl FfiSyncHandle {
 
     async fn fetch_approvals_http_strict(
         identity: &PairedIdentity,
+        routes: Option<&RouteSelector>,
     ) -> Result<(Vec<ApprovalView>, u64), FfiError> {
-        let tls_cfg =
-            mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
-        let sni = server_name_for_addr(&identity.sync_addr)?;
-        let tcp = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::TcpStream::connect(&identity.sync_addr),
-        )
-        .await
-        .map_err(|_| FfiError::Network { message: "approvals HTTPS connect timed out".into() })?
-        .map_err(|e| FfiError::Network { message: format!("approvals HTTPS connect failed: {e}") })?;
-
-        let mut tls = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio_rustls::TlsConnector::from(tls_cfg).connect(sni, tcp),
-        )
-        .await
-        .map_err(|_| FfiError::Network { message: "approvals HTTPS mTLS handshake timed out".into() })?
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("CertificateRevoked") {
-                FfiError::DeviceRevoked { message: format!("mTLS certificate revoked: {msg}") }
-            } else if msg.contains("invalid peer certificate") || msg.contains("certificate") {
-                FfiError::TlsUntrusted { message: format!("mTLS handshake rejected: {msg}") }
-            } else {
-                FfiError::Network { message: format!("approvals HTTPS mTLS handshake failed: {msg}") }
-            }
-        })?;
+        let mut tls = connect_mtls_routed(identity, routes).await?;
 
         let resp = send_http_request(
             &mut tls,
@@ -2676,6 +2648,13 @@ impl FfiSyncHandle {
         let rt = ffi_runtime()?;
         let staging_path = PathBuf::from(&staging_dir);
         let mut opts = SyncClientOptions::mobile(staging_path.clone());
+        let routes = ffi_relay_selector(
+            identity.relay.clone().map(Into::into),
+            TicketPurpose::DeviceStream,
+            identity.relay_ca_pem.clone(),
+        )?
+        .map(Arc::new);
+        opts.routes = routes.clone();
         opts.shutdown_timeout = Duration::from_millis(250);
         let mut cancel_rx = client.gate.subscribe_cancel();
         let native_identity: PairedIdentity = identity.clone().into();
@@ -2708,6 +2687,7 @@ impl FfiSyncHandle {
             identity,
             active_session: RwLock::new(active_session),
             staging_dir: staging_path,
+            routes,
             ctrl,
         }))
     }
@@ -2891,8 +2871,10 @@ impl FfiSyncHandle {
             return Err(FfiError::OnlineOnly);
         }
         let native_identity: PairedIdentity = self.identity.clone().into();
-        let (list, pg) =
-            self.run_cancellable(async move { Self::fetch_approvals_http_strict(&native_identity).await })?;
+        let routes = self.routes.clone();
+        let (list, pg) = self.run_cancellable(async move {
+            Self::fetch_approvals_http_strict(&native_identity, routes.as_deref()).await
+        })?;
         if self.client.lifecycle_gen() != gen_before || self.ctrl.is_quiesced() || self.client.is_quiesced() {
             return Err(FfiError::Quiesced);
         }

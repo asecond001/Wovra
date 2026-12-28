@@ -4,6 +4,7 @@
 //! transaction, and nothing is acknowledged before that commit returns.
 
 mod backup;
+mod effect_exec;
 mod fts;
 mod home;
 mod home_schema;
@@ -24,6 +25,7 @@ pub use backup::{
     collect_recursive_object_closure, create_encrypted_backup, restore_encrypted_backup,
     restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
 };
+pub use effect_exec::ExternalSend;
 pub use home::{
     ApprovalMeta, CommitVerificationOutcome, CommitVerificationParams, HomeDb, IsolationProofRecord,
     M3TaskMeta, ObjectKind, PairingInviteRecord, RestoreOrigin, SealSuccessorOutcome, VerificationAssignment,
@@ -32,9 +34,9 @@ pub use home::{
 pub use jobs::{
     CancelTarget, DeviceHost, DispatchRequest, HostChoice, JobRefusal, JobRenewOutcome, JobReport, JobResult,
     NewVerificationJob, OnlineVerifier, PathLock, ReleaseEvidence, ReleaseOutcome, ReportAck, RunnerSlot,
-    UnprovenStop, VerificationJob, VerificationJobIdentity, VerificationJobKind, VerificationJobLease,
-    VerificationJobState, VerificationTrust, VerifierEligibility, VerifierFacts, WorkspacePolicy,
-    compute_test_digest, host_fingerprint, job_result_digest,
+    UnprovenStop, VerificationAssignmentView, VerificationJob, VerificationJobIdentity, VerificationJobKind,
+    VerificationJobLease, VerificationJobState, VerificationTrust, VerifierEligibility, VerifierFacts,
+    WorkspacePolicy, compute_test_digest, host_fingerprint, job_result_digest,
 };
 pub use m1_migrate::{
     ArchivedM1Graph, LocalQuarantineItem, M1MigrationBlocker, M1MigrationFault, M1MigrationOutcome,
@@ -49,9 +51,9 @@ pub use private::{
 };
 pub use queue::WriteQueue;
 pub use replica::{
-    CachedApproval, CachedObject, DeviceState, OfflineGrant, Owner, Page, REPLICA_SCHEMA_VERSION,
-    ReplicaBinding, ReplicaDb, ReplicaOrigin, SessionPolicyRow, SessionStats, SqlTx, TaskProjection,
-    home_lineage, replica_origin,
+    CachedApproval, CachedApprovalV2, CachedObject, DeviceState, OfflineGrant, Owner, Page,
+    REPLICA_SCHEMA_VERSION, ReplicaBinding, ReplicaDb, ReplicaOrigin, SessionPolicyRow, SessionStats, SqlTx,
+    TaskProjection, home_lineage, replica_origin,
 };
 pub use restore::{
     Resolution, RestoreItem, RestoreReconcile, RestoreReconciled, RestoreRefusal, RestoreResolution,

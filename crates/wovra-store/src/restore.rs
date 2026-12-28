@@ -40,7 +40,8 @@ names!(RestoreStage {
     Active = "active",
 });
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Resolution {
     Happened,
     Absent,
@@ -50,7 +51,7 @@ pub enum Resolution {
 names!(Resolution { Happened = "happened", Absent = "absent", ChargedMax = "charged_max" });
 
 /// Something that may have happened without this Home knowing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestoreItem {
     pub item_kind: String,
     pub item_id: String,
@@ -61,7 +62,7 @@ pub struct RestoreItem {
 }
 
 /// What an operator found out about one item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestoreResolution {
     pub item_kind: String,
     pub item_id: String,
@@ -72,7 +73,8 @@ pub struct RestoreResolution {
     pub charged_units: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RestoreReconcile {
     pub operator: String,
     /// Devices revoked after the backup was taken, and up to where that log was read.
@@ -125,7 +127,7 @@ impl std::fmt::Display for RestoreRefusal {
 
 pub type RestoreResult<T> = std::result::Result<T, RestoreRefusal>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestoreReconciled {
     /// Blocks activation until resolved in another call.
     pub unresolved: Vec<RestoreItem>,
@@ -563,6 +565,7 @@ impl HomeDb {
                 ))));
             }
         }
+        crate::effect_exec::restore_external_send_fences(&tx, &mut state)?;
         crate::jobs::commit(tx, self.fault)?;
         self.state = state;
         Ok(Ok(()))
@@ -682,6 +685,7 @@ impl HomeDb {
             )?;
             audit(&tx, now, &req.operator, "restore_reconcile", &instance, true, "")?;
         }
+        crate::effect_exec::restore_external_send_fences(&tx, &mut state)?;
         crate::jobs::commit(tx, self.fault)?;
         self.state = state;
         Ok(Ok(RestoreReconciled { unresolved: left, committed }))
@@ -832,17 +836,17 @@ fn resolve(
     match r.item_kind.as_str() {
         "effect" if r.generation_key.starts_with("v1-send:") => {
             // An absent one needs a new approval before it can be sent.
-            let send_gen = r
-                .generation_key
-                .strip_prefix("v1-send:")
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| StoreError::Corrupt(format!("invalid v1-send generation key: {}", r.generation_key)))?;
+            let send_gen =
+                r.generation_key.strip_prefix("v1-send:").and_then(|s| s.parse::<u64>().ok()).ok_or_else(
+                    || StoreError::Corrupt(format!("invalid v1-send generation key: {}", r.generation_key)),
+                )?;
             let outcome = if happened {
                 ProbeOutcome::Found { receipt: r.evidence.clone() }
             } else {
                 ProbeOutcome::ProvenAbsent
             };
-            changes = state.decide(&Input::Probe { action_id: r.item_id.clone(), send_gen, outcome }, now).changes;
+            changes =
+                state.decide(&Input::Probe { action_id: r.item_id.clone(), send_gen, outcome }, now).changes;
             for c in &changes {
                 persist(tx, c, now)?;
             }

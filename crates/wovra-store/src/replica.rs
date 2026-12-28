@@ -186,6 +186,18 @@ fn index_memory(tx: &Connection, e: &v1::Event) -> Result<()> {
 
 pub const REPLICA_SCHEMA_VERSION: i64 = 10;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedApprovalV2 {
+    pub kind: v1::EffectKindV2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_request_json: Option<String>,
+    pub diff_object_sha256: Option<String>,
+    pub diff_complete: bool,
+    pub verification_trust: v1::VerificationTrust,
+    pub test_log_object: Option<String>,
+    pub send_gen: Option<u64>,
+}
+
 /// Locally projected approval record stored in the replica for offline inspection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedApproval {
@@ -201,6 +213,8 @@ pub struct CachedApproval {
     pub policy_generation: u64,
     pub expires_at_ms: u64,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_v2: Option<CachedApprovalV2>,
     pub decided_by: Option<String>,
 }
 

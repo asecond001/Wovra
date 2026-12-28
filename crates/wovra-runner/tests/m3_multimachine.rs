@@ -13,8 +13,10 @@ use tokio_rustls::TlsConnector;
 use wovra_core::{Now, home::Role};
 use wovra_net::{
     HomePki, HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskSubmitSpec, NetworkMode,
-    PairedIdentity, ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec, admin_precheck_isolation,
-    fetch_signed_home_declaration, observe_signed_home_over_mtls, pair_begin, pair_finish,
+    PairedIdentity, ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec, admin_activate_restored_home,
+    admin_confirm_isolation, admin_precheck_isolation, admin_reconcile_restored_state,
+    admin_record_isolation_proof, fetch_signed_home_declaration, observe_signed_home_over_mtls, pair_begin,
+    pair_finish,
     pki::{pairing_client_config, server_name_for_addr},
     query_upload_status_mtls, upload_object_chunked_from,
 };
@@ -35,9 +37,41 @@ use wovra_runner::{
     verify_restricted_snapshot_in_isolated_dir_checked,
 };
 use wovra_store::{
-    Durability, HomeDb, ObjectKind, RestoreFaultForTest, restore_encrypted_backup,
+    Durability, HomeDb, ObjectKind, RestoreFaultForTest, RestoreReconcile, restore_encrypted_backup,
     restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
 };
+
+async fn reconcile_and_activate(admin: &PairedIdentity, instance: &str) {
+    let reconciled = admin_reconcile_restored_state(
+        admin,
+        instance,
+        &RestoreReconcile { operator: "test operator".into(), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert!(reconciled.committed, "{:?}", reconciled.unresolved);
+    assert_eq!(wovra_net::admin_home_status(admin).await.unwrap().home_mode, "restored_read_only");
+    assert_eq!(admin_activate_restored_home(admin, instance, "test operator").await.unwrap(), "active",);
+}
+
+async fn verify_and_activate(
+    admin: &PairedIdentity,
+    old_id: &str,
+    old_epoch: u64,
+    receipt: wovra_net::SignedSealedReceipt,
+) {
+    let instance = receipt.sealed_for_restore_instance_id.clone();
+    admin_record_isolation_proof(
+        admin,
+        &instance,
+        old_id,
+        old_epoch,
+        &IsolationProof::SealedReceipt { receipt },
+    )
+    .await
+    .unwrap();
+    reconcile_and_activate(admin, &instance).await;
+}
 
 /// A Home for a project that says what its tasks may change.
 fn local_home(home_dir: impl Into<std::path::PathBuf>, workspace: &str) -> HomeServerConfig {
@@ -84,6 +118,150 @@ async fn pair_device(
         .approve_pairing(&sess.pairing_id, &sess.short_code, Some(device_id), roles, access)
         .unwrap();
     pair_finish(&sess).await.unwrap()
+}
+
+#[tokio::test]
+async fn stock_runner_and_sync_client_authorize_one_canonical_external_request() {
+    use wovra_core::home::{CanonicalEffectRequest, EffectKind};
+    use wovra_net::{HttpEffectMethod, HttpEffectPayload, SyncClient};
+    use wovra_protocol::v1::EffectState;
+
+    struct RequestingExecutor {
+        request: CanonicalEffectRequest,
+        results: tokio::sync::mpsc::UnboundedSender<(i32, i32)>,
+    }
+
+    impl TaskExecutor for RequestingExecutor {
+        fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<Result<TaskExecutionOutput>> {
+            let request = self.request.clone();
+            let results = self.results.clone();
+            Box::pin(async move {
+                let effects = ctx.external_effects.as_ref().expect("Runner and Home negotiated effect_v2");
+                let first = effects.request(request.clone()).await?;
+                let replay = effects.request(request).await?;
+                assert_eq!(first.action_id, replay.action_id);
+                assert_eq!(first.receipt, replay.receipt);
+                results.send((first.state, replay.state)).unwrap();
+                Err(RunnerError::Cancelled("fixture finished after the external response".into()))
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("http://{}/status", remote.local_addr().unwrap());
+    let canonical_body = "review this exact body";
+    let request = CanonicalEffectRequest {
+        kind: EffectKind::ExternalRemote,
+        target: target.clone(),
+        expected_old: "fixture-etag".into(),
+        canonical_payload: serde_json::to_vec(&HttpEffectPayload {
+            method: HttpEffectMethod::Post,
+            body: canonical_body.as_bytes().to_vec(),
+        })
+        .unwrap(),
+        origin_call_id: "live-effect-call".into(),
+        durable_call_seq: 1,
+    };
+    let home = HomeServer::start(local_home(dir.path().join("home"), "ws-stock-effect")).await.unwrap();
+    let runner_id =
+        pair_device(&home, "stock-runner", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let reviewer_id =
+        pair_device(&home, "effect-reviewer", vec![Role::Read, Role::Approve], SessionAccessSpec::All).await;
+    let replica = Arc::new(
+        wovra_client::WovraClient::open_with(
+            dir.path().join("reviewer.db"),
+            wovra_client::OpenConfig { workspace: "ws-stock-effect".into(), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    let reviewer = SyncClient::connect(replica, reviewer_id, "main".into()).await.unwrap();
+    let isolation = probe_platform_isolation(IsolationLevel::Worktree, None);
+    let (results_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+    let mut config = RunnerConfig::new(
+        "stock-runner",
+        runner_id,
+        dir.path().join("runner.db"),
+        dir.path().join("work"),
+        RunnerCapabilities {
+            can_verify: false,
+            can_execute: true,
+            healthy: true,
+            free_slots: 1,
+            isolation_level: isolation.isolation_level,
+            supported_engines: vec!["codex".into()],
+            ..Default::default()
+        },
+        isolation,
+        Arc::new(RequestingExecutor { request: request.clone(), results: results_tx }),
+        Arc::new(wovra_runner::agent::DisabledVerifier),
+    );
+    config.heartbeat_interval = Duration::from_millis(100);
+    let runner = RunnerAgent::start(config).await.unwrap();
+    home.runtime()
+        .submit_m3_task(
+            serde_json::from_value(serde_json::json!({
+                "session": "main", "prompt": "Call a reviewed endpoint", "task_id": "live-effect-task",
+                "allowed_paths": ["hello.txt"], "repo_baseline": "1".repeat(40), "verify_cmd": "true",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let approval = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(approval) =
+                reviewer.list_approvals().await.unwrap().into_iter().find(|a| a.status == "pending")
+            {
+                break approval;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let metadata = approval.metadata_v2.as_ref().unwrap();
+    assert_eq!(metadata.kind, wovra_protocol::v1::EffectKindV2::ExternalRemote);
+    assert!(!metadata.diff_complete);
+    assert!(metadata.test_log_object.is_none());
+    assert_eq!(approval.params_digest_hex, hex(&request.canonical_params_digest()));
+    let review: serde_json::Value =
+        serde_json::from_str(metadata.external_request_json.as_deref().unwrap()).unwrap();
+    assert_eq!(review["method"], "POST");
+    assert_eq!(review["target"], target);
+    assert_eq!(review["expected_old"], "fixture-etag");
+    assert_eq!(review["body"], canonical_body);
+    assert!(tokio::time::timeout(Duration::from_millis(75), remote.accept()).await.is_err());
+    let responder = tokio::spawn(async move {
+        let (mut socket, _) = remote.accept().await.unwrap();
+        let head = wovra_net::http1::read_request_head(&mut socket).await.unwrap();
+        assert_eq!(head.path, "/status");
+        assert_eq!(head.header("x-wovra-send-generation"), Some("1"));
+        assert_eq!(
+            wovra_net::http1::read_body(&mut socket, &head, 1024).await.unwrap(),
+            canonical_body.as_bytes()
+        );
+        wovra_net::http1::write_response(&mut socket, 200, "OK", &[], b"recorded").await.unwrap();
+        remote
+    });
+    reviewer
+        .decide_approval(
+            &approval.approval_id,
+            &approval.action_id,
+            &approval.params_digest_hex,
+            approval.policy_generation,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), results.recv()).await.unwrap().unwrap(),
+        (EffectState::Done as i32, EffectState::Done as i32),
+    );
+    let remote = responder.await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), remote.accept()).await.is_err());
+    runner.stop().await;
+    reviewer.shutdown().await;
+    home.stop().await;
 }
 
 /// Home listens to a runner connection only after its own handshake.
@@ -1456,19 +1634,29 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     // Notice: NO manual `copy_dir_all("pki")`! `pki/` was restored directly from encrypted backup!
     let srv_missing = HomeServer::start(local_home(&nested_missing_dir, "ws-bk")).await.unwrap();
     assert_eq!(srv_missing.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
+    let missing_admin = srv_missing.runtime().issue_local_operator_identity().unwrap();
+    let missing_id = wovra_net::admin_home_status(&missing_admin).await.unwrap().restore_instance_id.unwrap();
+    admin_record_isolation_proof(
+        &missing_admin,
+        &missing_id,
+        &old_home_id,
+        old_home_epoch,
+        &IsolationProof::ExternalAttestation { operator_reason: "test missing child object".into() },
+    )
+    .await
+    .unwrap();
     assert!(
-        srv_missing
-            .runtime()
-            .confirm_isolation(
-                &old_home_id,
-                old_home_epoch,
-                Some(IsolationProof::ExternalAttestation {
-                    operator_reason: "test missing child object".into(),
-                }),
-            )
-            .is_err(),
-        "ConfirmIsolation MUST fail when a nested manifest child object is missing!"
+        admin_reconcile_restored_state(
+            &missing_admin,
+            &missing_id,
+            &RestoreReconcile { operator: "test operator".into(), ..Default::default() }
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("referenced objects"),
     );
+    assert!(admin_activate_restored_home(&missing_admin, &missing_id, "test operator").await.is_err());
     assert_eq!(srv_missing.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
     srv_missing.stop().await;
 
@@ -1489,14 +1677,19 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     assert_eq!(new_status.old_home_id.as_deref(), Some(old_home_id.as_str()));
     assert_eq!(new_status.old_home_epoch, Some(old_home_epoch));
 
-    // Wrong old_home_id, wrong old_home_epoch, OR matching origin WITHOUT isolation proof (P0-7!)
-    // while old Home is still online MUST ALL be rejected and keep `RestoredReadOnly`!
-    assert!(srv_new.runtime().confirm_isolation("wrong-home-id", old_home_epoch, None).is_err());
-    assert!(srv_new.runtime().confirm_isolation(&old_home_id, old_home_epoch + 999, None).is_err());
+    let instance = new_status.restore_instance_id.unwrap();
+    let attestation = IsolationProof::ExternalAttestation { operator_reason: "isolated from network".into() };
     assert!(
-        srv_new.runtime().confirm_isolation(&old_home_id, old_home_epoch, None).is_err(),
-        "P0-7: ConfirmIsolation with matching origin but NO sealed_receipt/attestation while old Home is active MUST be rejected!"
+        admin_record_isolation_proof(&new_admin, &instance, "wrong-home-id", old_home_epoch, &attestation)
+            .await
+            .is_err()
     );
+    assert!(
+        admin_record_isolation_proof(&new_admin, &instance, &old_home_id, old_home_epoch + 999, &attestation)
+            .await
+            .is_err()
+    );
+    assert!(admin_activate_restored_home(&new_admin, &instance, "test operator").await.is_err());
     assert_eq!(srv_new.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
 
     // Forged declaration from a rogue CA over REAL mTLS `/v1/home/observe` MUST return error & NOT seal old Home!
@@ -1513,17 +1706,7 @@ async fn m3_atomic_restore_embedded_pki_origin_nested_closure_and_signed_mtls_se
     assert_eq!(srv_old.runtime().home_mode().unwrap(), HomeMode::Sealed);
     let sealed_receipt = receipt_opt.expect("old Home must return SignedSealedReceipt on sealing");
 
-    // Now confirm isolation on srv_new with valid SignedSealedReceipt -> transitions to Active
-    // and persists `home_isolation_proof`!
-    let mode_after = srv_new
-        .runtime()
-        .confirm_isolation(
-            &old_home_id,
-            old_home_epoch,
-            Some(IsolationProof::SealedReceipt { receipt: sealed_receipt }),
-        )
-        .unwrap();
-    assert_eq!(mode_after, HomeMode::Active);
+    verify_and_activate(&new_admin, &old_home_id, old_home_epoch, sealed_receipt).await;
     let proof_rec = srv_new
         .runtime()
         .isolation_proof()
@@ -3087,10 +3270,8 @@ async fn m3_private_git_index_excludes_pre_staged_and_captures_deletions_plus_re
 
 #[tokio::test]
 async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof() {
-    // P0-1: A Manage client sending raw WSS `Command::ConfirmIsolation` (plain string or forged
-    // `;proof=...` suffix) MUST be rejected and NEVER activate a RestoredReadOnly Home without
-    // cryptographic verification + `home_isolation_proof` persistence! Sending a genuine
-    // CA-signed `SignedSealedReceipt` JSON in `reason` over WSS activates Home AND persists proof!
+    // Both legacy transports reject even an authentic proof. Only the local three-stage
+    // operator flow may persist the proof and activate the Home.
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
     use wovra_protocol::{
@@ -3173,27 +3354,36 @@ async fn m3_wss_confirm_isolation_bypass_rejected_and_activation_persists_proof(
     assert_eq!(new_srv.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
     assert!(new_srv.runtime().isolation_proof().unwrap().is_none());
 
-    // 3. Genuine CA-signed `SignedSealedReceipt` over WSS activates AND persists `home_isolation_proof`!
+    // An authentic receipt still cannot use the retired operation.
     let decl = fetch_signed_home_declaration(&mgr_id).await.unwrap();
     let (_, receipt_opt) = observe_signed_home_over_mtls(&old_admin, &decl).await.unwrap();
     let receipt = receipt_opt.expect("sealing old Home must return SignedSealedReceipt");
     let evidence_json = serde_json::json!({
         "old_home_id": old_st.home_id,
         "old_home_epoch": old_st.home_epoch,
-        "proof": IsolationProof::SealedReceipt { receipt },
+        "proof": IsolationProof::SealedReceipt { receipt: receipt.clone() },
     })
     .to_string();
     let r3 = send_wss_confirm(&mgr_id, "cmd-valid-wss", &evidence_json).await;
-    assert!(
-        matches!(r3, Body::Accepted(_)),
-        "valid signed IsolationProof over WSS must activate Home, got: {r3:?}"
-    );
+    assert!(matches!(r3, Body::Error(e) if e.code == v1::ErrorCode::Unsupported as i32));
+    let error = admin_confirm_isolation(
+        &mgr_id,
+        &old_st.home_id,
+        old_st.home_epoch,
+        Some(&IsolationProof::SealedReceipt { receipt: receipt.clone() }),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("HTTP 410"));
+    assert!(new_srv.runtime().isolation_proof().unwrap().is_none());
+
+    verify_and_activate(&mgr_id, &old_st.home_id, old_st.home_epoch, receipt).await;
     assert_eq!(new_srv.runtime().home_mode().unwrap(), HomeMode::Active);
     let stored_proof = new_srv
         .runtime()
         .isolation_proof()
         .unwrap()
-        .expect("activation via WSS MUST persist home_isolation_proof");
+        .expect("restore activation MUST persist home_isolation_proof");
     assert_eq!(stored_proof.proof_kind, "sealed_receipt");
     assert_eq!(stored_proof.old_home_id, old_st.home_id);
     assert_eq!(stored_proof.old_home_epoch, old_st.home_epoch);
@@ -3263,27 +3453,21 @@ async fn m3_old_home_binds_single_successor_and_tolerates_restart_epoch_bump() {
     );
     // C cannot activate with B's receipt either!
     assert!(
-        srv_c
-            .runtime()
-            .confirm_isolation(
-                &old_st.home_id,
-                old_st.home_epoch,
-                Some(IsolationProof::SealedReceipt { receipt: receipt_b1.clone() })
-            )
-            .is_err(),
+        admin_record_isolation_proof(
+            &admin_c,
+            &decl_c.restore_instance_id,
+            &old_st.home_id,
+            old_st.home_epoch,
+            &IsolationProof::SealedReceipt { receipt: receipt_b1.clone() },
+        )
+        .await
+        .is_err(),
         "C must reject a sealed receipt bound to B"
     );
     assert_eq!(srv_c.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
 
     // B activates cleanly with its bound receipt.
-    srv_b
-        .runtime()
-        .confirm_isolation(
-            &old_st.home_id,
-            old_st.home_epoch,
-            Some(IsolationProof::SealedReceipt { receipt: receipt_b1 }),
-        )
-        .unwrap();
+    verify_and_activate(&admin_b, &old_st.home_id, old_st.home_epoch, receipt_b1).await;
     assert_eq!(srv_b.runtime().home_mode().unwrap(), HomeMode::Active);
 
     srv_b.stop().await;
@@ -3321,13 +3505,7 @@ async fn m3_old_home_binds_single_successor_and_tolerates_restart_epoch_bump() {
     assert_eq!(receipt2.sealed_at_epoch, restarted_epoch);
     assert!(receipt2.sealed_at_epoch > backup_epoch);
 
-    new2.runtime()
-        .confirm_isolation(
-            &backup_home_id,
-            backup_epoch,
-            Some(IsolationProof::SealedReceipt { receipt: receipt2 }),
-        )
-        .unwrap();
+    verify_and_activate(&new2_admin, &backup_home_id, backup_epoch, receipt2).await;
     assert_eq!(new2.runtime().home_mode().unwrap(), HomeMode::Active);
 
     new2.stop().await;
@@ -4500,27 +4678,21 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
 
     // Second copy MUST ALSO reject copy 1's receipt (different `restore_instance_id`)!
     assert!(
-        srv_2
-            .runtime()
-            .confirm_isolation(
-                &old_st.home_id,
-                old_st.home_epoch,
-                Some(IsolationProof::SealedReceipt { receipt: receipt_1.clone() }),
-            )
-            .is_err(),
+        admin_record_isolation_proof(
+            &admin_2,
+            &decl_2.restore_instance_id,
+            &old_st.home_id,
+            old_st.home_epoch,
+            &IsolationProof::SealedReceipt { receipt: receipt_1.clone() },
+        )
+        .await
+        .is_err(),
         "second same-name restore MUST NOT activate with first copy's receipt!"
     );
     assert_eq!(srv_2.runtime().home_mode().unwrap(), HomeMode::RestoredReadOnly);
 
     // First copy activates cleanly!
-    srv_1
-        .runtime()
-        .confirm_isolation(
-            &old_st.home_id,
-            old_st.home_epoch,
-            Some(IsolationProof::SealedReceipt { receipt: receipt_1 }),
-        )
-        .unwrap();
+    verify_and_activate(&admin_1, &old_st.home_id, old_st.home_epoch, receipt_1).await;
     assert_eq!(srv_1.runtime().home_mode().unwrap(), HomeMode::Active);
 
     srv_1.stop().await;
@@ -4570,14 +4742,7 @@ async fn m3_same_name_dual_restore_binds_only_first_instance_and_restarted_succe
     assert_eq!(receipt_before, receipt_retry);
 
     // Restarted B activates cleanly with its bound receipt!
-    succ_restarted
-        .runtime()
-        .confirm_isolation(
-            &old_b_st.home_id,
-            old_b_st.home_epoch,
-            Some(IsolationProof::SealedReceipt { receipt: receipt_before }),
-        )
-        .unwrap();
+    verify_and_activate(&succ_admin_2, &old_b_st.home_id, old_b_st.home_epoch, receipt_before).await;
     assert_eq!(succ_restarted.runtime().home_mode().unwrap(), HomeMode::Active);
 
     succ_restarted.stop().await;
@@ -5784,6 +5949,66 @@ async fn m3_verify_timeout_kills_hanging_process_and_stale_verify_renew_rejected
         srv.runtime().get_verification_assignment(&sub2.task_id).unwrap().unwrap().assignment_id,
         asg2.assignment_id
     );
+
+    // Transfer the verifier role while the old socket is still live. Use a Ping on each
+    // connection as an ordering barrier for registration and renewal.
+    let mut replacement = connect_raw_verifier(&ver_id, &iso).await;
+    replacement.send(WsMessage::Ping(vec![3].into())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = replacement.next().await {
+            if matches!(frame, WsMessage::Pong(_)) {
+                return;
+            }
+        }
+        panic!("replacement connection closed before registering");
+    })
+    .await
+    .unwrap();
+    ws2.send(WsMessage::Text(serde_json::to_string(&live_renew).unwrap().into())).await.unwrap();
+    ws2.send(WsMessage::Ping(vec![2].into())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = ws2.next().await {
+            if matches!(frame, WsMessage::Pong(_)) {
+                return;
+            }
+        }
+        panic!("old connection closed before its renewal was processed");
+    })
+    .await
+    .unwrap();
+    let saved = srv.runtime().get_verification_assignment(&sub2.task_id).unwrap().unwrap();
+    assert_eq!(saved.dispatched_at_ms, after_live.dispatched_at_ms);
+
+    ws2.close(None).await.unwrap();
+    drop(ws2);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_close = srv.runtime().get_verification_assignment(&sub2.task_id).unwrap().unwrap();
+    assert_eq!(after_close.assignment_id, asg2.assignment_id);
+    replacement.send(WsMessage::Text(serde_json::to_string(&live_renew).unwrap().into())).await.unwrap();
+    replacement.send(WsMessage::Ping(vec![4].into())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = replacement.next().await {
+            if matches!(frame, WsMessage::Pong(_)) {
+                return;
+            }
+        }
+        panic!("replacement connection closed before renewing");
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let renewed = srv.runtime().get_verification_assignment(&sub2.task_id).unwrap().unwrap();
+            assert_eq!(renewed.assignment_id, asg2.assignment_id);
+            if renewed.dispatched_at_ms > saved.dispatched_at_ms {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("winning connection must renew the unchanged assignment");
+    let mut ws2 = replacement;
 
     // P1-4: Live VerifyReport carrying exact `asg2.assignment_id` + real uploaded log commits cleanly!
     let live_log_sha = upload_artifact_bytes(&ver_id, "main", b"live verify ok\n").await.unwrap();

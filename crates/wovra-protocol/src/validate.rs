@@ -895,6 +895,13 @@ pub fn validate_envelope(env: &v1::Envelope) -> R {
             effect_target(m.kind, &m.target, &m.expected_old)?;
             digest("params_digest", &m.params_digest)?;
             known::<v1::VerificationTrust>("verification_trust", m.verification_trust)?;
+            if !m.canonical_payload.is_empty() || !m.origin_call_id.is_empty() || m.durable_call_seq != 0 {
+                id("origin_call_id", &m.origin_call_id)?;
+                positive("durable_call_seq", m.durable_call_seq)?;
+                if m.canonical_payload.is_empty() {
+                    return Err(ProtocolError::Missing("canonical_payload"));
+                }
+            }
             opt_id("checkpoint", &m.checkpoint)
         }
         Body::LeadOutcomeReport(m) => {

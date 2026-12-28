@@ -47,6 +47,31 @@ fn wait_for_file(path: &Path, timeout: Duration) -> String {
 }
 
 #[cfg(unix)]
+fn bind_fixture_runner(home: &Path, device: &str) {
+    let machine = format!("synthetic-machine-{device}");
+    let fingerprint =
+        wovra_store::host_fingerprint("test-workspace", "test-home", std::env::consts::OS, &machine);
+    let result = Command::new(wovra_bin())
+        .args([
+            "home",
+            "bind-runner-host",
+            "--device-id",
+            device,
+            "--fingerprint",
+            &fingerprint,
+            "--new-host",
+            &machine,
+            "--os",
+            std::env::consts::OS,
+            "--home-dir",
+        ])
+        .arg(home)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "host binding failed: {}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[cfg(unix)]
 fn init_test_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).unwrap();
     let ok = |args: &[&str]| {
@@ -244,12 +269,13 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
     // Helper: pair one runner LIVE against the already-running Home over mTLS 1.3 (P0-2).
     let pair_runner_live = |device_id: &str, out_id_path: &Path| {
         let inv_out = Command::new(wovra_bin())
-            .args(["pair", "invite", "--home-dir", home_dir.to_str().unwrap(), "--ttl", "120"])
+            .args(["pair", "invite", "--home-dir", home_dir.to_str().unwrap(), "--ttl", "120", "--qr-v2"])
             .output()
             .unwrap();
         assert!(inv_out.status.success(), "pair invite failed: {}", String::from_utf8_lossy(&inv_out.stderr));
         let inv: serde_json::Value = serde_json::from_slice(&inv_out.stdout).unwrap();
         let qr = inv["qr_payload"].as_str().unwrap().to_owned();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&qr).unwrap()["v"], 2);
 
         let mut pair_child = Command::new(wovra_bin())
             .args([
@@ -309,6 +335,8 @@ fn wovra_multiprocess_vps_home_two_runners_live_pairing_and_safe_cas_merge() {
     let verify_id_path = dir.path().join("runner-verify.json");
     pair_runner_live("runner-exec", &exec_id_path);
     pair_runner_live("runner-verify", &verify_id_path);
+    bind_fixture_runner(&home_dir, "runner-exec");
+    bind_fixture_runner(&home_dir, "runner-verify");
 
     // 2. Spawn standalone Executor Runner (#1) & Independent Verifier Runner (#2) processes.
     let r1_ready = dir.path().join("r1-ready.json");
@@ -648,6 +676,8 @@ fn wovra_multiprocess_per_engine_model_binding_and_adapter_model_arg() {
     let ver_id_path = dir.path().join("r-model-ver.json");
     pair_runner("r-model-exec", &exec_id_path);
     pair_runner("r-model-ver", &ver_id_path);
+    bind_fixture_runner(&home_dir, "r-model-exec");
+    bind_fixture_runner(&home_dir, "r-model-ver");
 
     let r1_ready = dir.path().join("r1-p05.json");
     let r2_ready = dir.path().join("r2-p05.json");
@@ -933,6 +963,8 @@ fn wovra_multiprocess_long_verify_exceeding_upload_window_succeeds_and_fails_cle
     let ver_id_path = dir.path().join("r-p15-ver.json");
     pair_runner("r-p15-exec", &exec_id_path);
     pair_runner("r-p15-ver", &ver_id_path);
+    bind_fixture_runner(&home_dir, "r-p15-exec");
+    bind_fixture_runner(&home_dir, "r-p15-ver");
 
     let r1_ready = dir.path().join("r1-p15.json");
     let r2_ready = dir.path().join("r2-p15.json");
@@ -1222,6 +1254,8 @@ fn wovra_multiprocess_hanging_verify_times_out_kills_process_group_and_fails_cle
     let ver_id_path = dir.path().join("r-hang-ver.json");
     pair_runner("r-hang-exec", &exec_id_path);
     pair_runner("r-hang-ver", &ver_id_path);
+    bind_fixture_runner(&home_dir, "r-hang-exec");
+    bind_fixture_runner(&home_dir, "r-hang-ver");
 
     // Spawn REAL `wovra runner start --verifier-only` OS process with `WOVRA_VERIFY_TIMEOUT_MS=1200`!
     let ver_ready = dir.path().join("r-hang-ver-ready.json");

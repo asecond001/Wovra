@@ -1752,6 +1752,10 @@ impl AdapterSettings {
         Self {
             claude: ClaudeConfig::from_vars(var),
             acp: AcpConfig::from_vars(var),
+            #[cfg(feature = "test-fixtures")]
+            codex_egress: (var("WOVRA_TEST_FAKE_CODEX_EGRESS").as_deref() == Some(std::ffi::OsStr::new("1")))
+                .then_some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
+            #[cfg(not(feature = "test-fixtures"))]
             codex_egress: None,
             claude_egress: None,
             egress_provider: None,

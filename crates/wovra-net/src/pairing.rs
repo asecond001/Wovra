@@ -10,6 +10,8 @@
 //!   `SHA-256("wovra-pair-v1" || workspace || home_cert_fp || client_pubkey || pairing_nonce)`.
 //! - Approval consumes the invite and inserts the device in ONE atomic SQLite transaction.
 
+pub use crate::relay_transport::RelayRoute as PairingRelayEndpoint;
+use crate::relay_transport::{RelayCredential, RouteSelector, Transport};
 use crate::{
     error::{NetError, Result},
     http1::{MAX_PAIRING_BODY_BYTES, send_http_request},
@@ -29,6 +31,7 @@ use std::{
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use wovra_protocol::{hex, sha256};
+use wovra_relay::TicketPurpose;
 
 pub const DEFAULT_INVITE_TTL_SECS: u64 = 120;
 pub const MAX_INVITE_TTL_SECS: u64 = 120;
@@ -73,6 +76,72 @@ impl QrPairingPayload {
     }
 }
 
+/// The direct TLS addresses and optional outer relay route advertised by Home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingEndpoints {
+    pub pairing_addr: String,
+    pub sync_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<PairingRelayEndpoint>,
+}
+
+/// QR v2 carries an inner pairing invite and an independently scoped outer route ticket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QrPayloadV2 {
+    pub v: u32,
+    pub workspace_id: String,
+    pub endpoints: PairingEndpoints,
+    pub home_cert_fp: String,
+    pub invite_token: String,
+    pub expires_at_ms: u64,
+    pub pairing_route_ticket: Option<String>,
+}
+
+impl QrPayloadV2 {
+    pub fn validate(&self, now_ms: u64) -> Result<()> {
+        if self.v != 2 {
+            return Err(NetError::PairingFailed("expected a v2 pairing QR".into()));
+        }
+        self.direct().validate(now_ms)?;
+        match (&self.endpoints.relay, &self.pairing_route_ticket) {
+            (None, None) => Ok(()),
+            (Some(relay), Some(ticket)) if !ticket.trim().is_empty() && ticket != &self.invite_token => {
+                relay.validate()
+            }
+            _ => Err(NetError::PairingFailed("invalid or conflated pairing relay credentials".into())),
+        }
+    }
+
+    pub fn relay_credential(&self) -> Option<RelayCredential> {
+        self.endpoints
+            .relay
+            .clone()
+            .zip(self.pairing_route_ticket.clone())
+            .map(|(route, ticket)| RelayCredential { route, ticket })
+    }
+
+    fn direct(&self) -> QrPairingPayload {
+        QrPairingPayload {
+            v: 1,
+            workspace: self.workspace_id.clone(),
+            pairing_addr: self.endpoints.pairing_addr.clone(),
+            sync_addr: self.endpoints.sync_addr.clone(),
+            home_cert_fp: self.home_cert_fp.clone(),
+            token: self.invite_token.clone(),
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
+/// Credentials handed to the caller's secure persistence callback before pickup is acknowledged.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PairedCredentialsV2 {
+    pub identity: PairedIdentity,
+    pub device_route_ticket: Option<String>,
+}
+
 /// Created by Home when the operator requests a new 2-minute pairing QR code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedInvite {
@@ -95,6 +164,8 @@ pub struct PairingSession {
     pub sync_addr: String,
     pub client_key_pem: String,
     pub expires_at_ms: u64,
+    #[serde(default)]
+    pub relay: Option<RelayCredential>,
 }
 
 /// Completed mTLS identity returned by `pair_finish` and stored in client Keychain.
@@ -107,11 +178,15 @@ pub struct PairedIdentity {
     pub client_key_pem: String,
     pub sync_addr: String,
     pub home_cert_fp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayCredential>,
 }
 
 /// Wire request for `POST /v1/pair/begin`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PairBeginRequest {
+    #[serde(default)]
+    pub receipt_ack: bool,
     pub workspace: String,
     pub token: String,
     pub device_name: String,
@@ -139,6 +214,10 @@ pub(crate) struct PairFinishRequest {
 /// Wire response for `POST /v1/pair/finish`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PairFinishResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_route_ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<PairingRelayEndpoint>,
     pub status: String, // "pending" | "approved" | "rejected" | "expired"
     pub device_id: Option<String>,
     pub home_cert_pem: Option<String>,
@@ -229,6 +308,24 @@ pub fn pop_finish_message(
 }
 
 /// Per-source and global token-bucket rate limiter protecting the public pairing port.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PairAckRequest {
+    pub pairing_id: String,
+    pub short_code: String,
+    pub signature_b64: String,
+}
+
+pub(crate) fn pop_ack_message(
+    pairing_id: &str,
+    workspace: &str,
+    fingerprint: &str,
+    short_code: &str,
+) -> Vec<u8> {
+    let mut message = b"wovra:pair:ack:v2\0".to_vec();
+    message.extend(pop_finish_message(pairing_id, workspace, fingerprint, short_code));
+    message
+}
+
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
     pub per_ip_capacity: f64,
@@ -306,19 +403,57 @@ impl RateLimiter {
 /// a local Ed25519 key pair + PoP signature, submits `/v1/pair/begin`, and independently
 /// derives the 6-digit SAS short code.
 pub async fn pair_begin(qr_payload: &str, device_name: &str) -> Result<PairingSession> {
+    let qr: QrPairingPayload = serde_json::from_str(qr_payload)
+        .map_err(|e| NetError::PairingFailed(format!("invalid QR JSON: {e}")))?;
+    qr.validate(now_wall_ms())?;
+    begin_with_transport(qr, device_name, false, None).await
+}
+
+pub async fn pair_begin_v2(
+    qr_payload: &str,
+    device_name: &str,
+    routes: Option<&RouteSelector>,
+) -> Result<PairingSession> {
+    let qr: QrPayloadV2 = serde_json::from_str(qr_payload)?;
+    qr.validate(now_wall_ms())?;
+    if let Some(routes) = routes
+        && !qr.endpoints.relay.as_ref().zip(qr.pairing_route_ticket.as_deref()).is_some_and(
+            |(endpoint, ticket)| routes.matches_pairing_credential(&endpoint.home_route_id, ticket),
+        )
+    {
+        return Err(NetError::PairingFailed("relay does not match the v2 QR pairing credential".into()));
+    }
+    let credential = qr.relay_credential();
+    let configured = if routes.is_none() { pairing_selector(credential.as_ref())? } else { None };
+    let mut session =
+        begin_with_transport(qr.direct(), device_name, true, routes.or(configured.as_ref())).await?;
+    session.relay = credential;
+    Ok(session)
+}
+
+fn pairing_selector(credential: Option<&RelayCredential>) -> Result<Option<RouteSelector>> {
+    credential
+        .cloned()
+        .map(|credential| RouteSelector::configured(credential, TicketPurpose::Pairing, None))
+        .transpose()
+}
+
+async fn begin_with_transport(
+    qr: QrPairingPayload,
+    device_name: &str,
+    receipt_ack: bool,
+    routes: Option<&RouteSelector>,
+) -> Result<PairingSession> {
     let device_name = device_name.trim();
     if device_name.is_empty() || device_name.len() > 120 {
         return Err(NetError::PairingFailed("device_name must be 1..=120 characters".into()));
     }
-    let qr: QrPairingPayload = serde_json::from_str(qr_payload)
-        .map_err(|e| NetError::PairingFailed(format!("invalid QR JSON: {e}")))?;
-    qr.validate(now_wall_ms())?;
-
     let (client_key_pem, csr_pem, pubkey_raw) = generate_client_keypair_and_csr(device_name)?;
     let pop_msg = pop_begin_message(&qr.workspace, &qr.token, &qr.home_cert_fp, &pubkey_raw);
     let pop_sig = ed25519_sign_pem(&client_key_pem, &pop_msg)?;
 
     let req = PairBeginRequest {
+        receipt_ack,
         workspace: qr.workspace.clone(),
         token: qr.token.clone(),
         device_name: device_name.to_owned(),
@@ -328,16 +463,9 @@ pub async fn pair_begin(qr_payload: &str, device_name: &str) -> Result<PairingSe
     };
     let body = serde_json::to_vec(&req)?;
 
-    let tls_cfg = pairing_client_config(&qr.home_cert_fp)?;
-    let sni = server_name_for_addr(&qr.pairing_addr)?;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&qr.pairing_addr))
-        .await
-        .map_err(|_| NetError::Network("pairing connection timed out".into()))?
-        .map_err(|e| NetError::Network(format!("pairing TCP connect failed: {e}")))?;
-    let mut tls = TlsConnector::from(tls_cfg)
-        .connect(sni, tcp)
-        .await
-        .map_err(|e| NetError::PairingFailed(format!("TLS fingerprint/handshake failed: {e}")))?;
+    let mut tls = connect_pairing(&qr.pairing_addr, &qr.home_cert_fp, routes).await.map_err(|error| {
+        if let NetError::TlsUntrusted(message) = error { NetError::PairingFailed(message) } else { error }
+    })?;
 
     let resp = send_http_request(
         &mut tls,
@@ -371,6 +499,7 @@ pub async fn pair_begin(qr_payload: &str, device_name: &str) -> Result<PairingSe
         sync_addr: qr.sync_addr,
         client_key_pem,
         expires_at_ms: parsed.expires_at_ms,
+        relay: None,
     })
 }
 
@@ -384,6 +513,94 @@ pub async fn pair_finish_with_timeout(
     session: &PairingSession,
     max_wait: Duration,
 ) -> Result<PairedIdentity> {
+    Ok(finish_with_transport(session, max_wait, None).await?.identity)
+}
+
+/// Acknowledges pickup only after the caller has durably stored both the identity and route ticket.
+pub async fn pair_finish_v2(
+    session: &PairingSession,
+    max_wait: Duration,
+    routes: Option<&RouteSelector>,
+    persist: impl FnOnce(&PairedCredentialsV2) -> Result<()>,
+) -> Result<PairedCredentialsV2> {
+    let configured = if routes.is_none() { pairing_selector(session.relay.as_ref())? } else { None };
+    let routes = routes.or(configured.as_ref());
+    let credentials = finish_with_transport(session, max_wait, routes).await?;
+    persist(&credentials)?;
+    pair_ack_v2(session, routes).await?;
+    Ok(credentials)
+}
+
+/// Picks up v2 credentials without acknowledging them. Use this when the caller's secure
+/// storage lives across an FFI boundary, then call `pair_ack_v2` after it commits.
+pub async fn pair_pickup_v2(
+    session: &PairingSession,
+    max_wait: Duration,
+    routes: Option<&RouteSelector>,
+) -> Result<PairedCredentialsV2> {
+    let configured = if routes.is_none() { pairing_selector(session.relay.as_ref())? } else { None };
+    finish_with_transport(session, max_wait, routes.or(configured.as_ref())).await
+}
+
+/// Retries a lost ACK after the caller has saved the credentials.
+pub async fn pair_ack_v2(session: &PairingSession, routes: Option<&RouteSelector>) -> Result<()> {
+    let configured = if routes.is_none() { pairing_selector(session.relay.as_ref())? } else { None };
+    let routes = routes.or(configured.as_ref());
+    let message =
+        pop_ack_message(&session.pairing_id, &session.workspace, &session.home_cert_fp, &session.short_code);
+    let request = PairAckRequest {
+        pairing_id: session.pairing_id.clone(),
+        short_code: session.short_code.clone(),
+        signature_b64: URL_SAFE_NO_PAD.encode(ed25519_sign_pem(&session.client_key_pem, &message)?),
+    };
+    let mut tls = connect_pairing(&session.pairing_addr, &session.home_cert_fp, routes).await?;
+    let response = send_http_request(
+        &mut tls,
+        "POST",
+        "/v1/pair/ack",
+        &session.pairing_addr,
+        &[("Content-Type", "application/json")],
+        &serde_json::to_vec(&request)?,
+        MAX_PAIRING_BODY_BYTES,
+    )
+    .await?;
+    if response.status != 200 {
+        return Err(NetError::PairingFailed(format!("pickup ACK rejected (HTTP {})", response.status)));
+    }
+    Ok(())
+}
+
+async fn connect_pairing(
+    addr: &str,
+    fingerprint: &str,
+    routes: Option<&RouteSelector>,
+) -> Result<tokio_rustls::client::TlsStream<Transport>> {
+    let tls_cfg = pairing_client_config(fingerprint)?;
+    let sni = server_name_for_addr(addr)?;
+    let handshake = |stream| {
+        let connector = TlsConnector::from(tls_cfg.clone());
+        let sni = sni.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, stream))
+                .await
+                .map_err(|_| NetError::Network("pairing TLS handshake timed out".into()))?
+                .map_err(|e| NetError::TlsUntrusted(format!("pairing TLS handshake failed: {e}")))
+        }
+    };
+    if let Some(routes) = routes {
+        return routes.connect(addr, TicketPurpose::Pairing, handshake).await;
+    }
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+        .await
+        .map_err(|_| NetError::Network("pairing connection timed out".into()))??;
+    handshake(Transport::Tcp(tcp)).await
+}
+
+async fn finish_with_transport(
+    session: &PairingSession,
+    max_wait: Duration,
+    routes: Option<&RouteSelector>,
+) -> Result<PairedCredentialsV2> {
     let deadline = Instant::now() + max_wait;
     let msg = pop_finish_message(
         &session.pairing_id,
@@ -399,35 +616,25 @@ pub async fn pair_finish_with_timeout(
         finish_sig_b64: URL_SAFE_NO_PAD.encode(&sig),
     };
     let body = serde_json::to_vec(&req)?;
-    let tls_cfg = pairing_client_config(&session.home_cert_fp)?;
-    let sni = server_name_for_addr(&session.pairing_addr)?;
-
     let mut backoff_ms: u64 = 400;
     loop {
         if now_wall_ms() >= session.expires_at_ms || Instant::now() >= deadline {
             return Err(NetError::PairingFailed("pairing timed out or expired".into()));
         }
-        let tcp =
-            match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&session.pairing_addr))
-                .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(_)) | Err(_) => {
-                    // Transient disconnect (e.g. Home restarting): retry with backoff until deadline.
-                    let sleep_dur = Duration::from_millis(backoff_ms)
-                        .min(deadline.saturating_duration_since(Instant::now()));
-                    if sleep_dur.is_zero() {
-                        return Err(NetError::Network("pairing finish connect timed out".into()));
-                    }
-                    tokio::time::sleep(sleep_dur).await;
-                    backoff_ms = (backoff_ms * 2).min(1500);
-                    continue;
+        let mut tls = match connect_pairing(&session.pairing_addr, &session.home_cert_fp, routes).await {
+            Ok(tls) => tls,
+            Err(NetError::Network(_) | NetError::Io(_)) => {
+                let delay =
+                    Duration::from_millis(backoff_ms).min(deadline.saturating_duration_since(Instant::now()));
+                if delay.is_zero() {
+                    return Err(NetError::Network("pairing finish connect timed out".into()));
                 }
-            };
-        let mut tls = TlsConnector::from(tls_cfg.clone())
-            .connect(sni.clone(), tcp)
-            .await
-            .map_err(|e| NetError::TlsUntrusted(format!("TLS handshake failed: {e}")))?;
+                tokio::time::sleep(delay).await;
+                backoff_ms = (backoff_ms * 2).min(1500);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
 
         let resp = match send_http_request(
             &mut tls,
@@ -455,7 +662,7 @@ pub async fn pair_finish_with_timeout(
             Err(e) => return Err(e),
         };
 
-        if resp.status == 429 {
+        if matches!(resp.status, 429 | 503) {
             let retry_after_secs = resp
                 .header("retry-after")
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -499,14 +706,28 @@ pub async fn pair_finish_with_timeout(
                 ) {
                     return Err(NetError::TlsUntrusted("home_cert_fp mismatch in approved pairing".into()));
                 }
-                return Ok(PairedIdentity {
-                    workspace: session.workspace.clone(),
-                    device_id,
-                    home_cert_pem,
-                    client_cert_pem,
-                    client_key_pem: session.client_key_pem.clone(),
-                    sync_addr,
-                    home_cert_fp: session.home_cert_fp.clone(),
+                let scanned = session.relay.as_ref().map(|pairing| &pairing.route);
+                if let Some((issued, scanned)) = parsed.relay.as_ref().zip(scanned)
+                    && issued != scanned
+                {
+                    return Err(NetError::PairingFailed("approved relay differs from the pairing QR".into()));
+                }
+                let relay =
+                    parsed.relay.as_ref().or(scanned).zip(parsed.device_route_ticket.as_ref()).map(
+                        |(route, ticket)| RelayCredential { route: route.clone(), ticket: ticket.clone() },
+                    );
+                return Ok(PairedCredentialsV2 {
+                    device_route_ticket: parsed.device_route_ticket.clone(),
+                    identity: PairedIdentity {
+                        workspace: session.workspace.clone(),
+                        device_id,
+                        home_cert_pem,
+                        client_cert_pem,
+                        client_key_pem: session.client_key_pem.clone(),
+                        sync_addr,
+                        home_cert_fp: session.home_cert_fp.clone(),
+                        relay,
+                    },
                 });
             }
             "pending" => {
