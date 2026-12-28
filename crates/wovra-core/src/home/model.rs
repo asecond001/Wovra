@@ -380,9 +380,30 @@ pub struct HomeState {
     /// Runtime-only gate set while Home is draining for an in-app update: blocks handing out
     /// new `Lease`s to `Queued` tasks while allowing active attempts to finish/cancel/pause cleanly.
     pub dispatch_paused: bool,
+    /// Runtime-only. What the host found out about the frozen input of each task: the
+    /// capabilities a runner has to have for it, or why nobody may run it. Once set, a task
+    /// without an entry is not handed out either. `None`: the host has no rules of its own.
+    pub clearances: Option<BTreeMap<String, Clearance>>,
 }
 
+/// See [`HomeState::clearances`].
+pub type Clearance = Result<BTreeSet<String>, String>;
+
 impl HomeState {
+    /// Whether a runner with these capabilities may be handed this task.
+    pub fn may_run(&self, t: &Task, capabilities: &BTreeSet<String>) -> bool {
+        let cleared = match &self.clearances {
+            None => true,
+            Some(all) => matches!(all.get(&t.id), Some(Ok(needs)) if needs.is_subset(capabilities)),
+        };
+        cleared && t.needs.iter().all(|n| capabilities.contains(n))
+    }
+
+    /// Why nobody may run this task, if that is known.
+    pub fn quarantined(&self, task: &str) -> Option<&str> {
+        self.clearances.as_ref()?.get(task)?.as_ref().err().map(String::as_str)
+    }
+
     pub fn apply(&mut self, change: &Change) {
         match change.clone() {
             Change::Workspace(w) => self.workspace = Some(w),
@@ -392,6 +413,9 @@ impl HomeState {
             Change::Task(t) => {
                 if is_terminal(t.state) {
                     self.live_tasks.remove(&t.id);
+                    if let Some(all) = &mut self.clearances {
+                        all.remove(&t.id);
+                    }
                     let keys: Vec<_> = self
                         .inputs
                         .range((t.id.clone(), 0)..=(t.id.clone(), u64::MAX))

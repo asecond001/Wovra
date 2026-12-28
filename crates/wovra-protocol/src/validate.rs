@@ -1,6 +1,7 @@
 use crate::{
-    Feed, MAX_BLOCK_BYTES, MAX_CHUNK_BYTES, MAX_GRAPH_CONCURRENCY, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES,
-    MAX_LEAD_OUTCOME_BYTES, MAX_MEMORY_BYTES, MAX_PAGE_BLOCKS, body_features, thaw_lead_outcome,
+    FEATURE_COMPACTED_BATCH, Feed, MAX_BLOCK_BYTES, MAX_CHUNK_BYTES, MAX_GRAPH_CONCURRENCY, MAX_GRAPH_DEPTH,
+    MAX_GRAPH_NODES, MAX_LEAD_OUTCOME_BYTES, MAX_MEMORY_BYTES, MAX_PAGE_BLOCKS, body_features,
+    thaw_lead_outcome,
     v1::{self, command::Kind, envelope::Body, event},
 };
 use prost::Message;
@@ -764,7 +765,10 @@ pub fn validate_envelope(env: &v1::Envelope) -> R {
     id("message_id", &env.message_id)?;
     opt_id("trace_id", &env.trace_id)?;
     let body = env.body.as_ref().ok_or(ProtocolError::Missing("body"))?;
-    if body_features(body).iter().any(|f| !env.required_features.iter().any(|x| x == f)) {
+    // Peers from before features were derived from the content send batches without naming the
+    // feature. `check_negotiated` still refuses such a batch if the handshake did not allow it.
+    let unnamed = |f: &&str| *f != FEATURE_COMPACTED_BATCH && !env.required_features.iter().any(|x| x == f);
+    if body_features(body).iter().any(unnamed) {
         return Err(ProtocolError::Missing("required_features"));
     }
     match body {

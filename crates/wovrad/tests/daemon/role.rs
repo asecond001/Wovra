@@ -257,16 +257,62 @@ fn a_paired_replica_has_no_local_authority() {
 }
 
 #[test]
-fn a_standalone_home_runs_its_own_home_and_takes_no_other() {
+fn a_home_takes_no_remote_identity() {
     let env = Env::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // One that works, so that nothing but the role speaks against it.
+    let (srv, identity) = remote_home(&rt, &env);
+    let state = env.dir.join("state");
+    let launch = |mode: &str| {
+        let mut c = env.command();
+        c.args(["--mode", mode, "--state-dir"]).arg(&state).env("WOVRA_REMOTE_HOME_IDENTITY", &identity);
+        c
+    };
+    for mode in ["standalone-home", "embedded-home"] {
+        let e = refused(launch(mode));
+        assert!(e.contains("ERR_ROLE_MODE_CONFLICT") && e.contains("WOVRA_REMOTE_HOME_IDENTITY"), "{e}");
+        assert!(!env.db.exists() && !state.exists(), "{mode}: refused before anything was opened");
+    }
+    // Nor once the role is settled, whether or not it is named again.
     let mut c = env.command();
-    c.args(["--mode", "standalone-home"]).env("WOVRA_REMOTE_HOME_IDENTITY", env.dir.join("remote.json"));
-    assert!(refused(c).contains("ERR_ROLE_MODE_CONFLICT"));
-    // The refused launch did not claim the directory.
-    let mut c = env.command();
-    c.env("WOVRA_DAEMON_MODE", "embedded-home");
+    c.args(["--mode", "embedded-home", "--state-dir"]).arg(&state);
     drop(Daemon::spawn(c));
+    assert!(refused(launch("embedded-home")).contains("ERR_ROLE_MODE_CONFLICT"));
+    let mut c = env.command();
+    c.arg("--state-dir").arg(&state).env("WOVRA_REMOTE_HOME_IDENTITY", &identity);
+    assert!(refused(c).contains("ERR_ROLE_MODE_CONFLICT"));
+    rt.block_on(srv.stop());
+}
 
+#[test]
+fn a_paired_replica_uses_only_an_identity_for_its_workspace() {
+    let env = Env::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (srv, identity) = remote_home(&rt, &env); // for "ws1"
+    let mut c = in_mode(&env, "paired-remote", "a");
+    c.args(["--workspace", "ws2"]).env("WOVRA_REMOTE_HOME_IDENTITY", &identity);
+    let e = refused(c);
+    assert!(e.contains("ERR_REMOTE_HOME_WORKSPACE"), "{e}");
+    assert!(!env.dir.join("data-a/replica.db").exists());
+
+    // Exchanged under a running daemon.
+    let mut c = in_mode(&env, "paired-remote", "a");
+    c.arg("--socket").arg(&env.sock).env("WOVRA_REMOTE_HOME_IDENTITY", &identity);
+    let _daemon = Daemon::spawn(c);
+    let mut client = env.connect();
+    client.ok("m3.fleet.status", json!({}));
+    let mut other: serde_json::Value = serde_json::from_slice(&fs::read(&identity).unwrap()).unwrap();
+    other["workspace"] = "ws2".into();
+    fs::write(&identity, other.to_string()).unwrap();
+    for method in ["m3.fleet.status", "m3.task.list"] {
+        let e = client.m1(method, json!({})).unwrap_err();
+        assert!(e.contains("ERR_REMOTE_HOME_WORKSPACE"), "{method}: {e}");
+    }
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn a_standalone_home_runs_its_own_home() {
     let env = Env::new();
     let mut c = env.command();
     c.args(["--mode", "standalone-home"]);

@@ -274,7 +274,7 @@ impl DaemonState {
             account: &config.account,
             workspace: &config.workspace,
             replica_path: &db_path,
-            remote_identity: config.remote_home_identity.is_some(),
+            remote_identity: config.remote_home_identity.as_deref(),
         };
         let home_dir = binding.home_dir(&state_root);
         let home_id = binding.home_id();

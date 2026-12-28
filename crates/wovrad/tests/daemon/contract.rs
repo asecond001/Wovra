@@ -902,14 +902,14 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
 fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
     // P1-8: When `wovrad` connects to a remote Home (`WOVRA_REMOTE_HOME_IDENTITY`) and no local
     // Home is running, `m3.fleet.status` reports `home_scope: "remote"` + `backup_supported: false`,
-    // and `m3.backup.create` / `m3.backup.verify_restore` return `ERR_REMOTE_BACKUP_UNSUPPORTED`
+    // and `m3.backup.create` / `m3.backup.verify_restore` return `ERR_ROLE_MODE_FORBIDDEN`
     // WITHOUT creating or touching any local `home.db`!
     let remote_dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (srv, remote_id_path) = rt.block_on(async {
         let cfg = wovra_net::HomeServerConfig::vps_home(
             remote_dir.path().join("remote-home"),
-            "ws-remote-p18",
+            "ws1",
             "127.0.0.1",
             "127.0.0.1",
         );
@@ -923,7 +923,7 @@ fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
     let env = Env::new();
     let mut cmd = env.command();
     cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
-    cmd.args(["--mode", "embedded-home"]);
+    cmd.args(["--mode", "paired-remote"]);
     let _daemon = Daemon::spawn(cmd);
     let mut c = env.connect();
 
@@ -936,8 +936,8 @@ fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
     let create_err =
         c.m1("m3.backup.create", json!({ "passphrase": "Valid-Passphrase-12345!" })).unwrap_err();
     assert!(
-        create_err.contains("ERR_REMOTE_BACKUP_UNSUPPORTED"),
-        "expected ERR_REMOTE_BACKUP_UNSUPPORTED, got: {create_err}"
+        create_err.contains("ERR_ROLE_MODE_FORBIDDEN"),
+        "expected ERR_ROLE_MODE_FORBIDDEN, got: {create_err}"
     );
     let verify_err = c
         .m1(
@@ -949,8 +949,8 @@ fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
         )
         .unwrap_err();
     assert!(
-        verify_err.contains("ERR_REMOTE_BACKUP_UNSUPPORTED"),
-        "expected ERR_REMOTE_BACKUP_UNSUPPORTED on verify_restore, got: {verify_err}"
+        verify_err.contains("ERR_ROLE_MODE_FORBIDDEN"),
+        "expected ERR_ROLE_MODE_FORBIDDEN on verify_restore, got: {verify_err}"
     );
 
     // Crucial: local `data/m2-home/home.db` MUST NOT have been created!
@@ -1051,8 +1051,7 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
     }
 
     let (srv, r_exec, r_ver, remote_id_path, task_id, candidate_sha, bundle_sha) = rt.block_on(async {
-        let cfg =
-            HomeServerConfig::vps_home(remote_dir.path().join("home"), "ws-p19", "127.0.0.1", "127.0.0.1");
+        let cfg = HomeServerConfig::vps_home(remote_dir.path().join("home"), "ws1", "127.0.0.1", "127.0.0.1");
         let srv = HomeServer::start(cfg).await.unwrap();
         let admin = srv.runtime().issue_local_operator_identity().unwrap();
         let id_path = remote_dir.path().join("admin.json");
@@ -1187,7 +1186,7 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
 
     let mut cmd = env.command();
     cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
-    cmd.args(["--mode", "embedded-home"]);
+    cmd.args(["--mode", "paired-remote"]);
     let _daemon = Daemon::spawn(cmd);
     let mut c = env.connect();
 

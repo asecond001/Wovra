@@ -668,6 +668,7 @@ async fn run_runner_loop(
                                     &launched_count,
                                     &killed_count,
                                     &connected,
+                                    &negotiated,
                                 ).await;
                             }
                         }
@@ -716,6 +717,7 @@ async fn run_runner_loop(
                         &launched_count,
                         &killed_count,
                         &connected,
+                        &negotiated,
                     ).await;
                     if was_connected && ws_opt.is_none() {
                         on_ws_disconnected(
@@ -755,6 +757,7 @@ async fn run_runner_loop(
                                 &launched_count,
                                 &killed_count,
                                 &connected,
+                                &negotiated,
                             ).await;
                             if was_connected && ws_opt.is_none() {
                                 on_ws_disconnected(
@@ -792,6 +795,7 @@ async fn run_runner_loop(
                                 &launched_count,
                                 &killed_count,
                                 &connected,
+                                &negotiated,
                             ).await;
                             if was_connected && ws_opt.is_none() {
                                 on_ws_disconnected(
@@ -1221,6 +1225,7 @@ async fn run_runner_loop(
                                     &launched_count,
                                     &killed_count,
                                     &connected,
+                                    &negotiated,
                                 ).await;
                                 if was_connected && ws_opt.is_none() {
                                     on_ws_disconnected(
@@ -1266,6 +1271,17 @@ fn decode_task_payload(input_digest: &str, bytes: &[u8]) -> Result<M3TaskPayload
         RunnerError::Invalid(format!("corrupt or undecodable M3TaskPayload object {input_digest}: {e}"))
     })?;
     payload.normalized().map_err(RunnerError::Invalid)
+}
+
+/// Checks a payload against what this connection to Home has settled on. That this build could
+/// do more does not count: Home may be one that does not know what it would be asking for.
+fn check_required_capabilities(p: &M3TaskPayload, negotiated: &BTreeSet<String>) -> Result<()> {
+    match p.required_capabilities.iter().find(|c| !negotiated.contains(*c)) {
+        Some(c) => Err(RunnerError::Invalid(format!(
+            "ERR_UNSUPPORTED_CAPABILITY: the task needs {c:?}, which this connection has not negotiated"
+        ))),
+        None => Ok(()),
+    }
 }
 
 async fn download_and_decode_task_payload(
@@ -1320,6 +1336,7 @@ async fn handle_runner_out(
     launched_count: &Arc<AtomicUsize>,
     killed_count: &Arc<AtomicUsize>,
     connected: &Arc<AtomicBool>,
+    negotiated: &BTreeSet<String>,
 ) {
     // 1. Send outgoing protocol frames.
     if let Some(ws) = ws_opt.as_mut() {
@@ -1495,6 +1512,7 @@ async fn handle_runner_out(
         let work_dir = cfg.work_dir.clone();
         let isolation = cfg.isolation.clone();
         let runner_caps = honest_caps(cfg);
+        let negotiated = negotiated.clone();
         tokio::spawn(async move {
             // P0-1, P0-2, P0-3: Strictly fetch & decode frozen `M3TaskPayload` when `Lease.input`
             // is present — NEVER swallow download/decode errors into `None` and skip checks!
@@ -1524,6 +1542,7 @@ async fn handle_runner_out(
                     ));
                 }
                 if let Some(ref p) = opt_p {
+                    check_required_capabilities(p, &negotiated)?;
                     isolation.ensure_meets(p.min_isolation_level)?;
                     if !p.engine.trim().is_empty()
                         && !runner_caps
@@ -1624,6 +1643,20 @@ async fn handle_runner_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intake_goes_by_what_the_connection_negotiated() {
+        let bytes =
+            br#"{"task_id":"t1","session":"main","prompt":"p","engine":"codex","allowed_paths":["a"]}"#;
+        let payload = decode_task_payload("d", bytes).unwrap();
+        let set = |features: &[&str]| features.iter().map(|f| (*f).to_owned()).collect::<BTreeSet<_>>();
+        assert!(check_required_capabilities(&payload, &set(RUNNER_ENABLED_FEATURES)).is_ok());
+        // Compiled in, but not agreed on.
+        for features in [&[][..], &["effects", "compacted-batch"]] {
+            let e = check_required_capabilities(&payload, &set(features)).unwrap_err().to_string();
+            assert!(e.contains("ERR_UNSUPPORTED_CAPABILITY") && e.contains("task_kind_v1"), "{e}");
+        }
+    }
 
     #[test]
     fn intake_refuses_a_payload_that_does_not_bound_the_edit() {

@@ -8,7 +8,8 @@ use std::{
 use wovra_core::{
     Now,
     home::{
-        Access, Approval, Change, Decision, Device, Effect, HomeState, Identity, Input, Task, is_terminal,
+        Access, Approval, Change, Clearance, Decision, Device, Effect, HomeState, Identity, Input, Task,
+        is_terminal,
     },
 };
 use wovra_protocol::{
@@ -488,6 +489,28 @@ impl HomeDb {
     /// Pauses or resumes dispatching new `Lease`s to queued tasks while draining for an update.
     pub fn set_dispatch_paused(&mut self, paused: bool) {
         self.state.dispatch_paused = paused;
+    }
+
+    /// From now on only tasks with a clearance are handed out, each only to runners that have
+    /// what it asks for. Returns the unfinished tasks that have none, with their input, and
+    /// forgets clearances of tasks that never came to be.
+    pub fn uncleared_tasks(&mut self) -> Vec<Task> {
+        let HomeState { clearances, live_tasks, tasks, .. } = &mut self.state;
+        let all = clearances.get_or_insert_default();
+        all.retain(|id, _| live_tasks.contains(id));
+        let open = |id: &&String| !matches!(all.get(*id), Some(Ok(_)));
+        live_tasks.iter().filter(open).filter_map(|id| tasks.get(id)).cloned().collect()
+    }
+
+    /// Records what the host found out about the input of a task.
+    pub fn set_clearance(&mut self, task: &str, clearance: Clearance) {
+        self.state.clearances.get_or_insert_default().insert(task.to_owned(), clearance);
+    }
+
+    /// Forgets the capabilities of a runner that is gone, so that nothing is leased to it
+    /// until it reports again.
+    pub fn forget_runner(&mut self, device: &str) {
+        self.state.liveness.remove(device);
     }
 
     /// Decides, commits, then applies. The caller may send the messages and run

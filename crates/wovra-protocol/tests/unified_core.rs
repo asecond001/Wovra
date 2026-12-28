@@ -3,12 +3,12 @@
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, FEATURE_EFFECT_V2, FEATURE_INPUT_LEDGER_V1, FEATURE_MEMORY_SYNC_V1,
-    FEATURE_TASK_KIND_V1, FEATURE_UNIFIED_GRAPH_V1, FEATURE_VERIFICATION_JOB_V2, HOME_ENABLED_FEATURES,
-    KNOWN_FEATURES, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES, MAX_LEAD_OUTCOME_BYTES, ProtocolError,
-    RUNNER_ENABLED_FEATURES, check_negotiated, command_feature, decode, encode, freeze_command,
-    freeze_lead_outcome, item_key, negotiated_features, raw_bytes, require_feature, thaw_command,
-    thaw_lead_outcome,
+    CLIENT_ENABLED_FEATURES, DEFAULT_MAX_FRAME, FEATURE_COMPACTED_BATCH, FEATURE_EFFECT_V2,
+    FEATURE_INPUT_LEDGER_V1, FEATURE_LEAD_OUTCOME_V1, FEATURE_MEMORY_SYNC_V1, FEATURE_UNIFIED_GRAPH_V1,
+    FEATURE_VERIFICATION_JOB_V2, HOME_ENABLED_FEATURES, KNOWN_FEATURES, MAX_GRAPH_DEPTH, MAX_GRAPH_NODES,
+    MAX_LEAD_OUTCOME_BYTES, ProtocolError, RUNNER_ENABLED_FEATURES, check_negotiated, command_feature,
+    decode, encode, freeze_command, freeze_lead_outcome, item_key, negotiated_features, raw_bytes,
+    require_feature, thaw_command, thaw_lead_outcome,
     v1::{self, command::Kind, envelope::Body, event, lead_outcome::Outcome, write_policy::Policy},
 };
 
@@ -74,13 +74,13 @@ const NEW_BODIES: [(&str, &str); 13] = [
     ("MemoryChanged", FEATURE_MEMORY_SYNC_V1),
     ("MemoryDeleted", FEATURE_MEMORY_SYNC_V1),
     ("MemoryProposalChanged", FEATURE_MEMORY_SYNC_V1),
-    ("LeadOutcome", FEATURE_TASK_KIND_V1),
+    ("LeadOutcome", FEATURE_LEAD_OUTCOME_V1),
     ("InputAssigned", FEATURE_INPUT_LEDGER_V1),
     ("InputSettled", FEATURE_INPUT_LEDGER_V1),
     ("EffectV2Changed", FEATURE_EFFECT_V2),
     ("ApprovalV2Changed", FEATURE_EFFECT_V2),
     ("EffectRequestV2", FEATURE_EFFECT_V2),
-    ("LeadOutcomeReport", FEATURE_TASK_KIND_V1),
+    ("LeadOutcomeReport", FEATURE_LEAD_OUTCOME_V1),
 ];
 
 #[test]
@@ -176,7 +176,27 @@ fn every_requirement_of_an_envelope_counts() {
 }
 
 #[test]
+fn a_compacted_batch_needs_its_own_feature() {
+    let batch = sample("CompactedBatch");
+    assert!(batch.required_features.iter().any(|f| f == FEATURE_COMPACTED_BATCH));
+    // Peers from before this rule send it undeclared. That stays readable, but not usable
+    // without the feature.
+    let undeclared = v1::Envelope { required_features: vec![], ..batch.clone() };
+    assert_eq!(decode(&encode(&undeclared).unwrap(), DEFAULT_MAX_FRAME), Ok(undeclared.clone()));
+    for e in [batch, undeclared] {
+        assert_eq!(
+            check_negotiated(&BTreeSet::new(), &e),
+            Err(ProtocolError::UnsupportedFeature(FEATURE_COMPACTED_BATCH.into()))
+        );
+        assert_eq!(check_negotiated(&BTreeSet::from([FEATURE_COMPACTED_BATCH.into()]), &e), Ok(()));
+    }
+}
+
+#[test]
 fn nothing_is_announced_before_it_can_be_done() {
+    for enabled in [HOME_ENABLED_FEATURES, RUNNER_ENABLED_FEATURES, CLIENT_ENABLED_FEATURES] {
+        assert!(!enabled.contains(&FEATURE_LEAD_OUTCOME_V1));
+    }
     for enabled in [HOME_ENABLED_FEATURES, RUNNER_ENABLED_FEATURES] {
         assert!(enabled.iter().all(|f| KNOWN_FEATURES.contains(f)));
         for later in

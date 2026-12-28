@@ -59,6 +59,26 @@ async fn pair_device(
     pair_finish(&sess).await.unwrap()
 }
 
+/// Home listens to a runner connection only after its own handshake.
+async fn say_hello(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>,
+    workspace: &str,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use wovra_protocol::v1::{self, envelope::Body};
+    let hello = Body::Hello(v1::Hello {
+        versions: vec![wovra_protocol::PROTOCOL_VERSION],
+        features: wovra_protocol::RUNNER_ENABLED_FEATURES.iter().map(|f| (*f).to_owned()).collect(),
+        max_frame_bytes: wovra_protocol::DEFAULT_MAX_FRAME as u32,
+        ..Default::default()
+    });
+    let bytes = wovra_protocol::encode(&wovra_protocol::envelope(workspace, "hello", hello)).unwrap();
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(bytes.into())).await.unwrap();
+    let reply = ws.next().await.unwrap().unwrap().into_data();
+    let reply = wovra_protocol::decode(&reply, wovra_protocol::DEFAULT_MAX_FRAME).unwrap();
+    assert!(matches!(reply.body, Some(Body::Welcome(_))), "{reply:?}");
+}
+
 fn init_sample_git_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).unwrap();
     let ok = |args: &[&str]| {
@@ -2574,6 +2594,7 @@ async fn m3_tampered_manifest_rejected_and_lost_verify_ack_converges_idempotentl
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
         let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
+        say_hello(&mut ws, &ver_id.workspace).await;
         let dup_report = RunnerControlFrame::VerifyReport {
             task_id: tid.clone(),
             attempt_id: aid.clone(),
@@ -6733,6 +6754,7 @@ async fn m3_cancel_verifying_task_kills_verifier_and_rejects_late_renew_and_repo
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
         let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
+        say_hello(&mut ws, &ver_id.workspace).await;
         let late_renew = RunnerControlFrame::VerifyRenew {
             task_id: tid.clone(),
             attempt_id: aid.clone(),
@@ -7111,6 +7133,7 @@ async fn m3_verifier_disconnect_kills_inflight_verification_and_rejected_renew_p
         let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
         let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
+        say_hello(&mut ws, &ver_id.workspace).await;
         let stale_renew = RunnerControlFrame::VerifyRenew {
             task_id: sub.task_id.clone(),
             attempt_id: "att-stale".into(),
@@ -7653,6 +7676,7 @@ async fn m3_rejected_verify_renew_invalid_request_never_kills_live_assignment_wh
     let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
     let req = format!("wss://{}/v1/runner", ver_id.sync_addr).into_client_request().unwrap();
     let (mut probe_ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
+    say_hello(&mut probe_ws, &ver_id.workspace).await;
 
     // 1. Wrong `rev` (`asg2, rev + 99`) -> rejected as InvalidRequest, NO VerifyCancel pushed!
     let bad_rev_renew = RunnerControlFrame::VerifyRenew {

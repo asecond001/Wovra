@@ -654,6 +654,35 @@ pub struct SqlTx<'a> {
     tx: Transaction<'a>,
 }
 
+/// Every Home id a Home database has gone by: its own and, if it was restored from a backup,
+/// the one before. Reads without changing anything. `None` if there is no such file.
+pub fn home_lineage(path: &Path) -> Result<Option<Vec<String>>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    let has = |table: &str| -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+        Ok(conn.query_row(sql, [table], |r| r.get(0))?)
+    };
+    let mut ids = vec![];
+    if has("workspace")? {
+        let body: Option<String> =
+            conn.query_row("SELECT body FROM workspace", [], |r| r.get(0)).optional()?;
+        if let Some(body) = body {
+            ids.push(serde_json::from_str::<wovra_core::home::Workspace>(&body)?.home_id);
+        }
+    }
+    if has("home_restore_origin")? {
+        let old: Option<String> =
+            conn.query_row("SELECT old_home_id FROM home_restore_origin", [], |r| r.get(0)).optional()?;
+        ids.extend(old);
+    }
+    Ok(Some(ids))
+}
+
 fn read_owner(conn: &Connection) -> Result<Option<Owner>> {
     let row = |r: &Row<'_>| Ok(Owner { account_id: r.get(0)?, workspace_id: r.get(1)? });
     Ok(conn.prepare_cached("SELECT account_id, workspace_id FROM owner")?.query_row([], row).optional()?)

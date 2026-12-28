@@ -107,6 +107,10 @@ impl M2HomeManager {
         self.mode
     }
 
+    pub fn workspace(&self) -> &str {
+        &self.workspace
+    }
+
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
     }

@@ -17,7 +17,8 @@ use wovra_m1::{
     ErrorCode, M1Error,
     util::{ensure_private_dir, sha256_hex},
 };
-use wovra_store::replica_origin;
+use wovra_net::PairedIdentity;
+use wovra_store::{home_lineage, replica_origin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -46,10 +47,12 @@ impl DaemonRoleMode {
         self != Self::PairedRemoteReplica
     }
 
-    /// A standalone Home decides itself. Naming a second Home for it is a mistake.
+    /// A machine that is a Home decides itself. Naming a second Home for it is a mistake.
     pub(crate) fn check_remote_identity(self, configured: bool) -> Result<(), M1Error> {
-        if self == Self::StandaloneHomeService && configured {
-            return Err(conflict("a standalone Home cannot also use WOVRA_REMOTE_HOME_IDENTITY".into()));
+        if self.may_run_home() && configured {
+            return Err(conflict(format!(
+                "mode {self} runs its own Home and cannot also use WOVRA_REMOTE_HOME_IDENTITY; use --mode paired-remote"
+            )));
         }
         Ok(())
     }
@@ -97,8 +100,8 @@ pub struct RoleBinding<'a> {
     pub account: &'a str,
     pub workspace: &'a str,
     pub replica_path: &'a Path,
-    /// This launch names the identity of a remote Home.
-    pub remote_identity: bool,
+    /// The file with this device's identity at a remote Home, if this launch names one.
+    pub remote_identity: Option<&'a Path>,
 }
 
 impl RoleBinding<'_> {
@@ -128,16 +131,31 @@ impl RoleBinding<'_> {
         // Somebody else's replica says nothing about this binding. Opening it is refused later.
         let ours =
             origin.owner.is_none_or(|o| o.account_id == self.account && o.workspace_id == self.workspace);
+        let home = self.home_dir(state_root).join("home.db");
+        let lineage = home_lineage(&home)
+            .map_err(|e| M1Error::new(ErrorCode::Io, format!("{}: {e}", home.display())))?;
         Ok(Traces {
-            local_home: self.home_dir(state_root).join("home.db").try_exists()?,
+            local_home: lineage.is_some(),
+            own_ids: lineage.into_iter().flatten().chain([self.home_id()]).collect(),
             replica_of: origin.home_id.filter(|_| ours),
         })
+    }
+
+    /// An identity for another workspace is refused. One that cannot be read yet says nothing;
+    /// using it fails with the reason.
+    fn check_identity_workspace(&self) -> Result<(), M1Error> {
+        match self.remote_identity.map(|path| load_remote_identity(path, self.workspace)) {
+            Some(Err(e)) if e.message().contains(ERR_REMOTE_WORKSPACE) => Err(conflict(e.message().into())),
+            _ => Ok(()),
+        }
     }
 }
 
 /// What an earlier daemon left behind for a binding.
 struct Traces {
     local_home: bool,
+    /// The ids under which the Home of this binding is, was or would be known.
+    own_ids: Vec<String>,
     replica_of: Option<String>,
 }
 
@@ -163,7 +181,7 @@ impl RoleGuard {
         wanted: Option<DaemonRoleMode>,
     ) -> Result<Self, M1Error> {
         if let Some(want) = wanted {
-            want.check_remote_identity(binding.remote_identity)?;
+            want.check_remote_identity(binding.remote_identity.is_some())?;
         }
         let root = ensure_private_dir(state_root)?;
         let dir = ensure_private_dir(&root.join("roles"))?;
@@ -197,7 +215,7 @@ impl RoleGuard {
         let mode = match recorded.or(wanted) {
             Some(mode) => mode,
             None => {
-                let reason = if binding.remote_identity {
+                let reason = if binding.remote_identity.is_some() {
                     "WOVRA_REMOTE_HOME_IDENTITY is set".to_owned()
                 } else if traces.local_home {
                     "it already has a local Home".to_owned()
@@ -218,18 +236,18 @@ impl RoleGuard {
                 DaemonRoleMode::default()
             }
         };
-        mode.check_remote_identity(binding.remote_identity)?;
+        mode.check_remote_identity(binding.remote_identity.is_some())?;
+        binding.check_identity_workspace()?;
         if !mode.may_run_home() && traces.local_home {
             return Err(conflict(format!(
                 "workspace {:?} has a local Home and cannot be opened in mode {mode}; use another --state-dir",
                 binding.workspace
             )));
         }
-        // Without a record, the replica is the only witness of an earlier pairing.
-        if recorded.is_none()
-            && let Some(home) = &traces.replica_of
-            && !traces.local_home
-            && mode.may_run_home() != (*home == binding.home_id())
+        // Whatever is recorded, and whether or not there is a local Home: data of another Home
+        // must not be mixed with that of this one.
+        if let Some(home) = &traces.replica_of
+            && mode.may_run_home() != traces.own_ids.contains(home)
         {
             return Err(conflict(format!(
                 "the replica belongs to Home {home:?} and cannot be opened in mode {mode}; use another --db"
@@ -247,6 +265,31 @@ impl RoleGuard {
     pub(crate) fn keep(&mut self) {
         self.written = None;
     }
+}
+
+const ERR_REMOTE_WORKSPACE: &str = "ERR_REMOTE_HOME_WORKSPACE";
+
+/// Reads this device's identity at a remote Home. It has to be one for `workspace`.
+pub(crate) fn load_remote_identity(path: &Path, workspace: &str) -> Result<PairedIdentity, M1Error> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        M1Error::new(ErrorCode::Io, format!("ERR_REMOTE_HOME_IDENTITY: cannot read {path:?}: {e}"))
+    })?;
+    let id: PairedIdentity = serde_json::from_str(&raw).map_err(|e| {
+        M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_REMOTE_HOME_IDENTITY: invalid identity JSON: {e}"),
+        )
+    })?;
+    if id.workspace != workspace {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{ERR_REMOTE_WORKSPACE}: the remote Home identity is for workspace {:?}, not {workspace:?}",
+                id.workspace
+            ),
+        ));
+    }
+    Ok(id)
 }
 
 /// A launch that failed does not leave a role behind.
@@ -326,7 +369,7 @@ mod tests {
         }
 
         fn binding<'a>(&'a self, account: &'a str, workspace: &'a str) -> RoleBinding<'a> {
-            RoleBinding { account, workspace, replica_path: &self.replica, remote_identity: false }
+            RoleBinding { account, workspace, replica_path: &self.replica, remote_identity: None }
         }
 
         fn claim(&self, wanted: Option<DaemonRoleMode>) -> Result<RoleGuard, M1Error> {
@@ -412,8 +455,12 @@ mod tests {
     fn a_lost_record_is_not_replaced_by_a_guess() {
         // A remote identity.
         let f = Fixture::new();
-        let remote = RoleBinding { remote_identity: true, ..f.binding("a", "w") };
+        let missing = f.dir.join("remote.json");
+        let remote = RoleBinding { remote_identity: Some(&missing), ..f.binding("a", "w") };
         assert_eq!(code(claim(&f.dir, &remote, None)), "ERR_ROLE_MODE_AMBIGUOUS");
+        for home in [StandaloneHomeService, EmbeddedHome] {
+            assert_eq!(code(claim(&f.dir, &remote, Some(home))), "ERR_ROLE_MODE_CONFLICT");
+        }
         assert!(!f.record().exists(), "a refused launch leaves no role");
         drop(claim(&f.dir, &remote, Some(PairedRemoteReplica)).unwrap());
         assert_eq!(claim(&f.dir, &remote, None).unwrap().mode(), PairedRemoteReplica);
@@ -443,6 +490,83 @@ mod tests {
         // Another binding of the same directory is not affected.
         let other = RoleBinding { account: "b", ..f.binding("a", "w") };
         assert_eq!(claim(&f.dir, &other, None).unwrap().mode(), EmbeddedHome);
+    }
+
+    #[test]
+    fn a_recorded_home_takes_no_remote_identity() {
+        for home in [StandaloneHomeService, EmbeddedHome] {
+            let f = Fixture::new();
+            drop(f.claim(Some(home)).unwrap());
+            let missing = f.dir.join("remote.json");
+            let remote = RoleBinding { remote_identity: Some(&missing), ..f.binding("a", "w") };
+            assert_eq!(code(claim(&f.dir, &remote, None)), "ERR_ROLE_MODE_CONFLICT");
+        }
+    }
+
+    #[test]
+    fn a_foreign_replica_is_refused_whatever_else_is_there() {
+        // The role is recorded, then the replica is exchanged.
+        let f = Fixture::new();
+        drop(f.claim(Some(EmbeddedHome)).unwrap());
+        f.add_replica_of("home-elsewhere");
+        assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_CONFLICT");
+        // A local Home does not make it any better.
+        f.add_local_home();
+        assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_CONFLICT");
+        assert_eq!(code(f.claim(Some(EmbeddedHome))), "ERR_ROLE_MODE_CONFLICT");
+
+        let f = Fixture::new();
+        drop(f.claim(Some(PairedRemoteReplica)).unwrap());
+        f.add_replica_of(&f.binding("a", "w").home_id());
+        assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_CONFLICT");
+    }
+
+    #[test]
+    fn a_restored_home_keeps_the_replica_of_the_one_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = tmp.path().join("home.wovrabk");
+        let mut cfg = wovra_net::HomeServerConfig::local(tmp.path().join("old"), "w");
+        cfg.home_id = "home-old".into();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let srv = wovra_net::HomeServer::start(cfg).await.unwrap();
+            srv.runtime().create_encrypted_backup(&backup, "a passphrase").unwrap();
+            srv.stop().await;
+        });
+        for (replica_of, fits) in [("home-old", true), ("home-restored", true), ("home-other", false)] {
+            let f = Fixture::new();
+            f.add_replica_of(replica_of);
+            let home = f.binding("a", "w").home_dir(&f.dir);
+            ensure_private_dir(&f.dir).unwrap();
+            fs::create_dir_all(home.parent().unwrap()).unwrap();
+            let now = wovra_core::Now { mono_ms: 0, wall_ms: 1 };
+            wovra_store::restore_encrypted_backup(&backup, "a passphrase", &home, "home-restored", now)
+                .unwrap();
+            assert_eq!(f.claim(Some(EmbeddedHome)).is_ok(), fits, "{replica_of}");
+        }
+    }
+
+    #[test]
+    fn an_identity_for_another_workspace_is_refused() {
+        let f = Fixture::new();
+        ensure_private_dir(&f.dir).unwrap();
+        let path = f.dir.join("remote.json");
+        let identity = |workspace: &str| {
+            let id = serde_json::json!({
+                "workspace": workspace, "device_id": "d", "home_cert_pem": "", "client_cert_pem": "",
+                "client_key_pem": "", "sync_addr": "", "home_cert_fp": "",
+            });
+            fs::write(&path, id.to_string()).unwrap();
+        };
+        let remote = RoleBinding { remote_identity: Some(&path), ..f.binding("a", "w") };
+        identity("w2");
+        assert_eq!(code(claim(&f.dir, &remote, Some(PairedRemoteReplica))), "ERR_ROLE_MODE_CONFLICT");
+        assert!(!f.record().exists());
+        identity("w");
+        drop(claim(&f.dir, &remote, Some(PairedRemoteReplica)).unwrap());
+        // Exchanged later: neither the next launch nor a running daemon uses it.
+        identity("w2");
+        assert_eq!(code(claim(&f.dir, &remote, None)), "ERR_ROLE_MODE_CONFLICT");
+        assert!(load_remote_identity(&path, "w").unwrap_err().message().contains(ERR_REMOTE_WORKSPACE));
     }
 
     #[test]

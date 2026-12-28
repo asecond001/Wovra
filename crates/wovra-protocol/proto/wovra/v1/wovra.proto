@@ -49,7 +49,7 @@ message Envelope {
     InputRead input_read = 49;
     // Needs "effect_v2" in required_features.
     EffectRequestV2 effect_request_v2 = 55;
-    // Needs "task_kind_v1" in required_features.
+    // Needs "lead_outcome_v1" in required_features.
     LeadOutcomeReport lead_outcome_report = 56;
     // Home -> Runner
     Lease lease = 60;

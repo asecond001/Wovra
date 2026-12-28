@@ -62,7 +62,7 @@ use wovra_core::{
     home::{Access, Action, Change, Device, Identity, Input, Limits, Role, Workspace, can_read},
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, FEATURE_TASK_KIND_V1, Feed, check_negotiated, decode, encode, envelope,
+    DEFAULT_MAX_FRAME, FEATURE_COMPACTED_BATCH, Feed, check_negotiated, decode, encode, envelope,
     freeze_command, hex, sha256, thaw_command,
     v1::{self, ApprovalState, ErrorCode, HomeMode, TaskState, Verdict, command::Kind, envelope::Body},
 };
@@ -320,6 +320,26 @@ struct ActiveRunnerConn {
     device_id: String,
     tx: mpsc::Sender<RunnerWsOut>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+    /// What this connection's own handshake settled on. `None` until Home has welcomed it.
+    negotiated: Option<BTreeSet<String>>,
+    /// Verification assignments handed out on this connection.
+    verifying: BTreeSet<String>,
+}
+
+/// The runner connection a frame arrived on. Whatever answers the frame goes back on it.
+struct RunnerOrigin<'a> {
+    conn_id: u64,
+    negotiated: &'a BTreeSet<String>,
+    tx: &'a mpsc::Sender<RunnerWsOut>,
+    ctrl_tx: &'a mpsc::UnboundedSender<ControlMsg>,
+}
+
+impl RunnerOrigin<'_> {
+    fn reply(&self, frame: &RunnerControlFrame) {
+        if let Ok(text) = serde_json::to_string(frame) {
+            let _ = self.tx.try_send(RunnerWsOut::Text(text));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -353,8 +373,10 @@ pub struct HomeRuntime {
     conns: Mutex<Vec<ActiveConn>>,
     runner_conns: Mutex<Vec<ActiveRunnerConn>>,
     runner_caps: Mutex<BTreeMap<String, RunnerRegistration>>,
-    /// Features settled on with each runner on its latest connection.
-    runner_features: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    /// The connection each runner last reported its capabilities on, by device. Work goes there
+    /// and nowhere else, because only that connection is known to be able to take it.
+    /// Lock order: `db`, `runner_caps`, `runner_routes`, `runner_conns`.
+    runner_routes: Mutex<BTreeMap<String, u64>>,
     upload_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Test-only switch to hold outgoing session-revocation WSS frames for out-of-order tests (R5 P1-1).
     hold_session_revokes_for_test: std::sync::atomic::AtomicBool,
@@ -1532,14 +1554,11 @@ impl HomeRuntime {
     /// Drives periodic lease expiration, heartbeat timeout, verification reassignment, and queued task dispatch.
     pub fn tick(&self) -> Result<()> {
         let now = self.now();
-        let connected_runners: BTreeSet<String> = self
-            .runner_conns
-            .lock()
-            .map(|c| c.iter().map(|x| x.device_id.clone()).collect())
-            .unwrap_or_default();
+        let connected_runners = self.reachable_runners();
         let dispatch = {
             let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             db.set_dispatch_paused(self.is_draining_for_update());
+            check_frozen_inputs(&mut db);
             let d = db.handle(&Input::Tick, now)?;
             // P0-5: Reset any pending verification whose assigned verifier disconnected or timed out!
             if let Ok(assignments) = db.list_verification_assignments() {
@@ -1840,34 +1859,6 @@ impl HomeRuntime {
         });
         let cmd_id = format!("m3-sub-{}", hex(&random_bytes(8)?));
 
-        let mut core_needs = effective_spec.needs.clone();
-        if !core_needs.iter().any(|n| n == "role:execute") {
-            core_needs.push("role:execute".to_owned());
-        }
-        core_needs.push(feature_tag(FEATURE_TASK_KIND_V1));
-        if !resolved_engine.trim().is_empty() {
-            let eng_tag = format!("engine:{}", resolved_engine.trim().to_ascii_lowercase());
-            if !core_needs.contains(&eng_tag) {
-                core_needs.push(eng_tag);
-            }
-        }
-        if let Some(ref m) = effective_spec.required_model {
-            let eng_norm = if resolved_engine.trim().is_empty() {
-                "codex".to_owned()
-            } else {
-                resolved_engine.trim().to_ascii_lowercase()
-            };
-            core_needs.push(format!("engine_model:{eng_norm}:{m}"));
-        }
-        if let Some(ref r) = effective_spec.residency {
-            core_needs.push(format!("residency:{r}"));
-        }
-        if min_iso > IsolationLevel::None {
-            let iso_tag = format!("isolation:{}", min_iso.as_str());
-            if !core_needs.contains(&iso_tag) {
-                core_needs.push(iso_tag);
-            }
-        }
         let core_pin =
             effective_spec.pinned_runner.clone().or_else(|| assigned_runner.clone()).unwrap_or_default();
 
@@ -1890,6 +1881,12 @@ impl HomeRuntime {
         }
         .normalized()
         .map_err(NetError::Invalid)?;
+        let mandatory = payload_needs(&payload);
+        let mut core_needs = effective_spec.needs.clone();
+        merge_needs(&mut core_needs, &mandatory);
+        if let Some(ref r) = effective_spec.residency {
+            core_needs.push(format!("residency:{r}"));
+        }
         let payload_bytes = serde_json::to_vec(&payload)?;
         let input_digest = hex(&sha256(&payload_bytes));
         let base_commit = resolved_baseline.unwrap_or_default();
@@ -1934,6 +1931,7 @@ impl HomeRuntime {
                 ));
             }
             db.set_dispatch_paused(false);
+            clear_new_task(&mut db, &task_id, mandatory);
             let now = self.now();
             let d = db.handle_submit_tx(
                 &Input::Message { from, body: Body::Command(frame) },
@@ -2138,28 +2136,115 @@ impl HomeRuntime {
         self.notify_narrowed_sessions(&narrowed_sessions);
         self.disconnect_devices(&disconnects);
         for (target, body) in replies {
-            if target != LOCAL_OPERATOR_DEVICE
-                && let Ok(bytes) = self.encode_body(body)
-            {
-                self.send_data_to_device(&target, bytes.clone());
-                self.send_to_runner(&target, RunnerWsOut::Binary(bytes));
-            }
+            self.deliver(&target, body);
         }
         self.record_verify_actions(&actions);
     }
 
-    fn send_to_runner(&self, device_id: &str, msg: RunnerWsOut) {
-        let Ok(conns) = self.runner_conns.lock() else {
+    /// Sends a message that no frame of `device_id` asked for.
+    fn deliver(&self, device_id: &str, body: Body) {
+        if device_id == LOCAL_OPERATOR_DEVICE {
+            return;
+        }
+        let leased = match &body {
+            Body::Lease(l) => Some(l.r#ref.as_ref().map(|r| r.task.clone()).unwrap_or_default()),
+            _ => None,
+        };
+        let Ok(bytes) = self.encode_body(body) else { return };
+        if let Some(task) = leased {
+            self.send_lease(device_id, &task, bytes);
+        } else {
+            self.send_data_to_device(device_id, bytes.clone());
+            self.send_to_runner(device_id, RunnerWsOut::Binary(bytes));
+        }
+    }
+
+    /// Hands a lease to the runner's connection, provided that very connection has settled on
+    /// everything the payload relies on. Otherwise the unclaimed lease runs out and the task is
+    /// queued again.
+    fn send_lease(&self, device_id: &str, task: &str, bytes: Vec<u8>) {
+        let Ok(db) = self.db.lock() else { return };
+        let state = db.state();
+        let (Some(t), Some(Ok(cleared))) =
+            (state.tasks.get(task), state.clearances.as_ref().and_then(|all| all.get(task)))
+        else {
             return;
         };
-        for c in conns.iter().filter(|c| c.device_id == device_id) {
-            let cloned = match &msg {
-                RunnerWsOut::Binary(b) => RunnerWsOut::Binary(b.clone()),
-                RunnerWsOut::Text(t) => RunnerWsOut::Text(t.clone()),
-                RunnerWsOut::Pong(p) => RunnerWsOut::Pong(p.clone()),
+        self.with_runner_conn(device_id, |conn| {
+            let has = |need: &String| match need.strip_prefix(FEATURE_TAG) {
+                Some(feature) => conn.negotiated.as_ref().is_some_and(|n| n.contains(feature)),
+                None => true, // compared with the capabilities it reported, when it was picked
             };
-            let _ = c.tx.try_send(cloned);
+            if t.needs.iter().chain(cleared).all(has) {
+                let _ = conn.tx.try_send(RunnerWsOut::Binary(bytes));
+            }
+        });
+    }
+
+    /// Runs `f` on the connection the runner takes work on, if there is one.
+    fn with_runner_conn<T>(&self, device_id: &str, f: impl FnOnce(&mut ActiveRunnerConn) -> T) -> Option<T> {
+        let route = *self.runner_routes.lock().ok()?.get(device_id)?;
+        let mut conns = self.runner_conns.lock().ok()?;
+        conns.iter_mut().find(|c| c.conn_id == route).map(f)
+    }
+
+    fn send_to_runner(&self, device_id: &str, msg: RunnerWsOut) {
+        self.with_runner_conn(device_id, |c| {
+            let _ = c.tx.try_send(msg);
+        });
+    }
+
+    /// Runners that can be given work right now.
+    fn reachable_runners(&self) -> BTreeSet<String> {
+        let Ok(routes) = self.runner_routes.lock() else { return BTreeSet::new() };
+        let Ok(conns) = self.runner_conns.lock() else { return BTreeSet::new() };
+        let live = |id: &u64| conns.iter().any(|c| c.conn_id == *id);
+        routes.iter().filter(|(_, id)| live(id)).map(|(device, _)| device.clone()).collect()
+    }
+
+    /// Makes `conn_id` the connection its runner takes work on. A newer one that already is
+    /// keeps its place: whatever an older one still says is out of date.
+    fn route_runner(&self, device_id: &str, conn_id: u64) -> Result<()> {
+        let mut routes =
+            self.runner_routes.lock().map_err(|_| NetError::Storage("runner_routes poisoned".into()))?;
+        if routes.get(device_id).is_some_and(|current| *current > conn_id) {
+            return Err(NetError::Invalid("a newer connection of this runner has taken over".into()));
         }
+        routes.insert(device_id.to_owned(), conn_id);
+        Ok(())
+    }
+
+    /// Until this connection reports again, its runner gets no work through it. Another
+    /// connection of the same device is not affected.
+    fn unroute_runner(&self, device_id: &str, conn_id: u64) {
+        let Ok(mut db) = self.db.lock() else { return };
+        let Ok(mut routes) = self.runner_routes.lock() else { return };
+        if routes.get(device_id) == Some(&conn_id) {
+            routes.remove(device_id);
+            db.forget_runner(device_id);
+        }
+    }
+
+    /// Home has welcomed a runner connection. What it reported before was said on other terms.
+    fn runner_welcomed(&self, device_id: &str, conn_id: u64, negotiated: &BTreeSet<String>) {
+        if let Ok(mut conns) = self.runner_conns.lock()
+            && let Some(conn) = conns.iter_mut().find(|c| c.conn_id == conn_id)
+        {
+            conn.negotiated = Some(negotiated.clone());
+        }
+        self.unroute_runner(device_id, conn_id);
+    }
+
+    /// Drops the state of one connection, and gives its verifications to somebody else.
+    fn runner_disconnected(&self, device_id: &str, conn_id: u64) {
+        let mut verifying = BTreeSet::new();
+        if let Ok(mut conns) = self.runner_conns.lock()
+            && let Some(at) = conns.iter().position(|c| c.conn_id == conn_id)
+        {
+            verifying = conns.remove(at).verifying;
+        }
+        self.unroute_runner(device_id, conn_id);
+        self.release_verifier_assignments(device_id, &verifying);
     }
 
     /// P1-3: Reliably enqueue `VerifyCancel` serialized with `VerifyLease` dispatch. If the runner's
@@ -2174,7 +2259,7 @@ impl HomeRuntime {
         let Ok(conns) = self.runner_conns.lock() else {
             return;
         };
-        for c in conns.iter().filter(|c| c.device_id == device_id) {
+        for c in conns.iter().filter(|c| c.device_id == device_id && c.negotiated.is_some()) {
             if c.tx.try_send(RunnerWsOut::Text(txt.clone())).is_err() {
                 let _ = c.ctrl_tx.send(ControlMsg::Shutdown);
             }
@@ -2201,8 +2286,16 @@ impl HomeRuntime {
         if !still_valid {
             return;
         }
-        if let Ok(text) = serde_json::to_string(frame) {
-            self.send_to_runner(verifier_id, RunnerWsOut::Text(text));
+        let Ok(text) = serde_json::to_string(frame) else { return };
+        let sent = self.with_runner_conn(verifier_id, |c| {
+            c.verifying.insert(assignment_id.clone());
+            c.tx.try_send(RunnerWsOut::Text(text)).is_ok()
+        });
+        // Nobody will answer it, so the next tick assigns it again.
+        if sent != Some(true)
+            && let Ok(db) = self.db.lock()
+        {
+            let _ = db.reset_verifier_assignment(task_id);
         }
     }
 
@@ -2365,15 +2458,16 @@ impl HomeRuntime {
         }
     }
 
-    /// Resets any pending verification assignments owned by `device_id` when it disconnects,
+    /// Resets the pending verification assignments that `device_id` got on a connection it lost,
     /// immediately triggering reassignment to another eligible independent verifier (P0-5).
-    fn release_verifier_assignments(&self, device_id: &str) {
+    fn release_verifier_assignments(&self, device_id: &str, lost: &BTreeSet<String>) {
         let mut released = false;
         if let Ok(db) = self.db.lock()
             && let Ok(assignments) = db.list_verification_assignments()
         {
             for a in assignments {
                 if a.assigned_verifier_device_id.as_deref() == Some(device_id)
+                    && lost.contains(&a.assignment_id)
                     && db.reset_verifier_assignment(&a.task_id).is_ok()
                 {
                     released = true;
@@ -2387,11 +2481,7 @@ impl HomeRuntime {
 
     fn dispatch_pending_verifications(&self) {
         let now = self.now();
-        let connected_runners: BTreeSet<String> = self
-            .runner_conns
-            .lock()
-            .map(|c| c.iter().map(|x| x.device_id.clone()).collect())
-            .unwrap_or_default();
+        let connected_runners = self.reachable_runners();
         if connected_runners.is_empty() {
             return;
         }
@@ -2440,37 +2530,23 @@ impl HomeRuntime {
 
                 if let Some(verifier_id) = chosen {
                     // P0-5 & P0-6: Derive authoritative frozen task verification constraints directly
-                    // from Home's immutable `task.input` (`M3TaskPayload`). If `task.input` is non-empty
-                    // and missing or corrupt, FAIL CLOSED — NEVER dispatch verification with empty constraints!
-                    let frozen_payload: Option<M3TaskPayload> = if !task.input.is_empty() {
-                        if task.input.len() != 64 || !task.input.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            continue;
-                        }
-                        let Ok(raw) = db.objects.get(&task.input) else {
-                            continue;
-                        };
-                        let parsed = serde_json::from_slice::<M3TaskPayload>(&raw).ok();
-                        let Some(valid) = parsed.and_then(|p| p.normalized().ok()) else {
-                            continue;
-                        };
-                        Some(valid)
-                    } else {
-                        None
+                    // from Home's immutable `task.input` (`M3TaskPayload`). If it is missing, corrupt
+                    // or unbounded, FAIL CLOSED — NEVER dispatch verification with empty constraints!
+                    let Ok(frozen) = read_task_payload(&db, &task.id, &task.session, &task.input)
+                        .and_then(M3TaskPayload::normalized)
+                    else {
+                        continue;
                     };
                     let assignment_id =
                         format!("va-{}", hex(&random_bytes(8).unwrap_or_else(|_| vec![0; 8])));
                     if db.assign_verifier(&pv.task_id, &verifier_id, &assignment_id, now.mono_ms).is_err() {
                         continue;
                     }
-                    let expected_baseline_commit = frozen_payload
-                        .as_ref()
-                        .and_then(|p| p.baseline_commit.clone())
-                        .or_else(|| (!task.base.is_empty()).then_some(task.base.clone()));
-                    let expected_verify_cmd = frozen_payload.as_ref().and_then(|p| p.verify_cmd.clone());
-                    let expected_allowed_paths =
-                        frozen_payload.as_ref().map(|p| p.write_paths().to_vec()).unwrap_or_default();
-                    let expected_history_access =
-                        frozen_payload.as_ref().map(|p| p.history_access).unwrap_or(true);
+                    let expected_allowed_paths = frozen.write_paths().to_vec();
+                    let expected_baseline_commit =
+                        frozen.baseline_commit.or_else(|| (!task.base.is_empty()).then(|| task.base.clone()));
+                    let expected_verify_cmd = frozen.verify_cmd;
+                    let expected_history_access = frozen.history_access;
                     to_send.push((
                         verifier_id,
                         RunnerControlFrame::VerifyLease {
@@ -2509,26 +2585,20 @@ impl HomeRuntime {
         }
     }
 
-    /// Tags for what the runner's handshake settled on, so that work is only handed to runners
-    /// able to obey it. A runner cannot claim such a tag itself.
-    fn with_feature_tags(&self, device: &str, mut tags: Vec<String>) -> Vec<String> {
-        tags.retain(|t| !t.starts_with(&feature_tag("")));
-        if let Ok(features) = self.runner_features.lock()
-            && let Some(features) = features.get(device)
-        {
-            tags.extend(features.iter().map(|f| feature_tag(f)));
-        }
-        tags
-    }
-
-    fn handle_runner_control_frame(&self, identity: &Identity, frame: RunnerControlFrame) -> Result<()> {
+    fn handle_runner_control_frame(
+        &self,
+        identity: &Identity,
+        origin: &RunnerOrigin<'_>,
+        frame: RunnerControlFrame,
+    ) -> Result<()> {
         match frame {
             RunnerControlFrame::RegisterCapabilities(caps) => {
+                self.route_runner(&identity.device, origin.conn_id)?;
                 let now = self.now();
                 // P0-2: Verifier-only runners (`can_execute == false`) advertise 0 execution slots
                 // to `wovra-core` so ordinary untagged execution tasks are NEVER dispatched to them!
                 let hb = v1::Heartbeat {
-                    capabilities: self.with_feature_tags(&identity.device, caps.capability_tags()),
+                    capabilities: with_feature_tags(origin.negotiated, caps.capability_tags()),
                     slots: if caps.healthy && caps.can_execute { caps.free_slots } else { 0 },
                 };
                 if let Ok(mut regs) = self.runner_caps.lock() {
@@ -2541,7 +2611,14 @@ impl HomeRuntime {
                         },
                     );
                 }
-                let dispatch = self.process_home_message(identity, Body::Heartbeat(hb))?;
+                let mut dispatch = self.process_home_message(identity, Body::Heartbeat(hb))?;
+                for (target, body) in std::mem::take(&mut dispatch.replies) {
+                    if target != identity.device || matches!(body, Body::Lease(_)) {
+                        self.deliver(&target, body);
+                    } else if let Ok(bytes) = self.encode_body(body) {
+                        let _ = origin.tx.try_send(RunnerWsOut::Binary(bytes));
+                    }
+                }
                 self.apply_post_dispatch(dispatch);
                 self.dispatch_pending_verifications();
                 Ok(())
@@ -2581,15 +2658,13 @@ impl HomeRuntime {
                 };
                 match outcome {
                     Ok(CommitVerificationOutcome::AlreadyCommitted) => {
-                        if let Ok(ack_txt) = serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
+                        origin.reply(&RunnerControlFrame::VerifyReportAck {
                             task_id,
                             attempt_id,
                             assignment_id,
                             accepted: true,
                             message: "verification already committed (idempotent)".into(),
-                        }) {
-                            self.send_to_runner(&identity.device, RunnerWsOut::Text(ack_txt));
-                        }
+                        });
                         Ok(())
                     }
                     Ok(CommitVerificationOutcome::Committed(d)) => {
@@ -2616,27 +2691,23 @@ impl HomeRuntime {
                             disconnects,
                             narrowed_sessions: Vec::new(),
                         });
-                        if let Ok(ack_txt) = serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
+                        origin.reply(&RunnerControlFrame::VerifyReportAck {
                             task_id,
                             attempt_id,
                             assignment_id,
                             accepted: true,
                             message: "verification committed".into(),
-                        }) {
-                            self.send_to_runner(&identity.device, RunnerWsOut::Text(ack_txt));
-                        }
+                        });
                         Ok(())
                     }
                     Err((code, cur_rev, msg)) => {
-                        if let Ok(ack_txt) = serde_json::to_string(&RunnerControlFrame::VerifyReportAck {
+                        origin.reply(&RunnerControlFrame::VerifyReportAck {
                             task_id,
                             attempt_id,
                             assignment_id,
                             accepted: false,
                             message: msg.clone(),
-                        }) {
-                            self.send_to_runner(&identity.device, RunnerWsOut::Text(ack_txt));
-                        }
+                        });
                         match code {
                             ErrorCode::PermissionDenied => Err(NetError::PermissionDenied(msg)),
                             ErrorCode::VersionConflict => {
@@ -2668,11 +2739,7 @@ impl HomeRuntime {
                 };
                 if released {
                     // Only immediately dispatch if another verifier exists; otherwise next Home tick retries.
-                    let other_online = self
-                        .runner_conns
-                        .lock()
-                        .ok()
-                        .is_some_and(|c| c.iter().any(|x| x.device_id != identity.device));
+                    let other_online = self.reachable_runners().iter().any(|d| *d != identity.device);
                     if other_online {
                         self.dispatch_pending_verifications();
                     }
@@ -2704,7 +2771,12 @@ impl HomeRuntime {
                         assignment_id,
                         reason: "VerifyRenew rejected: assignment expired, superseded, or task no longer Verifying".into(),
                     };
-                    self.send_verify_cancel_reliable(&identity.device, &cancel);
+                    // The verifier must not miss it. If it cannot be told, losing the connection
+                    // makes it stop as well.
+                    let text = serde_json::to_string(&cancel)?;
+                    if origin.tx.try_send(RunnerWsOut::Text(text)).is_err() {
+                        let _ = origin.ctrl_tx.send(ControlMsg::Shutdown);
+                    }
                 }
                 Ok(())
             }
@@ -2900,27 +2972,43 @@ impl HomeRuntime {
                 });
             }
             // A Submit that Home does not complete itself has to bring a payload as good as one
-            // Home would have frozen. Without this check it would be a way around admission.
+            // Home would have frozen. Without this check it would be a way around admission. What
+            // the payload asks of a runner counts, whether or not the sender listed it as a need.
+            let mut checked_submit = None;
             if maybe_plain_submit.is_none()
                 && let Body::Command(ref frame) = body
-                && let Ok(Kind::Submit(ref s)) = thaw_command(&frame.payload)
-                && let Err(message) = check_submitted_payload(&db, from, &frame.command_id, s)
+                && let Ok(Kind::Submit(mut s)) = thaw_command(&frame.payload)
             {
-                return Ok(HomeDispatch {
-                    replies: vec![(
-                        from.device.clone(),
-                        Body::Error(v1::Error {
-                            code: ErrorCode::InvalidMessage as i32,
-                            ref_id: frame.command_id.clone(),
-                            message,
-                            ..Default::default()
-                        }),
-                    )],
-                    events: Vec::new(),
-                    actions: Vec::new(),
-                    disconnects: Vec::new(),
-                    narrowed_sessions: Vec::new(),
-                });
+                match check_submitted_payload(&db, from, &frame.command_id, &s) {
+                    Ok(None) => {}
+                    Ok(Some(mandatory)) => {
+                        merge_needs(&mut s.needs, &mandatory);
+                        clear_new_task(&mut db, &s.task, mandatory);
+                        checked_submit = Some(Input::SubmitEnriched {
+                            from: from.clone(),
+                            command_id: frame.command_id.clone(),
+                            original_digest: sha256(&frame.payload),
+                            submit: Box::new(s),
+                        });
+                    }
+                    Err(message) => {
+                        return Ok(HomeDispatch {
+                            replies: vec![(
+                                from.device.clone(),
+                                Body::Error(v1::Error {
+                                    code: ErrorCode::InvalidMessage as i32,
+                                    ref_id: frame.command_id.clone(),
+                                    message,
+                                    ..Default::default()
+                                }),
+                            )],
+                            events: Vec::new(),
+                            actions: Vec::new(),
+                            disconnects: Vec::new(),
+                            narrowed_sessions: Vec::new(),
+                        });
+                    }
+                }
             }
             let now = self.now();
             let before_access: BTreeMap<String, Access> =
@@ -2991,29 +3079,6 @@ impl HomeRuntime {
                 let frozen_verify_cmd = live_policy.verify_cmd;
                 let frozen_allowed_paths = live_policy.allowed_paths;
 
-                let eng_norm = engine.trim().to_ascii_lowercase();
-                if !s.needs.iter().any(|n| n == "role:execute") {
-                    s.needs.push("role:execute".to_owned());
-                }
-                s.needs.push(feature_tag(FEATURE_TASK_KIND_V1));
-                if !eng_norm.is_empty() {
-                    let etag = format!("engine:{eng_norm}");
-                    if !s.needs.contains(&etag) {
-                        s.needs.push(etag);
-                    }
-                }
-                if let Some(ref m) = required_model {
-                    let emtag = format!("engine_model:{eng_norm}:{m}");
-                    if !s.needs.contains(&emtag) {
-                        s.needs.push(emtag);
-                    }
-                }
-                if min_isolation_level > IsolationLevel::None {
-                    let itag = format!("isolation:{}", min_isolation_level.as_str());
-                    if !s.needs.contains(&itag) {
-                        s.needs.push(itag);
-                    }
-                }
                 if let Some(ref base) = frozen_base {
                     s.base = base.clone();
                 }
@@ -3060,6 +3125,9 @@ impl HomeRuntime {
                 }
                 .normalized()
                 .map_err(NetError::Invalid)?;
+                let mandatory = payload_needs(&payload);
+                merge_needs(&mut s.needs, &mandatory);
+                clear_new_task(&mut db, &s.task, mandatory);
                 let payload_bytes = serde_json::to_vec(&payload)?;
                 s.input = hex(&sha256(&payload_bytes));
                 let initial_meta = M3TaskMeta {
@@ -3086,7 +3154,8 @@ impl HomeRuntime {
                     now,
                 )?
             } else {
-                db.handle(&Input::Message { from: from.clone(), body }, now)?
+                let input = checked_submit.unwrap_or(Input::Message { from: from.clone(), body });
+                db.handle(&input, now)?
             };
 
             let mut cancelled_verifications: Vec<(String, RunnerControlFrame)> = Vec::new();
@@ -3649,7 +3718,7 @@ impl HomeServer {
             conns: Mutex::new(Vec::new()),
             runner_conns: Mutex::new(Vec::new()),
             runner_caps: Mutex::new(BTreeMap::new()),
-            runner_features: Mutex::new(BTreeMap::new()),
+            runner_routes: Mutex::new(BTreeMap::new()),
             upload_locks: Mutex::new(BTreeMap::new()),
             hold_session_revokes_for_test: std::sync::atomic::AtomicBool::new(false),
             held_session_revokes_for_test: Mutex::new(Vec::new()),
@@ -3660,6 +3729,11 @@ impl HomeServer {
             held_verify_leases_for_test: Mutex::new(Vec::new()),
             draining_for_update: Arc::clone(&cfg.draining_for_update),
         });
+
+        // Before any runner can connect: nothing persisted is handed out unchecked.
+        if let Ok(mut db) = runtime.db.lock() {
+            check_frozen_inputs(&mut db);
+        }
 
         // P0-5: Recover all pending `Verifying` tasks from `HomeDb` on startup.
         runtime.recover_verifying_assignments_on_start();
@@ -4168,44 +4242,105 @@ async fn serve_business_conn(
     Ok(())
 }
 
-/// The capability tag that stands for a negotiated feature in a task's needs.
-fn feature_tag(feature: &str) -> String {
-    format!("feature:{feature}")
+/// Prefix of the capability tag that stands for a negotiated feature.
+const FEATURE_TAG: &str = "feature:";
+
+/// Adds a tag for everything the runner's connection settled on. A runner cannot claim such a
+/// tag itself.
+fn with_feature_tags(negotiated: &BTreeSet<String>, mut tags: Vec<String>) -> Vec<String> {
+    tags.retain(|t| !t.starts_with(FEATURE_TAG));
+    tags.extend(negotiated.iter().map(|f| format!("{FEATURE_TAG}{f}")));
+    tags
+}
+
+/// The capability tags a runner has to have to carry out this payload.
+fn payload_needs(p: &M3TaskPayload) -> BTreeSet<String> {
+    let mut needs = BTreeSet::from(["role:execute".to_owned()]);
+    needs.extend(p.required_capabilities.iter().map(|c| format!("{FEATURE_TAG}{c}")));
+    let engine = p.engine.trim().to_ascii_lowercase();
+    if let Some(model) = &p.required_model {
+        let engine = if engine.is_empty() { "codex" } else { &engine };
+        needs.insert(format!("engine_model:{engine}:{model}"));
+    }
+    if !engine.is_empty() {
+        needs.insert(format!("engine:{engine}"));
+    }
+    if p.min_isolation_level > IsolationLevel::None {
+        needs.insert(format!("isolation:{}", p.min_isolation_level.as_str()));
+    }
+    needs
+}
+
+fn merge_needs(needs: &mut Vec<String>, mandatory: &BTreeSet<String>) {
+    let missing: Vec<String> = mandatory.iter().filter(|n| !needs.contains(n)).cloned().collect();
+    needs.extend(missing);
+}
+
+/// Lets a task be handed out in the very step that creates it. One that exists keeps what its
+/// own input asks for.
+fn clear_new_task(db: &mut HomeDb, task: &str, mandatory: BTreeSet<String>) {
+    if !db.state().tasks.contains_key(task) {
+        db.set_clearance(task, Ok(mandatory));
+    }
+}
+
+/// Reads the frozen payload that belongs to a task.
+fn read_task_payload(
+    db: &HomeDb,
+    task: &str,
+    session: &str,
+    input: &str,
+) -> std::result::Result<M3TaskPayload, String> {
+    if input.is_empty() {
+        return Err("ERR_TASK_PAYLOAD_REQUIRED: the task has neither a text nor an input".into());
+    }
+    let digest_ok = input.len() == 64 && input.bytes().all(|b| b.is_ascii_hexdigit());
+    let raw = digest_ok.then(|| db.objects.get(input).ok()).flatten();
+    let raw = raw.ok_or("ERR_TASK_PAYLOAD_REQUIRED: the input of the task is not a stored object")?;
+    let payload: M3TaskPayload =
+        serde_json::from_slice(&raw).map_err(|e| format!("ERR_INVALID_TASK_PAYLOAD: {e}"))?;
+    if payload.task_id != task || payload.session != session {
+        return Err("ERR_INVALID_TASK_PAYLOAD: the input belongs to another task".into());
+    }
+    Ok(payload)
+}
+
+/// Checks the frozen input of every unfinished task that has not passed yet: those an earlier
+/// Home, or an earlier version of this one, left behind. One that fails stays queued, says why,
+/// and is never leased.
+fn check_frozen_inputs(db: &mut HomeDb) {
+    for t in db.uncleared_tasks() {
+        let clearance = read_task_payload(db, &t.id, &t.session, &t.input)
+            .and_then(M3TaskPayload::normalized)
+            .map(|p| payload_needs(&p));
+        db.set_clearance(&t.id, clearance);
+    }
 }
 
 fn name_paths_hint(e: String) -> String {
     format!("{e}; name the paths the task may change in the request or in .wovra/m3-policy.json")
 }
 
-/// Checks the frozen payload of a new Submit from a device that may submit. Anything else is
-/// left to the rules of Home, which answer repeated and unauthorised commands.
+/// Checks the frozen payload of a new Submit from a device that may submit, and returns the
+/// capability tags that follow from it. `None`: anything else, which is left to the rules of
+/// Home. Those answer repeated and unauthorised commands.
 fn check_submitted_payload(
     db: &HomeDb,
     from: &Identity,
     command_id: &str,
     submit: &v1::Submit,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<BTreeSet<String>>, String> {
     let state = db.state();
     let active = state.workspace.as_ref().is_some_and(|w| w.mode == v1::HomeMode::Active);
     let allowed = state
         .active_device(from)
         .is_some_and(|d| d.roles.contains(&Role::Submit) && d.access.covers(&submit.session));
     if !active || !allowed || state.receipts.contains_key(&(from.device.clone(), command_id.to_owned())) {
-        return Ok(());
+        return Ok(None);
     }
-    if submit.input.is_empty() {
-        return Err("ERR_TASK_PAYLOAD_REQUIRED: the task has neither a text nor an input".into());
-    }
-    let digest_ok = submit.input.len() == 64 && submit.input.bytes().all(|b| b.is_ascii_hexdigit());
-    let raw = digest_ok.then(|| db.objects.get(&submit.input).ok()).flatten();
-    let raw = raw.ok_or("ERR_TASK_PAYLOAD_REQUIRED: the input of the task is not a stored object")?;
-    let payload: M3TaskPayload =
-        serde_json::from_slice(&raw).map_err(|e| format!("ERR_INVALID_TASK_PAYLOAD: {e}"))?;
+    let payload = read_task_payload(db, &submit.task, &submit.session, &submit.input)?;
     validate_task_payload(&payload)?;
-    if payload.task_id != submit.task || payload.session != submit.session {
-        return Err("ERR_INVALID_TASK_PAYLOAD: the input belongs to another task".into());
-    }
-    Ok(())
+    Ok(Some(payload_needs(&payload)))
 }
 
 /// Refuses a message that uses anything the handshake of this connection did not settle on,
@@ -4229,6 +4364,14 @@ fn check_peer_features(
             ..Default::default()
         }
     })
+}
+
+fn hello_first() -> v1::Error {
+    v1::Error {
+        code: ErrorCode::Unsupported as i32,
+        message: "ERR_HANDSHAKE_REQUIRED: this connection has not been welcomed; send Hello first".into(),
+        ..Default::default()
+    }
 }
 
 /// What Home has granted this device in a `Welcome`. Only that ends a handshake; a `Hello`
@@ -4433,9 +4576,33 @@ async fn serve_wss_sync(
                     set.insert(f);
                 }
                 for reply in replies {
+                    // A peer that never agreed to batches takes a snapshot instead.
+                    let reply = match reply {
+                        Body::CompactedBatch(b) if !negotiated.contains(FEATURE_COMPACTED_BATCH) => {
+                            Body::Error(v1::Error {
+                                code: ErrorCode::CursorExpired as i32,
+                                ref_id: b.feed,
+                                message: "take a snapshot".into(),
+                                ..Default::default()
+                            })
+                        }
+                        other => other,
+                    };
                     if let Ok(frame) = rt.encode_body(reply) {
                         let _ = tx.send(WsOut::Binary(frame)).await;
                     }
+                }
+            }
+            // Only the runner endpoint knows what a runner can do. Accepted here, a device could
+            // claim any capability and draw work it cannot be trusted with.
+            Body::Heartbeat(_) => {
+                let err_body = Body::Error(v1::Error {
+                    code: ErrorCode::PermissionDenied as i32,
+                    message: "runners report on /v1/runner".into(),
+                    ..Default::default()
+                });
+                if let Ok(frame) = rt.encode_body(err_body) {
+                    let _ = tx.send(WsOut::Binary(frame)).await;
                 }
             }
             _ => {
@@ -4452,13 +4619,10 @@ async fn serve_wss_sync(
                     negotiated = granted;
                 }
                 for (target, reply) in replies {
-                    if let Ok(frame) = rt.encode_body(reply) {
-                        if target == identity.device {
-                            let _ = tx.send(WsOut::Binary(frame)).await;
-                        } else {
-                            rt.send_data_to_device(&target, frame.clone());
-                            rt.send_to_runner(&target, RunnerWsOut::Binary(frame));
-                        }
+                    if target != identity.device || matches!(reply, Body::Lease(_)) {
+                        rt.deliver(&target, reply);
+                    } else if let Ok(frame) = rt.encode_body(reply) {
+                        let _ = tx.send(WsOut::Binary(frame)).await;
                     }
                 }
                 rt.broadcast_events(&events);
@@ -4498,7 +4662,9 @@ async fn serve_wss_runner(
 
     let (tx, mut rx) = mpsc::channel::<RunnerWsOut>(256);
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
-    let mut negotiated = BTreeSet::<String>::new();
+    // `None` until Home has welcomed this very connection. Before that it can only say `Hello`,
+    // no matter what other connections of the same device have settled on.
+    let mut handshake: Option<BTreeSet<String>> = None;
     let conn_id = rt.conn_seq.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut conns) = rt.runner_conns.lock() {
         conns.push(ActiveRunnerConn {
@@ -4506,6 +4672,8 @@ async fn serve_wss_runner(
             device_id: identity.device.clone(),
             tx: tx.clone(),
             ctrl_tx: ctrl_tx.clone(),
+            negotiated: None,
+            verifying: BTreeSet::new(),
         });
     }
 
@@ -4599,7 +4767,14 @@ async fn serve_wss_runner(
             }
             WsMessage::Pong(_) => continue,
             WsMessage::Text(txt) => {
-                match decode_runner_control(txt.as_str(), &negotiated) {
+                let Some(negotiated) = &handshake else {
+                    if let Ok(frame) = rt.encode_body(Body::Error(hello_first())) {
+                        let _ = tx.send(RunnerWsOut::Binary(frame)).await;
+                    }
+                    continue;
+                };
+                let origin = RunnerOrigin { conn_id, negotiated, tx: &tx, ctrl_tx: &ctrl_tx };
+                match decode_runner_control(txt.as_str(), negotiated) {
                     // Valid, but this Home hands out no such jobs, so none can be answered.
                     Ok(RunnerControlMessage::V2(_)) => {
                         let err_body = Body::Error(v1::Error {
@@ -4612,7 +4787,7 @@ async fn serve_wss_runner(
                         }
                     }
                     Ok(RunnerControlMessage::V1(ctrl_frame)) => {
-                        if let Err(e) = rt.handle_runner_control_frame(&identity, *ctrl_frame) {
+                        if let Err(e) = rt.handle_runner_control_frame(&identity, &origin, *ctrl_frame) {
                             let err_body = Body::Error(v1::Error {
                                 code: ErrorCode::PermissionDenied as i32,
                                 ref_id: String::new(),
@@ -4668,7 +4843,11 @@ async fn serve_wss_runner(
                     }
                     break;
                 }
-                if let Err(refusal) = check_peer_features(&negotiated, &env) {
+                let checked = match &handshake {
+                    None if !matches!(env.body, Some(Body::Hello(_))) => Err(hello_first()),
+                    settled => check_peer_features(settled.as_ref().unwrap_or(&BTreeSet::new()), &env),
+                };
+                if let Err(refusal) = checked {
                     if let Ok(frame) = rt.encode_body(Body::Error(refusal)) {
                         let _ = tx.send(RunnerWsOut::Binary(frame)).await;
                     }
@@ -4680,8 +4859,19 @@ async fn serve_wss_runner(
                 }
                 // Refresh heartbeat timestamps when runner sends a Protobuf Heartbeat frame.
                 if let Body::Heartbeat(ref mut hb) = body {
-                    hb.capabilities =
-                        rt.with_feature_tags(&identity.device, std::mem::take(&mut hb.capabilities));
+                    if let Err(e) = rt.route_runner(&identity.device, conn_id) {
+                        let err_body = Body::Error(v1::Error {
+                            code: ErrorCode::PermissionDenied as i32,
+                            message: e.to_string(),
+                            ..Default::default()
+                        });
+                        if let Ok(frame) = rt.encode_body(err_body) {
+                            let _ = tx.send(RunnerWsOut::Binary(frame)).await;
+                        }
+                        continue;
+                    }
+                    let negotiated = handshake.clone().unwrap_or_default();
+                    hb.capabilities = with_feature_tags(&negotiated, std::mem::take(&mut hb.capabilities));
                     let now = rt.now();
                     if let Ok(mut regs) = rt.runner_caps.lock()
                         && let Some(reg) = regs.get_mut(&identity.device)
@@ -4705,19 +4895,14 @@ async fn serve_wss_runner(
                 };
                 let HomeDispatch { replies, events, actions, disconnects, narrowed_sessions } = dispatch;
                 if let Some(granted) = granted_features(&replies, &identity.device) {
-                    if let Ok(mut all) = rt.runner_features.lock() {
-                        all.insert(identity.device.clone(), granted.clone());
-                    }
-                    negotiated = granted;
+                    rt.runner_welcomed(&identity.device, conn_id, &granted);
+                    handshake = Some(granted);
                 }
                 for (target, reply) in replies {
-                    if let Ok(frame) = rt.encode_body(reply) {
-                        if target == identity.device {
-                            let _ = tx.send(RunnerWsOut::Binary(frame)).await;
-                        } else {
-                            rt.send_data_to_device(&target, frame.clone());
-                            rt.send_to_runner(&target, RunnerWsOut::Binary(frame));
-                        }
+                    if target != identity.device || matches!(reply, Body::Lease(_)) {
+                        rt.deliver(&target, reply);
+                    } else if let Ok(frame) = rt.encode_body(reply) {
+                        let _ = tx.send(RunnerWsOut::Binary(frame)).await;
                     }
                 }
                 rt.broadcast_events(&events);
@@ -4733,12 +4918,9 @@ async fn serve_wss_runner(
         }
     }
 
-    if let Ok(mut conns) = rt.runner_conns.lock() {
-        conns.retain(|c| c.conn_id != conn_id);
-    }
-    // P0-5: Release any pending verification assigned to this disconnected Runner so another
+    // P0-5: Also releases any pending verification this connection was given, so that another
     // independent verifier immediately takes over!
-    rt.release_verifier_assignments(&identity.device);
+    rt.runner_disconnected(&identity.device, conn_id);
     let _ = ctrl_tx.send(ControlMsg::Shutdown);
     drop(tx);
     drop(ctrl_tx);

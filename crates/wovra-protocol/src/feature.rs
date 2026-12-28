@@ -15,6 +15,7 @@ pub const FEATURE_MEMORY_SYNC_V1: &str = "memory_sync_v1";
 pub const FEATURE_TASK_KIND_V1: &str = "task_kind_v1";
 pub const FEATURE_INPUT_LEDGER_V1: &str = "input_ledger_v1";
 pub const FEATURE_EFFECT_V2: &str = "effect_v2";
+pub const FEATURE_LEAD_OUTCOME_V1: &str = "lead_outcome_v1";
 
 /// Features whose messages this build can read and check. Anything else in
 /// `required_features` is refused. This says nothing about being able to act on them: what a
@@ -28,11 +29,13 @@ pub const KNOWN_FEATURES: &[&str] = &[
     FEATURE_TASK_KIND_V1,
     FEATURE_INPUT_LEDGER_V1,
     FEATURE_EFFECT_V2,
+    FEATURE_LEAD_OUTCOME_V1,
 ];
 
 /// What Home carries out today, and therefore offers in `Welcome`. Add a feature here
 /// together with its execution, never before. `task_kind_v1` stands for freezing and handing
-/// out code edits with their full (kind, policy, result) triple.
+/// out code edits with their full (kind, policy, result) triple; what a lead decides is
+/// `lead_outcome_v1`, which nobody offers yet.
 pub const HOME_ENABLED_FEATURES: &[&str] = &[FEATURE_COMPACTED_BATCH, FEATURE_EFFECTS, FEATURE_TASK_KIND_V1];
 
 /// What a runner carries out today.
@@ -87,7 +90,7 @@ pub fn event_feature(kind: &event::Kind) -> Option<&'static str> {
         | InputProgress(_) => None,
         GraphChanged(_) | GraphNodeChanged(_) | GraphNodeDeleted(_) => Some(FEATURE_UNIFIED_GRAPH_V1),
         MemoryChanged(_) | MemoryProposalChanged(_) => Some(FEATURE_MEMORY_SYNC_V1),
-        LeadOutcome(_) => Some(FEATURE_TASK_KIND_V1),
+        LeadOutcome(_) => Some(FEATURE_LEAD_OUTCOME_V1),
         InputAssigned(_) | InputSettled(_) => Some(FEATURE_INPUT_LEDGER_V1),
         EffectV2Changed(_) | ApprovalV2Changed(_) => Some(FEATURE_EFFECT_V2),
     }
@@ -101,7 +104,7 @@ pub fn body_features(body: &Body) -> BTreeSet<&'static str> {
     let event = |e: &Event| feed(&e.feed).into_iter().chain(e.kind.as_ref().and_then(event_feature));
     match body {
         Body::EffectRequestV2(_) => BTreeSet::from([FEATURE_EFFECT_V2]),
-        Body::LeadOutcomeReport(_) => BTreeSet::from([FEATURE_TASK_KIND_V1]),
+        Body::LeadOutcomeReport(_) => BTreeSet::from([FEATURE_LEAD_OUTCOME_V1]),
         Body::Command(f) => {
             crate::thaw_command(&f.payload).ok().and_then(|k| command_feature(&k)).into_iter().collect()
         }
@@ -111,7 +114,11 @@ pub fn body_features(body: &Body) -> BTreeSet<&'static str> {
         Body::HistoryPage(m) => feed(&m.feed).into_iter().collect(),
         Body::Event(e) => event(e).collect(),
         Body::Snapshot(m) => feed(&m.feed).into_iter().chain(m.items.iter().flat_map(event)).collect(),
-        Body::CompactedBatch(m) => feed(&m.feed).into_iter().chain(m.items.iter().flat_map(event)).collect(),
+        Body::CompactedBatch(m) => [FEATURE_COMPACTED_BATCH]
+            .into_iter()
+            .chain(feed(&m.feed))
+            .chain(m.items.iter().flat_map(event))
+            .collect(),
         _ => BTreeSet::new(),
     }
 }

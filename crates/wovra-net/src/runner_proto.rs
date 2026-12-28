@@ -510,7 +510,7 @@ impl M3TaskPayload {
     }
 }
 
-/// Checks a version 2 payload. Home runs this before it freezes a task and before it has one
+/// Checks a version 2 payload, which has to be a code edit within named paths. Home runs this before it freezes a task and before it has one
 /// verified, a runner before it hands one to an executor.
 pub fn validate_task_payload(p: &M3TaskPayload) -> std::result::Result<(), String> {
     if p.schema_version != Some(RUNNER_PROTO_SCHEMA_VERSION_V2) {
@@ -532,6 +532,13 @@ pub fn validate_task_payload(p: &M3TaskPayload) -> std::result::Result<(), Strin
     };
     policy.validate()?;
     kind.check(policy, result)?;
+    // The other kinds are part of the format, but nothing executes them yet.
+    if kind != TaskKindSpec::CodeEdit {
+        return Err(format!("ERR_TASK_KIND_UNSUPPORTED: {kind:?} tasks cannot be executed yet"));
+    }
+    if !matches!(policy, WritePolicySpec::WriteSubset { .. }) {
+        return Err("ERR_WRITE_POLICY_FORBIDS_EDITS: a code edit has to name what it may change".into());
+    }
     // `allowed_paths` is what runners before version 2 obey, so both must say the same.
     let listed: BTreeSet<&String> = p.allowed_paths.iter().collect();
     let granted: BTreeSet<&String> = match policy {
@@ -728,11 +735,27 @@ mod tests {
         for extra in [
             v2("code_edit", subset(&["a"]), "git_artifact", &["a", "b"]),
             v2("code_edit", subset(&["a"]), "git_artifact", &[]),
-            v2("code_edit", serde_json::json!({ "mode": "deny_all" }), "git_artifact", &["a"]),
         ] {
             assert!(refused(&extra).starts_with("ERR_WRITE_POLICY_MISMATCH"), "{extra}");
         }
+        let deny = v2("code_edit", serde_json::json!({ "mode": "deny_all" }), "git_artifact", &[]);
+        assert!(refused(&deny).starts_with("ERR_WRITE_POLICY_FORBIDS_EDITS"));
         assert!(payload(serde_json::json!({ "future_limit": 1 })).is_err());
+    }
+
+    #[test]
+    fn kinds_that_nothing_executes_are_refused_even_if_well_formed() {
+        let read = serde_json::json!({ "mode": "read_only_snapshot", "allowed_read_paths": [] });
+        for (kind, policy, result, paths) in [
+            ("lead_plan", read.clone(), "structured_lead_outcome", &[][..]),
+            ("lead_replan", read, "structured_lead_outcome", &[]),
+            ("compose_baseline", subset(&["a"]), "composed_baseline_artifact", &["a"]),
+            ("build_candidate", subset(&["a"]), "candidate_build_artifact", &["a"]),
+            ("integrate_graph", subset(&["a"]), "integration_artifact", &["a"]),
+        ] {
+            let e = refused(&v2(kind, policy, result, paths));
+            assert!(e.starts_with("ERR_TASK_KIND_UNSUPPORTED"), "{kind}: {e}");
+        }
     }
 
     #[test]

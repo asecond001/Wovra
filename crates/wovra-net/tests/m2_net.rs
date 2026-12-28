@@ -3616,7 +3616,7 @@ async fn features_are_refused_unless_the_handshake_settled_on_them() {
                     ..Default::default()
                 }),
                 "",
-                "unified_graph_v1",
+                "compacted-batch",
             ),
         ] {
             peer.send(body).await;
@@ -3735,6 +3735,306 @@ async fn a_submit_cannot_bring_an_unchecked_payload_past_admission() {
         })
         .await;
     assert_eq!(accepted, "ok");
+    srv.stop().await;
+}
+
+/// A complete payload for a code edit, as a client may freeze it itself.
+fn edit_payload(task: &str) -> serde_json::Value {
+    serde_json::json!({
+        "task_id": task, "session": "main", "prompt": "p", "engine": "codex",
+        "schema_version": 2, "required_capabilities": ["task_kind_v1"], "task_kind": "code_edit",
+        "allowed_paths": ["a"], "result_kind": "git_artifact",
+        "write_policy": { "mode": "write_subset", "allowed_paths": ["a"] },
+    })
+}
+
+fn submit_input(command: &str, task: &str, input: &str) -> Body {
+    let kind = v1::command::Kind::Submit(v1::Submit {
+        task: task.into(),
+        session: "main".into(),
+        input: input.into(),
+        text: if input.is_empty() { "p".into() } else { String::new() },
+        budget_units: 1,
+        ..Default::default()
+    });
+    Body::Command(wovra_protocol::freeze_command(command, kind).unwrap())
+}
+
+impl RawPeer {
+    /// Reports as a runner with this many free slots.
+    async fn register(&mut self, slots: u32) {
+        let caps = wovra_net::RunnerCapabilities {
+            free_slots: slots,
+            healthy: true,
+            isolation_level: wovra_net::IsolationLevel::Container,
+            // What only a handshake can give cannot be claimed.
+            labels: vec!["feature:task_kind_v1".into(), "feature:effects".into()],
+            ..Default::default()
+        };
+        let frame = wovra_net::RunnerControlFrame::RegisterCapabilities(caps);
+        self.send_raw(serde_json::to_string(&frame).unwrap().into()).await;
+    }
+
+    /// The tasks leased on this connection until none arrives for a while.
+    async fn leases(&mut self) -> Vec<String> {
+        use futures_util::StreamExt;
+        let mut out = vec![];
+        while let Ok(message) = tokio::time::timeout(Duration::from_millis(700), self.ws.next()).await {
+            let tokio_tungstenite::tungstenite::Message::Binary(b) = message.unwrap().unwrap() else {
+                continue;
+            };
+            let e = wovra_protocol::decode(&b, wovra_protocol::DEFAULT_MAX_FRAME).unwrap();
+            if let Some(Body::Lease(l)) = e.body {
+                out.push(l.r#ref.unwrap().task);
+            }
+        }
+        out.sort();
+        out.dedup(); // an unclaimed one is offered again
+        out
+    }
+}
+
+const EDITS: &[&str] = &["effects", "task_kind_v1"];
+
+#[tokio::test]
+async fn a_prepared_payload_says_what_its_runner_must_be_able_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(local_home(dir.path(), "ws-need")).await.unwrap();
+    let rt = srv.runtime();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let phone =
+        pair_device(&srv, "Phone", "p1", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
+    let mut old = RawPeer::connect(&id, "/v1/runner").await;
+    old.hello(&["effects"]).await;
+    old.register(4).await;
+
+    let store = |v: &serde_json::Value| {
+        let bytes = serde_json::to_vec(v).unwrap();
+        rt.put_object_with_kind(&bytes, "main", wovra_store::ObjectKind::M3TaskPayload).unwrap().0
+    };
+    let mut client = RawPeer::connect(&phone, "/v1/sync").await;
+    client.hello(&["effects"]).await;
+    let accepted = |b| match b {
+        Body::Accepted(a) => Some(a.task),
+        Body::Error(e) => panic!("{e:?}"),
+        _ => None,
+    };
+    let submit = submit_input("c1", "t1", &store(&edit_payload("t1")));
+    client.send(submit.clone()).await;
+    assert_eq!(client.wait(accepted).await, "t1");
+    // The receipt is for what the client sent, not for what Home made of it.
+    client.send(submit).await;
+    assert_eq!(client.wait(accepted).await, "t1");
+
+    // Kinds that nothing executes yet are not even accepted.
+    let mut plan = edit_payload("t2");
+    plan["task_kind"] = "lead_plan".into();
+    plan["result_kind"] = "structured_lead_outcome".into();
+    plan["allowed_paths"] = serde_json::json!([]);
+    plan["write_policy"] = serde_json::json!({ "mode": "read_only_snapshot" });
+    client.send(submit_input("c2", "t2", &store(&plan))).await;
+    let e = client.error().await;
+    assert!(e.message.contains("ERR_TASK_KIND_UNSUPPORTED"), "{e:?}");
+
+    // The client listed no needs at all, and the runner claims a feature it did not settle on.
+    assert!(old.leases().await.is_empty());
+    // The same connection after another handshake.
+    old.hello(EDITS).await;
+    old.register(4).await;
+    assert_eq!(old.leases().await, ["t1"]);
+    drop(old);
+    srv.stop().await;
+    let db = wovra_store::HomeDb::open(dir.path(), wovra_store::Durability::Full).unwrap();
+    let needs = &db.state().tasks["t1"].needs;
+    for need in ["feature:task_kind_v1", "engine:codex", "role:execute"] {
+        assert!(needs.iter().any(|n| n == need), "{need}: {needs:?}");
+    }
+}
+
+#[tokio::test]
+async fn tasks_an_older_home_left_behind_are_checked_before_they_are_leased() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(local_home(dir.path(), "ws-legacy")).await.unwrap();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    pair_device(&srv, "Phone", "p1", vec![Role::Read, Role::Submit], SessionAccessSpec::All).await;
+    srv.stop().await;
+
+    // An older Home checked nothing and noted no needs.
+    let open = || wovra_store::HomeDb::open(dir.path(), wovra_store::Durability::Full).unwrap();
+    let mut db = open();
+    let old = |task: &str, paths: serde_json::Value| {
+        let mut v =
+            serde_json::json!({ "task_id": task, "session": "main", "prompt": "p", "engine": "codex" });
+        v["allowed_paths"] = paths;
+        v
+    };
+    let mut plan = edit_payload("t-plan");
+    plan["task_kind"] = "integrate_graph".into();
+    plan["result_kind"] = "integration_artifact".into();
+    for (task, payload) in [
+        ("t-good", Some(old("t-good", serde_json::json!(["a"])))),
+        ("t-empty", Some(old("t-empty", serde_json::json!([])))),
+        ("t-unsafe", Some(old("t-unsafe", serde_json::json!(["../a"])))),
+        ("t-foreign", Some(old("t-good", serde_json::json!(["a"])))),
+        ("t-plan", Some(plan)),
+        ("t-none", None),
+    ] {
+        let input = payload.map(|p| db.put_object(&serde_json::to_vec(&p).unwrap()).unwrap());
+        let from = wovra_core::home::Identity { workspace: "ws-legacy".into(), device: "p1".into() };
+        let body = submit_input(&format!("c-{task}"), task, &input.unwrap_or_default());
+        db.handle(
+            &wovra_core::home::Input::Message { from, body },
+            wovra_core::Now { mono_ms: 0, wall_ms: 1 },
+        )
+        .unwrap();
+        assert!(db.state().tasks[task].needs.is_empty());
+    }
+    drop(db);
+
+    let srv = HomeServer::start(local_home(dir.path(), "ws-legacy")).await.unwrap();
+    let mut id = id;
+    id.sync_addr = srv.sync_addr().to_owned();
+    let mut runner = RawPeer::connect(&id, "/v1/runner").await;
+    runner.hello(&["effects"]).await;
+    runner.register(9).await;
+    assert!(runner.leases().await.is_empty(), "also the good one needs a runner that keeps to its paths");
+    runner.hello(EDITS).await;
+    runner.register(9).await;
+    assert_eq!(runner.leases().await, ["t-good"]);
+    srv.stop().await;
+
+    let db = open();
+    for (task, code) in [
+        ("t-empty", "ERR_EMPTY_WRITE_SUBSET"),
+        ("t-unsafe", "ERR_UNSAFE_PATH"),
+        ("t-foreign", "ERR_INVALID_TASK_PAYLOAD"),
+        ("t-plan", "ERR_TASK_KIND_UNSUPPORTED"),
+        ("t-none", "ERR_TASK_PAYLOAD_REQUIRED"),
+    ] {
+        let t = &db.state().tasks[task];
+        assert_eq!((t.state, t.fence), (v1::TaskState::Queued, 0), "{task} was never leased");
+        assert!(t.reason.contains(code), "{task}: {}", t.reason);
+    }
+}
+
+#[tokio::test]
+async fn each_runner_connection_stands_for_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_home(dir.path(), "ws-conn");
+    cfg.tick_interval_ms = 50;
+    let srv = HomeServer::start(cfg).await.unwrap();
+    let rt = srv.runtime();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let submit = |task: &str| {
+        let spec = serde_json::json!({
+            "task_id": task, "session": "main", "prompt": "p", "engine": "codex", "allowed_paths": ["a"],
+        });
+        rt.submit_m3_task(serde_json::from_value(spec).unwrap()).unwrap();
+    };
+    let mut first = RawPeer::connect(&id, "/v1/runner").await;
+    first.hello(EDITS).await;
+    first.register(1).await;
+    first.leases().await;
+
+    // A second socket of the same device inherits nothing: it is not heard before its own
+    // handshake, and hears nothing that is meant for the first.
+    let mut second = RawPeer::connect(&id, "/v1/runner").await;
+    second.register(9).await;
+    assert!(second.error().await.message.contains("ERR_HANDSHAKE_REQUIRED"));
+    second.send(Body::Heartbeat(v1::Heartbeat { capabilities: vec![], slots: 9 })).await;
+    assert!(second.error().await.message.contains("ERR_HANDSHAKE_REQUIRED"));
+    submit("t1");
+    assert_eq!(first.leases().await, ["t1"]);
+    assert!(second.leases().await.is_empty());
+
+    // Welcomed on lesser terms, it takes over, but gets neither new work nor the open lease.
+    second.hello(&["effects"]).await;
+    second.register(9).await;
+    submit("t2");
+    assert!(second.leases().await.is_empty());
+    // What the older connection says no longer counts.
+    first.register(9).await;
+    assert!(first.error().await.message.contains("newer connection"));
+    assert!(first.leases().await.is_empty());
+
+    // Its end leaves the newer one as it is.
+    second.hello(EDITS).await;
+    second.register(9).await;
+    assert_eq!(second.leases().await, ["t1", "t2"]);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    submit("t3");
+    assert_eq!(second.leases().await, ["t3"]);
+
+    // Runners report on their own endpoint only.
+    let mut sync = RawPeer::connect(&id, "/v1/sync").await;
+    sync.hello(EDITS).await;
+    let claim = v1::Heartbeat { capabilities: vec!["feature:task_kind_v1".into()], slots: 9 };
+    sync.send(Body::Heartbeat(claim)).await;
+    assert_eq!(sync.error().await.code, v1::ErrorCode::PermissionDenied as i32);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_reconnected_runner_does_not_inherit_the_terms_of_its_last_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_home(dir.path(), "ws-back");
+    cfg.tick_interval_ms = 50;
+    let srv = HomeServer::start(cfg).await.unwrap();
+    let id = pair_device(&srv, "Runner", "r1", vec![Role::Read, Role::Execute], SessionAccessSpec::All).await;
+    let submit = |task: &str| {
+        let spec = serde_json::json!({
+            "task_id": task, "session": "main", "prompt": "p", "engine": "codex", "allowed_paths": ["a"],
+        });
+        srv.runtime().submit_m3_task(serde_json::from_value(spec).unwrap()).unwrap();
+    };
+    let mut before = RawPeer::connect(&id, "/v1/runner").await;
+    before.hello(EDITS).await;
+    before.register(9).await;
+    submit("t1");
+    assert_eq!(before.leases().await, ["t1"]);
+    drop(before);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Its last report is still fresh, but was made by a connection that is gone.
+    let mut after = RawPeer::connect(&id, "/v1/runner").await;
+    after.hello(&["effects"]).await;
+    submit("t2");
+    assert!(after.leases().await.is_empty(), "it has not reported anything yet");
+    after.register(9).await;
+    assert!(after.leases().await.is_empty(), "nor may it take work it did not agree to");
+    after.hello(EDITS).await;
+    after.register(9).await;
+    assert_eq!(after.leases().await, ["t1", "t2"]);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_client_that_did_not_agree_to_batches_takes_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(local_home(dir.path(), "ws-batch")).await.unwrap();
+    for n in 0..150 {
+        let spec = serde_json::json!({
+            "task_id": format!("t{n}"), "session": "main", "prompt": "p", "engine": "codex", "allowed_paths": ["a"],
+        });
+        srv.runtime().submit_m3_task(serde_json::from_value(spec).unwrap()).unwrap();
+    }
+    let id = srv.runtime().issue_local_operator_identity().unwrap();
+    let mut peer = RawPeer::connect(&id, "/v1/sync").await;
+    let after = Some(v1::Cursor { generation: 1, seq: 0 });
+    let subscribe = Body::Subscribe(v1::Subscribe { feed: "session:main".into(), after, subscription: 1 });
+    for (features, batch) in [(&["effects"][..], false), (&["compacted-batch"], true)] {
+        peer.hello(features).await;
+        peer.send(subscribe.clone()).await;
+        let got_batch = peer
+            .wait(|b| match b {
+                Body::CompactedBatch(_) => Some(true),
+                Body::Error(e) if e.code == v1::ErrorCode::CursorExpired as i32 => Some(false),
+                other => panic!("{other:?}"),
+            })
+            .await;
+        assert_eq!(got_batch, batch, "{features:?}");
+    }
     srv.stop().await;
 }
 

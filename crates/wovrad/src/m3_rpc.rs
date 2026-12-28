@@ -6,7 +6,7 @@
 //! Supports BOTH a local Home (`m2.home.start`) AND a remote always-on VPS Home (`execute_enabled = false`)
 //! configured via `WOVRA_REMOTE_HOME_IDENTITY` over authenticated mTLS 1.3 (P0-2).
 
-use crate::m2_rpc::M2HomeManager;
+use crate::{m2_rpc::M2HomeManager, role::load_remote_identity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -170,38 +170,20 @@ impl M3Manager {
         Ok(())
     }
 
-    /// Loads the mTLS identity for an external always-on Home (`WOVRA_REMOTE_HOME_IDENTITY`), so
-    /// that the desktop can dispatch to and inspect it (P0-2). An unreadable identity counts as
-    /// none here, except for a paired replica: it has no other Home it could mean.
+    /// Loads the identity at the remote Home (`WOVRA_REMOTE_HOME_IDENTITY`) for a paired replica,
+    /// so that the desktop can dispatch to and inspect it (P0-2). A machine that runs its own
+    /// Home has none. An identity that cannot be used is an error, never "no Home".
     fn remote_home_identity(&self) -> Result<Option<PairedIdentity>, M1Error> {
-        match self.remote_home_identity_strict() {
-            Err(_) if self.m2.mode().may_run_home() => Ok(None),
-            other => other,
+        if self.m2.mode().may_run_home() {
+            return Ok(None);
         }
-    }
-
-    /// Strict remote Home identity loader for update preflight: if `WOVRA_REMOTE_HOME_IDENTITY`
-    /// is configured, any read/parse failure is surfaced as an explicit error (fail-closed).
-    fn remote_home_identity_strict(&self) -> Result<Option<PairedIdentity>, M1Error> {
-        let Some(path) = &self.remote_home_path else {
-            if self.m2.mode().may_run_home() {
-                return Ok(None);
-            }
-            return Err(M1Error::new(
-                ErrorCode::InvalidArgument,
-                "ERR_REMOTE_HOME_IDENTITY: mode paired-remote needs WOVRA_REMOTE_HOME_IDENTITY",
-            ));
-        };
-        let raw = fs::read_to_string(path).map_err(|e| {
-            M1Error::new(ErrorCode::Io, format!("ERR_REMOTE_HOME_IDENTITY: cannot read {path:?}: {e}"))
-        })?;
-        let id: PairedIdentity = serde_json::from_str(&raw).map_err(|e| {
+        let path = self.remote_home_path.as_ref().ok_or_else(|| {
             M1Error::new(
                 ErrorCode::InvalidArgument,
-                format!("ERR_REMOTE_HOME_IDENTITY: invalid identity JSON: {e}"),
+                "ERR_REMOTE_HOME_IDENTITY: mode paired-remote needs WOVRA_REMOTE_HOME_IDENTITY",
             )
         })?;
-        Ok(Some(id))
+        load_remote_identity(path, self.m2.workspace()).map(Some)
     }
 
     /// Returns all active / transitional M3 multi-machine tasks: any task with an active attempt
@@ -222,7 +204,7 @@ impl M3Manager {
         } else if self.remote_home_path.is_none() {
             // Also for a paired replica: without a Home it cannot have handed out any task.
             Vec::new()
-        } else if let Some(remote) = self.remote_home_identity_strict()? {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_list_m3_tasks(&remote, None).await.map_err(net_err)?
         } else {
             Vec::new()
