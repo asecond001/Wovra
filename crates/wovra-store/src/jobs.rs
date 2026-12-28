@@ -1515,7 +1515,14 @@ fn verify_git_bundle(
     std::fs::write(&empty_cfg, b"").map_err(|e| format!("write gitconfig failed: {e}"))?;
 
     let git = |args: &[&str]| -> std::result::Result<String, String> {
-        let out = std::process::Command::new("git")
+        let mut cmd = std::process::Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", &empty_cfg)

@@ -640,10 +640,16 @@ export interface DaemonSession {
   close(): void;
 }
 
+/** Strips Windows verbatim drive prefix `\\?\` when followed by `X:\` so Rust `fs::canonicalize` paths match Node paths. */
+function normalizeWindowsVerbatimDrive(p: string): string {
+  return /^\\\\\?\\[A-Za-z]:\\/.test(p) ? p.slice(4) : p;
+}
+
 function canonical(p: string): string {
-  const abs = path.resolve(p);
+  const normalized = normalizeWindowsVerbatimDrive(p);
+  const abs = path.resolve(normalized);
   try {
-    return fs.realpathSync.native(abs);
+    return normalizeWindowsVerbatimDrive(fs.realpathSync.native(abs));
   } catch {
     return abs;
   }
@@ -953,6 +959,7 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
     ],
     {
       detached: true,
+      windowsHide: true,
       stdio: ["ignore", readyFd, log],
       cwd: opts.workspaceDir,
       env: childEnv,
@@ -982,7 +989,9 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
   });
   child.unref();
 
-  const deadline = Date.now() + 8000;
+  // Cold first-launch on Windows runs ACL hardening before binding the named pipe; give it
+  // enough headroom so we don't time out prematurely and trigger a respawn loop.
+  const deadline = Date.now() + (namedPipe ? 25_000 : 8_000);
   let lastErr: unknown;
   while (Date.now() < deadline && failure === null) {
     await new Promise((r) => setTimeout(r, 80));

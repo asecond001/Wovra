@@ -229,7 +229,9 @@ fn identify(pid: u32, deadline: Option<Instant>) -> Result<Recorded> {
 #[cfg(windows)]
 fn query_windows_pid_alive(pid: u32) -> Result<bool> {
     let filter = format!("PID eq {pid}");
-    let out = Command::new("tasklist")
+    let mut cmd = Command::new("tasklist");
+    crate::util::hide_windows_console(&mut cmd);
+    let out = cmd
         .args(["/FI", &filter, "/FO", "CSV", "/NH"])
         .stdin(Stdio::null())
         .output()
@@ -348,7 +350,9 @@ pub(crate) fn kill_tree_bounded(_leader: u32, _deadline: Option<Instant>) {}
 #[cfg(windows)]
 pub(crate) fn kill_tree(leader: u32) {
     if leader > 0 {
-        let _ = Command::new("taskkill")
+        let mut cmd = Command::new("taskkill");
+        crate::util::hide_windows_console(&mut cmd);
+        let _ = cmd
             .args(["/F", "/T", "/PID", &leader.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

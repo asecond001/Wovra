@@ -1381,7 +1381,14 @@ impl HomeRuntime {
     fn resolve_immutable_baseline(&self, explicit: Option<&str>) -> Result<Option<String>> {
         let rev_parse_in_repo = |repo: &Path, rev: &str| -> Result<String> {
             let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
-            let out = std::process::Command::new("git")
+            let mut cmd = std::process::Command::new("git");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let out = cmd
                 .current_dir(repo)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", null_dev)

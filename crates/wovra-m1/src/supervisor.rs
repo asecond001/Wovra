@@ -264,7 +264,9 @@ pub(crate) fn kill_group(pgid: u32) {
 #[cfg(windows)]
 pub(crate) fn kill_group(pid: u32) {
     if pid > 0 {
-        let _ = Command::new("taskkill")
+        let mut cmd = Command::new("taskkill");
+        crate::util::hide_windows_console(&mut cmd);
+        let _ = cmd
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -374,8 +376,11 @@ pub(crate) fn run_with_proof(
         use std::os::windows::process::CommandExt;
         // CREATE_NEW_PROCESS_GROUP (0x0000_0200): 100% safe std API so `taskkill /F /T /PID`
         // terminates the spawned child and its entire descendant process tree cleanly.
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        // CREATE_NO_WINDOW (0x0800_0000): never flash a console window when spawned from a
+        // detached/GUI daemon (`wovrad`).
+        cmd.creation_flags(
+            crate::util::WINDOWS_CREATE_NEW_PROCESS_GROUP | crate::util::WINDOWS_CREATE_NO_WINDOW,
+        );
     }
     let started = Instant::now();
     let spawned = {
