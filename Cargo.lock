@@ -1976,6 +1976,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wovra-proxy"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "httparse",
+ "rand",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "wovra-runner"
 version = "0.1.0"
 dependencies = [

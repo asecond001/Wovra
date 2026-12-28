@@ -7,6 +7,7 @@ members = [
     "crates/wovra-client",
     "crates/wovra-net",
     "crates/wovra-runner",
+    "crates/wovra-proxy",
     "crates/wovra-m1",
     "crates/wovra-ffi",
     "crates/wovrad",
