@@ -12,6 +12,10 @@ pub struct Limits {
     pub heartbeat_timeout_ms: u64,
     pub approval_ttl_ms: u64,
     pub max_parallel: usize,
+    /// How far a restored Home is on its way back to work. It lives here because it has to be
+    /// written together with the mode, by every host that stores the workspace at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Box<super::RestoreStage>>,
 }
 
 impl Default for Limits {
@@ -21,6 +25,7 @@ impl Default for Limits {
             heartbeat_timeout_ms: 30_000,
             approval_ttl_ms: 15 * 60_000,
             max_parallel: 3,
+            restore: None,
         }
     }
 }
@@ -120,7 +125,43 @@ pub struct Task {
     pub manifest: String,
     pub queue_no: u64,
     pub next_input: u64,
+    /// Inputs applied without a gap from the first. For display; what to deliver next follows
+    /// from [`HomeState::input_ledger`].
     pub inputs_read: u64,
+}
+
+impl Task {
+    pub(super) fn new(id: &str, session: &str, creator: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            rev: 0,
+            barrier: 0,
+            state: TaskState::Queued,
+            reason: String::new(),
+            session: session.to_owned(),
+            creator: creator.to_owned(),
+            submit_command: String::new(),
+            input: String::new(),
+            base: String::new(),
+            needs: vec![],
+            pinned_runner: None,
+            retry_safe: false,
+            reserved: 0,
+            fence: 0,
+            active_attempt: None,
+            last_attempt: None,
+            unproven: BTreeSet::new(),
+            auto_retries: 0,
+            cancel_requested: false,
+            pause_requested: false,
+            needs_review: false,
+            checkpoint: String::new(),
+            manifest: String::new(),
+            queue_no: 0,
+            next_input: 1,
+            inputs_read: 0,
+        }
+    }
 }
 
 pub fn is_terminal(s: TaskState) -> bool {
@@ -165,6 +206,83 @@ pub struct Attempt {
     #[serde(with = "proto_enum")]
     pub evidence: ProcessEvidence,
     pub manifest: String,
+    /// The runner reported a launch, so "never started" is no longer believable.
+    #[serde(default)]
+    pub started: bool,
+    /// The proof is a person's word that the machine was isolated, not the runner's.
+    #[serde(default)]
+    pub operator_isolated: bool,
+    /// What became of each input this attempt was given.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<u64, InputRecord>,
+    /// Physical host identity frozen at lease time (re-binding a device later never alters this).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_id: String,
+    /// Host binding generation frozen at lease time.
+    #[serde(default)]
+    pub host_binding_gen: u64,
+}
+
+impl Attempt {
+    /// It still is, or may be, a process on its machine.
+    pub fn occupies_slot(&self) -> bool {
+        self.phase != Phase::Closed
+            || !matches!(self.evidence, ProcessEvidence::NeverStarted | ProcessEvidence::Stopped)
+    }
+}
+
+/// Where one input is on its way into an engine.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum InputDeliveryState {
+    Pending,
+    /// Sent to a runner, not yet registered for a turn.
+    Delivered,
+    /// Registered before it was handed to the engine; from here on it may have taken effect.
+    Assigned,
+    Applied,
+    /// The engine refused it before doing anything.
+    RejectedNotExecuted,
+    /// It may or may not have taken effect. Never sent again; a person decides.
+    Uncertain,
+    Cancelled,
+    UserSkipped,
+}
+
+impl InputDeliveryState {
+    /// Nothing is left to be done about it.
+    pub fn settled(self) -> bool {
+        use InputDeliveryState::*;
+        matches!(self, Applied | Cancelled | UserSkipped)
+    }
+    /// Whether the engine may have acted on it is open.
+    pub fn undecided(self) -> bool {
+        matches!(self, InputDeliveryState::Assigned | InputDeliveryState::Uncertain)
+    }
+}
+
+/// One delivery of an input to one attempt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InputRecord {
+    pub state: InputDeliveryState,
+    /// Counts deliveries of this input over all attempts. The highest one is current.
+    pub delivery_no: u64,
+    pub logical_input_id: String,
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub steer_id: String,
+}
+
+/// One line of a task's input ledger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputEntry {
+    pub no: u64,
+    pub logical_input_id: String,
+    pub state: InputDeliveryState,
+    /// Zero until it was delivered.
+    pub delivery_no: u64,
+    /// The attempt that holds the current delivery.
+    pub attempt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -281,6 +399,13 @@ pub struct InputItem {
     pub no: u64,
     pub command_id: String,
     pub text: String,
+    /// Stable across attempts. Empty in rows written before inputs were tracked one by one.
+    #[serde(default)]
+    pub logical_input_id: String,
+    /// True for inputs created under the per-input ledger (`inputs::accept`). Pre-M4 migrated rows
+    /// default to `false` and are conservatively treated as `Uncertain` regardless of `inputs_read`.
+    #[serde(default)]
+    pub tracked_by_ledger: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -377,6 +502,15 @@ pub struct HomeState {
     pub live_tasks: BTreeSet<String>,
     /// Derived: task -> its effects.
     pub task_effects: BTreeMap<String, BTreeSet<String>>,
+    /// Derived: attempts that are or may still be a process on their machine.
+    pub slot_attempts: BTreeSet<String>,
+    /// Derived: task -> its attempts.
+    pub task_attempts: BTreeMap<String, BTreeSet<String>>,
+    /// Graphs, jobs, budgets, effects and publications.
+    pub unified: super::UnifiedState,
+    /// Runtime-only. The host stores [`Decision::unified`](super::Decision) in the same
+    /// transaction as the other changes. Until it says so, nothing that needs such rows runs.
+    pub unified_enabled: bool,
     /// Runtime-only gate set while Home is draining for an in-app update: blocks handing out
     /// new `Lease`s to `Queued` tasks while allowing active attempts to finish/cancel/pause cleanly.
     pub dispatch_paused: bool,
@@ -430,6 +564,12 @@ impl HomeState {
                 self.tasks.insert(t.id.clone(), t);
             }
             Change::Attempt(a) => {
+                if a.occupies_slot() {
+                    self.slot_attempts.insert(a.id.clone());
+                } else {
+                    self.slot_attempts.remove(&a.id);
+                }
+                self.task_attempts.entry(a.task.clone()).or_default().insert(a.id.clone());
                 self.attempts.insert(a.id.clone(), a);
             }
             Change::Receipt(r) => {
@@ -491,6 +631,12 @@ impl HomeState {
         }
     }
 
+    /// Applies everything a decision changed.
+    pub fn apply_decision(&mut self, d: &super::Decision) {
+        d.changes.iter().for_each(|c| self.apply(c));
+        d.unified.iter().for_each(|c| self.unified.apply(c));
+    }
+
     pub fn ws(&self) -> &Workspace {
         self.workspace.as_ref().expect("workspace is initialised before any input")
     }
@@ -511,7 +657,19 @@ pub mod proto_enum {
         })*};
     }
     use wovra_protocol::v1::*;
-    named!(HomeMode, TaskState, ErrorCode, EffectState, ApprovalState, ProcessEvidence, Author);
+    named!(
+        HomeMode,
+        TaskState,
+        ErrorCode,
+        EffectState,
+        ApprovalState,
+        ProcessEvidence,
+        Author,
+        GraphStatusProto,
+        TaskKind,
+        ResultKind,
+        VerificationTrust
+    );
 
     pub fn serialize<E: Named, S: Serializer>(v: &E, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(v.name())

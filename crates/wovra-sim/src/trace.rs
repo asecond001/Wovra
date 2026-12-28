@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use wovra_core::{
     Now,
-    home::{Change, Device, HomeState, Identity, Input, ProbeOutcome, RemoteOutcome, Workspace},
+    home::{
+        Change, Device, HomeState, Identity, Input, IsolationProof, ProbeOutcome, RemoteOutcome,
+        ResolveRestored, RestoreFacts, Workspace,
+    },
 };
 use wovra_protocol::{DEFAULT_MAX_FRAME, decode, encode, envelope, hex, unhex, v1};
 
@@ -29,6 +32,17 @@ pub enum TraceInput {
     Restored {
         home_id: String,
     },
+    RecordIsolationProof(IsolationProof),
+    ReconcileRestoredState {
+        restore_instance_id: String,
+        revoked: Vec<String>,
+        facts: RestoreFacts,
+    },
+    ResolveRestoredIntent(ResolveRestored),
+    ResolveRestoredEffect(ResolveRestored),
+    ActivateRestoredHome {
+        restore_instance_id: String,
+    },
     Verified {
         task: String,
         rev: u64,
@@ -36,10 +50,14 @@ pub enum TraceInput {
     },
     Remote {
         action_id: String,
+        #[serde(default)]
+        send_gen: u64,
         outcome: RemoteOutcome,
     },
     Probe {
         action_id: String,
+        #[serde(default)]
+        send_gen: u64,
         outcome: ProbeOutcome,
     },
     Compact {
@@ -102,9 +120,18 @@ pub fn to_input(t: &TraceInput) -> Result<Option<Input>, String> {
         TraceInput::Tick => Input::Tick,
         TraceInput::Restarted => Input::Restarted,
         TraceInput::Restored { home_id } => Input::Restored { home_id },
+        TraceInput::RecordIsolationProof(p) => Input::RecordIsolationProof(p),
+        TraceInput::ReconcileRestoredState { restore_instance_id, revoked, facts } => {
+            Input::ReconcileRestoredState { restore_instance_id, revoked, facts }
+        }
+        TraceInput::ResolveRestoredIntent(r) => Input::ResolveRestoredIntent(r),
+        TraceInput::ResolveRestoredEffect(r) => Input::ResolveRestoredEffect(r),
+        TraceInput::ActivateRestoredHome { restore_instance_id } => {
+            Input::ActivateRestoredHome { restore_instance_id }
+        }
         TraceInput::Verified { task, rev, passed } => Input::Verified { task, rev, passed },
-        TraceInput::Remote { action_id, outcome } => Input::Remote { action_id, outcome },
-        TraceInput::Probe { action_id, outcome } => Input::Probe { action_id, outcome },
+        TraceInput::Remote { action_id, send_gen, outcome } => Input::Remote { action_id, send_gen, outcome },
+        TraceInput::Probe { action_id, send_gen, outcome } => Input::Probe { action_id, send_gen, outcome },
         TraceInput::Compact { feed, through } => {
             Input::Compact { feed: feed.parse().map_err(|()| "bad feed")?, through }
         }

@@ -379,10 +379,14 @@ impl RunnerState {
             Body::CompleteAck(a) => {
                 if let Some(r) = self.runs.get_mut(&a.attempt).filter(|r| r.finish.is_some()) {
                     drop_acked(r, a.through);
-                    if a.accepted {
-                        close(r);
-                    }
                     out.dirty.insert(a.attempt);
+                    if a.accepted {
+                        // Home has the result, but not yet the proof that the process is gone.
+                        r.finish = None;
+                        r.unacked.clear();
+                        r.evidence = Some(ProcessEvidence::Stopped as i32);
+                        push_owed(r, now, out);
+                    }
                 }
             }
             Body::ReportAck(a) => {
@@ -400,8 +404,9 @@ impl RunnerState {
                 let Some(r) = i.r#ref.as_ref().and_then(|r| self.runs.get_mut(&r.attempt)) else {
                     return;
                 };
-                if r.stage == Stage::Running && i.input_no == r.next_input {
-                    r.next_input += 1;
+                // Home skips numbers that need no delivery; it never goes back.
+                if r.stage == Stage::Running && i.input_no >= r.next_input {
+                    r.next_input = i.input_no + 1;
                     out.dirty.insert(r.attempt.clone());
                     out.inputs.push((r.attempt.clone(), i.input_no, i.text));
                 }
@@ -514,7 +519,8 @@ fn push_owed(r: &mut Run, now: u64, out: &mut RunnerOut) {
     }
     // Roughly the ADR's 256 KiB unconfirmed window at 4 KiB per chunk.
     out.send.extend(r.unacked.iter().take(64).map(|p| r.chunk(p)));
-    if r.inputs_read > 0 && r.stage == Stage::Running {
+    // Also with the result: what was read must not come back as unread.
+    if r.inputs_read > 0 {
         out.send.push(Body::InputRead(v1::InputRead { r#ref: r.lease(), through: r.inputs_read }));
     }
     if !r.unacked.is_empty() {

@@ -66,12 +66,13 @@ pub(super) fn void_approvals(tx: &mut Tx<'_>, task: &str, cause: &str) {
     for e in tx.effects_of(task) {
         void_approval(tx, e, cause);
     }
+    effects_v2::void_for_task(tx, task, cause);
 }
 
 pub(super) fn has_pending_approval(tx: &Tx<'_>, task: &str) -> bool {
     tx.effects_of(task).iter().any(|e| {
         e.approval.as_ref().and_then(|a| tx.approval(a)).is_some_and(|a| a.state == ApprovalState::Pending)
-    })
+    }) || effects_v2::pending_for_task(tx, task)
 }
 
 /// Asks again, under current permissions, for everything the task waits on.
@@ -82,16 +83,16 @@ pub(super) fn reissue_approvals(tx: &mut Tx<'_>, t: &mut Task, cause: &str) {
             new_approval(tx, &mut e, cause);
         }
     }
+    effects_v2::reissue_for_task(tx, &t.id, cause);
     tx.transition(t, TaskState::WaitingApproval, "approval needed again", cause);
 }
 
-/// Re-checked at the moment of use, not when it was granted.
+/// Re-checked at the moment of use, not when it was granted. A consumed approval is gone for
+/// good, even if the send it covered is later proven not to have happened.
 fn approval_valid(tx: &Tx<'_>, e: &Effect, session: &str) -> bool {
     let Some(a) = e.approval.as_ref().and_then(|a| tx.approval(a)) else { return false };
-    let usable =
-        a.state == ApprovalState::Approved || (a.state == ApprovalState::Consumed && e.proven_absent);
-    let approver = a.decided_by.as_ref().and_then(|d| tx.base.devices.get(d));
-    usable
+    let approver = a.decided_by.as_ref().and_then(|d| tx.device(d));
+    a.state == ApprovalState::Approved
         && a.params_digest == e.params_digest
         && a.policy_generation == tx.ws().policy_generation
         && tx.now.wall_ms < a.expires_at_wall_ms
@@ -107,7 +108,30 @@ fn status(e: &Effect) -> Body {
     })
 }
 
+fn is_legacy_publish_kind(kind: &str) -> bool {
+    let k = kind.trim().to_ascii_lowercase();
+    k == "git-push"
+        || k == "git_push"
+        || k == "git-publish"
+        || k == "git_publish"
+        || k == "publish"
+        || k.starts_with("git-publish")
+        || k.starts_with("git_publish")
+}
+
 pub(super) fn request(tx: &mut Tx<'_>, mut t: Task, a: Attempt, m: &v1::EffectRequest) -> Result<(), Reject> {
+    if tx.u().tasks.get(&t.id).is_some_and(lead::is_lead) {
+        return Err(Reject::new(ErrorCode::PermissionDenied, "lead turns may not request external effects"));
+    }
+    if is_legacy_publish_kind(&m.kind) {
+        return Err(Reject::new(
+            ErrorCode::PermissionDenied,
+            "publishing is excluded from legacy v1 effects; use the unified GitPublish gate",
+        ));
+    }
+    if tx.u().tasks.contains_key(&t.id) {
+        return Err(Reject::new(ErrorCode::Unsupported, "this task needs the current effect ledger"));
+    }
     if t.cancel_requested || t.pause_requested {
         lifecycle::order_stop(tx, &t);
         return Ok(());
@@ -155,7 +179,10 @@ pub(super) fn request(tx: &mut Tx<'_>, mut t: Task, a: Attempt, m: &v1::EffectRe
             e.state = EffectState::Sending;
             e.proven_absent = false;
             e.sends += 1;
-            tx.act(Action::CallRemote { action_id: e.action_id.clone() });
+            let send_gen = u64::from(e.sends);
+            t.checkpoint = m.checkpoint.clone();
+            tx.put_task(&t);
+            tx.act(Action::CallRemote { action_id: e.action_id.clone(), send_gen });
             tx.reply(&a.runner, status(&e));
             tx.put_effect(e);
         }
@@ -176,8 +203,21 @@ pub(super) fn request(tx: &mut Tx<'_>, mut t: Task, a: Attempt, m: &v1::EffectRe
     Ok(())
 }
 
-fn finish(tx: &mut Tx<'_>, e: Effect) {
-    let active = tx.task(&e.task).and_then(|t| t.active_attempt).and_then(|a| tx.attempt(&a));
+fn finish(tx: &mut Tx<'_>, mut e: Effect) {
+    let task = tx.task(&e.task);
+    let active = task.as_ref().and_then(|t| t.active_attempt.as_ref()).and_then(|a| tx.attempt(a));
+    if e.state == EffectState::Proposed
+        && let (Some(mut t), Some(a)) = (task, &active)
+        && !t.cancel_requested
+        && !t.pause_requested
+    {
+        // The task still wants it, and only a person can allow another send.
+        new_approval(tx, &mut e, &a.id);
+        tx.reply(&a.runner, status(&e));
+        tx.close_attempt(&mut t, CloseReason::Suspended);
+        tx.transition(&mut t, TaskState::WaitingApproval, "approval needed again", &a.id);
+        return;
+    }
     if let Some(a) = active {
         tx.reply(&a.runner, status(&e));
     }
@@ -186,10 +226,10 @@ fn finish(tx: &mut Tx<'_>, e: Effect) {
     lifecycle::settle(tx, &task, "");
 }
 
-pub(super) fn remote(tx: &mut Tx<'_>, action_id: &str, outcome: &RemoteOutcome) {
+pub(super) fn remote(tx: &mut Tx<'_>, action_id: &str, send_gen: u64, outcome: &RemoteOutcome) {
     let Some(mut e) = tx.effect(action_id) else { return };
-    // A definite answer may still arrive after a timeout; it is always welcome.
-    if !effect_unresolved(e.state) {
+    // Strictly fence callback to the active send generation (P1 #11).
+    if send_gen == 0 || send_gen != u64::from(e.sends) || !effect_unresolved(e.state) {
         return;
     }
     match outcome {
@@ -201,16 +241,17 @@ pub(super) fn remote(tx: &mut Tx<'_>, action_id: &str, outcome: &RemoteOutcome) 
         RemoteOutcome::NoResponse => {
             e.state = EffectState::Unknown;
             tx.put_effect(e);
-            tx.act(Action::ProbeRemote { action_id: action_id.to_owned() });
+            tx.act(Action::ProbeRemote { action_id: action_id.to_owned(), send_gen });
             return;
         }
     }
     finish(tx, e);
 }
 
-pub(super) fn probed(tx: &mut Tx<'_>, action_id: &str, outcome: &ProbeOutcome) {
+pub(super) fn probed(tx: &mut Tx<'_>, action_id: &str, send_gen: u64, outcome: &ProbeOutcome) {
     let Some(mut e) = tx.effect(action_id) else { return };
-    if e.state != EffectState::Unknown {
+    // Strictly fence probe callback to the active send generation (P1 #11).
+    if send_gen == 0 || send_gen != u64::from(e.sends) || e.state != EffectState::Unknown {
         return;
     }
     match outcome {
@@ -219,15 +260,8 @@ pub(super) fn probed(tx: &mut Tx<'_>, action_id: &str, outcome: &ProbeOutcome) {
             e.receipt = receipt.clone();
         }
         ProbeOutcome::ProvenAbsent => {
-            e.proven_absent = true;
-            let session = tx.task(&e.task).map(|t| t.session).unwrap_or_default();
-            if approval_valid(tx, &e, &session) {
-                e.state = EffectState::Authorized;
-            } else {
-                e.state = EffectState::Proposed;
-                e.approval = None;
-                e.proven_absent = false;
-            }
+            e.state = EffectState::Proposed;
+            e.approval = None;
         }
         ProbeOutcome::Indeterminate => {
             // Release the slot and hand the question to a person.

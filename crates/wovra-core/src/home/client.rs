@@ -59,6 +59,25 @@ pub(super) fn command<'a>(
     frame: &v1::CommandFrame,
 ) -> Decision {
     let id = &frame.command_id;
+    // Refusals below this line until `execute` leave no receipt: they say
+    // nothing about the command itself and may legitimately change later.
+    let refuse = |code, msg: String| {
+        let mut tx = Tx::new(s, Now::default());
+        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
+        tx.finish()
+    };
+    // P0 #1: Gate ALL command handling, receipt lookups, digest comparisons, and replays behind
+    // `HomeMode::Active`. During restore/sealed modes no ordinary client command or receipt replay
+    // is served — only instance-bound local restore operations are permitted.
+    if !tx.active_mode() {
+        if matches!(thaw_command(&frame.payload), Ok(Kind::ConfirmIsolation(_))) {
+            return refuse(
+                ErrorCode::Unsupported,
+                "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
+            );
+        }
+        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
+    }
     let digest = sha256(&frame.payload);
     if let Some(r) = s.receipts.get(&(d.id.clone(), id.clone())) {
         let body = if r.digest != digest {
@@ -73,28 +92,44 @@ pub(super) fn command<'a>(
         tx.reply(&d.id, body);
         return tx.finish();
     }
-    // Refusals below this line until `execute` leave no receipt: they say
-    // nothing about the command itself and may legitimately change later.
-    let refuse = |code, msg: String| {
-        let mut tx = Tx::new(s, Now::default());
-        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
-        tx.finish()
-    };
     let kind = match thaw_command(&frame.payload) {
         Ok(k) => k,
         Err(e @ ProtocolError::NotCanonical) => return refuse(ErrorCode::Unsupported, e.to_string()),
         Err(e) => return refuse(ErrorCode::InvalidMessage, e.to_string()),
     };
-    if !tx.active_mode() && !matches!(kind, Kind::ConfirmIsolation(_)) {
-        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
+    // ADR-002 §3.3 #2: Legacy one-step ConfirmIsolation is permanently disabled; recovery MUST
+    // go through the 3 independent restore_instance_id-bound local operations
+    // (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome).
+    if matches!(kind, Kind::ConfirmIsolation(_)) {
+        return refuse(
+            ErrorCode::Unsupported,
+            "legacy ConfirmIsolation is unsupported; use 3-phase restore (RecordIsolationProof -> ReconcileRestoredState -> ActivateRestoredHome)".into(),
+        );
     }
     // Known on the wire, but nothing here executes them yet. No receipt is kept, so the same
     // command can still succeed once this Home was updated.
-    if let Some(feature) = command_feature(&kind) {
+    let executes = s.unified_enabled
+        && matches!(
+            kind,
+            Kind::CreateGraph(_)
+                | Kind::DecideGraphPlan(_)
+                | Kind::CancelGraph(_)
+                | Kind::TriggerReplan(_)
+                | Kind::DecideV2(_)
+                | Kind::ResolveGraphConflict(_)
+                | Kind::ResolveEffectV2(_)
+        );
+    if let Some(feature) = command_feature(&kind).filter(|_| !executes) {
         return refuse(ErrorCode::Unsupported, format!("this Home does not execute {feature} commands"));
     }
     let role = match kind {
-        Kind::Decide(_) | Kind::ResolveTask(_) | Kind::ResolveEffect(_) => Role::Approve,
+        Kind::Decide(_)
+        | Kind::ResolveTask(_)
+        | Kind::ResolveEffect(_)
+        | Kind::DecideGraphPlan(_)
+        | Kind::DecideV2(_)
+        | Kind::ResolveGraphConflict(_)
+        | Kind::ResolveEffectV2(_) => Role::Approve,
         Kind::RevokeDevice(_) | Kind::SetSessionAccess(_) | Kind::ConfirmIsolation(_) => Role::Manage,
         _ => Role::Submit,
     };
@@ -133,6 +168,15 @@ pub(super) fn command_enriched<'a>(
     digest: Digest32,
     submit: &v1::Submit,
 ) -> Decision {
+    let refuse = |code, msg: String| {
+        let mut tx = Tx::new(s, Now::default());
+        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
+        tx.finish()
+    };
+    // P0 #1: Refuse BEFORE any receipt lookup or replay whenever Home mode is not Active.
+    if !tx.active_mode() {
+        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
+    }
     if let Some(r) = s.receipts.get(&(d.id.clone(), id.to_owned())) {
         let body = if r.digest != digest {
             Body::Error(
@@ -145,14 +189,6 @@ pub(super) fn command_enriched<'a>(
         };
         tx.reply(&d.id, body);
         return tx.finish();
-    }
-    let refuse = |code, msg: String| {
-        let mut tx = Tx::new(s, Now::default());
-        tx.reply(&d.id, Body::Error(Reject::new(code, msg).into_error(id)));
-        tx.finish()
-    };
-    if !tx.active_mode() {
-        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work".into());
     }
     let kind = Kind::Submit(submit.clone());
     let session = Some(submit.session.clone());
@@ -179,6 +215,8 @@ pub(super) fn command_enriched<'a>(
 
 fn session_of(tx: &Tx<'_>, kind: &Kind) -> Option<String> {
     let of_task = |t: &str| tx.task(t).map(|t| t.session);
+    let of_graph = |g: &str| tx.u().graphs.get(g).map(|g| g.session.clone());
+    let of_effect = |e: &str| tx.u().effects.get(e).map(|e| e.session.clone());
     match kind {
         Kind::Submit(m) => Some(m.session.clone()),
         Kind::DeleteBlock(m) => Some(m.session.clone()),
@@ -190,17 +228,15 @@ fn session_of(tx: &Tx<'_>, kind: &Kind) -> Option<String> {
         Kind::Decide(m) => tx.approval(&m.approval).and_then(|a| of_task(&a.task)),
         Kind::ResolveEffect(m) => tx.effect(&m.action_id).and_then(|e| of_task(&e.task)),
         Kind::RevokeDevice(_) | Kind::SetSessionAccess(_) | Kind::ConfirmIsolation(_) => None,
+        Kind::CreateGraph(m) => Some(m.session.clone()),
+        Kind::DecideGraphPlan(m) => of_graph(&m.graph_id),
+        Kind::CancelGraph(m) => of_graph(&m.graph_id),
+        Kind::TriggerReplan(m) => of_graph(&m.graph_id),
+        Kind::ResolveGraphConflict(m) => of_graph(&m.graph_id),
+        Kind::DecideV2(m) => tx.u().approvals.get(&m.approval).and_then(|a| of_effect(&a.action_id)),
+        Kind::ResolveEffectV2(m) => of_effect(&m.action_id),
         // Refused before this is asked.
-        Kind::CreateGraph(_)
-        | Kind::DecideGraphPlan(_)
-        | Kind::CancelGraph(_)
-        | Kind::TriggerReplan(_)
-        | Kind::ProposeMemory(_)
-        | Kind::DecideMemoryProposal(_)
-        | Kind::DeleteMemory(_)
-        | Kind::DecideV2(_)
-        | Kind::ResolveGraphConflict(_)
-        | Kind::ResolveEffectV2(_) => None,
+        Kind::ProposeMemory(_) | Kind::DecideMemoryProposal(_) | Kind::DeleteMemory(_) => None,
     }
 }
 
@@ -339,24 +375,20 @@ fn execute(tx: &mut Tx<'_>, d: &Device, cmd: &str, kind: &Kind) -> Res {
             }
             admin_ok()
         }
-        Kind::ConfirmIsolation(_) => {
-            // The receipt keeps the digest; the evidence text is in the command.
-            if tx.ws().mode != v1::HomeMode::RestoredReadOnly {
-                return Err(Reject::new(ErrorCode::VersionConflict, "Home is not awaiting confirmation"));
-            }
-            tx.edit_ws(|w| w.mode = v1::HomeMode::Active);
-            admin_ok()
+        Kind::ConfirmIsolation(_) => Err(Reject::new(
+            ErrorCode::Unsupported,
+            "legacy ConfirmIsolation is unsupported; use 3-phase restore",
+        )),
+        Kind::CreateGraph(m) => graph::create(tx, d, cmd, m).and_then(|()| admin_ok()),
+        Kind::DecideGraphPlan(m) => graph::decide_plan(tx, d, cmd, m).and_then(|()| admin_ok()),
+        Kind::CancelGraph(m) => graph::cancel_command(tx, d, cmd, m).and_then(|()| admin_ok()),
+        Kind::TriggerReplan(m) => graph::replan(tx, cmd, m).and_then(|()| admin_ok()),
+        Kind::ResolveGraphConflict(m) => graph::resolve_conflict(tx, cmd, m).and_then(|()| admin_ok()),
+        Kind::DecideV2(m) => effects_v2::decide(tx, d, cmd, m).and_then(|()| admin_ok()),
+        Kind::ResolveEffectV2(m) => effects_v2::resolve(tx, cmd, m).and_then(|()| admin_ok()),
+        Kind::ProposeMemory(_) | Kind::DecideMemoryProposal(_) | Kind::DeleteMemory(_) => {
+            Err(Reject::new(ErrorCode::Unsupported, "not executed by this Home"))
         }
-        Kind::CreateGraph(_)
-        | Kind::DecideGraphPlan(_)
-        | Kind::CancelGraph(_)
-        | Kind::TriggerReplan(_)
-        | Kind::ProposeMemory(_)
-        | Kind::DecideMemoryProposal(_)
-        | Kind::DeleteMemory(_)
-        | Kind::DecideV2(_)
-        | Kind::ResolveGraphConflict(_)
-        | Kind::ResolveEffectV2(_) => Err(Reject::new(ErrorCode::Unsupported, "not executed by this Home")),
     }
 }
 
@@ -439,27 +471,10 @@ fn follow_up(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::FollowUp) -> Res {
     if is_terminal(t.state) || t.cancel_requested || t.state == TaskState::Verifying {
         return Err(Reject::conflict(&t, "this turn has ended; start a new one"));
     }
-    let block = bubble_id(&d.id, cmd);
-    tx.user_block(&t.session.clone(), block.clone(), &m.text, cmd);
-    let item =
-        InputItem { task: t.id.clone(), no: t.next_input, command_id: cmd.to_owned(), text: m.text.clone() };
-    t.next_input += 1;
-    tx.emit(
-        &Feed::session(&t.session),
-        cmd,
-        event::Kind::InputProgress(v1::InputProgress {
-            task: t.id.clone(),
-            input_no: item.no,
-            read: false,
-            command_id: cmd.to_owned(),
-        }),
-    );
-    if let Some(a) = t.active_attempt.as_ref().and_then(|a| tx.attempt(a))
-        && a.phase == Phase::Started
-    {
-        tx.reply(&a.runner.clone(), Body::InputDelivery(exec::delivery(&a, &item)));
+    let block = inputs::accept(tx, &mut t, d, cmd, &m.text);
+    if let Some(a) = t.active_attempt.as_ref().and_then(|a| tx.attempt(a)) {
+        inputs::deliver(tx, &t, &a);
     }
-    tx.log(Change::Input(item));
     if t.state == TaskState::WaitingInput {
         lifecycle::requeue(tx, &mut t, "input received", cmd);
         lifecycle::dispatch(tx);
@@ -483,12 +498,23 @@ fn cancel(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::Cancel) -> Res {
     };
     // Withdrawing one's own submission does not require having seen its revision.
     let own = t.creator == d.id && t.submit_command == m.submit_command;
-    let mut t = if own && m.expected_rev == 0 { t } else { load(tx, &m.task, m.expected_rev)? };
+    let t = if own && m.expected_rev == 0 { t } else { load(tx, &m.task, m.expected_rev)? };
     match t.state {
         s if is_terminal(s) => return Err(Reject::conflict(&t, "already finished")),
         TaskState::CancelRequested => return accepted(&t, String::new()),
         _ => {}
     }
+    let id = t.id.clone();
+    cancel_task(tx, t, cmd);
+    lifecycle::dispatch(tx);
+    tx.task(&id).map_or_else(
+        || Err(Reject::new(ErrorCode::NotFound, "no such task")),
+        |t| accepted(&t, String::new()),
+    )
+}
+
+/// Withdraws a task that is not finished. `Cancelled` still waits for proof.
+pub(super) fn cancel_task(tx: &mut Tx<'_>, mut t: Task, cmd: &str) {
     t.cancel_requested = true;
     effects::void_approvals(tx, &t.id, cmd);
     match t.state {
@@ -503,11 +529,8 @@ fn cancel(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::Cancel) -> Res {
         _ => {
             tx.close_attempt(&mut t, CloseReason::Withdrawn);
             lifecycle::finish_cancel(tx, &mut t, cmd);
-            lifecycle::dispatch(tx);
         }
     }
-    let t = tx.task(&t.id).unwrap_or(t);
-    accepted(&t, String::new())
 }
 
 fn decide(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::Decide) -> Res {
@@ -551,6 +574,17 @@ fn decide(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &v1::Decide) -> Res {
 
 fn resolve_task(tx: &mut Tx<'_>, cmd: &str, m: &v1::ResolveTask) -> Res {
     let mut t = load(tx, &m.task, m.expected_rev)?;
+    if m.resolution == v1::Resolution::ConfirmStopped as i32 && !t.unproven.is_empty() {
+        // Whatever the task does meanwhile, its old processes keep slots and paths until this.
+        confirm_stopped(tx, &mut t);
+        if t.state == TaskState::Reconciling && !tx.has_unresolved_effects(&t.id) {
+            t.needs_review = false;
+            tx.put_task(&t);
+        }
+        lifecycle::settle(tx, &t.id, cmd);
+        lifecycle::dispatch(tx);
+        return accepted(&tx.task(&t.id).unwrap_or(t), String::new());
+    }
     if t.state != TaskState::Reconciling {
         return Err(Reject::conflict(&t, "not awaiting reconciliation"));
     }
@@ -562,6 +596,12 @@ fn resolve_task(tx: &mut Tx<'_>, cmd: &str, m: &v1::ResolveTask) -> Res {
     }
     match v1::Resolution::try_from(m.resolution) {
         Ok(v1::Resolution::Retry) if !t.cancel_requested => {
+            if !t.unproven.is_empty() {
+                return Err(Reject {
+                    entity: t.id.clone(),
+                    ..Reject::new(ErrorCode::ResultUnknown, "confirm that the runner stopped first")
+                });
+            }
             t.needs_review = false;
             lifecycle::requeue(tx, &mut t, "retried by user", cmd);
             lifecycle::dispatch(tx);
@@ -572,12 +612,6 @@ fn resolve_task(tx: &mut Tx<'_>, cmd: &str, m: &v1::ResolveTask) -> Res {
         }
         Ok(v1::Resolution::ConfirmStopped) => {
             t.needs_review = false;
-            for mut a in
-                std::mem::take(&mut t.unproven).iter().filter_map(|a| tx.attempt(a)).collect::<Vec<_>>()
-            {
-                a.evidence = ProcessEvidence::Stopped;
-                tx.put_attempt(a);
-            }
             tx.put_task(&t);
             lifecycle::settle(tx, &t.id, cmd);
             t = tx.task(&t.id).unwrap_or(t);
@@ -585,4 +619,104 @@ fn resolve_task(tx: &mut Tx<'_>, cmd: &str, m: &v1::ResolveTask) -> Res {
         _ => return Err(Reject::conflict(&t, "cancellation is pending")),
     }
     accepted(&t, String::new())
+}
+
+/// A person vouches for the machine: isolated, wiped or switched off.
+fn confirm_stopped(tx: &mut Tx<'_>, t: &mut Task) {
+    for id in std::mem::take(&mut t.unproven) {
+        if let Some(mut a) = tx.attempt(&id) {
+            a.evidence = ProcessEvidence::Stopped;
+            a.operator_isolated = true;
+            tx.put_attempt(a);
+        }
+    }
+    tx.put_task(t);
+}
+
+/// Runs a command that the wire does not carry yet, under the rules of those it does: one
+/// receipt per command id, and a refusal is remembered like a success.
+pub(super) fn local<'a>(
+    tx: Tx<'a>,
+    from: &Identity,
+    cmd: &str,
+    digest: Digest32,
+    role: Role,
+    session: Option<String>,
+    run: impl FnOnce(&mut Tx<'a>, &Device) -> Result<(Option<Task>, String), Reject>,
+) -> Decision {
+    if !tx.base.unified_enabled {
+        let r = Reject::new(ErrorCode::Unsupported, "this Home does not store such work");
+        return Decision {
+            send: vec![(from.device.clone(), Body::Error(r.clone().into_error(cmd)))],
+            refused: Some(r),
+            ..Decision::default()
+        };
+    }
+    local_input(tx, from, cmd, digest, role, session, run)
+}
+
+/// Same as [`local`], for input-ledger operations that persist purely through core `Change` rows.
+pub(super) fn local_input<'a>(
+    mut tx: Tx<'a>,
+    from: &Identity,
+    cmd: &str,
+    digest: Digest32,
+    role: Role,
+    session: Option<String>,
+    run: impl FnOnce(&mut Tx<'a>, &Device) -> Result<(Option<Task>, String), Reject>,
+) -> Decision {
+    let s = tx.base;
+    let refuse = |code, msg: &str| {
+        let r = Reject::new(code, msg);
+        Decision {
+            send: vec![(from.device.clone(), Body::Error(r.clone().into_error(cmd)))],
+            refused: Some(r),
+            ..Decision::default()
+        }
+    };
+    let Some(d) = s.active_device(from) else {
+        return refuse(ErrorCode::Revoked, "device is not authorised");
+    };
+    // P0 #1: Refuse BEFORE any receipt lookup or replay whenever Home mode is not Active.
+    if !tx.active_mode() {
+        return refuse(ErrorCode::HomeReadOnly, "this Home may not accept work");
+    }
+    if let Some(r) = s.receipts.get(&(d.id.clone(), cmd.to_owned())) {
+        if r.digest != digest {
+            return refuse(ErrorCode::IdReused, "command id was used for different content");
+        }
+        if !may_see(d, r) {
+            return refuse(ErrorCode::Revoked, "session is not authorised");
+        }
+        tx.reply(&d.id, outcome_body(cmd, &r.outcome, true));
+        if let Outcome::Rejected(r) = &r.outcome {
+            tx.refused = Some(r.clone());
+        }
+        return tx.finish();
+    }
+    if !d.roles.contains(&role) || session.as_ref().is_some_and(|x| !d.access.covers(x)) {
+        return refuse(ErrorCode::PermissionDenied, "not permitted for this device");
+    }
+    let outcome = match run(&mut tx, d) {
+        Ok((Some(t), block_id)) => {
+            Outcome::Accepted { task: t.id.clone(), rev: t.rev, state: t.state, block_id }
+        }
+        Ok((None, block_id)) => {
+            Outcome::Accepted { task: String::new(), rev: 0, state: TaskState::Unspecified, block_id }
+        }
+        Err(r) => {
+            tx = Tx::new(s, tx.now);
+            tx.refused = Some(r.clone());
+            Outcome::Rejected(r)
+        }
+    };
+    tx.log(Change::Receipt(Receipt {
+        device: d.id.clone(),
+        command_id: cmd.to_owned(),
+        digest,
+        session,
+        outcome: outcome.clone(),
+    }));
+    tx.reply(&d.id, outcome_body(cmd, &outcome, false));
+    tx.finish()
 }

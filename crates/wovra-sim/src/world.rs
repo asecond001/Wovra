@@ -79,8 +79,8 @@ struct Remote {
 
 enum HostJob {
     Verify { task: String, rev: u64 },
-    Call(String),
-    Probe(String),
+    Call(String, u64),
+    Probe(String, u64),
 }
 
 pub struct World {
@@ -326,8 +326,8 @@ impl World {
                 for a in d.actions {
                     self.jobs.push(match a {
                         Action::Verify { task, rev, .. } => HostJob::Verify { task, rev },
-                        Action::CallRemote { action_id } => HostJob::Call(action_id),
-                        Action::ProbeRemote { action_id } => HostJob::Probe(action_id),
+                        Action::CallRemote { action_id, send_gen } => HostJob::Call(action_id, send_gen),
+                        Action::ProbeRemote { action_id, send_gen } => HostJob::Probe(action_id, send_gen),
                         Action::Disconnect { .. } => continue,
                     });
                 }
@@ -409,7 +409,7 @@ impl World {
                 let passed = self.rng.chance(85);
                 self.home_input(Input::Verified { task, rev, passed })
             }
-            HostJob::Call(id) => {
+            HostJob::Call(id, send_gen) => {
                 self.count("remote calls");
                 check!(self.approvals_given.contains(&id), "{id} sent without an approval");
                 self.remote.in_flight.insert(id.clone());
@@ -431,9 +431,9 @@ impl World {
                     }
                     RemoteOutcome::NoResponse
                 };
-                self.home_input(Input::Remote { action_id: id, outcome })
+                self.home_input(Input::Remote { action_id: id, send_gen, outcome })
             }
-            HostJob::Probe(id) => {
+            HostJob::Probe(id, send_gen) => {
                 self.count("remote probes");
                 let outcome = if self.remote.done.contains_key(&id) {
                     ProbeOutcome::Found { receipt: format!("r-{id}") }
@@ -449,9 +449,9 @@ impl World {
                     ProbeOutcome::ProvenAbsent
                 };
                 if outcome == ProbeOutcome::Indeterminate {
-                    self.jobs.push(HostJob::Probe(id.clone())); // look again later
+                    self.jobs.push(HostJob::Probe(id.clone(), send_gen)); // look again later
                 }
-                self.home_input(Input::Probe { action_id: id, outcome })
+                self.home_input(Input::Probe { action_id: id, send_gen, outcome })
             }
         }
     }
@@ -824,6 +824,27 @@ impl World {
             })
         } else if !stuck.is_empty() && (self.healed || self.rng.chance(30)) {
             let t = &stuck[self.rng.index(stuck.len())];
+            // Resolve any uncertain input before retrying/confirming stopped.
+            let uncertain = self
+                .home_ref()
+                .state()
+                .input_ledger(&t.task)
+                .into_iter()
+                .find(|e| e.state == InputDeliveryState::Uncertain);
+            if let Some(u) = uncertain {
+                let cmd_id = self.fresh("ri");
+                let dev_id = self.clients[i].id.clone();
+                return self.home_input(Input::ResolveUncertainInput {
+                    from: Identity { workspace: WS.into(), device: dev_id },
+                    command_id: cmd_id,
+                    resolution: ResolveUncertainInput {
+                        task: t.task.clone(),
+                        logical_input_id: u.logical_input_id,
+                        expected_delivery_no: u.delivery_no,
+                        choice: InputResolution::MarkConfirmedApplied,
+                    },
+                });
+            }
             // A person only confirms "stopped" after looking.
             let alive = self.machines.iter().any(|m| m.procs.values().any(|p| p.task == t.task));
             let resolution = if alive { v1::Resolution::Retry } else { v1::Resolution::ConfirmStopped };
@@ -974,6 +995,43 @@ impl World {
         }
         if p.inputs > 0 {
             p.inputs = 0;
+            let runner_id = self.machines[i].id.clone();
+            // P0 #8: Settle delivered inputs explicitly via AssignInput + SettleInput (never legacy InputRead).
+            let delivered: Vec<InputRef> = self
+                .home_ref()
+                .state()
+                .attempts
+                .get(&attempt)
+                .map(|a| {
+                    let lease = v1::LeaseRef {
+                        task: a.task.clone(),
+                        attempt: a.id.clone(),
+                        epoch: a.epoch,
+                        fence: a.fence,
+                    };
+                    a.inputs
+                        .iter()
+                        .filter(|(_, r)| r.state == InputDeliveryState::Delivered)
+                        .map(|(&no, r)| InputRef {
+                            lease: lease.clone(),
+                            turn_id: format!("turn-{attempt}"),
+                            steer_id: format!("st-{no}"),
+                            input_no: no,
+                            logical_input_id: r.logical_input_id.clone(),
+                            delivery_no: r.delivery_no,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let from = Identity { workspace: WS.into(), device: runner_id };
+            for iref in delivered {
+                self.home_input(Input::AssignInput { from: from.clone(), input: iref.clone() })?;
+                self.home_input(Input::SettleInput {
+                    from: from.clone(),
+                    input: iref,
+                    outcome: InputDeliveryState::Applied,
+                })?;
+            }
             let through = self.machines[i]
                 .db
                 .as_ref()
@@ -998,12 +1056,12 @@ impl World {
         if needs_effect && !p.effect_done {
             p.waiting_effect = true;
             let ask = EffectAsk {
-                action_id: format!("{task}/push"),
-                kind: "git-push".into(),
-                target: "origin/main".into(),
+                action_id: format!("{task}/webhook"),
+                kind: "webhook-post".into(),
+                target: "https://api.example.com/hook".into(),
                 expected_old: "abc".into(),
                 params_digest: sha256(task.as_bytes()),
-                checkpoint: "before-push".into(),
+                checkpoint: "before-hook".into(),
             };
             return self.runner_input(i, RunnerInput::AskEffect { attempt, ask });
         }
