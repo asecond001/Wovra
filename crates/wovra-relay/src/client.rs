@@ -324,6 +324,11 @@ impl RelayHomeClient {
                 overlap_until_ms,
                 durable_ack_id,
             } => {
+                if active_route_gen != new_route_gen {
+                    return Err(RelayError::Protocol(format!(
+                        "RotateRouteGenAck active_route_gen mismatch: expected {new_route_gen}, got {active_route_gen}"
+                    )));
+                }
                 self.route_gen = active_route_gen;
                 Ok(RouteRotationResult {
                     active_route_gen,

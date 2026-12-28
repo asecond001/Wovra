@@ -524,6 +524,21 @@ pub struct RouteRotationResult {
     pub durable_ack_id: String,
 }
 
+/// Immutable receipt of the latest planned route rotation for idempotent lost-ACK replay.
+///
+/// Stored independently of mutable active-overlap eligibility so pruning an expired overlap
+/// never mutates the receipt, and replaying the receipt after `overlap_until_ms` never
+/// reactivates the expired overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotationReceipt {
+    pub new_route_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_route_gen: Option<u64>,
+    pub overlap_until_ms: u64,
+    pub durable_ack_id: String,
+}
+
 /// Durable non-secret route metadata persisted across server restart or DO hibernation.
 ///
 /// Never stores workspace CA keys, TLS keys, plaintext secrets, or raw tickets.
@@ -540,6 +555,8 @@ pub struct DurableRouteMetadata {
     pub overlap_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_durable_ack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rotation_receipt: Option<RotationReceipt>,
 }
 
 /// Pluggable durable storage for non-secret route ownership and planned rotation metadata.
@@ -621,29 +638,49 @@ impl RouteMetadataStore for FileRouteMetadataStore {
         let payload = serde_json::to_vec_pretty(meta)
             .map_err(|e| RelayError::Protocol(format!("serialize route metadata: {e}")))?;
 
-        {
+        let write_res = (|| -> std::io::Result<()> {
             let mut file = File::create(&tmp_path)?;
             file.write_all(&payload)?;
             file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RelayError::Io(err));
         }
 
         #[cfg(unix)]
         {
-            fs::rename(&tmp_path, &final_path)?;
-            if let Ok(dir_file) = File::open(&self.dir) {
-                let _ = dir_file.sync_all();
+            if let Err(err) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(RelayError::Io(err));
             }
+            // Propagate parent directory fsync failure cleanly!
+            let dir_file = File::open(&self.dir)?;
+            dir_file.sync_all()?;
         }
         #[cfg(not(unix))]
         {
-            if let Err(err) = fs::rename(&tmp_path, &final_path) {
-                if final_path.exists() {
-                    let _ = fs::remove_file(&final_path);
-                    fs::rename(&tmp_path, &final_path)?;
-                } else {
+            let bak_path = final_path.with_extension(format!("json.bak.{seq}"));
+            let moved_old = if final_path.exists() {
+                if let Err(err) = fs::rename(&final_path, &bak_path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(RelayError::Io(err));
                 }
+                true
+            } else {
+                false
+            };
+            if let Err(err) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::remove_file(&tmp_path);
+                if moved_old {
+                    // Restore last good file on replacement failure!
+                    let _ = fs::rename(&bak_path, &final_path);
+                }
+                return Err(RelayError::Io(err));
+            }
+            if moved_old {
+                let _ = fs::remove_file(&bak_path);
             }
         }
         Ok(())
@@ -701,6 +738,13 @@ pub fn compute_revocation_snapshot_digest(
     hex_encode(&hasher.finalize())
 }
 
+/// Validated next rotation/receipt state computed by `TicketRegistry::validate_revocation_sync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSyncRotationState {
+    pub previous_route_gen: Option<(u64, u64)>,
+    pub last_rotation_receipt: Option<RotationReceipt>,
+}
+
 /// Relay-side ticket hash registry with single-device revocation and planned route rotation.
 #[derive(Debug, Default)]
 pub struct TicketRegistry {
@@ -710,10 +754,11 @@ pub struct TicketRegistry {
     revoked: HashSet<String>,
     /// Current active route generation.
     current_route_gen: u64,
-    /// Optional previous route generation accepted during bounded overlap `(old_gen, overlap_until_ms)`.
+    /// Mutable active overlap eligibility `(old_gen, overlap_until_ms)`.
+    /// Pruned once expired without mutating `last_rotation_receipt`.
     previous_route_gen: Option<(u64, u64)>,
-    /// Durable ack ID for the current route generation's planned rotation (for idempotent retries).
-    rotation_durable_ack_id: Option<String>,
+    /// Immutable receipt of the latest planned rotation for idempotent lost-ACK replay.
+    last_rotation_receipt: Option<RotationReceipt>,
     /// Monotonic revocation sync sequence number.
     last_sync_seq: u64,
 }
@@ -732,7 +777,11 @@ impl TicketRegistry {
     }
 
     pub fn rotation_durable_ack_id(&self) -> Option<&str> {
-        self.rotation_durable_ack_id.as_deref()
+        self.last_rotation_receipt.as_ref().map(|r| r.durable_ack_id.as_str())
+    }
+
+    pub fn last_rotation_receipt(&self) -> Option<&RotationReceipt> {
+        self.last_rotation_receipt.as_ref()
     }
 
     pub fn last_sync_seq(&self) -> u64 {
@@ -745,7 +794,7 @@ impl TicketRegistry {
 
     /// Clear volatile in-memory ticket & revocation state (modeling DO hibernation eviction),
     /// while preserving durable rotation metadata (`current_route_gen`, `previous_route_gen`,
-    /// `rotation_durable_ack_id`) just like DO durable storage.
+    /// `last_rotation_receipt`) just like DO durable storage.
     pub fn clear_for_hibernation(&mut self) {
         self.tickets.clear();
         self.revoked.clear();
@@ -753,34 +802,37 @@ impl TicketRegistry {
     }
 
     /// Restore durable rotation metadata loaded from `RouteMetadataStore` on restart/wake.
-    pub fn restore_durable_rotation(
-        &mut self,
-        current_route_gen: u64,
-        previous_route_gen: Option<u64>,
-        overlap_expires_at_ms: Option<u64>,
-        rotation_durable_ack_id: Option<String>,
-        now_ms: u64,
-    ) {
-        self.current_route_gen = current_route_gen;
-        self.rotation_durable_ack_id = rotation_durable_ack_id;
-        self.previous_route_gen = match (previous_route_gen, overlap_expires_at_ms) {
-            (Some(prev), Some(until)) if prev > 0 && prev < current_route_gen && now_ms <= until => {
+    ///
+    /// Always preserves `last_rotation_receipt` verbatim (even if its overlap has expired),
+    /// while populating mutable `previous_route_gen` ONLY if `now_ms <= overlap_expires_at_ms`.
+    pub fn restore_durable_rotation(&mut self, meta: &DurableRouteMetadata, now_ms: u64) {
+        self.current_route_gen = meta.current_route_gen;
+        self.last_rotation_receipt = meta.last_rotation_receipt.clone().or_else(|| {
+            meta.rotation_durable_ack_id.as_ref().map(|ack_id| RotationReceipt {
+                new_route_gen: meta.current_route_gen,
+                previous_route_gen: meta.previous_route_gen,
+                overlap_until_ms: meta.overlap_expires_at_ms.unwrap_or(0),
+                durable_ack_id: ack_id.clone(),
+            })
+        });
+        self.previous_route_gen = match (meta.previous_route_gen, meta.overlap_expires_at_ms) {
+            (Some(prev), Some(until)) if prev > 0 && prev < meta.current_route_gen && now_ms <= until => {
                 Some((prev, until))
             }
             _ => None,
         };
     }
 
-    /// Apply Home's authoritative `RevocationSync` snapshot and optional active overlap window.
-    pub fn apply_revocation_sync(
-        &mut self,
+    /// Validate a `RevocationSync` without mutating state and return the resulting rotation
+    /// and receipt state for pre-commit persistence.
+    pub fn validate_revocation_sync(
+        &self,
         route_gen: u64,
         sync_seq: u64,
         active_overlap: Option<(u64, u64)>,
-        revoked_ticket_ids: Vec<String>,
-        active_tickets: Vec<IssuedTicketRecord>,
+        active_tickets: &[IssuedTicketRecord],
         now_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<ValidatedSyncRotationState> {
         if route_gen < self.current_route_gen {
             return Err(RelayError::AuthFailed(format!(
                 "stale route_gen {route_gen} in RevocationSync (current {})",
@@ -805,30 +857,44 @@ impl TicketRegistry {
                 )));
             }
         }
-        for t in &active_tickets {
+        for t in active_tickets {
             t.validate(now_ms)?;
         }
 
-        if route_gen > self.current_route_gen {
-            self.rotation_durable_ack_id = None;
-        }
+        // Preserve immutable `last_rotation_receipt` unless route_gen moved past it.
+        let next_receipt = self.last_rotation_receipt.clone().filter(|r| r.new_route_gen == route_gen);
+
+        let next_overlap = match active_overlap {
+            Some((prev_gen, until_ms)) if now_ms <= until_ms => Some((prev_gen, until_ms)),
+            Some(_) => None,
+            None => self
+                .previous_route_gen
+                .filter(|&(prev_gen, until_ms)| prev_gen > 0 && prev_gen < route_gen && now_ms <= until_ms),
+        };
+
+        Ok(ValidatedSyncRotationState {
+            previous_route_gen: next_overlap,
+            last_rotation_receipt: next_receipt,
+        })
+    }
+
+    /// Apply Home's authoritative `RevocationSync` snapshot and optional active overlap window.
+    pub fn apply_revocation_sync(
+        &mut self,
+        route_gen: u64,
+        sync_seq: u64,
+        active_overlap: Option<(u64, u64)>,
+        revoked_ticket_ids: Vec<String>,
+        active_tickets: Vec<IssuedTicketRecord>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let validated =
+            self.validate_revocation_sync(route_gen, sync_seq, active_overlap, &active_tickets, now_ms)?;
+
         self.current_route_gen = route_gen;
         self.last_sync_seq = sync_seq;
-        match active_overlap {
-            Some((prev_gen, until_ms)) if now_ms <= until_ms => {
-                self.previous_route_gen = Some((prev_gen, until_ms));
-            }
-            Some(_) => {
-                // Explicitly reject/drop already-expired overlap windows.
-                self.previous_route_gen = None;
-            }
-            None => {
-                // Retain any still-valid durable overlap window; prune if expired or outdated.
-                self.previous_route_gen = self.previous_route_gen.filter(|&(prev_gen, until_ms)| {
-                    prev_gen > 0 && prev_gen < route_gen && now_ms <= until_ms
-                });
-            }
-        }
+        self.previous_route_gen = validated.previous_route_gen;
+        self.last_rotation_receipt = validated.last_rotation_receipt;
         self.revoked = revoked_ticket_ids.into_iter().collect();
         self.tickets.clear();
         for t in active_tickets {
@@ -855,9 +921,10 @@ impl TicketRegistry {
     /// Prepare a planned rotation without mutating in-memory state yet so callers can persist
     /// `DurableRouteMetadata` to `RouteMetadataStore` BEFORE committing & acknowledging.
     ///
-    /// Supports idempotent retry: if `new_route_gen == current_route_gen` and a
-    /// `rotation_durable_ack_id` already exists for this generation, returns the exact same
-    /// `RouteRotationResult` without mutating the overlap deadline.
+    /// Supports idempotent lost-ACK replay via immutable `last_rotation_receipt`: if
+    /// `new_route_gen == receipt.new_route_gen`, returns the EXACT original
+    /// `(previous_route_gen, overlap_until_ms, durable_ack_id)` even if the overlap has since
+    /// expired — WITHOUT reactivating the expired overlap!
     pub fn plan_rotate_route_gen(
         &self,
         new_route_gen: u64,
@@ -869,19 +936,15 @@ impl TicketRegistry {
                 "overlap_window_ms {overlap_window_ms} exceeds max {MAX_ROUTE_ROTATION_OVERLAP_MS}"
             )));
         }
-        if new_route_gen == self.current_route_gen
-            && let Some(existing_ack) = &self.rotation_durable_ack_id
+        if let Some(receipt) = &self.last_rotation_receipt
+            && receipt.new_route_gen == new_route_gen
         {
-            let (prev_gen, overlap_until_ms) = match self.previous_route_gen {
-                Some((p, until)) => (Some(p), until),
-                None => (None, 0),
-            };
             return Ok((
                 RouteRotationResult {
-                    active_route_gen: self.current_route_gen,
-                    previous_route_gen: prev_gen,
-                    overlap_until_ms,
-                    durable_ack_id: existing_ack.clone(),
+                    active_route_gen: receipt.new_route_gen,
+                    previous_route_gen: receipt.previous_route_gen,
+                    overlap_until_ms: receipt.overlap_until_ms,
+                    durable_ack_id: receipt.durable_ack_id.clone(),
                 },
                 true,
             ));
@@ -910,7 +973,12 @@ impl TicketRegistry {
     pub fn commit_rotate_route_gen(&mut self, res: &RouteRotationResult) {
         self.current_route_gen = res.active_route_gen;
         self.previous_route_gen = res.previous_route_gen.map(|g| (g, res.overlap_until_ms));
-        self.rotation_durable_ack_id = Some(res.durable_ack_id.clone());
+        self.last_rotation_receipt = Some(RotationReceipt {
+            new_route_gen: res.active_route_gen,
+            previous_route_gen: res.previous_route_gen,
+            overlap_until_ms: res.overlap_until_ms,
+            durable_ack_id: res.durable_ack_id.clone(),
+        });
     }
 
     /// Planned rotation to `new_route_gen` with bounded overlap window (convenience wrapper

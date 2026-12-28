@@ -18,11 +18,12 @@
 use crate::{
     auth::{
         HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE, InMemoryRouteMetadataStore, RedactedTicket,
-        RouteMetadataStore, TicketPurpose, now_wall_ms, random_token_b64, reject_ticket_in_query,
+        RotationReceipt, RouteMetadataStore, TicketPurpose, now_wall_ms, random_token_b64,
+        reject_ticket_in_query,
     },
     do_contract::{
-        DoHibernationStateMachine, OpenGateDecision, RelayState, RevocationSyncChunkInput,
-        RevocationSyncChunkOutcome,
+        DoHibernationStateMachine, OpenGateDecision, PreparedRevocationSyncChunk, RelayState,
+        RevocationSyncChunkInput,
     },
     error::{RelayError, Result},
     frame::{ControlMessage, OpenMeta, ResetCode},
@@ -611,7 +612,47 @@ async fn handle_home_connection(
                     });
                     continue;
                 }
-                let (sync_res, durable_meta, revoked_bridges) = {
+                // Phase 1: Validate & prepare candidate durable metadata WITHOUT mutating state!
+                let prepared = {
+                    let homes = inner.lock_homes();
+                    let Some(slot) = homes.get(&home_route_id) else {
+                        break;
+                    };
+                    if slot.home_conn_id != my_conn_id {
+                        break;
+                    }
+                    slot.do_sm.prepare_revocation_sync(
+                        route_gen,
+                        sync_seq,
+                        active_overlap,
+                        revoked_ticket_ids,
+                        active_tickets,
+                        now_wall_ms(),
+                    )
+                };
+
+                let prepared = match prepared {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = mux.send_control(ControlMessage::ControlError {
+                            code: ResetCode::ProtocolError,
+                            reason: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
+
+                // Phase 2: Persist durably BEFORE transitioning to Active or returning ACK!
+                if let Err(e) = inner.cfg.metadata_store.save(&prepared.durable_meta) {
+                    let _ = mux.send_control(ControlMessage::ControlError {
+                        code: ResetCode::ProtocolError,
+                        reason: format!("persist RevocationSync metadata failed: {e}"),
+                    });
+                    continue;
+                }
+
+                // Phase 3: Commit in memory, transition to Active, and kill newly revoked bridges.
+                let (commit_res, revoked_bridges) = {
                     let mut homes = inner.lock_homes();
                     let Some(slot) = homes.get_mut(&home_route_id) else {
                         break;
@@ -619,18 +660,9 @@ async fn handle_home_connection(
                     if slot.home_conn_id != my_conn_id {
                         break;
                     }
-                    let res = slot.do_sm.on_revocation_sync(
-                        route_gen,
-                        sync_seq,
-                        active_overlap,
-                        revoked_ticket_ids,
-                        active_tickets,
-                        now_wall_ms(),
-                    );
+                    let res = slot.do_sm.commit_revocation_sync(prepared, now_wall_ms());
                     let mut to_kill = Vec::new();
-                    let mut meta = None;
                     if res.is_ok() {
-                        meta = Some(slot.do_sm.to_durable_metadata());
                         let revoked_keys: Vec<u64> = slot
                             .bridges
                             .iter()
@@ -643,7 +675,7 @@ async fn handle_home_connection(
                             }
                         }
                     }
-                    (res.map(|()| slot.do_sm.state == RelayState::Active), meta, to_kill)
+                    (res.map(|()| slot.do_sm.state == RelayState::Active), to_kill)
                 };
 
                 for b in revoked_bridges {
@@ -651,11 +683,8 @@ async fn handle_home_connection(
                     b.home_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
                 }
 
-                match sync_res {
+                match commit_res {
                     Ok(active) => {
-                        if let Some(meta) = durable_meta {
-                            let _ = inner.cfg.metadata_store.save(&meta);
-                        }
                         inner.record_log(format!(
                             "revocation_sync_applied home_route_id={home_route_id} sync_seq={sync_seq} active={active}"
                         ));
@@ -687,7 +716,8 @@ async fn handle_home_connection(
                     });
                     continue;
                 }
-                let (chunk_res, durable_meta, revoked_bridges) = {
+                // Phase 1: Stage chunk; when complete, prepare WITHOUT transitioning to Active yet!
+                let chunk_stage = {
                     let mut homes = inner.lock_homes();
                     let Some(slot) = homes.get_mut(&home_route_id) else {
                         break;
@@ -695,7 +725,7 @@ async fn handle_home_connection(
                     if slot.home_conn_id != my_conn_id {
                         break;
                     }
-                    let res = slot.do_sm.on_revocation_sync_chunk(
+                    slot.do_sm.prepare_revocation_sync_chunk(
                         RevocationSyncChunkInput {
                             route_gen,
                             sync_seq,
@@ -707,11 +737,46 @@ async fn handle_home_connection(
                             active_tickets,
                         },
                         now_wall_ms(),
-                    );
+                    )
+                };
+
+                let prepared = match chunk_stage {
+                    Ok(PreparedRevocationSyncChunk::Staged { .. }) => {
+                        // Do NOT acknowledge or activate until ALL chunks arrive and persist!
+                        continue;
+                    }
+                    Ok(PreparedRevocationSyncChunk::ReadyToCommit(p)) => *p,
+                    Err(e) => {
+                        let _ = mux.send_control(ControlMessage::ControlError {
+                            code: ResetCode::ProtocolError,
+                            reason: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
+
+                // Phase 2: Persist durably BEFORE transitioning to Active or returning ACK!
+                if let Err(e) = inner.cfg.metadata_store.save(&prepared.durable_meta) {
+                    let _ = mux.send_control(ControlMessage::ControlError {
+                        code: ResetCode::ProtocolError,
+                        reason: format!("persist chunked RevocationSync metadata failed: {e}"),
+                    });
+                    continue;
+                }
+
+                // Phase 3: Commit in memory, transition to Active, and kill newly revoked bridges.
+                let committed_seq = prepared.sync_seq;
+                let (commit_res, revoked_bridges) = {
+                    let mut homes = inner.lock_homes();
+                    let Some(slot) = homes.get_mut(&home_route_id) else {
+                        break;
+                    };
+                    if slot.home_conn_id != my_conn_id {
+                        break;
+                    }
+                    let res = slot.do_sm.commit_revocation_sync(prepared, now_wall_ms());
                     let mut to_kill = Vec::new();
-                    let mut meta = None;
-                    if let Ok(RevocationSyncChunkOutcome::Applied { .. }) = res {
-                        meta = Some(slot.do_sm.to_durable_metadata());
+                    if res.is_ok() {
                         let revoked_keys: Vec<u64> = slot
                             .bridges
                             .iter()
@@ -724,7 +789,7 @@ async fn handle_home_connection(
                             }
                         }
                     }
-                    (res, meta, to_kill)
+                    (res.map(|()| slot.do_sm.state == RelayState::Active), to_kill)
                 };
 
                 for b in revoked_bridges {
@@ -732,18 +797,15 @@ async fn handle_home_connection(
                     b.home_reset.reset(ResetCode::TicketRevoked, "TICKET_REVOKED");
                 }
 
-                match chunk_res {
-                    Ok(RevocationSyncChunkOutcome::Staged { .. }) => {
-                        // Do NOT acknowledge or activate until ALL chunks arrive and verify!
-                    }
-                    Ok(RevocationSyncChunkOutcome::Applied { sync_seq, active }) => {
-                        if let Some(meta) = durable_meta {
-                            let _ = inner.cfg.metadata_store.save(&meta);
-                        }
+                match commit_res {
+                    Ok(active) => {
                         inner.record_log(format!(
-                            "revocation_sync_chunked_applied home_route_id={home_route_id} sync_seq={sync_seq} active={active}"
+                            "revocation_sync_chunked_applied home_route_id={home_route_id} sync_seq={committed_seq} active={active}"
                         ));
-                        let _ = mux.send_control(ControlMessage::RevocationSyncAck { sync_seq, active });
+                        let _ = mux.send_control(ControlMessage::RevocationSyncAck {
+                            sync_seq: committed_seq,
+                            active,
+                        });
                     }
                     Err(e) => {
                         let _ = mux.send_control(ControlMessage::ControlError {
@@ -834,6 +896,12 @@ async fn handle_home_connection(
                             meta.previous_route_gen = rot.previous_route_gen;
                             meta.overlap_expires_at_ms = rot.previous_route_gen.map(|_| rot.overlap_until_ms);
                             meta.rotation_durable_ack_id = Some(rot.durable_ack_id.clone());
+                            meta.last_rotation_receipt = Some(RotationReceipt {
+                                new_route_gen: rot.active_route_gen,
+                                previous_route_gen: rot.previous_route_gen,
+                                overlap_until_ms: rot.overlap_until_ms,
+                                durable_ack_id: rot.durable_ack_id.clone(),
+                            });
                             (rot, is_replay, meta)
                         })
                 };

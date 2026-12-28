@@ -13,6 +13,7 @@
 
 use bytes::Bytes;
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     path::PathBuf,
@@ -32,10 +33,11 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, client_async, tungstenite::client::IntoClientRequest};
 use wovra_relay::{
-    BucketSpec, ControlMessage, FileRouteMetadataStore, Frame, HomeRegistrationKey, MuxConfig, MuxSession,
-    OpenMeta, RelayClient, RelayError, RelayHomeClient, RelayRateLimitConfig, RelayServer, RelayServerConfig,
-    RelayState, ResetCode, SharedMemoryTracker, TicketIssuer, TicketPurpose, TicketTransport,
-    compute_revocation_snapshot_digest, now_wall_ms, validate_qr_v2_relay_separation,
+    BucketSpec, ControlMessage, DurableRouteMetadata, FileRouteMetadataStore, Frame, HomeRegistrationKey,
+    InMemoryRouteMetadataStore, MuxConfig, MuxSession, OpenMeta, RelayClient, RelayError, RelayHomeClient,
+    RelayRateLimitConfig, RelayServer, RelayServerConfig, RelayState, ResetCode, RouteMetadataStore,
+    SharedMemoryTracker, TicketIssuer, TicketPurpose, TicketTransport, compute_revocation_snapshot_digest,
+    now_wall_ms, validate_qr_v2_relay_separation,
 };
 
 fn loopback() -> SocketAddr {
@@ -2119,4 +2121,438 @@ async fn p1_6_chunked_atomic_revocation_sync_pre_enqueue_validation_and_ack_time
         mock_home.close();
         let _ = mock_server.await;
     }
+}
+
+/// Fault-injecting `RouteMetadataStore` wrapper for Round-2 P1 #1 verification.
+struct ToggleFailMetadataStore {
+    inner: InMemoryRouteMetadataStore,
+    fail_saves: AtomicBool,
+}
+
+impl ToggleFailMetadataStore {
+    fn new() -> Self {
+        Self { inner: InMemoryRouteMetadataStore::new(), fail_saves: AtomicBool::new(false) }
+    }
+
+    fn set_fail_saves(&self, fail: bool) {
+        self.fail_saves.store(fail, Ordering::Release);
+    }
+}
+
+impl RouteMetadataStore for ToggleFailMetadataStore {
+    fn load(&self, home_route_id: &str) -> wovra_relay::Result<Option<DurableRouteMetadata>> {
+        self.inner.load(home_route_id)
+    }
+
+    fn save(&self, meta: &DurableRouteMetadata) -> wovra_relay::Result<()> {
+        if self.fail_saves.load(Ordering::Acquire) {
+            return Err(RelayError::Io(io::Error::other("injected durable metadata store failure")));
+        }
+        self.inner.save(meta)
+    }
+}
+
+/// Round-2 P1 #1: Failed `RouteMetadataStore::save` during EITHER single-frame OR chunked
+/// `RevocationSync` MUST keep the relay non-`Active` (recovery gate closed) and return an error.
+#[tokio::test]
+async fn r2_p1_1_failing_metadata_store_keeps_relay_non_active_on_single_and_chunked_sync() {
+    let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    let store = Arc::new(ToggleFailMetadataStore::new());
+    let server = RelayServer::bind(
+        loopback(),
+        RelayServerConfig {
+            mux: mux_cfg.clone(),
+            metadata_store: Arc::clone(&store) as Arc<dyn RouteMetadataStore>,
+            ..RelayServerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+
+    let home_key = HomeRegistrationKey::generate().unwrap();
+    let (dev_secret, dev_rec) = TicketIssuer::issue_device_ticket("dev-fail-store", 1, None, 4).unwrap();
+
+    // Registration succeeds while store is healthy; relay enters AwaitingRevocationSync.
+    let mut home =
+        RelayHomeClient::connect_tcp(addr, "home-fail-store", 1, &home_key, mux_cfg.clone()).await.unwrap();
+    assert_eq!(server.home_state("home-fail-store"), RelayState::AwaitingRevocationSync);
+
+    // Inject durable store save failure!
+    store.set_fail_saves(true);
+
+    // 1. Single-frame RevocationSync MUST fail and leave relay non-Active!
+    let single_err = home
+        .sync_revocations(1, vec![], vec![dev_rec.clone()])
+        .await
+        .expect_err("single-frame RevocationSync must fail when metadata_store.save fails");
+    assert!(
+        matches!(single_err, RelayError::Protocol(ref m) if m.contains("persist RevocationSync")),
+        "unexpected error: {single_err:?}"
+    );
+    assert_eq!(server.home_state("home-fail-store"), RelayState::AwaitingRevocationSync);
+    let gated1 = RelayClient::connect_tcp(
+        addr,
+        "home-fail-store",
+        &dev_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .err()
+    .expect("client must still be rejected while recovery gate is closed");
+    assert!(matches!(gated1, RelayError::RelayRecovering));
+
+    // 2. Multi-chunk RevocationSync MUST ALSO fail and leave relay non-Active!
+    let chunked_err = home
+        .sync_revocations_chunked(2, None, vec![], vec![dev_rec.clone()])
+        .await
+        .expect_err("chunked RevocationSync must fail when metadata_store.save fails");
+    assert!(
+        matches!(chunked_err, RelayError::Protocol(ref m) if m.contains("persist chunked RevocationSync")),
+        "unexpected error: {chunked_err:?}"
+    );
+    assert_eq!(server.home_state("home-fail-store"), RelayState::AwaitingRevocationSync);
+    let gated2 = RelayClient::connect_tcp(
+        addr,
+        "home-fail-store",
+        &dev_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .err()
+    .expect("client must still be rejected after failed chunked sync persist");
+    assert!(matches!(gated2, RelayError::RelayRecovering));
+
+    // 3. Once storage recovers, RevocationSync succeeds and unlocks Active!
+    store.set_fail_saves(false);
+    assert!(home.sync_revocations(3, vec![], vec![dev_rec]).await.unwrap());
+    assert_eq!(server.home_state("home-fail-store"), RelayState::Active);
+
+    let c_ok = RelayClient::connect_tcp(
+        addr,
+        "home-fail-store",
+        &dev_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .expect("client must succeed once durable sync succeeds");
+    c_ok.close();
+    home.close();
+}
+
+/// Round-2 P1 #2: Immutable `RotationReceipt` replays exact `(Some(1), overlap_until_ms,
+/// durable_ack_id)` after overlap expiry & server restart WITHOUT reactivating expired gen-1,
+/// AND `RelayHomeClient::rotate_route_gen` rejects mismatched `active_route_gen` in ACK.
+#[tokio::test]
+async fn r2_p1_2_immutable_rotation_receipt_replay_after_expiry_and_ack_gen_mismatch() {
+    let tmp = TempDirGuard::new("immutable-receipt");
+    let mux_cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    let owner_key = HomeRegistrationKey::generate().unwrap();
+    let (gen1_secret, gen1_rec) = TicketIssuer::issue_device_ticket("dev-rcpt-g1", 1, None, 4).unwrap();
+    let (gen2_secret, gen2_rec) = TicketIssuer::issue_device_ticket("dev-rcpt-g2", 2, None, 4).unwrap();
+
+    // Server #1: rotate 1 -> 2 with short 120ms overlap window, then shut down.
+    let store1 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    let server1 = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store1, ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let mut home1 =
+        RelayHomeClient::connect_tcp(server1.local_addr(), "home-rcpt", 1, &owner_key, mux_cfg.clone())
+            .await
+            .unwrap();
+    home1.sync_revocations(1, vec![], vec![gen1_rec.clone()]).await.unwrap();
+    let rot1 = home1.rotate_route_gen(2, 120).await.unwrap();
+    assert_eq!(rot1.active_route_gen, 2);
+    assert_eq!(rot1.previous_route_gen, Some(1));
+    home1.close();
+    drop(server1);
+
+    // Wait strictly past overlap deadline before restarting Server #2!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let store2 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    let server2 = RelayServer::bind(
+        loopback(),
+        RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store2, ..RelayServerConfig::default() },
+    )
+    .await
+    .unwrap();
+    let addr2 = server2.local_addr();
+    let mut home2 =
+        RelayHomeClient::connect_tcp(addr2, "home-rcpt", 2, &owner_key, mux_cfg.clone()).await.unwrap();
+    home2.sync_revocations(2, vec![], vec![gen1_rec, gen2_rec]).await.unwrap();
+
+    // Retry rotate_route_gen(2, ..) AFTER overlap expired: MUST return the exact original receipt
+    // `(Some(1), rot1.overlap_until_ms, rot1.durable_ack_id)`!
+    let replay = home2.rotate_route_gen(2, 60_000).await.unwrap();
+    assert_eq!(replay.active_route_gen, 2);
+    assert_eq!(replay.previous_route_gen, Some(1));
+    assert_eq!(replay.overlap_until_ms, rot1.overlap_until_ms);
+    assert_eq!(replay.durable_ack_id, rot1.durable_ack_id);
+
+    // Expired gen-1 ticket MUST remain rejected (replay did NOT reactivate expired overlap)!
+    let gen1_err = RelayClient::connect_tcp(
+        addr2,
+        "home-rcpt",
+        &gen1_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .err()
+    .expect("expired gen-1 ticket must stay rejected after receipt replay");
+    assert!(matches!(gen1_err, RelayError::AuthFailed(_)));
+
+    // Gen-2 ticket succeeds cleanly.
+    let c2 = RelayClient::connect_tcp(
+        addr2,
+        "home-rcpt",
+        &gen2_secret,
+        TicketPurpose::DeviceStream,
+        TicketTransport::Header,
+        mux_cfg.clone(),
+    )
+    .await
+    .unwrap();
+    c2.close();
+    home2.close();
+
+    // Part B: Verify `RelayHomeClient::rotate_route_gen` rejects mismatched `active_route_gen`!
+    let mock_listener = TcpListener::bind(loopback()).await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_cfg = mux_cfg.clone();
+    let mock_server = tokio::spawn(async move {
+        let (tcp, _) = mock_listener.accept().await.unwrap();
+        let ws = accept_async(tcp).await.unwrap();
+        let (mux, _opens, mut ctrl_rx) = MuxSession::spawn(ws, mock_cfg, 2, None).unwrap();
+        mux.send_control(ControlMessage::RegisterHomeChallenge {
+            challenge_nonce: "rot-chal".into(),
+            server_time_ms: now_wall_ms(),
+        })
+        .unwrap();
+        let _reg = ctrl_rx.recv().await.unwrap();
+        mux.send_control(ControlMessage::RegisterHomeAck {
+            home_route_id: "home-rot-mismatch".into(),
+            route_gen: 1,
+            requires_revocation_sync: true,
+        })
+        .unwrap();
+        let _rot = ctrl_rx.recv().await.unwrap();
+        // Reply with wrong active_route_gen = 99 instead of requested 2!
+        mux.send_control(ControlMessage::RotateRouteGenAck {
+            active_route_gen: 99,
+            previous_route_gen: Some(1),
+            overlap_until_ms: now_wall_ms() + 10_000,
+            durable_ack_id: "bad-ack".into(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        mux.close();
+    });
+
+    let mut mock_home =
+        RelayHomeClient::connect_tcp(mock_addr, "home-rot-mismatch", 1, &owner_key, mux_cfg.clone())
+            .await
+            .unwrap();
+    let mismatch_err = mock_home
+        .rotate_route_gen(2, 1000)
+        .await
+        .expect_err("mismatched RotateRouteGenAck active_route_gen must be rejected");
+    assert!(
+        matches!(mismatch_err, RelayError::Protocol(ref m) if m.contains("active_route_gen mismatch")),
+        "expected active_route_gen mismatch error, got {mismatch_err:?}"
+    );
+    mock_home.close();
+    let _ = mock_server.await;
+}
+
+/// Round-2 P1 #3: Dropping `open_stream()` mid-handshake right after peer receives `OPEN` and
+/// sends `ACK` cleans up BOTH endpoints' slots (`max_streams = 1`), so a subsequent `open_stream()`
+/// succeeds cleanly with zero leaked stream slots.
+#[tokio::test]
+async fn r2_p1_3_open_stream_cancel_drop_guard_releases_slot_on_both_endpoints() {
+    let mut cfg = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    cfg.max_streams = 1;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (c_ws_res, s_ws_res) = tokio::join!(
+        client_async("ws://localhost/".into_client_request().unwrap(), client_io),
+        accept_async(server_io),
+    );
+    let (c_mux, _c_opens, _c_ctrl) = MuxSession::spawn(c_ws_res.unwrap().0, cfg.clone(), 1, None).unwrap();
+    let (s_mux, mut s_opens, _s_ctrl) = MuxSession::spawn(s_ws_res.unwrap(), cfg.clone(), 2, None).unwrap();
+
+    // Start `open_stream()` future, poll it once so `OPEN` is registered & queued onto the wire,
+    // wait until server receives `OPEN` and replies `ACK`, THEN drop the future BEFORE polling
+    // it to completion!
+    let mut open_fut = Box::pin(c_mux.open_stream(OpenMeta {
+        purpose: TicketPurpose::DeviceStream,
+        ticket_id: None,
+        route_gen: Some(1),
+    }));
+
+    // Poll once to register pending stream & notify writer to transmit OPEN.
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(open_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    // Server receives OPEN and accepts (sending ACK back to client!).
+    let server_accepted_stream = tokio::time::timeout(Duration::from_secs(2), s_opens.recv())
+        .await
+        .expect("server should receive OPEN")
+        .unwrap()
+        .accept()
+        .unwrap();
+    assert_eq!(s_mux.active_stream_count(), 1);
+    assert_eq!(c_mux.active_stream_count(), 1);
+
+    // Give ACK a moment to arrive at client's reader task, then DROP `open_fut` without
+    // polling it again — exercising `PendingOpenGuard::drop` racing with peer ACK!
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(open_fut);
+
+    // Wait for client's RST to propagate to server and verify BOTH sides reach active == 0!
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if c_mux.active_stream_count() == 0 && s_mux.active_stream_count() == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "leaked stream slot after open_stream cancel: client={}, server={}",
+            c_mux.active_stream_count(),
+            s_mux.active_stream_count()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(server_accepted_stream);
+
+    // Now open a brand-new stream on the SAME `max_streams = 1` connection — MUST succeed!
+    let next_accept = tokio::spawn(async move {
+        let mut s = s_opens.recv().await.unwrap().accept().unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        s.shutdown().await.unwrap();
+        got
+    });
+    let mut c2 = c_mux
+        .open_stream(OpenMeta { purpose: TicketPurpose::DeviceStream, ticket_id: None, route_gen: Some(1) })
+        .await
+        .expect("subsequent open_stream with max_streams=1 must succeed after cancelled open");
+    c2.write_all(b"after-cancel-ok").await.unwrap();
+    c2.shutdown().await.unwrap();
+    let got = next_accept.await.unwrap();
+    assert_eq!(got, b"after-cancel-ok");
+
+    c_mux.close();
+    s_mux.close();
+}
+
+/// Round-2 P1 #4: In-flight `DATA` frames retain connection & global memory permits until
+/// `ws_sink.send(...)` actually completes — a paused 4096-byte `DATA` frame holds counters at
+/// 4096 and backpressures a second 4096-byte write until the sink finishes sending.
+#[tokio::test]
+async fn r2_p1_4_in_flight_data_retains_memory_permits_until_sink_completes() {
+    let cfg = MuxConfig {
+        initial_stream_window: 4096,
+        max_frame_slice: 4096,
+        max_streams: 8,
+        max_total_memory_bytes: 4096,
+        control_queue_capacity: 64,
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        stall_disconnect_timeout: Duration::from_secs(10),
+        stop_line_timeout: None,
+    };
+    let mut server_cfg = cfg.clone();
+    server_cfg.max_total_memory_bytes = 32 * 1024;
+    let shared_global = Arc::new(SharedMemoryTracker::new(4096));
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let gate = GatedState::new();
+    let gated_client = GatedDuplex { inner: client_io, gate: Arc::clone(&gate) };
+
+    let (c_ws_res, s_ws_res) = tokio::join!(
+        client_async("ws://localhost/".into_client_request().unwrap(), gated_client),
+        accept_async(server_io),
+    );
+    let (c_mux, _c_opens, _c_ctrl) =
+        MuxSession::spawn(c_ws_res.unwrap().0, cfg, 1, Some(Arc::clone(&shared_global))).unwrap();
+    let (s_mux, mut s_opens, _s_ctrl) = MuxSession::spawn(s_ws_res.unwrap(), server_cfg, 2, None).unwrap();
+
+    let accept_fut = async { s_opens.recv().await.unwrap().accept().unwrap() };
+    let open_fut = c_mux.open_stream(OpenMeta {
+        purpose: TicketPurpose::DeviceStream,
+        ticket_id: None,
+        route_gen: Some(1),
+    });
+    let (c_res, mut s_stream) = tokio::join!(open_fut, accept_fut);
+    let mut c_stream = c_res.unwrap();
+
+    // Pause underlying sink writes BEFORE sending the first 4096-byte DATA frame.
+    gate.pause_writes();
+    let first_chunk = vec![0x5Au8; 4096];
+    let second_chunk = vec![0xA5u8; 4096];
+    c_stream.write_all(&first_chunk).await.unwrap();
+
+    // Give writer loop time to dequeue the 4096-byte DATA frame and block inside `ws_sink.send`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // While the 4096-byte DATA frame is in-flight in the paused sink, BOTH connection and global
+    // memory counters MUST remain at 4096!
+    assert_eq!(
+        c_mux.buffered_memory_bytes(),
+        4096,
+        "connection memory counter must retain in-flight DATA bytes until ws_sink.send completes"
+    );
+    assert_eq!(
+        shared_global.used_bytes(),
+        4096,
+        "global memory counter must retain in-flight DATA bytes until ws_sink.send completes"
+    );
+
+    // A second 4096-byte write MUST stay backpressured (`Pending`) while the first frame is in-flight!
+    let second_clone = second_chunk.clone();
+    let mut write2 = Box::pin(async move {
+        c_stream.write_all(&second_clone).await.unwrap();
+        c_stream.shutdown().await.unwrap();
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut write2).await.is_err(),
+        "second 4096-byte write must remain backpressured while 4096-byte DATA is in-flight"
+    );
+
+    // Resume sink AND start server reader so WINDOW credits return for the second chunk!
+    let reader = tokio::spawn(async move {
+        let mut got = Vec::new();
+        s_stream.read_to_end(&mut got).await.unwrap();
+        s_stream.shutdown().await.unwrap();
+        got
+    });
+    gate.resume_writes();
+
+    tokio::time::timeout(Duration::from_secs(5), write2)
+        .await
+        .expect("second write should complete once in-flight sink finishes");
+    let got = tokio::time::timeout(Duration::from_secs(5), reader).await.unwrap().unwrap();
+    let mut expected = first_chunk;
+    expected.extend_from_slice(&second_chunk);
+    assert_eq!(got, expected);
+
+    // Verify zero leaked memory after completion!
+    assert_eq!(c_mux.buffered_memory_bytes(), 0);
+    assert_eq!(shared_global.used_bytes(), 0);
+
+    c_mux.close();
+    s_mux.close();
 }

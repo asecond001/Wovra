@@ -29,14 +29,15 @@ pub use auth::{
     AuthenticatedTicket, DEFAULT_REG_TIMESTAMP_SKEW_MS, DurableRouteMetadata, FileRouteMetadataStore,
     HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE, HomeRegistrationKey, HomeRegistrationProof,
     HomeRegistrationVerifyContext, InMemoryRouteMetadataStore, IssuedTicketRecord, MAX_PAIRING_TICKET_TTL_MS,
-    MAX_ROUTE_ROTATION_OVERLAP_MS, RedactedTicket, ReplayProtector, RouteMetadataStore, RouteRotationResult,
-    TicketIssuer, TicketPurpose, TicketRegistry, compute_revocation_snapshot_digest, now_wall_ms,
-    redact_ticket_for_log, reject_ticket_in_query, validate_qr_v2_relay_separation, verify_home_registration,
+    MAX_ROUTE_ROTATION_OVERLAP_MS, RedactedTicket, ReplayProtector, RotationReceipt, RouteMetadataStore,
+    RouteRotationResult, TicketIssuer, TicketPurpose, TicketRegistry, compute_revocation_snapshot_digest,
+    now_wall_ms, redact_ticket_for_log, reject_ticket_in_query, validate_qr_v2_relay_separation,
+    verify_home_registration,
 };
 pub use client::{IncomingRelayStream, RelayClient, RelayHomeClient, TicketTransport};
 pub use do_contract::{
-    DoHibernationStateMachine, OpenGateDecision, RelayState, RevocationSyncChunkInput,
-    RevocationSyncChunkOutcome,
+    DoHibernationStateMachine, OpenGateDecision, PreparedRevocationSync, PreparedRevocationSyncChunk,
+    RelayState, RevocationSyncChunkInput, RevocationSyncChunkOutcome,
 };
 pub use error::{RelayError, Result};
 pub use frame::{

@@ -317,9 +317,91 @@ impl Drop for IncomingOpenRequest {
     }
 }
 
+/// RAII guard holding in-flight `DATA` memory permit until `ws_sink.send(...)` completes
+/// (or errors / writer task is cancelled).
+struct InFlightDataPermit {
+    shared: Arc<MuxShared>,
+    stream_id: u32,
+    bytes: usize,
+    released: bool,
+}
+
+impl InFlightDataPermit {
+    fn release_on_send_complete(mut self, advance_flushed_seq: bool) -> Vec<Waker> {
+        self.released = true;
+        release_in_flight_data(&self.shared, self.stream_id, self.bytes, advance_flushed_seq)
+    }
+}
+
+impl Drop for InFlightDataPermit {
+    fn drop(&mut self) {
+        if !self.released {
+            let waiters = release_in_flight_data(&self.shared, self.stream_id, self.bytes, false);
+            wake_all(waiters);
+        }
+    }
+}
+
+fn release_in_flight_data(
+    shared: &MuxShared,
+    stream_id: u32,
+    bytes: usize,
+    advance_flushed_seq: bool,
+) -> Vec<Waker> {
+    let mut state = shared.lock_state();
+    state.in_flight_data_bytes = state.in_flight_data_bytes.saturating_sub(bytes);
+    state.total_buffered_bytes = state.total_buffered_bytes.saturating_sub(bytes);
+    if let Some(s) = state.streams.get_mut(&stream_id) {
+        s.in_flight_send_bytes = s.in_flight_send_bytes.saturating_sub(bytes);
+        if advance_flushed_seq {
+            s.flushed_bytes_seq = s.flushed_bytes_seq.saturating_add(bytes as u64);
+        }
+        if let Some(w) = s.write_waker.take() {
+            w.wake();
+        }
+    }
+    if let Some(g) = shared.global_mem.as_deref() {
+        g.release(bytes);
+    }
+    state.take_mem_waiters()
+}
+
+/// RAII cancellation drop-guard covering a pending outbound `OPEN` from registration until
+/// a live `RelayByteStream` is constructed and handed off to the caller.
+struct PendingOpenGuard {
+    shared: Arc<MuxShared>,
+    stream_id: u32,
+    armed: bool,
+}
+
+impl Drop for PendingOpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (did_reset, waiters) = {
+            let mut state = self.shared.lock_state();
+            if let Some(s) = state.streams.get_mut(&self.stream_id) {
+                s.handle_dropped = true;
+            }
+            state.reset_stream_local(
+                self.stream_id,
+                ResetCode::Truncated,
+                "open_stream future cancelled before completion".into(),
+                true,
+                self.shared.global_mem.as_deref(),
+            )
+        };
+        wake_all(waiters);
+        if did_reset {
+            self.shared.writer_notify.notify_one();
+        }
+    }
+}
+
 enum OutboundCompletion {
     Control,
-    Data { stream_id: u32, bytes: usize },
+    Data { permit: InFlightDataPermit },
     Fin { stream_id: u32 },
     Rst { stream_id: u32 },
     Window,
@@ -339,6 +421,8 @@ struct StreamEntry {
     recv_buf: BytesMut,
     /// Outbound ciphertext buffered for the fair round-robin writer.
     send_buf: BytesMut,
+    /// Outbound bytes currently popped for `ws_sink.send(...)` and still holding memory quota.
+    in_flight_send_bytes: usize,
     /// Monotonic total bytes accepted by `poll_write`.
     enqueued_bytes_seq: u64,
     /// Monotonic total bytes confirmed written to `ws_sink.send(...)`.
@@ -381,6 +465,7 @@ impl StreamEntry {
             pending_window_credit: 0,
             recv_buf: BytesMut::new(),
             send_buf: BytesMut::new(),
+            in_flight_send_bytes: 0,
             enqueued_bytes_seq: 0,
             flushed_bytes_seq: 0,
             recv_fin: false,
@@ -437,7 +522,9 @@ struct MuxState {
     mem_waiters: VecDeque<Waker>,
     /// Number of control frames currently popped and awaiting `ws_sink.send(...)` completion.
     in_flight_ctrl_count: usize,
-    /// Total buffered ciphertext bytes across all streams on this connection.
+    /// Outbound `DATA` bytes currently in flight in `ws_sink.send(...)` (still counted in `total_buffered_bytes`).
+    in_flight_data_bytes: usize,
+    /// Total buffered + in-flight ciphertext bytes across all streams on this connection.
     total_buffered_bytes: usize,
     /// Timestamp of last received or sent activity.
     last_activity: Instant,
@@ -676,6 +763,7 @@ impl MuxSession {
                 data_ready_queue: VecDeque::new(),
                 mem_waiters: VecDeque::new(),
                 in_flight_ctrl_count: 0,
+                in_flight_data_bytes: 0,
                 total_buffered_bytes: 0,
                 last_activity: now,
                 started_at: now,
@@ -768,14 +856,20 @@ impl MuxSession {
             state.ctrl_frames.push_back(encoded_open);
             (sid, sgen)
         };
+        // Arm RAII cancellation drop-guard immediately after registration so dropping this future
+        // mid-handshake (even racing with peer ACK) always cleans up the slot and emits RST!
+        let mut open_guard = PendingOpenGuard { shared: Arc::clone(&self.shared), stream_id, armed: true };
         self.shared.writer_notify.notify_one();
 
         let ack_res = tokio::time::timeout(self.shared.cfg.handshake_timeout, ack_rx).await;
         match ack_res {
             Ok(Ok(Ok(_peer_window))) => {
-                Ok(RelayByteStream { stream_id, stream_gen, shared: Arc::clone(&self.shared) })
+                let stream = RelayByteStream { stream_id, stream_gen, shared: Arc::clone(&self.shared) };
+                open_guard.armed = false;
+                Ok(stream)
             }
             Ok(Ok(Err(err))) => {
+                open_guard.armed = false;
                 let mut state = self.shared.lock_state();
                 if let Some(s) = state.streams.get_mut(&stream_id) {
                     s.handle_dropped = true;
@@ -784,6 +878,7 @@ impl MuxSession {
                 Err(err)
             }
             Ok(Err(_)) => {
+                open_guard.armed = false;
                 let waiters = {
                     let mut state = self.shared.lock_state();
                     if let Some(s) = state.streams.get_mut(&stream_id) {
@@ -803,6 +898,7 @@ impl MuxSession {
                 Err(RelayError::Closed)
             }
             Err(_) => {
+                open_guard.armed = false;
                 let waiters = {
                     let mut state = self.shared.lock_state();
                     if let Some(s) = state.streams.get_mut(&stream_id) {
@@ -1190,7 +1286,8 @@ impl AsyncWrite for RelayByteStream {
                 )));
             }
 
-            let stream_avail = max_stream_buf.saturating_sub(stream.send_buf.len());
+            let stream_avail =
+                max_stream_buf.saturating_sub(stream.send_buf.len() + stream.in_flight_send_bytes);
             let wanted = buf.len().min(stream_avail).min(conn_avail);
             let accepted = if wanted == 0 {
                 0
@@ -1325,7 +1422,10 @@ impl AsyncWrite for RelayByteStream {
 
 /// Pop the next encoded frame to transmit, strictly prioritizing control frames over `DATA`
 /// and scheduling `DATA` frames in fair round-robin order across ready streams.
-fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundCompletion)>, Vec<Waker>) {
+///
+/// For `DATA` frames, memory permits (`total_buffered_bytes`, `in_flight_send_bytes`, and
+/// `global_mem`) remain held in `InFlightDataPermit` until `ws_sink.send(...)` completes!
+fn pop_next_outbound_frame(shared: &Arc<MuxShared>) -> Option<(Bytes, OutboundCompletion)> {
     let max_slice = shared.cfg.max_frame_slice;
     let mut state = shared.lock_state();
 
@@ -1333,14 +1433,14 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundComple
     if let Some(bytes) = state.ctrl_frames.pop_front() {
         state.in_flight_ctrl_count += 1;
         state.last_activity = Instant::now();
-        return (Some((bytes, OutboundCompletion::Control)), Vec::new());
+        return Some((bytes, OutboundCompletion::Control));
     }
 
     // Priority 2: Pre-encoded orphan `RST` frames for rejected/unknown streams.
     if let Some(bytes) = state.orphan_rsts.pop_front() {
         state.in_flight_ctrl_count += 1;
         state.last_activity = Instant::now();
-        return (Some((bytes, OutboundCompletion::Control)), Vec::new());
+        return Some((bytes, OutboundCompletion::Control));
     }
 
     // Priority 3: Per-stream control frames (`RST`, `WINDOW`, `FIN`) — NEVER starved by `DATA`.
@@ -1355,7 +1455,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundComple
             if let Ok(encoded) = (Frame::Rst { stream_id, stream_gen, code, reason }).encode(max_slice) {
                 state.in_flight_ctrl_count += 1;
                 state.last_activity = Instant::now();
-                return (Some((encoded, OutboundCompletion::Rst { stream_id })), Vec::new());
+                return Some((encoded, OutboundCompletion::Rst { stream_id }));
             }
             state.maybe_reap_stream(stream_id);
             continue;
@@ -1376,7 +1476,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundComple
             if let Ok(encoded) = (Frame::Window { stream_id, stream_gen, credit_delta }).encode(max_slice) {
                 state.in_flight_ctrl_count += 1;
                 state.last_activity = Instant::now();
-                return (Some((encoded, OutboundCompletion::Window)), Vec::new());
+                return Some((encoded, OutboundCompletion::Window));
             }
             continue;
         }
@@ -1393,7 +1493,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundComple
             if let Ok(encoded) = (Frame::Fin { stream_id, stream_gen }).encode(max_slice) {
                 state.in_flight_ctrl_count += 1;
                 state.last_activity = Instant::now();
-                return (Some((encoded, OutboundCompletion::Fin { stream_id })), Vec::new());
+                return Some((encoded, OutboundCompletion::Fin { stream_id }));
             }
             stream.fin_in_flight = false;
             continue;
@@ -1401,7 +1501,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundComple
     }
 
     if state.closed {
-        return (None, Vec::new());
+        return None;
     }
 
     // Priority 4: Fair round-robin `DATA` scheduling across all ready streams.
@@ -1425,6 +1525,7 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundComple
 
         let payload = stream.send_buf.split_to(slice_len).freeze();
         stream.send_window -= slice_len as u32;
+        stream.in_flight_send_bytes += slice_len;
         let stream_gen = stream.stream_gen;
         let remaining_buf = stream.send_buf.len();
         let remaining_win = stream.send_window;
@@ -1442,32 +1543,30 @@ fn pop_next_outbound_frame(shared: &MuxShared) -> (Option<(Bytes, OutboundComple
             false
         };
 
-        if let Some(w) = stream.write_waker.take() {
-            w.wake();
-        }
-
         if requeue_data {
             state.data_ready_queue.push_back(stream_id);
         }
 
-        state.total_buffered_bytes = state.total_buffered_bytes.saturating_sub(slice_len);
-        if let Some(g) = shared.global_mem.as_deref() {
-            g.release(slice_len);
-        }
-        let waiters = state.take_mem_waiters();
+        // Retain connection & global memory quota in `InFlightDataPermit` until `ws_sink.send` finishes!
+        state.in_flight_data_bytes += slice_len;
 
         if fin_ready {
             state.enqueue_ctrl_stream(stream_id);
         }
 
+        let permit =
+            InFlightDataPermit { shared: Arc::clone(shared), stream_id, bytes: slice_len, released: false };
         if let Ok(encoded) = (Frame::Data { stream_id, stream_gen, payload }).encode(max_slice) {
             state.last_activity = Instant::now();
-            return (Some((encoded, OutboundCompletion::Data { stream_id, bytes: slice_len })), waiters);
+            return Some((encoded, OutboundCompletion::Data { permit }));
         }
-        return (None, waiters);
+        // Encode failure: drop lock before permit drop releases the bytes.
+        drop(state);
+        drop(permit);
+        return None;
     }
 
-    (None, Vec::new())
+    None
 }
 
 async fn run_writer_loop<S>(
@@ -1477,22 +1576,21 @@ async fn run_writer_loop<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     loop {
-        let (next, waiters) = pop_next_outbound_frame(&shared);
-        wake_all(waiters);
-
-        if let Some((encoded, completion)) = next {
+        if let Some((encoded, completion)) = pop_next_outbound_frame(&shared) {
             match ws_sink.send(Message::Binary(encoded)).await {
                 Ok(()) => {
-                    let mut state = shared.lock_state();
                     match completion {
                         OutboundCompletion::Control | OutboundCompletion::Window => {
+                            let mut state = shared.lock_state();
                             state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
                         }
                         OutboundCompletion::Rst { stream_id } => {
+                            let mut state = shared.lock_state();
                             state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
                             state.maybe_reap_stream(stream_id);
                         }
                         OutboundCompletion::Fin { stream_id } => {
+                            let mut state = shared.lock_state();
                             state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
                             let mut cleanly_done = false;
                             if let Some(s) = state.streams.get_mut(&stream_id) {
@@ -1508,33 +1606,33 @@ async fn run_writer_loop<S>(
                                 state.maybe_reap_stream(stream_id);
                             }
                         }
-                        OutboundCompletion::Data { stream_id, bytes } => {
-                            if let Some(s) = state.streams.get_mut(&stream_id) {
-                                s.flushed_bytes_seq = s.flushed_bytes_seq.saturating_add(bytes as u64);
-                                if s.flushed_bytes_seq >= s.enqueued_bytes_seq
-                                    && let Some(w) = s.write_waker.take()
-                                {
-                                    w.wake();
-                                }
-                            }
+                        OutboundCompletion::Data { permit } => {
+                            // Release in-flight memory permit & advance flush watermark ONLY AFTER
+                            // `ws_sink.send(...)` succeeded!
+                            let waiters = permit.release_on_send_complete(true);
+                            wake_all(waiters);
                         }
                     }
-                    drop(state);
                     shared.flush_notify.notify_waiters();
                     continue;
                 }
                 Err(err) => {
-                    let waiters = {
-                        let mut state = shared.lock_state();
-                        if !matches!(completion, OutboundCompletion::Data { .. }) {
+                    let mut waiters = match completion {
+                        OutboundCompletion::Data { permit } => permit.release_on_send_complete(false),
+                        _ => {
+                            let mut state = shared.lock_state();
                             state.in_flight_ctrl_count = state.in_flight_ctrl_count.saturating_sub(1);
+                            Vec::new()
                         }
+                    };
+                    waiters.extend({
+                        let mut state = shared.lock_state();
                         state.sink_error = Some(err.to_string());
                         state.close_all(
                             format!("websocket sink write failed: {err}"),
                             shared.global_mem.as_deref(),
                         )
-                    };
+                    });
                     wake_all(waiters);
                     shared.flush_notify.notify_waiters();
                     break;
@@ -1666,8 +1764,21 @@ async fn run_reader_loop<S>(
                             notify = true;
                         } else {
                             stream.send_window = initial_window;
-                            let _ = tx.send(Ok(initial_window));
-                            if !stream.send_buf.is_empty() {
+                            if tx.send(Ok(initial_window)).is_err() {
+                                // `open_stream` future was dropped right as ACK arrived!
+                                // Cleanly remove the slot and send RST to the peer so neither side leaks.
+                                stream.handle_dropped = true;
+                                waiters = state
+                                    .reset_stream_local(
+                                        stream_id,
+                                        ResetCode::Truncated,
+                                        "open_stream cancelled before ACK delivery".into(),
+                                        true,
+                                        shared.global_mem.as_deref(),
+                                    )
+                                    .1;
+                                notify = true;
+                            } else if !stream.send_buf.is_empty() {
                                 state.enqueue_data_stream(stream_id);
                                 notify = true;
                             }
