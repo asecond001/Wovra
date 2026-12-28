@@ -6,6 +6,7 @@ members = [
     "crates/wovra-store",
     "crates/wovra-client",
     "crates/wovra-net",
+    "crates/wovra-relay",
     "crates/wovra-runner",
     "crates/wovra-m1",
     "crates/wovra-ffi",
@@ -26,6 +27,7 @@ wovra-core = { path = "crates/wovra-core" }
 wovra-store = { path = "crates/wovra-store" }
 wovra-client = { path = "crates/wovra-client" }
 wovra-net = { path = "crates/wovra-net" }
+wovra-relay = { path = "crates/wovra-relay" }
 wovra-runner = { path = "crates/wovra-runner" }
 wovra-m1 = { path = "crates/wovra-m1" }
 wovra-sim = { path = "crates/wovra-sim" }

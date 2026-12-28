@@ -1,0 +1,46 @@
+//! Independent Zero-Trust Blind Relay (`wovra-relay`) for Wovra (ADR-002 §3.2).
+//!
+//! Security & transport guarantees:
+//! - **Zero-key blind relay**: never holds workspace CA keys, TLS keys, or plaintext secrets.
+//! - **Separated credentials**: Ed25519 Home route registration with replay protection;
+//!   per-device revocable `device_route_ticket` strictly separated from bounded-TTL
+//!   `pairing_route_ticket` (stored as SHA-256 digests only, passed only via `X-Wovra-Route-Ticket`
+//!   header or first control frame, never in URL query strings, redacted in logs).
+//! - **Bidirectional ciphertext-byte credit flow control**: `OPEN`/`ACK`/`DATA`/`WINDOW`/`FIN`/`RST`
+//!   with monotonic `stream_gen`, fair round-robin scheduling, dedicated control-frame priority lane,
+//!   bounded per-stream and total memory caps, explicit `FIN` half-close vs `RST` truncation, and
+//!   distinct handshake/idle/stall-disconnect (< 45s)/stop-line timeouts.
+//! - **Unified `AsyncRead + AsyncWrite` stream adapter** (`RelayByteStream`).
+//! - **DO Hibernation Safe Recovery Gate** (`RelayState::AwaitingHomeReregisterAndRevocationSync`
+//!   + `do_contract::DoHibernationStateMachine`).
+
+pub mod auth;
+pub mod client;
+pub mod do_contract;
+pub mod error;
+pub mod frame;
+pub mod mux;
+pub mod ratelimit;
+pub mod server;
+
+pub use auth::{
+    AuthenticatedTicket, DEFAULT_REG_TIMESTAMP_SKEW_MS, HEADER_ROUTE_TICKET, HEADER_TICKET_PURPOSE,
+    HomeRegistrationKey, HomeRegistrationProof, HomeRegistrationVerifyContext, IssuedTicketRecord, MAX_PAIRING_TICKET_TTL_MS,
+    MAX_ROUTE_ROTATION_OVERLAP_MS, RedactedTicket, ReplayProtector, RouteRotationResult,
+    TicketIssuer, TicketPurpose, TicketRegistry, now_wall_ms, redact_ticket_for_log,
+    reject_ticket_in_query, validate_qr_v2_relay_separation, verify_home_registration,
+};
+pub use client::{IncomingRelayStream, RelayClient, RelayHomeClient, TicketTransport};
+pub use do_contract::{DoHibernationStateMachine, OpenGateDecision, RelayState};
+pub use error::{RelayError, Result};
+pub use frame::{
+    ControlMessage, Frame, MAX_CONTROL_FRAME_BYTES, OpenMeta, RELAY_WIRE_VERSION, ResetCode,
+};
+pub use mux::{
+    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INITIAL_STREAM_WINDOW,
+    DEFAULT_MAX_FRAME_SLICE, DEFAULT_MAX_STREAMS, DEFAULT_MAX_TOTAL_MEMORY_BYTES,
+    DEFAULT_STALL_DISCONNECT_TIMEOUT, IncomingOpenRequest, MAX_STALL_DISCONNECT_TIMEOUT, MuxConfig,
+    MuxSession, RelayByteStream, SharedMemoryTracker, StreamResetHandle,
+};
+pub use ratelimit::{BucketSpec, RelayRateLimitConfig, RelayRateLimiter};
+pub use server::{RelayMetricsSnapshot, RelayServer, RelayServerConfig};
