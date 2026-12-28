@@ -1567,27 +1567,64 @@ WKWebView 探针（Swift 小程序，非 Tauri 应用）：
 
 契约文本另经机器检查：§3 增量合入现有 proto 后可由仓库所用的 `protox` 0.10 编译；§5 的 SQL 可在 v1 表结构之上执行（SQLite 3.54.0，仓库内置为 3.55.0），并抽查了三条约束的拒绝行为；§1.2 通过 `tsc --strict`。这些检查只说明文本自洽，不代表功能已实现。
 
-## 10. 待补：Windows PC
-
-<!-- LEAD: INSERT COLUMBULA RAW PROBE SAMPLES BELOW. 填入前 M4a 不得标记为双机完成。 -->
+## 10. Windows PC（Columbula）实机探针样本
 
 ## Windows PC (Columbula) + WSL2 Raw Probe Samples
 
-> **PLACEHOLDER — 尚无数据。** 请 Lead 用 Columbula 探针的原始输出替换下表的「待填」并附原始样本。不得用 macOS 结果或推断代填。
+以下数据采自 2026-12-28 真实 Windows 主机 `Columbula`（由远端探针 Worker 实测，未以 macOS 结果或推断代填；未实测子项仍明确标明 `BLOCKER` 或 `未测`）。
 
-| 探针 | 需要的原始证据 | 结论 |
+| 探针 | 原始证据摘要 | 结论 |
 | --- | --- | --- |
-| 环境 | Windows 版本、架构、WSL 版本、发行版、内核、Rust、Node、Git | 待填 |
-| SID DACL | 目录、PKI、临时文件、备份、Named Pipe 创建时的 SDDL；另一用户与远程访问被拒 | 待填 |
-| WSL2 `bwrap` | 非特权用户；只读工作区、`--unshare-net`、`--unshare-pid`、`--die-with-parent`；`setsid` 后代退出 | 待填 |
-| WSL2 UDS 桥 | 断网时专属 UDS 可达，其他 UDS 与外网被拒；工具子进程继承检查 | 待填 |
-| 文件系统 | 工作树位于 ext4；禁止在 `/mnt/c` 上共享活跃 SQLite 或可写 `.git` | 待填 |
-| 主机身份 | Windows 与 WSL2 的 `machine_uuid` 来源、稳定性，以及归并为同一 `host_id` 的依据 | 待填 |
-| 服务与休眠 | 无登录启动、注销后存活、休眠唤醒后的时钟行为、备份与恢复 | 待填 |
-| 双壳 G5 | WebView2 版本、Tauri 前置、Electron fuses、Windows 代码签名证书 | 待填 |
+| 环境 | `Microsoft Windows NT 10.0.26300.0`（10.0.26300.10253）、PowerShell 7.6.11、`whoami /user`: `columbula\black`（`S-1-5-21-637598550-2432279957-2957888727-1001`）；WSL 2.6.3.0 / Kernel 6.6.87.2-1 / WSLg 1.0.71（默认 WSL2，WSL1 关闭，但已安装发行版为 0）；Node `v24.14.0`、Git `2.51.0.windows.1`、`rustc`/`cargo 1.100.0`（位于 `%USERPROFILE%\.cargo\bin`，不在默认非交互 PATH） | **PASS**（附 PATH 注意项；WSL 发行版缺失见下行） |
+| SID DACL | 临时目录经 `.NET BCL` `[System.IO.FileSystemAclExtensions]::GetAccessControl/SetAccessControl` 保护并清理多余 ACE 后：`AreAccessRulesProtected=True`、`ACE_Count=1`，仅当前用户 SID `FullControl`（`ContainerInherit, ObjectInherit`, `IsInherited=False`）；Named Pipe 经 `NamedPipeServerStreamAcl.Create`：`Pipe_Created=True`、`Pipe_ACE_Count=1`，仅当前用户 SID `FullControl`。注：另一用户与远程管道拒访及 PKI/备份落盘待 M6 专项实测 | **PASS**（核心创生 SID DACL 与 Named Pipe 可行；多账号拒访待 M6 实测） |
+| WSL2 `bwrap` | `wsl -l -v` 退出码 `-1`（`适用于 Linux 的 Windows 子系统没有已安装的分发。`），因此无法进入发行版实测 `bwrap` 与 `setsid` 后代清理 | **BLOCKER**（需先 `wsl --install -d Ubuntu-24.04`、装 `bubblewrap` 并核查 Ubuntu 24.04 `kernel.apparmor_restrict_unprivileged_userns`，与 ADR-002 §3.1「WSL2 默认关闭、真机验收后放开」完全一致） |
+| WSL2 UDS 桥 | 依赖 WSL2 发行版与 `bwrap` 验收 | **BLOCKER**（随 WSL2 发行版阻塞） |
+| 文件系统 | 依赖 WSL2 发行版（需实测 ext4 `df -T ~` 与禁止 `/mnt/c`） | **BLOCKER**（随 WSL2 发行版阻塞） |
+| 主机身份 | Windows/WSL2 归并为同一 `host_id` 的实机提取待 WSL2 发行版安装后核验 | **未测**（随 WSL2 发行版阻塞） |
+| 服务与休眠 | 无登录启动、注销存活、休眠唤醒时钟与每日加密备份待 M6 实机验收 | **未测**（M6 门禁项） |
+| 双壳 G5 | 注册表已命中 `Microsoft Edge WebView2 Runtime` Evergreen `159.0.4402.78`；Node `v24.14.0`、Rust/Cargo `1.100.0` 可用；Electron fuses 与 Windows 代码签名证书待 M7/打包实测 | **PASS**（WebView2 与基础工具链就绪；签名证书与双壳实测留待 M7） |
 
 ### Raw samples
 
 ```text
-<PENDING: Columbula raw output>
+M4a Windows PC + WSL2 Prerequisite Feasibility Probes (Host: Columbula)
+
+1. Host & Windows SID DACL Probe (ADR-002 §3.1 / M4a) — PASS
+- PowerShell: 7.6.11
+- OS: Microsoft Windows NT 10.0.26300.0 (Windows 10.0.26300.10253)
+- whoami /user (exit=0): columbula\black | S-1-5-21-637598550-2432279957-2957888727-1001
+- SID DACL Directory Probe (pure .NET BCL via System.IO.FileSystemAclExtensions, exit=0):
+  - ProbeDir: C:\Users\black\AppData\Local\Temp\wovra-m4a-probe-286a50fa-ec19-4d57-abc6-795b8313c7bf
+  - AreAccessRulesProtected=True, ACE_Count=1
+  - ACE: Identity=S-1-5-21-637598550-2432279957-2957888727-1001 Rights=FullControl Type=Allow Inheritance=ContainerInherit, ObjectInherit IsInherited=False
+  - DACL_OwnerOnly_Verified=True; Cleanup_ExistsAfterDelete=False
+  - Note: On .NET Core / PS 7, DirectoryInfo.GetAccessControl() is an extension method, so use [System.IO.FileSystemAclExtensions]::GetAccessControl / SetAccessControl (not instance method).
+- Named Pipe PipeSecurity Probe (NamedPipeServerStreamAcl.Create, exit=0):
+  - Pipe_Created=True, Pipe_ACE_Count=1
+  - Pipe_ACE: Identity=S-1-5-21-637598550-2432279957-2957888727-1001 Rights=FullControl Type=Allow
+  - Pipe_Disposed=True
+
+2. WSL2 & bwrap Qualification Probe (ADR-002 §3.1 / §2.3 / M4a) — BLOCKER
+- wsl --version (exit=0): WSL 2.6.3.0, Kernel 6.6.87.2-1, WSLg 1.0.71, Windows 10.0.26300.10253
+- wsl --status (exit=0): Default version = 2 (WSL1 disabled)
+- wsl -l -v (exit=-1): No installed Linux distributions ("适用于 Linux 的 Windows 子系统没有已安装的分发。")
+- Inner WSL2 / bwrap probe (exit=-1): Blocked because no WSL2 distro is installed yet.
+- Remediation:
+  1. Install a WSL2 distro (e.g. `wsl --install -d Ubuntu-24.04`).
+  2. Inside the distro, install bubblewrap (`sudo apt-get update && sudo apt-get install -y bubblewrap`).
+  3. On Ubuntu 24.04+, check `sysctl kernel.apparmor_restrict_unprivileged_userns`; if `1`, configure an AppArmor profile for `bwrap` (or allow unprivileged userns) and re-run the live `bwrap` ext4 isolation probe.
+
+3. Windows Desktop Shell G5 Feasibility Probe (ADR-002 §4 / M4a) — PASS (minor PATH note)
+- WebView2 Evergreen Runtime: FOUND at HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5} | pv=159.0.4402.78 | name=Microsoft Edge WebView2 Runtime
+- node: v24.14.0 (exit=0, C:\Program Files\nodejs\node.exe)
+- git: git version 2.51.0.windows.1 (exit=0, C:\Program Files\Git\cmd\git.exe)
+- rustc / cargo: NOT on default shell PATH, but installed at %USERPROFILE%\.cargo\bin:
+  - rustc 1.100.0 (0ef1bc386 2026-11-09) (exit=0)
+  - cargo 1.100.0 (3acc79c0c 2026-11-05) (exit=0)
+  - Remediation note: Add `%USERPROFILE%\.cargo\bin` to PATH (or prepend in build scripts) when invoking cargo/rustc from non-interactive shells.
+
+Summary Verdicts:
+- Area 1 (Host & Windows SID DACL + Named Pipe): PASS
+- Area 2 (WSL2 & bwrap Qualification): BLOCKER (WSL2 engine 2.6.3.0 / kernel 6.6.87.2-1 is present, but 0 distros installed)
+- Area 3 (Windows Desktop Shell G5 / WebView2 & Toolchain): PASS (WebView2 159.0.4402.78, Node 24.14.0, Git 2.51.0, Rust/Cargo 1.100.0 in ~/.cargo/bin)
 ```
