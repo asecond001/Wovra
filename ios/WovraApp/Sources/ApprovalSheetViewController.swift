@@ -65,6 +65,8 @@ final class ApprovalSheetViewController: UIViewController {
 
     private let offlineBanner = UIView()
     private let offlineLabel = UILabel()
+    private let selfVerifiedWarningBanner = UIView()
+    private let selfVerifiedWarningLabel = UILabel()
     private let conflictBanner = UIView()
     private let conflictLabel = UILabel()
 
@@ -76,7 +78,9 @@ final class ApprovalSheetViewController: UIViewController {
     private let expiryLabel = UILabel()
     private let summaryLabel = UILabel()
     private let diffPreviewTextView = UITextView()
+    private let inspectionBar = UIStackView()
     private let openFullDiffButton = UIButton(type: .system)
+    private let openTestLogButton = UIButton(type: .system)
 
     private let actionBar = UIStackView()
     private let denyButton = UIButton(type: .system)
@@ -87,12 +91,26 @@ final class ApprovalSheetViewController: UIViewController {
     private var selectedIndex: Int = 0
     private var countdownTimer: Timer?
     private var isSubmitting = false
+    private var inspectedDiffApprovalIds: Set<String> = []
+    private var inspectedTestLogApprovalIds: Set<String> = []
+
+    /// Injectable wall-clock milliseconds provider for deterministic expiry & post-LAContext re-verification tests.
+    var nowMsProvider: () -> UInt64 = {
+        UInt64(Date().timeIntervalSince1970 * 1000.0)
+    }
 
     private(set) var lastConflictMessage: String?
     private(set) var lastErrorMessage: String?
+    private(set) var lastReverificationFailureMessage: String?
     private(set) var lastCompletedApproval: ApprovalItem?
+    private(set) var lastOpenedDiffObjectSha256: String?
+    private(set) var lastOpenedDiffSessionId: String?
+    private(set) var lastOpenedTestLogObjectSha256: String?
 
     var isOfflineBannerVisible: Bool { !offlineBanner.isHidden }
+    var isSelfVerifiedWarningVisible: Bool { !selfVerifiedWarningBanner.isHidden }
+    var isApproveButtonEnabled: Bool { approveButton.isEnabled }
+    var isDenyButtonEnabled: Bool { denyButton.isEnabled }
     var areDecisionButtonsEnabled: Bool { approveButton.isEnabled && denyButton.isEnabled }
     var currentApproval: ApprovalItem? {
         guard selectedIndex >= 0, selectedIndex < approvals.count else { return nil }
@@ -162,6 +180,20 @@ final class ApprovalSheetViewController: UIViewController {
         embed(offlineLabel, in: offlineBanner, inset: 12)
         contentStack.addArrangedSubview(offlineBanner)
 
+        selfVerifiedWarningBanner.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.18)
+        selfVerifiedWarningBanner.layer.cornerRadius = 10
+        selfVerifiedWarningBanner.layer.borderWidth = 1.2
+        selfVerifiedWarningBanner.layer.borderColor = UIColor.systemOrange.cgColor
+        selfVerifiedWarningBanner.isHidden = true
+        selfVerifiedWarningBanner.accessibilityIdentifier = "approval-u4-self-verified-banner"
+
+        selfVerifiedWarningLabel.text = "⚠️ 单机自验降级（SelfVerifiedSingleHost）· 严禁无人值守合并/发布。批准前必须人工查看完整 Diff 与测试日志。"
+        selfVerifiedWarningLabel.font = .systemFont(ofSize: 13, weight: .bold)
+        selfVerifiedWarningLabel.textColor = .systemOrange
+        selfVerifiedWarningLabel.numberOfLines = 0
+        embed(selfVerifiedWarningLabel, in: selfVerifiedWarningBanner, inset: 12)
+        contentStack.addArrangedSubview(selfVerifiedWarningBanner)
+
         conflictBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.12)
         conflictBanner.layer.cornerRadius = 10
         conflictBanner.layer.borderWidth = 1
@@ -213,6 +245,21 @@ final class ApprovalSheetViewController: UIViewController {
         fullDiffCfg.buttonSize = .small
         openFullDiffButton.configuration = fullDiffCfg
         openFullDiffButton.addTarget(self, action: #selector(tappedOpenFullDiff), for: .touchUpInside)
+        openFullDiffButton.accessibilityIdentifier = "approval-open-diff-button"
+
+        var testLogCfg = UIButton.Configuration.tinted()
+        testLogCfg.title = "查看测试日志"
+        testLogCfg.buttonSize = .small
+        openTestLogButton.configuration = testLogCfg
+        openTestLogButton.addTarget(self, action: #selector(tappedOpenTestLog), for: .touchUpInside)
+        openTestLogButton.accessibilityIdentifier = "approval-open-test-log-button"
+        openTestLogButton.isHidden = true
+
+        inspectionBar.axis = .horizontal
+        inspectionBar.distribution = .fillEqually
+        inspectionBar.spacing = 8
+        inspectionBar.addArrangedSubview(openFullDiffButton)
+        inspectionBar.addArrangedSubview(openTestLogButton)
 
         let cardStack = UIStackView(arrangedSubviews: [
             titleLabel,
@@ -221,7 +268,7 @@ final class ApprovalSheetViewController: UIViewController {
             expiryLabel,
             summaryLabel,
             diffPreviewTextView,
-            openFullDiffButton,
+            inspectionBar,
         ])
         cardStack.axis = .vertical
         cardStack.spacing = 8
@@ -277,6 +324,23 @@ final class ApprovalSheetViewController: UIViewController {
         ])
     }
 
+    func markDiffInspected(for approvalId: String) {
+        inspectedDiffApprovalIds.insert(approvalId)
+        renderCurrentState()
+    }
+
+    func markTestLogInspected(for approvalId: String) {
+        inspectedTestLogApprovalIds.insert(approvalId)
+        renderCurrentState()
+    }
+
+    func hasCompletedSelfVerifiedInspection(for item: ApprovalItem) -> Bool {
+        guard item.requiresSelfVerifiedInspectionGate else { return true }
+        let diffOk = inspectedDiffApprovalIds.contains(item.approvalId)
+        let logOk = (item.testLogObject == nil) || inspectedTestLogApprovalIds.contains(item.approvalId)
+        return diffOk && logOk
+    }
+
     func refreshFromCoordinatorState() {
         approvals = syncCoordinator.pendingApprovals
         if selectedIndex >= approvals.count {
@@ -302,6 +366,7 @@ final class ApprovalSheetViewController: UIViewController {
 
         guard let item = currentApproval else {
             detailCard.isHidden = true
+            selfVerifiedWarningBanner.isHidden = true
             emptyLabel.isHidden = false
             approveButton.isEnabled = false
             denyButton.isEnabled = false
@@ -310,6 +375,17 @@ final class ApprovalSheetViewController: UIViewController {
 
         detailCard.isHidden = false
         emptyLabel.isHidden = true
+        selfVerifiedWarningBanner.isHidden = !item.requiresSelfVerifiedInspectionGate
+        if item.requiresSelfVerifiedInspectionGate {
+            let diffTag = inspectedDiffApprovalIds.contains(item.approvalId) ? "✓ Diff 已复核" : "○ 待查看 Diff"
+            let logTag: String
+            if item.testLogObject != nil {
+                logTag = inspectedTestLogApprovalIds.contains(item.approvalId) ? " · ✓ 测试日志已复核" : " · ○ 待查看测试日志"
+            } else {
+                logTag = ""
+            }
+            selfVerifiedWarningLabel.text = "⚠️ 单机自验降级（SelfVerifiedSingleHost）· 禁止无人值守发布，批准前须人工复核（\(diffTag)\(logTag)）。"
+        }
 
         titleLabel.text = item.title
         let deciderSuffix = item.decidedBy.map { " · 处理方: \($0)" } ?? ""
@@ -323,10 +399,16 @@ final class ApprovalSheetViewController: UIViewController {
             }
         }()
 
+        let diffObjDisplay = item.diffObjectSha256 ?? "（无独立 Diff 对象）"
+        let testLogDisplay = item.testLogObject ?? "（无）"
+        let sendGenDisplay = item.sendGen.map(String.init) ?? "-"
         metaLabel.text = """
         approval_id: \(item.approvalId)
-        action_id: \(item.actionId) | task_id: \(item.taskId)
-        policy_generation: \(item.policyGeneration)
+        session_id: \(item.sessionId) | action_id: \(item.actionId) | task_id: \(item.taskId)
+        policy_generation: \(item.policyGeneration) | send_gen: \(sendGenDisplay)
+        verification_trust: \(item.parsedVerificationTrust.displayLabel)
+        diff_object_sha256: \(diffObjDisplay) (complete=\(item.diffComplete))
+        test_log_object: \(testLogDisplay)
         params_digest: \(item.paramsDigestHex)
         """
         summaryLabel.text = item.summary
@@ -335,11 +417,14 @@ final class ApprovalSheetViewController: UIViewController {
             item.diffPreview.isEmpty ? "（无差异预览）" : item.diffPreview
         )
         diffPreviewTextView.attributedText = formattedDiff
+        openTestLogButton.isHidden = (item.testLogObject == nil)
         updateExpiryCountdown()
 
-        let canDecide = online && !isSubmitting && !item.parsedStatus.isTerminal && item.remainingSeconds() > 0
-        approveButton.isEnabled = canDecide
-        denyButton.isEnabled = canDecide
+        let nowMs = nowMsProvider()
+        let baseCanDecide = online && !isSubmitting && !item.parsedStatus.isTerminal && item.remainingSeconds(nowMs: nowMs) > 0
+        let canApprove = baseCanDecide && item.diffComplete && hasCompletedSelfVerifiedInspection(for: item)
+        approveButton.isEnabled = canApprove
+        denyButton.isEnabled = baseCanDecide
     }
 
     private func startCountdownTimer() {
@@ -353,7 +438,7 @@ final class ApprovalSheetViewController: UIViewController {
 
     private func updateExpiryCountdown() {
         guard let item = currentApproval else { return }
-        let rem = item.remainingSeconds()
+        let rem = item.remainingSeconds(nowMs: nowMsProvider())
         if item.parsedStatus.isTerminal {
             expiryLabel.text = "审批已终态（\(item.parsedStatus.displayLabel)），不可重复提交"
             expiryLabel.textColor = .secondaryLabel
@@ -388,17 +473,44 @@ final class ApprovalSheetViewController: UIViewController {
         }
 
         // 2. Prevent duplicate submit on already terminal or expired approval
-        if item.parsedStatus.isTerminal || item.remainingSeconds() <= 0 {
-            let err = SyncTransportError.invalid(message: "该审批已结束，不可重复提交")
+        let preAuthNowMs = nowMsProvider()
+        if item.parsedStatus.isTerminal || item.remainingSeconds(nowMs: preAuthNowMs) <= 0 {
+            let err = SyncTransportError.invalid(message: "该审批已结束或已过期，不可重复提交")
             lastErrorMessage = err.localizedDescription
             renderCurrentState()
             return .failure(err)
         }
 
-        // 3. Mandatory local device owner authentication (Gate 2 P0-9: NEVER degrade to alert confirm!)
+        // 2b. U4 SelfVerifiedSingleHost inspection gate & diff completeness check before approving
+        if verdict == .approve {
+            if !item.diffComplete {
+                let err = SyncTransportError.invalid(message: "候选差异 Diff 不完整（diff_complete=false），禁止批准。")
+                lastErrorMessage = err.localizedDescription
+                showBannerMessage(err.localizedDescription)
+                renderCurrentState()
+                return .failure(err)
+            }
+            if !hasCompletedSelfVerifiedInspection(for: item) {
+                let err = SyncTransportError.invalid(
+                    message: "单机自验降级（SelfVerifiedSingleHost）审批须先人工查看完整 Diff 与测试日志后才可批准。"
+                )
+                lastErrorMessage = err.localizedDescription
+                showBannerMessage(err.localizedDescription)
+                renderCurrentState()
+                return .failure(err)
+            }
+        }
+
+        // 3. Capture immutable binding snapshot BEFORE invoking `LAContext` (ADR-002 §2.5 #3)
+        let capturedBinding = item.bindingSnapshot
+        let capturedTrust = item.verificationTrust
+        let capturedDiffComplete = item.diffComplete
+        let capturedTestLog = item.testLogObject
+
+        // 4. Mandatory local device owner authentication (Gate 2 P0-9: NEVER degrade to alert confirm!)
         let actionText = verdict == .approve ? "批准" : "拒绝"
         let authOutcome = await authenticator.authenticate(
-            reason: "确认\(actionText)敏感操作：\(item.title)（action:\(item.actionId)）",
+            reason: "确认\(actionText)敏感操作：\(item.title)（session:\(item.sessionId), action:\(item.actionId)）",
             presentingFrom: self
         )
         switch authOutcome {
@@ -416,18 +528,85 @@ final class ApprovalSheetViewController: UIViewController {
             return .failure(err)
         }
 
+        // 5. Post-`LAContext` Re-Verification (ADR-002 §2.5 #3):
+        //    Re-fetch live approval snapshot and verify ALL binding fields are unchanged AND not expired
+        //    BEFORE issuing `Decide`!
         isSubmitting = true
+        lastReverificationFailureMessage = nil
         renderCurrentState()
         defer {
             isSubmitting = false
             renderCurrentState()
         }
 
+        let liveApprovals: [ApprovalItem]
         do {
-            let updated = try await syncCoordinator.decideApproval(item, verdict: verdict)
+            liveApprovals = try await syncCoordinator.refreshApprovals()
+            approvals = liveApprovals
+        } catch {
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: item.sessionId)
+            lastErrorMessage = mapped.localizedDescription
+            lastReverificationFailureMessage = "鉴权后复核实时审批状态失败，已中止提交：\(mapped.localizedDescription)"
+            showBannerMessage(lastReverificationFailureMessage!)
+            return .failure(mapped)
+        }
+
+        guard let liveItem = liveApprovals.first(where: { $0.approvalId == capturedBinding.approvalId }) else {
+            let msg = "鉴权期间审批单 \(capturedBinding.approvalId) 已不存在或被替换，已中止提交，请重新核对。"
+            lastErrorMessage = msg
+            lastReverificationFailureMessage = msg
+            inspectedDiffApprovalIds.remove(capturedBinding.approvalId)
+            inspectedTestLogApprovalIds.remove(capturedBinding.approvalId)
+            showBannerMessage(msg)
+            return .failure(.invalid(message: msg))
+        }
+
+        if let liveIdx = liveApprovals.firstIndex(where: { $0.approvalId == liveItem.approvalId }) {
+            selectedIndex = liveIdx
+        }
+
+        if liveItem.parsedStatus.isTerminal {
+            let msg = "鉴权期间该审批已变更状态为「\(liveItem.parsedStatus.displayLabel)」，已中止提交，请重新核对。"
+            lastErrorMessage = msg
+            lastReverificationFailureMessage = msg
+            showBannerMessage(msg)
+            return .failure(.versionConflict(
+                currentRev: liveItem.policyGeneration,
+                message: msg,
+                decidedBy: liveItem.decidedBy,
+                currentStatus: liveItem.parsedStatus.displayLabel
+            ))
+        }
+
+        let postAuthNowMs = nowMsProvider()
+        if liveItem.expiresAtMs <= postAuthNowMs || capturedBinding.expiresAtMs <= postAuthNowMs {
+            let msg = "鉴权期间该审批已过期（expires_at_ms=\(liveItem.expiresAtMs)），已中止提交，请重新核对。"
+            lastErrorMessage = msg
+            lastReverificationFailureMessage = msg
+            showBannerMessage(msg)
+            return .failure(.invalid(message: msg))
+        }
+
+        let bindingMatches = (liveItem.bindingSnapshot == capturedBinding)
+            && (liveItem.verificationTrust == capturedTrust)
+            && (liveItem.diffComplete == capturedDiffComplete)
+            && (liveItem.testLogObject == capturedTestLog)
+        guard bindingMatches else {
+            let msg = "鉴权期间审批绑定字段（会话、策略代次、差异摘要、参数摘要或有效期）已发生变更，已中止提交，请重新审阅 Diff 与参数后再操作。"
+            lastErrorMessage = msg
+            lastReverificationFailureMessage = msg
+            inspectedDiffApprovalIds.remove(capturedBinding.approvalId)
+            inspectedTestLogApprovalIds.remove(capturedBinding.approvalId)
+            showBannerMessage(msg)
+            return .failure(.invalid(message: msg))
+        }
+
+        do {
+            let updated = try await syncCoordinator.decideApproval(liveItem, verdict: verdict)
             lastCompletedApproval = updated
             lastConflictMessage = nil
             lastErrorMessage = nil
+            lastReverificationFailureMessage = nil
             conflictBanner.isHidden = true
             approvals = syncCoordinator.pendingApprovals
             if let idx = approvals.firstIndex(where: { $0.approvalId == updated.approvalId }) {
@@ -435,12 +614,12 @@ final class ApprovalSheetViewController: UIViewController {
             }
             return .success(updated)
         } catch {
-            let mapped = LiveFfiErrorMapper.map(error, defaultSession: syncCoordinator.activeSession)
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: liveItem.sessionId)
             lastErrorMessage = mapped.localizedDescription
             switch mapped {
             case .versionConflict(let rev, let msg, let decidedBy, let status):
                 approvals = syncCoordinator.pendingApprovals
-                let refreshedItem = approvals.first(where: { $0.approvalId == item.approvalId })
+                let refreshedItem = approvals.first(where: { $0.approvalId == liveItem.approvalId })
                 let winner = decidedBy ?? refreshedItem?.decidedBy ?? "其他设备"
                 let finalStatus = status ?? refreshedItem?.parsedStatus.displayLabel ?? "已处理"
                 let bannerText = "该审批已被其他设备处理（结果：\(finalStatus)，处理方：\(winner)，rev \(rev)）。已自动刷新最新状态，未重复提交。"
@@ -496,14 +675,53 @@ final class ApprovalSheetViewController: UIViewController {
         }
     }
 
-    @objc private func tappedOpenFullDiff() {
+    @objc func tappedOpenFullDiff() {
         guard let item = currentApproval else { return }
+        let targetSession = item.sessionId.isEmpty ? syncCoordinator.activeSession : item.sessionId
+        guard let diffSha = item.diffObjectSha256, !diffSha.isEmpty else {
+            guard !item.diffPreview.isEmpty else {
+                showBannerMessage("该审批未附带独立的 diff_object_sha256 或差异预览。")
+                return
+            }
+            lastOpenedDiffObjectSha256 = nil
+            lastOpenedDiffSessionId = targetSession
+            markDiffInspected(for: item.approvalId)
+            let viewer = DiffViewerViewController(
+                title: "审批差异 · \(item.actionId)",
+                objectSha256: "",
+                initialDiffText: item.diffPreview,
+                session: targetSession,
+                expectedGeneration: syncCoordinator.currentGeneration(for: targetSession),
+                syncCoordinator: syncCoordinator
+            )
+            navigationController?.pushViewController(viewer, animated: true)
+            return
+        }
+        lastOpenedDiffObjectSha256 = diffSha
+        lastOpenedDiffSessionId = targetSession
+        markDiffInspected(for: item.approvalId)
         let viewer = DiffViewerViewController(
             title: "审批差异 · \(item.actionId)",
-            objectSha256: item.paramsDigestHex,
+            objectSha256: diffSha,
             initialDiffText: item.diffPreview.isEmpty ? nil : item.diffPreview,
-            session: syncCoordinator.activeSession,
-            expectedGeneration: syncCoordinator.currentGeneration(for: syncCoordinator.activeSession),
+            session: targetSession,
+            expectedGeneration: syncCoordinator.currentGeneration(for: targetSession),
+            syncCoordinator: syncCoordinator
+        )
+        navigationController?.pushViewController(viewer, animated: true)
+    }
+
+    @objc func tappedOpenTestLog() {
+        guard let item = currentApproval, let logSha = item.testLogObject, !logSha.isEmpty else { return }
+        let targetSession = item.sessionId.isEmpty ? syncCoordinator.activeSession : item.sessionId
+        lastOpenedTestLogObjectSha256 = logSha
+        markTestLogInspected(for: item.approvalId)
+        let viewer = DiffViewerViewController(
+            title: "测试日志 · \(item.actionId)",
+            objectSha256: logSha,
+            initialDiffText: nil,
+            session: targetSession,
+            expectedGeneration: syncCoordinator.currentGeneration(for: targetSession),
             syncCoordinator: syncCoordinator
         )
         navigationController?.pushViewController(viewer, animated: true)

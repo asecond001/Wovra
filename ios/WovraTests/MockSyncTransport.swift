@@ -27,6 +27,9 @@ final class MockNetworkPathObserver: NetworkPathObserving {
 
 final class MockLocalAuthenticator: LocalAuthenticator {
     var outcome: LocalAuthOutcome = .authenticated
+    /// Optional hook executed during `authenticate(...)` to simulate live approval mutations
+    /// or clock advance occurring while the Face ID / Touch ID sheet is open (ADR-002 §2.5 #3).
+    var onAuthenticate: (() async -> Void)?
     private(set) var promptCount: Int = 0
     private(set) var lastReason: String?
 
@@ -34,6 +37,9 @@ final class MockLocalAuthenticator: LocalAuthenticator {
     func authenticate(reason: String, presentingFrom viewController: UIViewController) async -> LocalAuthOutcome {
         promptCount += 1
         lastReason = reason
+        if let hook = onAuthenticate {
+            await hook()
+        }
         return outcome
     }
 }
@@ -121,6 +127,11 @@ final class MockSyncTransport: WovraSyncTransport {
     private(set) var connectCount = 0
     private(set) var syncOnceCount = 0
     private(set) var disconnectCount = 0
+    private(set) var quiesceCount = 0
+    private(set) var resumeFromQuiesceCount = 0
+    private(set) var lastQuiesceDeadlineMs: UInt64?
+    var nextQuiesceReport: QuiesceReportSnapshot?
+    var failResumeFromQuiesceError: SyncTransportError?
     private(set) var decideCallCount = 0
     private(set) var diffFetchCount = 0
     private(set) var setActiveSessionCalls: [String] = []
@@ -317,11 +328,17 @@ final class MockSyncTransport: WovraSyncTransport {
                 approvalId: approval.approvalId,
                 taskId: approval.taskId,
                 actionId: approval.actionId,
+                sessionId: approval.sessionId,
                 title: approval.title,
                 summary: approval.summary,
                 diffPreview: approval.diffPreview,
                 paramsDigestHex: approval.paramsDigestHex,
                 policyGeneration: approval.policyGeneration,
+                diffObjectSha256: approval.diffObjectSha256,
+                diffComplete: approval.diffComplete,
+                verificationTrust: approval.verificationTrust,
+                testLogObject: approval.testLogObject,
+                sendGen: approval.sendGen,
                 expiresAtMs: approval.expiresAtMs,
                 status: conflict.winnerStatus,
                 decidedBy: conflict.winnerDevice
@@ -342,11 +359,17 @@ final class MockSyncTransport: WovraSyncTransport {
             approvalId: approval.approvalId,
             taskId: approval.taskId,
             actionId: approval.actionId,
+            sessionId: approval.sessionId,
             title: approval.title,
             summary: approval.summary,
             diffPreview: approval.diffPreview,
             paramsDigestHex: approval.paramsDigestHex,
             policyGeneration: approval.policyGeneration,
+            diffObjectSha256: approval.diffObjectSha256,
+            diffComplete: approval.diffComplete,
+            verificationTrust: approval.verificationTrust,
+            testLogObject: approval.testLogObject,
+            sendGen: approval.sendGen,
             expiresAtMs: approval.expiresAtMs,
             status: newStatus,
             decidedBy: connectedIdentity?.deviceId ?? "ios-device"
@@ -377,6 +400,32 @@ final class MockSyncTransport: WovraSyncTransport {
         }
         if let handler = onConfirmReauthorizationCommit {
             try await handler(session, policyGeneration)
+        }
+    }
+
+    func quiesce(deadlineMs: UInt64) async throws -> QuiesceReportSnapshot {
+        quiesceCount += 1
+        lastQuiesceDeadlineMs = deadlineMs
+        isConnected = false
+        if let custom = nextQuiesceReport {
+            return custom
+        }
+        return QuiesceReportSnapshot(
+            drainedCleanly: true,
+            walTruncated: true,
+            cancelledTasks: 1,
+            elapsedMs: 1,
+            reason: nil
+        )
+    }
+
+    func resumeFromQuiesce() async throws {
+        resumeFromQuiesceCount += 1
+        if let err = failResumeFromQuiesceError {
+            throw err
+        }
+        if isReachable {
+            isConnected = true
         }
     }
 

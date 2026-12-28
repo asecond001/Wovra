@@ -4,8 +4,10 @@
 
 use wovra_core::home::Role;
 use wovra_ffi::{
-    FfiApprovalVerdict, FfiCancelOutcome, FfiError, FfiFollowUpRequest, FfiSendRequest, FfiSessionAccessMode,
-    FfiSyncEvent, FfiSyncHandle, FfiSyncOutcome, WovraReplicaHandle, ffi_pair_begin, ffi_pair_finish,
+    ApprovalV2Metadata, FfiApprovalVerdict, FfiCancelOutcome, FfiError, FfiFollowUpRequest, FfiSendRequest,
+    FfiSessionAccessMode, FfiSyncEvent, FfiSyncHandle, FfiSyncOutcome, VERIFICATION_TRUST_INDEPENDENT,
+    VERIFICATION_TRUST_SELF_SINGLE_HOST, WovraReplicaHandle, encode_approval_v2_summary, ffi_pair_begin,
+    ffi_pair_finish,
 };
 use wovra_net::{HomeServer, HomeServerConfig, SessionAccessSpec};
 
@@ -564,6 +566,355 @@ fn ffi_r7_p03_delayed_single_session_wipe_with_stale_gen_returns_stale_ignored_a
         replica.page("sess-a".into(), None, 20),
         Err(FfiError::SessionLocked { ref session }) if session == "sess-a"
     ));
+
+    sync.disconnect();
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn ffi_quiesce_rejects_writes_drains_inflight_ops_and_locks_truncates_wal_and_resumes_with_auth_reverify() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
+    let home_rt = srv.runtime();
+
+    let invite = home_rt.create_invite(Some(120)).unwrap();
+    let session = ffi_pair_begin(invite.qr_payload, "iPhone Quiesce".into()).unwrap();
+    home_rt
+        .approve_pairing(
+            &session.pairing_id,
+            &session.short_code,
+            Some("iphone-quiesce"),
+            vec![Role::Read, Role::Submit, Role::Approve],
+            SessionAccessSpec::All,
+        )
+        .unwrap();
+    let identity = ffi_pair_finish(session).unwrap();
+
+    let db_path = dir.path().join("quiesce.db");
+    let db_path_str = db_path.display().to_string();
+    let staging = dir.path().join("staging-quiesce").display().to_string();
+    let replica = WovraReplicaHandle::open_with_owner(
+        db_path_str.clone(),
+        "default".into(),
+        "w1".into(),
+        identity.home_cert_fp.clone(),
+        identity.device_id.clone(),
+    )
+    .unwrap();
+    let sync = FfiSyncHandle::connect(replica.clone(), identity, "main".into(), staging).unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+
+    // Write local draft + outbox to populate WAL before quiesce.
+    replica.save_draft("main".into(), Some("draft before background quiesce".into())).unwrap();
+
+    // Hold an in-flight write op guard AND an active staging lock guard that release cleanly in 40ms.
+    let op_guard = replica.acquire_in_flight_op_guard_for_test().unwrap();
+    let lock_guard = replica.acquire_staging_lock_guard_for_test().unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        drop(op_guard);
+        drop(lock_guard);
+    });
+
+    let report = sync.quiesce(2_000).unwrap();
+    releaser.join().unwrap();
+
+    assert!(report.drained_cleanly, "expected clean quiesce drain, got {report:?}");
+    assert!(report.wal_truncated, "expected PRAGMA wal_checkpoint(TRUNCATE) to succeed, got {report:?}");
+    assert!(report.cancelled_tasks >= 1, "expected attached sync tasks cancelled, got {report:?}");
+    assert!(report.reason.is_none(), "expected no failure reason on clean quiesce, got {report:?}");
+    assert!(replica.is_quiesced());
+    assert!(sync.is_quiesced());
+    assert!(
+        replica.is_db_handle_closed_for_test(),
+        "SQLite connections must be closed during quiesce for 0xdead10cc safety"
+    );
+
+    // Verify WAL file on disk is absent or truncated to 0 bytes.
+    let wal_path = format!("{db_path_str}-wal");
+    let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_len, 0, "WAL file must be truncated to 0 bytes after quiesce");
+
+    // All new write/read/sync transactions MUST immediately reject with FfiError::Quiesced!
+    assert!(matches!(replica.save_draft("main".into(), Some("blocked".into())), Err(FfiError::Quiesced)));
+    assert!(matches!(
+        replica.save_draft_cas("main".into(), Some("blocked".into()), 1),
+        Err(FfiError::Quiesced)
+    ));
+    assert!(matches!(replica.page("main".into(), None, 20), Err(FfiError::Quiesced)));
+    assert!(matches!(sync.sync_once(), Err(FfiError::Quiesced)));
+    assert!(matches!(sync.list_approvals(), Err(FfiError::Quiesced)));
+    assert!(matches!(sync.fetch_object_diff("0".repeat(64), "main".into()), Err(FfiError::Quiesced)));
+    assert!(matches!(
+        sync.decide_approval("ap".into(), "act".into(), "0".repeat(64), 1, FfiApprovalVerdict::Approve),
+        Err(FfiError::Quiesced)
+    ));
+
+    // Resume on foreground: cleanly re-opens, verifies valid offline grant, and reconnects sync!
+    sync.resume_from_quiesce().unwrap();
+    assert!(!replica.is_quiesced());
+    assert!(!sync.is_quiesced());
+    assert!(!replica.is_db_handle_closed_for_test());
+    assert_eq!(replica.draft("main".into()).unwrap().as_deref(), Some("draft before background quiesce"));
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+
+    // Expire offline grant, quiesce, then resume -> MUST trigger offline-grant re-verification failure!
+    replica.save_offline_grant(5_000, 1).unwrap();
+    let report2 = replica.quiesce(2_000).unwrap();
+    assert!(report2.drained_cleanly && report2.wal_truncated, "got {report2:?}");
+    assert!(
+        matches!(replica.resume_from_quiesce(), Err(FfiError::OfflineGrantExpired { .. })),
+        "resume_from_quiesce must immediately surface expired offline grant"
+    );
+    // Handle is un-quiesced so online sync can still reconnect and renew the expired grant!
+    assert!(!replica.is_quiesced());
+    assert!(matches!(sync.resume_from_quiesce(), Err(FfiError::OfflineGrantExpired { .. })));
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+    assert!(replica.check_offline_grant(now_ms()).unwrap().valid);
+
+    // Revoke device while quiesced -> resume_from_quiesce surfaces DeviceRevoked!
+    let report3 = sync.quiesce(2_000).unwrap();
+    assert!(report3.drained_cleanly);
+    home_rt.revoke_device("iphone-quiesce").unwrap();
+    let revoked_resume = sync.resume_from_quiesce();
+    assert!(
+        matches!(revoked_resume, Err(FfiError::DeviceRevoked { .. })),
+        "resume_from_quiesce must fail-closed when device was revoked while backgrounded, got {revoked_resume:?}"
+    );
+
+    sync.disconnect();
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn ffi_quiesce_tight_deadline_and_active_sync_cancellation_return_bounded_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
+    let home_rt = srv.runtime();
+
+    let invite = home_rt.create_invite(Some(120)).unwrap();
+    let session = ffi_pair_begin(invite.qr_payload, "iPhone Quiesce Deadline".into()).unwrap();
+    home_rt
+        .approve_pairing(
+            &session.pairing_id,
+            &session.short_code,
+            Some("iphone-quiesce-dl"),
+            vec![Role::Read, Role::Submit],
+            SessionAccessSpec::All,
+        )
+        .unwrap();
+    let identity = ffi_pair_finish(session).unwrap();
+
+    let db_path = dir.path().join("quiesce-dl.db").display().to_string();
+    let staging = dir.path().join("staging-quiesce-dl").display().to_string();
+    let replica = WovraReplicaHandle::open_with_owner(
+        db_path,
+        "default".into(),
+        "w1".into(),
+        identity.home_cert_fp.clone(),
+        identity.device_id.clone(),
+    )
+    .unwrap();
+    let sync = FfiSyncHandle::connect(replica.clone(), identity, "main".into(), staging).unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+
+    // 1. Tight deadline (80ms) while an in-flight op & staging lock remain held -> bounded non-hanging report!
+    let held_op = replica.acquire_in_flight_op_guard_for_test().unwrap();
+    let held_lock = replica.acquire_staging_lock_guard_for_test().unwrap();
+    let t0 = std::time::Instant::now();
+    let tight_report = replica.quiesce(80).unwrap();
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    assert!(!tight_report.drained_cleanly, "held op/lock past deadline must report drained_cleanly=false");
+    assert!(!tight_report.wal_truncated);
+    assert!(tight_report.reason.as_deref().unwrap_or_default().contains("in-flight"));
+    assert!(wall_ms < 500, "quiesce(80) must never hang, elapsed {wall_ms}ms");
+    drop(held_op);
+    drop(held_lock);
+
+    // Resume cleanly after tight deadline timeout.
+    sync.resume_from_quiesce().unwrap();
+
+    // 2. Expired 0ms deadline returns immediately with drained_cleanly=false.
+    let zero_report = replica.quiesce(0).unwrap();
+    assert!(!zero_report.drained_cleanly, "0ms deadline must report drained_cleanly=false");
+    assert!(!zero_report.wal_truncated);
+    assert!(zero_report.reason.is_some());
+    assert!(matches!(replica.save_draft("main".into(), Some("blocked".into())), Err(FfiError::Quiesced)));
+    sync.resume_from_quiesce().unwrap();
+
+    // 3. Active slow sync_once is immediately cancelled by sync.quiesce() without waiting for 3.5s WS delay!
+    home_rt.set_ws_delay_ms_for_test(3_500);
+    let sync_for_thread = sync.clone();
+    let slow_sync = std::thread::spawn(move || sync_for_thread.sync_once());
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    let cancel_t0 = std::time::Instant::now();
+    let cancel_report = sync.quiesce(1_500).unwrap();
+    let cancel_wall_ms = cancel_t0.elapsed().as_millis() as u64;
+    let slow_res = slow_sync.join().unwrap();
+
+    assert!(
+        matches!(slow_res, Err(FfiError::Quiesced)),
+        "in-flight sync_once must be cancelled with Quiesced, got {slow_res:?}"
+    );
+    assert!(cancel_report.drained_cleanly && cancel_report.wal_truncated, "got {cancel_report:?}");
+    assert!(
+        cancel_report.cancelled_tasks >= 2,
+        "expected cancelled_tasks to include active sync_once + WS background link, got {cancel_report:?}"
+    );
+    assert!(cancel_wall_ms < 1_500, "quiesce must cancel slow sync immediately, took {cancel_wall_ms}ms");
+
+    home_rt.set_ws_delay_ms_for_test(0);
+    sync.resume_from_quiesce().unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+    sync.disconnect();
+    rt.block_on(srv.stop());
+}
+
+#[test]
+fn ffi_approval_v2_metadata_passthrough_preserves_session_diff_trust_test_log_and_send_gen() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(HomeServer::start(local_home(dir.path().join("home"), "w1"))).unwrap();
+    let home_rt = srv.runtime();
+
+    let diff_text = "diff --git a/ios/App.swift b/ios/App.swift\n--- a/ios/App.swift\n+++ b/ios/App.swift\n@@ -1 +1 @@\n-old\n+new\n";
+    let test_log_text = "xcodebuild test: 42 passed, 0 failed (SelfVerifiedSingleHost MBP)\n";
+    let (diff_sha, _) = home_rt.put_object_for_session(diff_text.as_bytes(), "release-mac").unwrap();
+    let (test_log_sha, _) = home_rt.put_object_for_session(test_log_text.as_bytes(), "release-mac").unwrap();
+
+    let invite = home_rt.create_invite(Some(120)).unwrap();
+    let session = ffi_pair_begin(invite.qr_payload, "iPhone ApprovalV2".into()).unwrap();
+    home_rt
+        .approve_pairing(
+            &session.pairing_id,
+            &session.short_code,
+            Some("iphone-v2-meta"),
+            vec![Role::Read, Role::Submit, Role::Approve],
+            SessionAccessSpec::All,
+        )
+        .unwrap();
+    let identity = ffi_pair_finish(session).unwrap();
+
+    let db_path = dir.path().join("approval-v2.db").display().to_string();
+    let staging = dir.path().join("staging-approval-v2").display().to_string();
+    let replica = WovraReplicaHandle::open_with_owner(
+        db_path,
+        "default".into(),
+        "w1".into(),
+        identity.home_cert_fp.clone(),
+        identity.device_id.clone(),
+    )
+    .unwrap();
+    let sync = FfiSyncHandle::connect(replica.clone(), identity, "release-mac".into(), staging).unwrap();
+    assert_eq!(sync.sync_once().unwrap().outcome, FfiSyncOutcome::Complete);
+
+    // 1. Seed a U4 SelfVerifiedSingleHost approval with real diff_object_sha256, test_log_object & send_gen.
+    let v2_summary = encode_approval_v2_summary(
+        "Single-Mac Xcode verification passed; manual Diff + test-log review required.",
+        &ApprovalV2Metadata {
+            session_id: Some("release-mac".into()),
+            diff_object_sha256: Some(diff_sha.clone()),
+            diff_complete: Some(true),
+            verification_trust: Some(VERIFICATION_TRUST_SELF_SINGLE_HOST.into()),
+            test_log_object: Some(test_log_sha.clone()),
+            send_gen: Some(3),
+        },
+    );
+    let ap_self = home_rt
+        .create_approval(
+            "t-mac-u4",
+            "release-mac",
+            "act-publish-mac",
+            "Publish iOS Release",
+            &v2_summary,
+            diff_text,
+            Some(300),
+        )
+        .unwrap();
+
+    // 2. Seed an independent_verified approval with incomplete diff flag.
+    let v2_incomplete_summary = encode_approval_v2_summary(
+        "Truncated diff candidate",
+        &ApprovalV2Metadata {
+            session_id: Some("release-mac".into()),
+            diff_object_sha256: Some(diff_sha.clone()),
+            diff_complete: Some(false),
+            verification_trust: Some(VERIFICATION_TRUST_INDEPENDENT.into()),
+            test_log_object: None,
+            send_gen: Some(1),
+        },
+    );
+    let ap_inc = home_rt
+        .create_approval(
+            "t-inc",
+            "release-mac",
+            "act-inc",
+            "Incomplete Diff",
+            &v2_incomplete_summary,
+            diff_text,
+            Some(300),
+        )
+        .unwrap();
+
+    // 3. Seed a legacy v1 approval without V2 metadata -> diff_object_sha256 MUST remain None (never params_digest_hex!).
+    let ap_legacy = home_rt
+        .create_approval(
+            "t-legacy",
+            "release-mac",
+            "act-legacy",
+            "Legacy Action",
+            "Plain summary",
+            diff_text,
+            Some(300),
+        )
+        .unwrap();
+
+    let remote_list = sync.list_approvals().unwrap();
+    let ffi_self = remote_list.iter().find(|a| a.approval_id == ap_self.approval_id).expect("U4 approval");
+    assert_eq!(ffi_self.session_id, "release-mac");
+    assert_eq!(ffi_self.policy_generation, ap_self.policy_generation);
+    assert_eq!(ffi_self.diff_object_sha256.as_deref(), Some(diff_sha.as_str()));
+    assert_ne!(ffi_self.diff_object_sha256.as_deref(), Some(ffi_self.params_digest_hex.as_str()));
+    assert!(ffi_self.diff_complete);
+    assert_eq!(ffi_self.verification_trust, VERIFICATION_TRUST_SELF_SINGLE_HOST);
+    assert_eq!(ffi_self.test_log_object.as_deref(), Some(test_log_sha.as_str()));
+    assert_eq!(ffi_self.send_gen, Some(3));
+    assert_eq!(ffi_self.expires_at_ms, ap_self.expires_at_ms);
+    assert_eq!(
+        ffi_self.summary,
+        "Single-Mac Xcode verification passed; manual Diff + test-log review required."
+    );
+
+    let ffi_inc =
+        remote_list.iter().find(|a| a.approval_id == ap_inc.approval_id).expect("incomplete approval");
+    assert_eq!(ffi_inc.session_id, "release-mac");
+    assert!(!ffi_inc.diff_complete);
+    assert_eq!(ffi_inc.verification_trust, VERIFICATION_TRUST_INDEPENDENT);
+    assert_eq!(ffi_inc.test_log_object, None);
+    assert_eq!(ffi_inc.send_gen, Some(1));
+
+    let ffi_legacy =
+        remote_list.iter().find(|a| a.approval_id == ap_legacy.approval_id).expect("legacy approval");
+    assert_eq!(ffi_legacy.session_id, "release-mac");
+    assert_eq!(
+        ffi_legacy.diff_object_sha256, None,
+        "must NEVER fabricate diff_object_sha256 from params_digest_hex"
+    );
+    assert!(ffi_legacy.diff_complete);
+    assert_eq!(ffi_legacy.verification_trust, VERIFICATION_TRUST_INDEPENDENT);
+    assert_eq!(ffi_legacy.test_log_object, None);
+    assert_eq!(ffi_legacy.send_gen, None);
+
+    // Local replica cache roundtrip preserves every Approval V2 metadata field!
+    let cached_self = replica.get_approval(ap_self.approval_id).unwrap().expect("cached U4 approval");
+    assert_eq!(cached_self, *ffi_self);
+
+    // Real diff & test-log objects are fetchable via session_id from Approval V2 metadata.
+    assert_eq!(sync.fetch_object_diff(diff_sha, "release-mac".into()).unwrap(), diff_text);
+    assert_eq!(sync.fetch_object_diff(test_log_sha, "release-mac".into()).unwrap(), test_log_text);
 
     sync.disconnect();
     rt.block_on(srv.stop());

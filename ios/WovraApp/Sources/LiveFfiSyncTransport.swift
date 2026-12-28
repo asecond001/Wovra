@@ -341,6 +341,60 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
         }
     }
 
+    func quiesce(deadlineMs: UInt64) async throws -> QuiesceReportSnapshot {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                assert(!Thread.isMainThread, "LiveFfiSyncTransport.quiesce must never run on main thread")
+                let handle = self.syncHandle
+                let client = self.clientHandle
+                do {
+                    let report: QuiesceReport
+                    if let handle {
+                        report = try handle.quiesce(deadlineMs: deadlineMs)
+                    } else if let client {
+                        report = try client.quiesce(deadlineMs: deadlineMs)
+                    } else {
+                        cont.resume(returning: QuiesceReportSnapshot(
+                            drainedCleanly: true,
+                            walTruncated: true,
+                            cancelledTasks: 0,
+                            elapsedMs: 0,
+                            reason: nil
+                        ))
+                        return
+                    }
+                    cont.resume(returning: QuiesceReportSnapshot(
+                        drainedCleanly: report.drainedCleanly,
+                        walTruncated: report.walTruncated,
+                        cancelledTasks: report.cancelledTasks,
+                        elapsedMs: report.elapsedMs,
+                        reason: report.reason
+                    ))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                }
+            }
+        }
+    }
+
+    func resumeFromQuiesce() async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async {
+                assert(!Thread.isMainThread, "LiveFfiSyncTransport.resumeFromQuiesce must never run on main thread")
+                do {
+                    if let handle = self.syncHandle {
+                        try handle.resumeFromQuiesce()
+                    } else if let client = self.clientHandle {
+                        try client.resumeFromQuiesce()
+                    }
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: self.activeSessionName))
+                }
+            }
+        }
+    }
+
     func disconnect() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             queue.async {
@@ -394,11 +448,17 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
             approvalId: a.approvalId,
             taskId: a.taskId,
             actionId: a.actionId,
+            sessionId: a.sessionId,
             title: a.title,
             summary: a.summary,
             diffPreview: a.diffPreview,
             paramsDigestHex: a.paramsDigestHex,
             policyGeneration: a.policyGeneration,
+            diffObjectSha256: a.diffObjectSha256,
+            diffComplete: a.diffComplete,
+            verificationTrust: a.verificationTrust,
+            testLogObject: a.testLogObject,
+            sendGen: a.sendGen,
             expiresAtMs: a.expiresAtMs,
             status: a.status,
             decidedBy: a.decidedBy
@@ -454,6 +514,8 @@ enum LiveFfiErrorMapper {
                 return .versionConflict(currentRev: currentRev, message: message)
             case .NotCachedOffline:
                 return .notCachedOffline
+            case .Quiesced:
+                return .quiesced
             case .OnlineOnly:
                 return .onlineOnly
             case .Locked:

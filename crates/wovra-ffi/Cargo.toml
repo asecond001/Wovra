@@ -22,7 +22,7 @@ bindgen = ["uniffi/cli"]
 wovra-client.workspace = true
 wovra-net.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.45", features = ["rt-multi-thread"] }
+tokio = { version = "1.45", features = ["rt-multi-thread", "sync", "time"] }
 uniffi = "0.29.4"
 
 [dev-dependencies]

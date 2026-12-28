@@ -28,6 +28,7 @@ final class ReplicaService {
 
     private let readQueue = DispatchQueue(label: "dev.wovra.replica.read", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "dev.wovra.replica.write", qos: .userInitiated)
+    private let quiesceQueue = DispatchQueue(label: "dev.wovra.replica.quiesce", qos: .userInitiated)
     private let stateLock = NSLock()
 
     private var handle: WovraReplicaHandle?
@@ -171,6 +172,63 @@ final class ReplicaService {
                 self.handle = nil
                 self.stateLock.unlock()
                 cont.resume()
+            }
+        }
+    }
+
+    var isQuiesced: Bool {
+        rawFfiHandle()?.isQuiesced() ?? false
+    }
+
+    /// Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection, ADR-002 §3.4).
+    /// Runs on dedicated `quiesceQueue` so it immediately flips Rust's atomic quiesce gate and enforces
+    /// `deadlineMs` even if `writeQueue` has an in-flight write.
+    func quiesce(deadlineMs: UInt64) async throws -> QuiesceReportSnapshot {
+        try await withCheckedThrowingContinuation { cont in
+            quiesceQueue.async {
+                assert(!Thread.isMainThread, "ReplicaService.quiesce must never run on main thread")
+                guard let h = self.rawFfiHandle() else {
+                    cont.resume(returning: QuiesceReportSnapshot(
+                        drainedCleanly: true,
+                        walTruncated: true,
+                        cancelledTasks: 0,
+                        elapsedMs: 0,
+                        reason: nil
+                    ))
+                    return
+                }
+                do {
+                    let report = try h.quiesce(deadlineMs: deadlineMs)
+                    cont.resume(returning: QuiesceReportSnapshot(
+                        drainedCleanly: report.drainedCleanly,
+                        walTruncated: report.walTruncated,
+                        cancelledTasks: report.cancelledTasks,
+                        elapsedMs: report.elapsedMs,
+                        reason: report.reason
+                    ))
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error))
+                }
+            }
+        }
+    }
+
+    /// Re-opens SQLite replica on foreground return and runs authorization / offline-grant re-verification (ADR-002 §3.4).
+    func resumeFromQuiesce() async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            quiesceQueue.async {
+                assert(!Thread.isMainThread, "ReplicaService.resumeFromQuiesce must never run on main thread")
+                guard let h = self.rawFfiHandle() else {
+                    cont.resume()
+                    return
+                }
+                do {
+                    try h.resumeFromQuiesce()
+                    _ = self.applyFileProtectionToDatabaseFiles()
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error))
+                }
             }
         }
     }

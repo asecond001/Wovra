@@ -2702,6 +2702,368 @@ final class WovraM2Tests: XCTestCase {
         XCTAssertEqual(preservedRecordA?.stagingCleanupPending, true)
     }
 
+    // MARK: - 38. M6-2b (ADR-002 §2.5 #3): Post-LAContext Re-Verification Rejects Changed Binding or Expiry
+
+    @MainActor
+    func testPostLAContextReverificationRejectsBindingMutationAndExpiryDuringAuth() async throws {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let keychain = makeIsolatedKeychainStore()
+        defer { try? keychain.delete() }
+        try keychain.save(sampleIdentity())
+
+        let service = ReplicaService(baseDirectoryURL: baseDir)
+        let owner = ReplicaOwner(identity: sampleIdentity())
+        _ = try await service.openForOwner(owner)
+
+        let baseNowMs: UInt64 = 1_750_000_000_000
+        let diffShaV1 = String(repeating: "a", count: 64)
+        let diffShaV2 = String(repeating: "b", count: 64)
+        let paramsDigestV1 = String(repeating: "1", count: 64)
+        let paramsDigestV2 = String(repeating: "2", count: 64)
+
+        let baseApproval = ApprovalItem(
+            approvalId: "apr-post-la-1",
+            taskId: "task-post-la",
+            actionId: "git-publish",
+            sessionId: "release-ios",
+            title: "Publish Release Candidate",
+            summary: "Publish verified candidate to refs/heads/wovra/rc1",
+            diffPreview: "+let release = true\n",
+            paramsDigestHex: paramsDigestV1,
+            policyGeneration: 12,
+            diffObjectSha256: diffShaV1,
+            diffComplete: true,
+            verificationTrust: VerificationTrust.independentVerified.rawValue,
+            testLogObject: nil,
+            sendGen: 1,
+            expiresAtMs: baseNowMs + 60_000,
+            status: "pending",
+            decidedBy: nil
+        )
+
+        let transport = MockSyncTransport()
+        transport.sessions = ["main", "release-ios"]
+        transport.approvals = [baseApproval]
+        let net = MockNetworkPathObserver(initialState: .satisfiedWifi)
+        let coordinator = SyncCoordinator(
+            replicaService: service,
+            identityStore: keychain,
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: net
+        )
+        coordinator.nowMsProvider = { baseNowMs }
+        _ = await coordinator.connectAndSync(reason: "post-la-test")
+
+        var currentClockMs = baseNowMs
+        let auth = MockLocalAuthenticator()
+        let sheet = ApprovalSheetViewController(
+            syncCoordinator: coordinator,
+            approvals: [baseApproval],
+            authenticator: auth
+        )
+        sheet.nowMsProvider = { currentClockMs }
+        sheet.loadViewIfNeeded()
+
+        // Case 1: diff_object_sha256 mutated during FaceID/TouchID prompt -> MUST abort without calling Decide!
+        auth.onAuthenticate = {
+            transport.approvals = [
+                ApprovalItem(
+                    approvalId: baseApproval.approvalId,
+                    taskId: baseApproval.taskId,
+                    actionId: baseApproval.actionId,
+                    sessionId: baseApproval.sessionId,
+                    title: baseApproval.title,
+                    summary: baseApproval.summary,
+                    diffPreview: baseApproval.diffPreview,
+                    paramsDigestHex: baseApproval.paramsDigestHex,
+                    policyGeneration: baseApproval.policyGeneration,
+                    diffObjectSha256: diffShaV2,
+                    diffComplete: true,
+                    verificationTrust: baseApproval.verificationTrust,
+                    testLogObject: nil,
+                    sendGen: 1,
+                    expiresAtMs: baseApproval.expiresAtMs,
+                    status: "pending",
+                    decidedBy: nil
+                )
+            ]
+        }
+        let diffChangedRes = await sheet.performDecision(.approve)
+        if case .failure = diffChangedRes {
+            XCTAssertEqual(transport.decideCallCount, 0, "Must NEVER issue Decide when diff_object_sha256 changed during LAContext")
+            XCTAssertNotNil(sheet.lastReverificationFailureMessage)
+        } else {
+            XCTFail("Expected post-LAContext re-verification failure on diff_object_sha256 mutation")
+        }
+
+        // Case 2: policy_generation mutated during FaceID/TouchID prompt -> MUST abort!
+        transport.approvals = [baseApproval]
+        sheet.refreshFromCoordinatorState()
+        _ = try await coordinator.refreshApprovals()
+        sheet.refreshFromCoordinatorState()
+        auth.onAuthenticate = {
+            transport.approvals = [
+                ApprovalItem(
+                    approvalId: baseApproval.approvalId,
+                    taskId: baseApproval.taskId,
+                    actionId: baseApproval.actionId,
+                    sessionId: baseApproval.sessionId,
+                    title: baseApproval.title,
+                    summary: baseApproval.summary,
+                    diffPreview: baseApproval.diffPreview,
+                    paramsDigestHex: baseApproval.paramsDigestHex,
+                    policyGeneration: baseApproval.policyGeneration + 1,
+                    diffObjectSha256: baseApproval.diffObjectSha256,
+                    diffComplete: true,
+                    verificationTrust: baseApproval.verificationTrust,
+                    testLogObject: nil,
+                    sendGen: 1,
+                    expiresAtMs: baseApproval.expiresAtMs,
+                    status: "pending",
+                    decidedBy: nil
+                )
+            ]
+        }
+        let genChangedRes = await sheet.performDecision(.approve)
+        if case .failure = genChangedRes {
+            XCTAssertEqual(transport.decideCallCount, 0, "Must NEVER issue Decide when policy_generation changed during LAContext")
+        } else {
+            XCTFail("Expected post-LAContext re-verification failure on policy_generation mutation")
+        }
+
+        // Case 3: params_digest mutated during FaceID/TouchID prompt -> MUST abort!
+        transport.approvals = [baseApproval]
+        _ = try await coordinator.refreshApprovals()
+        sheet.refreshFromCoordinatorState()
+        auth.onAuthenticate = {
+            transport.approvals = [
+                ApprovalItem(
+                    approvalId: baseApproval.approvalId,
+                    taskId: baseApproval.taskId,
+                    actionId: baseApproval.actionId,
+                    sessionId: baseApproval.sessionId,
+                    title: baseApproval.title,
+                    summary: baseApproval.summary,
+                    diffPreview: baseApproval.diffPreview,
+                    paramsDigestHex: paramsDigestV2,
+                    policyGeneration: baseApproval.policyGeneration,
+                    diffObjectSha256: baseApproval.diffObjectSha256,
+                    diffComplete: true,
+                    verificationTrust: baseApproval.verificationTrust,
+                    testLogObject: nil,
+                    sendGen: 1,
+                    expiresAtMs: baseApproval.expiresAtMs,
+                    status: "pending",
+                    decidedBy: nil
+                )
+            ]
+        }
+        let digestChangedRes = await sheet.performDecision(.approve)
+        if case .failure = digestChangedRes {
+            XCTAssertEqual(transport.decideCallCount, 0, "Must NEVER issue Decide when params_digest changed during LAContext")
+        } else {
+            XCTFail("Expected post-LAContext re-verification failure on params_digest mutation")
+        }
+
+        // Case 4: Approval expires DURING FaceID/TouchID prompt -> MUST abort!
+        transport.approvals = [baseApproval]
+        _ = try await coordinator.refreshApprovals()
+        sheet.refreshFromCoordinatorState()
+        auth.onAuthenticate = {
+            currentClockMs = baseApproval.expiresAtMs + 1
+        }
+        let expiredDuringAuthRes = await sheet.performDecision(.approve)
+        if case .failure = expiredDuringAuthRes {
+            XCTAssertEqual(transport.decideCallCount, 0, "Must NEVER issue Decide when approval expired during LAContext")
+        } else {
+            XCTFail("Expected post-LAContext re-verification failure on expiry during LAContext")
+        }
+
+        // Case 5: Unchanged & unexpired -> succeeds cleanly!
+        currentClockMs = baseNowMs + 5_000
+        transport.approvals = [baseApproval]
+        _ = try await coordinator.refreshApprovals()
+        sheet.refreshFromCoordinatorState()
+        auth.onAuthenticate = nil
+        let okRes = await sheet.performDecision(.approve)
+        if case .success(let decided) = okRes {
+            XCTAssertEqual(decided.parsedStatus, .approved)
+            XCTAssertEqual(transport.decideCallCount, 1)
+        } else {
+            XCTFail("Expected approval to succeed when binding unchanged & unexpired, got \(okRes)")
+        }
+    }
+
+    // MARK: - 39. M6-2b (ADR-002 U4 & §2.5 #3): Real diff_object_sha256 / session_id & SelfVerifiedSingleHost Gate
+
+    @MainActor
+    func testApprovalU4SelfVerifiedSingleHostWarningAndDiffTestLogInspectionGate() async throws {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let keychain = makeIsolatedKeychainStore()
+        defer { try? keychain.delete() }
+        try keychain.save(sampleIdentity())
+
+        let service = ReplicaService(baseDirectoryURL: baseDir)
+        _ = try await service.openForOwner(ReplicaOwner(identity: sampleIdentity()))
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        let realDiffSha = String(repeating: "d", count: 64)
+        let realTestLogSha = String(repeating: "e", count: 64)
+        let paramsDigest = String(repeating: "9", count: 64)
+
+        let selfVerifiedApproval = ApprovalItem(
+            approvalId: "apr-u4-mac-1",
+            taskId: "task-u4-mac",
+            actionId: "publish-ios-u4",
+            sessionId: "mac-xcode-session",
+            title: "Publish Single-Mac Self-Verified Build",
+            summary: "MBP single-host verification passed; manual inspection required.",
+            diffPreview: "+func verified() {}\n",
+            paramsDigestHex: paramsDigest,
+            policyGeneration: 8,
+            diffObjectSha256: realDiffSha,
+            diffComplete: true,
+            verificationTrust: VerificationTrust.selfVerifiedSingleHost.rawValue,
+            testLogObject: realTestLogSha,
+            sendGen: 2,
+            expiresAtMs: nowMs + 300_000,
+            status: "pending",
+            decidedBy: nil
+        )
+
+        let transport = MockSyncTransport()
+        transport.sessions = ["main", "mac-xcode-session"]
+        transport.approvals = [selfVerifiedApproval]
+        transport.remoteDiffs[realDiffSha] = "+func verified() {}\n"
+        transport.remoteDiffs[realTestLogSha] = "Test Suite Passed (42 tests)\n"
+        let coordinator = SyncCoordinator(
+            replicaService: service,
+            identityStore: keychain,
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: MockNetworkPathObserver(initialState: .satisfiedWifi)
+        )
+        _ = await coordinator.connectAndSync(reason: "u4-test")
+
+        let auth = MockLocalAuthenticator()
+        let sheet = ApprovalSheetViewController(
+            syncCoordinator: coordinator,
+            approvals: [selfVerifiedApproval],
+            authenticator: auth
+        )
+        sheet.loadViewIfNeeded()
+
+        // 1. U4 warning badge visible; Approve disabled until Diff + test log inspected; Deny stays enabled!
+        XCTAssertTrue(sheet.isSelfVerifiedWarningVisible)
+        XCTAssertFalse(sheet.isApproveButtonEnabled, "Approve must be gated until Diff & test log are inspected for SelfVerifiedSingleHost")
+        XCTAssertTrue(sheet.isDenyButtonEnabled, "Deny must remain enabled even before inspection")
+
+        let blockedApprove = await sheet.performDecision(.approve)
+        if case .failure = blockedApprove {
+            XCTAssertEqual(auth.promptCount, 0, "Inspection gate must block BEFORE LAContext")
+            XCTAssertEqual(transport.decideCallCount, 0)
+        } else {
+            XCTFail("Approve must be blocked before inspecting Diff & test log")
+        }
+
+        // 2. Open full diff -> verifies real diff_object_sha256 & item.sessionId (NEVER paramsDigestHex or activeSession!)
+        sheet.tappedOpenFullDiff()
+        XCTAssertEqual(sheet.lastOpenedDiffObjectSha256, realDiffSha)
+        XCTAssertNotEqual(sheet.lastOpenedDiffObjectSha256, paramsDigest)
+        XCTAssertEqual(sheet.lastOpenedDiffSessionId, "mac-xcode-session")
+        XCTAssertFalse(sheet.isApproveButtonEnabled, "Approve must still require test log inspection when testLogObject is present")
+
+        // 3. Open test log -> unlocks Approve!
+        sheet.tappedOpenTestLog()
+        XCTAssertEqual(sheet.lastOpenedTestLogObjectSha256, realTestLogSha)
+        XCTAssertTrue(sheet.isApproveButtonEnabled)
+
+        let approvedRes = await sheet.performDecision(.approve)
+        if case .success(let updated) = approvedRes {
+            XCTAssertEqual(updated.parsedStatus, .approved)
+            XCTAssertEqual(auth.promptCount, 1)
+            XCTAssertEqual(transport.decideCallCount, 1)
+        } else {
+            XCTFail("Expected U4 approval to succeed after Diff + test log inspection, got \(approvedRes)")
+        }
+    }
+
+    // MARK: - 40. M6-2b (ADR-002 §3.4): Background Quiesce & Foreground Resume Lifecycle
+
+    @MainActor
+    func testBackgroundQuiesceRejectsWritesTruncatesWalAndForegroundResumeReverifiesGrant() async throws {
+        let baseDir = makeIsolatedBaseDir()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let keychain = makeIsolatedKeychainStore()
+        defer { try? keychain.delete() }
+        let id = sampleIdentity(workspace: "w1", homeCertFp: "sha256:home-quiesce-ios", deviceId: "dev-quiesce")
+        try keychain.save(id)
+        let owner = ReplicaOwner(identity: id)
+
+        let service = ReplicaService(baseDirectoryURL: baseDir)
+        _ = try await service.openForOwner(owner)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        try await service.saveOfflineGrant(expiresAtMs: nowMs + ReplicaService.defaultOfflineGrantTtlMs, policyGeneration: 3)
+        _ = try await service.saveDraft(session: "main", text: "draft persisted before quiesce")
+
+        let transport = MockSyncTransport()
+        let coord = SyncCoordinator(
+            replicaService: service,
+            identityStore: keychain,
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: MockNetworkPathObserver(initialState: .satisfiedWifi)
+        )
+        let startup = await coord.prepareProductionStartup(nowMs: nowMs)
+        if case .authorized = startup { /* expected */ } else {
+            XCTFail("Expected .authorized startup, got \(startup)")
+        }
+        _ = await coord.connectAndSync(reason: "pre-quiesce")
+
+        // 1. Enter background -> quiesce(deadlineMs:) drains cleanly, truncates WAL, and rejects writes with .quiesced!
+        let report = await coord.quiesceForBackground(deadlineMs: 2_000)
+        XCTAssertNotNil(report)
+        XCTAssertEqual(report?.drainedCleanly, true)
+        XCTAssertEqual(report?.walTruncated, true)
+        XCTAssertTrue(coord.isQuiesced)
+        XCTAssertTrue(service.isQuiesced)
+        XCTAssertEqual(transport.quiesceCount, 1)
+        XCTAssertEqual(transport.lastQuiesceDeadlineMs, 2_000)
+
+        do {
+            _ = try await service.saveDraft(session: "main", text: "must fail while quiesced")
+            XCTFail("Expected SyncTransportError.quiesced while quiesced")
+        } catch let err as SyncTransportError {
+            XCTAssertEqual(err, .quiesced)
+        }
+
+        // 2. Return to foreground -> resumeFromQuiesce() re-opens cleanly and preserves draft!
+        await coord.handleSceneWillEnterForeground()
+        XCTAssertFalse(coord.isQuiesced)
+        XCTAssertFalse(service.isQuiesced)
+        XCTAssertEqual(coord.resumeFromQuiesceCount, 1)
+        XCTAssertEqual(transport.resumeFromQuiesceCount, 1)
+        let draftAfterResume = try await service.fetchDraftWithVersion(session: "main")
+        XCTAssertEqual(draftAfterResume.text, "draft persisted before quiesce")
+
+        // 3. Expire offline grant -> background quiesce -> foreground resume offline -> locks fail-closed!
+        try await service.saveOfflineGrant(expiresAtMs: 5_000, policyGeneration: 3)
+        transport.isReachable = false
+        await coord.handleNetworkPathChange(.unsatisfied)
+        _ = await coord.quiesceForBackground(deadlineMs: 2_000)
+        XCTAssertTrue(coord.isQuiesced)
+
+        await coord.handleSceneWillEnterForeground()
+        XCTAssertFalse(coord.isQuiesced)
+        XCTAssertTrue(coord.isOfflineGrantLocked, "Foreground resume must re-verify offline grant and lock when expired")
+    }
+
     private func seedCommittedSessionPolicyInTestSQLite(
         dbURL: URL,
         session: String,

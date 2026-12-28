@@ -140,14 +140,28 @@ final class TimelineViewController: UIViewController {
         bootstrap()
     }
 
+    func handleSceneWillEnterForeground() {
+        Task { @MainActor [weak self] in
+            await self?.syncCoordinator.handleSceneWillEnterForeground()
+        }
+    }
+
     func handleSceneDidBecomeActive() {
         syncCoordinator.handleSceneDidBecomeActive()
     }
 
-    func handleSceneDidEnterBackground() {
+    func handleSceneDidEnterBackground(onQuiesceComplete: (() -> Void)? = nil) {
         // R2 P0-6: Immediately flush any unsaved draft edits before backgrounding (never drop!).
         flushUnsavedDraftImmediately(for: currentSession)
-        syncCoordinator.handleSceneDidEnterBackground()
+        // Stop foreground polling/reconnect timers synchronously, then drain in-flight composer
+        // sends & draft flushes BEFORE quiescing Rust SQLite + WAL so no user edit/send is lost.
+        syncCoordinator.stopBackgroundTimersForSuspension()
+        Task { @MainActor [weak self] in
+            defer { onQuiesceComplete?() }
+            guard let self else { return }
+            await self.waitForAllPendingDraftSaves()
+            _ = await self.syncCoordinator.quiesceForBackground()
+        }
     }
 
     private func setupNavigationBar() {

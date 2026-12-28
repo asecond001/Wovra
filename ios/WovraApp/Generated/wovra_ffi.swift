@@ -532,43 +532,57 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 public protocol FfiSyncHandleProtocol: AnyObject, Sendable {
-
+    
     func authorizedSessionDirectory() throws  -> FfiSessionDirectory
-
+    
     /**
      * Returns the authoritative authorized session list from Home, returning an explicit
      * `Err` on network/auth failure (NEVER folds errors into an empty vector, P0-1).
      */
     func authorizedSessions() throws  -> [String]
-
+    
     func decideApproval(approvalId: String, actionId: String, paramsDigestHex: String, policyGeneration: UInt64, verdict: FfiApprovalVerdict) throws  -> FfiApproval
-
-    func disconnect()
-
+    
+    func disconnect() 
+    
     func fetchObjectDiff(objectSha256: String, session: String) throws  -> String
-
+    
     /**
      * Queries Home `GET /v1/sessions` and returns the structured `FfiSessionDirectory`
      * (`mode`, `sessions`, `policy_generation`). Network/auth failures return `Err` (P0-1).
      */
     func getSessionDirectory() throws  -> FfiSessionDirectory
-
+    
+    func isQuiesced()  -> Bool
+    
     func listApprovals() throws  -> [FfiApproval]
-
+    
     func listSessionTasks(session: String)  -> [FfiSessionTask]
-
+    
     func metrics()  -> FfiSyncMetrics
-
+    
     func pollEvents(maxEvents: UInt32)  -> [FfiSyncEvent]
-
+    
+    /**
+     * Full-resource quiesce across this sync handle AND its underlying replica handle,
+     * strictly bounded by `deadline_ms` (ADR-002 §3.4).
+     */
+    func quiesce(deadlineMs: UInt64) throws  -> QuiesceReport
+    
     func reconnectIfNeeded() throws  -> FfiSyncStatus
-
-    func setActiveSession(session: String) throws
-
+    
+    /**
+     * Re-opens the underlying replica handle, re-verifies authorization / offline grant,
+     * and re-establishes the sync connection on foreground return (ADR-002 §3.4).
+     */
+    func resumeFromQuiesce() throws 
+    
+    func setActiveSession(session: String) throws 
+    
     func status()  -> FfiSyncStatus
-
+    
     func syncOnce() throws  -> FfiSyncStatus
-
+    
 }
 open class FfiSyncHandle: FfiSyncHandleProtocol, @unchecked Sendable {
     fileprivate let pointer: UnsafeMutableRawPointer!
@@ -619,7 +633,7 @@ open class FfiSyncHandle: FfiSyncHandleProtocol, @unchecked Sendable {
         try! rustCall { uniffi_wovra_ffi_fn_free_ffisynchandle(pointer, $0) }
     }
 
-
+    
 public static func connect(client: WovraReplicaHandle, identity: FfiPairedIdentity, activeSession: String, stagingDir: String)throws  -> FfiSyncHandle  {
     return try  FfiConverterTypeFfiSyncHandle_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_constructor_ffisynchandle_connect(
@@ -630,16 +644,16 @@ public static func connect(client: WovraReplicaHandle, identity: FfiPairedIdenti
     )
 })
 }
+    
 
-
-
+    
 open func authorizedSessionDirectory()throws  -> FfiSessionDirectory  {
     return try  FfiConverterTypeFfiSessionDirectory_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_authorized_session_directory(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
     /**
      * Returns the authoritative authorized session list from Home, returning an explicit
      * `Err` on network/auth failure (NEVER folds errors into an empty vector, P0-1).
@@ -650,7 +664,7 @@ open func authorizedSessions()throws  -> [String]  {
     )
 })
 }
-
+    
 open func decideApproval(approvalId: String, actionId: String, paramsDigestHex: String, policyGeneration: UInt64, verdict: FfiApprovalVerdict)throws  -> FfiApproval  {
     return try  FfiConverterTypeFfiApproval_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_decide_approval(self.uniffiClonePointer(),
@@ -662,13 +676,13 @@ open func decideApproval(approvalId: String, actionId: String, paramsDigestHex: 
     )
 })
 }
-
+    
 open func disconnect()  {try! rustCall() {
     uniffi_wovra_ffi_fn_method_ffisynchandle_disconnect(self.uniffiClonePointer(),$0
     )
 }
 }
-
+    
 open func fetchObjectDiff(objectSha256: String, session: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_fetch_object_diff(self.uniffiClonePointer(),
@@ -677,7 +691,7 @@ open func fetchObjectDiff(objectSha256: String, session: String)throws  -> Strin
     )
 })
 }
-
+    
     /**
      * Queries Home `GET /v1/sessions` and returns the structured `FfiSessionDirectory`
      * (`mode`, `sessions`, `policy_generation`). Network/auth failures return `Err` (P0-1).
@@ -688,14 +702,21 @@ open func getSessionDirectory()throws  -> FfiSessionDirectory  {
     )
 })
 }
-
+    
+open func isQuiesced() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_wovra_ffi_fn_method_ffisynchandle_is_quiesced(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func listApprovals()throws  -> [FfiApproval]  {
     return try  FfiConverterSequenceTypeFfiApproval.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_list_approvals(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
 open func listSessionTasks(session: String) -> [FfiSessionTask]  {
     return try!  FfiConverterSequenceTypeFfiSessionTask.lift(try! rustCall() {
     uniffi_wovra_ffi_fn_method_ffisynchandle_list_session_tasks(self.uniffiClonePointer(),
@@ -703,14 +724,14 @@ open func listSessionTasks(session: String) -> [FfiSessionTask]  {
     )
 })
 }
-
+    
 open func metrics() -> FfiSyncMetrics  {
     return try!  FfiConverterTypeFfiSyncMetrics_lift(try! rustCall() {
     uniffi_wovra_ffi_fn_method_ffisynchandle_metrics(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
 open func pollEvents(maxEvents: UInt32) -> [FfiSyncEvent]  {
     return try!  FfiConverterSequenceTypeFfiSyncEvent.lift(try! rustCall() {
     uniffi_wovra_ffi_fn_method_ffisynchandle_poll_events(self.uniffiClonePointer(),
@@ -718,35 +739,57 @@ open func pollEvents(maxEvents: UInt32) -> [FfiSyncEvent]  {
     )
 })
 }
-
+    
+    /**
+     * Full-resource quiesce across this sync handle AND its underlying replica handle,
+     * strictly bounded by `deadline_ms` (ADR-002 §3.4).
+     */
+open func quiesce(deadlineMs: UInt64)throws  -> QuiesceReport  {
+    return try  FfiConverterTypeQuiesceReport_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_method_ffisynchandle_quiesce(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(deadlineMs),$0
+    )
+})
+}
+    
 open func reconnectIfNeeded()throws  -> FfiSyncStatus  {
     return try  FfiConverterTypeFfiSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_reconnect_if_needed(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
+    /**
+     * Re-opens the underlying replica handle, re-verifies authorization / offline grant,
+     * and re-establishes the sync connection on foreground return (ADR-002 §3.4).
+     */
+open func resumeFromQuiesce()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_method_ffisynchandle_resume_from_quiesce(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
 open func setActiveSession(session: String)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_set_active_session(self.uniffiClonePointer(),
         FfiConverterString.lower(session),$0
     )
 }
 }
-
+    
 open func status() -> FfiSyncStatus  {
     return try!  FfiConverterTypeFfiSyncStatus_lift(try! rustCall() {
     uniffi_wovra_ffi_fn_method_ffisynchandle_status(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
 open func syncOnce()throws  -> FfiSyncStatus  {
     return try  FfiConverterTypeFfiSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_sync_once(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
 
 }
 
@@ -806,9 +849,9 @@ public func FfiConverterTypeFfiSyncHandle_lower(_ value: FfiSyncHandle) -> Unsaf
 
 
 public protocol WovraReplicaHandleProtocol: AnyObject, Sendable {
-
+    
     func applyRevocationWipe(session: String?) throws  -> FfiWipeOutcome
-
+    
     /**
      * Generation-aware single-session revocation wipe (R7 P0-3):
      * Routes through the single-transaction `apply_session_policy_tx` state machine so a delayed
@@ -816,57 +859,80 @@ public protocol WovraReplicaHandleProtocol: AnyObject, Sendable {
      * ignored (`stale_ignored = true`) without erasing or re-locking the session.
      */
     func applySessionRevocationWipeWithGen(session: String, policyGeneration: UInt64) throws  -> FfiWipeOutcome
-
+    
     func bubbles(session: String) throws  -> [FfiPendingBubble]
-
+    
     func cancel(submitCommandId: String, cancelCommandId: String) throws  -> FfiCancelOutcome
-
+    
     func cancelTask(taskId: String, expectedRev: UInt64, cancelCommandId: String) throws  -> FfiCancelOutcome
-
+    
     func checkOfflineGrant(nowMs: UInt64) throws  -> FfiOfflineGrantStatus
-
+    
     func connected() throws  -> Data
-
-    func decideApprovalOnlineOnly(approvalId: String, actionId: String, paramsDigestHex: String, policyGeneration: UInt64, verdict: FfiApprovalVerdict) throws
-
+    
+    func decideApprovalOnlineOnly(approvalId: String, actionId: String, paramsDigestHex: String, policyGeneration: UInt64, verdict: FfiApprovalVerdict) throws 
+    
     func draft(session: String) throws  -> String?
-
+    
     func draftWithVersion(session: String) throws  -> FfiDraftWithVersion
-
+    
     func followUp(req: FfiFollowUpRequest) throws  -> FfiQueuedBubble
-
+    
     func getApproval(approvalId: String) throws  -> FfiApproval?
-
+    
     func getCachedObjectDiff(objectSha256: String, session: String) throws  -> String
-
+    
+    func isQuiesced()  -> Bool
+    
     func listApprovals() throws  -> [FfiApproval]
-
+    
     func listSessionTasks(session: String) throws  -> [FfiSessionTask]
-
+    
     func outgoing(activeSession: String?, feeds: [String]) throws  -> [Data]
-
+    
     func page(session: String, before: UInt64?, limit: UInt32) throws  -> FfiPage
-
+    
+    /**
+     * Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection,
+     * ADR-002 §3.4):
+     * 1. Atomically flips the quiesced gate so all new write/sync transactions immediately fail
+     * with [`FfiError::Quiesced`].
+     * 2. Cancels attached sync reconnect / polling / object-transfer tasks.
+     * 3. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
+     * 4. Runs bounded `PRAGMA wal_checkpoint(TRUNCATE)` and closes all SQLite connections so zero
+     * WAL/SHM file locks remain held during iOS suspension.
+     */
+    func quiesce(deadlineMs: UInt64) throws  -> QuiesceReport
+    
     func receive(frame: Data) throws  -> FfiNext
-
+    
     func receiveAtViewport(frame: Data, viewportFirstOrd: UInt64?) throws  -> FfiNext
-
-    func saveDraft(session: String, text: String?) throws
-
+    
+    /**
+     * Re-opens the local SQLite replica after background quiesce and immediately runs
+     * authorization / offline-grant re-verification (ADR-002 §3.4).
+     * Even if offline grant expired or online re-verification is required, the handle is
+     * reopened and un-quiesced so an online sync pass can renew authorization while local
+     * reads/writes remain fail-closed until renewed.
+     */
+    func resumeFromQuiesce() throws 
+    
+    func saveDraft(session: String, text: String?) throws 
+    
     func saveDraftCas(session: String, text: String?, expectedVersion: UInt64) throws  -> UInt64
-
-    func saveOfflineGrant(expiresAtMs: UInt64, policyGeneration: UInt64) throws
-
+    
+    func saveOfflineGrant(expiresAtMs: UInt64, policyGeneration: UInt64) throws 
+    
     func scrub() throws  -> Bool
-
+    
     func send(req: FfiSendRequest) throws  -> FfiQueuedBubble
-
-    func setViewport(session: String, firstVisibleOrd: UInt64?)
-
-    func simulateDiskFullForTest(enabled: Bool)
-
+    
+    func setViewport(session: String, firstVisibleOrd: UInt64?) 
+    
+    func simulateDiskFullForTest(enabled: Bool) 
+    
     func stats(session: String) throws  -> FfiReplicaStats
-
+    
 }
 open class WovraReplicaHandle: WovraReplicaHandleProtocol, @unchecked Sendable {
     fileprivate let pointer: UnsafeMutableRawPointer!
@@ -917,7 +983,7 @@ open class WovraReplicaHandle: WovraReplicaHandleProtocol, @unchecked Sendable {
         try! rustCall { uniffi_wovra_ffi_fn_free_wovrareplicahandle(pointer, $0) }
     }
 
-
+    
 public static func `open`(path: String, workspace: String)throws  -> WovraReplicaHandle  {
     return try  FfiConverterTypeWovraReplicaHandle_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_constructor_wovrareplicahandle_open(
@@ -926,7 +992,7 @@ public static func `open`(path: String, workspace: String)throws  -> WovraReplic
     )
 })
 }
-
+    
 public static func openWithOwner(path: String, account: String, workspace: String, homeId: String, deviceId: String)throws  -> WovraReplicaHandle  {
     return try  FfiConverterTypeWovraReplicaHandle_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_constructor_wovrareplicahandle_open_with_owner(
@@ -938,9 +1004,9 @@ public static func openWithOwner(path: String, account: String, workspace: Strin
     )
 })
 }
+    
 
-
-
+    
 open func applyRevocationWipe(session: String?)throws  -> FfiWipeOutcome  {
     return try  FfiConverterTypeFfiWipeOutcome_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_apply_revocation_wipe(self.uniffiClonePointer(),
@@ -948,7 +1014,7 @@ open func applyRevocationWipe(session: String?)throws  -> FfiWipeOutcome  {
     )
 })
 }
-
+    
     /**
      * Generation-aware single-session revocation wipe (R7 P0-3):
      * Routes through the single-transaction `apply_session_policy_tx` state machine so a delayed
@@ -963,7 +1029,7 @@ open func applySessionRevocationWipeWithGen(session: String, policyGeneration: U
     )
 })
 }
-
+    
 open func bubbles(session: String)throws  -> [FfiPendingBubble]  {
     return try  FfiConverterSequenceTypeFfiPendingBubble.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_bubbles(self.uniffiClonePointer(),
@@ -971,7 +1037,7 @@ open func bubbles(session: String)throws  -> [FfiPendingBubble]  {
     )
 })
 }
-
+    
 open func cancel(submitCommandId: String, cancelCommandId: String)throws  -> FfiCancelOutcome  {
     return try  FfiConverterTypeFfiCancelOutcome_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_cancel(self.uniffiClonePointer(),
@@ -980,7 +1046,7 @@ open func cancel(submitCommandId: String, cancelCommandId: String)throws  -> Ffi
     )
 })
 }
-
+    
 open func cancelTask(taskId: String, expectedRev: UInt64, cancelCommandId: String)throws  -> FfiCancelOutcome  {
     return try  FfiConverterTypeFfiCancelOutcome_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_cancel_task(self.uniffiClonePointer(),
@@ -990,7 +1056,7 @@ open func cancelTask(taskId: String, expectedRev: UInt64, cancelCommandId: Strin
     )
 })
 }
-
+    
 open func checkOfflineGrant(nowMs: UInt64)throws  -> FfiOfflineGrantStatus  {
     return try  FfiConverterTypeFfiOfflineGrantStatus_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_check_offline_grant(self.uniffiClonePointer(),
@@ -998,14 +1064,14 @@ open func checkOfflineGrant(nowMs: UInt64)throws  -> FfiOfflineGrantStatus  {
     )
 })
 }
-
+    
 open func connected()throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_connected(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
 open func decideApprovalOnlineOnly(approvalId: String, actionId: String, paramsDigestHex: String, policyGeneration: UInt64, verdict: FfiApprovalVerdict)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_decide_approval_online_only(self.uniffiClonePointer(),
         FfiConverterString.lower(approvalId),
@@ -1016,7 +1082,7 @@ open func decideApprovalOnlineOnly(approvalId: String, actionId: String, paramsD
     )
 }
 }
-
+    
 open func draft(session: String)throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_draft(self.uniffiClonePointer(),
@@ -1024,7 +1090,7 @@ open func draft(session: String)throws  -> String?  {
     )
 })
 }
-
+    
 open func draftWithVersion(session: String)throws  -> FfiDraftWithVersion  {
     return try  FfiConverterTypeFfiDraftWithVersion_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_draft_with_version(self.uniffiClonePointer(),
@@ -1032,7 +1098,7 @@ open func draftWithVersion(session: String)throws  -> FfiDraftWithVersion  {
     )
 })
 }
-
+    
 open func followUp(req: FfiFollowUpRequest)throws  -> FfiQueuedBubble  {
     return try  FfiConverterTypeFfiQueuedBubble_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_follow_up(self.uniffiClonePointer(),
@@ -1040,7 +1106,7 @@ open func followUp(req: FfiFollowUpRequest)throws  -> FfiQueuedBubble  {
     )
 })
 }
-
+    
 open func getApproval(approvalId: String)throws  -> FfiApproval?  {
     return try  FfiConverterOptionTypeFfiApproval.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_get_approval(self.uniffiClonePointer(),
@@ -1048,7 +1114,7 @@ open func getApproval(approvalId: String)throws  -> FfiApproval?  {
     )
 })
 }
-
+    
 open func getCachedObjectDiff(objectSha256: String, session: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_get_cached_object_diff(self.uniffiClonePointer(),
@@ -1057,14 +1123,21 @@ open func getCachedObjectDiff(objectSha256: String, session: String)throws  -> S
     )
 })
 }
-
+    
+open func isQuiesced() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_wovra_ffi_fn_method_wovrareplicahandle_is_quiesced(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func listApprovals()throws  -> [FfiApproval]  {
     return try  FfiConverterSequenceTypeFfiApproval.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_list_approvals(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
 open func listSessionTasks(session: String)throws  -> [FfiSessionTask]  {
     return try  FfiConverterSequenceTypeFfiSessionTask.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_list_session_tasks(self.uniffiClonePointer(),
@@ -1072,7 +1145,7 @@ open func listSessionTasks(session: String)throws  -> [FfiSessionTask]  {
     )
 })
 }
-
+    
 open func outgoing(activeSession: String?, feeds: [String])throws  -> [Data]  {
     return try  FfiConverterSequenceData.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_outgoing(self.uniffiClonePointer(),
@@ -1081,7 +1154,7 @@ open func outgoing(activeSession: String?, feeds: [String])throws  -> [Data]  {
     )
 })
 }
-
+    
 open func page(session: String, before: UInt64?, limit: UInt32)throws  -> FfiPage  {
     return try  FfiConverterTypeFfiPage_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_page(self.uniffiClonePointer(),
@@ -1091,7 +1164,25 @@ open func page(session: String, before: UInt64?, limit: UInt32)throws  -> FfiPag
     )
 })
 }
-
+    
+    /**
+     * Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection,
+     * ADR-002 §3.4):
+     * 1. Atomically flips the quiesced gate so all new write/sync transactions immediately fail
+     * with [`FfiError::Quiesced`].
+     * 2. Cancels attached sync reconnect / polling / object-transfer tasks.
+     * 3. Waits (strictly bounded by `deadline_ms`) for in-flight write-queue ops and staging locks.
+     * 4. Runs bounded `PRAGMA wal_checkpoint(TRUNCATE)` and closes all SQLite connections so zero
+     * WAL/SHM file locks remain held during iOS suspension.
+     */
+open func quiesce(deadlineMs: UInt64)throws  -> QuiesceReport  {
+    return try  FfiConverterTypeQuiesceReport_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_method_wovrareplicahandle_quiesce(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(deadlineMs),$0
+    )
+})
+}
+    
 open func receive(frame: Data)throws  -> FfiNext  {
     return try  FfiConverterTypeFfiNext_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_receive(self.uniffiClonePointer(),
@@ -1099,7 +1190,7 @@ open func receive(frame: Data)throws  -> FfiNext  {
     )
 })
 }
-
+    
 open func receiveAtViewport(frame: Data, viewportFirstOrd: UInt64?)throws  -> FfiNext  {
     return try  FfiConverterTypeFfiNext_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_receive_at_viewport(self.uniffiClonePointer(),
@@ -1108,7 +1199,20 @@ open func receiveAtViewport(frame: Data, viewportFirstOrd: UInt64?)throws  -> Ff
     )
 })
 }
-
+    
+    /**
+     * Re-opens the local SQLite replica after background quiesce and immediately runs
+     * authorization / offline-grant re-verification (ADR-002 §3.4).
+     * Even if offline grant expired or online re-verification is required, the handle is
+     * reopened and un-quiesced so an online sync pass can renew authorization while local
+     * reads/writes remain fail-closed until renewed.
+     */
+open func resumeFromQuiesce()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_method_wovrareplicahandle_resume_from_quiesce(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
 open func saveDraft(session: String, text: String?)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_save_draft(self.uniffiClonePointer(),
         FfiConverterString.lower(session),
@@ -1116,7 +1220,7 @@ open func saveDraft(session: String, text: String?)throws   {try rustCallWithErr
     )
 }
 }
-
+    
 open func saveDraftCas(session: String, text: String?, expectedVersion: UInt64)throws  -> UInt64  {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_save_draft_cas(self.uniffiClonePointer(),
@@ -1126,7 +1230,7 @@ open func saveDraftCas(session: String, text: String?, expectedVersion: UInt64)t
     )
 })
 }
-
+    
 open func saveOfflineGrant(expiresAtMs: UInt64, policyGeneration: UInt64)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_save_offline_grant(self.uniffiClonePointer(),
         FfiConverterUInt64.lower(expiresAtMs),
@@ -1134,14 +1238,14 @@ open func saveOfflineGrant(expiresAtMs: UInt64, policyGeneration: UInt64)throws 
     )
 }
 }
-
+    
 open func scrub()throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_scrub(self.uniffiClonePointer(),$0
     )
 })
 }
-
+    
 open func send(req: FfiSendRequest)throws  -> FfiQueuedBubble  {
     return try  FfiConverterTypeFfiQueuedBubble_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_send(self.uniffiClonePointer(),
@@ -1149,7 +1253,7 @@ open func send(req: FfiSendRequest)throws  -> FfiQueuedBubble  {
     )
 })
 }
-
+    
 open func setViewport(session: String, firstVisibleOrd: UInt64?)  {try! rustCall() {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_set_viewport(self.uniffiClonePointer(),
         FfiConverterString.lower(session),
@@ -1157,14 +1261,14 @@ open func setViewport(session: String, firstVisibleOrd: UInt64?)  {try! rustCall
     )
 }
 }
-
+    
 open func simulateDiskFullForTest(enabled: Bool)  {try! rustCall() {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_simulate_disk_full_for_test(self.uniffiClonePointer(),
         FfiConverterBool.lower(enabled),$0
     )
 }
 }
-
+    
 open func stats(session: String)throws  -> FfiReplicaStats  {
     return try  FfiConverterTypeFfiReplicaStats_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_wovrareplicahandle_stats(self.uniffiClonePointer(),
@@ -1172,7 +1276,7 @@ open func stats(session: String)throws  -> FfiReplicaStats  {
     )
 })
 }
-
+    
 
 }
 
@@ -1233,28 +1337,38 @@ public struct FfiApproval {
     public var approvalId: String
     public var taskId: String
     public var actionId: String
-    public var session: String
+    public var sessionId: String
     public var title: String
     public var summary: String
     public var diffPreview: String
     public var paramsDigestHex: String
     public var policyGeneration: UInt64
+    public var diffObjectSha256: String?
+    public var diffComplete: Bool
+    public var verificationTrust: String
+    public var testLogObject: String?
+    public var sendGen: UInt64?
     public var expiresAtMs: UInt64
     public var status: String
     public var decidedBy: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(approvalId: String, taskId: String, actionId: String, session: String, title: String, summary: String, diffPreview: String, paramsDigestHex: String, policyGeneration: UInt64, expiresAtMs: UInt64, status: String, decidedBy: String?) {
+    public init(approvalId: String, taskId: String, actionId: String, sessionId: String, title: String, summary: String, diffPreview: String, paramsDigestHex: String, policyGeneration: UInt64, diffObjectSha256: String?, diffComplete: Bool, verificationTrust: String, testLogObject: String?, sendGen: UInt64?, expiresAtMs: UInt64, status: String, decidedBy: String?) {
         self.approvalId = approvalId
         self.taskId = taskId
         self.actionId = actionId
-        self.session = session
+        self.sessionId = sessionId
         self.title = title
         self.summary = summary
         self.diffPreview = diffPreview
         self.paramsDigestHex = paramsDigestHex
         self.policyGeneration = policyGeneration
+        self.diffObjectSha256 = diffObjectSha256
+        self.diffComplete = diffComplete
+        self.verificationTrust = verificationTrust
+        self.testLogObject = testLogObject
+        self.sendGen = sendGen
         self.expiresAtMs = expiresAtMs
         self.status = status
         self.decidedBy = decidedBy
@@ -1277,7 +1391,7 @@ extension FfiApproval: Equatable, Hashable {
         if lhs.actionId != rhs.actionId {
             return false
         }
-        if lhs.session != rhs.session {
+        if lhs.sessionId != rhs.sessionId {
             return false
         }
         if lhs.title != rhs.title {
@@ -1293,6 +1407,21 @@ extension FfiApproval: Equatable, Hashable {
             return false
         }
         if lhs.policyGeneration != rhs.policyGeneration {
+            return false
+        }
+        if lhs.diffObjectSha256 != rhs.diffObjectSha256 {
+            return false
+        }
+        if lhs.diffComplete != rhs.diffComplete {
+            return false
+        }
+        if lhs.verificationTrust != rhs.verificationTrust {
+            return false
+        }
+        if lhs.testLogObject != rhs.testLogObject {
+            return false
+        }
+        if lhs.sendGen != rhs.sendGen {
             return false
         }
         if lhs.expiresAtMs != rhs.expiresAtMs {
@@ -1311,12 +1440,17 @@ extension FfiApproval: Equatable, Hashable {
         hasher.combine(approvalId)
         hasher.combine(taskId)
         hasher.combine(actionId)
-        hasher.combine(session)
+        hasher.combine(sessionId)
         hasher.combine(title)
         hasher.combine(summary)
         hasher.combine(diffPreview)
         hasher.combine(paramsDigestHex)
         hasher.combine(policyGeneration)
+        hasher.combine(diffObjectSha256)
+        hasher.combine(diffComplete)
+        hasher.combine(verificationTrust)
+        hasher.combine(testLogObject)
+        hasher.combine(sendGen)
         hasher.combine(expiresAtMs)
         hasher.combine(status)
         hasher.combine(decidedBy)
@@ -1332,17 +1466,22 @@ public struct FfiConverterTypeFfiApproval: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiApproval {
         return
             try FfiApproval(
-                approvalId: FfiConverterString.read(from: &buf),
-                taskId: FfiConverterString.read(from: &buf),
-                actionId: FfiConverterString.read(from: &buf),
-                session: FfiConverterString.read(from: &buf),
-                title: FfiConverterString.read(from: &buf),
-                summary: FfiConverterString.read(from: &buf),
-                diffPreview: FfiConverterString.read(from: &buf),
-                paramsDigestHex: FfiConverterString.read(from: &buf),
-                policyGeneration: FfiConverterUInt64.read(from: &buf),
-                expiresAtMs: FfiConverterUInt64.read(from: &buf),
-                status: FfiConverterString.read(from: &buf),
+                approvalId: FfiConverterString.read(from: &buf), 
+                taskId: FfiConverterString.read(from: &buf), 
+                actionId: FfiConverterString.read(from: &buf), 
+                sessionId: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                summary: FfiConverterString.read(from: &buf), 
+                diffPreview: FfiConverterString.read(from: &buf), 
+                paramsDigestHex: FfiConverterString.read(from: &buf), 
+                policyGeneration: FfiConverterUInt64.read(from: &buf), 
+                diffObjectSha256: FfiConverterOptionString.read(from: &buf), 
+                diffComplete: FfiConverterBool.read(from: &buf), 
+                verificationTrust: FfiConverterString.read(from: &buf), 
+                testLogObject: FfiConverterOptionString.read(from: &buf), 
+                sendGen: FfiConverterOptionUInt64.read(from: &buf), 
+                expiresAtMs: FfiConverterUInt64.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
                 decidedBy: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -1351,12 +1490,17 @@ public struct FfiConverterTypeFfiApproval: FfiConverterRustBuffer {
         FfiConverterString.write(value.approvalId, into: &buf)
         FfiConverterString.write(value.taskId, into: &buf)
         FfiConverterString.write(value.actionId, into: &buf)
-        FfiConverterString.write(value.session, into: &buf)
+        FfiConverterString.write(value.sessionId, into: &buf)
         FfiConverterString.write(value.title, into: &buf)
         FfiConverterString.write(value.summary, into: &buf)
         FfiConverterString.write(value.diffPreview, into: &buf)
         FfiConverterString.write(value.paramsDigestHex, into: &buf)
         FfiConverterUInt64.write(value.policyGeneration, into: &buf)
+        FfiConverterOptionString.write(value.diffObjectSha256, into: &buf)
+        FfiConverterBool.write(value.diffComplete, into: &buf)
+        FfiConverterString.write(value.verificationTrust, into: &buf)
+        FfiConverterOptionString.write(value.testLogObject, into: &buf)
+        FfiConverterOptionUInt64.write(value.sendGen, into: &buf)
         FfiConverterUInt64.write(value.expiresAtMs, into: &buf)
         FfiConverterString.write(value.status, into: &buf)
         FfiConverterOptionString.write(value.decidedBy, into: &buf)
@@ -1476,16 +1620,16 @@ public struct FfiConverterTypeFfiBlock: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBlock {
         return
             try FfiBlock(
-                session: FfiConverterString.read(from: &buf),
-                blockId: FfiConverterString.read(from: &buf),
-                ord: FfiConverterUInt64.read(from: &buf),
-                rev: FfiConverterUInt64.read(from: &buf),
-                text: FfiConverterString.read(from: &buf),
-                sealed: FfiConverterBool.read(from: &buf),
-                deleted: FfiConverterBool.read(from: &buf),
-                author: FfiConverterTypeFfiBlockAuthor.read(from: &buf),
-                taskId: FfiConverterOptionString.read(from: &buf),
-                taskRev: FfiConverterUInt64.read(from: &buf),
+                session: FfiConverterString.read(from: &buf), 
+                blockId: FfiConverterString.read(from: &buf), 
+                ord: FfiConverterUInt64.read(from: &buf), 
+                rev: FfiConverterUInt64.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                sealed: FfiConverterBool.read(from: &buf), 
+                deleted: FfiConverterBool.read(from: &buf), 
+                author: FfiConverterTypeFfiBlockAuthor.read(from: &buf), 
+                taskId: FfiConverterOptionString.read(from: &buf), 
+                taskRev: FfiConverterUInt64.read(from: &buf), 
                 submitCommandId: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -1588,11 +1732,11 @@ public struct FfiConverterTypeFfiBlockChange: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBlockChange {
         return
             try FfiBlockChange(
-                blockId: FfiConverterString.read(from: &buf),
-                ord: FfiConverterUInt64.read(from: &buf),
-                rev: FfiConverterUInt64.read(from: &buf),
-                kind: FfiConverterTypeFfiBlockChangeKind.read(from: &buf),
-                insertIndex: FfiConverterUInt64.read(from: &buf),
+                blockId: FfiConverterString.read(from: &buf), 
+                ord: FfiConverterUInt64.read(from: &buf), 
+                rev: FfiConverterUInt64.read(from: &buf), 
+                kind: FfiConverterTypeFfiBlockChangeKind.read(from: &buf), 
+                insertIndex: FfiConverterUInt64.read(from: &buf), 
                 beforeViewport: FfiConverterBool.read(from: &buf)
         )
     }
@@ -1666,7 +1810,7 @@ public struct FfiConverterTypeFfiDraftWithVersion: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDraftWithVersion {
         return
             try FfiDraftWithVersion(
-                text: FfiConverterOptionString.read(from: &buf),
+                text: FfiConverterOptionString.read(from: &buf), 
                 version: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -1760,11 +1904,11 @@ public struct FfiConverterTypeFfiFollowUpRequest: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiFollowUpRequest {
         return
             try FfiFollowUpRequest(
-                commandId: FfiConverterString.read(from: &buf),
-                session: FfiConverterString.read(from: &buf),
-                task: FfiConverterString.read(from: &buf),
-                expectedRev: FfiConverterOptionUInt64.read(from: &buf),
-                text: FfiConverterString.read(from: &buf),
+                commandId: FfiConverterString.read(from: &buf), 
+                session: FfiConverterString.read(from: &buf), 
+                task: FfiConverterString.read(from: &buf), 
+                expectedRev: FfiConverterOptionUInt64.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
                 expectedDraftVersion: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
@@ -1844,8 +1988,8 @@ public struct FfiConverterTypeFfiOfflineGrantStatus: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOfflineGrantStatus {
         return
             try FfiOfflineGrantStatus(
-                valid: FfiConverterBool.read(from: &buf),
-                expiresAtMs: FfiConverterUInt64.read(from: &buf),
+                valid: FfiConverterBool.read(from: &buf), 
+                expiresAtMs: FfiConverterUInt64.read(from: &buf), 
                 policyGeneration: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -1916,7 +2060,7 @@ public struct FfiConverterTypeFfiOrdRange: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrdRange {
         return
             try FfiOrdRange(
-                start: FfiConverterUInt64.read(from: &buf),
+                start: FfiConverterUInt64.read(from: &buf), 
                 end: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -1998,9 +2142,9 @@ public struct FfiConverterTypeFfiPage: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPage {
         return
             try FfiPage(
-                blocks: FfiConverterSequenceTypeFfiBlock.read(from: &buf),
-                gaps: FfiConverterSequenceTypeFfiOrdRange.read(from: &buf),
-                locked: FfiConverterBool.read(from: &buf),
+                blocks: FfiConverterSequenceTypeFfiBlock.read(from: &buf), 
+                gaps: FfiConverterSequenceTypeFfiOrdRange.read(from: &buf), 
+                locked: FfiConverterBool.read(from: &buf), 
                 hasMore: FfiConverterBool.read(from: &buf)
         )
     }
@@ -2102,12 +2246,12 @@ public struct FfiConverterTypeFfiPairedIdentity: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPairedIdentity {
         return
             try FfiPairedIdentity(
-                workspace: FfiConverterString.read(from: &buf),
-                deviceId: FfiConverterString.read(from: &buf),
-                homeCertPem: FfiConverterString.read(from: &buf),
-                clientCertPem: FfiConverterString.read(from: &buf),
-                clientKeyPem: FfiConverterString.read(from: &buf),
-                syncAddr: FfiConverterString.read(from: &buf),
+                workspace: FfiConverterString.read(from: &buf), 
+                deviceId: FfiConverterString.read(from: &buf), 
+                homeCertPem: FfiConverterString.read(from: &buf), 
+                clientCertPem: FfiConverterString.read(from: &buf), 
+                clientKeyPem: FfiConverterString.read(from: &buf), 
+                syncAddr: FfiConverterString.read(from: &buf), 
                 homeCertFp: FfiConverterString.read(from: &buf)
         )
     }
@@ -2218,13 +2362,13 @@ public struct FfiConverterTypeFfiPairingSession: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPairingSession {
         return
             try FfiPairingSession(
-                pairingId: FfiConverterString.read(from: &buf),
-                workspace: FfiConverterString.read(from: &buf),
-                homeCertFp: FfiConverterString.read(from: &buf),
-                shortCode: FfiConverterString.read(from: &buf),
-                pairingAddr: FfiConverterString.read(from: &buf),
-                syncAddr: FfiConverterString.read(from: &buf),
-                clientKeyPem: FfiConverterString.read(from: &buf),
+                pairingId: FfiConverterString.read(from: &buf), 
+                workspace: FfiConverterString.read(from: &buf), 
+                homeCertFp: FfiConverterString.read(from: &buf), 
+                shortCode: FfiConverterString.read(from: &buf), 
+                pairingAddr: FfiConverterString.read(from: &buf), 
+                syncAddr: FfiConverterString.read(from: &buf), 
+                clientKeyPem: FfiConverterString.read(from: &buf), 
                 expiresAtMs: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -2354,16 +2498,16 @@ public struct FfiConverterTypeFfiPendingBubble: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPendingBubble {
         return
             try FfiPendingBubble(
-                commandId: FfiConverterString.read(from: &buf),
-                order: FfiConverterUInt64.read(from: &buf),
-                session: FfiConverterString.read(from: &buf),
-                task: FfiConverterString.read(from: &buf),
-                text: FfiConverterString.read(from: &buf),
-                state: FfiConverterTypeFfiBubbleState.read(from: &buf),
-                dependsOn: FfiConverterOptionString.read(from: &buf),
-                taskRev: FfiConverterUInt64.read(from: &buf),
-                blockId: FfiConverterString.read(from: &buf),
-                errorCode: FfiConverterOptionInt32.read(from: &buf),
+                commandId: FfiConverterString.read(from: &buf), 
+                order: FfiConverterUInt64.read(from: &buf), 
+                session: FfiConverterString.read(from: &buf), 
+                task: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                state: FfiConverterTypeFfiBubbleState.read(from: &buf), 
+                dependsOn: FfiConverterOptionString.read(from: &buf), 
+                taskRev: FfiConverterUInt64.read(from: &buf), 
+                blockId: FfiConverterString.read(from: &buf), 
+                errorCode: FfiConverterOptionInt32.read(from: &buf), 
                 errorMessage: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -2445,7 +2589,7 @@ public struct FfiConverterTypeFfiQueuedBubble: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiQueuedBubble {
         return
             try FfiQueuedBubble(
-                bubble: FfiConverterTypeFfiPendingBubble.read(from: &buf),
+                bubble: FfiConverterTypeFfiPendingBubble.read(from: &buf), 
                 draftVersion: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -2575,17 +2719,17 @@ public struct FfiConverterTypeFfiReplicaStats: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReplicaStats {
         return
             try FfiReplicaStats(
-                presentBlocks: FfiConverterUInt64.read(from: &buf),
-                maxOrd: FfiConverterUInt64.read(from: &buf),
-                gapCount: FfiConverterUInt64.read(from: &buf),
-                pendingBubbles: FfiConverterUInt64.read(from: &buf),
-                hasDraft: FfiConverterBool.read(from: &buf),
-                locked: FfiConverterBool.read(from: &buf),
-                ready: FfiConverterBool.read(from: &buf),
-                generation: FfiConverterUInt64.read(from: &buf),
-                seq: FfiConverterUInt64.read(from: &buf),
-                dbBytes: FfiConverterUInt64.read(from: &buf),
-                walBytes: FfiConverterUInt64.read(from: &buf),
+                presentBlocks: FfiConverterUInt64.read(from: &buf), 
+                maxOrd: FfiConverterUInt64.read(from: &buf), 
+                gapCount: FfiConverterUInt64.read(from: &buf), 
+                pendingBubbles: FfiConverterUInt64.read(from: &buf), 
+                hasDraft: FfiConverterBool.read(from: &buf), 
+                locked: FfiConverterBool.read(from: &buf), 
+                ready: FfiConverterBool.read(from: &buf), 
+                generation: FfiConverterUInt64.read(from: &buf), 
+                seq: FfiConverterUInt64.read(from: &buf), 
+                dbBytes: FfiConverterUInt64.read(from: &buf), 
+                walBytes: FfiConverterUInt64.read(from: &buf), 
                 shmBytes: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -2701,13 +2845,13 @@ public struct FfiConverterTypeFfiSendRequest: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSendRequest {
         return
             try FfiSendRequest(
-                commandId: FfiConverterString.read(from: &buf),
-                session: FfiConverterString.read(from: &buf),
-                task: FfiConverterString.read(from: &buf),
-                text: FfiConverterString.read(from: &buf),
-                budgetUnits: FfiConverterUInt64.read(from: &buf),
-                pinnedRunner: FfiConverterString.read(from: &buf),
-                retrySafe: FfiConverterBool.read(from: &buf),
+                commandId: FfiConverterString.read(from: &buf), 
+                session: FfiConverterString.read(from: &buf), 
+                task: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                budgetUnits: FfiConverterUInt64.read(from: &buf), 
+                pinnedRunner: FfiConverterString.read(from: &buf), 
+                retrySafe: FfiConverterBool.read(from: &buf), 
                 expectedDraftVersion: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
@@ -2801,10 +2945,10 @@ public struct FfiConverterTypeFfiSessionDirectory: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSessionDirectory {
         return
             try FfiSessionDirectory(
-                mode: FfiConverterTypeFfiSessionAccessMode.read(from: &buf),
-                sessions: FfiConverterSequenceString.read(from: &buf),
-                policyGeneration: FfiConverterUInt64.read(from: &buf),
-                revokedSessions: FfiConverterSequenceString.read(from: &buf),
+                mode: FfiConverterTypeFfiSessionAccessMode.read(from: &buf), 
+                sessions: FfiConverterSequenceString.read(from: &buf), 
+                policyGeneration: FfiConverterUInt64.read(from: &buf), 
+                revokedSessions: FfiConverterSequenceString.read(from: &buf), 
                 reauthorizedSessions: FfiConverterSequenceString.read(from: &buf)
         )
     }
@@ -2889,9 +3033,9 @@ public struct FfiConverterTypeFfiSessionTask: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSessionTask {
         return
             try FfiSessionTask(
-                taskId: FfiConverterString.read(from: &buf),
-                rev: FfiConverterUInt64.read(from: &buf),
-                state: FfiConverterString.read(from: &buf),
+                taskId: FfiConverterString.read(from: &buf), 
+                rev: FfiConverterUInt64.read(from: &buf), 
+                state: FfiConverterString.read(from: &buf), 
                 submitCommandId: FfiConverterString.read(from: &buf)
         )
     }
@@ -2987,11 +3131,11 @@ public struct FfiConverterTypeFfiSyncMetrics: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSyncMetrics {
         return
             try FfiSyncMetrics(
-                connectMs: FfiConverterUInt64.read(from: &buf),
-                catchupMs: FfiConverterUInt64.read(from: &buf),
-                lastEventLatencyMs: FfiConverterUInt64.read(from: &buf),
-                bytesRx: FfiConverterUInt64.read(from: &buf),
-                bytesTx: FfiConverterUInt64.read(from: &buf),
+                connectMs: FfiConverterUInt64.read(from: &buf), 
+                catchupMs: FfiConverterUInt64.read(from: &buf), 
+                lastEventLatencyMs: FfiConverterUInt64.read(from: &buf), 
+                bytesRx: FfiConverterUInt64.read(from: &buf), 
+                bytesTx: FfiConverterUInt64.read(from: &buf), 
                 reconnectCount: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -3113,15 +3257,15 @@ public struct FfiConverterTypeFfiSyncStatus: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSyncStatus {
         return
             try FfiSyncStatus(
-                connected: FfiConverterBool.read(from: &buf),
-                revoked: FfiConverterBool.read(from: &buf),
-                outcome: FfiConverterTypeFfiSyncOutcome.read(from: &buf),
-                lastSyncMs: FfiConverterUInt64.read(from: &buf),
-                homeId: FfiConverterString.read(from: &buf),
-                homeEpoch: FfiConverterUInt64.read(from: &buf),
-                policyGeneration: FfiConverterUInt64.read(from: &buf),
-                pendingOutboxCount: FfiConverterUInt64.read(from: &buf),
-                lastError: FfiConverterOptionString.read(from: &buf),
+                connected: FfiConverterBool.read(from: &buf), 
+                revoked: FfiConverterBool.read(from: &buf), 
+                outcome: FfiConverterTypeFfiSyncOutcome.read(from: &buf), 
+                lastSyncMs: FfiConverterUInt64.read(from: &buf), 
+                homeId: FfiConverterString.read(from: &buf), 
+                homeEpoch: FfiConverterUInt64.read(from: &buf), 
+                policyGeneration: FfiConverterUInt64.read(from: &buf), 
+                pendingOutboxCount: FfiConverterUInt64.read(from: &buf), 
+                lastError: FfiConverterOptionString.read(from: &buf), 
                 sessionDirectory: FfiConverterOptionTypeFfiSessionDirectory.read(from: &buf)
         )
     }
@@ -3205,8 +3349,8 @@ public struct FfiConverterTypeFfiWipeOutcome: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiWipeOutcome {
         return
             try FfiWipeOutcome(
-                wiped: FfiConverterBool.read(from: &buf),
-                walScrubbed: FfiConverterBool.read(from: &buf),
+                wiped: FfiConverterBool.read(from: &buf), 
+                walScrubbed: FfiConverterBool.read(from: &buf), 
                 staleIgnored: FfiConverterBool.read(from: &buf)
         )
     }
@@ -3233,11 +3377,110 @@ public func FfiConverterTypeFfiWipeOutcome_lower(_ value: FfiWipeOutcome) -> Rus
     return FfiConverterTypeFfiWipeOutcome.lower(value)
 }
 
+
+/**
+ * Bounded report returned by [`WovraReplicaHandle::quiesce`] and [`FfiSyncHandle::quiesce`]
+ * (ADR-002 §3.4) describing whether in-flight operations, object/staging locks, sync tasks,
+ * and `PRAGMA wal_checkpoint(TRUNCATE)` drained cleanly before the background suspension deadline.
+ */
+public struct QuiesceReport {
+    public var drainedCleanly: Bool
+    public var walTruncated: Bool
+    public var cancelledTasks: UInt32
+    public var elapsedMs: UInt64
+    public var reason: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(drainedCleanly: Bool, walTruncated: Bool, cancelledTasks: UInt32, elapsedMs: UInt64, reason: String?) {
+        self.drainedCleanly = drainedCleanly
+        self.walTruncated = walTruncated
+        self.cancelledTasks = cancelledTasks
+        self.elapsedMs = elapsedMs
+        self.reason = reason
+    }
+}
+
+#if compiler(>=6)
+extension QuiesceReport: Sendable {}
+#endif
+
+
+extension QuiesceReport: Equatable, Hashable {
+    public static func ==(lhs: QuiesceReport, rhs: QuiesceReport) -> Bool {
+        if lhs.drainedCleanly != rhs.drainedCleanly {
+            return false
+        }
+        if lhs.walTruncated != rhs.walTruncated {
+            return false
+        }
+        if lhs.cancelledTasks != rhs.cancelledTasks {
+            return false
+        }
+        if lhs.elapsedMs != rhs.elapsedMs {
+            return false
+        }
+        if lhs.reason != rhs.reason {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(drainedCleanly)
+        hasher.combine(walTruncated)
+        hasher.combine(cancelledTasks)
+        hasher.combine(elapsedMs)
+        hasher.combine(reason)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeQuiesceReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> QuiesceReport {
+        return
+            try QuiesceReport(
+                drainedCleanly: FfiConverterBool.read(from: &buf), 
+                walTruncated: FfiConverterBool.read(from: &buf), 
+                cancelledTasks: FfiConverterUInt32.read(from: &buf), 
+                elapsedMs: FfiConverterUInt64.read(from: &buf), 
+                reason: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: QuiesceReport, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.drainedCleanly, into: &buf)
+        FfiConverterBool.write(value.walTruncated, into: &buf)
+        FfiConverterUInt32.write(value.cancelledTasks, into: &buf)
+        FfiConverterUInt64.write(value.elapsedMs, into: &buf)
+        FfiConverterOptionString.write(value.reason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeQuiesceReport_lift(_ buf: RustBuffer) throws -> QuiesceReport {
+    return try FfiConverterTypeQuiesceReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeQuiesceReport_lower(_ value: QuiesceReport) -> RustBuffer {
+    return FfiConverterTypeQuiesceReport.lower(value)
+}
+
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiApprovalVerdict {
-
+    
     case approve
     case deny
 }
@@ -3256,26 +3499,26 @@ public struct FfiConverterTypeFfiApprovalVerdict: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiApprovalVerdict {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .approve
-
+        
         case 2: return .deny
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiApprovalVerdict, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .approve:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .deny:
             writeInt(&buf, Int32(2))
-
+        
         }
     }
 }
@@ -3307,7 +3550,7 @@ extension FfiApprovalVerdict: Equatable, Hashable {}
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiBlockAuthor {
-
+    
     case unspecified
     case user
     case agent
@@ -3327,32 +3570,32 @@ public struct FfiConverterTypeFfiBlockAuthor: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBlockAuthor {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .unspecified
-
+        
         case 2: return .user
-
+        
         case 3: return .agent
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiBlockAuthor, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .unspecified:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .user:
             writeInt(&buf, Int32(2))
-
-
+        
+        
         case .agent:
             writeInt(&buf, Int32(3))
-
+        
         }
     }
 }
@@ -3384,7 +3627,7 @@ extension FfiBlockAuthor: Equatable, Hashable {}
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiBlockChangeKind {
-
+    
     case inserted
     case updated
     case deleted
@@ -3405,38 +3648,38 @@ public struct FfiConverterTypeFfiBlockChangeKind: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBlockChangeKind {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .inserted
-
+        
         case 2: return .updated
-
+        
         case 3: return .deleted
-
+        
         case 4: return .evicted
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiBlockChangeKind, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .inserted:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .updated:
             writeInt(&buf, Int32(2))
-
-
+        
+        
         case .deleted:
             writeInt(&buf, Int32(3))
-
-
+        
+        
         case .evicted:
             writeInt(&buf, Int32(4))
-
+        
         }
     }
 }
@@ -3468,7 +3711,7 @@ extension FfiBlockChangeKind: Equatable, Hashable {}
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiBubbleState {
-
+    
     case saved
     case sent
     case accepted
@@ -3491,50 +3734,50 @@ public struct FfiConverterTypeFfiBubbleState: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBubbleState {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .saved
-
+        
         case 2: return .sent
-
+        
         case 3: return .accepted
-
+        
         case 4: return .rejected
-
+        
         case 5: return .withdrawn
-
+        
         case 6: return .needsReview
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiBubbleState, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .saved:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .sent:
             writeInt(&buf, Int32(2))
-
-
+        
+        
         case .accepted:
             writeInt(&buf, Int32(3))
-
-
+        
+        
         case .rejected:
             writeInt(&buf, Int32(4))
-
-
+        
+        
         case .withdrawn:
             writeInt(&buf, Int32(5))
-
-
+        
+        
         case .needsReview:
             writeInt(&buf, Int32(6))
-
+        
         }
     }
 }
@@ -3566,7 +3809,7 @@ extension FfiBubbleState: Equatable, Hashable {}
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiCancelOutcome {
-
+    
     case withdrawn
     case queued
     case notFound
@@ -3586,32 +3829,32 @@ public struct FfiConverterTypeFfiCancelOutcome: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCancelOutcome {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .withdrawn
-
+        
         case 2: return .queued
-
+        
         case 3: return .notFound
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiCancelOutcome, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .withdrawn:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .queued:
             writeInt(&buf, Int32(2))
-
-
+        
+        
         case .notFound:
             writeInt(&buf, Int32(3))
-
+        
         }
     }
 }
@@ -3642,8 +3885,8 @@ extension FfiCancelOutcome: Equatable, Hashable {}
 
 public enum FfiError: Swift.Error {
 
-
-
+    
+    
     case Corrupt(message: String
     )
     case NewerVersion(found: UInt64, supported: UInt64
@@ -3677,6 +3920,7 @@ public enum FfiError: Swift.Error {
     case VersionConflict(currentRev: UInt64, message: String
     )
     case NotCachedOffline
+    case Quiesced
 }
 
 
@@ -3690,14 +3934,14 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
 
+        
 
-
-
+        
         case 1: return .Corrupt(
             message: try FfiConverterString.read(from: &buf)
             )
         case 2: return .NewerVersion(
-            found: try FfiConverterUInt64.read(from: &buf),
+            found: try FfiConverterUInt64.read(from: &buf), 
             supported: try FfiConverterUInt64.read(from: &buf)
             )
         case 3: return .Locked
@@ -3738,10 +3982,11 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
             message: try FfiConverterString.read(from: &buf)
             )
         case 18: return .VersionConflict(
-            currentRev: try FfiConverterUInt64.read(from: &buf),
+            currentRev: try FfiConverterUInt64.read(from: &buf), 
             message: try FfiConverterString.read(from: &buf)
             )
         case 19: return .NotCachedOffline
+        case 20: return .Quiesced
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -3750,101 +3995,105 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
     public static func write(_ value: FfiError, into buf: inout [UInt8]) {
         switch value {
 
+        
 
-
-
-
+        
+        
         case let .Corrupt(message):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .NewerVersion(found,supported):
             writeInt(&buf, Int32(2))
             FfiConverterUInt64.write(found, into: &buf)
             FfiConverterUInt64.write(supported, into: &buf)
-
-
+            
+        
         case .Locked:
             writeInt(&buf, Int32(3))
-
-
+        
+        
         case .OnlineOnly:
             writeInt(&buf, Int32(4))
-
-
+        
+        
         case .IdReused:
             writeInt(&buf, Int32(5))
-
-
+        
+        
         case let .Invalid(message):
             writeInt(&buf, Int32(6))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .Storage(message):
             writeInt(&buf, Int32(7))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case .Closed:
             writeInt(&buf, Int32(8))
-
-
+        
+        
         case let .DiskFull(message):
             writeInt(&buf, Int32(9))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .PermissionDenied(message):
             writeInt(&buf, Int32(10))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .SessionLocked(session):
             writeInt(&buf, Int32(11))
             FfiConverterString.write(session, into: &buf)
-
-
+            
+        
         case let .TlsUntrusted(message):
             writeInt(&buf, Int32(12))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .OfflineGrantExpired(message):
             writeInt(&buf, Int32(13))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .DeviceRevoked(message):
             writeInt(&buf, Int32(14))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .ReverifyRequired(message):
             writeInt(&buf, Int32(15))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .Network(message):
             writeInt(&buf, Int32(16))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .PairingFailed(message):
             writeInt(&buf, Int32(17))
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case let .VersionConflict(currentRev,message):
             writeInt(&buf, Int32(18))
             FfiConverterUInt64.write(currentRev, into: &buf)
             FfiConverterString.write(message, into: &buf)
-
-
+            
+        
         case .NotCachedOffline:
             writeInt(&buf, Int32(19))
-
+        
+        
+        case .Quiesced:
+            writeInt(&buf, Int32(20))
+        
         }
     }
 }
@@ -3883,7 +4132,7 @@ extension FfiError: Foundation.LocalizedError {
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiNext {
-
+    
     case idle
     case changed(feed: String, session: String?, fullReload: Bool, itemsChanged: Bool, changes: [FfiBlockChange], anyBeforeViewport: Bool
     )
@@ -3911,37 +4160,37 @@ public struct FfiConverterTypeFfiNext: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiNext {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .idle
-
+        
         case 2: return .changed(feed: try FfiConverterString.read(from: &buf), session: try FfiConverterOptionString.read(from: &buf), fullReload: try FfiConverterBool.read(from: &buf), itemsChanged: try FfiConverterBool.read(from: &buf), changes: try FfiConverterSequenceTypeFfiBlockChange.read(from: &buf), anyBeforeViewport: try FfiConverterBool.read(from: &buf)
         )
-
+        
         case 3: return .behind(feed: try FfiConverterString.read(from: &buf)
         )
-
+        
         case 4: return .intent(commandId: try FfiConverterString.read(from: &buf)
         )
-
+        
         case 5: return .locked(feed: try FfiConverterString.read(from: &buf)
         )
-
+        
         case 6: return .deviceRevoked
-
+        
         case 7: return .outdatedHome
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiNext, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .idle:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case let .changed(feed,session,fullReload,itemsChanged,changes,anyBeforeViewport):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(feed, into: &buf)
@@ -3950,30 +4199,30 @@ public struct FfiConverterTypeFfiNext: FfiConverterRustBuffer {
             FfiConverterBool.write(itemsChanged, into: &buf)
             FfiConverterSequenceTypeFfiBlockChange.write(changes, into: &buf)
             FfiConverterBool.write(anyBeforeViewport, into: &buf)
-
-
+            
+        
         case let .behind(feed):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(feed, into: &buf)
-
-
+            
+        
         case let .intent(commandId):
             writeInt(&buf, Int32(4))
             FfiConverterString.write(commandId, into: &buf)
-
-
+            
+        
         case let .locked(feed):
             writeInt(&buf, Int32(5))
             FfiConverterString.write(feed, into: &buf)
-
-
+            
+        
         case .deviceRevoked:
             writeInt(&buf, Int32(6))
-
-
+        
+        
         case .outdatedHome:
             writeInt(&buf, Int32(7))
-
+        
         }
     }
 }
@@ -4005,7 +4254,7 @@ extension FfiNext: Equatable, Hashable {}
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiSessionAccessMode {
-
+    
     case all
     case only
 }
@@ -4024,26 +4273,26 @@ public struct FfiConverterTypeFfiSessionAccessMode: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSessionAccessMode {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .all
-
+        
         case 2: return .only
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiSessionAccessMode, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .all:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .only:
             writeInt(&buf, Int32(2))
-
+        
         }
     }
 }
@@ -4075,7 +4324,7 @@ extension FfiSessionAccessMode: Equatable, Hashable {}
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiSyncEvent {
-
+    
     case blocksChanged(session: String, maxOrd: UInt64, generation: UInt64
     )
     case sessionRevoked(session: String, reason: String, policyGeneration: UInt64
@@ -4103,64 +4352,64 @@ public struct FfiConverterTypeFfiSyncEvent: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSyncEvent {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .blocksChanged(session: try FfiConverterString.read(from: &buf), maxOrd: try FfiConverterUInt64.read(from: &buf), generation: try FfiConverterUInt64.read(from: &buf)
         )
-
+        
         case 2: return .sessionRevoked(session: try FfiConverterString.read(from: &buf), reason: try FfiConverterString.read(from: &buf), policyGeneration: try FfiConverterUInt64.read(from: &buf)
         )
-
+        
         case 3: return .deviceRevoked(reason: try FfiConverterString.read(from: &buf)
         )
-
+        
         case 4: return .disconnected(reason: try FfiConverterString.read(from: &buf)
         )
-
+        
         case 5: return .approvalsUpdated
-
+        
         case 6: return .outboxUpdated(session: try FfiConverterString.read(from: &buf)
         )
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiSyncEvent, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case let .blocksChanged(session,maxOrd,generation):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(session, into: &buf)
             FfiConverterUInt64.write(maxOrd, into: &buf)
             FfiConverterUInt64.write(generation, into: &buf)
-
-
+            
+        
         case let .sessionRevoked(session,reason,policyGeneration):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(session, into: &buf)
             FfiConverterString.write(reason, into: &buf)
             FfiConverterUInt64.write(policyGeneration, into: &buf)
-
-
+            
+        
         case let .deviceRevoked(reason):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(reason, into: &buf)
-
-
+            
+        
         case let .disconnected(reason):
             writeInt(&buf, Int32(4))
             FfiConverterString.write(reason, into: &buf)
-
-
+            
+        
         case .approvalsUpdated:
             writeInt(&buf, Int32(5))
-
-
+        
+        
         case let .outboxUpdated(session):
             writeInt(&buf, Int32(6))
             FfiConverterString.write(session, into: &buf)
-
+            
         }
     }
 }
@@ -4192,7 +4441,7 @@ extension FfiSyncEvent: Equatable, Hashable {}
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiSyncOutcome {
-
+    
     case complete
     case incomplete
     case failed
@@ -4212,32 +4461,32 @@ public struct FfiConverterTypeFfiSyncOutcome: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSyncOutcome {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
+        
         case 1: return .complete
-
+        
         case 2: return .incomplete
-
+        
         case 3: return .failed
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: FfiSyncOutcome, into buf: inout [UInt8]) {
         switch value {
-
-
+        
+        
         case .complete:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .incomplete:
             writeInt(&buf, Int32(2))
-
-
+        
+        
         case .failed:
             writeInt(&buf, Int32(3))
-
+        
         }
     }
 }
@@ -4664,6 +4913,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_get_session_directory() != 43316) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wovra_ffi_checksum_method_ffisynchandle_is_quiesced() != 25030) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_list_approvals() != 39926) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4676,7 +4928,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_poll_events() != 53681) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wovra_ffi_checksum_method_ffisynchandle_quiesce() != 32795) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_reconnect_if_needed() != 54131) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_wovra_ffi_checksum_method_ffisynchandle_resume_from_quiesce() != 17673) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_set_active_session() != 27515) {
@@ -4727,6 +4985,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_get_cached_object_diff() != 22879) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_is_quiesced() != 63805) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_list_approvals() != 60779) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4739,10 +5000,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_page() != 24599) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_quiesce() != 54854) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_receive() != 26513) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_receive_at_viewport() != 23706) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_resume_from_quiesce() != 12382) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_save_draft() != 1769) {

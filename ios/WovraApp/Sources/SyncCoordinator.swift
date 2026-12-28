@@ -145,6 +145,15 @@ final class SyncCoordinator {
     private(set) var incompleteSyncRetryCount: UInt64 = 0
     private(set) var proactiveGrantRenewalCount: UInt64 = 0
 
+    /// Background quiesce & foreground resume lifecycle state (ADR-002 §3.4).
+    static let defaultBackgroundQuiesceDeadlineMs: UInt64 = 4_000
+    var backgroundQuiesceDeadlineMs: UInt64 = SyncCoordinator.defaultBackgroundQuiesceDeadlineMs
+    private(set) var isQuiesced: Bool = false
+    private var quiescedViaTransport: Bool = false
+    private(set) var lastQuiesceReport: QuiesceReportSnapshot?
+    private(set) var quiesceCount: Int = 0
+    private(set) var resumeFromQuiesceCount: Int = 0
+
     /// Proactive online renewal lead time before offline grant expires (default 60s; configurable in tests — R3 P1-1).
     var offlineGrantRenewalLeadMs: UInt64 = 60_000
 
@@ -387,6 +396,14 @@ final class SyncCoordinator {
         }
     }
 
+    func handleSceneWillEnterForeground() async {
+        if isQuiesced {
+            await resumeFromBackgroundQuiesce()
+        } else {
+            _ = await verifyOfflineGrantNow()
+        }
+    }
+
     func handleSceneDidBecomeActive() {
         if let pending = pendingRevocationCleanup, pending.isPending {
             Task { @MainActor [weak self] in
@@ -400,6 +417,9 @@ final class SyncCoordinator {
         // so an old foreground task for A NEVER touches B after re-pairing!
         Task { @MainActor [weak self] in
             guard let self else { return }
+            if self.isQuiesced {
+                await self.resumeFromBackgroundQuiesce()
+            }
             let fgOwnerKey = self.currentOwnerStorageKey
             let fgIdGen = self.identityGeneration
             if !self.pendingSessionWipes(forStorageKey: fgOwnerKey).isEmpty {
@@ -424,9 +444,111 @@ final class SyncCoordinator {
         }
     }
 
-    func handleSceneDidEnterBackground() {
+    func stopBackgroundTimersForSuspension() {
         stopForegroundEventPolling()
         stopAutoReconnectLoop()
+        stopOfflineGrantTimer()
+    }
+
+    func handleSceneDidEnterBackground(onComplete: (() -> Void)? = nil) {
+        stopBackgroundTimersForSuspension()
+        Task { @MainActor [weak self] in
+            defer { onComplete?() }
+            guard let self else { return }
+            _ = await self.quiesceForBackground()
+        }
+    }
+
+    /// Full-resource awaitable quiesce for iOS background suspension (`0xdead10cc` protection, ADR-002 §3.4).
+    @discardableResult
+    func quiesceForBackground(deadlineMs: UInt64? = nil) async -> QuiesceReportSnapshot? {
+        let dl = deadlineMs ?? backgroundQuiesceDeadlineMs
+        stopBackgroundTimersForSuspension()
+
+        // Let any in-flight security revocation wipe finish committing before quiescing & truncating WAL.
+        let inFlightWipes = Array(pendingWipeSerialTails.values)
+        for wipeTask in inFlightWipes {
+            await wipeTask.value
+        }
+
+        let hadTransport = isConnectedToTransport
+        do {
+            let report: QuiesceReportSnapshot
+            if hadTransport {
+                report = try await transport.quiesce(deadlineMs: dl)
+                // Ensure local ReplicaService is also quiesced when running under a mock transport.
+                if !replicaService.isQuiesced {
+                    _ = try await replicaService.quiesce(deadlineMs: dl)
+                }
+            } else {
+                report = try await replicaService.quiesce(deadlineMs: dl)
+            }
+            quiescedViaTransport = hadTransport
+            isQuiesced = true
+            isConnectedToTransport = false
+            lastQuiesceReport = report
+            quiesceCount += 1
+            return report
+        } catch {
+            quiescedViaTransport = hadTransport
+            isQuiesced = true
+            isConnectedToTransport = false
+            let fallback = QuiesceReportSnapshot(
+                drainedCleanly: false,
+                walTruncated: false,
+                cancelledTasks: 0,
+                elapsedMs: 0,
+                reason: LiveFfiErrorMapper.map(error).localizedDescription
+            )
+            lastQuiesceReport = fallback
+            quiesceCount += 1
+            return fallback
+        }
+    }
+
+    /// Re-opens local SQLite replica and re-verifies authorization / offline grant on foreground return (ADR-002 §3.4).
+    func resumeFromBackgroundQuiesce() async {
+        guard isQuiesced else {
+            _ = await verifyOfflineGrantNow()
+            return
+        }
+        let usedTransport = quiescedViaTransport
+        quiescedViaTransport = false
+        do {
+            if usedTransport {
+                try await transport.resumeFromQuiesce()
+                if replicaService.isQuiesced {
+                    try await replicaService.resumeFromQuiesce()
+                }
+            } else {
+                try await replicaService.resumeFromQuiesce()
+            }
+            isQuiesced = false
+            resumeFromQuiesceCount += 1
+            _ = await verifyOfflineGrantNow()
+        } catch {
+            let mapped = LiveFfiErrorMapper.map(error, defaultSession: activeSession)
+            if replicaService.isQuiesced {
+                try? await replicaService.resumeFromQuiesce()
+            }
+            isQuiesced = false
+            resumeFromQuiesceCount += 1
+            switch mapped {
+            case .deviceRevoked(let msg):
+                await handleDeviceRevocation(reason: msg)
+            case .reverifyRequired(let msg):
+                triggerReverifyRequiredLockout(reason: msg)
+            case .offlineGrantExpired(let exp, let gen, _):
+                triggerOfflineGrantLockout(
+                    expiresAtMs: exp > 0 ? exp : offlineGrantExpiresAtMs,
+                    policyGeneration: gen > 0 ? gen : offlineGrantPolicyGeneration
+                )
+            case .network:
+                _ = await verifyOfflineGrantNow()
+            default:
+                _ = await verifyOfflineGrantNow()
+            }
+        }
     }
 
     // MARK: - Real-Time Offline Grant Expiry Enforcement (Gate 2 R2 P0-2)
