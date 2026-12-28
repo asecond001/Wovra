@@ -13,9 +13,9 @@ use std::{
 };
 use wovra_m1::{
     AcpAdapter, AcpConfig, AdapterInfo, AdapterSettings, AgentAdapter, AgentEngineKind, AgentTurnRequest,
-    AgentTurnResult, ClaudeAdapter, ClaudeConfig, CodexAdapter, CodexConfig, EngineConfig, EngineSpec, ErrorCode,
-    GraphStatus, M1Engine, M1Error, NewTask, NodeStatus, RunLimits, TaskGraph, TurnControl, codex::RunContext,
-    discover_all_adapters,
+    AgentTurnResult, ClaudeAdapter, ClaudeConfig, CodexAdapter, CodexConfig, EngineConfig, EngineSpec,
+    ErrorCode, GraphStatus, M1Engine, M1Error, NewTask, NodeStatus, RunLimits, TaskGraph, TurnControl,
+    codex::RunContext, discover_all_adapters,
 };
 
 const KEY: &str = "sk-ant-api03-0123456789abcdefghijkl";
@@ -86,7 +86,11 @@ fn agent(f: &Fixture, capabilities: &str, body: &str) -> AcpConfig {
 }
 
 fn no_claude(f: &Fixture) -> ClaudeConfig {
-    ClaudeConfig { binary: Some(f.dir.join("no-claude")), auth_home: Some(f.dir.join("no-auth")), ..Default::default() }
+    ClaudeConfig {
+        binary: Some(f.dir.join("no-claude")),
+        auth_home: Some(f.dir.join("no-auth")),
+        ..Default::default()
+    }
 }
 
 fn with_acp(f: &Fixture, acp: AcpConfig) -> Arc<M1Engine> {
@@ -208,7 +212,8 @@ done()";
 
     // Nothing of the host's environment, the protected file or the login copy is there.
     let env = log.lines().find(|l| l.starts_with("env ")).unwrap();
-    let names = "['AGENT_KEY', 'HOME', 'LANG', 'PATH', 'PWD', 'PYTHONDONTWRITEBYTECODE', 'SHLVL', 'TMPDIR', '_'";
+    let names =
+        "['AGENT_KEY', 'HOME', 'LANG', 'PATH', 'PWD', 'PYTHONDONTWRITEBYTECODE', 'SHLVL', 'TMPDIR', '_'";
     assert!(env.contains(names) && env.contains("/agent/home") && env.contains("['a.txt']"), "{env}");
     assert_eq!(f.git(&["status", "--porcelain"]), "", "the user's workspace is untouched");
     assert_eq!(code(e.steer_node("g", "w", "late")), ErrorCode::TurnNotActive);
@@ -219,11 +224,17 @@ fn a_session_is_resumed_or_refused_but_never_replaced() {
     let f = fixture(&[("a.txt", "a\n")]);
     let e = with_acp(&f, agent(&f, ALL, "say('continued ' + SESSION)\ndone()"));
     let (g, log, _) = run(&f, &e, acp_spec(Some("sess-old")), None);
-    assert_eq!((g.nodes[0].status, g.nodes[0].summary.as_str()), (NodeStatus::Completed, "continued sess-old"));
+    assert_eq!(
+        (g.nodes[0].status, g.nodes[0].summary.as_str()),
+        (NodeStatus::Completed, "continued sess-old")
+    );
     assert_eq!(received(&log), ["initialize", "session/resume", "session/prompt"]);
 
     // Both the explicit and the standard way of not offering it.
-    for init in [format!("{{'protocolVersion': 1, 'capabilities': {NONE}}}"), "{'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}".into()] {
+    for init in [
+        format!("{{'protocolVersion': 1, 'capabilities': {NONE}}}"),
+        "{'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}".into(),
+    ] {
         let f = fixture(&[("a.txt", "a\n")]);
         let e = with_acp(&f, agent_with(&f, &init, "write('a.txt', 'x')\ndone()"));
         let (g, log, _) = run(&f, &e, acp_spec(Some("sess-old")), Some("echo CHECK-RAN"));
@@ -262,7 +273,10 @@ fn missing_abilities_are_refused_and_nothing_is_sent() {
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
     let refused = refused.into_inner().unwrap();
     assert_eq!(refused.len(), 1);
-    assert_eq!((refused[0].code(), refused[0].message()), (ErrorCode::CapabilityUnsupported, "the agent does not support \"steer\""));
+    assert_eq!(
+        (refused[0].code(), refused[0].message()),
+        (ErrorCode::CapabilityUnsupported, "the agent does not support \"steer\"")
+    );
     assert_eq!(received(&e.node_log("g", "w").unwrap()), ["initialize", "session/new", "session/prompt"]);
 
     let f = fixture(&[]);
@@ -277,7 +291,9 @@ fn missing_abilities_are_refused_and_nothing_is_sent() {
     });
     assert_eq!(result.unwrap().session_id.as_deref(), Some("sess-1"));
     assert_eq!(answers.len(), 1);
-    assert!(answers[0].0 == ErrorCode::CapabilityUnsupported && !answers[0].1.cancel && answers[0].1.streaming);
+    assert!(
+        answers[0].0 == ErrorCode::CapabilityUnsupported && !answers[0].1.cancel && answers[0].1.streaming
+    );
     assert!(!log.contains("session/cancel"));
 
     let request = AgentTurnRequest { model: Some("m".into()), ..Default::default() };
@@ -332,7 +348,8 @@ time.sleep(300)";
                     }
                 })
             });
-            let found = wait_for("the agent", || Some(pids.lock().unwrap().clone()).filter(|p| !p.is_empty()));
+            let found =
+                wait_for("the agent", || Some(pids.lock().unwrap().clone()).filter(|p| !p.is_empty()));
             assert!(found.split(' ').all(alive), "{found}");
             let g = e.discard_node("g", "w").unwrap();
             assert_eq!(g.nodes[0].status, NodeStatus::Discarded);
@@ -366,15 +383,24 @@ fn only_a_valid_final_answer_counts_whatever_the_exit_code() {
         ("raw('not json')\ndone()", "ERR_ACP_PROTOCOL"),
         ("raw(json.dumps({'id': ask['id'], 'result': {'stopReason': 'end_turn'}}))", "ERR_ACP_PROTOCOL"),
         ("raw('[]')\ndone()", "ERR_ACP_PROTOCOL"),
-        ("send(id=ask['id'], result={'stopReason': 'end_turn'}, error={'code': 1, 'message': 'x'})", "ERR_ACP_PROTOCOL"),
+        (
+            "send(id=ask['id'], result={'stopReason': 'end_turn'}, error={'code': 1, 'message': 'x'})",
+            "ERR_ACP_PROTOCOL",
+        ),
         ("send(id=99, result={'stopReason': 'end_turn'})", "ERR_ACP_PROTOCOL"),
         ("reply(ask, {})", "ERR_ACP_PROTOCOL"),
         ("done('something_new')", "ERR_ACP_PROTOCOL"),
         ("send(id=ask['id'], error={'message': 'no code'})", "ERR_ACP_PROTOCOL"),
-        ("send(method='session/update', params={'sessionId': 'other', 'update': {'sessionUpdate': 'plan'}})\ndone()", "ERR_ACP_PROTOCOL"),
+        (
+            "send(method='session/update', params={'sessionId': 'other', 'update': {'sessionUpdate': 'plan'}})\ndone()",
+            "ERR_ACP_PROTOCOL",
+        ),
         ("done()\ndone()", "ERR_ACP_PROTOCOL"),
         ("done()\nraw('trailing')", "ERR_ACP_PROTOCOL"),
-        ("send(id=ask['id'], error={'code': -32603, 'message': 'model gone'})", "ERR_ACP_FAILED: session/prompt failed with -32603: model gone"),
+        (
+            "send(id=ask['id'], error={'code': -32603, 'message': 'model gone'})",
+            "ERR_ACP_FAILED: session/prompt failed with -32603: model gone",
+        ),
         ("done('refusal')", "ERR_ACP_FAILED: the agent stopped early: refusal"),
         ("done('cancelled')", "ERR_ACP_FAILED: the agent stopped early: cancelled"),
         ("done()\nsys.exit(3)", "ERR_ACP_FAILED: the agent exited with Some(3)"),
@@ -405,7 +431,10 @@ fn an_agent_that_does_not_leave_after_its_answer_is_stopped() {
 fn a_run_that_never_reached_the_prompt_costs_nothing() {
     let ok = "{'protocolVersion': 1}";
     let cases = [
-        ("{'protocolVersion': 1, 'requiredCapabilities': ['steer', 'teleport']}", "ERR_CAPABILITY_UNSUPPORTED: the agent does not support \"teleport\""),
+        (
+            "{'protocolVersion': 1, 'requiredCapabilities': ['steer', 'teleport']}",
+            "ERR_CAPABILITY_UNSUPPORTED: the agent does not support \"teleport\"",
+        ),
         ("{'protocolVersion': 2}", "ERR_ACP_PROTOCOL"),
         ("sys.exit(0)", "ERR_ACP_PROTOCOL"),
         ("sys.exit(5)", "ERR_ACP_FAILED"),
@@ -422,7 +451,13 @@ fn a_run_that_never_reached_the_prompt_costs_nothing() {
     let acp = agent_with(&f, ok, "done()");
     let bin = acp.binary.clone().unwrap();
     let text = fs::read_to_string(&bin).unwrap();
-    script(&bin, &text.replace(r#"reply(m, {"sessionId": SESSION})"#, "send(id=m['id'], error={'code': -32000, 'message': 'log in'})"));
+    script(
+        &bin,
+        &text.replace(
+            r#"reply(m, {"sessionId": SESSION})"#,
+            "send(id=m['id'], error={'code': -32000, 'message': 'log in'})",
+        ),
+    );
     let e = with_acp(&f, acp);
     let expect = |g: TaskGraph, code: &str| {
         assert!(g.nodes[0].summary.starts_with(code), "{}", g.nodes[0].summary);
@@ -463,8 +498,15 @@ done()"
     let e = with_acp(&f, agent(&f, ALL, &body));
     let (g, log, events) = run(&f, &e, acp_spec(None), None);
     let n = &g.nodes[0];
-    assert_eq!((n.status, n.summary.as_str()), (NodeStatus::Completed, "final [redacted] ([redacted]"), "{log}");
-    assert!(events.contains("key [redacted] and [redacted] end") && events.contains("tool_call: run [redacted]"), "{events}");
+    assert_eq!(
+        (n.status, n.summary.as_str()),
+        (NodeStatus::Completed, "final [redacted] ([redacted]"),
+        "{log}"
+    );
+    assert!(
+        events.contains("key [redacted] and [redacted] end") && events.contains("tool_call: run [redacted]"),
+        "{events}"
+    );
     for text in [&n.summary, &log, &events] {
         for gone in ["0123456789", "FakeLogin", "WithoutShape", "abcdefgh", "MII"] {
             assert!(!text.contains(gone), "{gone} in {text}");
@@ -529,7 +571,10 @@ done()",
     let e = with_acp(&f, agent(&f, ALL, &body));
     let (g, log, _) = run(&f, &e, acp_spec(None), Some("echo CHECK-RAN"));
     assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{}", g.nodes[0].summary);
-    assert!(log.matches(" refused").count() == 5 && !log.contains("WORKED") && !log.contains(MARKER), "{log}");
+    assert!(
+        log.matches(" refused").count() == 5 && !log.contains("WORKED") && !log.contains(MARKER),
+        "{log}"
+    );
     assert!(!f.dir.join("escaped").exists() && fs::read_to_string(f.repo.join("a.txt")).unwrap() == "a\n");
 }
 
@@ -558,13 +603,21 @@ done()";
     let refused = |c: &str| format!("{c} reject_once-id");
     assert_eq!(
         decisions,
-        ["announced allow_once-id", &refused("shell"), &refused("outside"), &refused("up"), &refused("unknown"), "file -32601"]
+        [
+            "announced allow_once-id",
+            &refused("shell"),
+            &refused("outside"),
+            &refused("up"),
+            &refused("unknown"),
+            "file -32601"
+        ]
     );
 }
 
 // ------------------------------------------------------------------- Claude Code
 
-const DONE: &str = r#"say '{"type":"result","subtype":"success","is_error":false,"result":"finished","session_id":"s1"}'"#;
+const DONE: &str =
+    r#"say '{"type":"result","subtype":"success","is_error":false,"result":"finished","session_id":"s1"}'"#;
 
 /// Installs a fake Claude Code whose behaviour is `body`.
 fn claude(f: &Fixture, body: &str) -> ClaudeConfig {
@@ -607,14 +660,27 @@ fn claude_gets_a_private_home_and_the_prompt_on_stdin_only() {
     let (g, log, events) = run(&f, &e, claude_spec(), None);
     let n = &g.nodes[0];
     assert_eq!(n.status, NodeStatus::Completed, "{} {log}", n.summary);
-    assert_eq!((n.summary.as_str(), &n.changed_files[..], spent(&g)), ("finished", &["a.txt".to_owned()][..], (10, 0, 0)));
+    assert_eq!(
+        (n.summary.as_str(), &n.changed_files[..], spent(&g)),
+        ("finished", &["a.txt".to_owned()][..], (10, 0, 0))
+    );
     assert_eq!(events, "system.init: \nassistant: looking Edit a.txt\nresult.success: finished\n");
 
     let args = log.lines().find(|l| l.contains("[env] args=")).unwrap();
-    for wanted in ["--print", "--output-format stream-json", "--verbose", "--permission-mode acceptEdits", "--restricted", "--tools Read,Edit,Write,Glob,Grep"] {
+    for wanted in [
+        "--print",
+        "--output-format stream-json",
+        "--verbose",
+        "--permission-mode acceptEdits",
+        "--restricted",
+        "--tools Read,Edit,Write,Glob,Grep",
+    ] {
         assert!(args.contains(wanted), "{wanted} in {args}");
     }
-    assert!(!args.contains("PROMPT-TEXT-42") && !args.contains("dangerously") && !args.contains("--no-chrome"), "{args}");
+    assert!(
+        !args.contains("PROMPT-TEXT-42") && !args.contains("dangerously") && !args.contains("--no-chrome"),
+        "{args}"
+    );
     let real_home = std::env::var("HOME").unwrap();
     for name in ["HOME", "CLAUDE_CONFIG_DIR", "TMPDIR", "CLAUDE_CODE_TMPDIR"] {
         let line = log.lines().find(|l| l.starts_with(&format!("{name}="))).unwrap();
@@ -633,8 +699,15 @@ fn claude_succeeds_only_with_a_final_result() {
         (r#"say '{"type":"assistant","message":{"content":[]}}'"#.into(), "ERR_CLAUDE_PROTOCOL"),
         (format!("say 'not json'\n{DONE}"), "ERR_CLAUDE_PROTOCOL"),
         (format!("{DONE}\nsay '{{\"type\":\"user\"}}'"), "ERR_CLAUDE_PROTOCOL"),
-        (r#"say '{"type":"result","subtype":"success","is_error":true,"result":"no credit left"}'"#.into(), "ERR_CLAUDE_FAILED: success: no credit left"),
-        (r#"say '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["lost"]}'"#.into(), "ERR_CLAUDE_FAILED: error_during_execution: lost"),
+        (
+            r#"say '{"type":"result","subtype":"success","is_error":true,"result":"no credit left"}'"#.into(),
+            "ERR_CLAUDE_FAILED: success: no credit left",
+        ),
+        (
+            r#"say '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["lost"]}'"#
+                .into(),
+            "ERR_CLAUDE_FAILED: error_during_execution: lost",
+        ),
         (format!("{DONE}\nexit 3"), "ERR_CLAUDE_FAILED: claude exited with Some(3)"),
     ];
     for (body, expected) in cases {
@@ -644,7 +717,11 @@ fn claude_succeeds_only_with_a_final_result() {
         let n = &g.nodes[0];
         assert!(n.summary.starts_with(expected), "{body}: {}", n.summary);
         assert!(n.candidate_commit.is_none() && !log.contains("CHECK-RAN"), "{body}");
-        assert_eq!((g.status, spent(&g)), (GraphStatus::Failed, (10, 0, 0)), "the engine ran, so it is charged");
+        assert_eq!(
+            (g.status, spent(&g)),
+            (GraphStatus::Failed, (10, 0, 0)),
+            "the engine ran, so it is charged"
+        );
     }
 }
 
@@ -653,12 +730,20 @@ fn claude_succeeds_only_with_a_final_result() {
 fn a_claude_success_without_its_result_text_is_refused_before_any_check() {
     let run_with = |field: &str| {
         let f = fixture(&[("a.txt", "a\n")]);
-        let event = format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"s1"{field}}}"#);
+        let event =
+            format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"s1"{field}}}"#);
         let e = with_claude(&f, claude(&f, &format!("echo x > a.txt\nsay '{event}'")));
         let (g, log, _) = run(&f, &e, claude_spec(), Some("echo CHECK-RAN"));
         (g, log.contains("CHECK-RAN"))
     };
-    for field in ["", r#","result":42"#, r#","result":{"text":"finished"}"#, r#","result":null"#, r#","result":["finished"]"#, r#","result":true"#] {
+    for field in [
+        "",
+        r#","result":42"#,
+        r#","result":{"text":"finished"}"#,
+        r#","result":null"#,
+        r#","result":["finished"]"#,
+        r#","result":true"#,
+    ] {
         let (g, checked) = run_with(field);
         let n = &g.nodes[0];
         assert!(n.summary.starts_with("ERR_CLAUDE_PROTOCOL"), "{field:?}: {}", n.summary);
@@ -667,7 +752,10 @@ fn a_claude_success_without_its_result_text_is_refused_before_any_check() {
     }
     // The same event with its text passes and is checked, so the field made the difference.
     let (g, checked) = run_with(r#","result":"finished""#);
-    assert_eq!((g.nodes[0].status, g.nodes[0].summary.as_str(), checked), (NodeStatus::Completed, "finished", true));
+    assert_eq!(
+        (g.nodes[0].status, g.nodes[0].summary.as_str(), checked),
+        (NodeStatus::Completed, "finished", true)
+    );
 }
 
 #[test]
@@ -768,7 +856,8 @@ fn a_claude_home_that_cannot_be_removed_stops_the_attempt() {
 fn claude_without_a_program_or_login_costs_nothing() {
     let f = fixture(&[("a.txt", "a\n")]);
     let config = claude(&f, &format!("echo x > a.txt\n{DONE}"));
-    let (bin, login) = (config.binary.clone().unwrap(), config.auth_home.clone().unwrap().join(".credentials.json"));
+    let (bin, login) =
+        (config.binary.clone().unwrap(), config.auth_home.clone().unwrap().join(".credentials.json"));
     let away = f.dir.join("away");
     let e = with_claude(&f, config);
     create(&f, &e, claude_spec(), None);
@@ -812,7 +901,8 @@ fn claude_and_codex_state_what_they_cannot_do() {
         s.spawn(|| {
             e.run_graph_with_stream("g", |_, ev| {
                 if let Some(p) = ev.preview.strip_prefix("pids ") {
-                    *seen.lock().unwrap() = Some((p.to_owned(), e.steer_node("g", "w", "hurry").unwrap_err().code()));
+                    *seen.lock().unwrap() =
+                        Some((p.to_owned(), e.steer_node("g", "w", "hurry").unwrap_err().code()));
                 }
             })
         });
@@ -824,7 +914,8 @@ fn claude_and_codex_state_what_they_cannot_do() {
     });
 
     let resume = AgentTurnRequest { resume_session: Some("s".into()), ..Default::default() };
-    let codex = CodexAdapter::new(CodexConfig { binary: Some(f.dir.join("no")), auth_home: Some(f.dir.join("no")) });
+    let codex =
+        CodexAdapter::new(CodexConfig { binary: Some(f.dir.join("no")), auth_home: Some(f.dir.join("no")) });
     let claude = ClaudeAdapter::new(claude(&f, DONE));
     for adapter in [&codex as &dyn AgentAdapter, &claude] {
         let _ = fs::remove_dir_all(f.dir.join("turn"));
@@ -852,9 +943,18 @@ fn a_task_can_be_given_to_any_agent() {
     let g = e.create_task_for(AgentEngineKind::ClaudeCode, task(None)).unwrap();
     assert_eq!(g.nodes[0].policy.models, ["claude"]);
     assert_eq!(e.run_graph(&g.id).unwrap().nodes[0].status, NodeStatus::Completed);
-    assert_eq!(e.create_task_for(AgentEngineKind::AcpStdio, task(None)).unwrap().nodes[0].policy.models, ["acp"]);
-    assert_eq!(code(e.create_task_for(AgentEngineKind::AcpStdio, task(Some("m")))), ErrorCode::CapabilityUnsupported);
-    assert_eq!(code(e.create_task_for(AgentEngineKind::ClaudeCode, task(Some("m")))), ErrorCode::PolicyDenied);
+    assert_eq!(
+        e.create_task_for(AgentEngineKind::AcpStdio, task(None)).unwrap().nodes[0].policy.models,
+        ["acp"]
+    );
+    assert_eq!(
+        code(e.create_task_for(AgentEngineKind::AcpStdio, task(Some("m")))),
+        ErrorCode::CapabilityUnsupported
+    );
+    assert_eq!(
+        code(e.create_task_for(AgentEngineKind::ClaudeCode, task(Some("m")))),
+        ErrorCode::PolicyDenied
+    );
     assert_eq!(code(e.create_task_for(AgentEngineKind::Scripted, task(None))), ErrorCode::InvalidArgument);
 }
 
@@ -897,7 +997,11 @@ fn discovery_follows_the_environment() {
     let found = discover(&home, &[]);
     let names: Vec<&str> = found.iter().map(|a| a.engine.as_str()).collect();
     assert_eq!(names, ["codex", "claude", "acp"]);
-    assert_eq!((found[1].available, found[1].version.as_deref()), (true, Some("1.0.0 (usual place)")), "{found:?}");
+    assert_eq!(
+        (found[1].available, found[1].version.as_deref()),
+        (true, Some("1.0.0 (usual place)")),
+        "{found:?}"
+    );
     assert_eq!((found[2].available, found[2].error_code.as_deref()), (false, Some("ERR_ACP_UNAVAILABLE")));
     let acp = &found[2].capabilities;
     assert!(!found[2].capabilities_known && !acp.resume && !acp.cancel && !acp.steer && !acp.streaming);
@@ -911,7 +1015,10 @@ fn discovery_follows_the_environment() {
     fs::set_permissions(&explicit, fs::Permissions::from_mode(0o600)).unwrap();
     for bin in [explicit, f.dir.join("missing")] {
         let found = discover(&home, &[("WOVRA_CLAUDE_BIN", &bin)]);
-        assert_eq!((found[1].available, found[1].error_code.as_deref()), (false, Some("ERR_CLAUDE_UNAVAILABLE")));
+        assert_eq!(
+            (found[1].available, found[1].error_code.as_deref()),
+            (false, Some("ERR_CLAUDE_UNAVAILABLE"))
+        );
         assert_eq!((found[1].binary_path.as_deref(), &found[1].version), (bin.to_str(), &None));
     }
     fs::remove_file(home.join(".claude/.credentials.json")).unwrap();

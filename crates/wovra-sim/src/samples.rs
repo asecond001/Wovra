@@ -1,6 +1,8 @@
 //! Generates the golden files under `crates/wovra-protocol/samples/v1`. Other
 //! language bindings read the same files; `tests/samples.rs` keeps them current.
 
+mod unified;
+
 use crate::{WS, scenarios::DRILLS};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -480,6 +482,7 @@ fn bodies() -> Vec<(&'static str, Body, Option<Kind>)> {
             }),
         ));
     }
+    out.extend(unified::bodies());
     out
 }
 
@@ -581,6 +584,9 @@ pub fn invalid() -> Vec<Invalid> {
         seal: None,
     });
     add("oversized chunk", raw_bytes(&base(long)), "chunk too large");
+    for (name, frame, reason) in unified::invalid() {
+        add(name, frame, reason);
+    }
     out
 }
 

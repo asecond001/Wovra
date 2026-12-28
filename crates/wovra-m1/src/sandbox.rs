@@ -27,13 +27,20 @@ use std::{
 };
 
 const DENIED_SEGMENTS: &[&str] = &[
-    ".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".codex", ".tokenvane-signing", "docker.sock",
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".codex",
+    ".tokenvane-signing",
+    "docker.sock",
     "orbstack.sock",
 ];
 const DENIED_FILENAMES: &[&str] =
     &[".env", ".netrc", ".git-credentials", ".pypirc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
-const DENIED_EXTENSIONS: &[&str] =
-    &["pem", "key", "p12", "p8", "pfx", "mobileprovision", "keystore", "jks"];
+const DENIED_EXTENSIONS: &[&str] = &["pem", "key", "p12", "p8", "pfx", "mobileprovision", "keystore", "jks"];
 
 const TEMP_SUFFIX: &str = ".wovra-tmp";
 /// Directory with the project's own check commands. Workers may read but never change it.
@@ -117,7 +124,8 @@ impl RelPath {
     /// Parses one allowlist entry. Globs are refused rather than silently matched literally.
     pub fn parse_pattern(raw: &str) -> Result<Self> {
         let raw = raw.trim();
-        let bad = |why: String| fail(ErrorCode::PatternInvalid, format!("allowed path {:?} {why}", clip(raw, 160)));
+        let bad =
+            |why: String| fail(ErrorCode::PatternInvalid, format!("allowed path {:?} {why}", clip(raw, 160)));
         if raw.contains(['*', '?']) {
             return bad("uses a wildcard; list directories or files instead".into());
         }
@@ -150,9 +158,10 @@ impl RelPath {
 
     /// True when either path may contain the other. Errs towards `true`.
     pub fn overlaps(&self, other: &RelPath) -> bool {
-        self.keys.iter().zip(&other.keys).all(|(a, b)| {
-            a == b || !normalisation_stable(a) || !normalisation_stable(b)
-        })
+        self.keys
+            .iter()
+            .zip(&other.keys)
+            .all(|(a, b)| a == b || !normalisation_stable(a) || !normalisation_stable(b))
     }
 
     /// Why this path names credentials, repository internals or a container socket, if it does.
@@ -247,7 +256,10 @@ impl WorkspaceGuard {
         if same {
             return Ok(());
         }
-        fail(ErrorCode::WorkspaceBindingMismatch, "the workspace directory was moved or replaced since it was opened")
+        fail(
+            ErrorCode::WorkspaceBindingMismatch,
+            "the workspace directory was moved or replaced since it was opened",
+        )
     }
 
     /// Accepts a relative path, or an absolute one that lexically starts with the root
@@ -388,12 +400,18 @@ impl WorkspaceGuard {
             // again only tells whether that directory is still where the caller thinks it is.
             let in_place = || -> Result<bool> { Ok(self.parent(&path, false)?.0.stat()?.id() == id) };
             if !in_place()? {
-                return fail(ErrorCode::LinkDenied, format!("{:?} changed while being written", path.display()));
+                return fail(
+                    ErrorCode::LinkDenied,
+                    format!("{:?} changed while being written", path.display()),
+                );
             }
             fault::hit("sandbox.before_rename", &path.display())?;
             dir.rename(&temp, name)?;
             if dir.lstat(name)?.id() != written || !in_place()? {
-                return fail(ErrorCode::LinkDenied, format!("{:?} was swapped during replacement", path.display()));
+                return fail(
+                    ErrorCode::LinkDenied,
+                    format!("{:?} was swapped during replacement", path.display()),
+                );
             }
             Ok(())
         })();
@@ -608,10 +626,35 @@ mod tests {
     #[test]
     fn windows_and_unix_escapes_are_rejected_on_every_platform() {
         for raw in [
-            "", "/etc/passwd", "~/x", "../x", "a/../../x", "a/..", "C:\\Windows", "C:/Windows", "c:x",
-            "\\\\server\\share\\x", "\\\\?\\C:\\x", "//./pipe/x\\y", "a\\b", "file.txt:stream", "file.txt::$DATA",
-            "CON", "con.txt", "a/NUL", "aux.tar.gz", "COM1", "lpt9.log", "COM¹", "CONIN$", "a/trailing.",
-            "a/trailing ", "GIT~1", "PROGRA~1/x", "a\0b", "a\nb",
+            "",
+            "/etc/passwd",
+            "~/x",
+            "../x",
+            "a/../../x",
+            "a/..",
+            "C:\\Windows",
+            "C:/Windows",
+            "c:x",
+            "\\\\server\\share\\x",
+            "\\\\?\\C:\\x",
+            "//./pipe/x\\y",
+            "a\\b",
+            "file.txt:stream",
+            "file.txt::$DATA",
+            "CON",
+            "con.txt",
+            "a/NUL",
+            "aux.tar.gz",
+            "COM1",
+            "lpt9.log",
+            "COM¹",
+            "CONIN$",
+            "a/trailing.",
+            "a/trailing ",
+            "GIT~1",
+            "PROGRA~1/x",
+            "a\0b",
+            "a\nb",
         ] {
             assert_eq!(denied(raw), ErrorCode::PathDenied, "{raw:?}");
         }
@@ -629,10 +672,7 @@ mod tests {
             normalize_windows_subpath(root, r"c:\users\dev\repo\src\main.rs").as_deref(),
             Some("src/main.rs")
         );
-        assert_eq!(
-            normalize_windows_subpath(root, r"\\?\C:\Users\Dev\Repo").as_deref(),
-            Some(".")
-        );
+        assert_eq!(normalize_windows_subpath(root, r"\\?\C:\Users\Dev\Repo").as_deref(), Some("."));
         // Cross-drive, sibling prefix confusion, UNC shares, and NTFS ADS must all return None
         for bad in [
             r"D:\Users\Dev\Repo\src\main.rs",
@@ -654,9 +694,23 @@ mod tests {
     #[test]
     fn sensitive_names_match_through_case_and_unicode_aliases() {
         for raw in [
-            ".env", ".ENV", ".env.local", ".Env.Production", "a/.git", ".GIT/config", "sub/.git/hooks/x", "x.PEM",
-            "certs/a.Key", ".SSH/id", ".\u{17f}\u{17f}h/id", "a.\u{212a}ey", ".e\u{200d}nv", ".g\u{200c}it/config",
-            ".aws/credentials", "id_rsa", ".netrc",
+            ".env",
+            ".ENV",
+            ".env.local",
+            ".Env.Production",
+            "a/.git",
+            ".GIT/config",
+            "sub/.git/hooks/x",
+            "x.PEM",
+            "certs/a.Key",
+            ".SSH/id",
+            ".\u{17f}\u{17f}h/id",
+            "a.\u{212a}ey",
+            ".e\u{200d}nv",
+            ".g\u{200c}it/config",
+            ".aws/credentials",
+            "id_rsa",
+            ".netrc",
         ] {
             assert!(RelPath::parse(raw).unwrap().sensitive().is_some(), "{raw:?}");
         }
@@ -806,12 +860,14 @@ mod tests {
                 });
                 let expected = if fails { ErrorCode::Io } else { ErrorCode::LinkDenied };
                 assert_eq!(code(f.guard.write_string(name, "data")), expected);
-                let mut outside: Vec<_> = fs::read_dir(&f.outside).unwrap().map(|e| e.unwrap().file_name()).collect();
+                let mut outside: Vec<_> =
+                    fs::read_dir(&f.outside).unwrap().map(|e| e.unwrap().file_name()).collect();
                 outside.sort();
                 assert_eq!(outside, ["marker", "t.txt"]);
                 assert_eq!(fs::read_to_string(f.outside.join("t.txt")).unwrap(), "OUTSIDE");
                 // The temporary file is removed from the directory it was really created in.
-                let left: Vec<_> = fs::read_dir(f.ws.join("parked")).unwrap().map(|e| e.unwrap().file_name()).collect();
+                let left: Vec<_> =
+                    fs::read_dir(f.ws.join("parked")).unwrap().map(|e| e.unwrap().file_name()).collect();
                 assert_eq!(left.iter().filter(|n| n.to_string_lossy().ends_with(TEMP_SUFFIX)).count(), 0);
                 assert_eq!(left.len(), usize::from(!fails));
             }

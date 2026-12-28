@@ -5,18 +5,18 @@
 //! that received the same PID. Whenever the answer is not certain the result is
 //! [`Leftover::Unconfirmed`], and callers must keep the directory and must not run again.
 
+#[cfg(unix)]
+use crate::supervisor::{self, Hooks, Limits};
 use crate::{
     error::{ErrorCode, M1Error, Result, fail},
     fault,
 };
-#[cfg(unix)]
-use crate::supervisor::{self, Hooks, Limits};
+use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
 };
-use std::process::{Command, Stdio};
 
 /// Marks our own Git helpers: `-c wovra.owner=<directory>` has no effect besides being
 /// visible in the process list.
@@ -115,7 +115,8 @@ fn table() -> Result<Vec<Entry>> {
 /// Start time of a live child of ours, recorded before the child may do any work.
 #[cfg(unix)]
 pub(crate) fn identify(pid: u32) -> Result<Recorded> {
-    let start = ps(&["-o", "lstart=", "-p", &pid.to_string()])?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start =
+        ps(&["-o", "lstart=", "-p", &pid.to_string()])?.split_whitespace().collect::<Vec<_>>().join(" ");
     if start.is_empty() {
         return fail(ErrorCode::ProcessUnconfirmed, format!("process {pid} has no start time"));
     }
@@ -131,10 +132,7 @@ fn query_windows_pid_alive(pid: u32) -> Result<bool> {
         .output()
         .map_err(|e| M1Error::new(ErrorCode::ProcessUnconfirmed, format!("tasklist failed: {e}")))?;
     if !out.status.success() {
-        return fail(
-            ErrorCode::ProcessUnconfirmed,
-            format!("tasklist exited with {:?}", out.status.code()),
-        );
+        return fail(ErrorCode::ProcessUnconfirmed, format!("tasklist exited with {:?}", out.status.code()));
     }
     Ok(parse_tasklist_pid_present(&String::from_utf8_lossy(&out.stdout), pid))
 }
@@ -152,10 +150,7 @@ pub(crate) fn identify(pid: u32) -> Result<Recorded> {
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn identify(pid: u32) -> Result<Recorded> {
-    fail(
-        ErrorCode::ProcessUnconfirmed,
-        format!("cannot probe process {pid} on this platform"),
-    )
+    fail(ErrorCode::ProcessUnconfirmed, format!("cannot probe process {pid} on this platform"))
 }
 
 #[cfg(unix)]
@@ -174,7 +169,8 @@ fn kill(target: &str) {
 fn with_descendants(table: &[Entry], members: BTreeSet<u32>) -> BTreeSet<u32> {
     let mut all = members;
     loop {
-        let more: Vec<u32> = table.iter().filter(|e| all.contains(&e.ppid) && !all.contains(&e.pid)).map(|e| e.pid).collect();
+        let more: Vec<u32> =
+            table.iter().filter(|e| all.contains(&e.ppid) && !all.contains(&e.pid)).map(|e| e.pid).collect();
         if more.is_empty() {
             return all;
         }
@@ -226,7 +222,9 @@ fn owned(table: &[Entry], owner: &str, recorded: &[Recorded]) -> std::result::Re
             None => {}
         }
     }
-    members.extend(table.iter().filter(|e| e.command.contains(OWNER_CONFIG) && e.command.contains(owner)).map(|e| e.pid));
+    members.extend(
+        table.iter().filter(|e| e.command.contains(OWNER_CONFIG) && e.command.contains(owner)).map(|e| e.pid),
+    );
     let members = with_descendants(table, members);
     match table.iter().find(|e| e.command.contains(owner) && !members.contains(&e.pid)) {
         Some(e) => Err(format!("process {} mentions this attempt but was not recorded", e.pid)),
@@ -302,9 +300,10 @@ impl From<Leftover> for Result<()> {
     fn from(l: Leftover) -> Self {
         match l {
             Leftover::Gone => Ok(()),
-            Leftover::Unconfirmed(why) => {
-                Err(M1Error::new(ErrorCode::ProcessUnconfirmed, format!("an earlier process may still be running: {why}")))
-            }
+            Leftover::Unconfirmed(why) => Err(M1Error::new(
+                ErrorCode::ProcessUnconfirmed,
+                format!("an earlier process may still be running: {why}"),
+            )),
         }
     }
 }
@@ -333,7 +332,12 @@ mod tests {
     const OWNER: &str = "attempt-00000000000000000000000000000abc";
 
     fn group(script: &str, tag: &str) -> Child {
-        Command::new("/bin/sh").args(["-c", script, tag]).process_group(0).stdout(Stdio::null()).spawn().unwrap()
+        Command::new("/bin/sh")
+            .args(["-c", script, tag])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
     }
 
     fn alive(pid: u32) -> bool {
@@ -348,7 +352,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         let before = table().unwrap();
         let tree = with_descendants(&before, [c.id()].into());
-        assert!(tree.len() >= 3 && before.iter().any(|e| tree.contains(&e.pid) && e.pgid != c.id()), "{tree:?}");
+        assert!(
+            tree.len() >= 3 && before.iter().any(|e| tree.contains(&e.pid) && e.pgid != c.id()),
+            "{tree:?}"
+        );
         assert_eq!(stop_leftover(tag, &[r]), Leftover::Gone);
         assert!(tree.iter().all(|p| !alive(*p)));
         c.wait().unwrap();
@@ -378,7 +385,8 @@ mod tests {
     #[test]
     fn an_unavailable_process_list_confirms_nothing() {
         let owner = "attempt-0000000000000000000000000000002b";
-        let _fault = fault::Fault::set("process.table", owner, || fail(ErrorCode::ProcessTimeout, "simulated"));
+        let _fault =
+            fault::Fault::set("process.table", owner, || fail(ErrorCode::ProcessTimeout, "simulated"));
         assert!(matches!(stop_leftover(owner, &[]), Leftover::Unconfirmed(_)));
     }
 }

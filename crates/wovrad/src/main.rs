@@ -1,20 +1,16 @@
-use std::{
-    env,
-    path::PathBuf,
-    process::ExitCode,
-    sync::Arc,
-    time::Duration,
-};
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use wovra_m1::CodexConfig;
 use wovrad::{
-    DaemonConfig, DaemonState, LocalListener, default_replica_path, serve_listener,
+    DaemonConfig, DaemonRoleMode, DaemonState, LocalListener, default_replica_path, serve_listener,
     windows_default_pipe_name,
 };
 
 const USAGE: &str = "wovrad [--socket PATH] [--db PATH] [--workspace ID] [--workspace-dir DIR]
        [--state-dir DIR] [--account ID] [--rebind-workspace] [--claim-replica]
+       [--mode standalone-home|embedded-home|paired-remote]
 
-Environment: WOVRA_SOCKET, WOVRA_DB, WOVRA_WORKSPACE, WOVRA_WORKSPACE_DIR, WOVRA_CODEX_BIN
+Environment: WOVRA_SOCKET, WOVRA_DB, WOVRA_WORKSPACE, WOVRA_WORKSPACE_DIR, WOVRA_CODEX_BIN,
+WOVRA_DAEMON_MODE, WOVRA_REMOTE_HOME_IDENTITY
 Tasks and the terminal need a workspace directory; there is no default.
 
 A workspace stays bound to the directory and repository it was first opened with. Pass
@@ -24,7 +20,12 @@ still be read, but not continued or published.
 Every account and workspace has a replica of its own below ~/.wovra/replicas. A replica
 belongs to the account and workspace that first opened it and is refused to all others, also
 when named with --db. One from an earlier version that holds drafts or commands but no owner
-needs --claim-replica once, to confirm that it is this account's.";
+needs --claim-replica once, to confirm that it is this account's.
+
+--mode says which Home decides: this daemon as a service (standalone-home), this daemon when
+the desktop starts it (embedded-home, the default), or one on another machine (paired-remote),
+which is never replaced by a local one while it is offline. A state directory keeps the mode
+it was first used with.";
 
 /// How often postponed erasure and directory removal are tried again.
 const MAINTENANCE: Duration = Duration::from_secs(30);
@@ -36,9 +37,7 @@ fn default_base_dir() -> PathBuf {
             return PathBuf::from(dir).join("Wovra");
         }
     }
-    wovra_m1::util::user_home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".wovra")
+    wovra_m1::util::user_home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".wovra")
 }
 
 fn config(args: &[String]) -> Result<DaemonConfig, String> {
@@ -54,6 +53,10 @@ fn config(args: &[String]) -> Result<DaemonConfig, String> {
     );
     c.workspace_dir = path("WOVRA_WORKSPACE_DIR");
     c.codex = CodexConfig { binary: path("WOVRA_CODEX_BIN"), auth_home: None };
+    // A mode that cannot be read is refused rather than taken for the default.
+    if let Some(mode) = env::var_os("WOVRA_DAEMON_MODE").filter(|v| !v.is_empty()) {
+        c.mode = Some(mode.to_string_lossy().parse::<DaemonRoleMode>()?);
+    }
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         if flag == "--rebind-workspace" {
@@ -74,6 +77,7 @@ fn config(args: &[String]) -> Result<DaemonConfig, String> {
             "--workspace" => c.workspace = value.clone(),
             "--workspace-dir" => c.workspace_dir = Some(value.into()),
             "--state-dir" => c.state_dir = Some(value.into()),
+            "--mode" => c.mode = Some(value.parse()?),
             "--account" => c.account = value.clone(),
             _ => return Err(format!("unknown option {flag}")),
         }
@@ -123,17 +127,22 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     let listener = LocalListener::bind_with_token_dir(&socket_path, state.state_root())
         .map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
     // Only a daemon that clients can reach continues work accepted before a restart.
-    let resumed = state.engine().resume_accepted_graphs().map_err(|e| e.to_string())?;
+    // A replica has accepted nothing itself.
+    let resumed = match state.engine() {
+        Some(engine) => engine.resume_accepted_graphs().map_err(|e| e.to_string())?,
+        None => Default::default(),
+    };
     let mut ready = serde_json::json!({
         "status": "ready",
         "pid": std::process::id(),
         "daemon_instance_id": state.daemon_instance_id(),
+        "daemon_role_mode": state.role_mode(),
         "socket": socket_path,
         "db": db_path,
-        "account_id": state.engine().account_id(),
-        "workspace_id": state.engine().workspace_id(),
-        "workspace_dir": state.engine().workspace_dir(),
-        "repo_identity": state.engine().repo_identity(),
+        "account_id": state.account_id(),
+        "workspace_id": state.workspace_id(),
+        "workspace_dir": state.workspace_dir(),
+        "repo_identity": state.engine().and_then(|e| e.repo_identity()),
         "resumed": resumed,
     });
     if let Some(tok_path) = listener.token_path() {
@@ -141,18 +150,19 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     }
     println!("{ready}");
 
-    let engine = Arc::clone(state.engine());
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(MAINTENANCE);
-        loop {
-            tick.tick().await;
-            let engine = Arc::clone(&engine);
-            let done = tokio::task::spawn_blocking(move || engine.maintain()).await;
-            if let Ok(Err(e)) = done {
-                eprintln!("wovrad: maintenance: {e}");
+    if let Some(engine) = state.engine().cloned() {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(MAINTENANCE);
+            loop {
+                tick.tick().await;
+                let engine = Arc::clone(&engine);
+                let done = tokio::task::spawn_blocking(move || engine.maintain()).await;
+                if let Ok(Err(e)) = done {
+                    eprintln!("wovrad: maintenance: {e}");
+                }
             }
-        }
-    });
+        });
+    }
 
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (ipc_stop, ipc_stopped) = tokio::sync::oneshot::channel();
@@ -164,10 +174,12 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         }
         let _ = stop.send(());
     });
-    let engine = Arc::clone(state.engine());
+    let engine = state.engine().cloned();
     serve_listener(listener, Arc::clone(&state), stopped).await;
     state.stop_m2_home().await;
-    let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
+    if let Some(engine) = engine {
+        let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
+    }
     Ok(())
 }
 

@@ -85,6 +85,8 @@ message PingResponse {
   string account_id = 6;
   // Repository the workspace is bound to; empty if the directory is not one.
   string repo_identity = 7;
+  // "standalone-home", "embedded-home" or "paired-remote".
+  string daemon_role_mode = 8;
 }
 
 message OpenRequest {

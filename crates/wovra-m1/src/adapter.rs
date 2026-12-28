@@ -183,7 +183,10 @@ impl TurnControl {
         self.0.cancel.load(Ordering::SeqCst)
     }
 
-    fn active<T>(&self, then: impl FnOnce(&EngineCapabilities, &mpsc::Sender<String>) -> Result<T>) -> Result<T> {
+    fn active<T>(
+        &self,
+        then: impl FnOnce(&EngineCapabilities, &mpsc::Sender<String>) -> Result<T>,
+    ) -> Result<T> {
         match &*self.0.turn.lock().unwrap_or_else(PoisonError::into_inner) {
             Some((capabilities, tx)) => then(capabilities, tx),
             None => fail(ErrorCode::TurnNotActive, "the agent is not working on a prompt right now"),
@@ -206,7 +209,8 @@ impl TurnControl {
             if !c.steer {
                 return Err(M1Error::capability_unsupported("steer"));
             }
-            tx.send(text.to_owned()).map_err(|_| M1Error::new(ErrorCode::TurnNotActive, "the turn just ended"))
+            tx.send(text.to_owned())
+                .map_err(|_| M1Error::new(ErrorCode::TurnNotActive, "the turn just ended"))
         })
     }
 
@@ -468,10 +472,13 @@ pub(crate) fn not_run(exit_code: Option<i32>, stderr: &str, unavailable: ErrorCo
     let reason = clip(stderr.trim(), 600);
     match exit_code {
         // What a shell reports when it cannot execute a program.
-        Some(126 | 127) => Some(M1Error::new(unavailable, format!("the program cannot be executed: {reason}"))),
-        Some(c) if c != 0 && reason.starts_with("sandbox-exec:") => {
-            Some(M1Error::new(ErrorCode::IsolationUnavailable, format!("the sandbox could not be set up: {reason}")))
+        Some(126 | 127) => {
+            Some(M1Error::new(unavailable, format!("the program cannot be executed: {reason}")))
         }
+        Some(c) if c != 0 && reason.starts_with("sandbox-exec:") => Some(M1Error::new(
+            ErrorCode::IsolationUnavailable,
+            format!("the sandbox could not be set up: {reason}"),
+        )),
         _ => None,
     }
 }
@@ -490,7 +497,9 @@ impl Proxies {
     pub fn from_env() -> Self {
         let mut out = Self::default();
         for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"] {
-            let Some(value) = env::var_os(key).or_else(|| env::var_os(key.to_ascii_lowercase())) else { continue };
+            let Some(value) = env::var_os(key).or_else(|| env::var_os(key.to_ascii_lowercase())) else {
+                continue;
+            };
             if key != "NO_PROXY" {
                 out.note(&value.to_string_lossy());
             }
@@ -536,7 +545,8 @@ mod tests {
     fn lines_are_found_however_they_were_cut() {
         for size in [1, 2, 5, 100] {
             let mut lines = Lines::default();
-            let found: Vec<Vec<u8>> = b"one\n\nthree\nrest".chunks(size).flat_map(|c| lines.push(c)).collect();
+            let found: Vec<Vec<u8>> =
+                b"one\n\nthree\nrest".chunks(size).flat_map(|c| lines.push(c)).collect();
             assert_eq!(found, [&b"one"[..], b"", b"three"]);
             assert_eq!((lines.pending(), lines.rest()), (4, b"rest".to_vec()));
         }
@@ -597,7 +607,10 @@ mod tests {
             let spec: EngineSpec = serde_json::from_str(json).unwrap();
             assert_eq!(spec.kind(), kind);
             let stored = serde_json::to_value(&spec).unwrap();
-            assert_eq!((stored["kind"].as_str(), serde_json::to_value(kind).unwrap().as_str()), (Some(kind.as_str()), Some(kind.as_str())));
+            assert_eq!(
+                (stored["kind"].as_str(), serde_json::to_value(kind).unwrap().as_str()),
+                (Some(kind.as_str()), Some(kind.as_str()))
+            );
         }
     }
 }

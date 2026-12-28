@@ -6,8 +6,7 @@ use crate::{
     http1::send_http_request,
     pairing::{CreatedInvite, PairedIdentity, PendingPairingSummary},
     pki::{
-        IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, mtls_client_config,
-        server_name_for_addr,
+        IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, mtls_client_config, server_name_for_addr,
     },
     runner_proto::{M3TaskSubmitResult, M3TaskSubmitSpec, M3TaskView, RunnerSummary},
     server::{DeviceSummary, HomeStatus, SessionAccessSpec},
@@ -25,11 +24,8 @@ pub struct UploadResumeStatus {
 }
 
 async fn connect_mtls(identity: &PairedIdentity) -> Result<TlsStream<TcpStream>> {
-    let cfg = mtls_client_config(
-        &identity.home_cert_fp,
-        &identity.client_cert_pem,
-        &identity.client_key_pem,
-    )?;
+    let cfg =
+        mtls_client_config(&identity.home_cert_fp, &identity.client_cert_pem, &identity.client_key_pem)?;
     let connector = TlsConnector::from(cfg);
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&identity.sync_addr))
         .await
@@ -54,34 +50,19 @@ async fn mtls_json_call(
         None => Vec::new(),
     };
     let headers = [("Content-Type", "application/json")];
-    let resp = send_http_request(
-        &mut tls,
-        method,
-        path,
-        &identity.sync_addr,
-        &headers,
-        &payload,
-        256 * 1024,
-    )
-    .await?;
+    let resp = send_http_request(&mut tls, method, path, &identity.sync_addr, &headers, &payload, 256 * 1024)
+        .await?;
     let parsed: Value = serde_json::from_slice(&resp.body)
         .unwrap_or_else(|_| json!({ "error": String::from_utf8_lossy(&resp.body) }));
     if (200..300).contains(&resp.status) {
         return Ok(parsed);
     }
-    let msg = parsed
-        .get("error")
-        .and_then(|v| v.as_str())
-        .unwrap_or("request failed")
-        .to_owned();
+    let msg = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("request failed").to_owned();
     match resp.status {
         401 => Err(NetError::DeviceRevoked(msg)),
         403 => Err(NetError::PermissionDenied(msg)),
         404 => Err(NetError::NotFound(msg)),
-        409 => Err(NetError::VersionConflict {
-            current_rev: 0,
-            message: msg,
-        }),
+        409 => Err(NetError::VersionConflict { current_rev: 0, message: msg }),
         502..=504 => Err(NetError::Network(format!("HTTP {}: {msg}", resp.status))),
         _ => Err(NetError::Invalid(format!("HTTP {}: {msg}", resp.status))),
     }
@@ -94,29 +75,16 @@ pub async fn admin_home_status(identity: &PairedIdentity) -> Result<HomeStatus> 
 }
 
 /// Creates a single-use pairing invite on the **running** Home (`POST /v1/admin/pair/invite`).
-pub async fn admin_create_invite(
-    identity: &PairedIdentity,
-    ttl_secs: Option<u64>,
-) -> Result<CreatedInvite> {
-    let v = mtls_json_call(
-        identity,
-        "POST",
-        "/v1/admin/pair/invite",
-        Some(&json!({ "ttl_secs": ttl_secs })),
-    )
-    .await?;
+pub async fn admin_create_invite(identity: &PairedIdentity, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
+    let v = mtls_json_call(identity, "POST", "/v1/admin/pair/invite", Some(&json!({ "ttl_secs": ttl_secs })))
+        .await?;
     Ok(serde_json::from_value(v)?)
 }
 
 /// Lists pending pairing requests on the **running** Home (`GET /v1/admin/pair/pending`).
-pub async fn admin_list_pending_pairings(
-    identity: &PairedIdentity,
-) -> Result<Vec<PendingPairingSummary>> {
+pub async fn admin_list_pending_pairings(identity: &PairedIdentity) -> Result<Vec<PendingPairingSummary>> {
     let v = mtls_json_call(identity, "GET", "/v1/admin/pair/pending", None).await?;
-    let list = v
-        .get("pending_pairings")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let list = v.get("pending_pairings").cloned().unwrap_or_else(|| json!([]));
     Ok(serde_json::from_value(list)?)
 }
 
@@ -185,10 +153,7 @@ pub async fn admin_confirm_isolation(
         })),
     )
     .await?;
-    Ok(v.get("home_mode")
-        .and_then(|x| x.as_str())
-        .unwrap_or("unknown")
-        .to_owned())
+    Ok(v.get("home_mode").and_then(|x| x.as_str()).unwrap_or("unknown").to_owned())
 }
 
 /// Submits an M3 task to a running local or remote VPS Home over mTLS 1.3 (`POST /v1/admin/tasks/submit`).
@@ -236,9 +201,7 @@ pub async fn admin_get_task_payload(
 }
 
 /// Fetches a Home's CA-signed identity declaration (`GET /v1/home/declaration`).
-pub async fn fetch_signed_home_declaration(
-    identity: &PairedIdentity,
-) -> Result<SignedHomeDeclaration> {
+pub async fn fetch_signed_home_declaration(identity: &PairedIdentity) -> Result<SignedHomeDeclaration> {
     let v = mtls_json_call(identity, "GET", "/v1/home/declaration", None).await?;
     Ok(serde_json::from_value(v)?)
 }
@@ -251,11 +214,7 @@ pub async fn observe_signed_home_over_mtls(
 ) -> Result<(String, Option<SignedSealedReceipt>)> {
     let body = serde_json::to_value(decl)?;
     let v = mtls_json_call(old_home_identity, "POST", "/v1/home/observe", Some(&body)).await?;
-    let mode = v
-        .get("home_mode")
-        .and_then(|x| x.as_str())
-        .unwrap_or("unknown")
-        .to_owned();
+    let mode = v.get("home_mode").and_then(|x| x.as_str()).unwrap_or("unknown").to_owned();
     let receipt = v
         .get("sealed_receipt")
         .filter(|x| !x.is_null())

@@ -37,17 +37,15 @@ impl HttpRequestHead {
     }
 
     pub fn is_websocket_upgrade(&self) -> bool {
-        self.header("upgrade")
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        self.header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
     }
 
     pub fn content_length(&self) -> Result<usize> {
         match self.header("content-length") {
             None => Ok(0),
-            Some(v) => v
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| NetError::Invalid("malformed Content-Length".into())),
+            Some(v) => {
+                v.trim().parse::<usize>().map_err(|_| NetError::Invalid("malformed Content-Length".into()))
+            }
         }
     }
 
@@ -122,24 +120,14 @@ async fn read_request_head_inner<S: AsyncRead + Unpin>(stream: &mut S) -> Result
 
     let raw_head = buf[..header_end].to_vec();
     let leftover = buf[header_end..].to_vec();
-    let head_str = std::str::from_utf8(&raw_head)
-        .map_err(|_| NetError::Invalid("non-UTF8 HTTP header".into()))?;
+    let head_str =
+        std::str::from_utf8(&raw_head).map_err(|_| NetError::Invalid("non-UTF8 HTTP header".into()))?;
     let mut lines = head_str.split("\r\n");
-    let req_line = lines
-        .next()
-        .ok_or_else(|| NetError::Invalid("empty HTTP request".into()))?;
+    let req_line = lines.next().ok_or_else(|| NetError::Invalid("empty HTTP request".into()))?;
     let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| NetError::Invalid("missing HTTP method".into()))?
-        .to_owned();
-    let path = parts
-        .next()
-        .ok_or_else(|| NetError::Invalid("missing HTTP path".into()))?
-        .to_owned();
-    let _version = parts
-        .next()
-        .ok_or_else(|| NetError::Invalid("missing HTTP version".into()))?;
+    let method = parts.next().ok_or_else(|| NetError::Invalid("missing HTTP method".into()))?.to_owned();
+    let path = parts.next().ok_or_else(|| NetError::Invalid("missing HTTP path".into()))?.to_owned();
+    let _version = parts.next().ok_or_else(|| NetError::Invalid("missing HTTP version".into()))?;
 
     let mut headers = BTreeMap::new();
     for line in lines {
@@ -171,9 +159,7 @@ async fn read_body_inner<S: AsyncRead + Unpin>(
 ) -> Result<Vec<u8>> {
     let len = head.content_length()?;
     if len > max_bytes {
-        return Err(NetError::Invalid(format!(
-            "request body {len} bytes exceeds limit {max_bytes}"
-        )));
+        return Err(NetError::Invalid(format!("request body {len} bytes exceeds limit {max_bytes}")));
     }
     let mut body = Vec::with_capacity(len);
     let initial = head.leftover.len().min(len);
@@ -237,10 +223,8 @@ async fn write_response_inner<S: AsyncWrite + Unpin>(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
+    let mut head =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
     for (k, v) in extra_headers {
         head.push_str(k);
         head.push_str(": ");
@@ -342,9 +326,7 @@ async fn send_http_request_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let head_str = std::str::from_utf8(&buf[..header_end])
         .map_err(|_| NetError::Invalid("non-UTF8 HTTP response header".into()))?;
     let mut lines = head_str.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| NetError::Invalid("empty HTTP response".into()))?;
+    let status_line = lines.next().ok_or_else(|| NetError::Invalid("empty HTTP response".into()))?;
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -372,19 +354,13 @@ async fn send_http_request_inner<S: AsyncRead + AsyncWrite + Unpin>(
 
     // RFC 9110: responses to HEAD requests never carry a message body even when Content-Length > 0.
     if method.eq_ignore_ascii_case("HEAD") {
-        return Ok(HttpResponse {
-            status,
-            headers,
-            body: Vec::new(),
-        });
+        return Ok(HttpResponse { status, headers, body: Vec::new() });
     }
 
     if let Some(len) = expected_len
         && len > max_resp_bytes
     {
-        return Err(NetError::Invalid(format!(
-            "response body {len} bytes exceeds limit {max_resp_bytes}"
-        )));
+        return Err(NetError::Invalid(format!("response body {len} bytes exceeds limit {max_resp_bytes}")));
     }
 
     let mut resp_body = buf[header_end..].to_vec();
@@ -452,11 +428,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 

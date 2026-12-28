@@ -101,7 +101,10 @@ fn a_repository_swapped_during_the_import_receives_no_branch() {
     std::fs::rename(&git, &theirs).unwrap();
     std::fs::rename(&own, &git).unwrap();
     let (g, _) = e.integrate_graph("g", false, None).unwrap();
-    assert_eq!((g.status, g.integration.unwrap().pending_approval()), (GraphStatus::ReadyToIntegrate, Some(b)));
+    assert_eq!(
+        (g.status, g.integration.unwrap().pending_approval()),
+        (GraphStatus::ReadyToIntegrate, Some(b))
+    );
 }
 
 /// The same path means another repository from the moment the objects are packed. Not one of
@@ -115,7 +118,8 @@ fn a_repository_swapped_before_the_import_receives_no_object() {
     let b = binding(&e.integrate_graph("g", false, None).unwrap().0);
     let impostor = other_repo(&f, "impostor");
     let contents = |git: &std::path::Path| {
-        let (mut all, mut open) = (std::collections::BTreeMap::new(), vec![git.join("objects"), git.join("refs")]);
+        let (mut all, mut open) =
+            (std::collections::BTreeMap::new(), vec![git.join("objects"), git.join("refs")]);
         while let Some(dir) = open.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -333,7 +337,8 @@ fn a_damaged_object_of_the_same_name_is_not_taken_for_the_new_one() {
 fn a_candidate_that_did_not_arrive_completely_gets_no_branch() {
     let a = Approved::new("incomplete\n");
     let old_blob = a.f.sha("main:dir/old.txt");
-    let root = git_in(&Approved::private_repo(&a.e), &["rev-parse", &format!("{}^{{tree}}", a.b.candidate_sha)]);
+    let root =
+        git_in(&Approved::private_repo(&a.e), &["rev-parse", &format!("{}^{{tree}}", a.b.candidate_sha)]);
     let other = std::fs::read(a.file(&a.f.sha("main:a.txt"))).unwrap();
     for oid in [&a.blob, &a.subtree, &root, &a.b.candidate_sha, &old_blob] {
         for damage in ["remove", "truncate", "replace"] {
@@ -368,7 +373,9 @@ fn a_candidate_that_did_not_arrive_completely_gets_no_branch() {
 /// time it starts again. The only good copy is the private repository.
 #[test]
 fn a_recovered_merge_does_not_count_until_every_object_is_intact() {
-    for (damage, text) in [("truncate", "recovered 1\n"), ("remove", "recovered 2\n"), ("subtree", "recovered 3\n")] {
+    for (damage, text) in
+        [("truncate", "recovered 1\n"), ("remove", "recovered 2\n"), ("subtree", "recovered 3\n")]
+    {
         let a = Approved::new(text);
         let oid = if damage == "subtree" { &a.subtree } else { &a.blob };
         let (file, saved) = (a.file(oid), a.f.dir.join("saved"));
@@ -382,7 +389,10 @@ fn a_recovered_merge_does_not_count_until_every_object_is_intact() {
         });
         let undecided = |a: &Approved| {
             let g = a.e.get_graph("g").unwrap();
-            assert_eq!((g.status, a.e.merge_history("g").unwrap()[0].0.as_str()), (GraphStatus::Merging, "pending"));
+            assert_eq!(
+                (g.status, a.e.merge_history("g").unwrap()[0].0.as_str()),
+                (GraphStatus::Merging, "pending")
+            );
             let error = g.last_error.unwrap();
             assert!(error.contains("unknown") && error.contains("object "), "{error}");
             a.assert_kept();
@@ -447,7 +457,10 @@ fn an_interrupted_verification_leaves_nothing_to_approve() {
         assert!(matches!(g.integration.unwrap().outcome, Outcome::Unverified { .. }));
         // Shown as under way, not as a result.
         let v = e.graph_detail("g").unwrap();
-        assert_eq!((&v["verifying"], &v["integration"], &v["integration_status"]), (&true.into(), &none, &none));
+        assert_eq!(
+            (&v["verifying"], &v["integration"], &v["integration_status"]),
+            (&true.into(), &none, &none)
+        );
         assert_eq!(e.list_graphs(None, None, false).unwrap()["graphs"][0]["verifying"], true);
         assert_eq!(run.join().unwrap(), ErrorCode::ProcessTimeout);
     });
@@ -458,7 +471,10 @@ fn an_interrupted_verification_leaves_nothing_to_approve() {
     command("true");
     let second = binding(&e.integrate_graph("g", false, None).unwrap().0);
     assert_ne!(second, first, "every verification has its own approval");
-    raw.execute_batch("CREATE TRIGGER t BEFORE DELETE ON m1_process BEGIN SELECT RAISE(ABORT, 'unconfirmed'); END;").unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER t BEFORE DELETE ON m1_process BEGIN SELECT RAISE(ABORT, 'unconfirmed'); END;",
+    )
+    .unwrap();
     e.integrate_graph("g", false, None).unwrap_err();
     raw.execute_batch("DROP TRIGGER t").unwrap();
     refused(&e, &second, 4);
@@ -489,7 +505,10 @@ fn an_interrupted_verification_leaves_nothing_to_approve() {
 // -------------------------------------------------------------------- starting
 
 /// Holds the first start request inside its storing step until all others wait for it.
-fn start_together(id: &str, result: Result<(), M1Error>) -> (Fixture, Arc<crate::M1Engine>, Vec<crate::Result<crate::StartReceipt>>) {
+fn start_together(
+    id: &str,
+    result: Result<(), M1Error>,
+) -> (Fixture, Arc<crate::M1Engine>, Vec<crate::Result<crate::StartReceipt>>) {
     let f = fixture(&[("a.txt", "a")]);
     let e = f.open();
     e.create_graph(plan(&f, id, vec![node("w", &[], &[("a.txt", "x")])])).unwrap();
@@ -555,7 +574,12 @@ fn a_start_that_could_not_be_stored_fails_for_everyone_who_asked() {
 // ----------------------------------------------------------- processes and recovery
 
 fn sleeper(tag: &str) -> Child {
-    Command::new("/bin/sh").args(["-c", "sleep 60; :", tag]).process_group(0).stdout(Stdio::null()).spawn().unwrap()
+    Command::new("/bin/sh")
+        .args(["-c", "sleep 60; :", tag])
+        .process_group(0)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// A combo test left running by a crash. As long as that cannot be ruled out, its directory
@@ -599,7 +623,8 @@ fn an_attempt_that_may_still_run_is_neither_queued_nor_cleaned_up() {
         let (_, ()) = store::mutate(&mut e.db(), "g", |tx, g| {
             g.started_at_ms = Some(1);
             let n = g.node_mut("w")?;
-            (n.status, n.run_count, n.attempt_token, n.attempt_id) = (NodeStatus::Running, 1, 1, Some(id.clone()));
+            (n.status, n.run_count, n.attempt_token, n.attempt_id) =
+                (NodeStatus::Running, 1, 1, Some(id.clone()));
             store::insert_attempt(tx, &id, "g", "w", 1, engine)
         })
         .unwrap();
@@ -639,7 +664,8 @@ fn a_decision_after_a_rebind_stops_nothing() {
     store::mutate(&mut e.db(), "g", |tx, g| {
         g.started_at_ms = Some(1);
         let n = g.node_mut("w")?;
-        (n.status, n.run_count, n.attempt_token, n.attempt_id) = (NodeStatus::Running, 1, 1, Some(id.clone()));
+        (n.status, n.run_count, n.attempt_token, n.attempt_id) =
+            (NodeStatus::Running, 1, 1, Some(id.clone()));
         store::insert_attempt(tx, &id, "g", "w", 1, "codex")
     })
     .unwrap();
@@ -671,7 +697,8 @@ fn a_combo_test_that_could_not_be_recorded_does_not_run() {
     e.create_graph(p).unwrap();
     e.run_graph("g").unwrap();
     let raw = Connection::open(db(&e)).unwrap();
-    raw.execute_batch("CREATE TRIGGER t BEFORE INSERT ON m1_process BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+    raw.execute_batch("CREATE TRIGGER t BEFORE INSERT ON m1_process BEGIN SELECT RAISE(ABORT, 'full'); END;")
+        .unwrap();
     assert_eq!(code(e.integrate_graph("g", false, None)), ErrorCode::Storage);
     let r = e.get_graph("g").unwrap().integration.unwrap();
     assert!(matches!(r.outcome, Outcome::Unverified { .. }) && r.test_output.is_empty());
@@ -703,7 +730,9 @@ fn a_worker_session_is_worth_only_what_the_store_says() {
     let e = f.open();
     let AuthenticatedSession::Worker(real) = worker(&f, &e, "g") else { panic!() };
     let scope = |p: &str| MemoryScope::Project { project_id: p.into() };
-    let query = |w: &crate::WorkerSession, p| e.query_memory(&AuthenticatedSession::Worker(w.clone()), &scope(p), None, None);
+    let query = |w: &crate::WorkerSession, p| {
+        e.query_memory(&AuthenticatedSession::Worker(w.clone()), &scope(p), None, None)
+    };
     assert!(query(&real, PROJECT).unwrap().is_empty());
     let mut forged = vec![real.clone(); 6];
     forged[0].attempt_token += 1;

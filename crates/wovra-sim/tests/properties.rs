@@ -49,13 +49,7 @@ fn golden_files_are_current() {
             let normalized: Vec<u8> = disk
                 .windows(2)
                 .enumerate()
-                .filter_map(|(i, w)| {
-                    if w == b"\r\n" {
-                        None
-                    } else {
-                        Some(disk[i])
-                    }
-                })
+                .filter_map(|(i, w)| if w == b"\r\n" { None } else { Some(disk[i]) })
                 .chain(disk.last().copied())
                 .collect();
             normalized == bytes

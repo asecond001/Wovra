@@ -1,6 +1,9 @@
-use crate::{Durability, Fault, Result, StoreError, connect, open_readonly, schema_version, serve::WindowSummary};
+use crate::{
+    Durability, Fault, Result, StoreError, connect, open_readonly, schema_version, serve::WindowSummary,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::{
+    collections::BTreeSet,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -135,7 +138,12 @@ CREATE TABLE IF NOT EXISTS policy_meta (
 );
 ";
 
-pub const REPLICA_SCHEMA_VERSION: i64 = 8;
+/// Added in version 9: features settled on with the peer of the current connection.
+const SCHEMA_9: &str = "
+CREATE TABLE IF NOT EXISTS peer_feature (name TEXT PRIMARY KEY) WITHOUT ROWID;
+";
+
+pub const REPLICA_SCHEMA_VERSION: i64 = 9;
 
 /// Locally projected approval record stored in the replica for offline inspection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -303,10 +311,8 @@ impl ReplicaDb {
         binding: &ReplicaBinding,
         claim: bool,
     ) -> Result<Self> {
-        let owner = Owner {
-            account_id: binding.account_id.clone(),
-            workspace_id: binding.workspace_id.clone(),
-        };
+        let owner =
+            Owner { account_id: binding.account_id.clone(), workspace_id: binding.workspace_id.clone() };
         Self::open_for_bound(path, durability, Some(&owner), Some(binding), claim)
     }
 
@@ -373,6 +379,9 @@ impl ReplicaDb {
         }
         if version < 8 {
             tx.execute_batch(SCHEMA_8)?;
+        }
+        if version < 9 {
+            tx.execute_batch(SCHEMA_9)?;
             tx.pragma_update(None, "user_version", REPLICA_SCHEMA_VERSION)?;
         }
         let recorded = read_owner(&tx)?;
@@ -535,8 +544,9 @@ impl ReplicaDb {
     /// commands are not counted: they stay barred.
     pub fn residue(&self, session: &str) -> Result<usize> {
         let feed = Feed::session(session).to_string();
-        let count = |t: &SqlTx<'_>| Ok(t.tx.query_row(
-            "SELECT (SELECT COUNT(*) FROM block WHERE session = ?1)
+        let count = |t: &SqlTx<'_>| {
+            Ok(t.tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM block WHERE session = ?1)
                   + (SELECT COUNT(*) FROM coverage WHERE session = ?1)
                   + (SELECT COUNT(*) FROM draft WHERE session = ?1)
                   + (SELECT COUNT(*) FROM item WHERE feed = ?2)
@@ -544,9 +554,10 @@ impl ReplicaDb {
                   + (SELECT COUNT(*) FROM intent WHERE json_extract(body, '$.session') = ?1)
                   + (SELECT COUNT(*) FROM object_cache WHERE session_id = ?1)
                   + (SELECT COUNT(*) FROM approval_cache WHERE session_id = ?1)",
-            [session, &feed],
-            |r| r.get::<_, i64>(0),
-        )?);
+                [session, &feed],
+                |r| r.get::<_, i64>(0),
+            )?)
+        };
         Ok(self.read(count)? as usize)
     }
 
@@ -581,9 +592,9 @@ impl ReplicaDb {
             let feed = Feed::session(session).to_string();
             let pos = t.pos(&feed)?.unwrap_or_default();
             let cov = t.coverage(session)?;
-            let present_blocks: i64 = t.tx.prepare_cached(
-                "SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1",
-            )?.query_row([session], |r| r.get(0))?;
+            let present_blocks: i64 =
+                t.tx.prepare_cached("SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1")?
+                    .query_row([session], |r| r.get(0))?;
             let pending_intents = wovra_core::replica::pending_bubbles(t, session)?.len() as u64;
             let has_draft = t.draft(session)?.is_some_and(|d| !d.is_empty());
             Ok(SessionStats {
@@ -606,9 +617,70 @@ impl ReplicaDb {
     }
 }
 
+/// Whose replica a file holds and which Home its data came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplicaOrigin {
+    pub owner: Option<Owner>,
+    pub home_id: Option<String>,
+}
+
+/// Looks into a replica of any known version without changing it, for decisions that have to
+/// be made before it is opened. `None` if there is no such file.
+pub fn replica_origin(path: &Path) -> Result<Option<ReplicaOrigin>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    schema_version(&conn, REPLICA_SCHEMA_VERSION)?;
+    let has = |table: &str| -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+        Ok(conn.query_row(sql, [table], |r| r.get(0))?)
+    };
+    let owner = if has("owner")? { read_owner(&conn)? } else { None };
+    let mut home_id = None;
+    if has("replica_binding")? {
+        home_id = read_binding(&conn)?.map(|b| b.home_id);
+    }
+    if home_id.is_none() && has("home")? {
+        home_id = conn.query_row("SELECT home_id FROM home", [], |r| r.get(0)).optional()?;
+    }
+    Ok(Some(ReplicaOrigin { owner, home_id }))
+}
+
 /// Open transaction implementing the storage side of the replica rules.
 pub struct SqlTx<'a> {
     tx: Transaction<'a>,
+}
+
+/// Every Home id a Home database has gone by: its own and, if it was restored from a backup,
+/// the one before. Reads without changing anything. `None` if there is no such file.
+pub fn home_lineage(path: &Path) -> Result<Option<Vec<String>>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    let has = |table: &str| -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+        Ok(conn.query_row(sql, [table], |r| r.get(0))?)
+    };
+    let mut ids = vec![];
+    if has("workspace")? {
+        let body: Option<String> =
+            conn.query_row("SELECT body FROM workspace", [], |r| r.get(0)).optional()?;
+        if let Some(body) = body {
+            ids.push(serde_json::from_str::<wovra_core::home::Workspace>(&body)?.home_id);
+        }
+    }
+    if has("home_restore_origin")? {
+        let old: Option<String> =
+            conn.query_row("SELECT old_home_id FROM home_restore_origin", [], |r| r.get(0)).optional()?;
+        ids.extend(old);
+    }
+    Ok(Some(ids))
 }
 
 fn read_owner(conn: &Connection) -> Result<Option<Owner>> {
@@ -630,7 +702,9 @@ fn read_binding(conn: &Connection) -> Result<Option<ReplicaBinding>> {
         })
     };
     Ok(conn
-        .prepare_cached("SELECT account_id, workspace_id, home_id, device_id FROM replica_binding WHERE id = 1")?
+        .prepare_cached(
+            "SELECT account_id, workspace_id, home_id, device_id FROM replica_binding WHERE id = 1",
+        )?
         .query_row([], row)
         .optional()?)
 }
@@ -673,9 +747,7 @@ impl SqlTx<'_> {
     pub fn present_rank_before(&self, session: &str, ord: u64) -> Result<u64> {
         let count: i64 = self
             .tx
-            .prepare_cached(
-                "SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1 AND ord < ?2",
-            )?
+            .prepare_cached("SELECT COUNT(*) FROM block WHERE session = ?1 AND present = 1 AND ord < ?2")?
             .query_row(params![session, ord as i64], |r| r.get(0))?;
         Ok(count as u64)
     }
@@ -808,12 +880,8 @@ impl SqlTx<'_> {
     pub fn policy_meta(&self) -> Result<(u64, u64)> {
         Ok(self
             .tx
-            .prepare_cached(
-                "SELECT verified_all_auth_gen, last_dir_gen FROM policy_meta WHERE id = 1",
-            )?
-            .query_row([], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
-            })
+            .prepare_cached("SELECT verified_all_auth_gen, last_dir_gen FROM policy_meta WHERE id = 1")?
+            .query_row([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))
             .optional()?
             .unwrap_or((0, 0)))
     }
@@ -913,9 +981,7 @@ impl SqlTx<'_> {
     }
 
     pub fn list_cached_approvals(&self) -> Result<Vec<CachedApproval>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT body FROM approval_cache ORDER BY approval_id DESC")?;
+        let mut st = self.tx.prepare_cached("SELECT body FROM approval_cache ORDER BY approval_id DESC")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for body in rows {
@@ -936,9 +1002,7 @@ impl SqlTx<'_> {
     pub fn clear_cached_approvals(&mut self, session: Option<&str>) -> Result<()> {
         match session {
             Some(s) => {
-                self.tx
-                    .prepare_cached("DELETE FROM approval_cache WHERE session_id = ?1")?
-                    .execute([s])?;
+                self.tx.prepare_cached("DELETE FROM approval_cache WHERE session_id = ?1")?.execute([s])?;
             }
             None => {
                 self.tx.prepare_cached("DELETE FROM approval_cache")?.execute([])?;
@@ -985,9 +1049,7 @@ impl SqlTx<'_> {
     pub fn clear_cached_objects(&mut self, session: Option<&str>) -> Result<()> {
         match session {
             Some(s) => {
-                self.tx
-                    .prepare_cached("DELETE FROM object_cache WHERE session_id = ?1")?
-                    .execute([s])?;
+                self.tx.prepare_cached("DELETE FROM object_cache WHERE session_id = ?1")?.execute([s])?;
             }
             None => {
                 self.tx.prepare_cached("DELETE FROM object_cache")?.execute([])?;
@@ -1004,9 +1066,8 @@ impl SqlTx<'_> {
             std::collections::BTreeMap::new();
         let dir_feed = Feed::Directory.to_string();
         let sess_feed = Feed::session(session).to_string();
-        let mut st = self.tx.prepare_cached(
-            "SELECT body FROM item WHERE feed IN (?1, ?2) ORDER BY seq ASC",
-        )?;
+        let mut st =
+            self.tx.prepare_cached("SELECT body FROM item WHERE feed IN (?1, ?2) ORDER BY seq ASC")?;
         let mut q = st.query(params![dir_feed, sess_feed])?;
         while let Some(r) = q.next()? {
             let ev = decode_event(r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
@@ -1073,9 +1134,7 @@ impl SqlTx<'_> {
 
     /// Resolves the session owning `task_id` from synced `TaskChanged` items or local intents.
     pub fn task_session(&self, task_id: &str) -> Result<Option<String>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT body FROM item ORDER BY seq DESC")?;
+        let mut st = self.tx.prepare_cached("SELECT body FROM item ORDER BY seq DESC")?;
         let mut q = st.query([])?;
         while let Some(r) = q.next()? {
             if let Ok(ev) = decode_event(r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)
@@ -1096,7 +1155,7 @@ impl SqlTx<'_> {
 
     /// Lists all distinct sessions referenced anywhere in local feeds, drafts, intents,
     /// approval caches, or object caches (used for full offline narrowing reconciliation).
-    pub fn all_local_sessions(&self) -> Result<std::collections::BTreeSet<String>> {
+    pub fn all_local_sessions(&self) -> Result<BTreeSet<String>> {
         let mut sessions = std::collections::BTreeSet::new();
         for (feed, _) in self.positions()? {
             if let Ok(Feed::Session(s)) = feed.parse::<Feed>() {
@@ -1138,17 +1197,13 @@ impl SqlTx<'_> {
     }
 
     pub fn list_pending_staging_cleanups(&self) -> Result<Vec<String>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT path FROM pending_staging_cleanup ORDER BY path")?;
+        let mut st = self.tx.prepare_cached("SELECT path FROM pending_staging_cleanup ORDER BY path")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn remove_pending_staging_cleanup(&mut self, path: &str) -> Result<()> {
-        self.tx
-            .prepare_cached("DELETE FROM pending_staging_cleanup WHERE path = ?1")?
-            .execute([path])?;
+        self.tx.prepare_cached("DELETE FROM pending_staging_cleanup WHERE path = ?1")?.execute([path])?;
         Ok(())
     }
 }
@@ -1241,6 +1296,23 @@ impl ReplicaTx for SqlTx<'_> {
         Ok(())
     }
 
+    fn item(&self, feed: &str, key: &str) -> Result<Option<v1::Event>> {
+        let body: Option<Vec<u8>> = self
+            .tx
+            .prepare_cached("SELECT body FROM item WHERE feed = ?1 AND key = ?2")?
+            .query_row([feed, key], |r| r.get(0))
+            .optional()?;
+        Ok(body.map(|b| decode_event(&b)).transpose()?)
+    }
+    fn feed_items(&self, feed: &str) -> Result<Vec<(String, v1::Event)>> {
+        let mut st = self.tx.prepare_cached("SELECT key, body FROM item WHERE feed = ?1 ORDER BY key")?;
+        let rows = st.query_map([feed], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        rows.map(|row| {
+            let (key, body) = row?;
+            Ok((key, decode_event(&body)?))
+        })
+        .collect()
+    }
     fn put_item(&mut self, feed: &str, key: &str, e: &v1::Event) -> Result<()> {
         self.tx
             .prepare_cached(
@@ -1295,9 +1367,7 @@ impl ReplicaTx for SqlTx<'_> {
             .optional()?)
     }
     fn draft_sessions(&self) -> Result<Vec<String>> {
-        let mut st = self
-            .tx
-            .prepare_cached("SELECT session FROM draft ORDER BY session")?;
+        let mut st = self.tx.prepare_cached("SELECT session FROM draft ORDER BY session")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -1358,7 +1428,10 @@ impl ReplicaTx for SqlTx<'_> {
     }
 
     fn superseded(&self, command_id: &str) -> Result<bool> {
-        Ok(self.tx.prepare_cached("SELECT 1 FROM superseded_commands WHERE command_id = ?1")?.exists([command_id])?)
+        Ok(self
+            .tx
+            .prepare_cached("SELECT 1 FROM superseded_commands WHERE command_id = ?1")?
+            .exists([command_id])?)
     }
     fn set_superseded(&mut self, command_id: &str, session: &str) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
@@ -1379,6 +1452,19 @@ impl ReplicaTx for SqlTx<'_> {
         self.tx
             .prepare_cached("INSERT OR REPLACE INTO home (id, home_id, epoch) VALUES (1, ?1, ?2)")?
             .execute(params![home_id, epoch as i64])?;
+        Ok(())
+    }
+    fn features(&self) -> Result<BTreeSet<String>> {
+        let mut st = self.tx.prepare_cached("SELECT name FROM peer_feature")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+    fn set_features(&mut self, features: &BTreeSet<String>) -> Result<()> {
+        self.tx.prepare_cached("DELETE FROM peer_feature")?.execute([])?;
+        let mut st = self.tx.prepare_cached("INSERT INTO peer_feature (name) VALUES (?1)")?;
+        for f in features {
+            st.execute([f])?;
+        }
         Ok(())
     }
 }

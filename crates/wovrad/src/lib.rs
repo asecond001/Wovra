@@ -12,8 +12,10 @@ pub mod local_v1 {
 mod m1_rpc;
 mod m2_rpc;
 mod m3_rpc;
+mod role;
 mod transport;
 
+pub use role::{DaemonRoleMode, RoleBinding, RoleGuard};
 pub use transport::{
     LocalConnection, LocalListener, constant_time_token_eq, is_valid_windows_pipe_name,
     windows_default_pipe_name, windows_token_state_dir,
@@ -22,9 +24,8 @@ pub use transport::{
 use local_v1::{
     Block, BlockAuthor, BlockChange, BlockChangeKind, BubbleResponse, BubbleState, BubblesResponse,
     CancelOutcome, CancelResponse, DraftResponse, ErrorResponse, FrameResponse, FramesResponse,
-    LocalErrorCode, LocalRequest, LocalResponse, M1CallResponse, NextKind, NextResponse,
-    OkResponse, OrdRange, PageResponse, PendingBubble, PingResponse, SaveDraftResponse, ScrubResponse,
-    StatsResponse,
+    LocalErrorCode, LocalRequest, LocalResponse, M1CallResponse, NextKind, NextResponse, OkResponse,
+    OrdRange, PageResponse, PendingBubble, PingResponse, SaveDraftResponse, ScrubResponse, StatsResponse,
     local_request::Body as ReqBody, local_response::Body as ResBody,
 };
 use prost::Message;
@@ -48,9 +49,10 @@ use wovra_client::{
     PendingBubble as CPendingBubble, Queued, SendRequest, WovraClient,
 };
 use wovra_m1::{
-    AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error, RunLimits,
+    AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error, RunLimits, WorkspaceGuard,
     util::{sha256_hex, validate_id},
 };
+use wovra_store::{StoreError, replica_origin};
 
 /// Upper bound for one local IPC frame (4 MiB; covers a 200-block page safely).
 pub const MAX_LOCAL_FRAME: usize = 4 * 1024 * 1024;
@@ -110,10 +112,7 @@ pub async fn read_frame<R: AsyncRead + Unpin, M: Message + Default>(
     Err(IpcError::MalformedLength)
 }
 
-pub async fn write_frame<W: AsyncWrite + Unpin, M: Message>(
-    writer: &mut W,
-    msg: &M,
-) -> Result<(), IpcError> {
+pub async fn write_frame<W: AsyncWrite + Unpin, M: Message>(writer: &mut W, msg: &M) -> Result<(), IpcError> {
     let frame = encode_frame(msg)?;
     writer.write_all(&frame).await?;
     writer.flush().await?;
@@ -142,12 +141,21 @@ pub struct DaemonConfig {
     pub rebind_workspace: bool,
     /// Private state directory. Default: `wovra-state` next to the replica.
     pub state_dir: Option<PathBuf>,
+    /// Role of this daemon. Default: the one already recorded for this account's workspace,
+    /// or [`DaemonRoleMode::EmbeddedHome`] if nothing here points to an earlier Home.
+    pub mode: Option<DaemonRoleMode>,
+    /// Identity file of the remote Home this device is paired with, if any.
+    pub remote_home_identity: Option<PathBuf>,
     pub codex: CodexConfig,
     pub limits: RunLimits,
 }
 
 impl DaemonConfig {
-    pub fn new(db_path: impl Into<PathBuf>, workspace: impl Into<String>, socket_path: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        db_path: impl Into<PathBuf>,
+        workspace: impl Into<String>,
+        socket_path: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             db_path: db_path.into(),
             socket_path: socket_path.into(),
@@ -157,6 +165,10 @@ impl DaemonConfig {
             claim_replica: false,
             rebind_workspace: false,
             state_dir: None,
+            mode: None,
+            remote_home_identity: std::env::var_os("WOVRA_REMOTE_HOME_IDENTITY")
+                .filter(|v| !v.to_string_lossy().trim().is_empty())
+                .map(PathBuf::from),
             codex: CodexConfig::default(),
             limits: RunLimits::default(),
         }
@@ -205,7 +217,10 @@ impl Default for DrainState {
 /// The open replica and workbench engine of one workspace.
 pub struct DaemonState {
     client: Arc<WovraClient>,
-    m1: Arc<M1Engine>,
+    /// The local authority over graphs, memory and policy. A replica has none.
+    m1: Option<Arc<M1Engine>>,
+    account: String,
+    workspace_dir: Option<PathBuf>,
     m2: Arc<m2_rpc::M2HomeManager>,
     m3: Arc<m3_rpc::M3Manager>,
     socket_path: PathBuf,
@@ -217,6 +232,8 @@ pub struct DaemonState {
     preflight_lock: AsyncMutex<()>,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     slow_calls: Arc<Semaphore>,
+    /// Keeps the role claimed for as long as this daemon runs.
+    role: RoleGuard,
 }
 
 #[derive(Deserialize)]
@@ -235,11 +252,15 @@ struct DaemonShutdownParams {
 }
 
 impl DaemonState {
-    /// Opens the replica first: if it belongs to somebody else, nothing at all is created or
-    /// recovered for this account. Then takes the workspace lock and recovers its state.
+    /// Settles the role first, before anything is opened for writing, then opens the replica.
+    /// If that belongs to somebody else, nothing is created for this account. Only a daemon
+    /// that is itself a Home then opens the workspace engine, which recovers its state.
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
         let file = config.db_path.file_name().ok_or_else(|| {
-            M1Error::new(ErrorCode::InvalidArgument, format!("{} names no database file", config.db_path.display()))
+            M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!("{} names no database file", config.db_path.display()),
+            )
         })?;
         let parent = config.db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
@@ -248,6 +269,23 @@ impl DaemonState {
         let db_path = parent.join(file);
         validate_id("workspace", &config.workspace)?;
         validate_id("account", &config.account)?;
+        let state_root = config.state_dir.clone().unwrap_or_else(|| parent.join("wovra-state"));
+        let binding = RoleBinding {
+            account: &config.account,
+            workspace: &config.workspace,
+            replica_path: &db_path,
+            remote_identity: config.remote_home_identity.as_deref(),
+        };
+        let home_dir = binding.home_dir(&state_root);
+        let home_id = binding.home_id();
+        let origin = replica_origin(&db_path).map_err(ClientError::from)?;
+        if let Some(o) = origin.and_then(|o| o.owner)
+            && (o.account_id != config.account || o.workspace_id != config.workspace)
+        {
+            return Err(ClientError::from(StoreError::OtherOwner).into());
+        }
+        let mut role = RoleGuard::claim(&state_root, &binding, config.mode)?;
+        let mode = role.mode();
         let owner = Owner { account_id: config.account.clone(), workspace_id: config.workspace.clone() };
         let client = Arc::new(WovraClient::open_with(
             &db_path,
@@ -260,16 +298,11 @@ impl DaemonState {
                 ..OpenConfig::default()
             },
         )?);
-        let state_root = config.state_dir.unwrap_or_else(|| parent.join("wovra-state"));
         let draining_for_update = Arc::new(AtomicBool::new(false));
-        let instance_bytes = wovra_net::pki::random_bytes(16)
-            .map_err(|e| M1Error::new(ErrorCode::Internal, format!("cannot generate daemon_instance_id: {e}")))?;
+        let instance_bytes = wovra_net::pki::random_bytes(16).map_err(|e| {
+            M1Error::new(ErrorCode::Internal, format!("cannot generate daemon_instance_id: {e}"))
+        })?;
         let daemon_instance_id = format!("daemon-{}", wovra_protocol::hex(&instance_bytes));
-        let home_key = sha256_hex(
-            serde_json::json!([&config.account, &config.workspace]).to_string().as_bytes(),
-        );
-        let home_dir = state_root.join("home").join(&home_key[..24]);
-        let home_id = format!("home-{}", &home_key[..12]);
         let m2 = Arc::new(m2_rpc::M2HomeManager::new(
             home_dir,
             config.workspace.clone(),
@@ -277,26 +310,52 @@ impl DaemonState {
             Arc::clone(&client),
             config.workspace_dir.clone(),
             Arc::clone(&draining_for_update),
+            mode,
         ));
         let m3 = Arc::new(m3_rpc::M3Manager::new(
             Arc::clone(&m2),
             &state_root,
             config.workspace_dir.clone(),
             Arc::clone(&draining_for_update),
+            config.remote_home_identity,
         ));
-        let m1 = M1Engine::open(EngineConfig {
-            state_root: state_root.clone(),
-            account_id: config.account,
-            workspace_id: config.workspace,
-            replica_path: db_path.clone(),
-            workspace_dir: config.workspace_dir,
-            rebind: config.rebind_workspace,
-            codex: config.codex,
-            limits: config.limits,
-        })?;
+        // Also without an engine, a daemon does not serve a directory that is none.
+        let workspace_dir = match &config.workspace_dir {
+            Some(dir) => Some(
+                WorkspaceGuard::read_only(dir)
+                    .map_err(|e| {
+                        M1Error::new(
+                            ErrorCode::WorkspaceNotConfigured,
+                            format!("{}: {}", dir.display(), e.message()),
+                        )
+                    })?
+                    .root()
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        // Whoever holds this engine decides about graphs, memory and policy, and finishes what
+        // was accepted before a restart. A replica leaves both to its Home.
+        let m1 = if mode.may_run_home() {
+            Some(Arc::new(M1Engine::open(EngineConfig {
+                state_root: state_root.clone(),
+                account_id: config.account.clone(),
+                workspace_id: config.workspace,
+                replica_path: db_path,
+                workspace_dir: config.workspace_dir,
+                rebind: config.rebind_workspace,
+                codex: config.codex,
+                limits: config.limits,
+            })?))
+        } else {
+            None
+        };
+        role.keep();
         Ok(Arc::new(Self {
             client,
-            m1: Arc::new(m1),
+            m1,
+            account: config.account,
+            workspace_dir,
             m2,
             m3,
             socket_path: config.socket_path,
@@ -308,15 +367,33 @@ impl DaemonState {
             preflight_lock: AsyncMutex::new(()),
             shutdown_tx: StdMutex::new(None),
             slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
+            role,
         }))
     }
 
-    pub fn engine(&self) -> &Arc<M1Engine> {
-        &self.m1
+    /// The workspace engine. `None` in mode paired-remote, where the Home elsewhere decides.
+    pub fn engine(&self) -> Option<&Arc<M1Engine>> {
+        self.m1.as_ref()
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account
+    }
+
+    pub fn workspace_id(&self) -> &str {
+        self.client.workspace()
+    }
+
+    pub fn workspace_dir(&self) -> Option<&Path> {
+        self.workspace_dir.as_deref()
     }
 
     pub fn daemon_instance_id(&self) -> &str {
         &self.daemon_instance_id
+    }
+
+    pub fn role_mode(&self) -> DaemonRoleMode {
+        self.role.mode()
     }
 
     pub fn state_root(&self) -> &Path {
@@ -345,7 +422,9 @@ impl DaemonState {
 
     fn set_draining_flags(&self, draining: bool) {
         self.draining_for_update.store(draining, Ordering::SeqCst);
-        self.m1.set_draining_for_update(draining);
+        if let Some(m1) = &self.m1 {
+            m1.set_draining_for_update(draining);
+        }
         self.m3.set_draining_for_update(draining);
     }
 
@@ -356,8 +435,9 @@ impl DaemonState {
     /// Waits for any in-flight M1/M3/Home submission or dispatch critical sections to settle after
     /// toggling `draining_for_update` (P0-2 set-before-recheck barrier).
     async fn sync_in_flight_submissions(&self) {
-        let m1 = Arc::clone(&self.m1);
-        let _ = tokio::task::spawn_blocking(move || m1.sync_draining_critical_section()).await;
+        if let Some(m1) = self.m1.clone() {
+            let _ = tokio::task::spawn_blocking(move || m1.sync_draining_critical_section()).await;
+        }
         self.m3.sync_draining_critical_section();
         if let Some(rt) = self.m2.running_runtime().await {
             let _ = tokio::task::spawn_blocking(move || rt.sync_draining_critical_section()).await;
@@ -440,10 +520,12 @@ impl DaemonState {
     }
 
     async fn collect_active_update_tasks(&self) -> Result<Vec<serde_json::Value>, M1Error> {
-        let m1 = Arc::clone(&self.m1);
-        let m1_blockers = tokio::task::spawn_blocking(move || m1.active_update_blockers())
-            .await
-            .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??;
+        let m1_blockers = match self.m1.clone() {
+            Some(m1) => tokio::task::spawn_blocking(move || m1.active_update_blockers())
+                .await
+                .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??,
+            None => Vec::new(),
+        };
         let m3_blockers = self.m3.active_transitional_tasks().await?;
         let mut active: Vec<serde_json::Value> = m1_blockers
             .into_iter()
@@ -656,11 +738,7 @@ impl DaemonState {
         max_commands_per_pass: usize,
         sync_pass_timeout: std::time::Duration,
     ) {
-        self.m2.set_local_sync_limits_for_test(
-            max_sync_passes,
-            max_commands_per_pass,
-            sync_pass_timeout,
-        );
+        self.m2.set_local_sync_limits_for_test(max_sync_passes, max_commands_per_pass, sync_pass_timeout);
     }
 
     /// Test-only helper returning the running `HomeRuntime` if M2 Home is started.
@@ -731,8 +809,14 @@ impl DaemonState {
                 Err(e) => m1_error(&e),
             };
         }
+        // All of `m1.*` works on the local authority: also what only reads would show graphs and
+        // memory that are not those of the Home.
+        let Some(m1) = self.m1.clone() else {
+            let e = self.role_mode().check_local_home(&method).err();
+            return m1_error(&e.unwrap_or_else(|| M1Error::new(ErrorCode::Internal, "no workspace engine")));
+        };
         let done = tokio::task::spawn_blocking(move || {
-            let value = m1_rpc::call(&self.m1, &session, &method, &params)?;
+            let value = m1_rpc::call(&m1, &session, &method, &params)?;
             Ok::<_, M1Error>(serde_json::to_string(&value)?)
         })
         .await;
@@ -756,9 +840,10 @@ impl DaemonState {
                     workspace: c.workspace().to_owned(),
                     db_path: c.path().display().to_string(),
                     socket_path: self.socket_path.display().to_string(),
-                    workspace_dir: self.m1.workspace_dir().map(|p| p.display().to_string()).unwrap_or_default(),
-                    account_id: self.m1.account_id().to_owned(),
-                    repo_identity: self.m1.repo_identity().unwrap_or_default(),
+                    workspace_dir: self.workspace_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+                    account_id: self.account.clone(),
+                    repo_identity: self.engine().and_then(|e| e.repo_identity()).unwrap_or_default(),
+                    daemon_role_mode: self.role_mode().to_string(),
                 }))
             }
             ReqBody::Open(r) => {
@@ -793,11 +878,7 @@ impl DaemonState {
                             },
                         })
                         .collect(),
-                    gaps: page
-                        .gaps
-                        .into_iter()
-                        .map(|g| OrdRange { start: g.start, end: g.end })
-                        .collect(),
+                    gaps: page.gaps.into_iter().map(|g| OrdRange { start: g.start, end: g.end }).collect(),
                     locked: page.locked,
                     has_more: page.has_more,
                 }))
@@ -880,11 +961,10 @@ impl DaemonState {
             }
             ReqBody::Cancel(r) => {
                 let c = self.current_client();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    c.cancel(&r.submit_command_id, &r.cancel_command_id)
-                })
-                .await
-                .map_err(|e| ClientError::Storage(e.to_string()))??;
+                let outcome =
+                    tokio::task::spawn_blocking(move || c.cancel(&r.submit_command_id, &r.cancel_command_id))
+                        .await
+                        .map_err(|e| ClientError::Storage(e.to_string()))??;
                 self.m2.pump_local_sync(None).await;
                 Ok(ResBody::Cancel(CancelResponse {
                     outcome: match outcome {
@@ -1022,11 +1102,12 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
     };
 
     let read = loop {
-        let LocalRequest { request_id, auth_token, body } = match read_frame::<_, LocalRequest>(&mut reader).await {
-            Ok(Some(req)) => req,
-            Ok(None) => break Ok(()),
-            Err(e) => break Err(e),
-        };
+        let LocalRequest { request_id, auth_token, body } =
+            match read_frame::<_, LocalRequest>(&mut reader).await {
+                Ok(Some(req)) => req,
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            };
         if let Some(ref expected) = expected_auth_token
             && !constant_time_token_eq(&auth_token, expected)
         {
@@ -1043,7 +1124,8 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
             Some(ReqBody::M1Call(call)) if m1_rpc::is_slow(&call.method) => {
                 match Arc::clone(&state.slow_calls).try_acquire_owned() {
                     Ok(permit) => {
-                        let (state, session, replies) = (Arc::clone(&state), session.clone(), replies.clone());
+                        let (state, session, replies) =
+                            (Arc::clone(&state), session.clone(), replies.clone());
                         tokio::spawn(async move {
                             let body = state.m1_call(session, conn_id, call.method, call.params_json).await;
                             drop(permit);
@@ -1051,7 +1133,10 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
                         });
                         continue;
                     }
-                    Err(_) => error_body(LocalErrorCode::Invalid, "ERR_BUSY: too many tasks are being processed".into()),
+                    Err(_) => error_body(
+                        LocalErrorCode::Invalid,
+                        "ERR_BUSY: too many tasks are being processed".into(),
+                    ),
                 }
             }
             Some(ReqBody::M1Call(call)) => {
@@ -1077,7 +1162,11 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
 }
 
 /// Accepts clients until `shutdown` resolves, then removes the socket.
-pub async fn serve_listener(listener: LocalListener, state: Arc<DaemonState>, mut shutdown: oneshot::Receiver<()>) {
+pub async fn serve_listener(
+    listener: LocalListener,
+    state: Arc<DaemonState>,
+    mut shutdown: oneshot::Receiver<()>,
+) {
     loop {
         tokio::select! {
             _ = &mut shutdown => return,
@@ -1136,38 +1225,33 @@ fn to_proto_bubble(b: CPendingBubble) -> PendingBubble {
 fn to_proto_next(next: ClientNext) -> NextResponse {
     match next {
         ClientNext::Idle => NextResponse { kind: NextKind::Idle as i32, ..Default::default() },
-        ClientNext::Changed {
-            feed,
-            session,
-            full_reload,
-            items_changed,
-            changes,
-            any_before_viewport,
-        } => NextResponse {
-            kind: NextKind::Changed as i32,
-            feed,
-            session: session.unwrap_or_default(),
-            full_reload,
-            items_changed,
-            changes: changes
-                .into_iter()
-                .map(|c| BlockChange {
-                    block_id: c.block_id,
-                    ord: c.ord,
-                    rev: c.rev,
-                    kind: match c.kind {
-                        CChangeKind::Inserted => BlockChangeKind::Inserted as i32,
-                        CChangeKind::Updated => BlockChangeKind::Updated as i32,
-                        CChangeKind::Deleted => BlockChangeKind::Deleted as i32,
-                        CChangeKind::Evicted => BlockChangeKind::Evicted as i32,
-                    },
-                    insert_index: c.insert_index,
-                    before_viewport: c.before_viewport,
-                })
-                .collect(),
-            any_before_viewport,
-            command_id: String::new(),
-        },
+        ClientNext::Changed { feed, session, full_reload, items_changed, changes, any_before_viewport } => {
+            NextResponse {
+                kind: NextKind::Changed as i32,
+                feed,
+                session: session.unwrap_or_default(),
+                full_reload,
+                items_changed,
+                changes: changes
+                    .into_iter()
+                    .map(|c| BlockChange {
+                        block_id: c.block_id,
+                        ord: c.ord,
+                        rev: c.rev,
+                        kind: match c.kind {
+                            CChangeKind::Inserted => BlockChangeKind::Inserted as i32,
+                            CChangeKind::Updated => BlockChangeKind::Updated as i32,
+                            CChangeKind::Deleted => BlockChangeKind::Deleted as i32,
+                            CChangeKind::Evicted => BlockChangeKind::Evicted as i32,
+                        },
+                        insert_index: c.insert_index,
+                        before_viewport: c.before_viewport,
+                    })
+                    .collect(),
+                any_before_viewport,
+                command_id: String::new(),
+            }
+        }
         ClientNext::Behind { feed } => {
             NextResponse { kind: NextKind::Behind as i32, feed, ..Default::default() }
         }
@@ -1189,9 +1273,7 @@ fn to_proto_next(next: ClientNext) -> NextResponse {
 fn map_error(err: ClientError) -> ResBody {
     let (code, found, supported) = match &err {
         ClientError::Corrupt(_) => (LocalErrorCode::Corrupt, 0, 0),
-        ClientError::NewerVersion { found, supported } => {
-            (LocalErrorCode::NewerVersion, *found, *supported)
-        }
+        ClientError::NewerVersion { found, supported } => (LocalErrorCode::NewerVersion, *found, *supported),
         ClientError::Locked
         | ClientError::DeviceRevoked(_)
         | ClientError::ReverifyRequired(_)

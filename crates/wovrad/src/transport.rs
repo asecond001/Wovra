@@ -204,7 +204,10 @@ mod unix {
             Err(e) => return Err(e),
         };
         if !before.file_type().is_socket() || before.uid() != uid {
-            return Err(refused(format!("ERR_SOCKET_PATH_TAKEN: {} is not a socket of ours", path.display())));
+            return Err(refused(format!(
+                "ERR_SOCKET_PATH_TAKEN: {} is not a socket of ours",
+                path.display()
+            )));
         }
         match std::os::unix::net::UnixStream::connect(path) {
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
@@ -304,7 +307,10 @@ mod windows {
                 .map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::AddrInUse,
-                        format!("ERR_STATE_LOCKED: another daemon already holds {}: {e}", lock_path.display()),
+                        format!(
+                            "ERR_STATE_LOCKED: another daemon already holds {}: {e}",
+                            lock_path.display()
+                        ),
                     )
                 })?;
 
@@ -324,11 +330,7 @@ mod windows {
             let token_path = priv_dir.join("ipc.token");
             let _ = fs::remove_file(&token_path);
             {
-                let mut f = File::options()
-                    .write(true)
-                    .create_new(true)
-                    .share_mode(0)
-                    .open(&token_path)?;
+                let mut f = File::options().write(true).create_new(true).share_mode(0).open(&token_path)?;
                 f.write_all(token.as_bytes())?;
                 f.sync_all()?;
             }
@@ -341,13 +343,7 @@ mod windows {
                 )));
             }
 
-            Ok(Self {
-                pipe_name,
-                current: Mutex::new(server),
-                token,
-                token_path,
-                _lock: lock,
-            })
+            Ok(Self { pipe_name, current: Mutex::new(server), token, token_path, _lock: lock })
         }
 
         /// Path to the private `ipc.token` file holding the 256-bit hex authentication token.

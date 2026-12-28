@@ -318,7 +318,8 @@ impl TaskGraph {
     /// Recomputes `Blocked` from the current upstream states.
     pub fn refresh_blocked(&mut self) {
         for i in self.topological() {
-            if !matches!(self.nodes[i].status, NodeStatus::Pending | NodeStatus::Queued | NodeStatus::Blocked) {
+            if !matches!(self.nodes[i].status, NodeStatus::Pending | NodeStatus::Queued | NodeStatus::Blocked)
+            {
                 continue;
             }
             let blocked = self.nodes[i].deps.iter().any(|d| {
@@ -326,7 +327,10 @@ impl TaskGraph {
                     n.id == *d
                         && matches!(
                             n.status,
-                            NodeStatus::Failed | NodeStatus::Discarded | NodeStatus::Blocked | NodeStatus::Reconciling
+                            NodeStatus::Failed
+                                | NodeStatus::Discarded
+                                | NodeStatus::Blocked
+                                | NodeStatus::Reconciling
                         )
                 })
             });
@@ -596,19 +600,29 @@ mod tests {
 
     #[test]
     fn hostile_ids_paths_and_budgets_are_rejected() {
-        for id in ["../x", "a/b", "_integrator", ".hidden", "", "a..b", "CON", "nul.txt", "x\\y", "名字", "end."] {
+        for id in
+            ["../x", "a/b", "_integrator", ".hidden", "", "a..b", "CON", "nul.txt", "x\\y", "名字", "end."]
+        {
             assert_eq!(code(vec![spec(id, &[], "a", 1)]), ErrorCode::InvalidId, "{id:?}");
         }
         assert_eq!(code(vec![spec("Node", &[], "a", 1), spec("node", &[], "b", 1)]), ErrorCode::InvalidGraph);
         assert_eq!(code(vec![spec("a", &[], "../a", 1)]), ErrorCode::PatternInvalid);
-        assert_eq!(code(vec![spec("a", &[], "a", u64::MAX), spec("b", &[], "b", 2)]), ErrorCode::BudgetOverflow);
+        assert_eq!(
+            code(vec![spec("a", &[], "a", u64::MAX), spec("b", &[], "b", 2)]),
+            ErrorCode::BudgetOverflow
+        );
         assert_eq!(code(vec![spec("a", &[], "a", 101)]), ErrorCode::BudgetExceeded);
     }
 
     #[test]
     fn running_nodes_count_towards_slots_and_overlap() {
         let mut g = graph(
-            vec![spec("a", &[], "src/a", 1), spec("a2", &[], "SRC/./a/x", 1), spec("b", &[], "b", 1), spec("c", &[], "c", 1)],
+            vec![
+                spec("a", &[], "src/a", 1),
+                spec("a2", &[], "SRC/./a/x", 1),
+                spec("b", &[], "b", 1),
+                spec("c", &[], "c", 1),
+            ],
             2,
         );
         assert_eq!(select_ready(&g), ["a", "b"]);

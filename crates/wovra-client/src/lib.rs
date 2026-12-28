@@ -23,20 +23,19 @@ use wovra_core::replica::{
     SaveError,
 };
 use wovra_protocol::{
-    DEFAULT_MAX_FRAME, Feed, decode, encode, envelope, hex, sha256,
+    DEFAULT_MAX_FRAME, Feed, check_negotiated, decode, encode, envelope, hex, sha256,
     v1::{self, command::Kind, envelope::Body},
 };
 use wovra_store::{
-    CachedApproval, DeviceState, Durability, OfflineGrant, ReplicaBinding, ReplicaDb,
-    SessionPolicyRow, SqlTx, StoreError, WriteQueue,
+    CachedApproval, DeviceState, Durability, OfflineGrant, ReplicaBinding, ReplicaDb, SessionPolicyRow,
+    SqlTx, StoreError, WriteQueue,
 };
 
 pub use wovra_core::replica::REV_FROM_DEPENDENCY;
 pub use wovra_store::{
-    CachedApproval as ApprovalView, DeviceState as ClientDeviceState,
-    Durability as ClientDurability, OfflineGrant as ClientOfflineGrant, Owner,
-    ReplicaBinding as ClientReplicaBinding, SessionPolicyRow as ClientSessionPolicyState,
-    TaskProjection as TaskView,
+    CachedApproval as ApprovalView, DeviceState as ClientDeviceState, Durability as ClientDurability,
+    OfflineGrant as ClientOfflineGrant, Owner, ReplicaBinding as ClientReplicaBinding,
+    SessionPolicyRow as ClientSessionPolicyState, TaskProjection as TaskView,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -74,11 +73,10 @@ pub enum ClientError {
     SessionLocked(String),
     #[error("ERR_TLS_UNTRUSTED: {0}")]
     TlsUntrusted(String),
-    #[error("ERR_OFFLINE_GRANT_EXPIRED (expires_at_ms={expires_at_ms}, policy_generation={policy_generation})")]
-    OfflineGrantExpired {
-        expires_at_ms: u64,
-        policy_generation: u64,
-    },
+    #[error(
+        "ERR_OFFLINE_GRANT_EXPIRED (expires_at_ms={expires_at_ms}, policy_generation={policy_generation})"
+    )]
+    OfflineGrantExpired { expires_at_ms: u64, policy_generation: u64 },
     #[error("ERR_NETWORK: {0}")]
     Network(String),
     #[error("ERR_PAIRING_FAILED: {0}")]
@@ -98,10 +96,9 @@ pub enum ClientError {
 impl From<StoreError> for ClientError {
     fn from(err: StoreError) -> Self {
         match err {
-            StoreError::NewerSchema { found, supported } => ClientError::NewerVersion {
-                found: found.max(0) as u64,
-                supported: supported.max(0) as u64,
-            },
+            StoreError::NewerSchema { found, supported } => {
+                ClientError::NewerVersion { found: found.max(0) as u64, supported: supported.max(0) as u64 }
+            }
             e @ StoreError::OtherOwner => ClientError::OwnershipMismatch(e.to_string()),
             e @ StoreError::Unclaimed => ClientError::Unclaimed(e.to_string()),
             e if e.is_disk_full() => ClientError::DiskFull(e.to_string()),
@@ -471,10 +468,7 @@ pub enum SessionPolicyOutcome {
     Revoked,
     /// Authorization committed cleanly. When a prior revocation wipe was uncommitted
     /// (`pending_wipe_before_gen > 0`), old drafts/intents/blocks were wiped FIRST in the same tx.
-    Authorized {
-        was_locked: bool,
-        wiped_stale_before_unlock: bool,
-    },
+    Authorized { was_locked: bool, wiped_stale_before_unlock: bool },
 }
 
 /// Outcome of [`WovraClient::apply_directory_policy_tx`], serialized atomically inside `WriteQueue`.
@@ -522,10 +516,7 @@ impl PolicySlotState {
     }
 
     fn current_compact_bytes(&self) -> usize {
-        self.compact_pending_sessions
-            .keys()
-            .map(|s| Self::entry_encoded_len(s))
-            .sum()
+        self.compact_pending_sessions.keys().map(|s| Self::entry_encoded_len(s)).sum()
     }
 
     /// Inserts a pending session wipe within the O(1) compact budget; if it does not fit,
@@ -542,8 +533,7 @@ impl PolicySlotState {
         if u16::try_from(sess.len()).is_ok()
             && self.current_compact_bytes() + needed <= COMPACT_PENDING_BUDGET_BYTES
         {
-            self.compact_pending_sessions
-                .insert(sess.to_owned(), policy_gen);
+            self.compact_pending_sessions.insert(sess.to_owned(), policy_gen);
         } else {
             self.pending_wipe_overflow = true;
             self.require_online_reverify = true;
@@ -593,24 +583,15 @@ impl PolicySlotState {
         }
         if buf.len() < PENDING_LOCKS_HEADER_LEN || &buf[0..8] != PENDING_LOCKS_MAGIC {
             // Corrupt/unrecognized sidecar NEVER implies DeviceRevoked — only ReverifyRequired!
-            return Self {
-                require_online_reverify: true,
-                ..Self::default()
-            };
+            return Self { require_online_reverify: true, ..Self::default() };
         }
         let len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
         if len > buf.len().saturating_sub(PENDING_LOCKS_HEADER_LEN) {
-            return Self {
-                require_online_reverify: true,
-                ..Self::default()
-            };
+            return Self { require_online_reverify: true, ..Self::default() };
         }
         let payload = &buf[44..44 + len];
         if sha256(payload) != buf[12..44] {
-            return Self {
-                require_online_reverify: true,
-                ..Self::default()
-            };
+            return Self { require_online_reverify: true, ..Self::default() };
         }
         let mut cur = 0usize;
         let read_u8 = |c: &mut usize| -> Option<u8> {
@@ -631,9 +612,7 @@ impl PolicySlotState {
         let read_u64 = |c: &mut usize| -> Option<u64> {
             let s = payload.get(*c..*c + 8)?;
             *c += 8;
-            Some(u64::from_le_bytes([
-                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-            ]))
+            Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
         };
         let mut parse = || -> Option<Self> {
             let authoritative_device_revoked = read_u8(&mut cur)? != 0;
@@ -656,10 +635,7 @@ impl PolicySlotState {
                 compact_pending_sessions,
             })
         };
-        parse().unwrap_or(Self {
-            require_online_reverify: true,
-            ..Self::default()
-        })
+        parse().unwrap_or(Self { require_online_reverify: true, ..Self::default() })
     }
 }
 
@@ -689,29 +665,17 @@ fn load_or_preallocate_slot(slot_path: &Path) -> PolicySlotState {
                     }
                     return PolicySlotState::decode_fixed(&buf);
                 }
-                return PolicySlotState {
-                    require_online_reverify: true,
-                    ..PolicySlotState::default()
-                };
+                return PolicySlotState { require_online_reverify: true, ..PolicySlotState::default() };
             }
             Err(_) => {
-                return PolicySlotState {
-                    require_online_reverify: true,
-                    ..PolicySlotState::default()
-                };
+                return PolicySlotState { require_online_reverify: true, ..PolicySlotState::default() };
             }
         }
     }
     if let Some(parent) = slot_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(slot_path)
-    {
+    if let Ok(mut f) = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(slot_path) {
         let zeros = [0u8; PENDING_LOCKS_SLOT_SIZE];
         let _ = f.write_all(&zeros);
         let _ = f.sync_all();
@@ -735,13 +699,7 @@ fn load_or_preallocate_reverify_slot(path: &Path) -> bool {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(path)
-    {
+    if let Ok(mut f) = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(path) {
         let zeros = [0u8; REVERIFY_SLOT_SIZE];
         let _ = f.write_all(&zeros);
         let _ = f.sync_all();
@@ -751,17 +709,9 @@ fn load_or_preallocate_reverify_slot(path: &Path) -> bool {
 
 fn write_slot_in_place(slot_path: &Path, state: &PolicySlotState) -> bool {
     let buf = state.encode_fixed();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(slot_path)
-        .or_else(|_| {
-            OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(slot_path)
+    let file =
+        OpenOptions::new().read(true).write(true).open(slot_path).or_else(|_| {
+            OpenOptions::new().create(true).truncate(false).read(true).write(true).open(slot_path)
         });
     let Ok(mut f) = file else { return false };
     if f.seek(SeekFrom::Start(0)).is_err() {
@@ -782,14 +732,7 @@ fn write_reverify_slot(path: &Path, required: bool) -> bool {
         .read(true)
         .write(true)
         .open(path)
-        .or_else(|_| {
-            OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)
-        });
+        .or_else(|_| OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path));
     let Ok(mut f) = file else { return false };
     if f.seek(SeekFrom::Start(0)).is_err() {
         return false;
@@ -828,31 +771,19 @@ impl PolicyRuntime {
     }
 
     fn is_session_mem_locked(&self, session: &str) -> bool {
-        self.mem_locked_sessions
-            .read()
-            .ok()
-            .is_some_and(|s| s.contains(session))
+        self.mem_locked_sessions.read().ok().is_some_and(|s| s.contains(session))
     }
 
     fn pending_wipe_gen(&self, session: &str) -> Option<u64> {
-        self.pending_wipes_all
-            .lock()
-            .ok()
-            .and_then(|m| m.get(session).copied())
+        self.pending_wipes_all.lock().ok().and_then(|m| m.get(session).copied())
     }
 
     fn has_pending_session_wipes(&self) -> bool {
-        self.pending_wipes_all
-            .lock()
-            .ok()
-            .is_some_and(|m| !m.is_empty())
+        self.pending_wipes_all.lock().ok().is_some_and(|m| !m.is_empty())
     }
 
     fn all_pending_wipe_sessions(&self) -> BTreeMap<String, u64> {
-        self.pending_wipes_all
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default()
+        self.pending_wipes_all.lock().map(|m| m.clone()).unwrap_or_default()
     }
 
     fn persist_slot_locked(&self, state: &mut PolicySlotState) {
@@ -878,10 +809,7 @@ impl PolicyRuntime {
         }
         if let Ok(mut pending) = self.pending_wipes_all.lock() {
             for (sess, g) in entries {
-                pending
-                    .entry(sess.clone())
-                    .and_modify(|cur| *cur = (*cur).max(*g))
-                    .or_insert(*g);
+                pending.entry(sess.clone()).and_modify(|cur| *cur = (*cur).max(*g)).or_insert(*g);
             }
         }
         if let Ok(mut slot) = self.slot.lock() {
@@ -962,16 +890,10 @@ impl WovraClient {
         Self::open_with(path, OpenConfig::default())
     }
 
-    pub fn open_bound(
-        path: impl AsRef<Path>,
-        binding: ReplicaBinding,
-        claim: bool,
-    ) -> Result<Self> {
+    pub fn open_bound(path: impl AsRef<Path>, binding: ReplicaBinding, claim: bool) -> Result<Self> {
         let workspace = binding.workspace_id.clone();
-        let owner = Owner {
-            account_id: binding.account_id.clone(),
-            workspace_id: binding.workspace_id.clone(),
-        };
+        let owner =
+            Owner { account_id: binding.account_id.clone(), workspace_id: binding.workspace_id.clone() };
         Self::open_with(
             path,
             OpenConfig {
@@ -987,10 +909,10 @@ impl WovraClient {
     pub fn open_with(path: impl AsRef<Path>, config: OpenConfig) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let effective_owner = config.owner.clone().or_else(|| {
-            config.binding.as_ref().map(|b| Owner {
-                account_id: b.account_id.clone(),
-                workspace_id: b.workspace_id.clone(),
-            })
+            config
+                .binding
+                .as_ref()
+                .map(|b| Owner { account_id: b.account_id.clone(), workspace_id: b.workspace_id.clone() })
         });
         let rw = match config.binding.as_ref() {
             Some(b) => ReplicaDb::open_bound(&path, config.durability, b, config.claim)?,
@@ -1003,8 +925,7 @@ impl WovraClient {
             Ok((dr, pw))
         })?;
         let writer = WriteQueue::new(rw, config.queue_depth.max(1));
-        let writer_tid =
-            writer.run(|_| std::thread::current().id()).ok_or(ClientError::Closed)?;
+        let writer_tid = writer.run(|_| std::thread::current().id()).ok_or(ClientError::Closed)?;
         let is_bound = config.binding.is_some();
         let enforce_offline_grant = config.enforce_offline_grant;
         let slot_path = sidecar_slot_path(&path);
@@ -1023,8 +944,7 @@ impl WovraClient {
         }
         let initial_locked: BTreeSet<String> = initial_pending_map.keys().cloned().collect();
         let initial_dev_locked = loaded_slot.authoritative_device_revoked || db_dev_revoked;
-        let initial_reverify =
-            loaded_slot.require_online_reverify || loaded_slot.pending_wipe_overflow;
+        let initial_reverify = loaded_slot.require_online_reverify || loaded_slot.pending_wipe_overflow;
         let needs_dev_wipe = loaded_slot.authoritative_device_revoked;
         let has_initial_pending = !initial_pending_map.is_empty();
         let policy_rt = Arc::new(PolicyRuntime {
@@ -1107,9 +1027,7 @@ impl WovraClient {
 
     /// Returns the client's current wall-clock time in ms (including any test clock offset).
     pub fn current_wall_ms(&self) -> u64 {
-        let base = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i128);
+        let base = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i128);
         let off = self.clock_offset_ms.load(Ordering::SeqCst) as i128;
         (base + off).max(0) as u64
     }
@@ -1123,10 +1041,7 @@ impl WovraClient {
         let now_ms = self.current_wall_ms();
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
         reader
-            .read(|t| {
-                Ok(t.offline_grant()?
-                    .map(|g| g.expires_at_ms.saturating_sub(now_ms)))
-            })
+            .read(|t| Ok(t.offline_grant()?.map(|g| g.expires_at_ms.saturating_sub(now_ms))))
             .map_err(ClientError::from)
     }
 
@@ -1135,10 +1050,7 @@ impl WovraClient {
         let feed = Feed::session(session).to_string();
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
         reader
-            .read(|t| {
-                Ok(t.pos(&feed)?
-                    .map(|p| (p.generation, p.seq, p.ready, p.locked)))
-            })
+            .read(|t| Ok(t.pos(&feed)?.map(|p| (p.generation, p.seq, p.ready, p.locked))))
             .map_err(ClientError::from)
     }
 
@@ -1156,9 +1068,7 @@ impl WovraClient {
     /// Test-only switch to simulate main sidecar `.pending-locks.slot` write failure
     /// (exercises P0-1 recoverable `ReverifyRequired` fallback without triggering `DeviceRevoked`).
     pub fn simulate_slot_write_failure_for_test(&self, enabled: bool) {
-        self.policy_rt
-            .slot_write_fail_sim
-            .store(enabled, Ordering::SeqCst);
+        self.policy_rt.slot_write_fail_sim.store(enabled, Ordering::SeqCst);
     }
 
     fn check_disk_space(&self) -> Result<()> {
@@ -1210,8 +1120,7 @@ impl WovraClient {
     /// sidecar slot (succeeds even when the disk is completely full).
     pub fn mark_session_locked_in_memory(&self, session: &str) {
         let cur_gen = self.applied_session_policy_generation(session).unwrap_or(0);
-        self.policy_rt
-            .record_pending_revokes(&[(session.to_owned(), cur_gen)]);
+        self.policy_rt.record_pending_revokes(&[(session.to_owned(), cur_gen)]);
     }
 
     /// Single-transaction SQLite session policy state machine executed inside `WriteQueue`
@@ -1238,9 +1147,7 @@ impl WovraClient {
         let sess = session.to_owned();
         let (outcome, did_wipe) = self
             .writer
-            .run(move |db| {
-                apply_one_session_policy_in_writer(db, &rt, &sess, incoming_gen, action, 0)
-            })
+            .run(move |db| apply_one_session_policy_in_writer(db, &rt, &sess, incoming_gen, action, 0))
             .ok_or(ClientError::Closed)??;
         if did_wipe {
             let _ = self.retry_pending_scrub();
@@ -1326,9 +1233,7 @@ impl WovraClient {
                 for sess in &not_covered {
                     let (row_opt, feed_locked) = db.read(|t| {
                         let r = t.session_policy(sess)?;
-                        let fl = t
-                            .pos(&Feed::session(sess).to_string())?
-                            .is_some_and(|p| p.locked);
+                        let fl = t.pos(&Feed::session(sess).to_string())?.is_some_and(|p| p.locked);
                         Ok((r, fl))
                     })?;
                     let row = row_opt.unwrap_or_default();
@@ -1364,8 +1269,7 @@ impl WovraClient {
                     wipe_targets.insert(sess.clone(), *g);
                 }
                 for (sess, prev_g) in rt.all_pending_wipe_sessions() {
-                    let will_authorize_newer =
-                        covered_set.contains(sess.as_str()) && dir_gen > prev_g;
+                    let will_authorize_newer = covered_set.contains(sess.as_str()) && dir_gen > prev_g;
                     if !will_authorize_newer {
                         wipe_targets
                             .entry(sess)
@@ -1376,8 +1280,7 @@ impl WovraClient {
                 if let Ok(db_pending) = db.read(|t| t.list_pending_wipe_sessions()) {
                     for (sess, row) in db_pending {
                         let prev_g = row.pending_wipe_before_gen;
-                        let will_authorize_newer =
-                            covered_set.contains(sess.as_str()) && dir_gen > prev_g;
+                        let will_authorize_newer = covered_set.contains(sess.as_str()) && dir_gen > prev_g;
                         if !will_authorize_newer {
                             wipe_targets
                                 .entry(sess)
@@ -1424,10 +1327,7 @@ impl WovraClient {
                             out.stale_ignored.push(sess.clone());
                         }
                         Ok((
-                            SessionPolicyOutcome::Authorized {
-                                was_locked,
-                                wiped_stale_before_unlock,
-                            },
+                            SessionPolicyOutcome::Authorized { was_locked, wiped_stale_before_unlock },
                             did_wipe,
                         )) => {
                             if did_wipe || wiped_stale_before_unlock {
@@ -1515,8 +1415,7 @@ impl WovraClient {
         let targets = self.policy_rt.all_pending_wipe_sessions();
         let mut first_err: Option<ClientError> = None;
         for (sess, gen_num) in targets {
-            if let Err(e) =
-                self.apply_session_policy_tx(&sess, gen_num, SessionPolicyAction::Revoke)
+            if let Err(e) = self.apply_session_policy_tx(&sess, gen_num, SessionPolicyAction::Revoke)
                 && first_err.is_none()
             {
                 first_err = Some(e);
@@ -1532,11 +1431,7 @@ impl WovraClient {
         self.policy_rt.pending_wipe_gen(session).is_some()
     }
 
-    fn read_checked<R>(
-        &self,
-        session: Option<&str>,
-        f: impl FnOnce(&SqlTx<'_>) -> Result<R>,
-    ) -> Result<R> {
+    fn read_checked<R>(&self, session: Option<&str>, f: impl FnOnce(&SqlTx<'_>) -> Result<R>) -> Result<R> {
         if self.policy_rt.mem_device_locked.load(Ordering::SeqCst) {
             return Err(ClientError::DeviceRevoked("device is locked pending revocation wipe".into()));
         }
@@ -1555,18 +1450,10 @@ impl WovraClient {
         let enforce_revoked_and_locked = self.is_bound;
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
         reader.read(|t| {
-            Ok(
-                match check_access_in_tx(
-                    t,
-                    now_ms,
-                    session,
-                    enforce_grant,
-                    enforce_revoked_and_locked,
-                ) {
-                    Ok(()) => f(t),
-                    Err(e) => Err(e),
-                },
-            )
+            Ok(match check_access_in_tx(t, now_ms, session, enforce_grant, enforce_revoked_and_locked) {
+                Ok(()) => f(t),
+                Err(e) => Err(e),
+            })
         })?
     }
 
@@ -1597,13 +1484,8 @@ impl WovraClient {
         let feed = Feed::session(session).to_string();
         let locked = reader.read(|t| {
             Ok(
-                match check_access_in_tx(
-                    t,
-                    now_ms,
-                    Some(session),
-                    enforce_grant,
-                    enforce_revoked_and_locked,
-                ) {
+                match check_access_in_tx(t, now_ms, Some(session), enforce_grant, enforce_revoked_and_locked)
+                {
                     Ok(()) => Ok(t.pos(&feed)?.is_some_and(|p| p.locked)),
                     Err(e) => Err(e),
                 },
@@ -1751,12 +1633,13 @@ impl WovraClient {
     /// Durably queues a `FollowUp` command and clears the draft it came from atomically.
     pub fn follow_up(&self, req: FollowUpRequest) -> Result<Queued> {
         let expected_rev = req.expected_rev.unwrap_or(REV_FROM_DEPENDENCY);
-        let kind = Kind::FollowUp(v1::FollowUp {
-            task: req.task,
-            expected_rev,
-            text: req.text,
-        });
-        self.enqueue(&req.command_id, &req.session, kind, (req.expected_draft_version, req.supersede_command_id))
+        let kind = Kind::FollowUp(v1::FollowUp { task: req.task, expected_rev, text: req.text });
+        self.enqueue(
+            &req.command_id,
+            &req.session,
+            kind,
+            (req.expected_draft_version, req.supersede_command_id),
+        )
     }
 
     /// Withdraws an unsent submission locally, or queues a `Cancel` command if
@@ -1841,12 +1724,7 @@ impl WovraClient {
     /// Queues any offline-capable command on the writer thread. Online-only
     /// commands (such as `Decide`, `RevokeDevice`, `SetSessionAccess`,
     /// `ConfirmIsolation`) are rejected with [`ClientError::OnlineOnly`].
-    pub fn enqueue_command(
-        &self,
-        command_id: &str,
-        session: &str,
-        kind: Kind,
-    ) -> Result<PendingBubble> {
+    pub fn enqueue_command(&self, command_id: &str, session: &str, kind: Kind) -> Result<PendingBubble> {
         self.enqueue(command_id, session, kind, (None, None)).map(|q| q.bubble)
     }
 
@@ -1900,14 +1778,23 @@ impl WovraClient {
                     if was_new_session {
                         record_verified_all_policy_for_new_session(t, &session)?;
                     }
-                    Ok(Queued { bubble: intent.into(), draft: DraftState::read(t, &session)?, already_queued: false })
+                    Ok(Queued {
+                        bubble: intent.into(),
+                        draft: DraftState::read(t, &session)?,
+                        already_queued: false,
+                    })
                 })
             })
             .ok_or(ClientError::Closed)?
     }
 
-    /// Encodes the initial `Hello` frame for a new connection (read-only).
+    /// Starts a new connection: forgets what the last peer offered and encodes the `Hello`.
     pub fn connected(&self) -> Result<Vec<u8>> {
+        if !self.peer_features()?.is_empty() {
+            self.writer
+                .run(|db| db.write::<_, ClientError>(|t| Ok(replica::begin_connection(t)?)))
+                .ok_or(ClientError::Closed)??;
+        }
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
         let body = reader.read(|t| replica::hello(t))?;
         self.encode_body(body)
@@ -1917,44 +1804,40 @@ impl WovraClient {
     /// returning block-level changes relative to the tracked viewport.
     pub fn receive(&self, frame: &[u8]) -> Result<ClientNext> {
         let env = decode(frame, DEFAULT_MAX_FRAME).map_err(|e| ClientError::Invalid(e.to_string()))?;
-        let Some(body) = env.body else {
-            return Err(ClientError::Invalid("envelope missing body".into()));
-        };
-        let viewport_first_ord = feed_of_body(&body)
+        let viewport_first_ord = env
+            .body
+            .as_ref()
+            .and_then(feed_of_body)
             .and_then(|f| f.parse::<Feed>().ok())
             .and_then(|f| f.session_id().map(str::to_owned))
             .and_then(|s| self.viewport(&s));
-        self.apply_body(body, viewport_first_ord)
+        self.apply(env, viewport_first_ord)
     }
 
     /// Same as [`Self::receive`], with an explicit viewport top `ord` override.
-    pub fn receive_at_viewport(
-        &self,
-        frame: &[u8],
-        viewport_first_ord: Option<u64>,
-    ) -> Result<ClientNext> {
+    pub fn receive_at_viewport(&self, frame: &[u8], viewport_first_ord: Option<u64>) -> Result<ClientNext> {
         let env = decode(frame, DEFAULT_MAX_FRAME).map_err(|e| ClientError::Invalid(e.to_string()))?;
-        let Some(body) = env.body else {
-            return Err(ClientError::Invalid("envelope missing body".into()));
-        };
-        self.apply_body(body, viewport_first_ord)
+        self.apply(env, viewport_first_ord)
     }
 
-    fn apply_body(&self, body: Body, viewport_first_ord: Option<u64>) -> Result<ClientNext> {
+    fn apply(&self, env: v1::Envelope, viewport_first_ord: Option<u64>) -> Result<ClientNext> {
         self.check_disk_space()?;
         let next = self
             .writer
             .run(move |db| {
                 db.write::<_, ClientError>(|t| {
+                    check_negotiated(&t.features()?, &env)
+                        .map_err(|e| ClientError::Invalid(e.to_string()))?;
+                    let body = env
+                        .body
+                        .as_ref()
+                        .ok_or_else(|| ClientError::Invalid("envelope missing body".into()))?;
                     let mut tracker = TrackingTx::new(t);
-                    let core_next = replica::receive(&mut tracker, &body)?;
+                    let core_next = replica::receive(&mut tracker, body)?;
                     let client_next = tracker.finish(core_next, viewport_first_ord)?;
                     match &client_next {
                         ClientNext::DeviceRevoked => {
-                            t.set_device_state(DeviceState {
-                                device_revoked: true,
-                                pending_scrub: true,
-                            })?;
+                            t.set_device_state(DeviceState { device_revoked: true, pending_scrub: true })?;
                             t.clear_offline_grant()?;
                             t.clear_cached_approvals(None)?;
                             t.clear_cached_objects(None)?;
@@ -2009,9 +1892,7 @@ impl WovraClient {
             }
         }
         for raw in feeds {
-            let f = raw
-                .parse::<Feed>()
-                .map_err(|()| ClientError::Invalid(format!("invalid feed {raw}")))?;
+            let f = raw.parse::<Feed>().map_err(|()| ClientError::Invalid(format!("invalid feed {raw}")))?;
             if seen.insert(f.to_string()) {
                 ordered.push(f);
             }
@@ -2021,11 +1902,8 @@ impl WovraClient {
             .writer
             .run(move |db| {
                 db.write::<_, ClientError>(|t| {
-                    let mut blocked: BTreeSet<String> = rt
-                        .mem_locked_sessions
-                        .read()
-                        .map(|s| s.clone())
-                        .unwrap_or_default();
+                    let mut blocked: BTreeSet<String> =
+                        rt.mem_locked_sessions.read().map(|s| s.clone()).unwrap_or_default();
                     for sess in rt.all_pending_wipe_sessions().into_keys() {
                         blocked.insert(sess);
                     }
@@ -2041,14 +1919,10 @@ impl WovraClient {
                     }
                     let filtered_feeds: Vec<Feed> = ordered
                         .into_iter()
-                        .filter(|f| match f {
-                            Feed::Session(s) => !blocked.contains(s),
-                            _ => true,
-                        })
+                        .filter(|f| f.scope_session().is_none_or(|s| !blocked.contains(s)))
                         .collect();
                     let mut filtered_tx = FilteredOutgoingTx { inner: t, blocked };
-                    let mut all =
-                        replica::sync_requests(&mut filtered_tx, &filtered_feeds, tail, page_size)?;
+                    let mut all = replica::sync_requests(&mut filtered_tx, &filtered_feeds, tail, page_size)?;
                     all.extend(replica::outgoing(&mut filtered_tx, max_commands)?);
                     Ok(all)
                 })
@@ -2062,19 +1936,13 @@ impl WovraClient {
     }
 
     /// Convenience wrapper over [`Self::outgoing`] using standard window sizes.
-    pub fn outgoing_default(
-        &self,
-        active_session: Option<&str>,
-        feeds: &[String],
-    ) -> Result<Vec<Vec<u8>>> {
+    pub fn outgoing_default(&self, active_session: Option<&str>, feeds: &[String]) -> Result<Vec<Vec<u8>>> {
         self.outgoing(active_session, feeds, 40, 200, 64)
     }
 
     /// Truncates the SQLite WAL so deleted/revoked text does not linger on disk.
     pub fn scrub(&self) -> Result<bool> {
-        self.writer
-            .run(|db| db.scrub().map_err(ClientError::from))
-            .ok_or(ClientError::Closed)?
+        self.writer.run(|db| db.scrub().map_err(ClientError::from)).ok_or(ClientError::Closed)?
     }
 
     /// Approvals are strictly online-only and are NEVER queued into the local outbox.
@@ -2105,10 +1973,7 @@ impl WovraClient {
     /// Even if SQLite write fails (e.g. `DiskFull`), both single-session and full-device wipes
     /// are immediately locked in memory AND persisted in the pre-allocated 8 KiB sidecar slot
     /// so an abrupt crash + offline reopen remains fail-closed and completes cleanup (R5 P0-1).
-    pub fn apply_revocation_wipe_detailed(
-        &self,
-        session_opt: Option<&str>,
-    ) -> Result<RevocationWipeResult> {
+    pub fn apply_revocation_wipe_detailed(&self, session_opt: Option<&str>) -> Result<RevocationWipeResult> {
         match session_opt {
             Some(s) => self.mark_session_locked_in_memory(s),
             None => self.mark_device_revoked_in_slot(),
@@ -2140,10 +2005,7 @@ impl WovraClient {
                             t.set_device_state(ds)?;
                         }
                         None => {
-                            t.set_device_state(DeviceState {
-                                device_revoked: true,
-                                pending_scrub: true,
-                            })?;
+                            t.set_device_state(DeviceState { device_revoked: true, pending_scrub: true })?;
                             t.clear_offline_grant()?;
                             replica::revoke_all(t)?;
                             t.clear_cached_approvals(None)?;
@@ -2174,16 +2036,10 @@ impl WovraClient {
                     slot.compact_pending_sessions.clear();
                     self.policy_rt.persist_slot_locked(&mut slot);
                 }
-                self.policy_rt
-                    .mem_device_locked
-                    .store(false, Ordering::SeqCst);
+                self.policy_rt.mem_device_locked.store(false, Ordering::SeqCst);
             }
         }
-        Ok(RevocationWipeResult {
-            wiped: true,
-            wal_scrubbed,
-            pending_scrub: !wal_scrubbed,
-        })
+        Ok(RevocationWipeResult { wiped: true, wal_scrubbed, pending_scrub: !wal_scrubbed })
     }
 
     /// Retries WAL truncation if `pending_scrub` is set, clearing the flag once `scrub()` succeeds.
@@ -2228,23 +2084,24 @@ impl WovraClient {
     /// Checks whether the persisted offline authorisation grant is valid at `now_ms`.
     pub fn check_offline_grant(&self, now_ms: u64) -> Result<OfflineGrantStatus> {
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
-        reader.read(|t| {
-            if t.device_state()?.device_revoked {
-                return Ok(OfflineGrantStatus::Revoked);
-            }
-            match t.offline_grant()? {
-                None => Ok(OfflineGrantStatus::Missing),
-                Some(g) if now_ms >= g.expires_at_ms => Ok(OfflineGrantStatus::Expired {
-                    expires_at_ms: g.expires_at_ms,
-                    policy_generation: g.policy_generation,
-                }),
-                Some(g) => Ok(OfflineGrantStatus::Valid {
-                    expires_at_ms: g.expires_at_ms,
-                    policy_generation: g.policy_generation,
-                }),
-            }
-        })
-        .map_err(ClientError::from)
+        reader
+            .read(|t| {
+                if t.device_state()?.device_revoked {
+                    return Ok(OfflineGrantStatus::Revoked);
+                }
+                match t.offline_grant()? {
+                    None => Ok(OfflineGrantStatus::Missing),
+                    Some(g) if now_ms >= g.expires_at_ms => Ok(OfflineGrantStatus::Expired {
+                        expires_at_ms: g.expires_at_ms,
+                        policy_generation: g.policy_generation,
+                    }),
+                    Some(g) => Ok(OfflineGrantStatus::Valid {
+                        expires_at_ms: g.expires_at_ms,
+                        policy_generation: g.policy_generation,
+                    }),
+                }
+            })
+            .map_err(ClientError::from)
     }
 
     /// Returns whether device-level revocation has been durably recorded.
@@ -2294,8 +2151,7 @@ impl WovraClient {
                         ds.pending_scrub = true;
                         t.set_device_state(ds)?;
                     }
-                    let was_locked =
-                        row.locked || t.pos(&feed)?.is_some_and(|p| p.locked) || needs_wipe;
+                    let was_locked = row.locked || t.pos(&feed)?.is_some_and(|p| p.locked) || needs_wipe;
                     if was_locked {
                         replica::unlock_feed(t, &feed)?;
                         replica::begin_subscription(t, &feed)?;
@@ -2353,11 +2209,7 @@ impl WovraClient {
                 cleared.push(p);
                 continue;
             }
-            let res = if path.is_dir() {
-                std::fs::remove_dir_all(path)
-            } else {
-                std::fs::remove_file(path)
-            };
+            let res = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
             if res.is_ok() || !path.exists() {
                 cleared.push(p);
             } else {
@@ -2522,9 +2374,7 @@ impl WovraClient {
     ) -> Result<()> {
         self.check_disk_space()?;
         if generation == 0 {
-            return Err(ClientError::Invalid(
-                "object cache refuses unknown/zero session generation".into(),
-            ));
+            return Err(ClientError::Invalid("object cache refuses unknown/zero session generation".into()));
         }
         if hex(&sha256(body.as_bytes())) != object_sha256 {
             return Err(ClientError::Invalid(format!(
@@ -2566,6 +2416,19 @@ impl WovraClient {
         let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
         let open = reader.read(|t| t.intents(&IntentState::OPEN))?;
         Ok(open.len() as u64)
+    }
+
+    /// Unsent intents that the connected Home can take. Those that need a feature it does not
+    /// offer stay in [`Self::pending_outbox_count`] and wait; no amount of syncing sends them.
+    pub fn deliverable_outbox_count(&self) -> Result<u64> {
+        let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
+        Ok(reader.read(|t| replica::deliverable(t))? as u64)
+    }
+
+    /// Features settled on with the Home of the current connection; empty before `Welcome`.
+    pub fn peer_features(&self) -> Result<BTreeSet<String>> {
+        let reader = self.reader.lock().map_err(|_| ClientError::Storage("reader poisoned".into()))?;
+        Ok(reader.read(|t| t.features())?)
     }
 
     /// Paired Home identity `(home_id, epoch)` currently stored in this replica.
@@ -2642,11 +2505,7 @@ fn apply_one_session_policy_in_writer(
             if incoming_gen < effective_applied {
                 return Ok((SessionPolicyOutcome::StaleIgnored, false));
             }
-            if incoming_gen > 0
-                && incoming_gen <= row.completed_gen
-                && !row.locked
-                && !has_pending
-            {
+            if incoming_gen > 0 && incoming_gen <= row.completed_gen && !row.locked && !has_pending {
                 return Ok((SessionPolicyOutcome::StaleIgnored, false));
             }
             // Immediately lock in memory & O(1) sidecar slot BEFORE touching SQLite so even
@@ -2703,10 +2562,7 @@ fn apply_one_session_policy_in_writer(
                 || row_opt.is_none();
             if !needs_tx {
                 return Ok((
-                    SessionPolicyOutcome::Authorized {
-                        was_locked: false,
-                        wiped_stale_before_unlock: false,
-                    },
+                    SessionPolicyOutcome::Authorized { was_locked: false, wiped_stale_before_unlock: false },
                     false,
                 ));
             }
@@ -2745,10 +2601,7 @@ fn apply_one_session_policy_in_writer(
             })?;
             rt.clear_session_after_authorize_commit(session);
             Ok((
-                SessionPolicyOutcome::Authorized {
-                    was_locked,
-                    wiped_stale_before_unlock: needs_wipe,
-                },
+                SessionPolicyOutcome::Authorized { was_locked, wiped_stale_before_unlock: needs_wipe },
                 needs_wipe,
             ))
         }
@@ -2789,6 +2642,12 @@ impl ReplicaTx for FilteredOutgoingTx<'_, '_> {
     fn set_coverage(&mut self, session: &str, c: &Coverage) -> wovra_store::Result<()> {
         self.inner.set_coverage(session, c)
     }
+    fn item(&self, feed: &str, key: &str) -> wovra_store::Result<Option<v1::Event>> {
+        self.inner.item(feed, key)
+    }
+    fn feed_items(&self, feed: &str) -> wovra_store::Result<Vec<(String, v1::Event)>> {
+        self.inner.feed_items(feed)
+    }
     fn put_item(&mut self, feed: &str, key: &str, event: &v1::Event) -> wovra_store::Result<()> {
         self.inner.put_item(feed, key, event)
     }
@@ -2827,10 +2686,7 @@ impl ReplicaTx for FilteredOutgoingTx<'_, '_> {
     }
     fn intents(&self, states: &[IntentState]) -> wovra_store::Result<Vec<Intent>> {
         let all = self.inner.intents(states)?;
-        Ok(all
-            .into_iter()
-            .filter(|i| i.session.is_empty() || !self.blocked.contains(&i.session))
-            .collect())
+        Ok(all.into_iter().filter(|i| i.session.is_empty() || !self.blocked.contains(&i.session)).collect())
     }
     fn intents_of_task(&self, task: &str) -> wovra_store::Result<Vec<Intent>> {
         self.inner.intents_of_task(task)
@@ -2840,6 +2696,12 @@ impl ReplicaTx for FilteredOutgoingTx<'_, '_> {
     }
     fn set_superseded(&mut self, command_id: &str, session: &str) -> wovra_store::Result<()> {
         self.inner.set_superseded(command_id, session)
+    }
+    fn features(&self) -> wovra_store::Result<BTreeSet<String>> {
+        self.inner.features()
+    }
+    fn set_features(&mut self, features: &BTreeSet<String>) -> wovra_store::Result<()> {
+        self.inner.set_features(features)
     }
     fn home(&self) -> wovra_store::Result<Option<(String, u64)>> {
         self.inner.home()
@@ -2944,11 +2806,7 @@ impl<'a, 'b> TrackingTx<'a, 'b> {
         }
     }
 
-    fn finish(
-        self,
-        core_next: CoreNext,
-        viewport_first_ord: Option<u64>,
-    ) -> wovra_store::Result<ClientNext> {
+    fn finish(self, core_next: CoreNext, viewport_first_ord: Option<u64>) -> wovra_store::Result<ClientNext> {
         Ok(match core_next {
             CoreNext::Idle => ClientNext::Idle,
             CoreNext::Behind { feed } => ClientNext::Behind { feed },
@@ -2978,18 +2836,13 @@ impl<'a, 'b> TrackingTx<'a, 'b> {
                                 if entry.old_block.as_ref() == Some(now) {
                                     continue;
                                 }
-                                if now.deleted {
-                                    BlockChangeKind::Deleted
-                                } else {
-                                    BlockChangeKind::Updated
-                                }
+                                if now.deleted { BlockChangeKind::Deleted } else { BlockChangeKind::Updated }
                             }
                             (true, false) => BlockChangeKind::Evicted,
                             (false, false) => continue,
                         };
                         let insert_index = self.inner.present_rank_before(&sess, ord)?;
-                        let before_viewport =
-                            viewport_first_ord.is_some_and(|anchor| ord < anchor);
+                        let before_viewport = viewport_first_ord.is_some_and(|anchor| ord < anchor);
                         if before_viewport {
                             any_before_viewport = true;
                         }
@@ -3040,10 +2893,8 @@ impl ReplicaTx for TrackingTx<'_, '_> {
             let cleared = self.cleared_sessions.contains(&row.session);
             let old_block = if cleared { None } else { self.inner.block(&row.session, row.ord)? };
             let was_present = old_block.as_ref().is_some_and(|b| b.present);
-            self.touched.insert(
-                key.clone(),
-                TrackedEntry { was_present, old_block, final_block: row.clone() },
-            );
+            self.touched
+                .insert(key.clone(), TrackedEntry { was_present, old_block, final_block: row.clone() });
         } else if let Some(entry) = self.touched.get_mut(&key) {
             entry.final_block = row.clone();
         }
@@ -3055,6 +2906,12 @@ impl ReplicaTx for TrackingTx<'_, '_> {
     fn set_coverage(&mut self, session: &str, c: &Coverage) -> wovra_store::Result<()> {
         self.inner.set_coverage(session, c)
     }
+    fn item(&self, feed: &str, key: &str) -> wovra_store::Result<Option<v1::Event>> {
+        self.inner.item(feed, key)
+    }
+    fn feed_items(&self, feed: &str) -> wovra_store::Result<Vec<(String, v1::Event)>> {
+        self.inner.feed_items(feed)
+    }
     fn put_item(&mut self, feed: &str, key: &str, event: &v1::Event) -> wovra_store::Result<()> {
         self.items_changed = true;
         self.inner.put_item(feed, key, event)
@@ -3065,12 +2922,7 @@ impl ReplicaTx for TrackingTx<'_, '_> {
     fn take_stashed(&mut self, feed: &str, seq: u64) -> wovra_store::Result<Option<v1::Event>> {
         self.inner.take_stashed(feed, seq)
     }
-    fn prune_stash(
-        &mut self,
-        feed: &str,
-        generation: u64,
-        applied: u64,
-    ) -> wovra_store::Result<()> {
+    fn prune_stash(&mut self, feed: &str, generation: u64, applied: u64) -> wovra_store::Result<()> {
         self.inner.prune_stash(feed, generation, applied)
     }
     fn clear_projection(&mut self, feed: &str) -> wovra_store::Result<()> {
@@ -3112,6 +2964,12 @@ impl ReplicaTx for TrackingTx<'_, '_> {
     }
     fn set_superseded(&mut self, command_id: &str, session: &str) -> wovra_store::Result<()> {
         self.inner.set_superseded(command_id, session)
+    }
+    fn features(&self) -> wovra_store::Result<BTreeSet<String>> {
+        self.inner.features()
+    }
+    fn set_features(&mut self, features: &BTreeSet<String>) -> wovra_store::Result<()> {
+        self.inner.set_features(features)
     }
     fn home(&self) -> wovra_store::Result<Option<(String, u64)>> {
         self.inner.home()

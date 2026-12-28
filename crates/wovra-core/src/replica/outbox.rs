@@ -5,8 +5,9 @@
 use super::ReplicaTx;
 use crate::incarnation;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use wovra_protocol::{
-    ProtocolError, freeze_command, thaw_command,
+    ProtocolError, command_feature, freeze_command, thaw_command,
     v1::{self, command::Kind, query_result},
 };
 
@@ -77,6 +78,14 @@ impl<E> From<E> for SaveError<E> {
     }
 }
 
+/// Orders commands on one graph like those on one task. "@" cannot occur in a task id.
+fn graph_group(graph_id: &str) -> String {
+    format!("@graph:{graph_id}")
+}
+
+/// What a command that may wait for a connection acts on, and its bubble. `None` for the
+/// others: a decision counts only for what the user sees at that moment, so it must reach
+/// Home now or not at all.
 fn target(kind: &Kind) -> Option<(String, Option<String>)> {
     match kind {
         Kind::Submit(m) => Some((m.task.clone(), Some(m.text.clone()))),
@@ -85,7 +94,24 @@ fn target(kind: &Kind) -> Option<(String, Option<String>)> {
         Kind::Resume(m) => Some((m.task.clone(), None)),
         Kind::Cancel(m) => Some((m.task.clone(), None)),
         Kind::DeleteBlock(_) => Some((String::new(), None)),
-        _ => None,
+        Kind::CreateGraph(m) => Some((graph_group(&m.graph_id), None)),
+        Kind::CancelGraph(m) => Some((graph_group(&m.graph_id), None)),
+        // Memory private to a Buddy has no wire scope, so it cannot get here. Anything else
+        // that is not a known scope is refused when the command is frozen.
+        Kind::ProposeMemory(_) | Kind::DeleteMemory(_) => Some((String::new(), None)),
+        // Listed one by one, so that a new command has to be decided on here.
+        Kind::Decide(_)
+        | Kind::ResolveTask(_)
+        | Kind::ResolveEffect(_)
+        | Kind::RevokeDevice(_)
+        | Kind::SetSessionAccess(_)
+        | Kind::ConfirmIsolation(_)
+        | Kind::DecideGraphPlan(_)
+        | Kind::TriggerReplan(_)
+        | Kind::DecideMemoryProposal(_)
+        | Kind::DecideV2(_)
+        | Kind::ResolveGraphConflict(_)
+        | Kind::ResolveEffectV2(_) => None,
     }
 }
 
@@ -173,7 +199,11 @@ pub fn save_draft<T: ReplicaTx>(
 /// Gives up a command whose request may still be on its way, so that it and its replacement
 /// cannot both go out. If it was queued already, it is returned and stays as it is; otherwise
 /// it can never be queued afterwards.
-pub fn supersede<T: ReplicaTx>(tx: &mut T, command_id: &str, session: &str) -> Result<Option<Intent>, T::Error> {
+pub fn supersede<T: ReplicaTx>(
+    tx: &mut T,
+    command_id: &str,
+    session: &str,
+) -> Result<Option<Intent>, T::Error> {
     let queued = tx.intent(command_id)?;
     if queued.is_none() {
         tx.set_superseded(command_id, session)?;
@@ -187,14 +217,42 @@ fn fail<T: ReplicaTx>(tx: &mut T, mut i: Intent, code: v1::ErrorCode, msg: &str)
     tx.put_intent(&i)
 }
 
+/// Whether the command is of a kind the connected peer does not offer.
+fn needs_more_than(i: &Intent, offered: &BTreeSet<String>) -> bool {
+    let feature = thaw_command(&i.payload).ok().and_then(|k| command_feature(&k));
+    feature.is_some_and(|f| !offered.contains(f))
+}
+
+/// Open intents the current connection can bring to an end. The others wait for a peer that
+/// offers what they need, on their own account or on that of a command they depend on.
+pub fn deliverable<T: ReplicaTx>(tx: &T) -> Result<usize, T::Error> {
+    let offered = tx.features()?;
+    let mut held = BTreeSet::new();
+    let mut count = 0;
+    for i in tx.intents(&IntentState::OPEN)? {
+        if needs_more_than(&i, &offered) || i.depends_on.as_ref().is_some_and(|d| held.contains(d)) {
+            held.insert(i.command_id);
+        } else {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Frames that may be sent now, oldest first. Each is marked `Sent` in this
 /// transaction, *before* the bytes leave, so "never sent" can be trusted later.
 pub fn take_sendable<T: ReplicaTx>(tx: &mut T, max: usize) -> Result<Vec<v1::CommandFrame>, T::Error> {
     let epoch = tx.home()?.map_or(0, |h| h.1);
+    let offered = tx.features()?;
     let mut out = vec![];
     for mut i in tx.intents(&IntentState::OPEN)? {
         if out.len() == max {
             break;
+        }
+        // Not a refusal: it waits, unchanged, for a Home that can carry it out. Commands that
+        // depend on it wait too.
+        if needs_more_than(&i, &offered) {
+            continue;
         }
         if i.state == IntentState::Saved {
             if let Some(dep) = &i.depends_on {
@@ -231,6 +289,7 @@ fn bind_revision(i: &mut Intent, rev: u64) -> bool {
         Kind::Pause(m) => &mut m.expected_rev,
         Kind::Resume(m) => &mut m.expected_rev,
         Kind::Cancel(m) => &mut m.expected_rev,
+        Kind::CancelGraph(m) => &mut m.expected_rev,
         _ => return true,
     };
     if *slot != REV_FROM_DEPENDENCY {
@@ -366,19 +425,12 @@ pub fn cancel_task<T: ReplicaTx>(
     cancel_id: &str,
 ) -> Result<LocalCancel, SaveError<T::Error>> {
     // Withdraw any unsent local follow-ups/commands still sitting in `Saved` for this task.
-    for mut i in tx
-        .intents_of_task(task_id)?
-        .into_iter()
-        .filter(|i| i.state == IntentState::Saved)
-    {
+    for mut i in tx.intents_of_task(task_id)?.into_iter().filter(|i| i.state == IntentState::Saved) {
         i.state = IntentState::Withdrawn;
         tx.put_intent(&i)?;
     }
-    let kind = Kind::Cancel(v1::Cancel {
-        task: task_id.to_owned(),
-        expected_rev,
-        submit_command: String::new(),
-    });
+    let kind =
+        Kind::Cancel(v1::Cancel { task: task_id.to_owned(), expected_rev, submit_command: String::new() });
     let mut cancel = save_intent(tx, cancel_id, session, kind)?;
     cancel.depends_on = None;
     tx.put_intent(&cancel)?;
@@ -398,4 +450,188 @@ pub fn pending_bubbles<T: ReplicaTx>(tx: &T, session: &str) -> Result<Vec<Intent
         out.push(i);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replica::MemReplica;
+    use wovra_protocol::v1::*;
+
+    fn scope() -> Option<MemoryScopeRef> {
+        Some(MemoryScopeRef {
+            scope: MemoryScopeProto::Project as i32,
+            project_id: "p1".into(),
+            task: String::new(),
+        })
+    }
+
+    fn create_graph(id: &str) -> Kind {
+        Kind::CreateGraph(CreateGraph {
+            graph_id: id.into(),
+            session: "s1".into(),
+            plan: Some(GraphPlan {
+                title: "t".into(),
+                budget_units: 1,
+                nodes: vec![GraphNodeSpec {
+                    node_id: "n1".into(),
+                    title: "n".into(),
+                    task_kind: TaskKind::CodeEdit as i32,
+                    result_kind: ResultKind::GitArtifact as i32,
+                    budget_units: 1,
+                    write_policy: Some(WritePolicy {
+                        policy: Some(write_policy::Policy::WriteSubset(WriteSubset {
+                            allowed_paths: vec!["src/a.rs".into()],
+                            allowed_read_paths: vec![],
+                        })),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        })
+    }
+
+    fn cancel_graph(id: &str, expected_rev: u64) -> Kind {
+        Kind::CancelGraph(CancelGraph { graph_id: id.into(), expected_rev, create_command: String::new() })
+    }
+
+    fn propose(scope: Option<MemoryScopeRef>) -> Kind {
+        Kind::ProposeMemory(ProposeMemory {
+            proposal_id: "mp1".into(),
+            scope,
+            title: "t".into(),
+            content: "c".into(),
+            source: MemorySourceProto::UserDirect as i32,
+            ..Default::default()
+        })
+    }
+
+    fn offers_all() -> BTreeSet<String> {
+        wovra_protocol::KNOWN_FEATURES.iter().map(|f| (*f).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_command_is_either_queueable_or_online_only() {
+        let d = vec![7; 32];
+        let queueable = [
+            Kind::Submit(Submit {
+                task: "t1".into(),
+                session: "s1".into(),
+                text: "x".into(),
+                budget_units: 1,
+                ..Default::default()
+            }),
+            Kind::FollowUp(FollowUp { task: "t1".into(), expected_rev: 1, text: "x".into() }),
+            Kind::Pause(Pause { task: "t1".into(), expected_rev: 1 }),
+            Kind::Resume(Resume { task: "t1".into(), expected_rev: 1 }),
+            Kind::Cancel(Cancel { task: "t1".into(), expected_rev: 1, submit_command: String::new() }),
+            Kind::DeleteBlock(DeleteBlock { session: "s1".into(), block_id: "b1".into(), expected_rev: 1 }),
+            create_graph("g1"),
+            cancel_graph("g1", 1),
+            propose(scope()),
+            Kind::DeleteMemory(DeleteMemory { memory_id: "m1".into(), scope: scope(), expected_version: 1 }),
+        ];
+        let online_only = [
+            Kind::Decide(Decide {
+                approval: "a1".into(),
+                action_id: "x1".into(),
+                params_digest: d.clone(),
+                policy_generation: 1,
+                verdict: 1,
+            }),
+            Kind::ResolveTask(ResolveTask { task: "t1".into(), expected_rev: 1, resolution: 1 }),
+            Kind::ResolveEffect(ResolveEffect { action_id: "x1".into(), ..Default::default() }),
+            Kind::RevokeDevice(RevokeDevice { device: "d1".into() }),
+            Kind::SetSessionAccess(SetSessionAccess { device: "d1".into(), ..Default::default() }),
+            Kind::ConfirmIsolation(ConfirmIsolation { evidence: "off".into() }),
+            Kind::DecideGraphPlan(DecideGraphPlan {
+                graph_id: "g1".into(),
+                graph_version: 1,
+                plan_digest: d.clone(),
+                policy_generation: 1,
+                expires_at_ms: 1,
+                verdict: 1,
+            }),
+            Kind::TriggerReplan(TriggerReplan {
+                graph_id: "g1".into(),
+                graph_version: 1,
+                expected_rev: 1,
+                reason: "r".into(),
+            }),
+            Kind::DecideMemoryProposal(DecideMemoryProposal {
+                proposal_id: "mp1".into(),
+                expected_version: 1,
+                content_digest: d.clone(),
+                verdict: 1,
+            }),
+            Kind::DecideV2(DecideV2 {
+                approval: "a1".into(),
+                action_id: "x1".into(),
+                kind: 1,
+                params_digest: d,
+                policy_generation: 1,
+                expires_at_ms: 1,
+                verification_trust: 1,
+                verdict: 1,
+            }),
+            Kind::ResolveGraphConflict(ResolveGraphConflict {
+                graph_id: "g1".into(),
+                graph_version: 1,
+                expected_rev: 1,
+                resolution: 1,
+            }),
+            Kind::ResolveEffectV2(ResolveEffectV2 {
+                action_id: "x1".into(),
+                send_gen: 1,
+                ..Default::default()
+            }),
+        ];
+        assert_eq!(queueable.len() + online_only.len(), 22, "one sample for each kind of command");
+        for (i, kind) in queueable.into_iter().enumerate() {
+            let mut r = MemReplica::default();
+            let saved = save_intent(&mut r, &format!("c{i}"), "s1", kind.clone());
+            assert_eq!(saved.map(|i| i.state), Ok(IntentState::Saved), "{kind:?}");
+            r.set_features(&offers_all()).unwrap();
+            assert_eq!(take_sendable(&mut r, 9).unwrap().len(), 1, "{kind:?}");
+        }
+        for (i, kind) in online_only.into_iter().enumerate() {
+            let mut r = MemReplica::default();
+            // Valid as such: only the queue refuses it.
+            freeze_command("c", kind.clone()).unwrap();
+            assert_eq!(save_intent(&mut r, &format!("c{i}"), "s1", kind.clone()), Err(SaveError::OnlineOnly));
+            assert!(r.intents(&IntentState::ALL).unwrap().is_empty(), "{kind:?} was kept");
+        }
+    }
+
+    #[test]
+    fn memory_without_a_shareable_scope_is_never_queued() {
+        for scope in [
+            None,
+            Some(MemoryScopeRef::default()),
+            // The next free number, which an extension for private memory might have taken.
+            Some(MemoryScopeRef { scope: 4, ..Default::default() }),
+        ] {
+            let mut r = MemReplica::default();
+            assert!(matches!(save_intent(&mut r, "c1", "s1", propose(scope)), Err(SaveError::Invalid(_))));
+            assert!(r.intents(&IntentState::ALL).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_graph_cancelled_offline_waits_for_its_creation_and_learns_the_revision() {
+        let mut r = MemReplica::default();
+        r.set_features(&offers_all()).unwrap();
+        save_intent(&mut r, "c1", "s1", create_graph("g1")).unwrap();
+        let cancel = save_intent(&mut r, "c2", "s1", cancel_graph("g1", REV_FROM_DEPENDENCY)).unwrap();
+        assert_eq!(cancel.depends_on.as_deref(), Some("c1"));
+        let other = save_intent(&mut r, "c3", "s1", cancel_graph("g2", 5)).unwrap();
+        assert_eq!(other.depends_on, None, "another graph");
+        let sent: Vec<_> = take_sendable(&mut r, 9).unwrap().into_iter().map(|f| f.command_id).collect();
+        assert_eq!(sent, ["c1", "c3"]);
+        on_accepted(&mut r, &Accepted { command_id: "c1".into(), rev: 3, ..Default::default() }).unwrap();
+        let frames = take_sendable(&mut r, 9).unwrap();
+        let cancel = frames.iter().find(|f| f.command_id == "c2").unwrap();
+        assert_eq!(thaw_command(&cancel.payload), Ok(cancel_graph("g1", 3)));
+    }
 }

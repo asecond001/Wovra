@@ -9,6 +9,8 @@ use wovra_protocol::{
     DEFAULT_MAX_FRAME, decode, encode, envelope,
     v1::{self, envelope::Body},
 };
+#[cfg(any(unix, windows))]
+use wovrad::LocalListener;
 use wovrad::{
     DaemonConfig, DaemonState, LocalConnection,
     local_v1::{
@@ -17,8 +19,6 @@ use wovrad::{
     },
     read_frame, serve_connection, write_frame,
 };
-#[cfg(any(unix, windows))]
-use wovrad::LocalListener;
 #[cfg(unix)]
 use wovrad::{
     MAX_LOCAL_FRAME,
@@ -31,7 +31,9 @@ use wovrad::{
 
 #[cfg(unix)]
 async fn rpc(stream: &mut UnixStream, id: u64, body: ReqBody) -> LocalResponse {
-    write_frame(stream, &LocalRequest { request_id: id, auth_token: String::new(), body: Some(body) }).await.unwrap();
+    write_frame(stream, &LocalRequest { request_id: id, auth_token: String::new(), body: Some(body) })
+        .await
+        .unwrap();
     read_frame::<_, LocalResponse>(stream).await.unwrap().unwrap()
 }
 
@@ -242,12 +244,7 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
     let page = match rpc(
         &mut c2,
         11,
-        ReqBody::Page(PageRequest {
-            session: "main".into(),
-            has_before: false,
-            before_ord: 0,
-            limit: 60,
-        }),
+        ReqBody::Page(PageRequest { session: "main".into(), has_before: false, before_ord: 0, limit: 60 }),
     )
     .await
     .body
@@ -259,27 +256,21 @@ async fn unix_socket_permissions_persistence_across_reconnect_and_block_diffs() 
     assert_eq!(page.gaps.len(), 1);
     assert_eq!((page.gaps[0].start, page.gaps[0].end), (1, 8));
 
-    let draft = match rpc(&mut c2, 12, ReqBody::Draft(DraftRequest { session: "main".into() }))
-        .await
-        .body
-    {
+    let draft = match rpc(&mut c2, 12, ReqBody::Draft(DraftRequest { session: "main".into() })).await.body {
         Some(ResBody::Draft(d)) => d,
         other => panic!("unexpected draft: {other:?}"),
     };
     assert!(draft.has_draft);
     assert_eq!(draft.text, "draft after send");
 
-    let bubbles = match rpc(
-        &mut c2,
-        13,
-        ReqBody::Bubbles(wovrad::local_v1::BubblesRequest { session: "main".into() }),
-    )
-    .await
-    .body
-    {
-        Some(ResBody::Bubbles(b)) => b.bubbles,
-        other => panic!("unexpected bubbles: {other:?}"),
-    };
+    let bubbles =
+        match rpc(&mut c2, 13, ReqBody::Bubbles(wovrad::local_v1::BubblesRequest { session: "main".into() }))
+            .await
+            .body
+        {
+            Some(ResBody::Bubbles(b)) => b.bubbles,
+            other => panic!("unexpected bubbles: {other:?}"),
+        };
     assert_eq!(bubbles.len(), 2);
 
     let cancel = match rpc(
@@ -349,6 +340,17 @@ async fn call_m2(
     }
 }
 
+/// A daemon for a project that says what its tasks may change.
+#[cfg(unix)]
+fn project_config(dir: &std::path::Path, db: &std::path::Path, sock: &std::path::Path) -> DaemonConfig {
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join(".wovra")).unwrap();
+    std::fs::write(project.join(".wovra/m3-policy.json"), r#"{"allowed_paths":["hello.txt"]}"#).unwrap();
+    let mut cfg = DaemonConfig::new(db, "w1", sock);
+    cfg.workspace_dir = Some(project);
+    cfg
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn m2_desktop_background_attach_recovers_without_second_start_and_survives_24h_idle() {
@@ -356,7 +358,7 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
     let db_path = dir.path().join("replica.db");
     let sock_path = dir.path().join("run").join("wovrad.sock");
 
-    let state = DaemonState::open(DaemonConfig::new(&db_path, "w1", &sock_path)).unwrap();
+    let state = DaemonState::open(project_config(dir.path(), &db_path, &sock_path)).unwrap();
     let desktop_client = state.desktop_client_for_test();
     // P1-3: Inject 2 transient initial local-sync attach failures so m2.home.start initially
     // reports desktop_sync_connected=false and relies SOLELY on the lifecycle-managed background
@@ -383,13 +385,9 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
     assert!(st_start["desktop_sync_error"].as_str().is_some());
 
     // 2. Pair a mobile client (WITHOUT calling a second m2.home.start or desktop Send!).
-    let inv = call_m2(
-        &mut desk,
-        &mut seq,
-        "m2.pairing.create_invite",
-        serde_json::json!({ "ttl_secs": 120 }),
-    )
-    .await;
+    let inv =
+        call_m2(&mut desk, &mut seq, "m2.pairing.create_invite", serde_json::json!({ "ttl_secs": 120 }))
+            .await;
     let qr = inv["qr_payload"].as_str().unwrap().to_owned();
     let sess = wovra_net::pair_begin(&qr, "iPhone P1-3").await.unwrap();
     call_m2(
@@ -409,9 +407,8 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
 
     // Mobile sends a message to Home!
     let mob_dir = tempfile::tempdir().unwrap();
-    let mob_client = std::sync::Arc::new(
-        wovra_client::WovraClient::open(mob_dir.path().join("mob.db")).unwrap(),
-    );
+    let mob_client =
+        std::sync::Arc::new(wovra_client::WovraClient::open(mob_dir.path().join("mob.db")).unwrap());
     mob_client
         .send(wovra_client::SendRequest {
             command_id: "mob-p13-cmd-1".into(),
@@ -425,13 +422,8 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
             supersede_command_id: None,
         })
         .unwrap();
-    let mob_sync = wovra_net::SyncClient::connect(
-        std::sync::Arc::clone(&mob_client),
-        id,
-        "main".into(),
-    )
-    .await
-    .unwrap();
+    let mob_sync =
+        wovra_net::SyncClient::connect(std::sync::Arc::clone(&mob_client), id, "main".into()).await.unwrap();
     mob_sync.sync_once().await.unwrap();
 
     // 3. Without any second start/send on desktop, wait for the single background retry task to
@@ -453,9 +445,7 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
         )
         .await
         .body
-            && p.blocks
-                .iter()
-                .any(|b| b.text == "Arrived automatically via background attach retry")
+            && p.blocks.iter().any(|b| b.text == "Arrived automatically via background attach retry")
         {
             arrived = true;
             break;
@@ -469,14 +459,10 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
     // `Page` may observe the synced block slightly before `connect_with_options` finishes returning
     // and stores `slot.client = Some(sync)` in the background attach task.
     let status_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut st_recovered =
-        call_m2(&mut desk, &mut seq, "m2.home.status", serde_json::json!({})).await;
-    while st_recovered["desktop_sync_connected"] != true
-        && std::time::Instant::now() < status_deadline
-    {
+    let mut st_recovered = call_m2(&mut desk, &mut seq, "m2.home.status", serde_json::json!({})).await;
+    while st_recovered["desktop_sync_connected"] != true && std::time::Instant::now() < status_deadline {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        st_recovered =
-            call_m2(&mut desk, &mut seq, "m2.home.status", serde_json::json!({})).await;
+        st_recovered = call_m2(&mut desk, &mut seq, "m2.home.status", serde_json::json!({})).await;
     }
     assert_eq!(st_recovered["desktop_sync_connected"], true);
     assert!(st_recovered["desktop_sync_error"].is_null());
@@ -528,7 +514,6 @@ async fn m2_desktop_background_attach_recovers_without_second_start_and_survives
     server.await.unwrap();
 }
 
-
 #[cfg(unix)]
 #[tokio::test]
 async fn m2_desktop_background_task_continues_automatically_after_incomplete_until_complete() {
@@ -536,7 +521,7 @@ async fn m2_desktop_background_task_continues_automatically_after_incomplete_unt
     let db_path = dir.path().join("replica.db");
     let sock_path = dir.path().join("run").join("wovrad.sock");
 
-    let state = DaemonState::open(DaemonConfig::new(&db_path, "w1", &sock_path)).unwrap();
+    let state = DaemonState::open(project_config(dir.path(), &db_path, &sock_path)).unwrap();
     // Cap desktop local sync to 1 pass and 1 command per pass so 3 queued batches FORCE
     // `SyncOutcome::Incomplete` on initial attach (connected=true, outcome=Incomplete)!
     state.set_m2_local_sync_limits_for_test(1, 1, std::time::Duration::from_secs(2));
@@ -624,12 +609,8 @@ async fn m2_desktop_background_task_continues_automatically_after_incomplete_unt
     // 4. Also verify Home-side history catchup after a transient Incomplete (no second start/send):
     let rt = state_for_test.m2_home_runtime_for_test().await.unwrap();
     for i in 1..=5 {
-        rt.submit_as_operator(
-            &format!("home-hist-{i}"),
-            "main",
-            &format!("Home history block #{i}"),
-        )
-        .unwrap();
+        rt.submit_as_operator(&format!("home-hist-{i}"), "main", &format!("Home history block #{i}"))
+            .unwrap();
     }
     let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut hist_caught_up = false;
@@ -691,11 +672,7 @@ async fn ipc_auth_token_enforced_per_request_rejects_missing_or_wrong_and_accept
     // 1. Missing token -> ERR_UNAUTHORIZED_IPC
     write_frame(
         &mut client,
-        &LocalRequest {
-            request_id: 1,
-            auth_token: String::new(),
-            body: Some(ReqBody::Ping(PingRequest {})),
-        },
+        &LocalRequest { request_id: 1, auth_token: String::new(), body: Some(ReqBody::Ping(PingRequest {})) },
     )
     .await
     .unwrap();
@@ -794,11 +771,7 @@ async fn windows_named_pipe_requires_token_and_blocks_second_instance() {
     let mut client = ClientOptions::new().open(&pipe_name).unwrap();
     write_frame(
         &mut client,
-        &LocalRequest {
-            request_id: 1,
-            auth_token: String::new(),
-            body: Some(ReqBody::Ping(PingRequest {})),
-        },
+        &LocalRequest { request_id: 1, auth_token: String::new(), body: Some(ReqBody::Ping(PingRequest {})) },
     )
     .await
     .unwrap();
@@ -807,11 +780,7 @@ async fn windows_named_pipe_requires_token_and_blocks_second_instance() {
 
     write_frame(
         &mut client,
-        &LocalRequest {
-            request_id: 2,
-            auth_token: token,
-            body: Some(ReqBody::Ping(PingRequest {})),
-        },
+        &LocalRequest { request_id: 2, auth_token: token, body: Some(ReqBody::Ping(PingRequest {})) },
     )
     .await
     .unwrap();
@@ -904,20 +873,10 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
     std::fs::write(repo_dir.join("hello.txt"), "hello\n").unwrap();
     assert!(Command::new("git").args(["add", "."]).current_dir(&repo_dir).status().unwrap().success());
     assert!(
-        Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(&repo_dir)
-            .status()
-            .unwrap()
-            .success()
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).status().unwrap().success()
     );
     let head_sha = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
+        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo_dir).output().unwrap().stdout,
     )
     .unwrap()
     .trim()
@@ -940,9 +899,8 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
     let mut seq = 1u64;
 
     // 1. Clean idle preflight
-    let pre0 = call_m1_raw(&mut client, &mut seq, "daemon.update.preflight", serde_json::json!({}))
-        .await
-        .unwrap();
+    let pre0 =
+        call_m1_raw(&mut client, &mut seq, "daemon.update.preflight", serde_json::json!({})).await.unwrap();
     assert_eq!(pre0["can_install"], true);
     assert_eq!(pre0["active_tasks"].as_array().unwrap().len(), 0);
     assert_eq!(pre0["paused_new_tasks"], false);
@@ -993,9 +951,7 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
     assert_eq!(pre_page["paused_new_tasks"], false);
     let active = pre_page["active_tasks"].as_array().unwrap();
     assert!(
-        active
-            .iter()
-            .any(|t| t["kind"] == "m1_graph" && t["id"] == oldest_id && t["status"] == "running"),
+        active.iter().any(|t| t["kind"] == "m1_graph" && t["id"] == oldest_id && t["status"] == "running"),
         "preflight must find oldest running graph past 40-item overview limit, got: {active:?}"
     );
 
@@ -1056,16 +1012,13 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
             verify_cmd: None,
             budget_units: 10,
             engine: wovra_m1::EngineSpec::Scripted {
-                edits: vec![wovra_m1::FileEdit {
-                    path: "hello.txt".into(),
-                    content: "updated\n".into(),
-                }],
+                edits: vec![wovra_m1::FileEdit { path: "hello.txt".into(), content: "updated\n".into() }],
                 delay_ms: 0,
             },
         }],
     };
-    state.engine().create_graph(slow_plan).unwrap();
-    let ran = state.engine().run_graph("graph-slow-combo").unwrap();
+    state.engine().unwrap().create_graph(slow_plan).unwrap();
+    let ran = state.engine().unwrap().run_graph("graph-slow-combo").unwrap();
     assert_eq!(ran.status, wovra_m1::GraphStatus::ReadyToIntegrate);
 
     // Start combo test on a second IPC connection while polling preflight on connection #1!
@@ -1164,10 +1117,7 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
         dir.path().join("runner-work"),
         caps,
         iso,
-        Arc::new(HoldExecutor {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        }),
+        Arc::new(HoldExecutor { entered: Arc::clone(&entered), release: Arc::clone(&release) }),
         Arc::new(DisabledVerifier),
     );
     r_cfg.heartbeat_interval = std::time::Duration::from_millis(100);
@@ -1176,9 +1126,7 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
     // Wait for runner heartbeat to register
     let hb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < hb_deadline {
-        let rl = call_m1_raw(&mut client, &mut seq, "m3.runner.list", serde_json::json!({}))
-            .await
-            .unwrap();
+        let rl = call_m1_raw(&mut client, &mut seq, "m3.runner.list", serde_json::json!({})).await.unwrap();
         if rl["runners"].as_array().is_some_and(|a| !a.is_empty()) {
             break;
         }
@@ -1196,6 +1144,7 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -1206,9 +1155,8 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
         .await
         .expect("runner should start executing m3-preflight-1");
 
-    let pre_m3 = call_m1_raw(&mut client, &mut seq, "daemon.update.preflight", serde_json::json!({}))
-        .await
-        .unwrap();
+    let pre_m3 =
+        call_m1_raw(&mut client, &mut seq, "daemon.update.preflight", serde_json::json!({})).await.unwrap();
     assert_eq!(pre_m3["can_install"], false);
     assert!(
         pre_m3["active_tasks"].as_array().unwrap().iter().any(|t| {
@@ -1226,9 +1174,7 @@ async fn daemon_update_preflight_detects_past_pagination_verifying_m3_draining_a
     // Release runner and stop M2 Home so everything settles cleanly
     release.notify_waiters();
     agent.stop().await;
-    call_m1_raw(&mut client, &mut seq, "m2.home.stop", serde_json::json!({}))
-        .await
-        .unwrap();
+    call_m1_raw(&mut client, &mut seq, "m2.home.stop", serde_json::json!({})).await.unwrap();
 
     // 5. pause_new_tasks = true -> blocks new M1 & M3 starts with ERR_DAEMON_DRAINING_FOR_UPDATE
     let pre_pause = call_m1_raw(
@@ -1416,44 +1362,31 @@ async fn send_raw_wss_command(
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
     use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
-    use wovra_protocol::{FEATURES, PROTOCOL_VERSION};
+    use wovra_protocol::{KNOWN_FEATURES, PROTOCOL_VERSION};
 
-    let tls_cfg = wovra_net::pki::mtls_client_config(
-        &id.home_cert_fp,
-        &id.client_cert_pem,
-        &id.client_key_pem,
-    )
-    .unwrap();
+    let tls_cfg =
+        wovra_net::pki::mtls_client_config(&id.home_cert_fp, &id.client_cert_pem, &id.client_key_pem)
+            .unwrap();
     let tcp = TcpStream::connect(&id.sync_addr).await.unwrap();
     let sni = wovra_net::pki::server_name_for_addr(&id.sync_addr).unwrap();
     let tls = TlsConnector::from(tls_cfg).connect(sni, tcp).await.unwrap();
-    let req = format!("wss://{}/v1/sync", id.sync_addr)
-        .into_client_request()
-        .unwrap();
+    let req = format!("wss://{}/v1/sync", id.sync_addr).into_client_request().unwrap();
     let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
     let hello = envelope(
         &id.workspace,
         format!("hello-{}", frame.command_id),
         Body::Hello(v1::Hello {
             versions: vec![PROTOCOL_VERSION],
-            features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+            features: KNOWN_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
             max_frame_bytes: DEFAULT_MAX_FRAME as u32,
             known_home: None,
             cursors: Default::default(),
         }),
     );
-    ws.send(WsMessage::Binary(encode(&hello).unwrap().into()))
-        .await
-        .unwrap();
+    ws.send(WsMessage::Binary(encode(&hello).unwrap().into())).await.unwrap();
     let _welcome = ws.next().await.unwrap().unwrap();
-    let cmd_env = envelope(
-        &id.workspace,
-        format!("cmd-{}", frame.command_id),
-        Body::Command(frame),
-    );
-    ws.send(WsMessage::Binary(encode(&cmd_env).unwrap().into()))
-        .await
-        .unwrap();
+    let cmd_env = envelope(&id.workspace, format!("cmd-{}", frame.command_id), Body::Command(frame));
+    ws.send(WsMessage::Binary(encode(&cmd_env).unwrap().into())).await.unwrap();
     while let Some(Ok(msg)) = ws.next().await {
         if let WsMessage::Binary(bin) = msg {
             let env = decode(&bin, DEFAULT_MAX_FRAME).unwrap();
@@ -1475,8 +1408,8 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     use std::process::Command;
     use std::sync::Arc;
     use wovra_runner::{
-        BoxFuture, RunnerAgent, RunnerConfig, RunnerError, TaskExecutionContext,
-        TaskExecutionOutput, TaskExecutor, agent::DisabledVerifier, probe_platform_isolation,
+        BoxFuture, RunnerAgent, RunnerConfig, RunnerError, TaskExecutionContext, TaskExecutionOutput,
+        TaskExecutor, agent::DisabledVerifier, probe_platform_isolation,
     };
 
     struct PauseHoldExecutor {
@@ -1517,20 +1450,10 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     std::fs::write(repo_dir.join("hello.txt"), "pause-test\n").unwrap();
     assert!(Command::new("git").args(["add", "."]).current_dir(&repo_dir).status().unwrap().success());
     assert!(
-        Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(&repo_dir)
-            .status()
-            .unwrap()
-            .success()
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).status().unwrap().success()
     );
     let head_sha = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
+        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo_dir).output().unwrap().stdout,
     )
     .unwrap()
     .trim()
@@ -1570,9 +1493,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     )
     .await
     .unwrap();
-    let ps_r = wovra_net::pair_begin(inv1["qr_payload"].as_str().unwrap(), "Pause Runner")
-        .await
-        .unwrap();
+    let ps_r = wovra_net::pair_begin(inv1["qr_payload"].as_str().unwrap(), "Pause Runner").await.unwrap();
     call_m1_raw(
         &mut client,
         &mut seq,
@@ -1597,9 +1518,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     )
     .await
     .unwrap();
-    let ps_m = wovra_net::pair_begin(inv2["qr_payload"].as_str().unwrap(), "Mobile Pause")
-        .await
-        .unwrap();
+    let ps_m = wovra_net::pair_begin(inv2["qr_payload"].as_str().unwrap(), "Mobile Pause").await.unwrap();
     call_m1_raw(
         &mut client,
         &mut seq,
@@ -1655,9 +1574,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     // Wait for runner registration
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        let rl = call_m1_raw(&mut client, &mut seq, "m3.runner.list", serde_json::json!({}))
-            .await
-            .unwrap();
+        let rl = call_m1_raw(&mut client, &mut seq, "m3.runner.list", serde_json::json!({})).await.unwrap();
         if rl["runners"].as_array().is_some_and(|a| !a.is_empty()) {
             break;
         }
@@ -1675,6 +1592,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -1689,14 +1607,8 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     let mut task_rev = 0u64;
     let run_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < run_deadline {
-        let tl = call_m1_raw(&mut client, &mut seq, "m3.task.list", serde_json::json!({}))
-            .await
-            .unwrap();
-        if let Some(t) = tl["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["task_id"] == "m3-pause-1")
+        let tl = call_m1_raw(&mut client, &mut seq, "m3.task.list", serde_json::json!({})).await.unwrap();
+        if let Some(t) = tl["tasks"].as_array().unwrap().iter().find(|x| x["task_id"] == "m3-pause-1")
             && matches!(t["state"].as_str(), Some("claimed" | "running"))
         {
             task_rev = t["rev"].as_u64().unwrap();
@@ -1709,10 +1621,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     // Send real WSS `Pause` command -> transitions to `pause_requested`!
     let pause_frame = wovra_protocol::freeze_command(
         "cmd-pause-1",
-        v1::command::Kind::Pause(v1::Pause {
-            task: "m3-pause-1".into(),
-            expected_rev: task_rev,
-        }),
+        v1::command::Kind::Pause(v1::Pause { task: "m3-pause-1".into(), expected_rev: task_rev }),
     )
     .unwrap();
     let pause_reply = send_raw_wss_command(&mobile_id, pause_frame).await;
@@ -1773,9 +1682,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     assert!(unblocked, "preflight must unblock once runner confirms stop and task enters Paused");
 
     agent.stop().await;
-    call_m1_raw(&mut client, &mut seq, "m2.home.stop", serde_json::json!({}))
-        .await
-        .unwrap();
+    call_m1_raw(&mut client, &mut seq, "m2.home.stop", serde_json::json!({})).await.unwrap();
     let shut = call_m1_raw(
         &mut client,
         &mut seq,
@@ -1789,10 +1696,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     .unwrap();
     assert_eq!(shut["ok"], true);
     drop(client);
-    tokio::time::timeout(std::time::Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
 }
 
 /// P0-2 regressions:
@@ -1817,10 +1721,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
     }
 
     impl TaskExecutor for CountExecutor {
-        fn execute(
-            &self,
-            ctx: TaskExecutionContext,
-        ) -> BoxFuture<wovra_runner::Result<TaskExecutionOutput>> {
+        fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<wovra_runner::Result<TaskExecutionOutput>> {
             let launches = Arc::clone(&self.launches);
             Box::pin(async move {
                 launches.fetch_add(1, Ordering::SeqCst);
@@ -1861,22 +1762,13 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
         serde_json::json!({ "verify_cmd": "true" }).to_string(),
     )
     .unwrap();
+    std::fs::write(repo_dir.join(".wovra/m3-policy.json"), r#"{"allowed_paths":["hello.txt"]}"#).unwrap();
     assert!(Command::new("git").args(["add", "."]).current_dir(&repo_dir).status().unwrap().success());
     assert!(
-        Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(&repo_dir)
-            .status()
-            .unwrap()
-            .success()
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).status().unwrap().success()
     );
     let head_sha = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
+        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo_dir).output().unwrap().stdout,
     )
     .unwrap()
     .trim()
@@ -1916,9 +1808,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
     )
     .await
     .unwrap();
-    let ps_m = wovra_net::pair_begin(inv_m["qr_payload"].as_str().unwrap(), "Mobile Drain")
-        .await
-        .unwrap();
+    let ps_m = wovra_net::pair_begin(inv_m["qr_payload"].as_str().unwrap(), "Mobile Drain").await.unwrap();
     call_m1_raw(
         &mut client_a,
         &mut seq_a,
@@ -1943,9 +1833,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
     )
     .await
     .unwrap();
-    let ps_adm = wovra_net::pair_begin(inv_adm["qr_payload"].as_str().unwrap(), "Admin Drain")
-        .await
-        .unwrap();
+    let ps_adm = wovra_net::pair_begin(inv_adm["qr_payload"].as_str().unwrap(), "Admin Drain").await.unwrap();
     call_m1_raw(
         &mut client_a,
         &mut seq_a,
@@ -1970,9 +1858,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
     )
     .await
     .unwrap();
-    let ps_r = wovra_net::pair_begin(inv_r["qr_payload"].as_str().unwrap(), "Runner Drain")
-        .await
-        .unwrap();
+    let ps_r = wovra_net::pair_begin(inv_r["qr_payload"].as_str().unwrap(), "Runner Drain").await.unwrap();
     call_m1_raw(
         &mut client_a,
         &mut seq_a,
@@ -2001,6 +1887,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -2046,9 +1933,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
         dir.path().join("rd-work"),
         caps,
         iso,
-        Arc::new(CountExecutor {
-            launches: Arc::clone(&launches),
-        }),
+        Arc::new(CountExecutor { launches: Arc::clone(&launches) }),
         Arc::new(DisabledVerifier),
     );
     r_cfg.heartbeat_interval = std::time::Duration::from_millis(80);
@@ -2057,9 +1942,8 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
     // Wait for runner heartbeat to register on Home
     let hb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < hb_deadline {
-        let rl = call_m1_raw(&mut client_a, &mut seq_a, "m3.runner.list", serde_json::json!({}))
-            .await
-            .unwrap();
+        let rl =
+            call_m1_raw(&mut client_a, &mut seq_a, "m3.runner.list", serde_json::json!({})).await.unwrap();
         if rl["runners"].as_array().is_some_and(|a| !a.is_empty()) {
             break;
         }
@@ -2109,7 +1993,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
             residency: None,
             min_isolation_level: Some(wovra_net::IsolationLevel::Worktree),
             repo_baseline: Some(head_sha.clone()),
-            allowed_paths: vec![],
+            allowed_paths: vec!["hello.txt".into()],
             verify_cmd: Some("true".into()),
             budget_units: 1,
             retry_safe: true,
@@ -2170,9 +2054,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
 
     // Stop runner & Home so daemon is idle before testing lease timeout auto-release
     agent.stop().await;
-    call_m1_raw(&mut client_b, &mut seq_b, "m2.home.stop", serde_json::json!({}))
-        .await
-        .unwrap();
+    call_m1_raw(&mut client_b, &mut seq_b, "m2.home.stop", serde_json::json!({})).await.unwrap();
 
     // 7. Auto-release on safety lease timeout (without disconnecting Client B!)
     state.set_drain_lease_ttl_for_test(std::time::Duration::from_millis(200));
@@ -2196,14 +2078,10 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
     assert!(blocked_now.contains("ERR_DAEMON_DRAINING_FOR_UPDATE"));
 
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-    let pre_expired = call_m1_raw(
-        &mut client_b,
-        &mut seq_b,
-        "daemon.update.preflight",
-        serde_json::json!({}),
-    )
-    .await
-    .unwrap();
+    let pre_expired =
+        call_m1_raw(&mut client_b, &mut seq_b, "daemon.update.preflight", serde_json::json!({}))
+            .await
+            .unwrap();
     assert_eq!(
         pre_expired["paused_new_tasks"], false,
         "draining lease must auto-release after safety TTL expires"
@@ -2231,10 +2109,7 @@ async fn draining_blocks_mobile_wss_admin_and_queued_dispatch_and_auto_releases_
     .unwrap();
     assert_eq!(shut["ok"], true);
     drop(client_b);
-    tokio::time::timeout(std::time::Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
 }
 
 /// P0-2 regressions: RAII in-flight guards under the SAME pause lock block non-forced
@@ -2249,11 +2124,10 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     use std::process::Command;
     use std::sync::{Arc, Condvar, Mutex};
     use wovra_runner::{
-        ArtifactManifest, BoxFuture, HandoffKind, RunnerAgent, RunnerConfig,
-        TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext,
-        TaskVerificationOutput, TaskVerifier, agent::DisabledVerifier,
-        create_git_bundle_from_worktree, download_artifact_bytes, probe_platform_isolation,
-        upload_artifact_bytes, verify_git_bundle_in_isolated_repo,
+        ArtifactManifest, BoxFuture, HandoffKind, RunnerAgent, RunnerConfig, TaskExecutionContext,
+        TaskExecutionOutput, TaskExecutor, TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
+        agent::DisabledVerifier, create_git_bundle_from_worktree, download_artifact_bytes,
+        probe_platform_isolation, upload_artifact_bytes, verify_git_bundle_in_isolated_repo,
     };
 
     struct StageGate {
@@ -2327,7 +2201,8 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
                         Ok(())
                     },
                 )?;
-                let bundle_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
+                let bundle_sha =
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
                 let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"exec ok\n").await?;
                 Ok(TaskExecutionOutput {
                     manifest: ArtifactManifest {
@@ -2353,7 +2228,10 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
         repo: std::path::PathBuf,
     }
     impl TaskVerifier for RealBundleVer {
-        fn verify(&self, ctx: TaskVerificationContext) -> BoxFuture<wovra_runner::Result<TaskVerificationOutput>> {
+        fn verify(
+            &self,
+            ctx: TaskVerificationContext,
+        ) -> BoxFuture<wovra_runner::Result<TaskVerificationOutput>> {
             let repo = self.repo.clone();
             Box::pin(async move {
                 let staging = ctx.work_dir.join("verify-staging");
@@ -2396,20 +2274,10 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     std::fs::write(repo_dir.join("hello.txt"), "inflight-base\n").unwrap();
     assert!(Command::new("git").args(["add", "."]).current_dir(&repo_dir).status().unwrap().success());
     assert!(
-        Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(&repo_dir)
-            .status()
-            .unwrap()
-            .success()
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).status().unwrap().success()
     );
     let head_sha = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
+        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo_dir).output().unwrap().stdout,
     )
     .unwrap()
     .trim()
@@ -2462,14 +2330,14 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
             },
         }],
     };
-    state.engine().create_graph(plan).unwrap();
-    let ran = state.engine().run_graph("graph-inflight-1").unwrap();
+    state.engine().unwrap().create_graph(plan).unwrap();
+    let ran = state.engine().unwrap().run_graph("graph-inflight-1").unwrap();
     assert_eq!(ran.status, wovra_m1::GraphStatus::ReadyToIntegrate);
 
     // (a) M1 candidate compose window: paused AFTER `begin_verification` (integration cleared!)
     //     and BEFORE `repo.compose` / `running_in = Some(...)`!
     let compose_gate = StageGate::new("compose");
-    state.engine().set_integrate_stage_hook_for_test(Some(compose_gate.hook()));
+    state.engine().unwrap().set_integrate_stage_hook_for_test(Some(compose_gate.hook()));
     let sock_a = sock_path.clone();
     let verify_task = tokio::spawn(async move {
         let mut c = UnixStream::connect(&sock_a).await.unwrap();
@@ -2484,9 +2352,8 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     });
     compose_gate.wait_entered().await;
 
-    let pre_compose = call_m1_raw(&mut ctrl, &mut seq, "daemon.update.preflight", serde_json::json!({}))
-        .await
-        .unwrap();
+    let pre_compose =
+        call_m1_raw(&mut ctrl, &mut seq, "daemon.update.preflight", serde_json::json!({})).await.unwrap();
     assert_eq!(pre_compose["can_install"], false);
     assert!(
         pre_compose["active_tasks"]
@@ -2508,7 +2375,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     assert!(shut_compose.contains("ERR_ACTIVE_TASKS_RUNNING"), "got: {shut_compose}");
 
     compose_gate.release();
-    state.engine().set_integrate_stage_hook_for_test(None);
+    state.engine().unwrap().set_integrate_stage_hook_for_test(None);
     let verified_res = verify_task.await.unwrap().expect("M1 verify must complete cleanly");
     let binding = serde_json::json!({
         "candidate_sha": verified_res["candidate_sha"],
@@ -2518,7 +2385,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
 
     // (b) M1 before merge-intent write: paused BEFORE `m1_merge_ledger` / `GraphStatus::Merging`!
     let merge_gate = StageGate::new("before_merge_intent");
-    state.engine().set_integrate_stage_hook_for_test(Some(merge_gate.hook()));
+    state.engine().unwrap().set_integrate_stage_hook_for_test(Some(merge_gate.hook()));
     let sock_b = sock_path.clone();
     let binding_clone = binding.clone();
     let approve_task = tokio::spawn(async move {
@@ -2538,9 +2405,8 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     });
     merge_gate.wait_entered().await;
 
-    let pre_merge = call_m1_raw(&mut ctrl, &mut seq, "daemon.update.preflight", serde_json::json!({}))
-        .await
-        .unwrap();
+    let pre_merge =
+        call_m1_raw(&mut ctrl, &mut seq, "daemon.update.preflight", serde_json::json!({})).await.unwrap();
     assert_eq!(pre_merge["can_install"], false);
     assert!(
         pre_merge["active_tasks"]
@@ -2562,7 +2428,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     assert!(shut_merge.contains("ERR_ACTIVE_TASKS_RUNNING"), "got: {shut_merge}");
 
     merge_gate.release();
-    state.engine().set_integrate_stage_hook_for_test(None);
+    state.engine().unwrap().set_integrate_stage_hook_for_test(None);
     let merged_res = approve_task.await.unwrap().expect("M1 approve/publish must complete cleanly");
     assert_eq!(merged_res["graph_status"], "merged");
 
@@ -2583,9 +2449,14 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
         async move {
             let mut c = UnixStream::connect(&sock_p).await.unwrap();
             let mut s = 500u64;
-            let inv = call_m1_raw(&mut c, &mut s, "m2.pairing.create_invite", serde_json::json!({ "ttl_secs": 120 }))
-                .await
-                .unwrap();
+            let inv = call_m1_raw(
+                &mut c,
+                &mut s,
+                "m2.pairing.create_invite",
+                serde_json::json!({ "ttl_secs": 120 }),
+            )
+            .await
+            .unwrap();
             let ps = wovra_net::pair_begin(inv["qr_payload"].as_str().unwrap(), &dev).await.unwrap();
             call_m1_raw(
                 &mut c,
@@ -2664,9 +2535,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     // Wait for both runners
     let hb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while std::time::Instant::now() < hb_deadline {
-        let rl = call_m1_raw(&mut ctrl, &mut seq, "m3.runner.list", serde_json::json!({}))
-            .await
-            .unwrap();
+        let rl = call_m1_raw(&mut ctrl, &mut seq, "m3.runner.list", serde_json::json!({})).await.unwrap();
         if rl["runners"].as_array().is_some_and(|a| a.len() >= 2) {
             break;
         }
@@ -2684,6 +2553,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -2695,9 +2565,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     let mut bundle_sha = String::new();
     let ver_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while std::time::Instant::now() < ver_deadline {
-        let tl = call_m1_raw(&mut ctrl, &mut seq, "m3.task.list", serde_json::json!({}))
-            .await
-            .unwrap();
+        let tl = call_m1_raw(&mut ctrl, &mut seq, "m3.task.list", serde_json::json!({})).await.unwrap();
         if let Some(t) = tl["tasks"].as_array().unwrap().iter().find(|x| x["task_id"] == "m3-cas-inf")
             && t["state"] == "succeeded"
             && t["verification_status"] == "verified"
@@ -2735,9 +2603,8 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     });
     m3_gate.wait_entered().await;
 
-    let pre_m3_merge = call_m1_raw(&mut ctrl, &mut seq, "daemon.update.preflight", serde_json::json!({}))
-        .await
-        .unwrap();
+    let pre_m3_merge =
+        call_m1_raw(&mut ctrl, &mut seq, "daemon.update.preflight", serde_json::json!({})).await.unwrap();
     assert_eq!(pre_m3_merge["can_install"], false);
     assert!(
         pre_m3_merge["active_tasks"]
@@ -2766,9 +2633,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     // Everything settled -> non-forced daemon.shutdown now succeeds cleanly!
     agent_exec.stop().await;
     agent_ver.stop().await;
-    call_m1_raw(&mut ctrl, &mut seq, "m2.home.stop", serde_json::json!({}))
-        .await
-        .unwrap();
+    call_m1_raw(&mut ctrl, &mut seq, "m2.home.stop", serde_json::json!({})).await.unwrap();
     let shut_ok = call_m1_raw(
         &mut ctrl,
         &mut seq,
@@ -2779,10 +2644,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     .unwrap();
     assert_eq!(shut_ok["ok"], true);
     drop(ctrl);
-    tokio::time::timeout(std::time::Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
 }
 
 /// P1-1 regression: `draining_for_update` pause lease is strictly bound to `owner_conn_id`.
@@ -2841,20 +2703,10 @@ async fn drain_lease_is_bound_to_owner_conn_other_clients_cannot_clear_or_overwr
     std::fs::write(repo_dir.join("hello.txt"), "owner-test\n").unwrap();
     assert!(Command::new("git").args(["add", "."]).current_dir(&repo_dir).status().unwrap().success());
     assert!(
-        Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(&repo_dir)
-            .status()
-            .unwrap()
-            .success()
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).status().unwrap().success()
     );
     let head_sha = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
+        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo_dir).output().unwrap().stdout,
     )
     .unwrap()
     .trim()
@@ -2893,9 +2745,7 @@ async fn drain_lease_is_bound_to_owner_conn_other_clients_cannot_clear_or_overwr
     )
     .await
     .unwrap();
-    let ps_r = wovra_net::pair_begin(inv_r["qr_payload"].as_str().unwrap(), "Runner Owner")
-        .await
-        .unwrap();
+    let ps_r = wovra_net::pair_begin(inv_r["qr_payload"].as_str().unwrap(), "Runner Owner").await.unwrap();
     call_m1_raw(
         &mut client_a,
         &mut seq_a,
@@ -2924,6 +2774,7 @@ async fn drain_lease_is_bound_to_owner_conn_other_clients_cannot_clear_or_overwr
             "engine": "codex",
             "repo_baseline": head_sha,
             "verify_cmd": "true",
+            "allowed_paths": ["hello.txt"],
             "min_isolation_level": "worktree"
         }),
     )
@@ -2977,9 +2828,8 @@ async fn drain_lease_is_bound_to_owner_conn_other_clients_cannot_clear_or_overwr
     // Wait for runner registration
     let hb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < hb_deadline {
-        let rl = call_m1_raw(&mut client_a, &mut seq_a, "m3.runner.list", serde_json::json!({}))
-            .await
-            .unwrap();
+        let rl =
+            call_m1_raw(&mut client_a, &mut seq_a, "m3.runner.list", serde_json::json!({})).await.unwrap();
         if rl["runners"].as_array().is_some_and(|a| !a.is_empty()) {
             break;
         }
@@ -3062,9 +2912,7 @@ async fn drain_lease_is_bound_to_owner_conn_other_clients_cannot_clear_or_overwr
     assert!(launches.load(Ordering::SeqCst) >= 1, "queued task must dispatch after owner A releases lease");
 
     agent.stop().await;
-    call_m1_raw(&mut client_a, &mut seq_a, "m2.home.stop", serde_json::json!({}))
-        .await
-        .unwrap();
+    call_m1_raw(&mut client_a, &mut seq_a, "m2.home.stop", serde_json::json!({})).await.unwrap();
     let shut = call_m1_raw(
         &mut client_a,
         &mut seq_a,
@@ -3075,10 +2923,7 @@ async fn drain_lease_is_bound_to_owner_conn_other_clients_cannot_clear_or_overwr
     .unwrap();
     assert_eq!(shut["ok"], true);
     drop(client_a);
-    tokio::time::timeout(std::time::Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
 }
 
 /// P0-2 (ABBA deadlock regression): verifies the real IPC `daemon.update.preflight({ pause_new_tasks: true })`
@@ -3104,7 +2949,7 @@ async fn daemon_update_preflight_never_deadlocks_with_concurrent_m1_db_holder_ch
 
     let db_held = Arc::new(Barrier::new(2));
     let db_held_bg = Arc::clone(&db_held);
-    let m1_bg = Arc::clone(state.engine());
+    let m1_bg = Arc::clone(state.engine().unwrap());
 
     let holder = std::thread::spawn(move || {
         m1_bg.with_db_lock_for_test(|eng| {
@@ -3127,10 +2972,7 @@ async fn daemon_update_preflight_never_deadlocks_with_concurrent_m1_db_holder_ch
             let err = eng
                 .check_not_draining_for_test()
                 .expect_err("check_not_draining must reject while preflight holds draining=true");
-            assert!(
-                err.message().contains("ERR_DAEMON_DRAINING_FOR_UPDATE"),
-                "unexpected error: {err}"
-            );
+            assert!(err.message().contains("ERR_DAEMON_DRAINING_FOR_UPDATE"), "unexpected error: {err}");
         });
     });
 
@@ -3165,8 +3007,5 @@ async fn daemon_update_preflight_never_deadlocks_with_concurrent_m1_db_holder_ch
     .unwrap();
     assert_eq!(shut["ok"], true);
     drop(client);
-    tokio::time::timeout(std::time::Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
 }

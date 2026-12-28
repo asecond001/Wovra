@@ -90,6 +90,7 @@ fn heartbeat(tx: &mut Tx<'_>, d: &Device, m: &v1::Heartbeat) -> Result<(), Rejec
         capabilities: m.capabilities.iter().cloned().collect(),
         slots: m.slots,
     };
+    let capabilities = l.capabilities.clone();
     tx.log(Change::Liveness(d.id.clone(), Some(l.clone())));
     tx.fresh = Some((d.id.clone(), l));
     // Redeliver what this runner may have missed.
@@ -100,6 +101,10 @@ fn heartbeat(tx: &mut Tx<'_>, d: &Device, m: &v1::Heartbeat) -> Result<(), Rejec
             continue;
         }
         if a.phase == Phase::Leased {
+            // It may be back with less than it had. Unclaimed, the lease just runs out.
+            if !tx.base.may_run(&t, &capabilities) {
+                continue;
+            }
             let ttl = a.expires_at - tx.now.mono_ms;
             tx.reply(&d.id, Body::Lease(lease_offer(&w, &t, &a, ttl)));
         } else if t.cancel_requested || t.pause_requested {

@@ -17,15 +17,16 @@ pub use backup::{
     restore_encrypted_backup_with_fault_for_test, verify_encrypted_backup,
 };
 pub use home::{
-    ApprovalMeta, CommitVerificationOutcome, CommitVerificationParams, HomeDb,
-    IsolationProofRecord, M3TaskMeta, ObjectKind, PairingInviteRecord, RestoreOrigin,
-    SealSuccessorOutcome, VerificationAssignment, VerifyRenewOutcome,
+    ApprovalMeta, CommitVerificationOutcome, CommitVerificationParams, HomeDb, IsolationProofRecord,
+    M3TaskMeta, ObjectKind, PairingInviteRecord, RestoreOrigin, SealSuccessorOutcome, VerificationAssignment,
+    VerifyRenewOutcome,
 };
 pub use objects::ObjectStore;
 pub use queue::WriteQueue;
 pub use replica::{
     CachedApproval, CachedObject, DeviceState, OfflineGrant, Owner, Page, REPLICA_SCHEMA_VERSION,
-    ReplicaBinding, ReplicaDb, SessionPolicyRow, SessionStats, SqlTx, TaskProjection,
+    ReplicaBinding, ReplicaDb, ReplicaOrigin, SessionPolicyRow, SessionStats, SqlTx, TaskProjection,
+    home_lineage, replica_origin,
 };
 pub use runner::RunnerDb;
 pub use serve::{HomeReader, serve, window_digest};
@@ -50,7 +51,9 @@ pub enum StoreError {
     /// Does not say whose it is.
     #[error("this replica belongs to another account or workspace")]
     OtherOwner,
-    #[error("this replica holds drafts or commands but does not say whose they are; it has to be claimed explicitly")]
+    #[error(
+        "this replica holds drafts or commands but does not say whose they are; it has to be claimed explicitly"
+    )]
     Unclaimed,
     /// Another Home writer superseded this instance's generation.
     #[error("stale Home writer generation (expected {expected}, actual {actual})")]
@@ -68,10 +71,9 @@ impl StoreError {
     pub fn is_corrupt(&self) -> bool {
         match self {
             StoreError::Corrupt(_) => true,
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => matches!(
-                err.code,
-                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-            ),
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)) => {
+                matches!(err.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            }
             _ => false,
         }
     }
@@ -83,8 +85,7 @@ impl StoreError {
                 err.code == rusqlite::ErrorCode::DiskFull
             }
             StoreError::Io(e) => {
-                e.kind() == std::io::ErrorKind::StorageFull
-                    || matches!(e.raw_os_error(), Some(28 | 69 | 112))
+                e.kind() == std::io::ErrorKind::StorageFull || matches!(e.raw_os_error(), Some(28 | 69 | 112))
             }
             _ => false,
         }

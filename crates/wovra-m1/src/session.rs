@@ -73,7 +73,9 @@ impl AuthenticatedSession {
     pub fn require_user(&self) -> Result<&UserSession> {
         match self {
             Self::User(u) => Ok(u),
-            Self::Worker(_) => fail(ErrorCode::UserSessionRequired, "this operation belongs to the user interface"),
+            Self::Worker(_) => {
+                fail(ErrorCode::UserSessionRequired, "this operation belongs to the user interface")
+            }
         }
     }
 }
@@ -130,7 +132,13 @@ pub(crate) fn seed_grant(conn: &Connection, right: Right, subject: &str, object:
 
 /// The only way to add a right after setup; requires proof of a user session. Call it in the
 /// transaction that also writes the audit row.
-pub(crate) fn grant(conn: &Connection, by: &UserSession, right: Right, subject: &str, object: &str) -> Result<()> {
+pub(crate) fn grant(
+    conn: &Connection,
+    by: &UserSession,
+    right: Right,
+    subject: &str,
+    object: &str,
+) -> Result<()> {
     insert(conn, right, subject, object, &format!("user:{}", by.uid))
 }
 
@@ -143,7 +151,13 @@ fn insert(conn: &Connection, right: Right, subject: &str, object: &str, by: &str
     Ok(())
 }
 
-pub(crate) fn revoke(conn: &Connection, _by: &UserSession, right: Right, subject: &str, object: &str) -> Result<bool> {
+pub(crate) fn revoke(
+    conn: &Connection,
+    _by: &UserSession,
+    right: Right,
+    subject: &str,
+    object: &str,
+) -> Result<bool> {
     Ok(conn.execute(
         "DELETE FROM m1_policy WHERE grant_kind = ?1 AND subject = ?2 AND object = ?3",
         params![right.as_str(), subject, object],
@@ -162,8 +176,11 @@ pub(crate) fn has_right(conn: &Connection, right: Right, subject: &str, object: 
 }
 
 pub(crate) fn objects(conn: &Connection, right: Right, subject: &str) -> Result<Vec<String>> {
-    let mut st =
-        conn.prepare_cached("SELECT object FROM m1_policy WHERE grant_kind = ?1 AND subject = ?2 ORDER BY object")?;
-    let out = st.query_map(params![right.as_str(), subject], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    let mut st = conn.prepare_cached(
+        "SELECT object FROM m1_policy WHERE grant_kind = ?1 AND subject = ?2 ORDER BY object",
+    )?;
+    let out = st
+        .query_map(params![right.as_str(), subject], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
     Ok(out)
 }

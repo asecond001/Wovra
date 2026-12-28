@@ -6,12 +6,12 @@
 //! Supports BOTH a local Home (`m2.home.start`) AND a remote always-on VPS Home (`execute_enabled = false`)
 //! configured via `WOVRA_REMOTE_HOME_IDENTITY` over authenticated mTLS 1.3 (P0-2).
 
-use crate::m2_rpc::M2HomeManager;
+use crate::{m2_rpc::M2HomeManager, role::load_remote_identity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -19,9 +19,7 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use wovra_m1::{
-    AgentEngineKind, AuthenticatedSession, ErrorCode, M1Error, discover_all_adapters,
-};
+use wovra_m1::{AgentEngineKind, AuthenticatedSession, ErrorCode, M1Error, discover_all_adapters};
 use wovra_net::{
     IsolationLevel, IsolationProof, M3TaskSubmitSpec, PairedIdentity, SignedSealedReceipt,
     admin_confirm_isolation, admin_get_task_payload, admin_home_status, admin_list_m3_tasks,
@@ -80,11 +78,7 @@ struct InFlightM3MergeGuard {
 
 impl Drop for InFlightM3MergeGuard {
     fn drop(&mut self) {
-        self.gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .in_flight_merges
-            .remove(&self.seq);
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).in_flight_merges.remove(&self.seq);
     }
 }
 
@@ -93,6 +87,7 @@ pub(crate) type MergeStageHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct M3Manager {
     m2: Arc<M2HomeManager>,
     workspace_dir: Option<PathBuf>,
+    remote_home_path: Option<PathBuf>,
     backups_dir: PathBuf,
     backups_index: Mutex<Vec<BackupIndexEntry>>,
     last_drills: Mutex<Option<DrillsReport>>,
@@ -107,12 +102,14 @@ impl M3Manager {
         state_root: &Path,
         workspace_dir: Option<PathBuf>,
         draining_for_update: Arc<AtomicBool>,
+        remote_home_path: Option<PathBuf>,
     ) -> Self {
         let backups_dir = state_root.join("backups");
         let index = load_backups_index(&backups_dir);
         Self {
             m2,
             workspace_dir,
+            remote_home_path,
             backups_dir,
             backups_index: Mutex::new(index),
             last_drills: Mutex::new(None),
@@ -123,10 +120,7 @@ impl M3Manager {
     }
 
     pub fn set_draining_for_update(&self, draining: bool) {
-        self.drain_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draining = draining;
+        self.drain_gate.lock().unwrap_or_else(|e| e.into_inner()).draining = draining;
     }
 
     pub fn sync_draining_critical_section(&self) {
@@ -138,11 +132,7 @@ impl M3Manager {
     }
 
     async fn fire_merge_stage_hook(&self, stage: &'static str) {
-        let hook = self
-            .merge_stage_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let hook = self.merge_stage_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(h) = hook {
             let _ = tokio::task::spawn_blocking(move || h(stage)).await;
         }
@@ -166,10 +156,7 @@ impl M3Manager {
                 detail: format!("{task_id} (m3.task.merge)"),
             },
         );
-        Ok(InFlightM3MergeGuard {
-            gate: Arc::clone(&self.drain_gate),
-            seq,
-        })
+        Ok(InFlightM3MergeGuard { gate: Arc::clone(&self.drain_gate), seq })
     }
 
     fn check_not_draining(&self) -> Result<(), M1Error> {
@@ -183,38 +170,20 @@ impl M3Manager {
         Ok(())
     }
 
-    /// Loads an optional remote Home mTLS identity from `WOVRA_REMOTE_HOME_IDENTITY` so desktop
-    /// can dispatch to and inspect an external always-on VPS Home (`execute_enabled = false`) (P0-2).
-    fn remote_home_identity(&self) -> Option<PairedIdentity> {
-        let path = env::var("WOVRA_REMOTE_HOME_IDENTITY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())?;
-        let raw = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
-    }
-
-    /// Strict remote Home identity loader for update preflight: if `WOVRA_REMOTE_HOME_IDENTITY`
-    /// is configured, any read/parse failure is surfaced as an explicit error (fail-closed).
-    fn remote_home_identity_strict(&self) -> Result<Option<PairedIdentity>, M1Error> {
-        let Some(path) = env::var("WOVRA_REMOTE_HOME_IDENTITY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        else {
+    /// Loads the identity at the remote Home (`WOVRA_REMOTE_HOME_IDENTITY`) for a paired replica,
+    /// so that the desktop can dispatch to and inspect it (P0-2). A machine that runs its own
+    /// Home has none. An identity that cannot be used is an error, never "no Home".
+    fn remote_home_identity(&self) -> Result<Option<PairedIdentity>, M1Error> {
+        if self.m2.mode().may_run_home() {
             return Ok(None);
-        };
-        let raw = fs::read_to_string(&path).map_err(|e| {
-            M1Error::new(
-                ErrorCode::Io,
-                format!("ERR_REMOTE_HOME_IDENTITY: cannot read {path:?}: {e}"),
-            )
-        })?;
-        let id: PairedIdentity = serde_json::from_str(&raw).map_err(|e| {
+        }
+        let path = self.remote_home_path.as_ref().ok_or_else(|| {
             M1Error::new(
                 ErrorCode::InvalidArgument,
-                format!("ERR_REMOTE_HOME_IDENTITY: invalid identity JSON: {e}"),
+                "ERR_REMOTE_HOME_IDENTITY: mode paired-remote needs WOVRA_REMOTE_HOME_IDENTITY",
             )
         })?;
-        Ok(Some(id))
+        load_remote_identity(path, self.m2.workspace()).map(Some)
     }
 
     /// Returns all active / transitional M3 multi-machine tasks: any task with an active attempt
@@ -232,17 +201,17 @@ impl M3Manager {
         ];
         let tasks = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_m3_tasks(None).map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity_strict()? {
+        } else if self.remote_home_path.is_none() {
+            // Also for a paired replica: without a Home it cannot have handed out any task.
+            Vec::new()
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_list_m3_tasks(&remote, None).await.map_err(net_err)?
         } else {
             Vec::new()
         };
         let in_flight_merges: Vec<(String, &'static str, String)> = {
             let gate = self.drain_gate.lock().unwrap_or_else(|e| e.into_inner());
-            gate.in_flight_merges
-                .values()
-                .map(|m| (m.task_id.clone(), m.status, m.detail.clone()))
-                .collect()
+            gate.in_flight_merges.values().map(|m| (m.task_id.clone(), m.status, m.detail.clone())).collect()
         };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -279,6 +248,10 @@ impl M3Manager {
         params: &str,
     ) -> Result<Value, M1Error> {
         let raw = if params.trim().is_empty() { "{}" } else { params };
+        // A backup is made of, or restored for, a Home on this machine.
+        if matches!(method, "m3.backup.create" | "m3.backup.verify_restore") {
+            self.m2.mode().check_local_home(method)?;
+        }
         match method {
             "m3.fleet.status" => self.fleet_status().await,
             "m3.runner.list" => self.runner_list().await,
@@ -311,73 +284,61 @@ impl M3Manager {
                 self.drills_run(p).await
             }
             "m3.adapters.list" => self.adapters_list().await,
-            _ => Err(M1Error::new(
-                ErrorCode::InvalidArgument,
-                format!("unknown m3 method {method:?}"),
-            )),
+            _ => Err(M1Error::new(ErrorCode::InvalidArgument, format!("unknown m3 method {method:?}"))),
         }
     }
 
     async fn fleet_status(&self) -> Result<Value, M1Error> {
-        let (home_scope, backup_supported, home_mode, execute_enabled, old_home_id, old_home_epoch, runners, tasks) =
-            if let Some(rt) = self.m2.running_runtime().await {
-                let mode = rt.home_mode().map(home_mode_str).unwrap_or("unspecified");
-                let exec = rt.execute_enabled();
-                let origin = rt.restore_origin().ok().flatten();
-                let runners = rt.list_runners().map_err(net_err)?;
-                let tasks = rt.list_m3_tasks(None).map_err(net_err)?;
-                (
-                    "local",
-                    true,
-                    mode.to_owned(),
-                    exec,
-                    origin.as_ref().map(|o| o.old_home_id.clone()),
-                    origin.as_ref().map(|o| o.old_home_epoch),
-                    runners,
-                    tasks,
-                )
-            } else if let Some(remote) = self.remote_home_identity() {
-                let st = admin_home_status(&remote).await.map_err(net_err)?;
-                let runners = admin_list_runners(&remote).await.map_err(net_err)?;
-                let tasks = admin_list_m3_tasks(&remote, None).await.map_err(net_err)?;
-                (
-                    "remote",
-                    false,
-                    st.home_mode,
-                    st.execute_enabled,
-                    st.old_home_id,
-                    st.old_home_epoch,
-                    runners,
-                    tasks,
-                )
-            } else {
-                let local_exists = self.m2.home_dir().join("home.db").is_file();
-                (
-                    "stopped",
-                    local_exists,
-                    "stopped".to_owned(),
-                    true,
-                    None,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                )
-            };
+        let (
+            home_scope,
+            backup_supported,
+            home_mode,
+            execute_enabled,
+            old_home_id,
+            old_home_epoch,
+            runners,
+            tasks,
+        ) = if let Some(rt) = self.m2.running_runtime().await {
+            let mode = rt.home_mode().map(home_mode_str).unwrap_or("unspecified");
+            let exec = rt.execute_enabled();
+            let origin = rt.restore_origin().ok().flatten();
+            let runners = rt.list_runners().map_err(net_err)?;
+            let tasks = rt.list_m3_tasks(None).map_err(net_err)?;
+            (
+                "local",
+                true,
+                mode.to_owned(),
+                exec,
+                origin.as_ref().map(|o| o.old_home_id.clone()),
+                origin.as_ref().map(|o| o.old_home_epoch),
+                runners,
+                tasks,
+            )
+        } else if let Some(remote) = self.remote_home_identity()? {
+            let st = admin_home_status(&remote).await.map_err(net_err)?;
+            let runners = admin_list_runners(&remote).await.map_err(net_err)?;
+            let tasks = admin_list_m3_tasks(&remote, None).await.map_err(net_err)?;
+            (
+                "remote",
+                false,
+                st.home_mode,
+                st.execute_enabled,
+                st.old_home_id,
+                st.old_home_epoch,
+                runners,
+                tasks,
+            )
+        } else {
+            let local_exists = self.m2.home_dir().join("home.db").is_file();
+            ("stopped", local_exists, "stopped".to_owned(), true, None, None, Vec::new(), Vec::new())
+        };
 
-        let backups = self
-            .backups_index
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let drills_summary = self
-            .last_drills
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .map(format_drills_json);
+        let backups = self.backups_index.lock().map(|g| g.clone()).unwrap_or_default();
+        let drills_summary = self.last_drills.lock().ok().and_then(|g| g.clone()).map(format_drills_json);
 
         Ok(json!({
             "home_scope": home_scope,
+            "daemon_role_mode": self.m2.mode(),
             "backup_supported": backup_supported,
             "home_mode": home_mode,
             "execute_enabled": execute_enabled,
@@ -393,7 +354,7 @@ impl M3Manager {
     async fn runner_list(&self) -> Result<Value, M1Error> {
         let runners = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_runners().map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_list_runners(&remote).await.map_err(net_err)?
         } else {
             Vec::new()
@@ -406,11 +367,7 @@ impl M3Manager {
         let min_iso = p.min_isolation_level.as_deref().map(parse_isolation);
         let spec = M3TaskSubmitSpec {
             task_id: p.task_id,
-            session: if p.session.trim().is_empty() {
-                "main".to_owned()
-            } else {
-                p.session
-            },
+            session: if p.session.trim().is_empty() { "main".to_owned() } else { p.session },
             prompt: p.prompt,
             needs: p.needs,
             pinned_runner: p.pinned_runner.filter(|s| !s.trim().is_empty()),
@@ -428,7 +385,7 @@ impl M3Manager {
         };
         let res = if let Some(rt) = self.m2.running_runtime().await {
             rt.submit_m3_task(spec).map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_submit_m3_task(&remote, &spec).await.map_err(net_err)?
         } else {
             return Err(M1Error::new(
@@ -443,10 +400,8 @@ impl M3Manager {
         let session_filter = p.session.as_deref().filter(|s| !s.trim().is_empty());
         let tasks = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_m3_tasks(session_filter).map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
-            admin_list_m3_tasks(&remote, session_filter)
-                .await
-                .map_err(net_err)?
+        } else if let Some(remote) = self.remote_home_identity()? {
+            admin_list_m3_tasks(&remote, session_filter).await.map_err(net_err)?
         } else {
             Vec::new()
         };
@@ -467,7 +422,7 @@ impl M3Manager {
         })?;
         let tasks = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_m3_tasks(None).map_err(net_err)?
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             admin_list_m3_tasks(&remote, None).await.map_err(net_err)?
         } else {
             return Err(M1Error::new(
@@ -494,23 +449,11 @@ impl M3Manager {
                 "ERR_APPROVAL_BINDING_MISMATCH: task has no artifact_manifest",
             )
         })?;
-        let manifest_commit = manifest
-            .get("result_commit_or_patch")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let manifest_bundle = manifest
-            .get("bundle_or_patch_object")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let handoff_kind = manifest
-            .get("handoff_kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("git_bundle");
-        let manifest_baseline = manifest
-            .get("baseline_commit")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
+        let manifest_commit = manifest.get("result_commit_or_patch").and_then(|v| v.as_str()).unwrap_or("");
+        let manifest_bundle = manifest.get("bundle_or_patch_object").and_then(|v| v.as_str()).unwrap_or("");
+        let handoff_kind = manifest.get("handoff_kind").and_then(|v| v.as_str()).unwrap_or("git_bundle");
+        let manifest_baseline =
+            manifest.get("baseline_commit").and_then(|v| v.as_str()).unwrap_or("").to_owned();
         if manifest_commit != p.candidate_sha || manifest_bundle != p.bundle_sha256 {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
@@ -520,12 +463,10 @@ impl M3Manager {
 
         // Fetch verified artifact bytes & frozen `M3TaskPayload` (P0-3: required for RestrictedSnapshot!).
         let (bundle_bytes, frozen_payload) = if let Some(rt) = self.m2.running_runtime().await {
-            let bytes = rt
-                .read_object_for_session(&p.bundle_sha256, &task.session)
-                .map_err(net_err)?;
+            let bytes = rt.read_object_for_session(&p.bundle_sha256, &task.session).map_err(net_err)?;
             let pl = rt.get_task_payload(&p.task_id).map_err(net_err)?;
             (bytes, pl)
-        } else if let Some(remote) = self.remote_home_identity() {
+        } else if let Some(remote) = self.remote_home_identity()? {
             let staging = tempfile::tempdir().map_err(io_err)?;
             let fetched = fetch_object_chunked_with_meta(
                 &remote,
@@ -535,9 +476,7 @@ impl M3Manager {
             )
             .await
             .map_err(net_err)?;
-            let pl = admin_get_task_payload(&remote, &p.task_id)
-                .await
-                .map_err(net_err)?;
+            let pl = admin_get_task_payload(&remote, &p.task_id).await.map_err(net_err)?;
             (fetched.bytes, pl)
         } else {
             return Err(M1Error::new(ErrorCode::InvalidArgument, "Home unavailable"));
@@ -557,16 +496,14 @@ impl M3Manager {
                     "ERR_APPROVAL_BINDING_MISMATCH: missing frozen task payload for restricted_snapshot merge",
                 )
             })?;
-            let fb = pl
-                .baseline_commit
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    M1Error::new(
-                        ErrorCode::InvalidArgument,
-                        "ERR_APPROVAL_BINDING_MISMATCH: frozen task payload missing baseline_commit",
-                    )
-                })?;
-            if pl.allowed_paths.is_empty() {
+            let fb = pl.baseline_commit.clone().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                M1Error::new(
+                    ErrorCode::InvalidArgument,
+                    "ERR_APPROVAL_BINDING_MISMATCH: frozen task payload missing baseline_commit",
+                )
+            })?;
+            let write_paths = pl.write_paths().to_vec();
+            if write_paths.is_empty() {
                 return Err(M1Error::new(
                     ErrorCode::InvalidArgument,
                     "ERR_APPROVAL_BINDING_MISMATCH: frozen task payload missing allowed_paths for restricted_snapshot merge",
@@ -578,15 +515,13 @@ impl M3Manager {
                     "ERR_APPROVAL_BINDING_MISMATCH: verified manifest missing baseline_commit",
                 ));
             }
-            (fb, pl.allowed_paths)
+            (fb, write_paths)
         } else {
             (String::new(), Vec::new())
         };
 
         let target_branch = p.target_branch.unwrap_or_else(|| "main".to_owned());
-        let publish_branch = p
-            .publish_branch
-            .unwrap_or_else(|| format!("wovra/m3-{}", p.task_id));
+        let publish_branch = p.publish_branch.unwrap_or_else(|| format!("wovra/m3-{}", p.task_id));
         let expected_head = p.expected_target_sha.clone();
         let expected_candidate = p.candidate_sha.clone();
         let publish_ref = format!("refs/heads/{publish_branch}");
@@ -635,7 +570,7 @@ impl M3Manager {
         let rt_opt = self.m2.running_runtime().await;
         // P1-8: Strictly bind backups to the selected Home — NEVER create/backup an empty local
         // home.db when connected to a remote Home (`WOVRA_REMOTE_HOME_IDENTITY`)!
-        if rt_opt.is_none() && self.remote_home_identity().is_some() {
+        if rt_opt.is_none() && self.remote_home_identity()?.is_some() {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
                 "ERR_REMOTE_BACKUP_UNSUPPORTED: connected to a remote Home without remote backup support; run `wovra backup create` on the Home host",
@@ -661,20 +596,18 @@ impl M3Manager {
 
         let out_for_task = out_path.clone();
         let pass = p.passphrase;
-        let summary =
-            tokio::task::spawn_blocking(move || -> Result<BackupCreateSummary, M1Error> {
-                if let Some(rt) = rt_opt {
-                    rt.create_encrypted_backup(&out_for_task, &pass)
-                        .map_err(net_err)
-                } else {
-                    let db = HomeDb::open(&home_dir, Durability::Full)
-                        .map_err(|e| M1Error::new(ErrorCode::Storage, e.to_string()))?;
-                    create_encrypted_backup(&db, &out_for_task, &pass)
-                        .map_err(|e| M1Error::new(ErrorCode::Storage, e.to_string()))
-                }
-            })
-            .await
-            .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??;
+        let summary = tokio::task::spawn_blocking(move || -> Result<BackupCreateSummary, M1Error> {
+            if let Some(rt) = rt_opt {
+                rt.create_encrypted_backup(&out_for_task, &pass).map_err(net_err)
+            } else {
+                let db = HomeDb::open(&home_dir, Durability::Full)
+                    .map_err(|e| M1Error::new(ErrorCode::Storage, e.to_string()))?;
+                create_encrypted_backup(&db, &out_for_task, &pass)
+                    .map_err(|e| M1Error::new(ErrorCode::Storage, e.to_string()))
+            }
+        })
+        .await
+        .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??;
 
         let entry = BackupIndexEntry::from(summary.clone());
         if let Ok(mut guard) = self.backups_index.lock() {
@@ -694,7 +627,7 @@ impl M3Manager {
     }
 
     async fn backup_verify_restore(&self, p: BackupVerifyParams) -> Result<Value, M1Error> {
-        if self.m2.running_runtime().await.is_none() && self.remote_home_identity().is_some() {
+        if self.m2.running_runtime().await.is_none() && self.remote_home_identity()?.is_some() {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
                 "ERR_REMOTE_BACKUP_UNSUPPORTED: connected to a remote Home without remote backup support",
@@ -717,18 +650,10 @@ impl M3Manager {
             // Run a real atomic isolated restore drill into a fresh non-existent target dir inside tmp.
             let tmp = tempfile::tempdir().map_err(io_err)?;
             let drill_target = tmp.path().join("restored-home");
-            let now = wovra_core::Now {
-                mono_ms: 0,
-                wall_ms: wall_now_ms(),
-            };
-            let (_db, _dec, restored_summary) = restore_encrypted_backup(
-                &backup_path,
-                &pass,
-                &drill_target,
-                "home-restore-drill",
-                now,
-            )
-            .map_err(|e| M1Error::new(ErrorCode::Storage, e.to_string()))?;
+            let now = wovra_core::Now { mono_ms: 0, wall_ms: wall_now_ms() };
+            let (_db, _dec, restored_summary) =
+                restore_encrypted_backup(&backup_path, &pass, &drill_target, "home-restore-drill", now)
+                    .map_err(|e| M1Error::new(ErrorCode::Storage, e.to_string()))?;
             Ok(restored_summary)
         })
         .await
@@ -751,31 +676,22 @@ impl M3Manager {
 
     async fn home_confirm_isolation(&self, p: ConfirmIsolationParams) -> Result<Value, M1Error> {
         let proof = p.proof.or_else(|| {
-            p.sealed_receipt
-                .map(|receipt| IsolationProof::SealedReceipt { receipt })
-                .or_else(|| {
-                    p.external_attestation
-                        .map(|operator_reason| IsolationProof::ExternalAttestation { operator_reason })
-                })
+            p.sealed_receipt.map(|receipt| IsolationProof::SealedReceipt { receipt }).or_else(|| {
+                p.external_attestation
+                    .map(|operator_reason| IsolationProof::ExternalAttestation { operator_reason })
+            })
         });
         if let Some(rt) = self.m2.running_runtime().await {
-            let mode = rt
-                .confirm_isolation(&p.old_home_id, p.old_home_epoch, proof)
-                .map_err(net_err)?;
+            let mode = rt.confirm_isolation(&p.old_home_id, p.old_home_epoch, proof).map_err(net_err)?;
             let confirmed = mode == HomeMode::Active;
             Ok(json!({
                 "home_mode": home_mode_str(mode),
                 "confirmed": confirmed,
             }))
-        } else if let Some(remote) = self.remote_home_identity() {
-            let mode = admin_confirm_isolation(
-                &remote,
-                &p.old_home_id,
-                p.old_home_epoch,
-                proof.as_ref(),
-            )
-            .await
-            .map_err(net_err)?;
+        } else if let Some(remote) = self.remote_home_identity()? {
+            let mode = admin_confirm_isolation(&remote, &p.old_home_id, p.old_home_epoch, proof.as_ref())
+                .await
+                .map_err(net_err)?;
             Ok(json!({
                 "home_mode": mode,
                 "confirmed": mode == "active",
@@ -984,18 +900,12 @@ fn format_drills_json(report: DrillsReport) -> Value {
 }
 
 fn wall_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn load_backups_index(dir: &Path) -> Vec<BackupIndexEntry> {
     let p = dir.join("index.json");
-    fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn save_backups_index(dir: &Path, entries: &[BackupIndexEntry]) {

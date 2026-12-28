@@ -126,15 +126,16 @@ pub(super) fn dispatch(tx: &mut Tx<'_>) {
             .filter(|d| d.access.covers(&t.session))
             .filter(|d| t.pinned_runner.as_ref().is_none_or(|p| *p == d.id))
             .filter_map(|d| online(tx, d).map(|l| (d, l)))
-            .filter(|(_, l)| t.needs.iter().all(|n| l.capabilities.contains(n)))
+            .filter(|(_, l)| tx.base.may_run(&t, &l.capabilities))
             .map(|(d, l)| (load.get(&d.id).copied().unwrap_or(0), l.slots as usize, d.id.clone()))
             .filter(|(used, slots, _)| used < slots)
             .min();
         let Some((_, _, runner)) = pick else {
             // Say why it waits; never substitute another machine for a pinned one.
-            let why = match &t.pinned_runner {
-                Some(p) => format!("waiting for {p}"),
-                None => "waiting for an eligible runner".to_owned(),
+            let why = match (tx.base.quarantined(&t.id), &t.pinned_runner) {
+                (Some(reason), _) => reason.to_owned(),
+                (None, Some(p)) => format!("waiting for {p}"),
+                (None, None) => "waiting for an eligible runner".to_owned(),
             };
             if t.reason != why {
                 t.reason = why;

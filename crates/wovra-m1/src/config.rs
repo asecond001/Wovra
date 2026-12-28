@@ -61,7 +61,7 @@ pub struct ThemeConfig {
     pub schema_version: u32,
     pub id: String,
     pub name: String,
-    pub mode: String, // "dark" | "light" | "high-contrast"
+    pub mode: String,    // "dark" | "light" | "high-contrast"
     pub density: String, // "compact" | "comfortable"
     pub reduce_motion: bool,
     pub fonts: ThemeFonts,
@@ -178,9 +178,8 @@ impl ThemeConfig {
 
     /// Parses and validates `theme.json`; any problem yields the safe default plus a warning.
     pub fn load_with_fallback(json_str: &str) -> ThemeLoadResult {
-        let parsed = serde_json::from_str::<ThemeConfig>(json_str)
-            .map_err(Into::into)
-            .and_then(|mut theme| {
+        let parsed =
+            serde_json::from_str::<ThemeConfig>(json_str).map_err(Into::into).and_then(|mut theme| {
                 theme.fill_state_colors();
                 theme.validate().map(|ratio| (theme, ratio))
             });
@@ -246,11 +245,21 @@ impl ThemeConfig {
         let (approve_bg, approve_fg) = (opt(&t.approve_bg), opt(&t.approve_fg));
         let (success, warning, danger) = (opt(&t.success), opt(&t.warning), opt(&t.danger));
         for (name, value) in [
-            ("bg_base", &t.bg_base), ("bg_panel", &t.bg_panel), ("bg_elevated", &t.bg_elevated),
-            ("fg_primary", &t.fg_primary), ("fg_muted", &t.fg_muted), ("border", &t.border), ("accent", &t.accent),
-            ("editor_bg", &t.editor_bg), ("terminal_bg", &t.terminal_bg), ("terminal_fg", &t.terminal_fg),
-            ("approve_bg", &approve_bg), ("approve_fg", &approve_fg),
-            ("success", &success), ("warning", &warning), ("danger", &danger),
+            ("bg_base", &t.bg_base),
+            ("bg_panel", &t.bg_panel),
+            ("bg_elevated", &t.bg_elevated),
+            ("fg_primary", &t.fg_primary),
+            ("fg_muted", &t.fg_muted),
+            ("border", &t.border),
+            ("accent", &t.accent),
+            ("editor_bg", &t.editor_bg),
+            ("terminal_bg", &t.terminal_bg),
+            ("terminal_fg", &t.terminal_fg),
+            ("approve_bg", &approve_bg),
+            ("approve_fg", &approve_fg),
+            ("success", &success),
+            ("warning", &warning),
+            ("danger", &danger),
         ] {
             if relative_luminance(value).is_none() {
                 return bad(format!("token {name} is not a #RRGGBB colour: {:?}", clip(value, 40)));
@@ -388,17 +397,42 @@ impl LayoutConfig {
                                 id: "center-tabs".into(),
                                 active_tab: "session".into(),
                                 tabs: vec![
-                                    PanelRef { id: "tab-session".into(), title: "会话".into(), panel_type: "session".into(), plugin_id: None },
-                                    PanelRef { id: "tab-diff".into(), title: "长 Diff".into(), panel_type: "diff".into(), plugin_id: None },
-                                    PanelRef { id: "tab-memory".into(), title: "记忆与提案".into(), panel_type: "memory".into(), plugin_id: None },
+                                    PanelRef {
+                                        id: "tab-session".into(),
+                                        title: "会话".into(),
+                                        panel_type: "session".into(),
+                                        plugin_id: None,
+                                    },
+                                    PanelRef {
+                                        id: "tab-diff".into(),
+                                        title: "长 Diff".into(),
+                                        panel_type: "diff".into(),
+                                        plugin_id: None,
+                                    },
+                                    PanelRef {
+                                        id: "tab-memory".into(),
+                                        title: "记忆与提案".into(),
+                                        panel_type: "memory".into(),
+                                        plugin_id: None,
+                                    },
                                 ],
                             },
                             LayoutNode::Tabs {
                                 id: "right-tabs".into(),
                                 active_tab: "workers".into(),
                                 tabs: vec![
-                                    PanelRef { id: "tab-workers".into(), title: "Worker 任务图".into(), panel_type: "workers".into(), plugin_id: None },
-                                    PanelRef { id: "tab-plugin".into(), title: "扩展面板".into(), panel_type: "plugin".into(), plugin_id: Some("wovra.worker-metrics".into()) },
+                                    PanelRef {
+                                        id: "tab-workers".into(),
+                                        title: "Worker 任务图".into(),
+                                        panel_type: "workers".into(),
+                                        plugin_id: None,
+                                    },
+                                    PanelRef {
+                                        id: "tab-plugin".into(),
+                                        title: "扩展面板".into(),
+                                        panel_type: "plugin".into(),
+                                        plugin_id: Some("wovra.worker-metrics".into()),
+                                    },
                                 ],
                             },
                         ],
@@ -453,7 +487,11 @@ impl LayoutConfig {
         if self.schema_version != 1 {
             return bad(format!("unsupported layout schema {}", self.schema_version));
         }
-        if self.preset_id.is_empty() || self.preset_id.len() > 64 || self.name.is_empty() || self.name.len() > 128 {
+        if self.preset_id.is_empty()
+            || self.preset_id.len() > 64
+            || self.name.is_empty()
+            || self.name.len() > 128
+        {
             return bad("layout preset or name has an invalid length".into());
         }
         for (name, value, range) in [
@@ -486,7 +524,10 @@ fn check_panel(panel_type: &str, plugin_id: Option<&str>) -> Result<()> {
     }
     let known_plugin = plugin_id.is_some_and(|id| PluginManifest::builtin(id).is_some());
     if (panel_type == "plugin") != known_plugin || (plugin_id.is_some() && !known_plugin) {
-        return fail(ErrorCode::InvalidLayout, "a plugin panel needs a built-in plugin id, other panels none");
+        return fail(
+            ErrorCode::InvalidLayout,
+            "a plugin panel needs a built-in plugin id, other panels none",
+        );
     }
     Ok(())
 }
@@ -543,8 +584,7 @@ impl LayoutNode {
 
 // ----------------------------------------------------------------- plugin.json
 
-pub const ALLOWED_PLUGIN_PERMISSIONS: &[&str] =
-    &["subscribe", "openPanel", "createDraft", "privateStorage"];
+pub const ALLOWED_PLUGIN_PERMISSIONS: &[&str] = &["subscribe", "openPanel", "createDraft", "privateStorage"];
 pub const ALLOWED_PANEL_KINDS: &[&str] = &["task-list", "form", "chart", "diff-card"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,7 +642,9 @@ impl PluginManifest {
         if self.id.trim().is_empty() || self.version.trim().is_empty() {
             return bad("plugin id and version are required".into());
         }
-        if let Some(perm) = self.permissions.iter().find(|p| !ALLOWED_PLUGIN_PERMISSIONS.contains(&p.as_str())) {
+        if let Some(perm) =
+            self.permissions.iter().find(|p| !ALLOWED_PLUGIN_PERMISSIONS.contains(&p.as_str()))
+        {
             return fail(
                 ErrorCode::PluginPermissionDenied,
                 format!("unknown or forbidden plugin permission {:?}", clip(perm, 60)),
@@ -615,7 +657,12 @@ impl PluginManifest {
             return fail(ErrorCode::PluginPermissionDenied, "panels need the openPanel permission");
         }
         if !api_compatible(&self.api_range) {
-            return bad(format!("plugin API {:?} does not match host API {}.{}", clip(&self.api_range, 40), PLUGIN_API.0, PLUGIN_API.1));
+            return bad(format!(
+                "plugin API {:?} does not match host API {}.{}",
+                clip(&self.api_range, 40),
+                PLUGIN_API.0,
+                PLUGIN_API.1
+            ));
         }
         if self.source_digest != self.computed_digest() {
             return bad("plugin digest does not match its contents".into());
@@ -630,7 +677,10 @@ impl PluginManifest {
         if !added.is_empty() {
             return fail(
                 ErrorCode::PluginPermissionDenied,
-                format!("permission expansion {added:?} needs explicit user approval; keeping {}", old.version),
+                format!(
+                    "permission expansion {added:?} needs explicit user approval; keeping {}",
+                    old.version
+                ),
             );
         }
         Ok(())
@@ -643,7 +693,10 @@ impl PluginManifest {
                 return Ok(());
             }
             self.validate()?;
-            return fail(ErrorCode::PluginBuiltinImmutable, format!("built-in plugin {} cannot be replaced", self.id));
+            return fail(
+                ErrorCode::PluginBuiltinImmutable,
+                format!("built-in plugin {} cannot be replaced", self.id),
+            );
         }
         self.validate()?;
         fail(ErrorCode::PluginExternalDisabled, "external plugins are disabled in M1")
@@ -654,7 +707,8 @@ impl PluginManifest {
             id: "wovra.worker-metrics".into(),
             version: "1.0.0".into(),
             name: "Worker 任务与预算面板".into(),
-            description: "声明式扩展样例：展示隔离 Worker 进度、预算使用柱图与候选 Diff 卡片（无可执行脚本）".into(),
+            description: "声明式扩展样例：展示隔离 Worker 进度、预算使用柱图与候选 Diff 卡片（无可执行脚本）"
+                .into(),
             api_range: "^1.0".into(),
             source_digest: String::new(),
             permissions: vec!["subscribe".into(), "openPanel".into()],
@@ -733,7 +787,9 @@ mod tests {
     #[test]
     fn malformed_colours_fall_back_without_panicking() {
         // "中文" is six bytes, which used to slice through a character boundary.
-        for bad in ["#中文", "#中文字", "#ééé", "#12345", "#1234567", "123456", "#+1+1+1", "#GGGGGG", " #111111", ""] {
+        for bad in
+            ["#中文", "#中文字", "#ééé", "#12345", "#1234567", "123456", "#+1+1+1", "#GGGGGG", " #111111", ""]
+        {
             let r = theme_with("bg_panel", bad);
             assert!(r.fell_back, "{bad:?}");
             assert!(r.warning.unwrap().contains("ERR_THEME_INVALID"));
@@ -751,7 +807,9 @@ mod tests {
 
         // Themes written before the state colours existed still load and get safe ones.
         let mut v = serde_json::to_value(ThemeConfig::default_light()).unwrap();
-        v["tokens"].as_object_mut().unwrap().retain(|k, _| !["approve_bg", "approve_fg", "success", "warning", "danger"].contains(&k.as_str()));
+        v["tokens"].as_object_mut().unwrap().retain(|k, _| {
+            !["approve_bg", "approve_fg", "success", "warning", "danger"].contains(&k.as_str())
+        });
         let r = ThemeConfig::load_with_fallback(&v.to_string());
         assert!(!r.fell_back, "{:?}", r.warning);
         assert_eq!(r.theme, ThemeConfig::default_light());
@@ -812,6 +870,9 @@ mod tests {
         }
         let mut p = builtin.clone();
         p.permissions.push("privateStorage".into());
-        assert_eq!(resign(p).check_upgrade_from(&builtin).unwrap_err().code(), ErrorCode::PluginPermissionDenied);
+        assert_eq!(
+            resign(p).check_upgrade_from(&builtin).unwrap_err().code(),
+            ErrorCode::PluginPermissionDenied
+        );
     }
 }

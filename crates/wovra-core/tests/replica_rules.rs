@@ -1,8 +1,9 @@
 //! Ordering cases that random schedules reach too rarely.
 
+use std::collections::BTreeSet;
 use wovra_core::replica::*;
 use wovra_protocol::{
-    sha256,
+    FEATURE_MEMORY_SYNC_V1, sha256,
     v1::{self, event::Kind},
 };
 
@@ -203,4 +204,182 @@ fn a_superseded_command_is_never_queued_and_a_queued_one_not_superseded() {
     // Repeating the queued one stays harmless.
     assert_eq!(save_intent(&mut r, "new", "s1", submit("t2")), Ok(new));
     assert_eq!(r.intents.len(), 1);
+}
+
+fn welcome(features: &[&str]) -> v1::envelope::Body {
+    v1::envelope::Body::Welcome(v1::Welcome {
+        version: wovra_protocol::PROTOCOL_VERSION,
+        features: features.iter().map(|f| (*f).to_owned()).collect(),
+        max_frame_bytes: 1 << 20,
+        home: Some(v1::HomeIdentity { home_id: "h1".into(), epoch: 1 }),
+        ..Default::default()
+    })
+}
+
+/// The commands sent on a new connection to a Home that offers `features`.
+fn sent_on_connection(r: &mut MemReplica, features: &[&str]) -> Vec<String> {
+    begin_connection(r).unwrap();
+    receive(r, &welcome(features)).unwrap();
+    take_sendable(r, 9).unwrap().into_iter().map(|f| f.command_id).collect()
+}
+
+#[test]
+fn a_command_waits_for_a_home_that_offers_its_feature() {
+    let mut r = MemReplica::default();
+    let forget = v1::command::Kind::DeleteMemory(v1::DeleteMemory {
+        memory_id: "m1".into(),
+        scope: Some(v1::MemoryScopeRef { scope: v1::MemoryScopeProto::User as i32, ..Default::default() }),
+        expected_version: 1,
+    });
+    save_intent(&mut r, "new", "s1", forget).unwrap();
+    save_intent(&mut r, "old", "s1", submit("t1")).unwrap();
+    let state = |r: &MemReplica| r.intent("new").unwrap().unwrap().state;
+
+    // Without any handshake, and with one that does not offer the feature: other work goes out,
+    // this is neither sent nor given up, however often the device connects.
+    assert_eq!(take_sendable(&mut r, 9).unwrap().len(), 1);
+    for _ in 0..3 {
+        assert_eq!(sent_on_connection(&mut r, &["effects"]), ["old"]);
+        assert_eq!(state(&r), IntentState::Saved);
+    }
+    assert_eq!(deliverable(&r).unwrap(), 1, "a sync need not wait for it");
+
+    assert_eq!(sent_on_connection(&mut r, &["effects", FEATURE_MEMORY_SYNC_V1]), ["new", "old"]);
+    assert_eq!(state(&r), IntentState::Sent);
+    // What one connection settled on does not hold for the next.
+    begin_connection(&mut r).unwrap();
+    assert_eq!(r.features().unwrap(), BTreeSet::new());
+    assert_eq!(sent_on_connection(&mut r, &[]), ["old"]);
+    assert_eq!(state(&r), IntentState::Sent);
+    assert_eq!(sent_on_connection(&mut r, &[FEATURE_MEMORY_SYNC_V1]), ["new", "old"]);
+}
+
+#[test]
+fn feeds_nobody_offers_are_not_asked_for() {
+    let mut r = MemReplica::default();
+    let feeds = ["memory:user", "directory"].map(|f| f.parse().unwrap());
+    receive(&mut r, &welcome(&["effects"])).unwrap();
+    assert_eq!(sync_requests(&mut r, &feeds, 40, 200).unwrap().len(), 1);
+    let mut r = MemReplica::default();
+    receive(&mut r, &welcome(&[FEATURE_MEMORY_SYNC_V1])).unwrap();
+    assert_eq!(sync_requests(&mut r, &feeds, 40, 200).unwrap().len(), 2);
+}
+
+const GRAPHS: &str = "graph:s1";
+
+fn graph_event(seq: u64, kind: Kind) -> v1::Event {
+    v1::Event { feed: GRAPHS.into(), generation: 1, seq, cause: String::new(), kind: Some(kind) }
+}
+fn graph(version: u64, rev: u64) -> Kind {
+    Kind::GraphChanged(v1::GraphChanged {
+        graph_id: "g1".into(),
+        session: "s1".into(),
+        graph_version: version,
+        rev,
+        status: 1,
+        ..Default::default()
+    })
+}
+fn node(rev: u64) -> Kind {
+    Kind::GraphNodeChanged(v1::GraphNodeChanged {
+        graph_id: "g1".into(),
+        graph_version: 1,
+        node_id: "n1".into(),
+        rev,
+        status: 1,
+        ..Default::default()
+    })
+}
+fn node_gone(rev: u64) -> Kind {
+    Kind::GraphNodeDeleted(v1::GraphNodeDeleted {
+        graph_id: "g1".into(),
+        graph_version: 1,
+        node_id: "n1".into(),
+        rev,
+    })
+}
+
+/// How an event reaches the replica after `first` at seq 1.
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    Live,
+    Batch,
+    Snapshot,
+}
+
+fn graph_baseline(r: &mut MemReplica, generation: u64, watermark: u64, kinds: Vec<Kind>) {
+    let subscription = begin_subscription(r, GRAPHS).unwrap().subscription;
+    let items = kinds.into_iter().map(|k| v1::Event { generation, ..graph_event(watermark, k) }).collect();
+    let snap = v1::Snapshot {
+        feed: GRAPHS.into(),
+        generation,
+        subscription,
+        watermark,
+        items,
+        ..Default::default()
+    };
+    assert_eq!(apply_snapshot(r, &snap).unwrap(), Applied::Advanced(watermark));
+}
+
+fn after(first: Kind, then: Kind, way: Way) -> Kind {
+    let mut r = MemReplica::default();
+    graph_baseline(&mut r, 1, 1, vec![first.clone()]);
+    let key = wovra_protocol::item_key(&graph_event(1, first)).unwrap();
+    match way {
+        Way::Live => {
+            apply_event(&mut r, &graph_event(2, then)).unwrap();
+        }
+        Way::Batch => {
+            let batch = v1::CompactedBatch {
+                feed: GRAPHS.into(),
+                generation: 1,
+                subscription: r.pos(GRAPHS).unwrap().unwrap().subscription,
+                from_seq: 2,
+                to_seq: 9,
+                items: vec![graph_event(9, then)],
+                ..Default::default()
+            };
+            assert_eq!(apply_batch(&mut r, &batch).unwrap(), Applied::Advanced(9));
+        }
+        Way::Snapshot => graph_baseline(&mut r, 1, 9, vec![then]),
+    }
+    r.item(GRAPHS, &key).unwrap().unwrap().kind.unwrap()
+}
+
+#[test]
+fn a_late_graph_event_never_takes_the_plan_back() {
+    for way in [Way::Live, Way::Batch, Way::Snapshot] {
+        for (first, then, wins) in [
+            (graph(2, 1), graph(1, 9), false),
+            (graph(2, 5), graph(2, 4), false),
+            (graph(2, 5), graph(2, 6), true),
+            (graph(2, 5), graph(3, 1), true),
+            (node(5), node(4), false),
+            (node(5), node(6), true),
+            (node_gone(5), node(4), false),
+            (node_gone(5), node(5), false),
+            (node_gone(5), node(6), true),
+            (node(5), node_gone(4), false),
+            (node(5), node_gone(5), true),
+            (node_gone(5), node_gone(4), false),
+        ] {
+            let kept = after(first.clone(), then.clone(), way);
+            assert_eq!(kept, if wins { then.clone() } else { first.clone() }, "{way:?}: {first:?}, {then:?}");
+        }
+    }
+}
+
+#[test]
+fn a_new_baseline_keeps_removed_nodes_removed() {
+    let mut r = MemReplica::default();
+    graph_baseline(&mut r, 1, 1, vec![node(4)]);
+    apply_event(&mut r, &graph_event(2, node_gone(5))).unwrap();
+    let key = wovra_protocol::item_key(&graph_event(1, node(1))).unwrap();
+    // The baseline does not list the node any more; a late write still cannot bring it back.
+    graph_baseline(&mut r, 1, 8, vec![graph(1, 3)]);
+    apply_event(&mut r, &graph_event(9, node(4))).unwrap();
+    assert_eq!(r.item(GRAPHS, &key).unwrap().unwrap().kind, Some(node_gone(5)));
+    // A restored Home counts from its backup. That is a new generation, and it is right.
+    graph_baseline(&mut r, 2, 3, vec![node(2)]);
+    assert_eq!(r.item(GRAPHS, &key).unwrap().unwrap().kind, Some(node(2)));
 }

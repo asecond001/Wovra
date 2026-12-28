@@ -13,6 +13,7 @@ pub use outbox::*;
 pub use session::*;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use wovra_protocol::{
     Feed, item_key, sha256,
     v1::{self, event::Kind},
@@ -86,7 +87,9 @@ pub trait ReplicaTx {
     fn coverage(&self, session: &str) -> Result<Coverage, Self::Error>;
     fn set_coverage(&mut self, session: &str, c: &Coverage) -> Result<(), Self::Error>;
 
-    /// Keeps the event with the highest seq per key.
+    fn item(&self, feed: &str, key: &str) -> Result<Option<v1::Event>, Self::Error>;
+    fn feed_items(&self, feed: &str) -> Result<Vec<(String, v1::Event)>, Self::Error>;
+    /// Keeps the event with the highest seq per key. The rules go through [`project`].
     fn put_item(&mut self, feed: &str, key: &str, event: &v1::Event) -> Result<(), Self::Error>;
 
     fn stash(&mut self, event: &v1::Event) -> Result<(), Self::Error>;
@@ -122,6 +125,10 @@ pub trait ReplicaTx {
     /// Home this replica is paired with: (home id, highest epoch seen).
     fn home(&self) -> Result<Option<(String, u64)>, Self::Error>;
     fn set_home(&mut self, home_id: &str, epoch: u64) -> Result<(), Self::Error>;
+
+    /// Features settled on with the peer of the current connection; empty before `Welcome`.
+    fn features(&self) -> Result<BTreeSet<String>, Self::Error>;
+    fn set_features(&mut self, features: &BTreeSet<String>) -> Result<(), Self::Error>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +182,30 @@ pub fn apply_event<T: ReplicaTx>(tx: &mut T, e: &v1::Event) -> Result<Applied, T
     Ok(Applied::Advanced(p.seq))
 }
 
+/// Whether `new` may take the place of `old` under the same item key. The position in the feed
+/// is not enough: a late write for an old plan has a high `seq` and still says nothing new.
+fn supersedes(new: &v1::Event, old: &v1::Event) -> bool {
+    match (&new.kind, &old.kind) {
+        (Some(Kind::GraphChanged(n)), Some(Kind::GraphChanged(o))) => {
+            (n.graph_version, n.rev) >= (o.graph_version, o.rev)
+        }
+        // The key of a node holds the plan version, so only revisions are left to compare.
+        (Some(Kind::GraphNodeChanged(n)), Some(Kind::GraphNodeChanged(o))) => n.rev >= o.rev,
+        (Some(Kind::GraphNodeChanged(n)), Some(Kind::GraphNodeDeleted(o))) => n.rev > o.rev,
+        (Some(Kind::GraphNodeDeleted(n)), Some(Kind::GraphNodeChanged(o))) => n.rev >= o.rev,
+        (Some(Kind::GraphNodeDeleted(n)), Some(Kind::GraphNodeDeleted(o))) => n.rev >= o.rev,
+        _ => true,
+    }
+}
+
+/// Stores the event as the state of its item, unless a newer state is known.
+fn project<T: ReplicaTx>(tx: &mut T, feed: &str, key: &str, e: &v1::Event) -> Result<(), T::Error> {
+    if tx.item(feed, key)?.is_some_and(|old| !supersedes(e, &old)) {
+        return Ok(());
+    }
+    tx.put_item(feed, key, e)
+}
+
 fn drain_stash<T: ReplicaTx>(tx: &mut T, feed: &str, p: &mut FeedPos) -> Result<(), T::Error> {
     tx.prune_stash(feed, p.generation, p.seq)?;
     while let Some(next) = tx.take_stashed(feed, p.seq + 1)? {
@@ -186,7 +217,7 @@ fn drain_stash<T: ReplicaTx>(tx: &mut T, feed: &str, p: &mut FeedPos) -> Result<
 
 fn apply_one<T: ReplicaTx>(tx: &mut T, e: &v1::Event) -> Result<(), T::Error> {
     if let Some(key) = item_key(e) {
-        return tx.put_item(&e.feed, &key, e);
+        return project(tx, &e.feed, &key, e);
     }
     let Some(session) = session_of(&e.feed) else { return Ok(()) };
     let mut cov = tx.coverage(&session)?;
@@ -315,13 +346,32 @@ pub fn apply_snapshot<T: ReplicaTx>(tx: &mut T, s: &v1::Snapshot) -> Result<Appl
         keep.push(e);
         next += 1;
     }
+    // Within one generation versions only grow, so a baseline cannot take them back. Items it
+    // lacks are gone, except that a removed node must stay known as removed. A new generation
+    // is another history, in which older numbers are right.
+    let mut newer = vec![];
+    if s.generation == p.generation {
+        for (key, old) in tx.feed_items(&s.feed)? {
+            let listed = s.items.iter().find(|e| item_key(e).as_ref() == Some(&key));
+            let stays = match listed {
+                Some(e) => !supersedes(e, &old),
+                None => matches!(old.kind, Some(Kind::GraphNodeDeleted(_))),
+            };
+            if stays {
+                newer.push((key, old));
+            }
+        }
+    }
     tx.clear_projection(&s.feed)?;
+    for (key, old) in &newer {
+        tx.put_item(&s.feed, key, old)?;
+    }
     if let Some(session) = session_of(&s.feed) {
         merge_all(tx, &session, &s.blocks)?;
     }
     for e in &s.items {
         if let Some(key) = item_key(e) {
-            tx.put_item(&s.feed, &key, e)?;
+            project(tx, &s.feed, &key, e)?;
         }
     }
     p.generation = s.generation;
@@ -362,7 +412,7 @@ pub fn apply_batch<T: ReplicaTx>(tx: &mut T, c: &v1::CompactedBatch) -> Result<A
     }
     for e in &c.items {
         if let Some(key) = item_key(e) {
-            tx.put_item(&c.feed, &key, e)?;
+            project(tx, &c.feed, &key, e)?;
         }
     }
     p.seq = c.to_seq;

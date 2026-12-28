@@ -96,30 +96,18 @@ type PkiFilesMap = BTreeMap<String, Vec<u8>>;
 type DecodedArchive = (Vec<u8>, ObjectBytesMap, PkiFilesMap);
 
 fn now_wall_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn derive_aead_key(passphrase: &str, salt: &[u8], iters: u32) -> Result<LessSafeKey> {
     if passphrase.is_empty() {
-        return Err(StoreError::Corrupt(
-            "backup passphrase must not be empty".into(),
-        ));
+        return Err(StoreError::Corrupt("backup passphrase must not be empty".into()));
     }
     let Some(nz) = NonZeroU32::new(iters.max(1)) else {
-        return Err(StoreError::Corrupt(
-            "invalid PBKDF2 iteration count".into(),
-        ));
+        return Err(StoreError::Corrupt("invalid PBKDF2 iteration count".into()));
     };
     let mut raw_key = [0u8; 32];
-    pbkdf2::derive(
-        pbkdf2::PBKDF2_HMAC_SHA256,
-        nz,
-        salt,
-        passphrase.as_bytes(),
-        &mut raw_key,
-    );
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, nz, salt, passphrase.as_bytes(), &mut raw_key);
     let unbound = UnboundKey::new(&AES_256_GCM, &raw_key)
         .map_err(|_| StoreError::Corrupt("failed to construct AES-256-GCM key".into()))?;
     Ok(LessSafeKey::new(unbound))
@@ -180,11 +168,8 @@ fn extract_typed_child_refs(kind: ObjectKind, bytes: &[u8]) -> Vec<(String, Obje
                     .get("handoff_kind")
                     .and_then(|x| x.as_str())
                     .is_some_and(|s| s == "restricted_snapshot");
-                let bundle_kind = if is_restricted {
-                    ObjectKind::RestrictedSnapshotManifest
-                } else {
-                    ObjectKind::RawBlob
-                };
+                let bundle_kind =
+                    if is_restricted { ObjectKind::RestrictedSnapshotManifest } else { ObjectKind::RawBlob };
                 if let Some(d) = v.get("bundle_or_patch_object").and_then(|x| x.as_str())
                     && is_sha256_hex(d.trim())
                 {
@@ -212,13 +197,9 @@ fn extract_typed_child_refs(kind: ObjectKind, bytes: &[u8]) -> Vec<(String, Obje
                     }
                     // When an entry omits inline `content_b64` (and is not a symlink), `sha256`
                     // references an external object stored in Home's ObjectStore.
-                    let has_inline = entry
-                        .get("content_b64")
-                        .is_some_and(|x| !x.is_null());
-                    let is_symlink = entry
-                        .get("kind")
-                        .and_then(|x| x.as_str())
-                        .is_some_and(|k| k == "symlink");
+                    let has_inline = entry.get("content_b64").is_some_and(|x| !x.is_null());
+                    let is_symlink =
+                        entry.get("kind").and_then(|x| x.as_str()).is_some_and(|k| k == "symlink");
                     if !has_inline
                         && !is_symlink
                         && let Some(d) = entry.get("sha256").and_then(|x| x.as_str())
@@ -245,10 +226,7 @@ fn collect_direct_typed_refs(conn: &Connection) -> Result<BTreeMap<String, Objec
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         for r in rows {
             let d = r?;
-            let k = kind_map
-                .get(&d.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(ObjectKind::RawBlob);
+            let k = kind_map.get(&d.to_ascii_lowercase()).copied().unwrap_or(ObjectKind::RawBlob);
             insert_typed_ref(&mut referenced, &d, k);
         }
     }
@@ -295,22 +273,15 @@ fn collect_direct_typed_refs(conn: &Connection) -> Result<BTreeMap<String, Objec
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         for r in rows {
             let d = r?;
-            let k = kind_map
-                .get(&d.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(ObjectKind::RawBlob);
+            let k = kind_map.get(&d.to_ascii_lowercase()).copied().unwrap_or(ObjectKind::RawBlob);
             insert_typed_ref(&mut referenced, &d, k);
         }
     }
 
     // 6. Pending verification assignments: `manifest_digest` (ArtifactManifest) and `evidence.log_object`.
     if table_exists(conn, "m3_verification_assignment")? {
-        let mut st = conn.prepare(
-            "SELECT manifest_digest, evidence_json FROM m3_verification_assignment",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
+        let mut st = conn.prepare("SELECT manifest_digest, evidence_json FROM m3_verification_assignment")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
         for r in rows {
             let (md, ev) = r?;
             insert_typed_ref(&mut referenced, &md, ObjectKind::ArtifactManifest);
@@ -352,10 +323,7 @@ pub fn collect_recursive_object_closure(
     objects: &ObjectStore,
 ) -> Result<RecursiveClosureCheck> {
     let mut typed_refs = collect_direct_typed_refs(conn)?;
-    let mut queue: Vec<(String, ObjectKind)> = typed_refs
-        .iter()
-        .map(|(d, k)| (d.clone(), *k))
-        .collect();
+    let mut queue: Vec<(String, ObjectKind)> = typed_refs.iter().map(|(d, k)| (d.clone(), *k)).collect();
     let mut processed: BTreeMap<String, ObjectKind> = BTreeMap::new();
     let mut loaded: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut missing = BTreeSet::new();
@@ -417,10 +385,7 @@ fn verify_closure_in_memory(
     objects: &ObjectBytesMap,
 ) -> Result<(usize, Vec<String>, Vec<String>)> {
     let mut typed_refs = collect_direct_typed_refs(conn)?;
-    let mut queue: Vec<(String, ObjectKind)> = typed_refs
-        .iter()
-        .map(|(d, k)| (d.clone(), *k))
-        .collect();
+    let mut queue: Vec<(String, ObjectKind)> = typed_refs.iter().map(|(d, k)| (d.clone(), *k)).collect();
     let mut processed: BTreeMap<String, ObjectKind> = BTreeMap::new();
     let mut verified_set = BTreeSet::new();
     let mut missing = BTreeSet::new();
@@ -466,36 +431,25 @@ fn verify_closure_in_memory(
             tampered.insert(digest.clone());
         }
     }
-    Ok((
-        verified_set.len(),
-        missing.into_iter().collect(),
-        tampered.into_iter().collect(),
-    ))
+    Ok((verified_set.len(), missing.into_iter().collect(), tampered.into_iter().collect()))
 }
 
 /// Validates that a Home DB has an initialized workspace identity AND complete Workspace CA/PKI
 /// trust root files (`ca.crt`, `ca.key`, `home.crt`, `home.key`) so empty/uninitialized DBs are
 /// never accepted as valid Home backups (P1-8).
-fn validate_home_backup_prereqs(
-    conn: &Connection,
-    pki_files: &PkiFilesMap,
-) -> Result<(String, u64)> {
+fn validate_home_backup_prereqs(conn: &Connection, pki_files: &PkiFilesMap) -> Result<(String, u64)> {
     let Some((home_id, epoch)) = read_workspace_identity(conn)? else {
         return Err(StoreError::Corrupt(
-            "uninitialized Home database (missing workspace identity); refusing invalid backup"
-                .into(),
+            "uninitialized Home database (missing workspace identity); refusing invalid backup".into(),
         ));
     };
     if home_id.trim().is_empty() || epoch == 0 {
         return Err(StoreError::Corrupt(
-            "Home workspace identity has empty home_id or zero epoch; refusing invalid backup"
-                .into(),
+            "Home workspace identity has empty home_id or zero epoch; refusing invalid backup".into(),
         ));
     }
     for required in ["ca.crt", "ca.key", "home.crt", "home.key"] {
-        let ok = pki_files
-            .get(required)
-            .is_some_and(|bytes| !bytes.is_empty());
+        let ok = pki_files.get(required).is_some_and(|bytes| !bytes.is_empty());
         if !ok {
             return Err(StoreError::Corrupt(format!(
                 "missing Workspace CA/PKI file '{required}'; refusing incomplete or uninitialized Home backup"
@@ -560,12 +514,8 @@ fn encode_plaintext_archive_v2(
 fn decode_plaintext_archive(version: u32, buf: &[u8]) -> Result<DecodedArchive> {
     let mut cur = 0usize;
     let take = |c: &mut usize, n: usize| -> Result<&[u8]> {
-        let end = c
-            .checked_add(n)
-            .ok_or_else(|| StoreError::Corrupt("backup archive overflow".into()))?;
-        let slice = buf
-            .get(*c..end)
-            .ok_or_else(|| StoreError::Corrupt("truncated backup archive".into()))?;
+        let end = c.checked_add(n).ok_or_else(|| StoreError::Corrupt("backup archive overflow".into()))?;
+        let slice = buf.get(*c..end).ok_or_else(|| StoreError::Corrupt("truncated backup archive".into()))?;
         *c = end;
         Ok(slice)
     };
@@ -590,12 +540,7 @@ fn decode_plaintext_archive(version: u32, buf: &[u8]) -> Result<DecodedArchive> 
             let name = std::str::from_utf8(take(&mut cur, nlen)?)
                 .map_err(|_| StoreError::Corrupt("invalid pki filename utf-8".into()))?
                 .to_owned();
-            if name.is_empty()
-                || name.contains('/')
-                || name.contains('\\')
-                || name == "."
-                || name == ".."
-            {
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
                 return Err(StoreError::Corrupt(format!("unsafe pki filename {name:?}")));
             }
             let flen = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap()) as usize;
@@ -615,9 +560,7 @@ fn decrypt_envelope(raw: &[u8], passphrase: &str) -> Result<(u32, BackupEnvelope
     }
     let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
     if version != BACKUP_VERSION_V1 && version != BACKUP_VERSION_V2 {
-        return Err(StoreError::Corrupt(format!(
-            "unsupported backup version {version}"
-        )));
+        return Err(StoreError::Corrupt(format!("unsupported backup version {version}")));
     }
     let iters = u32::from_le_bytes(raw[12..16].try_into().unwrap());
     let salt = &raw[16..32];
@@ -641,9 +584,8 @@ fn decrypt_envelope(raw: &[u8], passphrase: &str) -> Result<(u32, BackupEnvelope
 }
 
 fn read_workspace_identity(conn: &Connection) -> Result<Option<(String, u64)>> {
-    let body: Option<String> = conn
-        .query_row("SELECT body FROM workspace WHERE id = 1", [], |r| r.get(0))
-        .ok();
+    let body: Option<String> =
+        conn.query_row("SELECT body FROM workspace WHERE id = 1", [], |r| r.get(0)).ok();
     let Some(raw) = body else { return Ok(None) };
     let v: serde_json::Value = serde_json::from_str(&raw)?;
     let home_id = v.get("home_id").and_then(|x| x.as_str()).map(str::to_owned);
@@ -659,9 +601,7 @@ pub fn create_encrypted_backup(
     passphrase: &str,
 ) -> Result<BackupCreateSummary> {
     if passphrase.is_empty() {
-        return Err(StoreError::Corrupt(
-            "backup passphrase must not be empty".into(),
-        ));
+        return Err(StoreError::Corrupt("backup passphrase must not be empty".into()));
     }
     let out_path = out_path.as_ref();
     if let Some(parent) = out_path.parent() {
@@ -675,9 +615,7 @@ pub fn create_encrypted_backup(
     let snap_conn = Connection::open(&snap_db_path)?;
     let ok: String = snap_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if ok != "ok" {
-        return Err(StoreError::Corrupt(format!(
-            "snapshot integrity_check failed: {ok}"
-        )));
+        return Err(StoreError::Corrupt(format!("snapshot integrity_check failed: {ok}")));
     }
 
     // 2. Collect Workspace CA / PKI trust root and validate initialized Home DB + PKI (P1-8).
@@ -700,13 +638,10 @@ pub fn create_encrypted_backup(
     let rng = SystemRandom::new();
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rng.fill(&mut salt)
-        .map_err(|_| StoreError::Corrupt("CSPRNG salt failure".into()))?;
-    rng.fill(&mut nonce_bytes)
-        .map_err(|_| StoreError::Corrupt("CSPRNG nonce failure".into()))?;
+    rng.fill(&mut salt).map_err(|_| StoreError::Corrupt("CSPRNG salt failure".into()))?;
+    rng.fill(&mut nonce_bytes).map_err(|_| StoreError::Corrupt("CSPRNG nonce failure".into()))?;
     let mut id_rand = [0u8; 8];
-    rng.fill(&mut id_rand)
-        .map_err(|_| StoreError::Corrupt("CSPRNG id failure".into()))?;
+    rng.fill(&mut id_rand).map_err(|_| StoreError::Corrupt("CSPRNG id failure".into()))?;
     let created_at_ms = now_wall_ms();
     let backup_id = format!("bk-{created_at_ms}-{}", hex(&id_rand));
     let header = BackupEnvelopeHeader {
@@ -773,9 +708,7 @@ pub fn verify_encrypted_backup(
     let conn = Connection::open(&db_path)?;
     let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if ok != "ok" {
-        return Err(StoreError::Corrupt(format!(
-            "restored sqlite integrity_check failed: {ok}"
-        )));
+        return Err(StoreError::Corrupt(format!("restored sqlite integrity_check failed: {ok}")));
     }
     let origin = validate_home_backup_prereqs(&conn, &pki_files)?;
     let (verified, missing, tampered) = verify_closure_in_memory(&conn, &objects)?;
@@ -858,10 +791,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
             target.display()
         )));
     }
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     let raw = fs::read(backup_path.as_ref())?;
@@ -871,8 +801,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
     // Create private sibling staging directory (`0o700`) so rename into `target` is atomic on the same FS.
     let rng = SystemRandom::new();
     let mut suffix = [0u8; 8];
-    rng.fill(&mut suffix)
-        .map_err(|_| StoreError::Corrupt("CSPRNG staging suffix failure".into()))?;
+    rng.fill(&mut suffix).map_err(|_| StoreError::Corrupt("CSPRNG staging suffix failure".into()))?;
     let staging_path = parent.join(format!(".wovra-restore-{}.staging", hex(&suffix)));
     fs::create_dir(&staging_path)?;
     #[cfg(unix)]
@@ -892,9 +821,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
 
     // Deterministic P0-7 crash test hook: abort right after DB write, before objects & RestoredReadOnly!
     if fault == RestoreFaultForTest::FailAfterDbWriteBeforeObjects {
-        return Err(StoreError::Corrupt(
-            "injected crash after DB write before object staging".into(),
-        ));
+        return Err(StoreError::Corrupt("injected crash after DB write before object staging".into()));
     }
 
     // 2. Verify SQLite integrity & extract original `(old_home_id, old_home_epoch)` BEFORE switching to RestoredReadOnly.
@@ -902,9 +829,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
         let conn = Connection::open(&staged_db_path)?;
         let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if ok != "ok" {
-            return Err(StoreError::Corrupt(format!(
-                "restored sqlite integrity_check failed: {ok}"
-            )));
+            return Err(StoreError::Corrupt(format!("restored sqlite integrity_check failed: {ok}")));
         }
         let origin = Some(validate_home_backup_prereqs(&conn, &pki_files)?);
         let (v, m, t) = verify_closure_in_memory(&conn, &objects)?;
@@ -950,8 +875,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
         .map_err(|_| StoreError::Corrupt("CSPRNG restore_instance_id failure".into()))?;
     let restore_instance_id = hex(&inst_bytes);
     let (decision, db_missing) = {
-        let (db, decision) =
-            HomeDb::open_restored(&staging_path, Durability::Full, new_home_id, now)?;
+        let (db, decision) = HomeDb::open_restored(&staging_path, Durability::Full, new_home_id, now)?;
         if let Some((ref old_id, old_epoch)) = origin {
             db.set_restore_origin(old_id, old_epoch, &restore_instance_id)?;
         }

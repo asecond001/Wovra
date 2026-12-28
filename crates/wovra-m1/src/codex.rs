@@ -151,7 +151,8 @@ impl CodexAdapter {
         let version = self.version.get_or_init(|| {
             let mut cmd = Command::new(binary?);
             cmd.arg("--version").env_clear().env("PATH", minimal_path()).env("HOME", "/var/empty");
-            let out = supervisor::run(cmd, Limits::new(Duration::from_secs(5), 4096, 4096), Hooks::default()).ok()?;
+            let out = supervisor::run(cmd, Limits::new(Duration::from_secs(5), 4096, 4096), Hooks::default())
+                .ok()?;
             let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             (out.exit_code == Some(0) && !text.is_empty()).then_some(text)
         });
@@ -170,8 +171,15 @@ impl CodexAdapter {
     /// Arguments of `codex exec`. The prompt is not among them.
     pub fn exec_args(work: &Path, last_message: &Path, model: Option<&str>) -> Vec<String> {
         let mut args: Vec<String> = [
-            "exec", "--json", "--ephemeral", "--no-subagents", "--skip-git-repo-check", "--ignore-rules",
-            "--color", "never", "-C",
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--no-subagents",
+            "--skip-git-repo-check",
+            "--ignore-rules",
+            "--color",
+            "never",
+            "-C",
         ]
         .map(String::from)
         .into();
@@ -226,7 +234,10 @@ impl CodexAdapter {
     /// Whether a run could start now: a program that can be executed and a login.
     pub(crate) fn ready(&self) -> Result<()> {
         if self.binary.as_deref().is_none_or(|b| !crate::adapter::is_executable(b)) {
-            return fail(ErrorCode::CodexUnavailable, "codex binary not found; set WOVRA_CODEX_BIN or install Codex");
+            return fail(
+                ErrorCode::CodexUnavailable,
+                "codex binary not found; set WOVRA_CODEX_BIN or install Codex",
+            );
         }
         if !self.auth_home.as_ref().is_some_and(|h| h.join("auth.json").is_file()) {
             return fail(ErrorCode::CodexAuth, "no Codex login found; run `codex login` first");
@@ -242,7 +253,10 @@ impl CodexAdapter {
         ctx: &mut RunContext<'_>,
     ) -> Result<String> {
         let Some(bin) = self.usable_binary() else {
-            return fail(ErrorCode::CodexUnavailable, "codex binary not found; set WOVRA_CODEX_BIN or install Codex");
+            return fail(
+                ErrorCode::CodexUnavailable,
+                "codex binary not found; set WOVRA_CODEX_BIN or install Codex",
+            );
         };
         let (home, tmp) = (ctx.private.join("home"), ctx.private.join("tmp"));
         for dir in [&home, &tmp] {
@@ -301,11 +315,17 @@ impl CodexAdapter {
         // What a shell reports when it cannot execute the program at all.
         if matches!(out.exit_code, Some(126 | 127)) && out.stdout.is_empty() {
             ran.set(false);
-            return fail(ErrorCode::CodexUnavailable, format!("codex cannot be executed: {}", clip(stderr.trim(), 600)));
+            return fail(
+                ErrorCode::CodexUnavailable,
+                format!("codex cannot be executed: {}", clip(stderr.trim(), 600)),
+            );
         }
         if out.exit_code != Some(0) {
             let reason = events.failure.as_deref().unwrap_or(stderr.trim());
-            return fail(ErrorCode::CodexFailed, format!("codex exited with {:?}: {}", out.exit_code, clip(reason, 600)));
+            return fail(
+                ErrorCode::CodexFailed,
+                format!("codex exited with {:?}: {}", out.exit_code, clip(reason, 600)),
+            );
         }
         events.verdict()?;
         let summary = fs::read_to_string(&last_message)
@@ -378,7 +398,11 @@ fn run_scripted(edits: &[FileEdit], delay_ms: u64, ctx: &mut RunContext<'_>) -> 
         guard.write_string(&edit.path, &edit.content)?;
     }
     let names: Vec<&str> = edits.iter().map(|e| e.path.as_str()).collect();
-    (ctx.on_event)(&StreamEvent { elapsed_ms: 0, event_type: "scripted.done".into(), preview: names.join(", ") });
+    (ctx.on_event)(&StreamEvent {
+        elapsed_ms: 0,
+        event_type: "scripted.done".into(),
+        preview: names.join(", "),
+    });
     ctx.log.push_str(&format!("[scripted-worker] wrote {}\n", names.join(", ")));
     Ok(format!("updated {} file(s): {}", names.len(), names.join(", ")))
 }
@@ -458,7 +482,10 @@ impl<'a> EventReader<'a> {
 
     fn verdict(&self) -> Result<()> {
         if let Some(line) = &self.malformed {
-            return fail(ErrorCode::CodexProtocol, format!("codex printed a line that is not an event: {line:?}"));
+            return fail(
+                ErrorCode::CodexProtocol,
+                format!("codex printed a line that is not an event: {line:?}"),
+            );
         }
         match self.last_turn.as_deref() {
             Some("turn.completed") => Ok(()),
@@ -513,17 +540,24 @@ fn write_private_auth(auth_home: Option<&Path>, home: &Path, needed_for: Duratio
     };
     let mut auth: Value = serde_json::from_slice(&fs::read(&source)?)
         .map_err(|_| M1Error::new(ErrorCode::CodexAuth, "Codex auth.json is not valid JSON"))?;
-    let api_key = auth.get("OPENAI_API_KEY").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_owned);
+    let api_key =
+        auth.get("OPENAI_API_KEY").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_owned);
     let mut secrets: Vec<String> = api_key.iter().cloned().collect();
     if let Some(tokens) = auth.get_mut("tokens").and_then(Value::as_object_mut) {
         for key in ["access_token", "id_token", "refresh_token"] {
-            secrets.extend(tokens.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
+            secrets
+                .extend(tokens.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
         }
         tokens.insert("refresh_token".into(), json!(""));
         let access = tokens.get("access_token").and_then(Value::as_str).unwrap_or("");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if api_key.is_none() && jwt_expiry(access).is_some_and(|exp| exp < now + needed_for.as_secs().min(3600)) {
-            return fail(ErrorCode::CodexAuth, "the Codex login expires too soon; run any `codex` command to renew it");
+        if api_key.is_none()
+            && jwt_expiry(access).is_some_and(|exp| exp < now + needed_for.as_secs().min(3600))
+        {
+            return fail(
+                ErrorCode::CodexAuth,
+                "the Codex login expires too soon; run any `codex` command to renew it",
+            );
         }
     } else if api_key.is_none() {
         return fail(ErrorCode::CodexAuth, "Codex auth.json holds no usable login");
@@ -665,7 +699,10 @@ mod tests {
             format!("{{\"no_type\":\"{escaped}\"}}"),
             format!("{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"bad key {escaped}\"}}}}"),
             format!("{{\"type\":\"error\",\"message\":\"bad key {slashed}\"}}"),
-            format!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"x\",\"text\":\"{}{FAKE}\"}}}}", "a".repeat(150)),
+            format!(
+                "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"x\",\"text\":\"{}{FAKE}\"}}}}",
+                "a".repeat(150)
+            ),
             format!("{{\"type\":\"{FAKE}\",\"{FAKE}\":1}}"),
         ] {
             let mut r = EventReader::new(&secrets);
@@ -675,7 +712,10 @@ mod tests {
             let error = r.verdict().unwrap_err().to_string();
             for text in [&seen, &r.log, &error] {
                 // Not even a part that survived clipping.
-                assert!(!text.contains("FAKE") && !text.contains("0123456789") && !text.contains("\\u0046"), "{line} -> {text}");
+                assert!(
+                    !text.contains("FAKE") && !text.contains("0123456789") && !text.contains("\\u0046"),
+                    "{line} -> {text}"
+                );
             }
             assert!(!r.log.is_empty());
         }
@@ -688,8 +728,10 @@ mod tests {
         assert!(args.contains(&"--ephemeral".into()) && args.contains(&"--no-subagents".into()));
         assert!(!args.iter().any(|a| a.contains("danger")));
 
-        let cfg = CodexAdapter::exec_config(Path::new("/w"), Path::new("/s/t"), &["src/a b.rs".into()]).unwrap();
-        let expected_write = serde_json::to_string(&Path::new("/w").join("src/a b.rs").display().to_string()).unwrap();
+        let cfg =
+            CodexAdapter::exec_config(Path::new("/w"), Path::new("/s/t"), &["src/a b.rs".into()]).unwrap();
+        let expected_write =
+            serde_json::to_string(&Path::new("/w").join("src/a b.rs").display().to_string()).unwrap();
         assert!(
             cfg.contains("\"/w\" = \"read\"\n") && cfg.contains(&format!("{expected_write} = \"write\"\n")),
             "{cfg}"
@@ -713,7 +755,8 @@ mod tests {
         // {"exp":9999999999} and {"exp":1}
         let (fresh, stale) = ("h.eyJleHAiOjk5OTk5OTk5OTl9.s", "h.eyJleHAiOjF9.s");
         assert_eq!(jwt_expiry(fresh), Some(9_999_999_999));
-        let secrets = copy(json!({"tokens": {"access_token": fresh, "refresh_token": "REFRESH-VALUE"}})).unwrap();
+        let secrets =
+            copy(json!({"tokens": {"access_token": fresh, "refresh_token": "REFRESH-VALUE"}})).unwrap();
         assert!(secrets.contains(&"REFRESH-VALUE".to_owned()));
         let written = fs::read_to_string(private.join("auth.json")).unwrap();
         assert!(!written.contains("REFRESH-VALUE") && written.contains(fresh));
@@ -741,7 +784,8 @@ mod tests {
 
     #[test]
     fn an_explicit_binary_is_never_replaced_by_discovery() {
-        let adapter = CodexAdapter::new(CodexConfig { binary: Some("/nonexistent/codex".into()), auth_home: None });
+        let adapter =
+            CodexAdapter::new(CodexConfig { binary: Some("/nonexistent/codex".into()), auth_home: None });
         let caps = adapter.capabilities();
         assert_eq!(caps.binary_path.as_deref(), Some("/nonexistent/codex"));
         assert!(!caps.available && caps.version.is_none() && !caps.supports_resume);

@@ -45,19 +45,17 @@ pub use agent::{
     TaskExecutor, TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
 };
 pub use handoff::{
-    ArtifactManifest, BundleVerificationResult, ExtractedRestrictedSnapshot, GitHandoffSession,
-    HandoffKind, RestrictedSnapshotBundle, create_git_bundle_from_worktree,
-    create_git_bundle_from_worktree_scoped, create_git_bundle_from_worktree_scoped_async,
-    create_restricted_snapshot, create_restricted_snapshot_from_git_commit,
-    create_restricted_snapshot_with_baseline, download_artifact_bytes,
-    download_artifact_with_retry, extract_restricted_snapshot, extract_restricted_snapshot_full,
-    is_immutable_git_oid, safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot, upload_artifact_bytes,
-    upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo,
-    verify_git_bundle_in_isolated_repo_async, verify_git_bundle_in_isolated_repo_checked,
-    verify_restricted_snapshot_in_isolated_dir, verify_restricted_snapshot_in_isolated_dir_async,
-    verify_restricted_snapshot_in_isolated_dir_checked,
+    ArtifactManifest, BundleVerificationResult, ExtractedRestrictedSnapshot, GitHandoffSession, HandoffKind,
+    RestrictedSnapshotBundle, create_git_bundle_from_worktree, create_git_bundle_from_worktree_scoped,
+    create_git_bundle_from_worktree_scoped_async, create_restricted_snapshot,
+    create_restricted_snapshot_from_git_commit, create_restricted_snapshot_with_baseline,
+    download_artifact_bytes, download_artifact_with_retry, extract_restricted_snapshot,
+    extract_restricted_snapshot_full, is_immutable_git_oid, safe_cas_publish_bundle,
+    safe_cas_publish_restricted_snapshot, upload_artifact_bytes, upload_artifact_with_resume_retry,
+    verify_git_bundle_in_isolated_repo, verify_git_bundle_in_isolated_repo_async,
+    verify_git_bundle_in_isolated_repo_checked, verify_restricted_snapshot_in_isolated_dir,
+    verify_restricted_snapshot_in_isolated_dir_async, verify_restricted_snapshot_in_isolated_dir_checked,
 };
 pub use isolation::{
-    PlatformIsolation, probe_platform_isolation, run_sandboxed_command,
-    run_sandboxed_command_async,
+    PlatformIsolation, probe_platform_isolation, run_sandboxed_command, run_sandboxed_command_async,
 };

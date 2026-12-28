@@ -2,8 +2,8 @@ use crate::support::*;
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Barrier, time::Instant};
 use wovrad::local_v1::{
-    BubblesRequest, CancelOutcome, CancelRequest, DraftRequest, FollowUpRequest, SaveDraftRequest, SendRequest,
-    local_request::Body as Req, local_response::Body as Res,
+    BubblesRequest, CancelOutcome, CancelRequest, DraftRequest, FollowUpRequest, SaveDraftRequest,
+    SendRequest, local_request::Body as Req, local_response::Body as Res,
 };
 
 fn demo(c: &mut Client, mode: &str) -> String {
@@ -51,7 +51,10 @@ fn work_continues_after_the_window_closes_and_only_the_reviewed_result_merges() 
     let g = c.wait_status(&id, "ready_to_integrate");
     assert_eq!((g["node_count"].as_u64(), g["completed_count"].as_u64()), (Some(2), Some(2)));
     let r = c.ok("m1.graph.integrate", json!({ "graph_id": id, "approve_merge": false }));
-    assert_eq!((r["status"].as_str(), r["graph_status"].as_str()), (Some("semantic_conflict"), Some("conflict")));
+    assert_eq!(
+        (r["status"].as_str(), r["graph_status"].as_str()),
+        (Some("semantic_conflict"), Some("conflict"))
+    );
     assert!(r["output"].as_str().unwrap().contains("AssertionError"));
     let approve = |b: Value| json!({ "graph_id": id, "approve_merge": true, "approval_binding": b });
     assert_eq!(c.code("m1.graph.integrate", approve(binding(&r))), "ERR_APPROVAL_BINDING_MISMATCH");
@@ -72,7 +75,10 @@ fn work_continues_after_the_window_closes_and_only_the_reviewed_result_merges() 
         "ERR_APPROVAL_BINDING_MISMATCH"
     );
     let merged = c.ok("m1.graph.integrate", approve(binding(&r)));
-    assert_eq!((merged["status"].as_str(), merged["graph_status"].as_str()), (Some("merged"), Some("merged")));
+    assert_eq!(
+        (merged["status"].as_str(), merged["graph_status"].as_str()),
+        (Some("merged"), Some("merged"))
+    );
     let repo = demo_repo(&env);
     assert_eq!(git(&repo, &["rev-parse", &format!("wovra/{id}")]), r["candidate_sha"].as_str().unwrap());
     assert_ne!(git(&repo, &["rev-parse", "main"]), r["candidate_sha"].as_str().unwrap());
@@ -83,7 +89,8 @@ fn work_continues_after_the_window_closes_and_only_the_reviewed_result_merges() 
 fn two_clients_starting_together_share_one_run() {
     let env = Env::new();
     let _daemon = env.start();
-    let id = env.connect().ok("m1.demo.setup_dual_worker", json!({ "mode": "clean_merge", "delay_ms": 300 }))["id"]
+    let id = env.connect().ok("m1.demo.setup_dual_worker", json!({ "mode": "clean_merge", "delay_ms": 300 }))
+        ["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -204,7 +211,11 @@ fn identities_and_loose_types_in_requests_are_refused() {
     let own = json!({ "kind": "buddy_private", "buddy_id": "buddy-lead", "device_id": device });
     let cases = [
         ("m1.memory.query", json!({ "scope": foreign }), "ERR_MEMORY_UNAUTHORIZED"),
-        ("m1.memory.query", json!({ "scope": project, "caller": { "is_user": true } }), "ERR_INVALID_ARGUMENT"),
+        (
+            "m1.memory.query",
+            json!({ "scope": project, "caller": { "is_user": true } }),
+            "ERR_INVALID_ARGUMENT",
+        ),
         ("m1.memory.query", json!({ "scope": project, "device_id": "x" }), "ERR_INVALID_ARGUMENT"),
         ("m1.memory.query", json!({ "scope": project, "now_ms": 1 }), "ERR_INVALID_ARGUMENT"),
         ("m1.memory.query", json!({ "scope": project, "project_id": "other" }), "ERR_INVALID_ARGUMENT"),
@@ -245,7 +256,10 @@ fn identities_and_loose_types_in_requests_are_refused() {
     for (method, params, expected) in cases {
         assert_eq!(c.code(method, params.clone()), expected, "{method} {params}");
     }
-    assert_eq!(c.ok("m1.memory.query", json!({ "scope": own, "buddy_id": "buddy-lead" }))["memories"], json!([]));
+    assert_eq!(
+        c.ok("m1.memory.query", json!({ "scope": own, "buddy_id": "buddy-lead" }))["memories"],
+        json!([])
+    );
     assert_eq!(c.ok("m1.terminal.exec", json!({ "command": "cat a.txt" }))["stdout"], "a\n");
 }
 
@@ -262,7 +276,10 @@ fn memory_review_and_deletion_round_trip() {
     );
     assert_eq!((p["status"].as_str(), p["version"].as_u64()), (Some("pending"), Some(1)));
     let approve = |version: u64, digest: &Value| json!({ "proposal_id": "p1", "expected_version": version, "expected_digest": digest });
-    assert_eq!(c.code("m1.memory.approve", approve(2, &p["content_digest"])), "ERR_PROPOSAL_VERSION_CONFLICT");
+    assert_eq!(
+        c.code("m1.memory.approve", approve(2, &p["content_digest"])),
+        "ERR_PROPOSAL_VERSION_CONFLICT"
+    );
     assert_eq!(c.code("m1.memory.approve", approve(1, &json!("x"))), "ERR_PROPOSAL_DIGEST_MISMATCH");
     let m = c.ok("m1.memory.approve", approve(1, &p["content_digest"]))["memory"].clone();
     let found = c.ok("m1.memory.query", json!({ "scope": scope, "project_id": "ws1", "keyword": "组合" }))["memories"].take();
@@ -288,7 +305,8 @@ fn a_second_client_notices_changes_behind_any_number_of_audit_rows() {
         "m1.memory.propose",
         json!({ "id": "p1", "scope": scope, "title": "t", "content": "c", "source": "user_direct" }),
     );
-    let approve = json!({ "proposal_id": "p1", "expected_version": 1, "expected_digest": p["content_digest"] });
+    let approve =
+        json!({ "proposal_id": "p1", "expected_version": 1, "expected_digest": p["content_digest"] });
     let m = one.ok("m1.memory.approve", approve)["memory"]["id"].clone();
     let seen = two.ok("m1.overview", json!({}))["memory_revision"].as_u64().unwrap();
     let everywhere = |c: &mut Client| {
@@ -309,7 +327,11 @@ fn a_second_client_notices_changes_behind_any_number_of_audit_rows() {
         one.code("m1.terminal.exec", json!({ "command": "cat /etc/passwd" }));
     }
     let ov = two.ok("m1.overview", json!({}));
-    assert!(ov["audit_log"].as_array().unwrap().len() >= 10 && !ov["audit_log"].to_string().contains("memory_delete"), "pushed out of the visible part");
+    assert!(
+        ov["audit_log"].as_array().unwrap().len() >= 10
+            && !ov["audit_log"].to_string().contains("memory_delete"),
+        "pushed out of the visible part"
+    );
     assert_eq!(everywhere(&mut two), [deleted; 4], "raised by the deletion and by nothing after it");
     assert_eq!(two.ok("m1.memory.query", json!({ "scope": scope }))["memories"], json!([]));
 }
@@ -320,24 +342,37 @@ fn logs_and_diffs_are_paged_and_settings_answer_as_documented() {
     let _daemon = env.start();
     let mut c = env.connect();
     let id = demo(&mut c, "clean_merge");
-    let log = c.ok("m1.graph.node_log", json!({ "graph_id": id, "node_id": "worker-api", "offset": 0, "limit": 10 }));
+    let log = c.ok(
+        "m1.graph.node_log",
+        json!({ "graph_id": id, "node_id": "worker-api", "offset": 0, "limit": 10 }),
+    );
     assert_eq!((log["eof"].clone(), log["next_offset"].as_u64()), (false.into(), Some(10)));
     assert_eq!((&log["ready"], &log["attempt_status"]), (&true.into(), &"completed".into()));
     assert_eq!(c.code("m1.graph.node_log", json!({ "graph_id": id, "node_id": "nope" })), "ERR_NOT_FOUND");
-    let named = json!({ "graph_id": id, "node_id": "worker-api", "attempt_id": log["attempt_id"], "limit": 10 });
+    let named =
+        json!({ "graph_id": id, "node_id": "worker-api", "attempt_id": log["attempt_id"], "limit": 10 });
     assert_eq!(c.ok("m1.graph.node_log", named), log);
     let foreign = json!({ "graph_id": id, "node_id": "worker-lib", "attempt_id": log["attempt_id"] });
     assert_eq!(c.code("m1.graph.node_log", foreign), "ERR_NOT_FOUND");
     let detail = c.ok("m1.graph.get", json!({ "graph_id": id }));
-    let attempt = detail["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "worker-api").unwrap()["attempt_id"].clone();
-    let diff = c.ok("m1.graph.diff", json!({ "graph_id": id, "attempt_id": attempt, "offset": 0, "limit": 65536 }));
+    let attempt =
+        detail["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "worker-api").unwrap()["attempt_id"]
+            .clone();
+    let diff =
+        c.ok("m1.graph.diff", json!({ "graph_id": id, "attempt_id": attempt, "offset": 0, "limit": 65536 }));
     assert!(diff["chunk"].as_str().unwrap().contains("+def double(x):"));
-    assert_eq!((&diff["attempt_id"], &diff["complete"], &diff["next_offset"]), (&attempt, &true.into(), &diff["total_bytes"]));
+    assert_eq!(
+        (&diff["attempt_id"], &diff["complete"], &diff["next_offset"]),
+        (&attempt, &true.into(), &diff["total_bytes"])
+    );
     let r = c.ok("m1.graph.integrate", json!({ "graph_id": id, "approve_merge": false }));
     let diff = c.ok("m1.graph.diff", json!({ "graph_id": id, "candidate_id": r["candidate_sha"] }));
     assert_eq!((&diff["candidate_id"], &diff["truncated"]), (&r["candidate_sha"], &false.into()));
     assert!(diff["version"].is_u64());
-    assert_eq!(c.code("m1.graph.diff", json!({ "graph_id": id, "candidate_id": "0".repeat(40) })), "ERR_NOT_FOUND");
+    assert_eq!(
+        c.code("m1.graph.diff", json!({ "graph_id": id, "candidate_id": "0".repeat(40) })),
+        "ERR_NOT_FOUND"
+    );
     assert_eq!(c.code("m1.graph.diff", json!({ "graph_id": id, "candidate": "x" })), "ERR_INVALID_ARGUMENT");
 
     // Lists are paged, and what waits for a decision can be asked for on its own.
@@ -370,7 +405,13 @@ fn logs_and_diffs_are_paged_and_settings_answer_as_documented() {
 fn save_draft(text: &str, expected_version: Option<u64>) -> Req {
     let has_text = !text.is_empty();
     let text = text.into();
-    Req::SaveDraft(SaveDraftRequest { session: "main".into(), has_text, text, expected_version, supersede_command_id: None })
+    Req::SaveDraft(SaveDraftRequest {
+        session: "main".into(),
+        has_text,
+        text,
+        expected_version,
+        supersede_command_id: None,
+    })
 }
 
 /// Both windows talk to the same daemon over connections of their own.
@@ -379,10 +420,11 @@ fn a_draft_of_the_second_window_survives_the_first_one_sending() {
     let env = Env::new();
     let _daemon = env.start();
     let (mut one, mut two) = (env.connect(), env.connect());
-    let saved = |c: &mut Client, text: &str, expected: Option<u64>| match c.request(save_draft(text, expected)) {
-        Res::SaveDraft(r) => (r.applied, r.version, r.has_draft, r.current_text),
-        other => panic!("{other:?}"),
-    };
+    let saved =
+        |c: &mut Client, text: &str, expected: Option<u64>| match c.request(save_draft(text, expected)) {
+            Res::SaveDraft(r) => (r.applied, r.version, r.has_draft, r.current_text),
+            other => panic!("{other:?}"),
+        };
     let draft = |c: &mut Client| match c.request(Req::Draft(DraftRequest { session: "main".into() })) {
         Res::Draft(d) => (d.version, d.has_draft, d.text),
         other => panic!("{other:?}"),
@@ -442,20 +484,32 @@ fn a_send_replaced_by_the_second_window_is_refused_when_it_arrives() {
         Req::SaveDraft(SaveDraftRequest { supersede_command_id: Some(old.into()), ..r })
     };
     one.request(save_draft("生成日报", Some(0)));
-    let Res::SaveDraft(taken) = two.request(save("生成日报，只含今天", 1, "a")) else { panic!("not saved") };
+    let Res::SaveDraft(taken) = two.request(save("生成日报，只含今天", 1, "a")) else {
+        panic!("not saved")
+    };
     assert_eq!((taken.applied, taken.already_queued), (true, false));
-    let Res::Bubble(sent) = two.request(Req::Send(send("b", "生成日报，只含今天", None))) else { panic!("not sent") };
+    let Res::Bubble(sent) = two.request(Req::Send(send("b", "生成日报，只含今天", None))) else {
+        panic!("not sent")
+    };
     assert!(!sent.already_queued);
     for request in [
         Req::Send(send("a", "生成日报", None)),
-        Req::FollowUp(FollowUpRequest { command_id: "a".into(), session: "main".into(), task: "b".into(), text: "x".into(), ..Default::default() }),
+        Req::FollowUp(FollowUpRequest {
+            command_id: "a".into(),
+            session: "main".into(),
+            task: "b".into(),
+            text: "x".into(),
+            ..Default::default()
+        }),
     ] {
         match one.request(request) {
             Res::Error(e) => assert!(e.message.starts_with("ERR_COMMAND_SUPERSEDED"), "{e:?}"),
             other => panic!("{other:?}"),
         }
     }
-    let Res::Bubbles(all) = one.request(Req::Bubbles(BubblesRequest { session: "main".into() })) else { panic!("no list") };
+    let Res::Bubbles(all) = one.request(Req::Bubbles(BubblesRequest { session: "main".into() })) else {
+        panic!("no list")
+    };
     assert_eq!(all.bubbles.iter().map(|b| b.command_id.as_str()).collect::<Vec<_>>(), ["b"]);
 
     // The other way round, the reply names the one that is queued, and a takeover draft save
@@ -464,7 +518,13 @@ fn a_send_replaced_by_the_second_window_is_refused_when_it_arrives() {
     assert_eq!((sent.already_queued, sent.bubble.unwrap().command_id), (true, "b".into()));
     let Res::SaveDraft(refused) = two.request(save("replacement-doc", 2, "b")) else { panic!("no reply") };
     assert_eq!(
-        (refused.applied, refused.already_queued, refused.has_draft, refused.version, refused.current_text.as_str()),
+        (
+            refused.applied,
+            refused.already_queued,
+            refused.has_draft,
+            refused.version,
+            refused.current_text.as_str()
+        ),
         (false, true, true, 2, "生成日报，只含今天")
     );
     // Once "b" is withdrawn before delivery, a takeover draft save is accepted.
@@ -477,7 +537,13 @@ fn a_send_replaced_by_the_second_window_is_refused_when_it_arrives() {
     assert_eq!(cancelled.outcome, CancelOutcome::Withdrawn as i32);
     let Res::SaveDraft(accepted) = two.request(save("撤回后重发", 2, "b")) else { panic!("not saved") };
     assert_eq!(
-        (accepted.applied, accepted.already_queued, accepted.has_draft, accepted.version, accepted.current_text.as_str()),
+        (
+            accepted.applied,
+            accepted.already_queued,
+            accepted.has_draft,
+            accepted.version,
+            accepted.current_text.as_str()
+        ),
         (true, false, true, 3, "撤回后重发")
     );
     // An independent message of the other window is no replacement and goes out as always.
@@ -488,6 +554,8 @@ fn a_send_replaced_by_the_second_window_is_refused_when_it_arrives() {
 #[test]
 fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
     let env = Env::new();
+    fs::create_dir_all(env.repo.join(".wovra")).unwrap();
+    fs::write(env.repo.join(".wovra/m3-policy.json"), r#"{"allowed_paths":["a.txt"]}"#).unwrap();
     let _daemon = env.start();
     let mut desk = env.connect();
 
@@ -496,7 +564,8 @@ fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
     assert_eq!(st0["running"], false);
 
     // 2. Start Home mTLS + pairing server on ephemeral localhost ports.
-    let st1 = desk.ok("m2.home.start", json!({ "bind_host": "127.0.0.1", "pairing_port": 0, "sync_port": 0 }));
+    let st1 =
+        desk.ok("m2.home.start", json!({ "bind_host": "127.0.0.1", "pairing_port": 0, "sync_port": 0 }));
     assert_eq!(st1["running"], true);
     assert!(st1["pairing_addr"].as_str().unwrap().starts_with("127.0.0.1:"));
     assert!(st1["sync_addr"].as_str().unwrap().starts_with("127.0.0.1:"));
@@ -529,9 +598,8 @@ fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
 
     // Verify empty legacy allowed_sessions: [] NEVER escalates to "all" (P0-2).
     let inv_empty = desk.ok("m2.pairing.create_invite", json!({ "ttl_secs": 120 }));
-    let sess_empty = rt
-        .block_on(wovra_net::pair_begin(inv_empty["qr_payload"].as_str().unwrap(), "Empty Scope"))
-        .unwrap();
+    let sess_empty =
+        rt.block_on(wovra_net::pair_begin(inv_empty["qr_payload"].as_str().unwrap(), "Empty Scope")).unwrap();
     let approved_empty = desk.ok(
         "m2.pairing.approve",
         json!({
@@ -656,9 +724,7 @@ fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
     let st_after_decide = desk.ok("m2.home.status", json!({}));
     assert!(st_after_decide["pending_approvals"].as_array().unwrap().is_empty());
     assert_eq!(st_after_decide["decided_approvals"].as_array().unwrap().len(), 1);
-    let mob_err = rt
-        .block_on(sync.decide_approval(&ap_id, "act-m2-1", &digest, pg, false))
-        .unwrap_err();
+    let mob_err = rt.block_on(sync.decide_approval(&ap_id, "act-m2-1", &digest, pg, false)).unwrap_err();
     assert!(matches!(mob_err, wovra_net::NetError::VersionConflict { .. }));
 
     // 6. Session scope tightening & live revocation via desktop RPCs.
@@ -732,6 +798,7 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
                 "session": "main",
                 "prompt": "verify m3 routing contract",
                 "needs": ["linux-isolated"],
+                "allowed_paths": ["a.txt"],
                 "engine": "codex",
                 "budget_units": 1,
                 "retry_safe": false
@@ -750,6 +817,7 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
             "session": "main",
             "prompt": "verify m3 routing contract",
             "needs": ["linux-isolated"],
+            "allowed_paths": ["a.txt"],
             "engine": "codex",
             "verify_cmd": "true",
             "budget_units": 1,
@@ -762,11 +830,7 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
     assert!(sub["routing_reason"].as_str().unwrap().contains("waiting"));
     let tasks = c.ok("m3.task.list", json!({ "session": "main" }));
     assert!(
-        tasks["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["task_id"] == task_id && t["engine"] == "codex")
+        tasks["tasks"].as_array().unwrap().iter().any(|t| t["task_id"] == task_id && t["engine"] == "codex")
     );
 
     // 3b. m3.task.merge MUST refuse merging an unverified task!
@@ -795,10 +859,8 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
     assert!(!bk["backup_id"].as_str().unwrap().is_empty());
     assert_eq!(bk["sha256"].as_str().unwrap().len(), 64);
 
-    let verified = c.ok(
-        "m3.backup.verify_restore",
-        json!({ "backup_path": bk_path, "passphrase": passphrase }),
-    );
+    let verified =
+        c.ok("m3.backup.verify_restore", json!({ "backup_path": bk_path, "passphrase": passphrase }));
     assert!(!verified.to_string().contains(passphrase), "passphrase leaked in verify_restore");
     assert_eq!(verified["ok"], true);
     assert_eq!(verified["home_mode"], "restored_read_only");
@@ -816,10 +878,8 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
     assert!(!bad.contains(passphrase));
 
     // 5. m3.home.confirm_isolation on an already-Active Home fails cleanly or returns Active
-    let iso_reply = c.m1(
-        "m3.home.confirm_isolation",
-        json!({ "old_home_id": "old-home-0", "old_home_epoch": 1 }),
-    );
+    let iso_reply =
+        c.m1("m3.home.confirm_isolation", json!({ "old_home_id": "old-home-0", "old_home_epoch": 1 }));
     // Home is already Active so either Accepted(active) or clean error (never crashes).
     let _ = iso_reply;
 
@@ -842,14 +902,14 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
 fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
     // P1-8: When `wovrad` connects to a remote Home (`WOVRA_REMOTE_HOME_IDENTITY`) and no local
     // Home is running, `m3.fleet.status` reports `home_scope: "remote"` + `backup_supported: false`,
-    // and `m3.backup.create` / `m3.backup.verify_restore` return `ERR_REMOTE_BACKUP_UNSUPPORTED`
+    // and `m3.backup.create` / `m3.backup.verify_restore` return `ERR_ROLE_MODE_FORBIDDEN`
     // WITHOUT creating or touching any local `home.db`!
     let remote_dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (srv, remote_id_path) = rt.block_on(async {
         let cfg = wovra_net::HomeServerConfig::vps_home(
             remote_dir.path().join("remote-home"),
-            "ws-remote-p18",
+            "ws1",
             "127.0.0.1",
             "127.0.0.1",
         );
@@ -863,6 +923,7 @@ fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
     let env = Env::new();
     let mut cmd = env.command();
     cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
+    cmd.args(["--mode", "paired-remote"]);
     let _daemon = Daemon::spawn(cmd);
     let mut c = env.connect();
 
@@ -872,12 +933,11 @@ fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
     assert_eq!(fleet["execute_enabled"], false);
     assert_eq!(fleet["home_mode"], "active");
 
-    let create_err = c
-        .m1("m3.backup.create", json!({ "passphrase": "Valid-Passphrase-12345!" }))
-        .unwrap_err();
+    let create_err =
+        c.m1("m3.backup.create", json!({ "passphrase": "Valid-Passphrase-12345!" })).unwrap_err();
     assert!(
-        create_err.contains("ERR_REMOTE_BACKUP_UNSUPPORTED"),
-        "expected ERR_REMOTE_BACKUP_UNSUPPORTED, got: {create_err}"
+        create_err.contains("ERR_ROLE_MODE_FORBIDDEN"),
+        "expected ERR_ROLE_MODE_FORBIDDEN, got: {create_err}"
     );
     let verify_err = c
         .m1(
@@ -889,8 +949,8 @@ fn m3_remote_home_mode_refuses_local_backup_without_creating_home_db() {
         )
         .unwrap_err();
     assert!(
-        verify_err.contains("ERR_REMOTE_BACKUP_UNSUPPORTED"),
-        "expected ERR_REMOTE_BACKUP_UNSUPPORTED on verify_restore, got: {verify_err}"
+        verify_err.contains("ERR_ROLE_MODE_FORBIDDEN"),
+        "expected ERR_ROLE_MODE_FORBIDDEN on verify_restore, got: {verify_err}"
     );
 
     // Crucial: local `data/m2-home/home.db` MUST NOT have been created!
@@ -919,11 +979,10 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
         SessionAccessSpec, pair_begin, pair_finish,
     };
     use wovra_runner::{
-        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent,
-        RunnerConfig, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
-        TaskVerificationContext, TaskVerificationOutput, TaskVerifier, create_restricted_snapshot,
-        download_artifact_bytes, probe_platform_isolation, upload_artifact_bytes,
-        verify_restricted_snapshot_in_isolated_dir_checked,
+        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
+        TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext,
+        TaskVerificationOutput, TaskVerifier, create_restricted_snapshot, download_artifact_bytes,
+        probe_platform_isolation, upload_artifact_bytes, verify_restricted_snapshot_in_isolated_dir_checked,
     };
 
     let env = Env::new();
@@ -939,17 +998,13 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
                 fs::create_dir_all(&stage)?;
                 fs::write(stage.join("a.txt"), "a\nrestricted-snapshot-desktop-merge-ok\n")?;
                 let snap = create_restricted_snapshot(&stage, &["a.txt".into()])?;
-                let snap_sha =
-                    upload_artifact_bytes(&ctx.identity, &ctx.session, &snap.bytes).await?;
+                let snap_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &snap.bytes).await?;
                 let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"snap-ok\n").await?;
                 Ok(TaskExecutionOutput {
                     manifest: ArtifactManifest {
                         task_id: ctx.task_id,
                         attempt_id: ctx.attempt_id,
-                        baseline_commit: ctx
-                            .payload
-                            .and_then(|p| p.baseline_commit)
-                            .unwrap_or_default(),
+                        baseline_commit: ctx.payload.and_then(|p| p.baseline_commit).unwrap_or_default(),
                         result_commit_or_patch: snap.sha256,
                         toolchain: "restricted-snapshot".into(),
                         test_cmd: "grep -q restricted-snapshot-desktop-merge-ok a.txt".into(),
@@ -967,10 +1022,7 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
 
     struct SnapVer;
     impl TaskVerifier for SnapVer {
-        fn verify(
-            &self,
-            ctx: TaskVerificationContext,
-        ) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
+        fn verify(&self, ctx: TaskVerificationContext) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
             Box::pin(async move {
                 let staging = ctx.work_dir.join("snap-ver");
                 let bytes = download_artifact_bytes(
@@ -986,8 +1038,7 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
                     &ctx.expected_allowed_paths,
                     &ctx.isolation,
                 )?;
-                let log_sha =
-                    upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
                 Ok(TaskVerificationOutput {
                     passed: res.passed,
                     exit_code: res.exit_code,
@@ -999,154 +1050,143 @@ fn m3_restricted_snapshot_desktop_task_merge_publishes_atomically() {
         }
     }
 
-    let (srv, r_exec, r_ver, remote_id_path, task_id, candidate_sha, bundle_sha) =
-        rt.block_on(async {
-            let cfg = HomeServerConfig::vps_home(
-                remote_dir.path().join("home"),
-                "ws-p19",
-                "127.0.0.1",
-                "127.0.0.1",
-            );
-            let srv = HomeServer::start(cfg).await.unwrap();
-            let admin = srv.runtime().issue_local_operator_identity().unwrap();
-            let id_path = remote_dir.path().join("admin.json");
-            fs::write(&id_path, serde_json::to_string_pretty(&admin).unwrap()).unwrap();
+    let (srv, r_exec, r_ver, remote_id_path, task_id, candidate_sha, bundle_sha) = rt.block_on(async {
+        let cfg = HomeServerConfig::vps_home(remote_dir.path().join("home"), "ws1", "127.0.0.1", "127.0.0.1");
+        let srv = HomeServer::start(cfg).await.unwrap();
+        let admin = srv.runtime().issue_local_operator_identity().unwrap();
+        let id_path = remote_dir.path().join("admin.json");
+        fs::write(&id_path, serde_json::to_string_pretty(&admin).unwrap()).unwrap();
 
-            let pair = |dev: &str| {
-                let rt_srv = srv.runtime();
-                let dev_s = dev.to_owned();
-                async move {
-                    let inv = rt_srv.create_invite(Some(120)).unwrap();
-                    let sess = pair_begin(&inv.qr_payload, &dev_s).await.unwrap();
-                    rt_srv
-                        .approve_pairing(
-                            &sess.pairing_id,
-                            &sess.short_code,
-                            Some(&dev_s),
-                            vec![Role::Read, Role::Execute],
-                            SessionAccessSpec::All,
-                        )
-                        .unwrap();
-                    pair_finish(&sess).await.unwrap()
-                }
-            };
-            let exec_id = pair("r-p19-exec").await;
-            let ver_id = pair("r-p19-ver").await;
-            let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
-
-            let r_exec = RunnerAgent::start(RunnerConfig::new(
-                "r-p19-exec",
-                exec_id,
-                remote_dir.path().join("re.db"),
-                remote_dir.path().join("re-w"),
-                RunnerCapabilities {
-                    os: iso.os.clone(),
-                    arch: iso.arch.clone(),
-                    toolchains: vec!["git".into()],
-                    isolation_level: iso.isolation_level,
-                    free_slots: 1,
-                    on_ac_power: true,
-                    verified_platform: iso.verified_platform,
-                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
-                    healthy: true,
-                    can_execute: true,
-                    can_verify: false,
-                    supported_engines: vec!["codex".into()],
-                    ..Default::default()
-                },
-                iso.clone(),
-                Arc::new(SnapExec),
-                Arc::new(wovra_runner::agent::DisabledVerifier),
-            ))
-            .await
-            .unwrap();
-            let r_ver = RunnerAgent::start(RunnerConfig::new(
-                "r-p19-ver",
-                ver_id,
-                remote_dir.path().join("rv.db"),
-                remote_dir.path().join("rv-w"),
-                RunnerCapabilities {
-                    os: iso.os.clone(),
-                    arch: iso.arch.clone(),
-                    toolchains: vec!["git".into()],
-                    isolation_level: iso.isolation_level,
-                    free_slots: 0,
-                    on_ac_power: true,
-                    verified_platform: iso.verified_platform,
-                    arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
-                    healthy: true,
-                    can_execute: false,
-                    can_verify: true,
-                    supported_engines: vec![],
-                    ..Default::default()
-                },
-                iso,
-                Arc::new(SnapExec),
-                Arc::new(SnapVer),
-            ))
-            .await
-            .unwrap();
-
-            for _ in 0..30 {
-                if srv.runtime().list_runners().unwrap().len() == 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+        let pair = |dev: &str| {
+            let rt_srv = srv.runtime();
+            let dev_s = dev.to_owned();
+            async move {
+                let inv = rt_srv.create_invite(Some(120)).unwrap();
+                let sess = pair_begin(&inv.qr_payload, &dev_s).await.unwrap();
+                rt_srv
+                    .approve_pairing(
+                        &sess.pairing_id,
+                        &sess.short_code,
+                        Some(&dev_s),
+                        vec![Role::Read, Role::Execute],
+                        SessionAccessSpec::All,
+                    )
+                    .unwrap();
+                pair_finish(&sess).await.unwrap()
             }
+        };
+        let exec_id = pair("r-p19-exec").await;
+        let ver_id = pair("r-p19-ver").await;
+        let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
 
-            let sub = srv
-                .runtime()
-                .submit_m3_task(M3TaskSubmitSpec {
-                    task_id: None,
-                    session: "main".into(),
-                    prompt: "p19 restricted snapshot desktop merge".into(),
-                    needs: vec![],
-                    pinned_runner: None,
-                    verifier_runner: Some("r-p19-ver".into()),
-                    engine: "codex".into(),
-                    required_model: None,
-                    residency: None,
-                    min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
-                    repo_baseline: Some(baseline.clone()),
-                    allowed_paths: vec!["a.txt".into()],
-                    verify_cmd: Some("grep -q restricted-snapshot-desktop-merge-ok a.txt".into()),
-                    budget_units: 1,
-                    retry_safe: false,
-                    history_access: false,
-                })
-                .unwrap();
+        let r_exec = RunnerAgent::start(RunnerConfig::new(
+            "r-p19-exec",
+            exec_id,
+            remote_dir.path().join("re.db"),
+            remote_dir.path().join("re-w"),
+            RunnerCapabilities {
+                os: iso.os.clone(),
+                arch: iso.arch.clone(),
+                toolchains: vec!["git".into()],
+                isolation_level: iso.isolation_level,
+                free_slots: 1,
+                on_ac_power: true,
+                verified_platform: iso.verified_platform,
+                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                healthy: true,
+                can_execute: true,
+                can_verify: false,
+                supported_engines: vec!["codex".into()],
+                ..Default::default()
+            },
+            iso.clone(),
+            Arc::new(SnapExec),
+            Arc::new(wovra_runner::agent::DisabledVerifier),
+        ))
+        .await
+        .unwrap();
+        let r_ver = RunnerAgent::start(RunnerConfig::new(
+            "r-p19-ver",
+            ver_id,
+            remote_dir.path().join("rv.db"),
+            remote_dir.path().join("rv-w"),
+            RunnerCapabilities {
+                os: iso.os.clone(),
+                arch: iso.arch.clone(),
+                toolchains: vec!["git".into()],
+                isolation_level: iso.isolation_level,
+                free_slots: 0,
+                on_ac_power: true,
+                verified_platform: iso.verified_platform,
+                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                healthy: true,
+                can_execute: false,
+                can_verify: true,
+                supported_engines: vec![],
+                ..Default::default()
+            },
+            iso,
+            Arc::new(SnapExec),
+            Arc::new(SnapVer),
+        ))
+        .await
+        .unwrap();
 
-            let mut verified = None;
-            for _ in 0..80 {
-                let tasks = srv.runtime().list_m3_tasks(Some("main")).unwrap();
-                if let Some(t) = tasks.into_iter().find(|x| x.task_id == sub.task_id)
-                    && t.state == "succeeded"
-                    && t.verification_status == "verified"
-                {
-                    verified = Some(t);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..30 {
+            if srv.runtime().list_runners().unwrap().len() == 2 {
+                break;
             }
-            let view = verified.expect("restricted snapshot task must be independently verified");
-            let manifest = view.artifact_manifest.unwrap();
-            assert_eq!(manifest["handoff_kind"], "restricted_snapshot");
-            let cand = manifest["result_commit_or_patch"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            let bsha = manifest["bundle_or_patch_object"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            (srv, r_exec, r_ver, id_path, sub.task_id, cand, bsha)
-        });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        let sub = srv
+            .runtime()
+            .submit_m3_task(M3TaskSubmitSpec {
+                task_id: None,
+                session: "main".into(),
+                prompt: "p19 restricted snapshot desktop merge".into(),
+                needs: vec![],
+                pinned_runner: None,
+                verifier_runner: Some("r-p19-ver".into()),
+                engine: "codex".into(),
+                required_model: None,
+                residency: None,
+                min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
+                repo_baseline: Some(baseline.clone()),
+                allowed_paths: vec!["a.txt".into()],
+                verify_cmd: Some("grep -q restricted-snapshot-desktop-merge-ok a.txt".into()),
+                budget_units: 1,
+                retry_safe: false,
+                history_access: false,
+            })
+            .unwrap();
+
+        let mut verified = None;
+        for _ in 0..80 {
+            let tasks = srv.runtime().list_m3_tasks(Some("main")).unwrap();
+            if let Some(t) = tasks.into_iter().find(|x| x.task_id == sub.task_id)
+                && t.state == "succeeded"
+                && t.verification_status == "verified"
+            {
+                verified = Some(t);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let view = verified.expect("restricted snapshot task must be independently verified");
+        let manifest = view.artifact_manifest.unwrap();
+        assert_eq!(manifest["handoff_kind"], "restricted_snapshot");
+        let cand = manifest["result_commit_or_patch"].as_str().unwrap().to_owned();
+        let bsha = manifest["bundle_or_patch_object"].as_str().unwrap().to_owned();
+        (srv, r_exec, r_ver, id_path, sub.task_id, cand, bsha)
+    });
 
     // Leave uncommitted user work on checked-out `main` in `env.repo`!
     fs::write(env.repo.join("wip.txt"), "do-not-clobber\n").unwrap();
 
     let mut cmd = env.command();
     cmd.env("WOVRA_REMOTE_HOME_IDENTITY", &remote_id_path);
+    cmd.args(["--mode", "paired-remote"]);
     let _daemon = Daemon::spawn(cmd);
     let mut c = env.connect();
 
@@ -1195,15 +1235,13 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
         time::Duration,
     };
     use wovra_client::{OpenConfig, SendRequest, WovraClient};
-    use wovra_net::{
-        IsolationLevel, RunnerCapabilities, SyncClient, pair_begin, pair_finish,
-    };
+    use wovra_net::{IsolationLevel, RunnerCapabilities, SyncClient, pair_begin, pair_finish};
     use wovra_runner::{
-        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent,
-        RunnerConfig, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
-        TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
-        create_git_bundle_from_worktree_scoped, download_artifact_bytes, probe_platform_isolation,
-        upload_artifact_bytes, verify_git_bundle_in_isolated_repo_checked,
+        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
+        TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext,
+        TaskVerificationOutput, TaskVerifier, create_git_bundle_from_worktree_scoped,
+        download_artifact_bytes, probe_platform_isolation, upload_artifact_bytes,
+        verify_git_bundle_in_isolated_repo_checked,
     };
 
     let env = Env::new();
@@ -1228,11 +1266,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
         .to_string(),
     )
     .unwrap();
-    fs::write(
-        env.repo.join("check_ws.sh"),
-        "#!/bin/sh\ngrep -q 'workspace-frozen-ok' a.txt\n",
-    )
-    .unwrap();
+    fs::write(env.repo.join("check_ws.sh"), "#!/bin/sh\ngrep -q 'workspace-frozen-ok' a.txt\n").unwrap();
     env.git(&["add", "-A"]);
     env.git(&["commit", "-q", "-m", "add .wovra/verify.json + .wovra/m3-policy.json"]);
     let expected_baseline = env.git(&["rev-parse", "HEAD"]);
@@ -1296,14 +1330,9 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
                     .clone()
                     .filter(|s| !s.is_empty())
                     .expect("frozen baseline_commit required");
-                let vcmd = pl
-                    .verify_cmd
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .expect("frozen verify_cmd required");
-                seen.lock()
-                    .unwrap()
-                    .push((ctx.task_id.clone(), base.clone(), vcmd.clone()));
+                let vcmd =
+                    pl.verify_cmd.clone().filter(|s| !s.is_empty()).expect("frozen verify_cmd required");
+                seen.lock().unwrap().push((ctx.task_id.clone(), base.clone(), vcmd.clone()));
                 let handoff = create_git_bundle_from_worktree_scoped(
                     &repo,
                     &base,
@@ -1316,8 +1345,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
                     },
                 )?;
                 let bundle_sha =
-                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes)
-                        .await?;
+                    upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
                 let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"ok\n").await?;
                 Ok(TaskExecutionOutput {
                     manifest: ArtifactManifest {
@@ -1343,10 +1371,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
         repo: std::path::PathBuf,
     }
     impl TaskVerifier for WsBundleVer {
-        fn verify(
-            &self,
-            ctx: TaskVerificationContext,
-        ) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
+        fn verify(&self, ctx: TaskVerificationContext) -> BoxFuture<RunnerResult<TaskVerificationOutput>> {
             let repo = self.repo.clone();
             Box::pin(async move {
                 assert_eq!(ctx.expected_verify_cmd.as_deref(), Some("sh check_ws.sh"));
@@ -1366,8 +1391,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
                     &ctx.expected_allowed_paths,
                     &ctx.isolation,
                 )?;
-                let log_sha =
-                    upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
+                let log_sha = upload_artifact_bytes(&ctx.identity, &ctx.session, &res.log_bytes).await?;
                 Ok(TaskVerificationOutput {
                     passed: res.passed,
                     exit_code: res.exit_code,
@@ -1404,10 +1428,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
                 ..Default::default()
             },
             iso.clone(),
-            Arc::new(FrozenCheckingExec {
-                repo: env.repo.clone(),
-                seen: Arc::clone(&seen_frozen),
-            }),
+            Arc::new(FrozenCheckingExec { repo: env.repo.clone(), seen: Arc::clone(&seen_frozen) }),
             Arc::new(wovra_runner::agent::DisabledVerifier),
         ))
         .await
@@ -1434,13 +1455,8 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
                 ..Default::default()
             },
             iso,
-            Arc::new(FrozenCheckingExec {
-                repo: env.repo.clone(),
-                seen: Arc::clone(&seen_frozen),
-            }),
-            Arc::new(WsBundleVer {
-                repo: env.repo.clone(),
-            }),
+            Arc::new(FrozenCheckingExec { repo: env.repo.clone(), seen: Arc::clone(&seen_frozen) }),
+            Arc::new(WsBundleVer { repo: env.repo.clone() }),
         ))
         .await
         .unwrap();
@@ -1462,10 +1478,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
     let mob_client = Arc::new(
         WovraClient::open_with(
             mob_dir.path().join("mobile.db"),
-            OpenConfig {
-                workspace: mobile_id.workspace.clone(),
-                ..OpenConfig::default()
-            },
+            OpenConfig { workspace: mobile_id.workspace.clone(), ..OpenConfig::default() },
         )
         .unwrap(),
     );
@@ -1484,9 +1497,8 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
         })
         .unwrap();
     rt.block_on(async {
-        let sync = SyncClient::connect(Arc::clone(&mob_client), mobile_id.clone(), "main".into())
-            .await
-            .unwrap();
+        let sync =
+            SyncClient::connect(Arc::clone(&mob_client), mobile_id.clone(), "main".into()).await.unwrap();
         let _ = sync.sync_once().await.unwrap();
         sync.shutdown().await;
     });
@@ -1516,9 +1528,7 @@ fn m3_wovrad_local_home_freezes_workspace_baseline_and_verify_cmd_for_mobile_and
                 && t["verification_status"] == "verified"
         });
         let desk_ok = arr.iter().any(|t| {
-            t["task_id"] == desk_tid
-                && t["state"] == "succeeded"
-                && t["verification_status"] == "verified"
+            t["task_id"] == desk_tid && t["state"] == "succeeded" && t["verification_status"] == "verified"
         });
         if mob_ok && desk_ok {
             both_verified = true;

@@ -2,6 +2,7 @@
 //! session scope control, online single-winner approvals, and the local desktop-to-Home
 //! production sync pump.
 
+use crate::role::DaemonRoleMode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -46,6 +47,7 @@ pub struct M2HomeManager {
     desktop_client: Arc<WovraClient>,
     workspace_dir: Option<PathBuf>,
     draining_for_update: Arc<AtomicBool>,
+    mode: DaemonRoleMode,
     running: Mutex<Option<RunningHome>>,
     /// Test-only fault counter simulating transient initial attach failures (P1-3).
     injected_attach_failures: Arc<AtomicU32>,
@@ -61,6 +63,7 @@ impl M2HomeManager {
         desktop_client: Arc<WovraClient>,
         workspace_dir: Option<PathBuf>,
         draining_for_update: Arc<AtomicBool>,
+        mode: DaemonRoleMode,
     ) -> Self {
         Self {
             home_dir,
@@ -69,6 +72,7 @@ impl M2HomeManager {
             desktop_client,
             workspace_dir,
             draining_for_update,
+            mode,
             running: Mutex::new(None),
             injected_attach_failures: Arc::new(AtomicU32::new(0)),
             local_sync_overrides: std::sync::Mutex::new(None),
@@ -86,11 +90,7 @@ impl M2HomeManager {
         sync_pass_timeout: Duration,
     ) {
         if let Ok(mut g) = self.local_sync_overrides.lock() {
-            *g = Some(LocalSyncTestOverrides {
-                max_sync_passes,
-                max_commands_per_pass,
-                sync_pass_timeout,
-            });
+            *g = Some(LocalSyncTestOverrides { max_sync_passes, max_commands_per_pass, sync_pass_timeout });
         }
     }
 
@@ -101,6 +101,14 @@ impl M2HomeManager {
 
     pub async fn running_runtime_for_test(&self) -> Option<Arc<wovra_net::HomeRuntime>> {
         self.running_runtime().await
+    }
+
+    pub fn mode(&self) -> DaemonRoleMode {
+        self.mode
+    }
+
+    pub fn workspace(&self) -> &str {
+        &self.workspace
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -119,16 +127,11 @@ impl M2HomeManager {
             if v == 0 {
                 break;
             }
-            if injected_failures
-                .compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
+            if injected_failures.compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                 return Err("injected transient local sync attach failure".to_owned());
             }
         }
-        let id = rt
-            .issue_local_operator_identity()
-            .map_err(|e| e.to_string())?;
+        let id = rt.issue_local_operator_identity().map_err(|e| e.to_string())?;
         let staging = home_dir.join("local-sync-staging");
         let mut opts = SyncClientOptions::local_operator(staging);
         if let Some(ov) = overrides {
@@ -136,14 +139,9 @@ impl M2HomeManager {
             opts.max_commands_per_pass = ov.max_commands_per_pass;
             opts.sync_pass_timeout = ov.sync_pass_timeout;
         }
-        SyncClient::connect_with_options(
-            Arc::clone(desktop_client),
-            id,
-            "main".to_owned(),
-            opts,
-        )
-        .await
-        .map_err(|e| e.to_string())
+        SyncClient::connect_with_options(Arc::clone(desktop_client), id, "main".to_owned(), opts)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn stop_running_home(mut r: RunningHome) {
@@ -203,6 +201,10 @@ impl M2HomeManager {
         params: &str,
     ) -> Result<Value, M1Error> {
         session.require_user()?;
+        // Every other `m2.*` method acts as the administrator of a local Home.
+        if method != "m2.home.status" {
+            self.mode.check_local_home(method)?;
+        }
         match method {
             "m2.home.status" => {
                 let _: Nothing = parse_args(params)?;
@@ -254,14 +256,10 @@ impl M2HomeManager {
                     )
                     .await;
                     let sync_slot = Arc::new(Mutex::new(match initial {
-                        Ok(sync) => LocalSyncSlot {
-                            last_error: sync.status().last_error,
-                            client: Some(sync),
-                        },
-                        Err(e) => LocalSyncSlot {
-                            client: None,
-                            last_error: Some(e),
-                        },
+                        Ok(sync) => {
+                            LocalSyncSlot { last_error: sync.status().last_error, client: Some(sync) }
+                        }
+                        Err(e) => LocalSyncSlot { client: None, last_error: Some(e) },
                     }));
 
                     let (attach_stop, mut stop_rx) = watch::channel(false);
@@ -284,11 +282,10 @@ impl M2HomeManager {
                                 Some(sync) => {
                                     // R4 P1-3: Continue automatically whenever disconnected,
                                     // last outcome was `Incomplete`/`Failed`, outbox still has
-                                    // pending commands, or active session is not yet caught up!
+                                    // commands this Home can take, or active session is not yet caught up!
                                     let st = sync.status();
                                     let needs_sync = !st.connected
                                         || st.outcome != SyncOutcome::Complete
-                                        || st.pending_outbox_count > 0
                                         || sync.active_session_needs_catchup();
                                     if needs_sync {
                                         let res = if !st.connected {
@@ -403,8 +400,7 @@ impl M2HomeManager {
                     .map(|r| parse_role(r))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(map_net_err)?;
-                let session_access =
-                    resolve_session_access(a.session_access, a.allowed_sessions)?;
+                let session_access = resolve_session_access(a.session_access, a.allowed_sessions)?;
                 let guard = self.running.lock().await;
                 let rt = running_runtime(&guard)?;
                 let dev = rt
@@ -448,12 +444,10 @@ impl M2HomeManager {
             }
             "m2.device.set_sessions" => {
                 let a: SetSessionsArgs = parse_args(params)?;
-                let session_access =
-                    resolve_session_access(a.session_access, a.allowed_sessions)?;
+                let session_access = resolve_session_access(a.session_access, a.allowed_sessions)?;
                 let guard = self.running.lock().await;
                 let rt = running_runtime(&guard)?;
-                rt.set_device_sessions(&a.device_id, session_access.clone())
-                    .map_err(map_net_err)?;
+                rt.set_device_sessions(&a.device_id, session_access.clone()).map_err(map_net_err)?;
                 let st = rt.status(true).map_err(map_net_err)?;
                 let legacy_allowed = match &session_access {
                     SessionAccessSpec::All => vec!["*".to_owned()],
@@ -517,10 +511,7 @@ impl M2HomeManager {
                     "decided_by": updated.decided_by,
                 }))
             }
-            _ => Err(M1Error::new(
-                ErrorCode::NotFound,
-                format!("unknown m2 method {method:?}"),
-            )),
+            _ => Err(M1Error::new(ErrorCode::NotFound, format!("unknown m2 method {method:?}"))),
         }
     }
 
@@ -557,6 +548,7 @@ impl M2HomeManager {
                 .collect();
             return Ok(json!({
                 "running": true,
+                "daemon_role_mode": self.mode,
                 "desktop_sync_connected": desktop_sync_connected,
                 "desktop_sync_error": desktop_sync_error,
                 "workspace": st.workspace,
@@ -574,6 +566,7 @@ impl M2HomeManager {
         }
         Ok(json!({
             "running": false,
+            "daemon_role_mode": self.mode,
             "desktop_sync_connected": false,
             "desktop_sync_error": Value::Null,
             "workspace": self.workspace,
@@ -621,18 +614,10 @@ fn resolve_session_access(
     }
 }
 
-fn running_runtime(
-    guard: &Option<RunningHome>,
-) -> Result<Arc<wovra_net::HomeRuntime>, M1Error> {
-    guard
-        .as_ref()
-        .map(|r| r.server.runtime())
-        .ok_or_else(|| {
-            M1Error::new(
-                ErrorCode::InvalidArgument,
-                "M2 Home server is not running; call m2.home.start first",
-            )
-        })
+fn running_runtime(guard: &Option<RunningHome>) -> Result<Arc<wovra_net::HomeRuntime>, M1Error> {
+    guard.as_ref().map(|r| r.server.runtime()).ok_or_else(|| {
+        M1Error::new(ErrorCode::InvalidArgument, "M2 Home server is not running; call m2.home.start first")
+    })
 }
 
 fn parse_args<T: serde::de::DeserializeOwned>(params: &str) -> Result<T, M1Error> {
@@ -647,10 +632,9 @@ fn map_net_err(e: NetError) -> M1Error {
             ErrorCode::InvalidArgument,
             format!("ERR_VERSION_CONFLICT (rev {current_rev}): {message}"),
         ),
-        NetError::PermissionDenied(m) => M1Error::new(
-            ErrorCode::InvalidArgument,
-            format!("ERR_PERMISSION_DENIED: {m}"),
-        ),
+        NetError::PermissionDenied(m) => {
+            M1Error::new(ErrorCode::InvalidArgument, format!("ERR_PERMISSION_DENIED: {m}"))
+        }
         NetError::NotFound(m) => M1Error::new(ErrorCode::NotFound, m),
         NetError::Storage(m) => M1Error::new(ErrorCode::Storage, m),
         other => M1Error::new(ErrorCode::InvalidArgument, other.to_string()),

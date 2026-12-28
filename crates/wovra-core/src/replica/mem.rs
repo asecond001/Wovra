@@ -1,5 +1,8 @@
 use super::*;
-use std::{collections::BTreeMap, convert::Infallible};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+};
 
 /// In-memory replica: reference model for the SQLite store and for UI previews.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -15,6 +18,7 @@ pub struct MemReplica {
     /// Session by command id.
     pub superseded: BTreeMap<String, String>,
     pub home: Option<(String, u64)>,
+    pub features: BTreeSet<String>,
     pub next_order: u64,
 }
 
@@ -47,6 +51,17 @@ impl ReplicaTx for MemReplica {
     fn set_coverage(&mut self, session: &str, c: &Coverage) -> Result<(), Infallible> {
         self.coverage.insert(session.to_owned(), c.clone());
         Ok(())
+    }
+    fn item(&self, feed: &str, key: &str) -> Result<Option<v1::Event>, Infallible> {
+        Ok(self.items.get(&(feed.to_owned(), key.to_owned())).cloned())
+    }
+    fn feed_items(&self, feed: &str) -> Result<Vec<(String, v1::Event)>, Infallible> {
+        Ok(self
+            .items
+            .iter()
+            .filter(|((f, _), _)| f == feed)
+            .map(|((_, k), e)| (k.clone(), e.clone()))
+            .collect())
     }
     fn put_item(&mut self, feed: &str, key: &str, event: &v1::Event) -> Result<(), Infallible> {
         let slot = self.items.entry((feed.to_owned(), key.to_owned())).or_insert_with(|| event.clone());
@@ -132,6 +147,13 @@ impl ReplicaTx for MemReplica {
     }
     fn set_home(&mut self, home_id: &str, epoch: u64) -> Result<(), Infallible> {
         self.home = Some((home_id.to_owned(), epoch));
+        Ok(())
+    }
+    fn features(&self) -> Result<BTreeSet<String>, Infallible> {
+        Ok(self.features.clone())
+    }
+    fn set_features(&mut self, features: &BTreeSet<String>) -> Result<(), Infallible> {
+        self.features = features.clone();
         Ok(())
     }
 }

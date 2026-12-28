@@ -47,6 +47,10 @@ message Envelope {
     Complete complete = 47;
     AttemptReport attempt_report = 48;
     InputRead input_read = 49;
+    // Needs "effect_v2" in required_features.
+    EffectRequestV2 effect_request_v2 = 55;
+    // Needs "lead_outcome_v1" in required_features.
+    LeadOutcomeReport lead_outcome_report = 56;
     // Home -> Runner
     Lease lease = 60;
     LeaseAck lease_ack = 61;
@@ -61,7 +65,9 @@ message Envelope {
 
 // ---------------------------------------------------------------- connection
 
-// Feeds: "directory" (all tasks), "approvals", "session:<id>".
+// Feeds: "directory" (all tasks), "approvals", "session:<id>", and one per set of readers:
+// "graph:<session>", "approvals:<session>", "memory:user", "memory:project:<id>",
+// "memory:task:<id>". Memory private to a Buddy has no feed: it never leaves its device.
 message Cursor {
   uint64 generation = 1;
   uint64 seq = 2;
@@ -159,6 +165,19 @@ message Command {
     RevokeDevice revoke_device = 10;
     SetSessionAccess set_session_access = 11;
     ConfirmIsolation confirm_isolation = 12;
+    // Need "unified_graph_v1".
+    CreateGraph create_graph = 40;
+    DecideGraphPlan decide_graph_plan = 41;
+    CancelGraph cancel_graph = 42;
+    TriggerReplan trigger_replan = 43;
+    // Need "memory_sync_v1".
+    ProposeMemory propose_memory = 44;
+    DecideMemoryProposal decide_memory_proposal = 45;
+    DeleteMemory delete_memory = 46;
+    // Need "effect_v2".
+    DecideV2 decide_v2 = 47;
+    ResolveGraphConflict resolve_graph_conflict = 48;
+    ResolveEffectV2 resolve_effect_v2 = 49;
   }
 }
 
@@ -492,6 +511,20 @@ message Event {
     TaskChanged task_changed = 13;
     ApprovalChanged approval_changed = 14;
     InputProgress input_progress = 15;
+    // In "graph:<session>".
+    GraphChanged graph_changed = 40;
+    GraphNodeChanged graph_node_changed = 41;
+    GraphNodeDeleted graph_node_deleted = 42;
+    // In the memory feed of their scope.
+    MemoryChanged memory_changed = 43;
+    MemoryProposalChanged memory_proposal_changed = 44;
+    // In "session:<id>".
+    LeadOutcomeEvent lead_outcome = 45;
+    InputAssigned input_assigned = 46;
+    InputSettled input_settled = 47;
+    // In "approvals:<session>".
+    EffectV2Changed effect_v2_changed = 48;
+    ApprovalV2Changed approval_v2_changed = 49;
   }
 }
 
@@ -628,4 +661,432 @@ message CompactedBatch {
   uint64 to_seq = 5;
   repeated Block blocks = 6;
   repeated Event items = 7;
+}
+
+// ------------------------------------------- unified core (ADR-002, section 1)
+
+enum TaskKind {
+  TASK_KIND_UNSPECIFIED = 0;
+  CODE_EDIT = 1;
+  LEAD_PLAN = 2;
+  LEAD_REPLAN = 3;
+  COMPOSE_BASELINE = 4;
+  BUILD_CANDIDATE = 5;
+  INTEGRATE_GRAPH = 6;
+}
+
+enum ResultKind {
+  RESULT_KIND_UNSPECIFIED = 0;
+  GIT_ARTIFACT = 1;
+  STRUCTURED_LEAD_OUTCOME = 2;
+  COMPOSED_BASELINE_ARTIFACT = 3;
+  CANDIDATE_BUILD_ARTIFACT = 4;
+  INTEGRATION_ARTIFACT = 5;
+}
+
+// Only ever weakens: anything built on a self-verified result is self-verified.
+enum VerificationTrust {
+  VERIFICATION_TRUST_UNSPECIFIED = 0;
+  INDEPENDENT_VERIFIED = 1;
+  SELF_VERIFIED_SINGLE_HOST = 2;
+}
+
+// There is deliberately no value for memory private to a Buddy. It must never be added.
+enum MemoryScopeProto {
+  MEMORY_SCOPE_PROTO_UNSPECIFIED = 0;
+  MEMORY_SCOPE_PROTO_USER = 1;
+  MEMORY_SCOPE_PROTO_PROJECT = 2;
+  MEMORY_SCOPE_PROTO_TASK = 3;
+}
+
+enum MemorySourceProto {
+  MEMORY_SOURCE_PROTO_UNSPECIFIED = 0;
+  MEMORY_SOURCE_PROTO_USER_DIRECT = 1;
+  MEMORY_SOURCE_PROTO_LEAD_PROPOSAL = 2;
+  MEMORY_SOURCE_PROTO_WORKER_PROPOSAL = 3;
+  // Third-party text may only suggest facts about a project.
+  MEMORY_SOURCE_PROTO_WEB_CONTENT = 4;
+  MEMORY_SOURCE_PROTO_REPO_FILE = 5;
+}
+
+enum MemoryProposalStatusProto {
+  MEMORY_PROPOSAL_STATUS_PROTO_UNSPECIFIED = 0;
+  MEMORY_PROPOSAL_STATUS_PROTO_PENDING = 1;
+  MEMORY_PROPOSAL_STATUS_PROTO_APPROVED = 2;
+  MEMORY_PROPOSAL_STATUS_PROTO_REJECTED = 3;
+  MEMORY_PROPOSAL_STATUS_PROTO_DEDUPLICATED = 4;
+  MEMORY_PROPOSAL_STATUS_PROTO_TOMBSTONED = 5;
+}
+
+enum GraphStatusProto {
+  GRAPH_STATUS_PROTO_UNSPECIFIED = 0;
+  GRAPH_STATUS_PROTO_AWAITING_PLAN_APPROVAL = 1;
+  GRAPH_STATUS_PROTO_RUNNING = 2;
+  GRAPH_STATUS_PROTO_READY_TO_INTEGRATE = 3;
+  GRAPH_STATUS_PROTO_INTEGRATING = 4;
+  GRAPH_STATUS_PROTO_AWAITING_PUBLISH_APPROVAL = 5;
+  GRAPH_STATUS_PROTO_PUBLISHING = 6;
+  GRAPH_STATUS_PROTO_PUBLISHED = 7;
+  GRAPH_STATUS_PROTO_CONFLICT = 8;
+  // Nothing can proceed until the user decides.
+  GRAPH_STATUS_PROTO_PAUSED = 9;
+  GRAPH_STATUS_PROTO_CANCEL_REQUESTED = 10;
+  GRAPH_STATUS_PROTO_CANCELLED = 11;
+  GRAPH_STATUS_PROTO_FAILED = 12;
+}
+
+// A projection for display. The task alone owns the execution state.
+enum GraphNodeStatusProto {
+  GRAPH_NODE_STATUS_PROTO_UNSPECIFIED = 0;
+  GRAPH_NODE_STATUS_PROTO_PENDING_DEPS = 1;
+  GRAPH_NODE_STATUS_PROTO_QUEUED_WAIT_PATH = 2;
+  GRAPH_NODE_STATUS_PROTO_QUEUED = 3;
+  GRAPH_NODE_STATUS_PROTO_RUNNING = 4;
+  GRAPH_NODE_STATUS_PROTO_WAITING = 5;
+  GRAPH_NODE_STATUS_PROTO_VERIFYING = 6;
+  GRAPH_NODE_STATUS_PROTO_SUCCEEDED = 7;
+  GRAPH_NODE_STATUS_PROTO_FAILED = 8;
+  GRAPH_NODE_STATUS_PROTO_BLOCKED = 9;
+  GRAPH_NODE_STATUS_PROTO_RECONCILING = 10;
+  GRAPH_NODE_STATUS_PROTO_DISCARDED = 11;
+  GRAPH_NODE_STATUS_PROTO_CANCELLED = 12;
+}
+
+enum InputSettlementStateProto {
+  INPUT_SETTLEMENT_STATE_PROTO_UNSPECIFIED = 0;
+  INPUT_SETTLEMENT_STATE_PROTO_APPLIED = 1;
+  // The engine refused it outright; it may go into a later turn.
+  INPUT_SETTLEMENT_STATE_PROTO_REJECTED_NOT_EXECUTED = 2;
+  // May have been consumed. Never sent again automatically.
+  INPUT_SETTLEMENT_STATE_PROTO_UNCERTAIN = 3;
+  INPUT_SETTLEMENT_STATE_PROTO_CANCELLED = 4;
+  INPUT_SETTLEMENT_STATE_PROTO_USER_SKIPPED = 5;
+}
+
+enum EffectKindV2 {
+  EFFECT_KIND_V2_UNSPECIFIED = 0;
+  // Performed by Home itself; runners only see the result.
+  EXTERNAL_REMOTE = 1;
+  // Performed by the one device that publishes to the authoritative repository.
+  GIT_PUBLISH = 2;
+}
+
+// Paths are relative to the repository root, with "/" and without "." or "..".
+message DenyAll {}
+message ReadOnlySnapshot {
+  // Empty: everything in the disclosed snapshot.
+  repeated string allowed_read_paths = 1;
+}
+message WriteSubset {
+  // Never empty. "Nothing listed" must not come to mean "everything".
+  repeated string allowed_paths = 1;
+  // Empty: everything in the disclosed snapshot.
+  repeated string allowed_read_paths = 2;
+}
+message WritePolicy {
+  oneof policy {
+    DenyAll deny_all = 1;
+    ReadOnlySnapshot read_only_snapshot = 2;
+    WriteSubset write_subset = 3;
+  }
+}
+
+message GraphNodeSpec {
+  string node_id = 1;
+  string title = 2;
+  string goal = 3;
+  repeated string non_goals = 4;
+  // Ids of nodes in the same plan.
+  repeated string deps = 5;
+  TaskKind task_kind = 6;
+  WritePolicy write_policy = 7;
+  ResultKind result_kind = 8;
+  string verify_cmd = 9;
+  uint64 budget_units = 10;
+  string engine = 11;
+  string model = 12;
+  repeated string needs = 13;
+}
+
+message GraphPlan {
+  string title = 1;
+  string goal = 2;
+  // Frozen baseline commit. Empty: Home freezes the current one.
+  string base = 3;
+  string target_branch = 4;
+  uint64 budget_units = 5;
+  // Zero: the default of Home.
+  uint32 max_depth = 6;
+  uint32 max_concurrency = 7;
+  string combo_test_cmd = 8;
+  repeated GraphNodeSpec nodes = 9;
+}
+
+message CreateGraph {
+  string graph_id = 1;
+  string session = 2;
+  GraphPlan plan = 3;
+}
+
+// Online only. Bound to exactly the plan the user saw.
+message DecideGraphPlan {
+  string graph_id = 1;
+  uint64 graph_version = 2;
+  bytes plan_digest = 3;
+  uint64 policy_generation = 4;
+  uint64 expires_at_ms = 5;
+  Verdict verdict = 6;
+}
+
+message CancelGraph {
+  string graph_id = 1;
+  uint64 expected_rev = 2;
+  // Set when the CreateGraph may not have arrived yet; blocks its late delivery.
+  string create_command = 3;
+}
+
+// Online only.
+message TriggerReplan {
+  string graph_id = 1;
+  uint64 graph_version = 2;
+  uint64 expected_rev = 3;
+  string reason = 4;
+}
+
+message MemoryScopeRef {
+  MemoryScopeProto scope = 1;
+  // Set for PROJECT only.
+  string project_id = 2;
+  // Set for TASK only.
+  string task = 3;
+}
+
+message ProposeMemory {
+  string proposal_id = 1;
+  MemoryScopeRef scope = 2;
+  string title = 3;
+  string content = 4;
+  MemorySourceProto source = 5;
+  // Empty: any authorised model.
+  repeated string allowed_models = 6;
+  // Zero: does not expire.
+  uint64 expires_at_ms = 7;
+}
+
+// Online only. The digest covers scope, title, content, models, expiry and source.
+message DecideMemoryProposal {
+  string proposal_id = 1;
+  uint64 expected_version = 2;
+  bytes content_digest = 3;
+  Verdict verdict = 4;
+}
+
+message DeleteMemory {
+  string memory_id = 1;
+  MemoryScopeRef scope = 2;
+  uint64 expected_version = 3;
+}
+
+// Online only. Bound to exactly what the approver saw.
+message DecideV2 {
+  string approval = 1;
+  string action_id = 2;
+  EffectKindV2 kind = 3;
+  bytes params_digest = 4;
+  uint64 policy_generation = 5;
+  uint64 expires_at_ms = 6;
+  VerificationTrust verification_trust = 7;
+  Verdict verdict = 8;
+}
+
+enum GraphConflictResolution {
+  GRAPH_CONFLICT_RESOLUTION_UNSPECIFIED = 0;
+  GRAPH_CONFLICT_RESOLUTION_RETRY_INTEGRATION = 1;
+  GRAPH_CONFLICT_RESOLUTION_REPLAN = 2;
+  GRAPH_CONFLICT_RESOLUTION_ABANDON = 3;
+}
+
+// Online only.
+message ResolveGraphConflict {
+  string graph_id = 1;
+  uint64 graph_version = 2;
+  uint64 expected_rev = 3;
+  GraphConflictResolution resolution = 4;
+}
+
+// Online only. Settles one particular send whose outcome is unknown.
+message ResolveEffectV2 {
+  string action_id = 1;
+  uint64 send_gen = 2;
+  // True: it did happen, `receipt` records the evidence.
+  bool happened = 3;
+  string receipt = 4;
+}
+
+// `action_id` is stable across attempts.
+message EffectRequestV2 {
+  LeaseRef ref = 1;
+  string action_id = 2;
+  EffectKindV2 kind = 3;
+  string target = 4;
+  // Precondition on the target. Required for GIT_PUBLISH.
+  string expected_old = 5;
+  bytes params_digest = 6;
+  VerificationTrust verification_trust = 7;
+  string checkpoint = 8;
+  uint64 last_chunk = 9;
+}
+
+message DirectReply {
+  string text = 1;
+}
+message AskUser {
+  string question = 1;
+  repeated string options = 2;
+}
+message ProposeGraph {
+  string graph_id = 1;
+  GraphPlan plan = 2;
+}
+message LeadOutcome {
+  oneof outcome {
+    DirectReply direct_reply = 1;
+    AskUser ask_user = 2;
+    ProposeGraph propose_graph = 3;
+  }
+}
+
+// The single turn an outcome counts for. Home compares every part.
+message LeadOutcomeBinding {
+  // Attempt, epoch and fence of the lease that produced it.
+  LeaseRef ref = 1;
+  string turn_id = 2;
+  uint64 task_rev = 3;
+}
+
+// `payload` is an encoded LeadOutcome of at most 256 KiB. It is as strict as a command: an
+// unknown field makes it invalid, because dropping one could widen what a plan may do.
+message LeadOutcomeReport {
+  LeadOutcomeBinding binding = 1;
+  bytes payload = 2;
+}
+
+message LeadOutcomeEvent {
+  LeadOutcomeBinding binding = 1;
+  LeadOutcome outcome = 2;
+}
+
+message GraphChanged {
+  string graph_id = 1;
+  string session = 2;
+  uint64 graph_version = 3;
+  uint64 rev = 4;
+  GraphStatusProto status = 5;
+  string title = 6;
+  bytes plan_digest = 7;
+  // Unspecified until something was verified.
+  VerificationTrust verification_trust = 8;
+  string reason = 9;
+}
+
+message GraphNodeChanged {
+  string graph_id = 1;
+  uint64 graph_version = 2;
+  string node_id = 3;
+  uint64 rev = 4;
+  GraphNodeStatusProto status = 5;
+  uint64 execution_generation = 6;
+  // Empty until a task was created for it.
+  string task = 7;
+  string title = 8;
+  repeated string deps = 9;
+  TaskKind task_kind = 10;
+  VerificationTrust verification_trust = 11;
+  string reason = 12;
+}
+
+// Tombstone of a node in one plan version; other versions are separate items.
+message GraphNodeDeleted {
+  string graph_id = 1;
+  uint64 graph_version = 2;
+  string node_id = 3;
+  uint64 rev = 4;
+}
+
+message MemoryChanged {
+  string memory_id = 1;
+  MemoryScopeRef scope = 2;
+  uint64 version = 3;
+  // Set: title, content and digest are empty.
+  bool deleted = 4;
+  string title = 5;
+  string content = 6;
+  bytes content_digest = 7;
+  MemorySourceProto source = 8;
+  repeated string allowed_models = 9;
+  uint64 expires_at_ms = 10;
+}
+
+message MemoryProposalChanged {
+  string proposal_id = 1;
+  MemoryScopeRef scope = 2;
+  uint64 version = 3;
+  MemoryProposalStatusProto status = 4;
+  // Title and content are erased once the proposal is no longer pending.
+  string title = 5;
+  string content = 6;
+  bytes content_digest = 7;
+  MemorySourceProto source = 8;
+  repeated string allowed_models = 9;
+  uint64 expires_at_ms = 10;
+  string linked_memory_id = 11;
+}
+
+// Recorded by Home before the input is handed to the engine.
+message InputAssigned {
+  string task = 1;
+  uint64 input_no = 2;
+  string attempt_id = 3;
+  string turn_id = 4;
+  // Stable across attempts.
+  string logical_input_id = 5;
+  // Empty when the input starts a turn instead of steering one.
+  string steer_id = 6;
+}
+
+message InputSettled {
+  string task = 1;
+  uint64 input_no = 2;
+  string logical_input_id = 3;
+  InputSettlementStateProto state = 4;
+  // Empty if it was never assigned.
+  string attempt_id = 5;
+  string reason = 6;
+}
+
+message EffectV2Changed {
+  string action_id = 1;
+  string task = 2;
+  EffectKindV2 kind = 3;
+  EffectState state = 4;
+  // Zero until it was sent.
+  uint64 send_gen = 5;
+  string receipt = 6;
+}
+
+message ApprovalV2Changed {
+  string approval = 1;
+  string action_id = 2;
+  // At least one of task and graph_id.
+  string task = 3;
+  string graph_id = 4;
+  uint64 graph_version = 5;
+  ApprovalState state = 6;
+  EffectKindV2 kind = 7;
+  string target = 8;
+  string expected_old = 9;
+  bytes params_digest = 10;
+  uint64 policy_generation = 11;
+  uint64 expires_at_ms = 12;
+  VerificationTrust verification_trust = 13;
 }

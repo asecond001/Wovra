@@ -13,22 +13,20 @@ use std::{
     time::{Duration, Instant},
 };
 use wovra_net::{
-    HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskSubmitSpec, PairedIdentity,
-    ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec, admin_approve_pairing,
-    admin_confirm_isolation, admin_create_invite, admin_get_task_payload, admin_home_status,
-    admin_list_m3_tasks, admin_list_pending_pairings, admin_precheck_isolation,
-    admin_submit_m3_task, fetch_signed_home_declaration, observe_signed_home_over_mtls, pair_begin,
-    pair_finish_with_timeout,
+    ERR_EMPTY_WRITE_SUBSET, HomeServer, HomeServerConfig, IsolationLevel, IsolationProof, M3TaskPayload,
+    M3TaskSubmitSpec, PairedIdentity, ProjectTaskDefaults, RunnerCapabilities, SessionAccessSpec,
+    TaskKindSpec, WritePolicySpec, admin_approve_pairing, admin_confirm_isolation, admin_create_invite,
+    admin_get_task_payload, admin_home_status, admin_list_m3_tasks, admin_list_pending_pairings,
+    admin_precheck_isolation, admin_submit_m3_task, fetch_signed_home_declaration,
+    observe_signed_home_over_mtls, pair_begin, pair_finish_with_timeout,
 };
 use wovra_runner::{
-    ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
-    RunnerError, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
-    TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
-    create_git_bundle_from_worktree_scoped_async, create_restricted_snapshot_from_git_commit,
-    create_restricted_snapshot_with_baseline, download_artifact_bytes,
-    download_artifact_with_retry, extract_restricted_snapshot, handoff::git_safe,
-    is_immutable_git_oid, probe_platform_isolation, run_sandboxed_command_async,
-    safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot,
+    ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig, RunnerError,
+    TaskExecutionContext, TaskExecutionOutput, TaskExecutor, TaskVerificationContext, TaskVerificationOutput,
+    TaskVerifier, create_git_bundle_from_worktree_scoped_async, create_restricted_snapshot_from_git_commit,
+    create_restricted_snapshot_with_baseline, download_artifact_bytes, download_artifact_with_retry,
+    extract_restricted_snapshot, handoff::git_safe, is_immutable_git_oid, probe_platform_isolation,
+    run_sandboxed_command_async, safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot,
     upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo_async,
     verify_restricted_snapshot_in_isolated_dir_async,
 };
@@ -76,16 +74,11 @@ USAGE:
 }
 
 fn flag_val(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn flag_all(args: &[String], flag: &str) -> Vec<String> {
-    args.windows(2)
-        .filter(|w| w[0] == flag)
-        .map(|w| w[1].clone())
-        .collect()
+    args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -120,8 +113,7 @@ fn load_admin_identity(args: &[String]) -> Result<PairedIdentity, String> {
         PathBuf::from(home_dir).join("local-admin-identity.json")
     } else {
         return Err(
-            "missing --home-dir or --admin-identity to contact the running Home over mTLS 1.3"
-                .to_owned(),
+            "missing --home-dir or --admin-identity to contact the running Home over mTLS 1.3".to_owned()
         );
     };
     let raw = fs::read_to_string(&path).map_err(|e| {
@@ -139,10 +131,7 @@ fn read_repo_head(repo: &Path) -> Result<String, String> {
         .output()
         .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(format!("git rev-parse HEAD failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
@@ -195,6 +184,42 @@ fn render_adapter_args(
     out
 }
 
+/// The paths a task may edit, decided before anything is started. `ProductionGitExecutor` only
+/// produces edits, so a task that may not edit is refused, and so is one that names no path:
+/// an empty list never stands for the whole repository.
+fn resolve_edit_paths(payload: Option<&M3TaskPayload>) -> RunnerResult<Vec<String>> {
+    let Some(payload) = payload else {
+        return Err(RunnerError::Invalid(format!(
+            "{ERR_EMPTY_WRITE_SUBSET}: the lease carries no task payload naming paths to write"
+        )));
+    };
+    let payload = payload.clone().normalized().map_err(RunnerError::Invalid)?;
+    if let Some(kind) = payload.task_kind.filter(|k| *k != TaskKindSpec::CodeEdit) {
+        return Err(RunnerError::Invalid(format!(
+            "ERR_TASK_KIND_UNSUPPORTED: this executor runs code edits only, not {kind:?}"
+        )));
+    }
+    let Some(policy) = payload.write_policy else {
+        return Err(RunnerError::Invalid("ERR_INCOMPLETE_TASK_TRIPLE: no write_policy".into()));
+    };
+    match policy {
+        WritePolicySpec::DenyAll {} | WritePolicySpec::ReadOnlySnapshot { .. } => Err(RunnerError::Invalid(
+            "ERR_WRITE_POLICY_FORBIDS_EDITS: the task may not change the repository".into(),
+        )),
+        // With history, the engine sees the whole repository, so a limit on reading cannot be
+        // kept. A restricted snapshot discloses no more than the paths to write.
+        WritePolicySpec::WriteSubset { ref allowed_read_paths, .. }
+            if payload.history_access && !allowed_read_paths.is_empty() =>
+        {
+            Err(RunnerError::Invalid(
+                "ERR_READ_LIMIT_UNSUPPORTED: allowed_read_paths cannot be enforced with history_access"
+                    .into(),
+            ))
+        }
+        WritePolicySpec::WriteSubset { allowed_paths, .. } => Ok(allowed_paths),
+    }
+}
+
 impl TaskExecutor for ProductionGitExecutor {
     fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<RunnerResult<TaskExecutionOutput>> {
         let repo_dir = self.repo_dir.clone();
@@ -203,6 +228,7 @@ impl TaskExecutor for ProductionGitExecutor {
         Box::pin(async move {
             ctx.isolation.ensure_arbitrary_cli_allowed()?;
             let payload = ctx.payload.clone();
+            let allowed_paths = resolve_edit_paths(payload.as_ref())?;
             let requested_engine = payload
                 .as_ref()
                 .map(|p| p.engine.trim().to_ascii_lowercase())
@@ -216,10 +242,8 @@ impl TaskExecutor for ProductionGitExecutor {
                 )));
             };
             // P0-5: Strictly validate `required_model` against THIS engine's configured model list!
-            let required_model = payload
-                .as_ref()
-                .and_then(|p| p.required_model.clone())
-                .filter(|s| !s.trim().is_empty());
+            let required_model =
+                payload.as_ref().and_then(|p| p.required_model.clone()).filter(|s| !s.trim().is_empty());
             if let Some(ref req_model) = required_model {
                 let allowed_for_engine = engine_models
                     .get(&requested_engine)
@@ -251,10 +275,6 @@ impl TaskExecutor for ProductionGitExecutor {
             }
 
             let history_access = payload.as_ref().map(|p| p.history_access).unwrap_or(true);
-            let allowed_paths = payload
-                .as_ref()
-                .map(|p| p.allowed_paths.clone())
-                .unwrap_or_default();
             // P0-1: Require frozen `verify_cmd` from Home's immutable task payload — NEVER fall
             // back to runner-local default verify command!
             let verify_cmd = payload
@@ -295,11 +315,6 @@ impl TaskExecutor for ProductionGitExecutor {
             if !history_access {
                 // P0-6 & P1-11: Production `history_access == false` RestrictedSnapshot handoff!
                 // Construct initial workspace STRICTLY from frozen `baseline_commit` (NEVER mutable worktree!).
-                if allowed_paths.is_empty() {
-                    return Err(RunnerError::Snapshot(
-                        "history_access=false requires explicit non-empty allowed_paths".into(),
-                    ));
-                }
                 let _ = ctx.chunk_tx.send(format!(
                     "runner '{}': starting restricted snapshot execution engine='{}' baseline={} task='{}'\n",
                     ctx.identity.device_id, requested_engine, baseline, ctx.task_id
@@ -344,8 +359,7 @@ impl TaskExecutor for ProductionGitExecutor {
 
                 // P0-4: Track genuine task deletions ONLY against paths actually delivered in `init_snap`
                 // so omitted baseline items (e.g., dangling symlinks) are NEVER recorded as deletions!
-                let baseline_delivered: BTreeSet<String> =
-                    init_snap.included_paths.iter().cloned().collect();
+                let baseline_delivered: BTreeSet<String> = init_snap.included_paths.iter().cloned().collect();
                 let out_snap = create_restricted_snapshot_with_baseline(
                     &iso_dir,
                     &allowed_paths,
@@ -420,14 +434,13 @@ impl TaskExecutor for ProductionGitExecutor {
             let model_cb = required_model.clone();
             let cancel_cb = cancel_rx.clone();
             let deadline_cb = stop_deadline_rx.clone();
-            let allowed_ref = (!allowed_paths.is_empty()).then_some(allowed_paths.as_slice());
 
             let handoff = create_git_bundle_from_worktree_scoped_async(
                 &repo_dir,
                 &baseline,
                 &ctx.attempt_id,
                 &format!("wovra(m3): {}", ctx.task_id),
-                allowed_ref,
+                Some(allowed_paths.as_slice()),
                 move |iso_dir| async move {
                     let prompt_file = iso_dir.join(".wovra-prompt.tmp");
                     fs::write(&prompt_file, &prompt_cb)?;
@@ -481,10 +494,7 @@ impl TaskExecutor for ProductionGitExecutor {
             .await?;
             check_not_cancelled()?;
 
-            let mut full_log = exec_log
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let mut full_log = exec_log.lock().map(|g| g.clone()).unwrap_or_default();
             full_log.extend_from_slice(b"\n--- self-check ---\n");
             full_log.extend_from_slice(&self_check.log_bytes);
 
@@ -553,8 +563,7 @@ impl TaskVerifier for CliGitVerifier {
                     exit_code: 1,
                     log_object: None,
                     result_commit_or_patch: String::new(),
-                    summary: "manifest task_id/attempt_id mismatch against frozen VerifyLease"
-                        .into(),
+                    summary: "manifest task_id/attempt_id mismatch against frozen VerifyLease".into(),
                 });
             }
             if !is_immutable_git_oid(&ctx.manifest.baseline_commit) {
@@ -618,6 +627,20 @@ impl TaskVerifier for CliGitVerifier {
                 });
             }
 
+            // Without a list there is nothing to hold the result against; the checks below would
+            // take that for "every path is allowed".
+            if ctx.expected_allowed_paths.is_empty() {
+                return Ok(TaskVerificationOutput {
+                    passed: false,
+                    exit_code: 1,
+                    log_object: None,
+                    result_commit_or_patch: String::new(),
+                    summary: format!(
+                        "{ERR_EMPTY_WRITE_SUBSET}: frozen task names no path that may be changed"
+                    ),
+                });
+            }
+
             // P1-8: Retry transient download & log-upload errors; if still failing, return `Err(RunnerError::Net)`
             // so RunnerAgent emits `VerifyRelease` instead of marking the task `Failed` (`passed = false`)!
             let staging = ctx.work_dir.join("verify-staging");
@@ -634,9 +657,8 @@ impl TaskVerifier for CliGitVerifier {
             // P1-3: Wire Home's `VerifyCancel` signal (`ctx.cancel_rx`) directly into the
             // sandboxed verification process group & upload supervision!
             let cancel_rx = ctx.cancel_rx.clone();
-            let (_exec_dl_tx, exec_dl_rx) = tokio::sync::watch::channel(Some(
-                Instant::now() + verify_exec_timeout,
-            ));
+            let (_exec_dl_tx, exec_dl_rx) =
+                tokio::sync::watch::channel(Some(Instant::now() + verify_exec_timeout));
 
             if ctx.manifest.handoff_kind == HandoffKind::RestrictedSnapshot {
                 // P0-6 & P1-5: Async process-group supervised verification with bounded
@@ -685,9 +707,7 @@ impl TaskVerifier for CliGitVerifier {
                     }
                     Err(e) => return Err(e),
                 };
-                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
-                    Instant::now() + log_upload_timeout,
-                ));
+                let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(Instant::now() + log_upload_timeout));
                 let log_sha = upload_artifact_with_resume_retry(
                     &ctx.identity,
                     &ctx.session,
@@ -713,8 +733,7 @@ impl TaskVerifier for CliGitVerifier {
                     exit_code: 1,
                     log_object: None,
                     result_commit_or_patch: String::new(),
-                    summary: "runner started without --repo baseline for git bundle verification"
-                        .into(),
+                    summary: "runner started without --repo baseline for git bundle verification".into(),
                 });
             };
             // P0-6 & P1-5: Async process-group supervised verification with bounded
@@ -764,9 +783,7 @@ impl TaskVerifier for CliGitVerifier {
                 }
                 Err(e) => return Err(e),
             };
-            let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(
-                Instant::now() + log_upload_timeout,
-            ));
+            let (_dl_tx, dl_rx) = tokio::sync::watch::channel(Some(Instant::now() + log_upload_timeout));
             let log_sha = upload_artifact_with_resume_retry(
                 &ctx.identity,
                 &ctx.session,
@@ -796,15 +813,9 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let res = match (
-        args.first().map(String::as_str),
-        args.get(1).map(String::as_str),
-    ) {
+    let res = match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
         (Some("version"), _) | (Some("--version"), _) => {
-            println!(
-                "{}",
-                json!({ "name": "wovra", "version": env!("CARGO_PKG_VERSION") })
-            );
+            println!("{}", json!({ "name": "wovra", "version": env!("CARGO_PKG_VERSION") }));
             Ok(())
         }
         (Some("home"), Some("start")) => cmd_home_start(&args[2..]).await,
@@ -838,8 +849,7 @@ async fn main() -> ExitCode {
 }
 
 async fn cmd_home_start(args: &[String]) -> Result<(), String> {
-    let home_dir =
-        PathBuf::from(flag_val(args, "--home-dir").unwrap_or_else(|| ".wovra-home".into()));
+    let home_dir = PathBuf::from(flag_val(args, "--home-dir").unwrap_or_else(|| ".wovra-home".into()));
     let workspace = flag_val(args, "--workspace").unwrap_or_else(|| "w1".into());
     let bind = flag_val(args, "--bind").unwrap_or_else(|| "127.0.0.1".into());
     let advertise = flag_val(args, "--advertise");
@@ -906,15 +916,11 @@ async fn cmd_home_status(args: &[String]) -> Result<(), String> {
     if let Ok(admin_id) = load_admin_identity(args)
         && let Ok(st) = admin_home_status(&admin_id).await
     {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
-        );
+        println!("{}", serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?);
         return Ok(());
     }
-    let home_dir = PathBuf::from(
-        flag_val(args, "--home-dir").ok_or_else(|| "missing --home-dir".to_owned())?,
-    );
+    let home_dir =
+        PathBuf::from(flag_val(args, "--home-dir").ok_or_else(|| "missing --home-dir".to_owned())?);
     let db = HomeDb::open(&home_dir, Durability::Full).map_err(|e| e.to_string())?;
     let ws = db.state().ws();
     let origin = db.get_restore_origin().ok().flatten();
@@ -939,8 +945,7 @@ async fn cmd_home_status(args: &[String]) -> Result<(), String> {
 
 async fn cmd_home_confirm_isolation(args: &[String]) -> Result<(), String> {
     let admin_id = load_admin_identity(args)?;
-    let old_home_id =
-        flag_val(args, "--old-home-id").ok_or_else(|| "missing --old-home-id".to_owned())?;
+    let old_home_id = flag_val(args, "--old-home-id").ok_or_else(|| "missing --old-home-id".to_owned())?;
     let old_home_epoch: u64 = flag_val(args, "--old-home-epoch")
         .ok_or_else(|| "missing --old-home-epoch".to_owned())?
         .parse()
@@ -953,8 +958,7 @@ async fn cmd_home_confirm_isolation(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| format!("precheck on restored Home failed (old Home NOT sealed): {e}"))?;
         let old_raw = fs::read_to_string(&old_id_path).map_err(|e| e.to_string())?;
-        let old_admin: PairedIdentity =
-            serde_json::from_str(&old_raw).map_err(|e| e.to_string())?;
+        let old_admin: PairedIdentity = serde_json::from_str(&old_raw).map_err(|e| e.to_string())?;
         let decl = fetch_signed_home_declaration(&admin_id)
             .await
             .map_err(|e| format!("failed to fetch signed declaration from new Home: {e}"))?;
@@ -962,18 +966,15 @@ async fn cmd_home_confirm_isolation(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| format!("failed to seal old Home over mTLS: {e}"))?;
         if sealed_mode != "sealed" {
-            return Err(format!(
-                "old Home did not transition to sealed: {sealed_mode}"
-            ));
+            return Err(format!("old Home did not transition to sealed: {sealed_mode}"));
         }
         let receipt = receipt_opt.ok_or_else(|| {
             "old Home transitioned to sealed without returning a SignedSealedReceipt".to_owned()
         })?;
         Some(IsolationProof::SealedReceipt { receipt })
     } else {
-        flag_val(args, "--external-attestation").map(|operator_reason| {
-            IsolationProof::ExternalAttestation { operator_reason }
-        })
+        flag_val(args, "--external-attestation")
+            .map(|operator_reason| IsolationProof::ExternalAttestation { operator_reason })
     };
 
     // P0-2 & P0-7: Confirm isolation on the ALREADY RUNNING restored Home over mTLS 1.3!
@@ -995,35 +996,25 @@ async fn cmd_pair_invite(args: &[String]) -> Result<(), String> {
     // P0-2: Talk directly to the RUNNING Home over mTLS 1.3 (never open home.db!).
     let admin_id = load_admin_identity(args)?;
     let ttl = flag_val(args, "--ttl").and_then(|s| s.parse::<u64>().ok());
-    let inv = admin_create_invite(&admin_id, ttl)
-        .await
-        .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())?
-    );
+    let inv = admin_create_invite(&admin_id, ttl).await.map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())?);
     Ok(())
 }
 
 async fn cmd_pair_pending(args: &[String]) -> Result<(), String> {
     let admin_id = load_admin_identity(args)?;
-    let pending = admin_list_pending_pairings(&admin_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let pending = admin_list_pending_pairings(&admin_id).await.map_err(|e| e.to_string())?;
     println!(
         "{}",
-        serde_json::to_string_pretty(&json!({ "pending_pairings": pending }))
-            .map_err(|e| e.to_string())?
+        serde_json::to_string_pretty(&json!({ "pending_pairings": pending })).map_err(|e| e.to_string())?
     );
     Ok(())
 }
 
 async fn cmd_pair_approve(args: &[String]) -> Result<(), String> {
     let admin_id = load_admin_identity(args)?;
-    let pairing_id =
-        flag_val(args, "--pairing-id").ok_or_else(|| "missing --pairing-id".to_owned())?;
-    let short_code =
-        flag_val(args, "--short-code").ok_or_else(|| "missing --short-code".to_owned())?;
+    let pairing_id = flag_val(args, "--pairing-id").ok_or_else(|| "missing --pairing-id".to_owned())?;
+    let short_code = flag_val(args, "--short-code").ok_or_else(|| "missing --short-code".to_owned())?;
     let device_id = flag_val(args, "--device-id");
     let roles = flag_all(args, "--role");
     if roles.is_empty() {
@@ -1032,9 +1023,7 @@ async fn cmd_pair_approve(args: &[String]) -> Result<(), String> {
     let session_access = if has_flag(args, "--all-sessions") {
         SessionAccessSpec::All
     } else {
-        SessionAccessSpec::Only {
-            sessions: flag_all(args, "--session"),
-        }
+        SessionAccessSpec::Only { sessions: flag_all(args, "--session") }
     };
     let dev = admin_approve_pairing(
         &admin_id,
@@ -1046,22 +1035,16 @@ async fn cmd_pair_approve(args: &[String]) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&dev).map_err(|e| e.to_string())?
-    );
+    println!("{}", serde_json::to_string_pretty(&dev).map_err(|e| e.to_string())?);
     Ok(())
 }
 
 async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
     let qr = flag_val(args, "--qr").ok_or_else(|| "missing --qr <payload-json>".to_owned())?;
     let name = flag_val(args, "--name").unwrap_or_else(|| "wovra-runner".into());
-    let out_path = PathBuf::from(
-        flag_val(args, "--out").ok_or_else(|| "missing --out <identity.json>".to_owned())?,
-    );
-    let timeout_secs: u64 = flag_val(args, "--timeout-secs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(120);
+    let out_path =
+        PathBuf::from(flag_val(args, "--out").ok_or_else(|| "missing --out <identity.json>".to_owned())?);
+    let timeout_secs: u64 = flag_val(args, "--timeout-secs").and_then(|s| s.parse().ok()).unwrap_or(120);
 
     let sess = pair_begin(&qr, &name).await.map_err(|e| e.to_string())?;
     println!(
@@ -1084,11 +1067,8 @@ async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = out_path.with_extension("json.tmp");
-    fs::write(
-        &tmp,
-        serde_json::to_string_pretty(&identity).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(&tmp, serde_json::to_string_pretty(&identity).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1108,18 +1088,14 @@ async fn cmd_runner_pair(args: &[String]) -> Result<(), String> {
 }
 
 async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
-    let id_path = PathBuf::from(
-        flag_val(args, "--identity").ok_or_else(|| "missing --identity <json>".to_owned())?,
-    );
-    let db_path = PathBuf::from(
-        flag_val(args, "--db").ok_or_else(|| "missing --db <sqlite-path>".to_owned())?,
-    );
-    let work_dir = PathBuf::from(
-        flag_val(args, "--work-dir").ok_or_else(|| "missing --work-dir <dir>".to_owned())?,
-    );
-    let repo_dir = PathBuf::from(
-        flag_val(args, "--repo").ok_or_else(|| "missing --repo <git-repo-dir>".to_owned())?,
-    );
+    let id_path =
+        PathBuf::from(flag_val(args, "--identity").ok_or_else(|| "missing --identity <json>".to_owned())?);
+    let db_path =
+        PathBuf::from(flag_val(args, "--db").ok_or_else(|| "missing --db <sqlite-path>".to_owned())?);
+    let work_dir =
+        PathBuf::from(flag_val(args, "--work-dir").ok_or_else(|| "missing --work-dir <dir>".to_owned())?);
+    let repo_dir =
+        PathBuf::from(flag_val(args, "--repo").ok_or_else(|| "missing --repo <git-repo-dir>".to_owned())?);
     let exec_program = flag_val(args, "--exec-program");
     let exec_args = flag_all(args, "--exec-arg");
     let default_engine = flag_val(args, "--engine").unwrap_or_else(|| "codex".into());
@@ -1131,9 +1107,9 @@ async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
         }
         // P0-2: Explicit per-engine adapter mapping (`--engine-exec claude=/bin/sh|apply_claude.sh`).
         for spec in flag_all(args, "--engine-exec") {
-            let (eng, cmd_spec) = spec.split_once('=').ok_or_else(|| {
-                format!("invalid --engine-exec {spec:?}; expected ENGINE=PROGRAM[|ARG...]")
-            })?;
+            let (eng, cmd_spec) = spec
+                .split_once('=')
+                .ok_or_else(|| format!("invalid --engine-exec {spec:?}; expected ENGINE=PROGRAM[|ARG...]"))?;
             let mut parts = cmd_spec.split('|');
             let prog = parts
                 .next()
@@ -1151,9 +1127,9 @@ async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
     // P0-5: Per-engine model bindings (`--engine-model codex=gpt-5.4`).
     let mut engine_models: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for spec in flag_all(args, "--engine-model") {
-        let (eng, model) = spec.split_once('=').ok_or_else(|| {
-            format!("invalid --engine-model {spec:?}; expected ENGINE=MODEL")
-        })?;
+        let (eng, model) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("invalid --engine-model {spec:?}; expected ENGINE=MODEL"))?;
         let eng_norm = eng.trim().to_ascii_lowercase();
         let m = model.trim().to_owned();
         if !eng_norm.is_empty() && !m.is_empty() {
@@ -1216,22 +1192,12 @@ async fn cmd_runner_start(args: &[String]) -> Result<(), String> {
         work_dir,
         caps,
         isolation.clone(),
-        Arc::new(ProductionGitExecutor {
-            repo_dir: repo_dir.clone(),
-            engine_adapters,
-            engine_models,
-        }),
-        Arc::new(CliGitVerifier {
-            baseline_repo: Some(repo_dir),
-            log_upload_timeout,
-            verify_exec_timeout,
-        }),
+        Arc::new(ProductionGitExecutor { repo_dir: repo_dir.clone(), engine_adapters, engine_models }),
+        Arc::new(CliGitVerifier { baseline_repo: Some(repo_dir), log_upload_timeout, verify_exec_timeout }),
     );
     cfg.heartbeat_interval = Duration::from_secs(10);
 
-    let handle = RunnerAgent::start(cfg)
-        .await
-        .map_err(|e: RunnerError| e.to_string())?;
+    let handle = RunnerAgent::start(cfg).await.map_err(|e: RunnerError| e.to_string())?;
     let ready_json = serde_json::to_string_pretty(&json!({
         "running": true,
         "device_id": device_id,
@@ -1284,26 +1250,16 @@ async fn cmd_task_submit(args: &[String]) -> Result<(), String> {
         retry_safe: false,
         history_access: !has_flag(args, "--no-history-access"),
     };
-    let res = admin_submit_m3_task(&admin_id, &spec)
-        .await
-        .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-    );
+    let res = admin_submit_m3_task(&admin_id, &spec).await.map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
     Ok(())
 }
 
 async fn cmd_task_list(args: &[String]) -> Result<(), String> {
     let admin_id = load_admin_identity(args)?;
     let session = flag_val(args, "--session");
-    let tasks = admin_list_m3_tasks(&admin_id, session.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({ "tasks": tasks })).map_err(|e| e.to_string())?
-    );
+    let tasks = admin_list_m3_tasks(&admin_id, session.as_deref()).await.map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&json!({ "tasks": tasks })).map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -1319,12 +1275,9 @@ async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
             "--expected-head '{expected_head}' must be a full immutable 40/64-char hex commit OID"
         ));
     }
-    let publish_branch =
-        flag_val(args, "--publish-branch").unwrap_or_else(|| format!("wovra/m3-{task_id}"));
+    let publish_branch = flag_val(args, "--publish-branch").unwrap_or_else(|| format!("wovra/m3-{task_id}"));
 
-    let tasks = admin_list_m3_tasks(&admin_id, None)
-        .await
-        .map_err(|e| e.to_string())?;
+    let tasks = admin_list_m3_tasks(&admin_id, None).await.map_err(|e| e.to_string())?;
     let task = tasks
         .into_iter()
         .find(|t| t.task_id == task_id)
@@ -1335,9 +1288,8 @@ async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
             task.state, task.verification_status
         ));
     }
-    let manifest = task
-        .artifact_manifest
-        .ok_or_else(|| format!("task {task_id} has no artifact_manifest"))?;
+    let manifest =
+        task.artifact_manifest.ok_or_else(|| format!("task {task_id} has no artifact_manifest"))?;
     let bundle_sha = manifest
         .get("bundle_or_patch_object")
         .and_then(|v| v.as_str())
@@ -1347,28 +1299,21 @@ async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "artifact_manifest missing result_commit_or_patch".to_owned())?;
-    let handoff_kind = manifest
-        .get("handoff_kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("git_bundle");
+    let handoff_kind = manifest.get("handoff_kind").and_then(|v| v.as_str()).unwrap_or("git_bundle");
     let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let artifact_bytes =
-        download_artifact_bytes(&admin_id, &task.session, bundle_sha, staging.path())
-            .await
-            .map_err(|e| e.to_string())?;
+    let artifact_bytes = download_artifact_bytes(&admin_id, &task.session, bundle_sha, staging.path())
+        .await
+        .map_err(|e| e.to_string())?;
     let commit = if handoff_kind == "restricted_snapshot" {
         let pl = admin_get_task_payload(&admin_id, &task_id)
             .await
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                format!("missing frozen task payload for restricted_snapshot task {task_id}")
-            })?;
+            .ok_or_else(|| format!("missing frozen task payload for restricted_snapshot task {task_id}"))?;
+        let write_paths = pl.write_paths().to_vec();
         let frozen_baseline = pl
             .baseline_commit
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                format!("frozen task payload missing baseline_commit for task {task_id}")
-            })?;
+            .ok_or_else(|| format!("frozen task payload missing baseline_commit for task {task_id}"))?;
         let manifest_baseline = manifest
             .get("baseline_commit")
             .and_then(|v| v.as_str())
@@ -1382,7 +1327,7 @@ async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
             &frozen_baseline,
             manifest_baseline,
             candidate_sha,
-            &pl.allowed_paths,
+            &write_paths,
             &format!("wovra(m3-restricted): {task_id}"),
             &artifact_bytes,
         )
@@ -1413,71 +1358,183 @@ async fn cmd_task_merge(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_backup_create(args: &[String]) -> Result<(), String> {
-    let home_dir = PathBuf::from(
-        flag_val(args, "--home-dir").ok_or_else(|| "missing --home-dir".to_owned())?,
-    );
-    let out_path =
-        PathBuf::from(flag_val(args, "--out").ok_or_else(|| "missing --out".to_owned())?);
+    let home_dir =
+        PathBuf::from(flag_val(args, "--home-dir").ok_or_else(|| "missing --home-dir".to_owned())?);
+    let out_path = PathBuf::from(flag_val(args, "--out").ok_or_else(|| "missing --out".to_owned())?);
     let passphrase = read_passphrase(args)?;
     let db = HomeDb::open(&home_dir, Durability::Full).map_err(|e| e.to_string())?;
     let summary = create_encrypted_backup(&db, &out_path, &passphrase).map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-    );
+    println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
     Ok(())
 }
 
 fn cmd_backup_verify(args: &[String]) -> Result<(), String> {
-    let backup =
-        PathBuf::from(flag_val(args, "--backup").ok_or_else(|| "missing --backup".to_owned())?);
+    let backup = PathBuf::from(flag_val(args, "--backup").ok_or_else(|| "missing --backup".to_owned())?);
     let passphrase = read_passphrase(args)?;
     let summary = verify_encrypted_backup(&backup, &passphrase).map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-    );
+    println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
     Ok(())
 }
 
 fn cmd_backup_restore(args: &[String]) -> Result<(), String> {
-    let backup =
-        PathBuf::from(flag_val(args, "--backup").ok_or_else(|| "missing --backup".to_owned())?);
-    let target =
-        PathBuf::from(flag_val(args, "--target").ok_or_else(|| "missing --target".to_owned())?);
-    let new_home_id =
-        flag_val(args, "--new-home-id").ok_or_else(|| "missing --new-home-id".to_owned())?;
+    let backup = PathBuf::from(flag_val(args, "--backup").ok_or_else(|| "missing --backup".to_owned())?);
+    let target = PathBuf::from(flag_val(args, "--target").ok_or_else(|| "missing --target".to_owned())?);
+    let new_home_id = flag_val(args, "--new-home-id").ok_or_else(|| "missing --new-home-id".to_owned())?;
     let passphrase = read_passphrase(args)?;
     let wall_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let now = wovra_core::Now {
-        mono_ms: 0,
-        wall_ms,
-    };
-    let (_db, _dec, summary) =
-        restore_encrypted_backup(&backup, &passphrase, &target, &new_home_id, now)
-            .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-    );
+    let now = wovra_core::Now { mono_ms: 0, wall_ms };
+    let (_db, _dec, summary) = restore_encrypted_backup(&backup, &passphrase, &target, &new_home_id, now)
+        .map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
     Ok(())
 }
 
 fn cmd_drills_run(args: &[String]) -> Result<(), String> {
-    let iterations: usize = flag_val(args, "--iterations")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100);
+    let iterations: usize = flag_val(args, "--iterations").and_then(|s| s.parse().ok()).unwrap_or(100);
     let report = run_all_drills(iterations);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-    );
-    if report.ok {
-        Ok(())
-    } else {
-        Err("one or more fault drills failed".into())
+    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    if report.ok { Ok(()) } else { Err("one or more fault drills failed".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wovra_net::ResultKindSpec;
+
+    fn payload(allowed: &[&str], policy: Option<WritePolicySpec>) -> M3TaskPayload {
+        M3TaskPayload {
+            task_id: "t1".into(),
+            session: "main".into(),
+            prompt: "p".into(),
+            engine: "codex".into(),
+            required_model: None,
+            baseline_commit: Some("a".repeat(40)),
+            min_isolation_level: IsolationLevel::Worktree,
+            allowed_paths: allowed.iter().map(|p| (*p).to_owned()).collect(),
+            verify_cmd: Some("true".into()),
+            history_access: true,
+            schema_version: policy.is_some().then_some(2),
+            required_capabilities: policy.iter().map(|_| "task_kind_v1".into()).collect(),
+            task_kind: policy.is_some().then_some(TaskKindSpec::CodeEdit),
+            result_kind: policy.is_some().then_some(ResultKindSpec::GitArtifact),
+            write_policy: policy,
+        }
+    }
+    fn subset(paths: &[&str], read: &[&str]) -> Option<WritePolicySpec> {
+        Some(WritePolicySpec::WriteSubset {
+            allowed_paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            allowed_read_paths: read.iter().map(|p| (*p).to_owned()).collect(),
+        })
+    }
+    fn refusal(p: &M3TaskPayload) -> String {
+        resolve_edit_paths(Some(p)).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn an_empty_write_subset_is_refused_not_widened() {
+        let mut restricted = payload(&[], None);
+        restricted.history_access = false;
+        for p in [
+            payload(&[], None),
+            restricted,
+            payload(&[], subset(&[], &[])),
+            payload(&[], subset(&[], &["src"])),
+            payload(&["a.txt"], subset(&[], &[])),
+        ] {
+            assert!(refusal(&p).contains(ERR_EMPTY_WRITE_SUBSET), "{p:?}");
+        }
+        assert!(resolve_edit_paths(None).unwrap_err().to_string().contains(ERR_EMPTY_WRITE_SUBSET));
+    }
+
+    #[test]
+    fn named_paths_are_kept_exactly() {
+        assert_eq!(
+            resolve_edit_paths(Some(&payload(&["a.txt", "b/c.rs"], None))).unwrap(),
+            ["a.txt", "b/c.rs"]
+        );
+        assert_eq!(
+            resolve_edit_paths(Some(&payload(&["b/c.rs"], subset(&["b/c.rs"], &[])))).unwrap(),
+            ["b/c.rs"]
+        );
+    }
+
+    #[test]
+    fn policies_this_executor_cannot_keep_are_refused() {
+        let read_only = Some(WritePolicySpec::ReadOnlySnapshot { allowed_read_paths: vec![] });
+        for policy in [Some(WritePolicySpec::DenyAll {}), read_only.clone()] {
+            assert!(refusal(&payload(&[], policy)).contains("ERR_WRITE_POLICY_FORBIDS_EDITS"));
+        }
+        assert!(refusal(&payload(&["../x"], subset(&["../x"], &[]))).contains("ERR_UNSAFE_PATH"));
+        assert!(refusal(&payload(&["b"], subset(&["a"], &[]))).contains("ERR_WRITE_POLICY_MISMATCH"));
+        assert!(refusal(&payload(&["a"], subset(&["a"], &["docs"]))).contains("ERR_READ_LIMIT_UNSUPPORTED"));
+        let mut plan = payload(&[], read_only);
+        plan.task_kind = Some(TaskKindSpec::LeadPlan);
+        plan.result_kind = Some(ResultKindSpec::StructuredLeadOutcome);
+        assert!(refusal(&plan).contains("ERR_TASK_KIND_UNSUPPORTED"));
+        let mut partial = payload(&["a"], subset(&["a"], &[]));
+        partial.result_kind = None;
+        assert!(refusal(&partial).contains("ERR_INCOMPLETE_TASK_TRIPLE"));
+    }
+
+    /// The whole executor, with an engine that would leave a trace if it were started.
+    #[tokio::test]
+    async fn the_executor_starts_nothing_for_an_empty_write_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let executor = ProductionGitExecutor {
+            repo_dir: dir.path().to_owned(),
+            engine_adapters: BTreeMap::from([(
+                "codex".to_owned(),
+                ("touch".to_owned(), vec![marker.display().to_string()]),
+            )]),
+            engine_models: BTreeMap::new(),
+        };
+        let mut isolation = probe_platform_isolation(IsolationLevel::Worktree, None);
+        isolation.verified_platform = true;
+        isolation.arbitrary_cli_allowed = true;
+        for policy in [None, subset(&[], &[]), Some(WritePolicySpec::DenyAll {})] {
+            let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+            let (_deadline, stop_deadline_rx) = tokio::sync::watch::channel(None);
+            let (chunk_tx, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+            let result = executor
+                .execute(TaskExecutionContext {
+                    task_id: "t1".into(),
+                    attempt_id: "a1".into(),
+                    session: "main".into(),
+                    prompt: "p".into(),
+                    input_digest: String::new(),
+                    base_commit: "a".repeat(40),
+                    payload: Some(payload(&[], policy.clone())),
+                    work_dir: dir.path().join("work"),
+                    identity: identity(),
+                    isolation: isolation.clone(),
+                    cancel_rx,
+                    stop_deadline_rx,
+                    chunk_tx,
+                })
+                .await;
+            let error = result.map(|_| ()).unwrap_err().to_string();
+            let expected = match policy {
+                Some(WritePolicySpec::DenyAll {}) => "ERR_WRITE_POLICY_FORBIDS_EDITS",
+                _ => ERR_EMPTY_WRITE_SUBSET,
+            };
+            assert!(error.contains(expected), "{error}");
+            assert!(chunks.try_recv().is_err() && !marker.exists(), "something was started");
+        }
+    }
+
+    fn identity() -> PairedIdentity {
+        PairedIdentity {
+            workspace: "w1".into(),
+            device_id: "r1".into(),
+            home_cert_pem: String::new(),
+            client_cert_pem: String::new(),
+            client_key_pem: String::new(),
+            sync_addr: String::new(),
+            home_cert_fp: String::new(),
+        }
     }
 }

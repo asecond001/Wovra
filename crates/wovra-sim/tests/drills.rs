@@ -58,10 +58,7 @@ fn structured_redacted_6x100_drills_report_contains_no_prompt_code_or_credential
     let serialized = serde_json::to_string(&report).unwrap();
     // Redacted structured telemetry must never include prompt text, code bodies, or secrets.
     for forbidden in ["BEGIN PRIVATE KEY", "passphrase", "AKIA", "sk-", "run tests"] {
-        assert!(
-            !serialized.contains(forbidden),
-            "redacted drill report leaked forbidden token {forbidden}"
-        );
+        assert!(!serialized.contains(forbidden), "redacted drill report leaked forbidden token {forbidden}");
     }
     for d in &report.drills {
         assert_eq!(d.iterations, 100);
