@@ -918,3 +918,163 @@ fn discovery_follows_the_environment() {
     let found = discover(&home, &[]);
     assert_eq!((found[1].available, found[1].error_code.as_deref()), (false, Some("ERR_CLAUDE_AUTH")));
 }
+
+// ------------------------------------------------------------------- M5-1a Lody ACP & stop-line
+
+#[test]
+fn lody_meta_steer_applied_rejected_and_uncertain_over_real_acp_process() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let init = r#"{
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "sessionCapabilities": {"resume": {}},
+            "_meta": {
+                "lody": {
+                    "version": "0.4.0",
+                    "transport": "stdio",
+                    "steering": True,
+                    "upstreamTurn": True,
+                    "usage": True
+                }
+            }
+        }
+    }"#;
+    let body = "\
+say('ready\\n')
+s1 = read()
+assert s1['method'] == '_lody/session/steer', s1
+reply(s1, {'accepted': True})
+# Wrong steerId must NOT settle s1; exact (sessionId, steerId) settles s1 as Applied.
+send(method='steer_applied', params={'sessionId': SESSION, 'steerId': 'wrong-id'})
+send(method='steer_applied', params={'sessionId': SESSION, 'steerId': s1['params']['steerId']})
+s2 = read()
+assert s2['method'] == '_lody/session/steer', s2
+send(id=s2['id'], error={'code': -32600, 'message': 'already finalizing'})
+s3 = read()
+assert s3['method'] == '_lody/session/steer', s3
+reply(s3, {'accepted': True})
+# Do NOT send steer_applied for s3 -> must settle as Uncertain when turn ends!
+done()";
+    let adapter = AcpAdapter::new(agent_with(&f, init, body));
+    let control = TurnControl::default();
+    let request = AgentTurnRequest { prompt: "p".into(), control: control.clone(), ..Default::default() };
+    let mut sent = false;
+    let (res, _, log) = turn(&adapter, &f, &request, |_, text| {
+        if text == "ready" && !sent {
+            sent = true;
+            control.steer_lody("st-1", "in-1", "first").unwrap();
+            control.steer_lody("st-2", "in-2", "second").unwrap();
+            control.steer_lody("st-3", "in-3", "third").unwrap();
+        }
+    });
+    assert!(res.is_ok(), "{res:?} {log}");
+    assert!(received(&log).contains(&"_lody/session/steer"), "{log}");
+    assert!(!received(&log).contains(&"session/steer"), "must use exact _lody/session/steer: {log}");
+
+    let outcomes = control.steer_outcomes();
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert!(matches!(
+        &outcomes[0],
+        wovra_m1::SteerOutcome::Applied { session_id, steer_id, logical_input_id }
+            if session_id == "sess-1" && steer_id == "st-1" && logical_input_id == "in-1"
+    ));
+    assert!(matches!(
+        &outcomes[1],
+        wovra_m1::SteerOutcome::RejectedNotExecuted { steer_id, code: -32600, .. } if steer_id == "st-2"
+    ));
+    assert!(matches!(
+        &outcomes[2],
+        wovra_m1::SteerOutcome::Uncertain { steer_id, .. } if steer_id == "st-3"
+    ));
+    assert!(!outcomes[2].may_auto_retry());
+}
+
+#[test]
+fn cross_mode_resume_guard_forces_session_new_instead_of_resume() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let init = r#"{"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}}}"#;
+    let adapter = AcpAdapter::new(agent_with(&f, init, "say('fresh ' + SESSION)\ndone()"));
+
+    let prior = wovra_m1::ResumeBoundaryKey {
+        account_id: "acct-1".into(),
+        workspace_id: "ws-1".into(),
+        buddy_id: "buddy-1".into(),
+        session_id: "sess-old".into(),
+        device_id: "dev-1".into(),
+        engine_identity: "codex-acp-1.12.0".into(),
+        provider_account_id: "prov-1".into(),
+        egress_profile: wovra_m1::EgressProfile::BrokeredStrict,
+        model: "gpt-5.4".into(),
+        policy_generation: 1,
+        memory_auth_version: 1,
+        baseline_digest: "sha256:aaa".into(),
+    };
+    let mut current = prior.clone();
+    current.egress_profile = wovra_m1::EgressProfile::ScopedEgressSubscription;
+
+    let request = AgentTurnRequest {
+        prompt: "p".into(),
+        resume_session: Some("sess-old".into()),
+        resume_guard: Some(wovra_m1::ResumeGuardContext {
+            prior,
+            current,
+            ephemeral_home_destroyed: false,
+            auth_recheck: wovra_m1::ResumeAuthRecheck::default(),
+        }),
+        ..Default::default()
+    };
+    let (res, _, log) = turn(&adapter, &f, &request, |_, _| {});
+    assert_eq!(res.unwrap().summary, "fresh sess-1");
+    assert_eq!(received(&log), ["initialize", "session/new", "session/prompt"]);
+}
+
+#[test]
+fn session_cancel_grace_never_overruns_stop_deadline_and_pin_blocks_tampered_adapter() {
+    let f = fixture(&[]);
+    let body = "say('started\\n')\nwhile True: time.sleep(10)";
+    let acp_cfg = agent(&f, ALL, body);
+    let bin = acp_cfg.binary.clone().unwrap();
+
+    // Valid artifact pin passes verification; tampered/wrong pin blocks execution before spawn.
+    let bin_bytes = fs::read(&bin).unwrap();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&bin_bytes);
+    let actual_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let valid_pin = wovra_m1::AdapterArtifactPin {
+        adapter_name: "test-acp".into(),
+        version: "0.4.0".into(),
+        platform: "darwin-arm64".into(),
+        binary_sha256: actual_sha,
+        signature_verified: true,
+    };
+    wovra_m1::verify_adapter_artifact_pin(&bin, &valid_pin).unwrap();
+
+    let mut pinned_cfg = acp_cfg.clone();
+    pinned_cfg.artifact_pin = Some(wovra_m1::AdapterArtifactPin {
+        binary_sha256: "0".repeat(64),
+        ..valid_pin
+    });
+    let pinned_adapter = AcpAdapter::new(pinned_cfg);
+    let (pin_res, started, _) = turn(&pinned_adapter, &f, &AgentTurnRequest { prompt: "p".into(), ..Default::default() }, |_, _| {});
+    assert_eq!((code(pin_res), started), (ErrorCode::PolicyDenied, false));
+
+    // Real stop_deadline: cancel triggered with ~400ms remaining MUST stop near stop_deadline (well under 2s!).
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let adapter = AcpAdapter::new(acp_cfg);
+    let control = TurnControl::default();
+    let stop_deadline = Instant::now() + Duration::from_millis(900);
+    let request = AgentTurnRequest {
+        prompt: "p".into(),
+        control: control.clone(),
+        stop_deadline: Some(stop_deadline),
+        ..Default::default()
+    };
+    let begun = Instant::now();
+    let (res, _, _) = turn(&adapter, &f, &request, |_, text| {
+        if text == "started" {
+            let _ = control.cancel();
+        }
+    });
+    assert_eq!(code(res), ErrorCode::ProcessCancelled);
+    // Must complete well under the old unbounded 2s+ grace window.
+    assert!(begun.elapsed() < Duration::from_millis(1800), "overran stop_deadline: {:?}", begun.elapsed());
+}

@@ -11,8 +11,8 @@
 
 use crate::{
     adapter::{
-        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult, EngineCapabilities,
-        Lines, Log, Proxies,
+        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
+        EgressLaunchConfig, EngineCapabilities, Lines, Log, Proxies, SanitizedToolEnv,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
@@ -91,7 +91,16 @@ struct Probe {
 pub struct ClaudeAdapter {
     binary: Option<PathBuf>,
     config: ClaudeConfig,
+    egress: Option<EgressLaunchConfig>,
     probe: OnceLock<Probe>,
+}
+
+/// Prepared environment & secret redaction set for a Claude launch.
+#[derive(Debug, Clone)]
+pub struct PreparedClaudeEnv {
+    pub env_vars: Vec<(String, String)>,
+    pub local_ports: Vec<u16>,
+    pub secrets: Vec<String>,
 }
 
 /// One login, passed on through the variable `name`.
@@ -109,7 +118,73 @@ impl ClaudeAdapter {
         let home = crate::util::user_home_dir();
         let binary = config.binary.clone().or_else(|| discover(home.as_deref()));
         config.auth_home = config.auth_home.or_else(|| home.map(|h| h.join(".claude")));
-        Self { binary, config, probe: OnceLock::new() }
+        Self { binary, config, egress: None, probe: OnceLock::new() }
+    }
+
+    /// Creates a [`ClaudeAdapter`] bound to an ADR-002 §2.3 [`EgressLaunchConfig`].
+    pub fn with_egress(config: ClaudeConfig, egress: EgressLaunchConfig) -> Self {
+        let mut adapter = Self::new(config);
+        adapter.egress = Some(egress);
+        adapter
+    }
+
+    pub fn set_egress(&mut self, egress: Option<EgressLaunchConfig>) {
+        self.egress = egress;
+    }
+
+    /// Returns a [`SanitizedToolEnv`] for any child tool subprocess spawned inside a Claude
+    /// attempt sandbox so tool subprocesses inherit ZERO proxy auth or API keys.
+    pub fn sanitized_tool_env(home_dir: &Path, tmp_dir: &Path) -> SanitizedToolEnv {
+        SanitizedToolEnv::new(home_dir, tmp_dir)
+    }
+
+    /// Prepares the credential-zero environment variables for Claude under an [`EgressLaunchConfig`].
+    ///
+    /// - `BrokeredStrict`: NEVER injects `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
+    ///   `CLAUDE_CODE_OAUTH_TOKEN`. Injects ONLY the per-attempt ephemeral channel token and
+    ///   proxy endpoint (`ANTHROPIC_BASE_URL` / `WOVRA_PROXY_ENDPOINT`).
+    /// - `ScopedEgressSubscription`: validates the 3-layer gate and U2xU3 `BuddyPrivate` ban,
+    ///   injects ONLY [`wovra_proxy::StrippedAccessToken`] + `HTTPS_PROXY`/`HTTP_PROXY`.
+    pub fn prepare_egress_env(
+        &self,
+        egress: &EgressLaunchConfig,
+        requested_model: Option<&str>,
+        accesses_buddy_private: bool,
+    ) -> Result<PreparedClaudeEnv> {
+        egress.validate_for_launch(requested_model, accesses_buddy_private)?;
+        match egress {
+            EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. } => {
+                let url = EgressLaunchConfig::endpoint_url(proxy_endpoint);
+                let token = ephemeral_channel_token.expose_channel_token().to_owned();
+                Ok(PreparedClaudeEnv {
+                    env_vars: vec![
+                        ("ANTHROPIC_BASE_URL".into(), url.clone()),
+                        ("WOVRA_PROXY_URL".into(), url),
+                        ("WOVRA_ATTEMPT_TOKEN".into(), token.clone()),
+                    ],
+                    local_ports: egress.local_ports(),
+                    secrets: vec![token],
+                })
+            }
+            EgressLaunchConfig::ScopedEgressSubscription {
+                connect_proxy_endpoint,
+                stripped_access_token,
+                ..
+            } => {
+                let url = EgressLaunchConfig::endpoint_url(connect_proxy_endpoint);
+                let (env_var, token_val) = stripped_access_token.env_pair();
+                Ok(PreparedClaudeEnv {
+                    env_vars: vec![
+                        (env_var.to_owned(), token_val.to_owned()),
+                        ("HTTPS_PROXY".into(), url.clone()),
+                        ("HTTP_PROXY".into(), url.clone()),
+                        ("WOVRA_SUBSCRIPTION_CONNECT_PROXY".into(), url),
+                    ],
+                    local_ports: egress.local_ports(),
+                    secrets: vec![token_val.to_owned()],
+                })
+            }
+        }
     }
 
     fn usable_binary(&self) -> Result<&Path> {
@@ -155,6 +230,9 @@ impl ClaudeAdapter {
         self.usable_binary()?;
         if !isolation::available() {
             return fail(ErrorCode::IsolationUnavailable, "no verified sandbox for Claude Code on this platform");
+        }
+        if let Some(egress) = &self.egress {
+            return egress.validate_for_launch(None, false);
         }
         self.login(Duration::ZERO).map(drop)
     }
@@ -233,35 +311,57 @@ impl AgentAdapter for ClaudeAdapter {
             return Err(M1Error::capability_unsupported("resume"));
         }
         let binary = self.usable_binary()?;
-        let login = self.login(ctx.timeout)?;
-        let mut proxies = Proxies::from_env();
-        if let Some(url) = &self.config.base_url {
-            proxies.note(url);
-        }
-        *ctx.secrets = login.secrets;
-        ctx.secrets.append(&mut proxies.secrets);
+        let effective_egress = request.egress.as_ref().or(self.egress.as_ref());
+
+        let (mut cmd, secrets_vec) = if let Some(egress) = effective_egress {
+            let prepared =
+                self.prepare_egress_env(egress, request.model.as_deref(), request.accesses_buddy_private)?;
+            let mut cmd = AgentBox {
+                work: ctx.work,
+                private: ctx.private,
+                program: binary,
+                runtime: &[],
+                network: true,
+                local_ports: &prepared.local_ports,
+            }
+            .command(self.args(request.model.as_deref()))?;
+            for (k, v) in &prepared.env_vars {
+                cmd.env(k, v);
+            }
+            (cmd, prepared.secrets)
+        } else {
+            let login = self.login(ctx.timeout)?;
+            let mut proxies = Proxies::from_env();
+            if let Some(url) = &self.config.base_url {
+                proxies.note(url);
+            }
+            let mut secrets = login.secrets;
+            secrets.append(&mut proxies.secrets);
+            let mut cmd = AgentBox {
+                work: ctx.work,
+                private: ctx.private,
+                program: binary,
+                runtime: &[],
+                network: true,
+                local_ports: &proxies.ports,
+            }
+            .command(self.args(request.model.as_deref()))?;
+            cmd.env(login.name, &login.value);
+            if let Some(url) = &self.config.base_url {
+                cmd.env("ANTHROPIC_BASE_URL", url);
+            }
+            proxies.apply(&mut cmd);
+            (cmd, secrets)
+        };
+        *ctx.secrets = secrets_vec;
         let secrets = &*ctx.secrets;
 
-        let mut cmd = AgentBox {
-            work: ctx.work,
-            private: ctx.private,
-            program: binary,
-            runtime: &[],
-            network: true,
-            local_ports: &proxies.ports,
-        }
-        .command(self.args(request.model.as_deref()))?;
         let private = fs::canonicalize(ctx.private)?;
-        cmd.env(login.name, &login.value)
-            .env("CLAUDE_CONFIG_DIR", private.join("home/.claude"))
+        cmd.env("CLAUDE_CONFIG_DIR", private.join("home/.claude"))
             // It would use a directory shared by all runs below `/tmp` otherwise.
             .env("CLAUDE_CODE_TMPDIR", private.join("tmp"))
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("DISABLE_AUTOUPDATER", "1");
-        if let Some(url) = &self.config.base_url {
-            cmd.env("ANTHROPIC_BASE_URL", url);
-        }
-        proxies.apply(&mut cmd);
 
         let started = Instant::now();
         let mut reader = Reader::new(secrets, started);
@@ -521,5 +621,112 @@ mod tests {
         let shown = format!("{config:?}");
         assert!(!shown.contains("KEY-VALUE") && !shown.contains("TOKEN-VALUE"));
         assert_eq!(ClaudeAdapter::new(config).login(Duration::ZERO).unwrap().name, "ANTHROPIC_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn claude_brokered_strict_injects_zero_api_key_and_sanitizes_tool_env() {
+        use std::collections::BTreeSet;
+        use wovra_proxy::{
+            AttemptRegistration, BudgetSubAllowance, CredentialVault, ProviderAuth, SecretString,
+            StrictBrokerConfig, StrictBrokerProxy, UpstreamTarget,
+        };
+
+        let mut vault = CredentialVault::new();
+        vault.insert(
+            "anthropic",
+            ProviderAuth::AnthropicApiKey(SecretString::new("sk-ant-REAL-SECRET-KEY-8888")),
+        );
+        let upstream = UpstreamTarget::HttpLocalTestOnly {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            host_header: "api.anthropic.com".into(),
+        };
+        let handle = StrictBrokerProxy::start_loopback(StrictBrokerConfig::new(vault, upstream))
+            .await
+            .unwrap();
+        let allowed_models: BTreeSet<String> = ["claude-sonnet-4-5".to_owned()].into_iter().collect();
+        let channel_token = handle
+            .register_attempt(AttemptRegistration {
+                attempt_id: "att-claude-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "anthropic".into(),
+                fence: 1,
+                policy_generation: 1,
+                allowed_models: allowed_models.clone(),
+                sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
+            })
+            .unwrap();
+        let raw_channel = channel_token.expose_channel_token().to_owned();
+        let egress = EgressLaunchConfig::BrokeredStrict {
+            proxy_endpoint: handle.endpoint().clone(),
+            ephemeral_channel_token: channel_token,
+            allowed_models,
+        };
+
+        // Even if legacy ClaudeConfig carried api_key, BrokeredStrict MUST NEVER inject it!
+        let adapter = ClaudeAdapter::with_egress(
+            ClaudeConfig {
+                api_key: Some("sk-ant-LEGACY-MUST-NOT-LEAK".into()),
+                ..Default::default()
+            },
+            egress.clone(),
+        );
+        let prepared = adapter
+            .prepare_egress_env(&egress, Some("claude-sonnet-4-5"), true)
+            .unwrap();
+        assert!(!prepared.env_vars.iter().any(|(k, _)| {
+            k == "ANTHROPIC_API_KEY" || k == "OPENAI_API_KEY" || k == "CLAUDE_CODE_OAUTH_TOKEN"
+        }));
+        assert!(!prepared.env_vars.iter().any(|(_, v)| v.contains("sk-ant-")));
+        assert!(prepared.env_vars.iter().any(|(k, v)| k == "WOVRA_ATTEMPT_TOKEN" && v == &raw_channel));
+        assert!(prepared.env_vars.iter().any(|(k, v)| k == "ANTHROPIC_BASE_URL" && v.starts_with("http://127.0.0.1:")));
+        assert_eq!(prepared.secrets, vec![raw_channel]);
+
+        // SanitizedToolEnv strips all proxy auth before any child tool process runs.
+        let sanitized = SanitizedToolEnv::sanitize_map(prepared.env_vars);
+        assert!(sanitized.is_empty(), "all proxy endpoint/token vars must be stripped: {sanitized:?}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn claude_scoped_egress_subscription_strips_refresh_and_bans_buddy_private() {
+        use wovra_proxy::{BrokerEndpoint, StrippedAccessToken};
+
+        let endpoint = BrokerEndpoint::Loopback("127.0.0.1:43211".parse().unwrap());
+        let stripped = StrippedAccessToken::from_claude_credentials_json(
+            r#"{"claudeAiOauth":{"accessToken":"claude-sub-access-777","refreshToken":"claude-refresh-NEVER","expiresAt":9999999999999}}"#,
+            1_000,
+        )
+        .unwrap();
+
+        let adapter = ClaudeAdapter::new(ClaudeConfig::default());
+        let unverified = EgressLaunchConfig::ScopedEgressSubscription {
+            connect_proxy_endpoint: endpoint.clone(),
+            stripped_access_token: stripped.clone(),
+            auth_gate_verified: false,
+        };
+        assert_eq!(
+            adapter.prepare_egress_env(&unverified, None, false).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        let verified = EgressLaunchConfig::ScopedEgressSubscription {
+            connect_proxy_endpoint: endpoint,
+            stripped_access_token: stripped,
+            auth_gate_verified: true,
+        };
+        // U2xU3 ban on BuddyPrivate!
+        assert_eq!(
+            adapter.prepare_egress_env(&verified, None, true).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        let prepared = adapter.prepare_egress_env(&verified, None, false).unwrap();
+        assert!(!prepared.env_vars.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY" || k == "OPENAI_API_KEY"));
+        assert!(!prepared.env_vars.iter().any(|(_, v)| v.contains("claude-refresh-NEVER")));
+        assert!(prepared
+            .env_vars
+            .iter()
+            .any(|(k, v)| k == "CLAUDE_CODE_OAUTH_TOKEN" && v == "claude-sub-access-777"));
+        assert!(prepared.env_vars.iter().any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:43211"));
     }
 }

@@ -8,15 +8,17 @@
 use crate::{
     error::{ErrorCode, M1Error, Result, fail},
     fault,
+    supervisor::Termination,
 };
 #[cfg(unix)]
 use crate::supervisor::{self, Hooks, Limits};
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
+use std::collections::BTreeSet;
 use std::{
-    collections::BTreeSet,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use std::process::{Command, Stdio};
 
 /// Marks our own Git helpers: `-c wovra.owner=<directory>` has no effect besides being
 /// visible in the process list.
@@ -38,10 +40,48 @@ struct Entry {
 }
 
 /// A recorded child: process-group leader and its start time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Recorded {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedProcess {
     pub pid: u32,
     pub start: String,
+}
+
+pub(crate) type Recorded = RecordedProcess;
+
+/// Explicit stop-line exit proof for a terminated attempt process tree (ADR-002 §2.4).
+///
+/// After closing proxy streams and terminating the process group + descendants, this returns
+/// [`ProcessExitProof::Stopped`] ONLY when full descendant exit is positively verified.
+/// Whenever full descendant exit cannot be proven (e.g., `setsid` survivor, wait timeout,
+/// unclosed proxy streams, or unavailable process table), it ALWAYS returns
+/// [`ProcessExitProof::Indeterminate`] — never fabricating `Stopped`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessExitProof {
+    Stopped,
+    Indeterminate { reason: String },
+}
+
+impl ProcessExitProof {
+    pub fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+
+    /// Combines a [`supervisor::Termination`] observation with descendant tree verification.
+    /// An `Undrained` pipe (such as a `setsid` survivor holding stdout/stderr open) or a stream
+    /// `ReadError` ALWAYS forces [`ProcessExitProof::Indeterminate`].
+    pub fn from_supervised_termination(termination: Termination, descendant_proof: Self) -> Self {
+        match termination {
+            Termination::Undrained => Self::Indeterminate {
+                reason: "child exited but a descendant still held output pipes open (possible setsid survivor)".into(),
+            },
+            Termination::ReadError => Self::Indeterminate {
+                reason: "output stream ended with a read error; full descendant exit is unproven".into(),
+            },
+            Termination::Exited | Termination::TimedOut | Termination::Cancelled | Termination::OutputLimit => {
+                descendant_proof
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +89,15 @@ pub(crate) enum Leftover {
     /// Nothing of it is running.
     Gone,
     Unconfirmed(String),
+}
+
+impl From<Leftover> for ProcessExitProof {
+    fn from(leftover: Leftover) -> Self {
+        match leftover {
+            Leftover::Gone => Self::Stopped,
+            Leftover::Unconfirmed(reason) => Self::Indeterminate { reason },
+        }
+    }
 }
 
 /// Parses `tasklist /FI "PID eq <pid>" /FO CSV /NH` output and returns `true` iff `pid` is listed.
@@ -309,6 +358,191 @@ impl From<Leftover> for Result<()> {
     }
 }
 
+/// Closes proxy streams first, terminates the recorded process group and descendants, and proves
+/// full descendant exit strictly within `stop_deadline` (ADR-002 §2.4).
+///
+/// If closing proxy streams fails, any known descendant (including a `setsid` survivor) remains
+/// alive past `stop_deadline`, or process verification fails, this ALWAYS returns
+/// [`ProcessExitProof::Indeterminate`] — never fabricating [`ProcessExitProof::Stopped`].
+pub fn terminate_and_prove_exit<F>(
+    owner: &str,
+    recorded: &[RecordedProcess],
+    known_descendants: &[RecordedProcess],
+    close_proxy_streams: F,
+    stop_deadline: Instant,
+) -> ProcessExitProof
+where
+    F: FnOnce() -> std::result::Result<(), String>,
+{
+    // ADR-002 §2.4: Close proxy streams FIRST so no further egress can occur while stopping.
+    let proxy_result = close_proxy_streams();
+    if let Err(reason) = proxy_result {
+        // Best-effort kill even when proxy cutoff failed, but NEVER claim Stopped.
+        for r in recorded {
+            kill_tree(r.pid);
+        }
+        return ProcessExitProof::Indeterminate {
+            reason: format!("proxy streams could not be proven closed: {reason}"),
+        };
+    }
+    prove_descendant_tree_exit(owner, recorded, known_descendants, true, stop_deadline)
+}
+
+/// Verifies full descendant exit after proxy streams have been closed.
+///
+/// `known_descendants` allows callers (such as live probes or tracked subprocesses) to include
+/// children that may have detached via `setsid()`. If ANY recorded leader or known descendant
+/// cannot be proven gone before `stop_deadline`, returns [`ProcessExitProof::Indeterminate`].
+#[cfg(unix)]
+pub fn prove_descendant_tree_exit(
+    owner: &str,
+    recorded: &[RecordedProcess],
+    known_descendants: &[RecordedProcess],
+    proxy_streams_closed: bool,
+    stop_deadline: Instant,
+) -> ProcessExitProof {
+    if !proxy_streams_closed {
+        return ProcessExitProof::Indeterminate {
+            reason: "proxy streams are not proven closed".into(),
+        };
+    }
+    let started = Instant::now();
+    let settle_until = stop_deadline.min(started + SETTLE);
+    loop {
+        let table = match fault::hit("process.table", owner).and_then(|()| table()) {
+            Ok(t) => t,
+            Err(e) => {
+                return ProcessExitProof::Indeterminate {
+                    reason: format!("cannot verify descendant exit: {e}"),
+                };
+            }
+        };
+
+        let mut members = match owned(&table, owner, recorded) {
+            Ok(m) => m,
+            Err(_) if Instant::now() < settle_until => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(why) => return ProcessExitProof::Indeterminate { reason: why },
+        };
+
+        // Check any explicitly tracked descendants (e.g. detached `setsid` survivors) as well.
+        let mut surviving_descendants: Vec<u32> = Vec::new();
+        for desc in known_descendants {
+            if let Some(entry) = table.iter().find(|e| e.pid == desc.pid)
+                && (desc.start.is_empty() || entry.start == desc.start)
+            {
+                surviving_descendants.push(desc.pid);
+                members.insert(desc.pid);
+            }
+        }
+        if !members.is_empty() {
+            members = with_descendants(&table, members);
+        }
+
+        if members.is_empty() && surviving_descendants.is_empty() {
+            return ProcessExitProof::Stopped;
+        }
+
+        if Instant::now() >= stop_deadline {
+            return ProcessExitProof::Indeterminate {
+                reason: if !surviving_descendants.is_empty() {
+                    format!(
+                        "descendant/setsid process(es) {:?} still alive at stop_deadline",
+                        surviving_descendants
+                    )
+                } else {
+                    format!("{} process(es) did not exit before stop_deadline", members.len())
+                },
+            };
+        }
+
+        for pid in &members {
+            kill(&pid.to_string());
+        }
+        let sleep_for = stop_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
+/// Windows fail-closed descendant exit proof: closes/terminates tracked trees and checks via
+/// `tasklist` within `stop_deadline`. Never fabricates `Stopped` when probing fails or any PID
+/// remains visible.
+#[cfg(windows)]
+pub fn prove_descendant_tree_exit(
+    owner: &str,
+    recorded: &[RecordedProcess],
+    known_descendants: &[RecordedProcess],
+    proxy_streams_closed: bool,
+    stop_deadline: Instant,
+) -> ProcessExitProof {
+    if !proxy_streams_closed {
+        return ProcessExitProof::Indeterminate {
+            reason: "proxy streams are not proven closed".into(),
+        };
+    }
+    if let Err(e) = fault::hit("process.table", owner) {
+        return ProcessExitProof::Indeterminate { reason: e.to_string() };
+    }
+    for r in recorded.iter().chain(known_descendants.iter()) {
+        kill_tree(r.pid);
+    }
+    loop {
+        let mut still_alive = Vec::new();
+        for r in recorded.iter().chain(known_descendants.iter()) {
+            match query_windows_pid_alive(r.pid) {
+                Ok(false) => {}
+                Ok(true) => still_alive.push(r.pid),
+                Err(e) => return ProcessExitProof::Indeterminate { reason: e.to_string() },
+            }
+        }
+        if still_alive.is_empty() {
+            return ProcessExitProof::Stopped;
+        }
+        if Instant::now() >= stop_deadline {
+            return ProcessExitProof::Indeterminate {
+                reason: format!(
+                    "Windows process(es) {:?} still present at stop_deadline",
+                    still_alive
+                ),
+            };
+        }
+        let sleep_for = stop_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn prove_descendant_tree_exit(
+    _owner: &str,
+    recorded: &[RecordedProcess],
+    known_descendants: &[RecordedProcess],
+    proxy_streams_closed: bool,
+    _stop_deadline: Instant,
+) -> ProcessExitProof {
+    if !proxy_streams_closed {
+        return ProcessExitProof::Indeterminate {
+            reason: "proxy streams are not proven closed".into(),
+        };
+    }
+    if recorded.is_empty() && known_descendants.is_empty() {
+        ProcessExitProof::Stopped
+    } else {
+        ProcessExitProof::Indeterminate {
+            reason: "cannot prove descendant exit on this platform".into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod windows_tasklist_tests {
     use super::*;
@@ -380,5 +614,56 @@ mod tests {
         let owner = "attempt-0000000000000000000000000000002b";
         let _fault = fault::Fault::set("process.table", owner, || fail(ErrorCode::ProcessTimeout, "simulated"));
         assert!(matches!(stop_leftover(owner, &[]), Leftover::Unconfirmed(_)));
+    }
+
+    #[test]
+    fn terminate_and_prove_exit_enforces_proxy_close_and_never_fabricates_stopped() {
+        // 1. Proxy stream close failure ALWAYS yields Indeterminate (never Stopped).
+        let tag = "attempt-0000000000000000000000000000003c";
+        let proof = terminate_and_prove_exit(
+            tag,
+            &[],
+            &[],
+            || Err("active proxy tunnel hung".into()),
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(matches!(proof, ProcessExitProof::Indeterminate { .. }), "{proof:?}");
+
+        // 2. Undrained supervised termination (e.g. setsid survivor holding pipe) ALWAYS yields Indeterminate.
+        let undrained = ProcessExitProof::from_supervised_termination(
+            Termination::Undrained,
+            ProcessExitProof::Stopped,
+        );
+        assert!(matches!(undrained, ProcessExitProof::Indeterminate { .. }));
+
+        // 3. Real process group with setsid child: when proxy streams close and deadline allows kill,
+        //    full tree exit is proven -> Stopped.
+        let mut c = group("perl -MPOSIX -e 'setsid(); sleep 60' & sleep 60; :", tag);
+        let r = identify(c.id()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let proof = terminate_and_prove_exit(
+            tag,
+            &[r],
+            &[],
+            || Ok(()),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(proof, ProcessExitProof::Stopped);
+        c.wait().unwrap();
+
+        // 4. Surviving setsid descendant past stop_deadline MUST return Indeterminate, NEVER Stopped!
+        let tag2 = "attempt-0000000000000000000000000000004d";
+        let mut survivor = Command::new("/bin/sh")
+            .args(["-c", "sleep 60", "setsid-survivor"])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let desc = identify(survivor.id()).unwrap();
+        // Already-expired stop_deadline -> cannot kill/prove exit within deadline -> Indeterminate!
+        let timed_out = prove_descendant_tree_exit(tag2, &[], &[desc], true, Instant::now());
+        assert!(matches!(timed_out, ProcessExitProof::Indeterminate { .. }), "{timed_out:?}");
+        survivor.kill().unwrap();
+        survivor.wait().unwrap();
     }
 }

@@ -27,7 +27,7 @@ mod integrate;
 pub mod isolation;
 pub mod memory;
 mod objects;
-mod process;
+pub mod process;
 #[cfg(all(test, unix))]
 mod race_tests;
 pub mod sandbox;
@@ -40,14 +40,27 @@ pub mod util;
 pub mod views;
 pub mod workdir;
 
-pub use acp::{AcpAdapter, AcpConfig};
+pub use acp::{
+    AcpAdapter, AcpConfig, AdapterArtifactPin, JSON_RPC_INVALID_REQUEST, LODY_CAPABILITY_STEERING,
+    LODY_SPEC_REF, LODY_STEER_METHOD, LodyCapabilities, MAX_CANCEL_GRACE, NegotiatedCapabilities,
+    SteerOutcome, SteerRequest, SteerTracker, TurnParkAction, TurnParkPolicy, bounded_cancel_grace,
+    negotiate_with_lody, verify_adapter_artifact_pin,
+};
 pub use adapter::{
-    AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent, AgentTurnRequest,
-    AgentTurnResult, EngineCapabilities, TurnControl, discover_all_adapters,
+    AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent,
+    AgentTurnRequest, AgentTurnResult, AttemptChannelToken, BrokerEndpoint, BudgetCertainty,
+    ClaudeUsageScope, EgressLaunchConfig, EgressProfile, EngineCapabilities, NormalizedUsageRecord,
+    ResumeAuthRecheck, ResumeBoundaryKey, ResumeDecision, ResumeGuardContext, SanitizedToolEnv,
+    SessionResumeGate, StrippedAccessToken, SubscriptionAuthGate, TurnControl, UpstreamUsageSource,
+    UsageReportMode, can_access_private_memory, discover_all_adapters,
+    ensure_unattended_hard_budget_allowed, normalize_upstream_usage,
 };
 pub use buddy::{Buddy, Persona};
-pub use claude::{ClaudeAdapter, ClaudeConfig};
-pub use codex::{AdapterCapabilities, CodexAdapter, CodexConfig, EngineSpec, FileEdit, StreamEvent};
+pub use claude::{ClaudeAdapter, ClaudeConfig, PreparedClaudeEnv};
+pub use codex::{
+    AdapterCapabilities, CodexAdapter, CodexConfig, CodexLaunchSpec, EngineSpec, FileEdit, StreamEvent,
+};
+pub use process::{ProcessExitProof, RecordedProcess, prove_descendant_tree_exit, terminate_and_prove_exit};
 pub use config::{LayoutConfig, PluginManifest, ThemeConfig, ThemeLoadResult};
 pub use demo::DemoMode;
 pub use engine::{ActiveUpdateBlocker, EngineConfig, M1Engine, NewTask, PluginView, RunLimits, StageHook};

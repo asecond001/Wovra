@@ -20,7 +20,7 @@
 use crate::{
     adapter::{
         self, ActiveTurn, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
-        EngineCapabilities, Lines, Log, Proxies,
+        EgressLaunchConfig, EngineCapabilities, Lines, Log, Proxies, ResumeDecision, SessionResumeGate,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
@@ -28,13 +28,15 @@ use crate::{
     supervisor::{self, Hooks, Limits, Termination},
     util::clip,
 };
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     env,
     ffi::OsString,
-    fmt,
+    fmt, fs,
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -45,10 +47,18 @@ use std::{
 
 const PROTOCOL_VERSION: u64 = 1;
 const CAPABILITIES: [&str; 4] = ["resume", "cancel", "steer", "streaming"];
+/// Locked `LodyAI/acp-extension-core` reference commit (ADR-002 §2.1).
+pub const LODY_SPEC_REF: &str = "LodyAI/acp-extension-core@9fc8d81d3bcd";
+/// Exact Lody agent capability key under `_meta.lody`.
+pub const LODY_CAPABILITY_STEERING: &str = "steering";
+/// Exact Lody JSON-RPC steer method name.
+pub const LODY_STEER_METHOD: &str = "_lody/session/steer";
+/// Explicit JSON-RPC invalid-request code that proves a steer was rejected before execution.
+pub const JSON_RPC_INVALID_REQUEST: i64 = -32600;
 /// Time for the agent to open a session.
 const HANDSHAKE: Duration = Duration::from_secs(60);
-/// Time for the agent to answer after `session/cancel`.
-const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound on `session/cancel` grace window (always bounded within `stop_deadline`).
+pub const MAX_CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Time for the agent to exit once its input has ended.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
@@ -60,6 +70,492 @@ const MAX_ANSWER: usize = 64 * 1024;
 const AUTH_REQUIRED: i64 = -32000;
 /// Variables of the sandbox that a configuration cannot replace.
 const RESERVED: &[&str] = &["HOME", "TMPDIR", "PATH", "LANG", "PYTHONDONTWRITEBYTECODE"];
+
+// ------------------------------------------------ Lody _meta.lody negotiation (ADR-002 §2.1)
+
+/// Item-by-item `_meta.lody` capability set matching `LodyAI/acp-extension-core@9fc8d81d3bcd`.
+///
+/// Standard ACP `resume` is judged independently via `agentCapabilities.sessionCapabilities.resume`
+/// and is intentionally NOT part of `_meta.lody`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LodyCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub steering: bool,
+    #[serde(default)]
+    pub upstream_turn: bool,
+    #[serde(default)]
+    pub config_policy: bool,
+    #[serde(default)]
+    pub usage: bool,
+    #[serde(default)]
+    pub subagent_events: bool,
+    #[serde(default)]
+    pub fork_at_turn: bool,
+}
+
+impl LodyCapabilities {
+    /// Exact capabilities that Wovra's M5 client actually implements and declares.
+    /// Unsupported fields remain `false` and are omitted from `initialize`.
+    pub fn wovra_client_default() -> Self {
+        Self {
+            version: Some("0.4.0".into()),
+            transport: Some("stdio".into()),
+            steering: true,
+            upstream_turn: false,
+            config_policy: false,
+            usage: true,
+            subagent_events: false,
+            fork_at_turn: false,
+        }
+    }
+
+    /// Serializes ONLY the fields actually supported (`Some` / `true`) for `clientCapabilities._meta.lody`.
+    pub fn to_client_meta_json(&self) -> Value {
+        let mut obj = Map::new();
+        if let Some(version) = &self.version {
+            obj.insert("version".into(), json!(version));
+        }
+        if let Some(transport) = &self.transport {
+            obj.insert("transport".into(), json!(transport));
+        }
+        for (key, enabled) in [
+            ("steering", self.steering),
+            ("upstreamTurn", self.upstream_turn),
+            ("configPolicy", self.config_policy),
+            ("usage", self.usage),
+            ("subagentEvents", self.subagent_events),
+            ("forkAtTurn", self.fork_at_turn),
+        ] {
+            if enabled {
+                obj.insert(key.into(), json!(true));
+            }
+        }
+        Value::Object(obj)
+    }
+
+    /// Item-by-item negotiation intersection between agent-advertised and client-supported
+    /// `_meta.lody` capabilities.
+    pub fn intersect(&self, other: &Self) -> Self {
+        Self {
+            version: match (&self.version, &other.version) {
+                (Some(a), Some(_)) => Some(a.clone()),
+                _ => None,
+            },
+            transport: match (&self.transport, &other.transport) {
+                (Some(a), Some(b)) if a == b => Some(a.clone()),
+                _ => None,
+            },
+            steering: self.steering && other.steering,
+            upstream_turn: self.upstream_turn && other.upstream_turn,
+            config_policy: self.config_policy && other.config_policy,
+            usage: self.usage && other.usage,
+            subagent_events: self.subagent_events && other.subagent_events,
+            fork_at_turn: self.fork_at_turn && other.fork_at_turn,
+        }
+    }
+
+    /// Parses `_meta.lody` from an ACP `initialize` response (`agentCapabilities._meta.lody`,
+    /// falling back to top-level `_meta.lody`). Rejects malformed non-object or non-boolean fields.
+    pub fn parse_from_initialize(answer: &Value) -> Result<Option<Self>> {
+        let lody_val = if let Some(ac) = answer.get("agentCapabilities").and_then(Value::as_object) {
+            match ac.get("_meta") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(meta)) => meta.get("lody"),
+                Some(_) => return fail(ErrorCode::AcpProtocol, "agentCapabilities._meta is not an object"),
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            answer
+                .get("_meta")
+                .and_then(Value::as_object)
+                .and_then(|meta| meta.get("lody"))
+        });
+
+        let Some(lody_val) = lody_val else {
+            return Ok(None);
+        };
+        if lody_val.is_null() {
+            return Ok(None);
+        }
+        let Some(obj) = lody_val.as_object() else {
+            return fail(ErrorCode::AcpProtocol, "_meta.lody is not an object");
+        };
+
+        let opt_str = |key: &str| -> Result<Option<String>> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+                Some(_) => fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} must be a non-empty string")),
+            }
+        };
+        let cap_flag = |key: &str| -> Result<bool> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(Value::Object(inner)) => match inner.get("enabled").or_else(|| inner.get("supported")) {
+                    None | Some(Value::Null) => Ok(true),
+                    Some(Value::Bool(b)) => Ok(*b),
+                    Some(_) => fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} enabled flag is not boolean")),
+                },
+                Some(_) => fail(ErrorCode::AcpProtocol, format!("_meta.lody.{key} is not a boolean or object")),
+            }
+        };
+
+        Ok(Some(Self {
+            version: opt_str("version")?,
+            transport: opt_str("transport")?,
+            steering: cap_flag("steering")?,
+            upstream_turn: cap_flag("upstreamTurn")?,
+            config_policy: cap_flag("configPolicy")?,
+            usage: cap_flag("usage")?,
+            subagent_events: cap_flag("subagentEvents")?,
+            fork_at_turn: cap_flag("forkAtTurn")?,
+        }))
+    }
+}
+
+/// Complete negotiated capabilities combining standard ACP v1 and `_meta.lody`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NegotiatedCapabilities {
+    pub engine: EngineCapabilities,
+    pub lody: LodyCapabilities,
+    /// `true` when steering was negotiated via `_meta.lody.steering` (`_lody/session/steer`);
+    /// `false` for legacy Wovra `capabilities.steer` (`session/steer`) or no steering.
+    pub uses_lody_steer: bool,
+}
+
+// ------------------------------------------------ typed steer & outcome (ADR-002 §2.1 / §2.2)
+
+/// Typed `_lody/session/steer` request carrying durable input identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerRequest {
+    pub session_id: String,
+    pub steer_id: String,
+    pub logical_input_id: String,
+    pub text: String,
+}
+
+/// Outcome of a `_lody/session/steer` invocation (ADR-002 §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SteerOutcome {
+    /// Confirmed ONLY by an exact `(sessionId, steerId)` match on `steer_applied` notification.
+    Applied {
+        session_id: String,
+        steer_id: String,
+        logical_input_id: String,
+    },
+    /// Confirmed NOT executed ONLY by an explicit JSON-RPC invalid-request rejection (`code == -32600`).
+    RejectedNotExecuted {
+        session_id: String,
+        steer_id: String,
+        logical_input_id: String,
+        code: i64,
+        reason: String,
+    },
+    /// Cannot prove non-execution (`failed`, disconnect, cancel, timeout, non-`-32600` error, or
+    /// unmatched `(sessionId, steerId)`). MUST NEVER be automatically retried.
+    Uncertain {
+        session_id: String,
+        steer_id: String,
+        logical_input_id: String,
+        reason: String,
+    },
+}
+
+impl SteerOutcome {
+    /// `Uncertain` (and already-settled) steers MUST NEVER be retried automatically.
+    pub fn may_auto_retry(&self) -> bool {
+        false
+    }
+
+    /// Only `RejectedNotExecuted` proves the input was not consumed by the running turn.
+    pub fn is_proven_unconsumed(&self) -> bool {
+        matches!(self, Self::RejectedNotExecuted { .. })
+    }
+}
+
+/// Tracks in-flight `_lody/session/steer` requests and settles each by exact `(sessionId, steerId)`
+/// matching or explicit `-32600` rejection, never auto-retrying uncertain outcomes.
+#[derive(Debug, Default)]
+pub struct SteerTracker {
+    by_rpc_id: HashMap<u64, SteerRequest>,
+    by_steer_id: HashMap<String, (u64, SteerRequest)>,
+    settled: Vec<SteerOutcome>,
+}
+
+impl SteerTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_inflight(&mut self, rpc_id: u64, req: SteerRequest) -> Result<()> {
+        if req.session_id.trim().is_empty()
+            || req.steer_id.trim().is_empty()
+            || req.logical_input_id.trim().is_empty()
+        {
+            return fail(
+                ErrorCode::InvalidArgument,
+                "SteerRequest requires non-empty session_id, steer_id, and logical_input_id",
+            );
+        }
+        if self.by_steer_id.contains_key(&req.steer_id) || self.by_rpc_id.contains_key(&rpc_id) {
+            return fail(
+                ErrorCode::InvalidArgument,
+                format!("duplicate in-flight steer_id {:?} or rpc_id {rpc_id}", req.steer_id),
+            );
+        }
+        self.by_steer_id.insert(req.steer_id.clone(), (rpc_id, req.clone()));
+        self.by_rpc_id.insert(rpc_id, req);
+        Ok(())
+    }
+
+    pub fn inflight_count(&self) -> usize {
+        self.by_steer_id.len()
+    }
+
+    pub fn settled_outcomes(&self) -> &[SteerOutcome] {
+        &self.settled
+    }
+
+    fn remove_by_rpc_id(&mut self, rpc_id: u64) -> Option<SteerRequest> {
+        let req = self.by_rpc_id.remove(&rpc_id)?;
+        self.by_steer_id.remove(&req.steer_id);
+        Some(req)
+    }
+
+    fn remove_by_exact_pair(&mut self, session_id: &str, steer_id: &str) -> Option<SteerRequest> {
+        let matches = self
+            .by_steer_id
+            .get(steer_id)
+            .is_some_and(|(_, req)| req.session_id == session_id && req.steer_id == steer_id);
+        if !matches {
+            return None;
+        }
+        let (rpc_id, req) = self.by_steer_id.remove(steer_id)?;
+        self.by_rpc_id.remove(&rpc_id);
+        Some(req)
+    }
+
+    /// Processes a JSON-RPC result for `_lody/session/steer`.
+    /// Note: An RPC OK ack does NOT alone prove `Applied`—only exact `(sessionId, steerId)` on
+    /// `steer_applied` notification promotes to `Applied`. An explicit `"failed"` status in the
+    /// result immediately settles as `Uncertain` (never retried automatically).
+    pub fn on_rpc_result(&mut self, rpc_id: u64, result: &Value) -> Option<SteerOutcome> {
+        let status = result.get("status").and_then(Value::as_str);
+        let failed = matches!(status, Some("failed" | "error"))
+            || result.get("failed").and_then(Value::as_bool) == Some(true);
+        if failed {
+            let req = self.remove_by_rpc_id(rpc_id)?;
+            let reason = result
+                .get("reason")
+                .or_else(|| result.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("agent reported steer failed")
+                .to_owned();
+            let outcome = SteerOutcome::Uncertain {
+                session_id: req.session_id,
+                steer_id: req.steer_id,
+                logical_input_id: req.logical_input_id,
+                reason,
+            };
+            self.settled.push(outcome.clone());
+            return Some(outcome);
+        }
+        None
+    }
+
+    /// Processes a JSON-RPC error response for `_lody/session/steer`.
+    /// - `code == -32600` -> `SteerOutcome::RejectedNotExecuted`
+    /// - Any other code -> `SteerOutcome::Uncertain` (never auto-retried)
+    pub fn on_rpc_error(&mut self, rpc_id: u64, code: i64, message: &str) -> Option<SteerOutcome> {
+        let req = self.remove_by_rpc_id(rpc_id)?;
+        let outcome = if code == JSON_RPC_INVALID_REQUEST {
+            SteerOutcome::RejectedNotExecuted {
+                session_id: req.session_id,
+                steer_id: req.steer_id,
+                logical_input_id: req.logical_input_id,
+                code,
+                reason: message.to_owned(),
+            }
+        } else {
+            SteerOutcome::Uncertain {
+                session_id: req.session_id,
+                steer_id: req.steer_id,
+                logical_input_id: req.logical_input_id,
+                reason: format!("JSON-RPC error {code}: {message}"),
+            }
+        };
+        self.settled.push(outcome.clone());
+        Some(outcome)
+    }
+
+    /// Processes a `steer_applied` notification. ONLY an exact `(sessionId, steerId)` match
+    /// promotes the matching in-flight steer to [`SteerOutcome::Applied`].
+    pub fn on_steer_applied(&mut self, session_id: &str, steer_id: &str) -> Option<SteerOutcome> {
+        let req = self.remove_by_exact_pair(session_id, steer_id)?;
+        let outcome = SteerOutcome::Applied {
+            session_id: req.session_id,
+            steer_id: req.steer_id,
+            logical_input_id: req.logical_input_id,
+        };
+        self.settled.push(outcome.clone());
+        Some(outcome)
+    }
+
+    /// Processes a `steer_failed` notification matching `(sessionId, steerId)` as `Uncertain`.
+    pub fn on_steer_failed(
+        &mut self,
+        session_id: &str,
+        steer_id: &str,
+        reason: &str,
+    ) -> Option<SteerOutcome> {
+        let req = self.remove_by_exact_pair(session_id, steer_id)?;
+        let outcome = SteerOutcome::Uncertain {
+            session_id: req.session_id,
+            steer_id: req.steer_id,
+            logical_input_id: req.logical_input_id,
+            reason: reason.to_owned(),
+        };
+        self.settled.push(outcome.clone());
+        Some(outcome)
+    }
+
+    /// Settles all remaining unmatched/in-flight steers (on disconnect, cancel, timeout, or turn
+    /// end) as [`SteerOutcome::Uncertain`] — NEVER retried automatically.
+    pub fn settle_remaining_uncertain(&mut self, reason: &str) -> Vec<SteerOutcome> {
+        let mut remaining: Vec<(u64, SteerRequest)> = self.by_rpc_id.drain().collect();
+        self.by_steer_id.clear();
+        remaining.sort_by_key(|(rpc_id, _)| *rpc_id);
+        let mut out = Vec::with_capacity(remaining.len());
+        for (_, req) in remaining {
+            let outcome = SteerOutcome::Uncertain {
+                session_id: req.session_id,
+                steer_id: req.steer_id,
+                logical_input_id: req.logical_input_id,
+                reason: reason.to_owned(),
+            };
+            self.settled.push(outcome.clone());
+            out.push(outcome);
+        }
+        out
+    }
+}
+
+// ------------------------------------------------ adapter artifact pinning (ADR-002 §2.1 #3)
+
+/// Locked adapter artifact pin verified before launching an ACP adapter binary (ADR-002 §2.1 #3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterArtifactPin {
+    pub adapter_name: String,
+    pub version: String,
+    pub platform: String,
+    /// Expected 64-character hex-encoded SHA-256 digest of the adapter binary.
+    pub binary_sha256: String,
+    /// Must be `true` to confirm cryptographic signature verification succeeded.
+    pub signature_verified: bool,
+}
+
+/// Verifies `binary_path` against `pin`, enforcing BOTH verified signature flag AND exact SHA-256
+/// digest match before launching a locked adapter.
+pub fn verify_adapter_artifact_pin(binary_path: &Path, pin: &AdapterArtifactPin) -> Result<()> {
+    if pin.adapter_name.trim().is_empty()
+        || pin.version.trim().is_empty()
+        || pin.platform.trim().is_empty()
+    {
+        return fail(
+            ErrorCode::PolicyDenied,
+            "adapter artifact pin requires non-empty adapter_name, version, and platform",
+        );
+    }
+    if !pin.signature_verified {
+        return fail(
+            ErrorCode::PolicyDenied,
+            format!(
+                "refused to launch adapter {}@{}: artifact signature is not verified",
+                pin.adapter_name, pin.version
+            ),
+        );
+    }
+    let expected = pin.binary_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fail(
+            ErrorCode::PolicyDenied,
+            format!("adapter artifact pin for {} has invalid SHA-256 digest format", pin.adapter_name),
+        );
+    }
+    let bytes = fs::read(binary_path).map_err(|e| {
+        M1Error::new(
+            ErrorCode::AcpUnavailable,
+            format!("cannot read pinned adapter binary {}: {e}", binary_path.display()),
+        )
+    })?;
+    let digest = Sha256::digest(&bytes);
+    let mut actual = String::with_capacity(64);
+    for b in digest {
+        use fmt::Write as _;
+        let _ = write!(&mut actual, "{b:02x}");
+    }
+    if actual != expected {
+        return fail(
+            ErrorCode::PolicyDenied,
+            format!(
+                "adapter artifact SHA-256 mismatch for {}@{} ({}): expected {expected}, got {actual}",
+                pin.adapter_name, pin.version, pin.platform
+            ),
+        );
+    }
+    Ok(())
+}
+
+// ------------------------------------------------ M5 no ApprovalParked & cancel grace (ADR-002 §2.4)
+
+/// M5 turn parking policy (ADR-002 §2.4): `ApprovalParked` is explicitly forbidden.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnParkPolicy {
+    #[default]
+    M5CheckpointOrTerminateOnly,
+}
+
+/// Action requested when a running turn encounters an approval boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnParkAction {
+    CheckpointRelease,
+    TerminateAndPersistIntent,
+    /// Strictly forbidden in M5!
+    ApprovalParked,
+}
+
+impl TurnParkPolicy {
+    /// Enforces ADR-002 §2.4: rejects [`TurnParkAction::ApprovalParked`] in M5.
+    pub fn validate_action(self, action: TurnParkAction) -> Result<()> {
+        match (self, action) {
+            (Self::M5CheckpointOrTerminateOnly, TurnParkAction::ApprovalParked) => fail(
+                ErrorCode::PolicyDenied,
+                "ApprovalParked is forbidden in M5; checkpoint-release or terminate attempt instead",
+            ),
+            (
+                Self::M5CheckpointOrTerminateOnly,
+                TurnParkAction::CheckpointRelease | TurnParkAction::TerminateAndPersistIntent,
+            ) => Ok(()),
+        }
+    }
+}
+
+/// Computes the `session/cancel` grace window strictly bounded within `stop_deadline`:
+/// `cancel_grace = min(2s, remaining_until(stop_deadline))`.
+pub fn bounded_cancel_grace(now: Instant, stop_deadline: Instant) -> Duration {
+    MAX_CANCEL_GRACE.min(stop_deadline.saturating_duration_since(now))
+}
 
 #[derive(Clone, Default)]
 pub struct AcpConfig {
@@ -76,6 +572,12 @@ pub struct AcpConfig {
     pub network: bool,
     /// Why the configuration cannot be used. Reported instead of running something else.
     pub invalid: Option<String>,
+    /// Optional locked artifact pin enforced via [`verify_adapter_artifact_pin`] before launch.
+    pub artifact_pin: Option<AdapterArtifactPin>,
+    /// M5 turn parking policy (forbids `ApprovalParked`).
+    pub park_policy: TurnParkPolicy,
+    /// Optional credential-zero egress launch configuration (ADR-002 §2.3).
+    pub egress: Option<EgressLaunchConfig>,
 }
 
 impl fmt::Debug for AcpConfig {
@@ -86,6 +588,9 @@ impl fmt::Debug for AcpConfig {
             .field("runtime_dirs", &self.runtime_dirs)
             .field("network", &self.network)
             .field("invalid", &self.invalid)
+            .field("artifact_pin", &self.artifact_pin)
+            .field("park_policy", &self.park_policy)
+            .field("egress", &self.egress)
             .finish_non_exhaustive()
     }
 }
@@ -125,13 +630,18 @@ impl AcpAdapter {
     }
 
     fn usable_binary(&self) -> Result<&Path> {
-        let why = match (&self.config.invalid, self.config.binary.as_deref()) {
-            (Some(why), _) => why.clone(),
-            (None, Some(b)) if adapter::is_executable(b) => return Ok(b),
-            (None, Some(b)) => format!("{} is not an executable file", b.display()),
-            (None, None) => "no ACP agent is configured; set WOVRA_ACP_BIN".into(),
+        let binary = match (&self.config.invalid, self.config.binary.as_deref()) {
+            (Some(why), _) => return fail(ErrorCode::AcpUnavailable, why.clone()),
+            (None, Some(b)) if adapter::is_executable(b) => b,
+            (None, Some(b)) => {
+                return fail(ErrorCode::AcpUnavailable, format!("{} is not an executable file", b.display()));
+            }
+            (None, None) => return fail(ErrorCode::AcpUnavailable, "no ACP agent is configured; set WOVRA_ACP_BIN"),
         };
-        fail(ErrorCode::AcpUnavailable, why)
+        if let Some(pin) = &self.config.artifact_pin {
+            verify_adapter_artifact_pin(binary, pin)?;
+        }
+        Ok(binary)
     }
 
     fn ready(&self) -> Result<()> {
@@ -161,9 +671,30 @@ impl AgentAdapter for AcpAdapter {
             return Err(M1Error::capability_unsupported("model"));
         }
         let binary = self.usable_binary()?;
-        let mut proxies = if self.config.network { Proxies::from_env() } else { Proxies::default() };
-        *ctx.secrets = self.config.env.iter().map(|(_, value)| value.clone()).collect();
-        ctx.secrets.append(&mut proxies.secrets);
+        let effective_egress = request.egress.as_ref().or(self.config.egress.as_ref());
+        if let Some(egress) = effective_egress {
+            egress.validate_for_launch(request.model.as_deref(), request.accesses_buddy_private)?;
+        }
+        let mut proxies = if effective_egress.is_none() && self.config.network {
+            Proxies::from_env()
+        } else {
+            Proxies::default()
+        };
+        let mut local_ports = proxies.ports.clone();
+        if let Some(egress) = effective_egress {
+            local_ports.extend(egress.local_ports());
+            match egress {
+                EgressLaunchConfig::BrokeredStrict { ephemeral_channel_token, .. } => {
+                    *ctx.secrets = vec![ephemeral_channel_token.expose_channel_token().to_owned()];
+                }
+                EgressLaunchConfig::ScopedEgressSubscription { stripped_access_token, .. } => {
+                    *ctx.secrets = vec![stripped_access_token.env_pair().1.to_owned()];
+                }
+            }
+        } else {
+            *ctx.secrets = self.config.env.iter().map(|(_, value)| value.clone()).collect();
+            ctx.secrets.append(&mut proxies.secrets);
+        }
         let secrets = &*ctx.secrets;
 
         let mut cmd = AgentBox {
@@ -171,13 +702,35 @@ impl AgentAdapter for AcpAdapter {
             private: ctx.private,
             program: binary,
             runtime: &self.config.runtime_dirs,
-            network: self.config.network,
-            local_ports: &proxies.ports,
+            network: self.config.network || effective_egress.is_some(),
+            local_ports: &local_ports,
         }
         .command(&self.config.args)?;
-        proxies.apply(&mut cmd);
-        cmd.envs(self.config.env.iter().filter(|(k, _)| !RESERVED.contains(&k.as_str())).map(|(k, v)| (k, v)));
+        if let Some(egress) = effective_egress {
+            match egress {
+                EgressLaunchConfig::BrokeredStrict { proxy_endpoint, ephemeral_channel_token, .. } => {
+                    let url = EgressLaunchConfig::endpoint_url(proxy_endpoint);
+                    cmd.env("WOVRA_PROXY_URL", &url)
+                        .env("WOVRA_ATTEMPT_TOKEN", ephemeral_channel_token.expose_channel_token());
+                }
+                EgressLaunchConfig::ScopedEgressSubscription {
+                    connect_proxy_endpoint,
+                    stripped_access_token,
+                    ..
+                } => {
+                    let url = EgressLaunchConfig::endpoint_url(connect_proxy_endpoint);
+                    let (var, val) = stripped_access_token.env_pair();
+                    cmd.env("HTTPS_PROXY", &url).env("HTTP_PROXY", &url).env(var, val);
+                }
+            }
+        } else {
+            proxies.apply(&mut cmd);
+            cmd.envs(self.config.env.iter().filter(|(k, _)| !RESERVED.contains(&k.as_str())).map(|(k, v)| (k, v)));
+        }
 
+        let started = Instant::now();
+        let timeout_deadline = started + ctx.timeout;
+        let stop_deadline = request.stop_deadline.map_or(timeout_deadline, |dl| dl.min(timeout_deadline));
         let (tx, input) = mpsc::channel();
         let client = RefCell::new(Client {
             request,
@@ -187,7 +740,8 @@ impl AgentAdapter for AcpAdapter {
             ran: ctx.started,
             on_event: &mut *ctx.on_event,
             timeout: ctx.timeout,
-            started: Instant::now(),
+            started,
+            stop_deadline,
             lines: Lines::default(),
             received: 0,
             log: Log::new(secrets),
@@ -195,12 +749,19 @@ impl AgentAdapter for AcpAdapter {
             answer: String::new(),
             out: Some(tx),
             next_id: 0,
+            next_steer_seq: 0,
             pending: HashMap::new(),
             capabilities: EngineCapabilities::default(),
+            client_lody: LodyCapabilities::wovra_client_default(),
+            lody_capabilities: LodyCapabilities::default(),
+            uses_lody_steer: false,
+            park_policy: self.config.park_policy,
+            steer_tracker: SteerTracker::new(),
             session: None,
             turn: None,
             tools: HashMap::new(),
             cancel_sent: None,
+            cancel_deadline: None,
             cancelled: false,
             outcome: None,
             leave_until: None,
@@ -258,8 +819,8 @@ impl AgentAdapter for AcpAdapter {
     }
 }
 
-/// Reads the answer to `initialize`.
-fn negotiate(answer: &Value) -> Result<EngineCapabilities> {
+/// Reads the answer to `initialize`, negotiating standard ACP v1 and `_meta.lody` item-by-item.
+pub fn negotiate_with_lody(answer: &Value, client_lody: &LodyCapabilities) -> Result<NegotiatedCapabilities> {
     let version = answer.get("protocolVersion").and_then(Value::as_u64);
     if version != Some(PROTOCOL_VERSION) {
         let given = answer.get("protocolVersion").unwrap_or(&Value::Null).to_string();
@@ -278,7 +839,9 @@ fn negotiate(answer: &Value) -> Result<EngineCapabilities> {
         Some(Value::Array(names)) => {
             for name in names {
                 match name.as_str() {
-                    Some(known) if CAPABILITIES.contains(&known) => {}
+                    Some(known)
+                        if CAPABILITIES.contains(&known)
+                            || (known == LODY_CAPABILITY_STEERING && client_lody.steering) => {}
                     Some(unknown) => return Err(M1Error::capability_unsupported(clip(unknown, 80))),
                     None => return fail(ErrorCode::AcpProtocol, "requiredCapabilities holds something else than names"),
                 }
@@ -287,22 +850,40 @@ fn negotiate(answer: &Value) -> Result<EngineCapabilities> {
         Some(_) => return fail(ErrorCode::AcpProtocol, "requiredCapabilities is not a list"),
     }
     let standard = object("agentCapabilities")?;
-    let mut out = EngineCapabilities {
+    // Standard ACP `resume` is judged independently via `sessionCapabilities.resume`.
+    let mut engine = EngineCapabilities {
         resume: standard.and_then(|c| c.pointer("/sessionCapabilities/resume")).is_some_and(Value::is_object),
         cancel: true,
         steer: false,
         streaming: true,
         protocol_version: PROTOCOL_VERSION.to_string(),
     };
+    let agent_lody = LodyCapabilities::parse_from_initialize(answer)?;
+    let lody = agent_lody.as_ref().map(|a| a.intersect(client_lody)).unwrap_or_default();
+    let mut uses_lody_steer = false;
+    if lody.steering {
+        engine.steer = true;
+        uses_lody_steer = true;
+    }
     if let Some(own) = object("capabilities")? {
         let [resume, cancel, steer, streaming] = CAPABILITIES.map(|name| match own.get(name) {
             None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(b)) => Ok(*b),
             Some(_) => fail(ErrorCode::AcpProtocol, format!("capability {name:?} is not true or false")),
         });
-        (out.resume, out.cancel, out.steer, out.streaming) = (resume?, cancel?, steer?, streaming?);
+        (engine.resume, engine.cancel, engine.steer, engine.streaming) = (resume?, cancel?, steer?, streaming?);
+        if lody.steering {
+            engine.steer = true;
+            uses_lody_steer = true;
+        }
     }
-    Ok(out)
+    Ok(NegotiatedCapabilities { engine, lody, uses_lody_steer })
+}
+
+/// Reads the answer to `initialize`.
+#[cfg(test)]
+fn negotiate(answer: &Value) -> Result<EngineCapabilities> {
+    Ok(negotiate_with_lody(answer, &LodyCapabilities::wovra_client_default())?.engine)
 }
 
 /// What a request of ours was about.
@@ -312,7 +893,8 @@ enum Call {
     New,
     Resume,
     Prompt,
-    Steer,
+    LegacySteer,
+    LodySteer,
 }
 
 impl Call {
@@ -322,7 +904,8 @@ impl Call {
             Self::New => "session/new",
             Self::Resume => "session/resume",
             Self::Prompt => "session/prompt",
-            Self::Steer => "session/steer",
+            Self::LegacySteer => "session/steer",
+            Self::LodySteer => LODY_STEER_METHOD,
         }
     }
 }
@@ -345,6 +928,7 @@ struct Client<'a> {
     on_event: &'a mut dyn FnMut(&StreamEvent),
     timeout: Duration,
     started: Instant,
+    stop_deadline: Instant,
     lines: Lines,
     received: usize,
     log: Log<'a>,
@@ -354,14 +938,22 @@ struct Client<'a> {
     /// `None` once the conversation is over, which ends the agent's input.
     out: Option<mpsc::Sender<Vec<u8>>>,
     next_id: u64,
+    next_steer_seq: u64,
     pending: HashMap<u64, Call>,
     capabilities: EngineCapabilities,
+    client_lody: LodyCapabilities,
+    lody_capabilities: LodyCapabilities,
+    uses_lody_steer: bool,
+    park_policy: TurnParkPolicy,
+    steer_tracker: SteerTracker,
     session: Option<String>,
     turn: Option<ActiveTurn>,
     /// Kind and affected paths of the tool calls announced so far.
     tools: HashMap<String, (String, Vec<String>)>,
     /// When `session/cancel` was sent.
     cancel_sent: Option<Instant>,
+    /// Hard deadline for the `session/cancel` grace window, strictly `<= stop_deadline`.
+    cancel_deadline: Option<Instant>,
     /// The cancellation is somebody's decision, not the approaching end of the time.
     cancelled: bool,
     outcome: Option<Result<()>>,
@@ -379,20 +971,37 @@ impl Client<'_> {
         }
     }
 
-    fn call(&mut self, call: Call, params: Value) {
+    fn call(&mut self, call: Call, params: Value) -> u64 {
         self.next_id += 1;
-        self.pending.insert(self.next_id, call);
-        self.send(json!({ "jsonrpc": "2.0", "id": self.next_id, "method": call.method(), "params": params }));
+        let id = self.next_id;
+        self.pending.insert(id, call);
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": call.method(), "params": params }));
+        id
     }
 
     fn open(&mut self) {
         // The agent uses its own tools inside of the sandbox. Ours are not offered.
+        // Client declares ONLY the `_meta.lody` fields it actually supports.
+        let lody_meta = self.client_lody.to_client_meta_json();
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
-            "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false,
+                "_meta": { "lody": lody_meta },
+            },
             "clientInfo": { "name": "wovra", "version": env!("CARGO_PKG_VERSION") },
         });
         self.call(Call::Initialize, params);
+    }
+
+    fn record_steer_outcome(&mut self, outcome: SteerOutcome) {
+        match &outcome {
+            SteerOutcome::Applied { steer_id, .. } => self.event("steer.applied", steer_id),
+            SteerOutcome::RejectedNotExecuted { reason, .. } => self.event("steer.rejected_not_executed", reason),
+            SteerOutcome::Uncertain { reason, .. } => self.event("steer.uncertain", reason),
+        }
+        self.request.control.record_steer_outcome(outcome);
     }
 
     // ------------------------------------------------------------------- ending
@@ -407,9 +1016,13 @@ impl Client<'_> {
             self.outcome = Some(outcome);
         }
         self.flush();
+        let uncertain = self.steer_tracker.settle_remaining_uncertain("the turn ended before steer confirmation");
+        for u in uncertain {
+            self.record_steer_outcome(u);
+        }
         if let Some(turn) = self.turn.take() {
             let unsent = turn.messages.try_iter().count();
-            let unanswered = self.pending.values().filter(|c| **c == Call::Steer).count();
+            let unanswered = self.pending.values().filter(|c| **c == Call::LegacySteer).count();
             for _ in 0..unsent + unanswered {
                 self.event("steer.unconfirmed", "the turn ended first");
             }
@@ -419,7 +1032,7 @@ impl Client<'_> {
 
     /// Ends the conversation with an agent that did nothing wrong, which may exit by itself.
     fn part(&mut self, outcome: Result<()>) {
-        self.leave_until = Some(Instant::now() + EXIT_GRACE);
+        self.leave_until = Some((Instant::now() + EXIT_GRACE).min(self.stop_deadline));
         self.finish(outcome);
     }
 
@@ -428,38 +1041,85 @@ impl Client<'_> {
         let rest = self.lines.rest();
         self.line(&rest);
         self.flush();
+        let uncertain = self.steer_tracker.settle_remaining_uncertain("process ended or disconnected");
+        for u in uncertain {
+            self.record_steer_outcome(u);
+        }
         self.turn = None;
         self.out = None;
     }
 
     /// Runs every few milliseconds; `true` stops the agent.
     fn poll(&mut self) -> bool {
+        let now = Instant::now();
         let stop = self.cancel.load(Ordering::SeqCst) || self.request.control.cancel_requested();
         self.cancelled |= stop && self.outcome.is_none();
         if self.outcome.is_some() {
-            return self.leave_until.is_none_or(|until| Instant::now() >= until);
+            return self.leave_until.is_none_or(|until| now >= until) || now >= self.stop_deadline;
+        }
+        if now >= self.stop_deadline {
+            let uncertain = self.steer_tracker.settle_remaining_uncertain("stop_deadline reached");
+            for u in uncertain {
+                self.record_steer_outcome(u);
+            }
+            if !self.cancelled {
+                self.fail(ErrorCode::ProcessTimeout, "the turn reached stop_deadline");
+            }
+            return true;
         }
         if self.session.is_none() && self.started.elapsed() >= HANDSHAKE {
             self.fail(ErrorCode::ProcessTimeout, "the agent did not open a session in time");
             return true;
         }
-        // A turn that runs out of time is ended politely as well, within the same limit.
-        let margin = CANCEL_GRACE.min(self.timeout / 10);
-        if stop || self.started.elapsed() + margin >= self.timeout {
+        // `session/cancel` grace is strictly bounded by `min(2s, remaining_until(stop_deadline))`
+        // so it NEVER overruns `stop_deadline` (ADR-002 §2.4).
+        let margin = MAX_CANCEL_GRACE.min(self.timeout / 10);
+        if stop || now + margin >= self.stop_deadline {
             match self.cancel_sent {
                 None if self.turn.is_some() && self.capabilities.cancel => {
-                    self.cancel_sent = Some(Instant::now());
+                    let grace = bounded_cancel_grace(now, self.stop_deadline);
+                    if grace.is_zero() {
+                        if !self.cancelled {
+                            self.fail(ErrorCode::ProcessTimeout, "the turn reached stop_deadline");
+                        }
+                        return true;
+                    }
+                    self.cancel_sent = Some(now);
+                    self.cancel_deadline = Some(now + grace);
                     self.send(json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": self.session } }));
                     self.event("cancel.sent", "");
                 }
                 None => return stop,
-                Some(at) if stop && at.elapsed() >= CANCEL_GRACE => return true,
+                Some(_) if self.cancel_deadline.is_some_and(|dl| now >= dl) => {
+                    if !self.cancelled {
+                        self.fail(ErrorCode::ProcessTimeout, "the turn ran out of time after session/cancel");
+                    }
+                    return true;
+                }
                 Some(_) => {}
             }
         }
-        while let Some(text) = self.turn.as_ref().and_then(|t| t.messages.try_recv().ok()) {
-            let params = json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] });
-            self.call(Call::Steer, params);
+        while let Some(queued) = self.turn.as_ref().and_then(|t| t.messages.try_recv().ok()) {
+            if self.uses_lody_steer {
+                let session_id = self.session.clone().unwrap_or_default();
+                self.next_steer_seq += 1;
+                let steer_id = queued.steer_id.unwrap_or_else(|| format!("steer-{}", self.next_steer_seq));
+                let logical_input_id = queued.logical_input_id.unwrap_or_else(|| steer_id.clone());
+                let params = json!({
+                    "sessionId": session_id,
+                    "steerId": steer_id,
+                    "logicalInputId": logical_input_id,
+                    "prompt": [{ "type": "text", "text": queued.text }],
+                });
+                let rpc_id = self.call(Call::LodySteer, params);
+                let _ = self.steer_tracker.register_inflight(
+                    rpc_id,
+                    SteerRequest { session_id, steer_id, logical_input_id, text: queued.text },
+                );
+            } else {
+                let params = json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": queued.text }] });
+                self.call(Call::LegacySteer, params);
+            }
         }
         false
     }
@@ -515,13 +1175,22 @@ impl Client<'_> {
                 }
                 Some(_) => false,
                 None if method == "session/update" => self.update(params),
+                None if method == "steer_applied" || method == "_lody/session/steer_applied" => {
+                    self.handle_steer_applied_notification(params);
+                    true
+                }
+                None if method == "steer_failed" || method == "_lody/session/steer_failed" => {
+                    self.handle_steer_failed_notification(params);
+                    true
+                }
                 // Notifications nobody has to understand.
                 None => true,
             };
         }
-        let Some(call) = id.and_then(Value::as_u64).and_then(|id| self.pending.remove(&id)) else { return false };
+        let Some(rpc_id) = id.and_then(Value::as_u64) else { return false };
+        let Some(call) = self.pending.remove(&rpc_id) else { return false };
         match (m.get("result"), m.get("error")) {
-            (Some(result), None) => self.answered(call, result),
+            (Some(result), None) => self.answered(rpc_id, call, result),
             (None, Some(error)) => {
                 let (Some(code), Some(why)) =
                     (error.get("code").and_then(Value::as_i64), error.get("message").and_then(Value::as_str))
@@ -531,7 +1200,12 @@ impl Client<'_> {
                 let why = redact(why, self.secrets);
                 let why = clip(&why, 600);
                 match call {
-                    Call::Steer => self.event("steer.rejected", why),
+                    Call::LegacySteer => self.event("steer.rejected", why),
+                    Call::LodySteer => {
+                        if let Some(outcome) = self.steer_tracker.on_rpc_error(rpc_id, code, why) {
+                            self.record_steer_outcome(outcome);
+                        }
+                    }
                     _ if code == AUTH_REQUIRED => self.fail(ErrorCode::AcpAuth, format!("the agent is not logged in: {why}")),
                     _ => self.fail(ErrorCode::AcpFailed, format!("{} failed with {code}: {why}", call.method())),
                 }
@@ -541,10 +1215,36 @@ impl Client<'_> {
         }
     }
 
-    fn answered(&mut self, call: Call, result: &Value) -> bool {
+    fn handle_steer_applied_notification(&mut self, params: &Value) {
+        let session_id = params.get("sessionId").and_then(Value::as_str);
+        let steer_id = params.get("steerId").and_then(Value::as_str);
+        if let (Some(sid), Some(st_id)) = (session_id, steer_id)
+            && let Some(outcome) = self.steer_tracker.on_steer_applied(sid, st_id)
+        {
+            self.record_steer_outcome(outcome);
+        }
+    }
+
+    fn handle_steer_failed_notification(&mut self, params: &Value) {
+        let session_id = params.get("sessionId").and_then(Value::as_str);
+        let steer_id = params.get("steerId").and_then(Value::as_str);
+        let reason = params
+            .get("reason")
+            .or_else(|| params.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("steer failed");
+        let reason = redact(reason, self.secrets);
+        if let (Some(sid), Some(st_id)) = (session_id, steer_id)
+            && let Some(outcome) = self.steer_tracker.on_steer_failed(sid, st_id, &reason)
+        {
+            self.record_steer_outcome(outcome);
+        }
+    }
+
+    fn answered(&mut self, rpc_id: u64, call: Call, result: &Value) -> bool {
         match call {
-            Call::Initialize => match negotiate(result) {
-                Ok(capabilities) => self.negotiated(capabilities),
+            Call::Initialize => match negotiate_with_lody(result, &self.client_lody) {
+                Ok(negotiated) => self.negotiated(negotiated),
                 Err(e) => self.part(Err(e)),
             },
             Call::New => match result.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -560,12 +1260,20 @@ impl Client<'_> {
                 self.prompt(asked);
             }
             Call::Prompt => return self.stopped(result),
-            Call::Steer => self.event("steer.accepted", ""),
+            Call::LegacySteer => self.event("steer.accepted", ""),
+            Call::LodySteer => {
+                if let Some(outcome) = self.steer_tracker.on_rpc_result(rpc_id, result) {
+                    self.record_steer_outcome(outcome);
+                }
+            }
         }
         true
     }
 
-    fn negotiated(&mut self, capabilities: EngineCapabilities) {
+    fn negotiated(&mut self, negotiated: NegotiatedCapabilities) {
+        let capabilities = negotiated.engine;
+        self.lody_capabilities = negotiated.lody;
+        self.uses_lody_steer = negotiated.uses_lody_steer;
         let c = &capabilities;
         let shown = format!("resume={} cancel={} steer={} streaming={}", c.resume, c.cancel, c.steer, c.streaming);
         self.event("session.negotiated", &shown);
@@ -573,9 +1281,29 @@ impl Client<'_> {
         self.capabilities = capabilities;
         let mut params = json!({ "cwd": self.work.display().to_string(), "mcpServers": [] });
         match &self.request.resume_session {
-            None => self.call(Call::New, params),
-            Some(_) if !can_resume => self.part(Err(M1Error::capability_unsupported("resume"))),
+            None => {
+                self.call(Call::New, params);
+            }
             Some(session) => {
+                if let Some(guard) = &self.request.resume_guard {
+                    match SessionResumeGate::check_resume_with_auth(
+                        &guard.prior,
+                        &guard.current,
+                        guard.ephemeral_home_destroyed,
+                        &guard.auth_recheck,
+                    ) {
+                        ResumeDecision::FreshSessionRequired(reason) => {
+                            self.event("resume.fresh_required", &reason);
+                            self.call(Call::New, params);
+                            return;
+                        }
+                        ResumeDecision::AllowResume { .. } => {}
+                    }
+                }
+                if !can_resume {
+                    self.part(Err(M1Error::capability_unsupported("resume")));
+                    return;
+                }
                 params["sessionId"] = json!(session);
                 self.call(Call::Resume, params);
             }
@@ -625,6 +1353,34 @@ impl Client<'_> {
             return true;
         }
         self.flush();
+        if kind == "steer_applied" {
+            if let Some(steer_id) = update.get("steerId").and_then(Value::as_str)
+                && let Some(outcome) = self.steer_tracker.on_steer_applied(session, steer_id)
+            {
+                self.record_steer_outcome(outcome);
+            }
+            return true;
+        }
+        if kind == "steer_failed" {
+            if let Some(steer_id) = update.get("steerId").and_then(Value::as_str) {
+                let reason = update
+                    .get("reason")
+                    .or_else(|| update.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("steer failed");
+                let reason = redact(reason, self.secrets);
+                if let Some(outcome) = self.steer_tracker.on_steer_failed(session, steer_id, &reason) {
+                    self.record_steer_outcome(outcome);
+                }
+            }
+            return true;
+        }
+        if kind == "approval_parked"
+            && let Err(e) = self.park_policy.validate_action(TurnParkAction::ApprovalParked)
+        {
+            self.part(Err(e));
+            return true;
+        }
         if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
             if kind == "tool_call" {
                 self.answer.clear();
@@ -849,5 +1605,217 @@ mod tests {
         ]));
         assert_eq!(AcpAdapter::new(c).info().error_code.as_deref(), Some("ERR_ACP_UNAVAILABLE"));
         assert!(!AcpAdapter::new(AcpConfig::default()).info().available);
+    }
+
+    #[test]
+    fn lody_meta_negotiation_uses_exact_steering_key_and_independent_resume() {
+        let client_lody = LodyCapabilities::wovra_client_default();
+        let meta = client_lody.to_client_meta_json();
+        let meta_obj = meta.as_object().unwrap();
+        // Client declares ONLY fields it actually supports.
+        assert_eq!(meta_obj.get("version").and_then(Value::as_str), Some("0.4.0"));
+        assert_eq!(meta_obj.get("transport").and_then(Value::as_str), Some("stdio"));
+        assert_eq!(meta_obj.get("steering").and_then(Value::as_bool), Some(true));
+        assert_eq!(meta_obj.get("usage").and_then(Value::as_bool), Some(true));
+        for unsupported in ["upstreamTurn", "configPolicy", "subagentEvents", "forkAtTurn"] {
+            assert!(!meta_obj.contains_key(unsupported), "client must not declare unsupported {unsupported}");
+        }
+
+        // Exact `_meta.lody.steering` enables Lody steering; `resume` is judged independently via
+        // `agentCapabilities.sessionCapabilities.resume`.
+        let answer = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": { "resume": {} },
+                "_meta": {
+                    "lody": {
+                        "version": "0.4.0",
+                        "transport": "stdio",
+                        "steering": true,
+                        "upstreamTurn": true,
+                        "configPolicy": true,
+                        "usage": true,
+                        "subagentEvents": true,
+                        "forkAtTurn": true
+                    }
+                }
+            }
+        });
+        let negotiated = negotiate_with_lody(&answer, &client_lody).unwrap();
+        assert!(negotiated.engine.resume);
+        assert!(negotiated.engine.steer);
+        assert!(negotiated.uses_lody_steer);
+        assert_eq!(negotiated.lody.version.as_deref(), Some("0.4.0"));
+        assert_eq!(negotiated.lody.transport.as_deref(), Some("stdio"));
+        assert!(negotiated.lody.steering);
+        assert!(negotiated.lody.usage);
+        // Item-by-item intersection: fields unsupported by client remain false!
+        assert!(!negotiated.lody.upstream_turn);
+        assert!(!negotiated.lody.config_policy);
+        assert!(!negotiated.lody.subagent_events);
+        assert!(!negotiated.lody.fork_at_turn);
+
+        // Wrong key `_meta.lody.steer` MUST NOT enable Lody steering; standard resume independent.
+        let wrong_key = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": { "resume": null },
+                "_meta": { "lody": { "steer": true, "usage": true } }
+            }
+        });
+        let neg2 = negotiate_with_lody(&wrong_key, &client_lody).unwrap();
+        assert!(!neg2.engine.resume);
+        assert!(!neg2.engine.steer);
+        assert!(!neg2.lody.steering);
+        assert!(!neg2.uses_lody_steer);
+        assert!(neg2.lody.usage);
+
+        // Malformed `_meta.lody` is rejected with AcpProtocol.
+        let bad = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "_meta": { "lody": { "steering": "yes" } } }
+        });
+        assert_eq!(negotiate_with_lody(&bad, &client_lody).unwrap_err().code(), ErrorCode::AcpProtocol);
+    }
+
+    #[test]
+    fn steer_tracker_enforces_exact_pair_match_minus32600_and_never_auto_retries() {
+        let mut tracker = SteerTracker::new();
+        tracker
+            .register_inflight(
+                10,
+                SteerRequest {
+                    session_id: "sess-1".into(),
+                    steer_id: "st-1".into(),
+                    logical_input_id: "in-1".into(),
+                    text: "focus on tests".into(),
+                },
+            )
+            .unwrap();
+        // Mismatched sessionId or steerId MUST NOT promote to Applied.
+        assert!(tracker.on_steer_applied("sess-other", "st-1").is_none());
+        assert!(tracker.on_steer_applied("sess-1", "st-other").is_none());
+        assert_eq!(tracker.inflight_count(), 1);
+        // Exact `(sessionId, steerId)` match settles as Applied.
+        assert_eq!(
+            tracker.on_steer_applied("sess-1", "st-1"),
+            Some(SteerOutcome::Applied {
+                session_id: "sess-1".into(),
+                steer_id: "st-1".into(),
+                logical_input_id: "in-1".into(),
+            })
+        );
+        assert_eq!(tracker.inflight_count(), 0);
+
+        // Explicit JSON-RPC -32600 settles as RejectedNotExecuted.
+        tracker
+            .register_inflight(
+                11,
+                SteerRequest {
+                    session_id: "sess-1".into(),
+                    steer_id: "st-2".into(),
+                    logical_input_id: "in-2".into(),
+                    text: "second".into(),
+                },
+            )
+            .unwrap();
+        let rejected = tracker.on_rpc_error(11, JSON_RPC_INVALID_REQUEST, "invalid request").unwrap();
+        assert!(matches!(rejected, SteerOutcome::RejectedNotExecuted { code: -32600, .. }));
+        assert!(rejected.is_proven_unconsumed());
+        assert!(!rejected.may_auto_retry());
+
+        // Non--32600 error, failed status, and disconnect/timeout ALL settle as Uncertain (never auto-retried).
+        tracker
+            .register_inflight(
+                12,
+                SteerRequest {
+                    session_id: "sess-1".into(),
+                    steer_id: "st-3".into(),
+                    logical_input_id: "in-3".into(),
+                    text: "third".into(),
+                },
+            )
+            .unwrap();
+        let err_uncertain = tracker.on_rpc_error(12, -32603, "internal error").unwrap();
+        assert!(matches!(err_uncertain, SteerOutcome::Uncertain { .. }));
+        assert!(!err_uncertain.is_proven_unconsumed());
+        assert!(!err_uncertain.may_auto_retry());
+
+        tracker
+            .register_inflight(
+                13,
+                SteerRequest {
+                    session_id: "sess-1".into(),
+                    steer_id: "st-4".into(),
+                    logical_input_id: "in-4".into(),
+                    text: "fourth".into(),
+                },
+            )
+            .unwrap();
+        let failed_uncertain = tracker.on_rpc_result(13, &json!({ "status": "failed" })).unwrap();
+        assert!(matches!(failed_uncertain, SteerOutcome::Uncertain { .. }));
+        assert!(!failed_uncertain.may_auto_retry());
+
+        tracker
+            .register_inflight(
+                14,
+                SteerRequest {
+                    session_id: "sess-1".into(),
+                    steer_id: "st-5".into(),
+                    logical_input_id: "in-5".into(),
+                    text: "fifth".into(),
+                },
+            )
+            .unwrap();
+        let disconnected = tracker.settle_remaining_uncertain("disconnect");
+        assert_eq!(disconnected.len(), 1);
+        assert!(matches!(&disconnected[0], SteerOutcome::Uncertain { steer_id, .. } if steer_id == "st-5"));
+        assert!(!disconnected[0].may_auto_retry());
+    }
+
+    #[test]
+    fn adapter_artifact_pin_enforces_sha256_and_verified_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("adapter-bin");
+        fs::write(&bin, b"locked-adapter-payload-v1").unwrap();
+        let digest = Sha256::digest(b"locked-adapter-payload-v1");
+        let sha_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+        let valid_pin = AdapterArtifactPin {
+            adapter_name: "acp-extension-codex".into(),
+            version: "1.12.0".into(),
+            platform: "darwin-arm64".into(),
+            binary_sha256: sha_hex.clone(),
+            signature_verified: true,
+        };
+        verify_adapter_artifact_pin(&bin, &valid_pin).unwrap();
+
+        // Unverified signature MUST be rejected even with matching hash.
+        let unsigned = AdapterArtifactPin { signature_verified: false, ..valid_pin.clone() };
+        assert_eq!(verify_adapter_artifact_pin(&bin, &unsigned).unwrap_err().code(), ErrorCode::PolicyDenied);
+
+        // Hash mismatch MUST be rejected even with signature_verified == true.
+        let wrong_hash = AdapterArtifactPin { binary_sha256: "0".repeat(64), ..valid_pin.clone() };
+        assert_eq!(verify_adapter_artifact_pin(&bin, &wrong_hash).unwrap_err().code(), ErrorCode::PolicyDenied);
+
+        // Tampering with the binary after pinning MUST be rejected.
+        fs::write(&bin, b"tampered-payload").unwrap();
+        assert_eq!(verify_adapter_artifact_pin(&bin, &valid_pin).unwrap_err().code(), ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn m5_forbids_approval_parked_and_bounds_cancel_grace_within_stop_deadline() {
+        let policy = TurnParkPolicy::M5CheckpointOrTerminateOnly;
+        assert_eq!(
+            policy.validate_action(TurnParkAction::ApprovalParked).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        policy.validate_action(TurnParkAction::CheckpointRelease).unwrap();
+        policy.validate_action(TurnParkAction::TerminateAndPersistIntent).unwrap();
+
+        let now = Instant::now();
+        assert_eq!(bounded_cancel_grace(now, now + Duration::from_secs(10)), Duration::from_secs(2));
+        assert_eq!(bounded_cancel_grace(now, now + Duration::from_millis(350)), Duration::from_millis(350));
+        assert_eq!(bounded_cancel_grace(now, now), Duration::ZERO);
     }
 }
