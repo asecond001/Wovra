@@ -1,6 +1,6 @@
 # M4a：冻结契约与双机前置可行性探针
 
-- **状态**：契约修订 r3，**待复审**。r1（`7aa33b6`）经 Astra 对抗审查判 `FAIL`（7 P0 / 7 P1）；r2（`dc21a08`）复审仍为 `FAIL`（2 P0 / 7 P1）。两轮逐项处置见 §11；§8 的补充裁决待 Lead 复核。复审通过前不得据此开始 M4 编码。
+- **状态**：契约修订 r4，**待复审**。r1（`7aa33b6`）经 Astra 对抗审查判 `FAIL`（7 P0 / 7 P1）；r2（`dc21a08`）复审仍为 `FAIL`（2 P0 / 7 P1）；r3（`707f10e`）复审为 `FAIL`（0 P0 / 2 P1）。三轮逐项处置见 §11；§8 的补充裁决待 Lead 复核。复审通过前不得据此开始 M4 编码。
 - **探针状态**：macOS 已完成（§9）；Windows PC `Columbula` 已采样（§10），其中 **WSL2 三项为 BLOCKER**，Windows 双壳 G5、代码签名、跨用户与远程拒访均未验证。
 - **日期**：2026-12-28
 - **依据**：[ADR-002](adr-002-unified-core-acp-relay.md)；源码基线 `363dc48`，文中行号均指该提交。
@@ -766,7 +766,7 @@ message M1MemoryEntry {
   uint64 version = 2;     // 原版本
   bool tombstoned = 3;    // 为真时 body 只含 scope
   MemoryBody body = 4;
-  uint64 scrub_gen = 5;
+  uint64 shared_scrub_gen = 5; // 本范围内重编的删除序号，不是旧库 scrub_gen；未删除为 0
   uint64 updated_at_ms = 6;
 }
 message M1ProposalEntry {
@@ -786,7 +786,7 @@ message M1PolicyEntry {
   uint64 decided_at_ms = 6;
 }
 message M1AuditEntry {
-  uint64 id = 1;
+  uint64 id = 1;          // 只在非私密行内从 1 连续重编，不是旧库 ID
   uint64 at_ms = 2;
   string actor = 3;
   string action = 4;
@@ -800,6 +800,29 @@ message M1ProfileEntry {
   uint64 version = 3;
   string canonical_json = 4; // 严格解码；引用私密正文的字段已剥离
 }
+message M1BindingMetadata {
+  uint64 root_dev = 1;
+  uint64 root_ino = 2;
+  string common_dir = 3;  // 全部工作树共用的 Git 目录，规范路径
+  uint64 common_dev = 4;
+  uint64 common_ino = 5;
+  bool current = 6;
+  uint64 bound_at_ms = 7;
+}
+message M1RepoBindingEntry {
+  string repo_id = 1;          // 由受信映射或用户在确认页指定，不从目录名推断
+  string canonical_root = 2;
+  string trusted_root_oid = 3; // 旧 RepoIdentity.initial_commit
+  string baseline_commit = 4;  // 核验时的 HEAD 提交
+  string object_format = 5;    // sha1 / sha256
+  M1BindingMetadata metadata = 6;
+  uint64 verified_at_ms = 7;   // 本机完成重验的时间
+}
+message M1ArchiveIndexEntry {
+  string source_table = 1;     // m1_graph / m1_merge_ledger / m1_budget_ledger
+  string final_state = 2;
+  bytes archive_digest = 3;    // 正文留在原设备
+}
 message M1ImportEntry {
   string source_row_id = 1;
   uint64 source_version = 2;
@@ -810,20 +833,38 @@ message M1ImportEntry {
     M1PolicyEntry policy = 12;
     M1AuditEntry audit = 13;
     M1ProfileEntry profile = 14;
+    M1RepoBindingEntry repo_binding = 15;
+    M1ArchiveIndexEntry archive = 16;
   }
 }
 message M1TableCount {
   string source_table = 1;
   uint64 rows = 2;
 }
+// 只含非私密范围；没有 BuddyPrivate 的条数、摘要，也没有旧库的合并计数器
+message M1ScopeCheckpoint {
+  SharedMemoryScope scope = 1;
+  uint64 live_count = 2;
+  uint64 tombstone_count = 3;
+  uint64 proposal_count = 4;
+  uint64 deletion_watermark = 5; // >= tombstone_count；没有任何条目时也可大于 0
+  uint64 revision_base = 6;      // = 1 + live_count + tombstone_count + proposal_count
+}
+message M1ImportCheckpoint {
+  repeated M1ScopeCheckpoint scopes = 1; // 按 (kind, id) 升序且不重复；必含 USER
+  repeated M1TableCount totals = 2;
+  uint64 entry_count = 3;                // 全部批次的条目总数，可为 0
+  uint64 batch_count = 4;                // 含末批，>= 1
+  bool policy_snapshot_complete = 5;     // 必须为真
+}
 message ImportM1NonPrivateBatch {
   string source_binding_id = 1;
-  bytes shared_export_sha256 = 2;
+  bytes shared_export_digest = 2;
   uint64 batch_no = 3;    // 从 1 连续
-  repeated M1ImportEntry entries = 4;
+  repeated M1ImportEntry entries = 4;    // 末批可为空
   bool last = 5;
-  repeated M1TableCount totals = 6;       // 仅末批；只计非私密行
-  bool policy_snapshot_complete = 7;      // 末批必须为真
+  M1ImportCheckpoint checkpoint = 6;     // 当且仅当 last = true
+  bytes batch_digest = 7;                // 覆盖 entries 的确定性编码
 }
 
 enum InputState {
@@ -1801,7 +1842,14 @@ CREATE TABLE budget_allowance (sub_allowance_id TEXT PRIMARY KEY, parent_budget_
   CHECK (used_units BETWEEN 0 AND granted_units)) WITHOUT ROWID;
 CREATE TABLE budget_request (sub_allowance_id TEXT NOT NULL REFERENCES budget_allowance(sub_allowance_id), request_id TEXT NOT NULL,
   held_units INTEGER NOT NULL, final_units INTEGER, state TEXT NOT NULL CHECK (state IN ('held', 'settled', 'unknown')),
+  CHECK ((state = 'settled') = (final_units IS NOT NULL)),
   PRIMARY KEY (sub_allowance_id, request_id)) WITHOUT ROWID;
+-- 没有请求能解释的剩余额度；used_units 与已结算请求取较大者，避免漏掉没有请求行的部分用量
+CREATE VIEW budget_remainder AS SELECT a.sub_allowance_id, a.attempt_id, a.allowance_gen, a.state,
+    a.granted_units - max(a.used_units, coalesce(sum(CASE WHEN r.state = 'settled' THEN r.final_units END), 0))
+      - coalesce(sum(CASE WHEN r.state <> 'settled' THEN r.held_units END), 0) AS remainder,
+    count(CASE WHEN r.state <> 'settled' THEN 1 END) AS open_requests
+  FROM budget_allowance a LEFT JOIN budget_request r USING (sub_allowance_id) GROUP BY a.sub_allowance_id;
 CREATE TABLE usage_event (attempt_id TEXT NOT NULL, usage_seq INTEGER NOT NULL, usage_scope_id TEXT NOT NULL,
   is_cumulative INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (attempt_id, usage_seq)) WITHOUT ROWID;
 
@@ -1893,6 +1941,13 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, title, content);
 INSERT INTO memory_fts (memory_fts, rank) VALUES ('secure-delete', 1);
 CREATE TABLE memory_grant (grant_kind TEXT NOT NULL, subject TEXT NOT NULL, object TEXT NOT NULL, granted_by TEXT NOT NULL,
   granted_at_ms INTEGER NOT NULL, PRIMARY KEY (grant_kind, subject, object)) WITHOUT ROWID;
+-- 每个共享范围的 Home 删除水位与修订号；只增不减
+CREATE TABLE memory_scope_state (scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user', 'project', 'task')), scope_id TEXT NOT NULL,
+  deletion_watermark INTEGER NOT NULL CHECK (deletion_watermark >= 0), revision INTEGER NOT NULL CHECK (revision >= 1),
+  PRIMARY KEY (scope_kind, scope_id), CHECK ((scope_kind = 'user') = (scope_id = ''))) WITHOUT ROWID;
+CREATE TRIGGER memory_scope_forward BEFORE UPDATE ON memory_scope_state
+  WHEN NEW.deletion_watermark < OLD.deletion_watermark OR NEW.revision < OLD.revision
+  BEGIN SELECT RAISE(ABORT, 'scope watermark cannot go back'); END;
 CREATE TABLE memory_grant_revocation (grant_kind TEXT NOT NULL, subject TEXT NOT NULL, object TEXT NOT NULL, revoked_by TEXT NOT NULL,
   revoked_at_ms INTEGER NOT NULL, origin TEXT NOT NULL CHECK (origin IN ('home', 'm1')), PRIMARY KEY (grant_kind, subject, object)) WITHOUT ROWID;
 CREATE TRIGGER memory_grant_not_revoked BEFORE INSERT ON memory_grant
@@ -1907,7 +1962,8 @@ CREATE TABLE private_derived_mark (mark_id TEXT PRIMARY KEY, device_id TEXT NOT 
 CREATE TABLE buddy (buddy_id TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE persona (persona_id TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE repo_binding (repo_id TEXT NOT NULL, device_id TEXT NOT NULL, trusted_root_oid TEXT NOT NULL, object_format TEXT NOT NULL,
-  body TEXT NOT NULL, PRIMARY KEY (repo_id, device_id)) WITHOUT ROWID;
+  canonical_root TEXT NOT NULL CHECK (canonical_root <> ''), baseline_commit TEXT NOT NULL CHECK (length(baseline_commit) IN (40, 64)),
+  verified_at_ms INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (repo_id, device_id)) WITHOUT ROWID;
 CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
   target TEXT NOT NULL, allowed INTEGER NOT NULL, reason TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'home');
 
@@ -1962,16 +2018,61 @@ CREATE TRIGGER restore_charge_bound BEFORE INSERT ON restore_resolution WHEN NEW
   BEGIN SELECT RAISE(ABORT, 'charge cannot exceed the unaccounted units'); END;
 CREATE TRIGGER restore_reconcile_ready BEFORE UPDATE ON restore_stage WHEN NEW.reconcile_stage_committed = 1 AND OLD.reconcile_stage_committed = 0
     AND EXISTS (SELECT 1 FROM restore_item i LEFT JOIN restore_resolution r USING (restore_instance_id, item_kind, item_id, generation_key)
-      WHERE i.restore_instance_id = NEW.restore_instance_id AND i.blocking = 1 AND r.resolution IS NULL)
+      WHERE i.restore_instance_id = NEW.restore_instance_id AND i.blocking = 1 AND r.resolution IS NULL
+      UNION ALL SELECT 1 FROM budget_allowance WHERE state <> 'settled' UNION ALL SELECT 1 FROM budget_request WHERE state <> 'settled')
   BEGIN SELECT RAISE(ABORT, 'reconcile cannot commit: unresolved items'); END;
+-- 扫描完成前：不得再有 open 子额度或 held 请求，且每个未知额度都已有本实例的条目
+CREATE TRIGGER restore_scan_ready BEFORE UPDATE ON restore_stage WHEN NEW.items_scanned = 1 AND OLD.items_scanned = 0
+    AND (EXISTS (SELECT 1 FROM budget_allowance WHERE state = 'open') OR EXISTS (SELECT 1 FROM budget_request WHERE state = 'held')
+      OR EXISTS (SELECT 1 FROM budget_remainder b WHERE b.state = 'cost_unknown' AND b.remainder <> 0 AND NOT EXISTS (SELECT 1 FROM restore_item i
+        WHERE i.restore_instance_id = NEW.restore_instance_id AND i.item_kind = 'billing_allowance' AND i.item_id = b.sub_allowance_id))
+      OR EXISTS (SELECT 1 FROM budget_request r WHERE r.state = 'unknown' AND NOT EXISTS (SELECT 1 FROM restore_item i
+        WHERE i.restore_instance_id = NEW.restore_instance_id AND i.item_kind = 'billing' AND i.generation_key = r.sub_allowance_id || ':' || r.request_id)))
+  BEGIN SELECT RAISE(ABORT, 'scan cannot commit: allowance not frozen'); END;
+CREATE TRIGGER restore_scan_once BEFORE UPDATE ON restore_stage
+  WHEN OLD.items_scanned = 1 AND NEW.items_scanned = 0 AND NEW.restore_instance_id = OLD.restore_instance_id
+  BEGIN SELECT RAISE(ABORT, 'scan cannot be repeated'); END;
+CREATE TRIGGER restored_allowance_needs_proof BEFORE UPDATE OF state ON budget_allowance WHEN NEW.state = 'settled' AND OLD.state <> 'settled'
+    AND EXISTS (SELECT 1 FROM restore_stage s JOIN restore_item i USING (restore_instance_id)
+      LEFT JOIN restore_resolution r USING (restore_instance_id, item_kind, item_id, generation_key)
+      WHERE s.id = 1 AND i.item_kind IN ('billing', 'billing_allowance') AND i.item_id = NEW.sub_allowance_id AND r.resolution IS NULL)
+  BEGIN SELECT RAISE(ABORT, 'allowance cannot settle: unresolved items'); END;
 
 -- 只覆盖非私密数据；私密迁移的摘要、计数与逐行记录只在 private.db
-CREATE TABLE import_run (source_binding_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, shared_export_sha256 TEXT NOT NULL, last_batch_no INTEGER NOT NULL DEFAULT 0,
+CREATE TABLE import_run (source_binding_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, shared_export_digest BLOB NOT NULL CHECK (length(shared_export_digest) = 32), last_batch_no INTEGER NOT NULL DEFAULT 0,
   stage TEXT NOT NULL CHECK (stage IN ('frozen', 'private_done', 'home_copied', 'verified', 'switched', 'erased')), shared_counts_json TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE import_row (source_binding_id TEXT NOT NULL REFERENCES import_run(source_binding_id),
-  source_table TEXT NOT NULL CHECK (source_table IN ('m1_memory', 'm1_memory_proposal', 'm1_policy', 'm1_audit', 'm1_buddy', 'm1_persona', 'm1_binding', 'm1_graph', 'm1_merge_ledger', 'm1_budget_ledger')),
+  source_table TEXT NOT NULL CHECK (source_table IN ('m1_memory', 'm1_memory_proposal', 'm1_policy', 'm1_audit', 'm1_buddy', 'm1_persona', 'm1_binding', 'm1_graph', 'm1_merge_ledger', 'm1_budget_ledger',
+    'm1_scrub', 'm1_memory_revision')), -- 末两种每个共享范围一行，source_row_id 为范围键，只记拆分后的值
   source_row_id TEXT NOT NULL, source_version INTEGER NOT NULL, entry_digest BLOB NOT NULL, disposition TEXT NOT NULL, target_id TEXT,
   PRIMARY KEY (source_binding_id, source_table, source_row_id, source_version)) WITHOUT ROWID;
+CREATE TABLE import_batch (source_binding_id TEXT NOT NULL REFERENCES import_run(source_binding_id), batch_no INTEGER NOT NULL CHECK (batch_no >= 1),
+  batch_digest BLOB NOT NULL CHECK (length(batch_digest) = 32), entry_count INTEGER NOT NULL CHECK (entry_count BETWEEN 0 AND 256),
+  is_last INTEGER NOT NULL CHECK (is_last IN (0, 1)), receipt_json TEXT NOT NULL, PRIMARY KEY (source_binding_id, batch_no),
+  CHECK (entry_count > 0 OR is_last = 1)) WITHOUT ROWID;
+CREATE UNIQUE INDEX import_batch_last ON import_batch (source_binding_id) WHERE is_last = 1;
+CREATE TABLE import_checkpoint (source_binding_id TEXT PRIMARY KEY REFERENCES import_run(source_binding_id),
+  checkpoint_digest BLOB NOT NULL CHECK (length(checkpoint_digest) = 32), entry_count INTEGER NOT NULL CHECK (entry_count >= 0),
+  batch_count INTEGER NOT NULL CHECK (batch_count >= 1), policy_snapshot_complete INTEGER NOT NULL CHECK (policy_snapshot_complete = 1),
+  totals_json TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE import_checkpoint_scope (source_binding_id TEXT NOT NULL REFERENCES import_checkpoint(source_binding_id),
+  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user', 'project', 'task')), scope_id TEXT NOT NULL,
+  live_count INTEGER NOT NULL CHECK (live_count >= 0), tombstone_count INTEGER NOT NULL CHECK (tombstone_count >= 0),
+  proposal_count INTEGER NOT NULL CHECK (proposal_count >= 0), deletion_watermark INTEGER NOT NULL CHECK (deletion_watermark >= tombstone_count),
+  revision_base INTEGER NOT NULL CHECK (revision_base = 1 + live_count + tombstone_count + proposal_count),
+  PRIMARY KEY (source_binding_id, scope_kind, scope_id), CHECK ((scope_kind = 'user') = (scope_id = ''))) WITHOUT ROWID;
+CREATE TRIGGER import_run_verified BEFORE UPDATE OF stage ON import_run WHEN NEW.stage IN ('verified', 'switched', 'erased')
+    AND NOT EXISTS (SELECT 1 FROM import_checkpoint c WHERE c.source_binding_id = NEW.source_binding_id
+      AND c.batch_count = (SELECT count(*) FROM import_batch b WHERE b.source_binding_id = c.source_binding_id)
+      AND c.batch_count = (SELECT b.batch_no FROM import_batch b WHERE b.source_binding_id = c.source_binding_id AND b.is_last = 1)
+      AND c.entry_count = (SELECT coalesce(sum(b.entry_count), 0) FROM import_batch b WHERE b.source_binding_id = c.source_binding_id)
+      AND c.entry_count = (SELECT count(*) FROM import_row r WHERE r.source_binding_id = c.source_binding_id
+        AND r.source_table NOT IN ('m1_scrub', 'm1_memory_revision'))
+      AND EXISTS (SELECT 1 FROM import_checkpoint_scope s WHERE s.source_binding_id = c.source_binding_id AND s.scope_kind = 'user')
+      AND NOT EXISTS (SELECT 1 FROM import_checkpoint_scope s LEFT JOIN memory_scope_state m USING (scope_kind, scope_id)
+        WHERE s.source_binding_id = c.source_binding_id
+          AND (m.revision IS NULL OR m.revision < s.revision_base OR m.deletion_watermark < s.deletion_watermark)))
+  BEGIN SELECT RAISE(ABORT, 'import cannot be verified: checkpoint mismatch'); END;
 CREATE TABLE migration_quarantine (item_kind TEXT NOT NULL, source_key TEXT NOT NULL, reason TEXT NOT NULL, payload_json TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL, resolution TEXT, resolved_by TEXT, resolved_at_ms INTEGER, PRIMARY KEY (item_kind, source_key),
   CHECK ((resolution IS NULL) = (resolved_at_ms IS NULL))) WITHOUT ROWID;
@@ -2126,10 +2227,11 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | `m1_policy` | `buddy_reads_project`、`buddy_reads_user`、`plugin_shows_project` | `memory_grant` | 只迁现存行。**缺失行表示已撤权，禁止由默认种子补回**；审计中可查到的撤权另写入 `memory_grant_revocation` |
 | `m1_audit` | 目标属于私密域或无法判断 | `private_audit` | 不上传 |
 | `m1_audit` | 其他 | `audit`，`origin='m1'` | 只作记录，不据此恢复授权 |
-| `m1_scrub`、`m1_memory_revision` | 全部 | 两侧擦除水位与修订起点 | `pending_gen > done_gen` 时先完成擦除 |
+| `m1_scrub`、`m1_memory_revision` | 全部 | 按范围拆成 Home 与 `private.db` 两侧各自的水位与修订起点 | `pending_gen > done_gen` 时先完成擦除；**合并计数器的原值不进入 Home**，拆分规则见下 |
 | `m1_buddy`、`m1_persona` | 全部 | `buddy`、`persona` | 保留版本；引用私密正文的字段先剥离 |
 | `m1_config` | 主题、布局 | 本机偏好文件 | 不属于 Home |
-| `m1_binding` | 全部 | `repo_binding` | 重验仓库身份；失败则不迁 |
+| `m1_binding` | 有仓库且重验通过 | `repo_binding` | 以 `M1RepoBindingEntry` 携带；规则见下 |
+| `m1_binding` | 无仓库、无提交，或重验失败 | 本机隔离区 | 不上传；在新引擎中重新绑定 |
 | `m1_graph` + 子表 | `merged`、`handed_off`、`failed` | 本机只读归档 | `import_row` 只记 ID、状态与摘要 |
 | `m1_graph` + 子表 | `ready_to_integrate`、`paused`、`conflict`，无活进程 | 本机只读归档 | 标记「需在新引擎重新提交」，旧审批作废 |
 | `m1_graph` | `running`、`merging`，或存在 `m1_process` 行 | **阻止迁移** | 先由旧引擎停止并结算 |
@@ -2145,8 +2247,9 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 
 **远端 Home。** 旧库所在机器是 `PairedRemoteReplica` 时，不能直接写 `HomeDb`：私密部分照常留在本机；非私密条目用专用命令 `ImportM1NonPrivateBatch` 导入。**不得改用 `ProposeMemory`**：它不能携带墓碑水位、原版本、撤权与已决提案，改用它会让已删除的内容重新成为待批提案。`EmbeddedHome` 的本机导入调用同一个 Home 函数，规则相同。
 
-1. **授权与顺序**：仅在线；设备须有 `Manage` 角色，用户在本机看到各表条数与 `shared_export_sha256` 并确认后才发送。首批建立 `import_run`，绑定 `(source_binding_id, shared_export_sha256, 设备)`；之后任一项不同即拒绝。批次从 1 连续编号，每批不超过 256 条且编码后不超过 512 KiB，整批一个事务，任一条非法则全批拒绝。
-2. **逐行幂等**：键为 `(source_binding_id, source_table, source_row_id, source_version)`，另存 `entry_digest`。相同键与摘要返回原处置，不重复写；相同键而摘要不同返回 `ID_REUSED`。因此断线后用新 `command_id` 重发也安全。
+1. **授权与顺序**：仅在线；设备须有 `Manage` 角色，用户在本机看到各表条数与 `shared_export_digest` 并确认后才发送。首批建立 `import_run`，绑定 `(source_binding_id, shared_export_digest, 设备)`；之后任一项不同即拒绝。批次从 1 连续编号，每批不超过 256 条且编码后不超过 512 KiB，整批一个事务，任一条非法则全批拒绝。
+2. **逐行幂等**：键为 `(source_binding_id, source_table, source_row_id, source_version)`，另存 `entry_digest`。相同键与摘要返回原处置，不重复写；相同键而摘要不同返回 `ID_REUSED`。旧表没有版本列的行（授权、审计、绑定、归档索引）`source_version` 固定为 1。
+   **逐批幂等**：`import_batch` 保存 `(source_binding_id, batch_no, batch_digest)` 与原回执。已提交的批次以相同摘要重发时，**不论 `command_id` 是否相同、阶段是否已推进**，只返回原回执，不改动任何行、水位或阶段；同号不同摘要返回 `ID_REUSED`；新批次号须为 `last_batch_no + 1`，否则返回 `VERSION_CONFLICT`。
 3. **保真规则：**
 
    | 来源 | 保留 | 冲突处理 |
@@ -2158,10 +2261,38 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
    | 现行授权 | 授权种类、主体、对象、授权人、时间 | Home 已有撤权记录时**撤权优先** |
    | 撤权 | 来自审计 `policy_revoke` 且当前无对应行的条目 | 写入 `memory_grant_revocation`；默认种子与以后的导入都不得补回，只有管理员新授权可以解除 |
 
-4. **末批**（`last = true`）附各表总数，以及 `policy_snapshot_complete = true`：列出的授权就是全部现行授权，未列出者一律视为未授予。Home 将总数与 `import_row` 核对，一致才把阶段推进到 `verified`；不一致则停在原阶段并返回 `INVALID_MESSAGE`。
-5. **私密内容不得进入该命令。** 线上类型没有 `BuddyPrivate` 取值；发送端先按 `scope` 分流，并对无法判断的行整行隔离。发送端只向本机界面报告「有条目留在本机」，不向 Home 发送其数量。
+4. **仓库绑定。** 发送端在取得旧库独占锁后重新打开 `canonical_root`，逐项比对规范路径、`(dev, ino)`、共用 Git 目录与最早根提交，全部相同才生成条目。Home 看不到该磁盘，因此只核对：设备取自 mTLS 身份而非条目；`object_format` 与 OID 长度相符；`repo_id` 若已登记，`trusted_root_oid` 与 `object_format` 必须一致，否则全批拒绝。Home 已有同一 `(repo_id, device_id)` 时保留 Home 的行；同一仓库有多个旧目录时取 `current = 1` 者，否则取最近绑定者，其余记为 `superseded`。**导入绑定不等于授权执行**：派发时仍按 §3.11 冻结根、由 Runner 重验。
+5. **检查点与末批。** 末批（`last = true`）必须带 `M1ImportCheckpoint`；没有任何共享条目时，也要发送一个 `entries` 为空的末批。`shared_export_digest = SHA256("wovra/m1-shared-export/v1\0" || 按序拼接的全部 batch_digest || checkpoint_digest)`，`checkpoint_digest` 覆盖检查点的确定性编码。Home 在末批事务内依次：
+   - 由 `import_batch` 与检查点重算 `shared_export_digest`；核对批次数、条目总数、各表总数，以及每个范围的有效、墓碑、提案条数；
+   - 写入 `import_checkpoint`、每个范围一行 `import_checkpoint_scope`，并在 `import_row` 为每个范围各记一行 `m1_scrub` 与 `m1_memory_revision`；
+   - 更新 `memory_scope_state`：`deletion_watermark` 加上检查点的值，`revision` 取 `max(当前值, revision_base) + 1`。不同来源的删除序号不可比较，因此相加而不取最大值；检查点主键保证只加一次；
+   - 授权快照完整时，未列出者一律视为未授予；
+   - 全部一致才把阶段推进到 `verified`，`import_run_verified` 触发器再核对一次。任一不符则整批回滚，返回 `INVALID_MESSAGE`。
+6. **私密内容不得进入该命令。** 线上类型没有 `BuddyPrivate` 取值，检查点也只列 `user`、`project`、`task` 范围；发送端先按 `scope` 分流，并对无法判断的行整行隔离。发送端只向本机界面报告「有条目留在本机」，不向 Home 发送其数量。
 
-切换流程：取得 `engine.lock` 并停止旧写者 → 检查阻止项 → 生成一致副本（加密、只留本机）→ 写 `private.db`、校验并在其中记账 → 写 `HomeDb` 并校验 → 核对各表计数、摘要与墓碑 → 提交 `switched` → 安全擦除旧库、WAL 与临时副本 → 提交 `erased`。每步以 `import_run.stage` 续跑；`import_row` 主键防止重复导入。提交 `switched` 后禁止回到旧库写入。
+**合并计数器的拆分。** 旧 `m1_memory_revision.revision` 在记忆、提案与授权表的每次写入时加一，`m1_scrub.pending_gen / done_gen` 在每次删除时加一（`m1/memory.rs:42-61`、`:796-800`），**都把私密与共享写入混在一起，无法从数值反推两边各占多少**。直接上传原值，或上传带空档的旧 `scrub_gen`、审计 ID，都会泄漏私密域的活动量，因此两侧重新起算：
+
+| 项目 | Home（非私密） | `PrivateMemoryDb`（只在本机） |
+| --- | --- | --- |
+| 修订起点 | 每个范围 `revision_base = 1 + 该范围导出的有效、墓碑与提案行数`；授权不计入，由快照完整标记覆盖 | 原 `revision` 的完整值，不小于任何旧值；存入 `private_import_run` 密文 |
+| 删除水位 | 每个范围的非私密删除数：墓碑行与可确定归属的共享 `memory_delete` 审计按记忆 ID 去重后计数。`shared_scrub_gen` 按旧 `scrub_gen` 的先后在该范围内从 1 连续重编 | `erased_through_gen = 原 done_gen` |
+| 无法判断归属的删除 | 不上传，也不计入 | 计入本机，并在本机界面提示 |
+| 切换后 | 按范围独立递增 | 独立递增；两侧数值不可比较，也不得合并 |
+
+若旧库的全局水位非零、但找不到任何共享删除，各范围水位必须为 0，**不得用全局值代填**。
+
+**导入用例（M4 必须自动化）：**
+
+| 情形 | 必须成立 |
+| --- | --- |
+| 空共享导出：`entries` 为空，`user` 范围三项条数为 0、`deletion_watermark = 3` | 单个末批即可进入 `verified`；Home 水位增加 3，不生成任何记忆 |
+| 缺少检查点、末批，或条目总数不符 | 不能进入 `verified`，可续传 |
+| 末批已提交但 ACK 丢失，以新 `command_id` 重发 | 返回原回执；水位仍只增加 3，阶段与行数不变 |
+| 同一批次号换了内容 | `ID_REUSED`，不改动已有数据 |
+| 旧库只有私密删除 | 上传的水位与审计 ID 中看不出其存在 |
+| 仓库目录已移动或根提交不符 | 本机隔离，不产生 `repo_binding` 条目 |
+
+切换流程：取得 `engine.lock` 并停止旧写者 → 检查阻止项 → 生成一致副本（加密、只留本机）→ 写 `private.db`、校验并在其中记账 → 写 `HomeDb` 并校验 → 核对各表计数、摘要与墓碑 → 提交 `switched` → 安全擦除旧库、WAL 与临时副本 → 提交 `erased`。每步以 `import_run.stage` 续跑；`import_row` 与 `import_batch` 主键防止重复导入。提交 `switched` 后禁止回到旧库写入。
 
 ### 5.5 `BuddyPrivate` 的注入、撤权与来源规则
 
@@ -2287,7 +2418,37 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | 6 | 恢复前全部 `attempt` 与作业已转停止待证，槽位与路径锁已还原 | 同上 |
 | 7 | **本实例的核销阶段已提交**：`stage = 'reconciled'`、`reconcile_stage_committed = 1`，且 `reconciled_instance_id` 等于当前 `restore_instance_id` | 同上；**没有未核销项不等于核销已执行** |
 
-**核销阶段必须单独提交。** `home.restore.reconcile` 依次应用撤权日志、清空旧邀请、核对删除水位、校验对象闭包、还原停机待证，再扫描生成 `restore_item`；每步完成才置对应标记，并记下所用的撤权与删除水位。全部标记为 1 且没有未核销的阻断项时，才在一个事务内写入 `reconcile_stage_committed = 1` 与实例 ID。它是 `RESTORED_ISOLATED` 内的 Home 内部阶段，不改变线上 `HomeMode`。扫描未执行、中途崩溃或标记来自上一次恢复，都不能激活；重新恢复会生成新的 `restore_stage` 行，全部标记归零。
+**核销阶段必须单独提交。** `home.restore.reconcile` 依次应用撤权日志、清空旧邀请、核对删除水位、校验对象闭包、还原停机待证，**再把全部 `open` 子额度转为 `cost_unknown`**，最后扫描生成 `restore_item`；每步完成才置对应标记，并记下所用的撤权与删除水位。全部标记为 1 且没有未核销的阻断项时，才在一个事务内写入 `reconcile_stage_committed = 1` 与实例 ID。它是 `RESTORED_ISOLATED` 内的 Home 内部阶段，不改变线上 `HomeMode`。扫描未执行、中途崩溃或标记来自上一次恢复，都不能激活；重新恢复会生成新的 `restore_stage` 行，全部标记归零。
+
+**`open` 子额度一律先冻结。** 备份中的 `open` 只说明 Home 当时还没收到结算：Runner 可能在备份前后已经花费，而请求行、用量事件都没有送达。因此**没有请求行不等于没有花费**，不得按未使用释放。转换、枚举与 `items_scanned = 1` 在同一个事务内完成；`(attempt_id, allowance_gen)` 只冻结一次，中断后要么全部重来，要么全部已生效：
+
+```sql
+-- restore scan：全部语句以 items_scanned = 0 为前提，重放不产生任何变化
+BEGIN IMMEDIATE;
+UPDATE budget_request SET state = 'unknown' WHERE state = 'held' AND EXISTS (SELECT 1 FROM restore_stage WHERE id = 1 AND items_scanned = 0);
+UPDATE budget_allowance SET state = 'cost_unknown' WHERE state = 'open' AND EXISTS (SELECT 1 FROM restore_stage WHERE id = 1 AND items_scanned = 0);
+INSERT INTO restore_item (restore_instance_id, item_kind, item_id, generation_key, blocking, max_units, detail_json)
+  SELECT s.restore_instance_id, 'billing', r.sub_allowance_id, r.sub_allowance_id || ':' || r.request_id, 1, r.held_units, '{}'
+  FROM restore_stage s JOIN budget_request r ON r.state = 'unknown' WHERE s.id = 1 AND s.items_scanned = 0;
+INSERT INTO restore_item (restore_instance_id, item_kind, item_id, generation_key, blocking, max_units, detail_json)
+  SELECT s.restore_instance_id, 'billing_allowance', b.sub_allowance_id, b.attempt_id || ':' || b.allowance_gen, 1, b.remainder, '{}'
+  FROM restore_stage s JOIN budget_remainder b ON b.state = 'cost_unknown' AND b.remainder <> 0 WHERE s.id = 1 AND s.items_scanned = 0; -- 负数违反 CHECK，整体回滚
+UPDATE budget_allowance SET state = 'settled', used_units = granted_units WHERE state = 'cost_unknown'
+  AND EXISTS (SELECT 1 FROM restore_stage WHERE id = 1 AND items_scanned = 0)
+  AND sub_allowance_id IN (SELECT sub_allowance_id FROM budget_remainder WHERE remainder = 0 AND open_requests = 0); -- 已证实用尽
+-- 其他种类（effect、publish、intent 等）也在此处写入 restore_item
+UPDATE restore_stage SET items_scanned = 1 WHERE id = 1 AND items_scanned = 0;
+COMMIT;
+```
+
+| 恢复时的状态（额度 100） | 冻结结果 | 激活 |
+| --- | --- | --- |
+| `open`，没有请求行 | `billing_allowance` 100 | 核销前阻断 |
+| `open`，已结算 30，未知请求 50 | `billing` 50 与 `billing_allowance` 20 | 两项都核销前阻断 |
+| `open`，`used_units = 40`，没有请求行 | `billing_allowance` 60 | 核销前阻断 |
+| `open`，请求已结算满 100 | 直接 `settled`，不生成条目 | 不因此阻断 |
+| 扫描事务提交前崩溃 | 全部回滚，仍为 `open` | 阻断；重跑后只冻结一次 |
+| 核销一项后崩溃 | 冻结值与已写核销都保留，重跑扫描不重算 | 剩余项核销前阻断 |
 
 **阻断与非阻断。** 恢复完成时，由 Home 扫描全库生成 `restore_item`，操作者不能删除条目或修改分类：
 
@@ -2295,7 +2456,7 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 | --- | --- | --- |
 | 外部作用 | `effect`：`SENDING`、`UNKNOWN` | **阻断** |
 | 费用（请求） | `billing`：每个 `held` / `unknown` 请求一项 | **阻断** |
-| 费用（子额度） | `billing_allowance`：`cost_unknown` 子额度中**没有任何请求能解释的剩余部分**，每个子额度一项 | **阻断** |
+| 费用（子额度） | `billing_allowance`：`cost_unknown` 子额度（含由 `open` 转来的）中**没有任何请求能解释的剩余部分**，每个子额度一项 | **阻断** |
 | 发布 | `publish`：`outcome` 为空或 `INDETERMINATE` | **阻断** |
 | 意图 | `intent`：已消费许可但没有结果、已提交但未确认执行的动作 | **阻断** |
 | 未登记的种类、无法解析的条目 | 任意 | **阻断**（默认值） |
@@ -2307,7 +2468,7 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
 - **父额度与请求不得重复计费。** 扫描时按下式冻结剩余部分，写入 `billing_allowance` 项的 `max_units`：
 
   ```text
-  remainder = granted_units − Σ(已结算请求的 final_units) − Σ(held / unknown 请求的 held_units)
+  remainder = granted_units − max(used_units, Σ(已结算请求的 final_units)) − Σ(held / unknown 请求的 held_units)
   ```
 
   | 例：`granted = 100`，已结算 30，一个未知请求占用 50 | `max_units` | 全部选 `charged_max` 后 |
@@ -2315,16 +2476,17 @@ CREATE TABLE private_import_row (source_binding_id TEXT NOT NULL REFERENCES priv
   | `billing`（该请求） | 50 | 计 50 |
   | `billing_allowance`（该子额度） | 100 − 30 − 50 = 20 | 计 20；合计 30 + 50 + 20 = 100，**恰为上限，不超出** |
 
-  `remainder = 0` 时不生成子额度项，子额度随最后一个请求核销而结清；为负视为数据损坏，拒绝恢复。`cost_unknown` 且从未登记请求时，剩余部分即全部未用额度。
+  `remainder = 0` 时不生成子额度项，子额度随最后一个请求核销而结清，没有未知请求时在扫描事务内直接结清；为负视为数据损坏，拒绝恢复。`cost_unknown` 且从未登记请求时，剩余部分即全部未用额度。
 - **核销与记账同一事务**：写入证据、`charged_units`、请求终态、子额度 `used_units`、父账户 `reserved_units → used_units`；`restore_resolution` 主键保证每项只计一次，重放返回原结果。`happened` 填实际金额，`absent` 填 0，都不得超过 `max_units`。该子额度全部项目核销后置 `settled`，余款才释放。
-- 激活检查即下列查询结果为 0，与状态切换在同一事务内。第一部分统计未核销的阻断项，第二部分在核销阶段未为**当前实例**提交时加 1：
+- 激活检查即下列查询结果为 0，与状态切换在同一事务内。第一部分统计未核销的阻断项，第二部分在核销阶段未为**当前实例**提交时加 1；第三部分直接统计未结算的子额度与请求，即使扫描漏项也会阻断：
 
 ```sql
 SELECT (SELECT count(*) FROM restore_item i JOIN restore_stage s ON s.id = 1 AND s.restore_instance_id = i.restore_instance_id
     LEFT JOIN restore_resolution r USING (restore_instance_id, item_kind, item_id, generation_key)
     WHERE i.blocking = 1 AND r.resolution IS NULL)
   + (SELECT NOT EXISTS (SELECT 1 FROM restore_stage s JOIN restore_isolation_proof p USING (restore_instance_id)
-    WHERE s.id = 1 AND s.stage = 'reconciled' AND s.reconcile_stage_committed = 1 AND s.reconciled_instance_id = s.restore_instance_id));
+    WHERE s.id = 1 AND s.stage = 'reconciled' AND s.reconcile_stage_committed = 1 AND s.reconciled_instance_id = s.restore_instance_id))
+  + (SELECT count(*) FROM budget_allowance WHERE state <> 'settled') + (SELECT count(*) FROM budget_request WHERE state <> 'settled');
 ```
 
 **`RestrictedReenrollStage`** 只在 `RESTORED_ISOLATED` 内可用，只允许：生成新邀请、批准设备重新配对、签发新设备证书、轮换 Home 注册凭证与 `device_route_ticket`、撤销设备。**不允许**读取或同步任何会话与记忆、提交命令、派单、审批、发布、修改策略，也不允许打开 U4 或订阅出口开关。重新注册的设备在激活前只能得到 `Welcome(mode = RESTORED_ISOLATED)`。
@@ -2377,7 +2539,7 @@ SELECT (SELECT count(*) FROM restore_item i JOIN restore_stage s ON s.id = 1 AND
 | S17 | 执行与验证目录 nonce 都由 Home 签发 | 需要可比较的值；自行生成无法保证不重复 |
 | S18 | 新增 `MarkPrivateDerived`、`PrivateHolderRenew` 及其响应 | 远端副本没有 `HomeDb`，需要仅含元数据的注入前确认与撤权回执。Home 因此知道哪台设备持有哪个 Buddy 的私密域 |
 | S19 | 角色按 `(account, workspace, binding)` 记录，缺失时一律要求显式登记 | 全局角色文件与现有目录分区不符，且会误升为本机 Home |
-| S20 | 恢复阻断项不能以冻结代替核销；费用允许按上限计入 | ADR §3.3 要求全部结清；费用按上限计入只会多算。子额度只核销请求无法解释的剩余部分，避免重复计费；核销阶段单独落盘，激活时必查 |
+| S20 | 恢复阻断项不能以冻结代替核销；费用允许按上限计入 | ADR §3.3 要求全部结清；费用按上限计入只会多算。子额度只核销请求无法解释的剩余部分，避免重复计费；核销阶段单独落盘，激活时必查。备份中的 `open` 子额度一律先按费用未知冻结，因为 Runner 用量可能从未送达 |
 | S21 | 无法证明从未派发的 v1 验证行进入隔离 | 新建行与重置行逐列相同，不能猜测 |
 | S22 | `InputRead` 覆盖的旧输入也迁为 `UNCERTAIN` | 它不是引擎消费证明；宁可请用户核对。核对入口为 `ResolveUncertainInput`，含没有投递行的旧输入 |
 | S23 | 旧任务载荷与旧提交端点直接停用，不做兼容补全 | 缺省值会放宽路径与历史访问权限 |
@@ -2386,6 +2548,7 @@ SELECT (SELECT count(*) FROM restore_item i JOIN restore_stage s ON s.id = 1 AND
 | S26 | 撤销一个 Buddy 时同时更换设备主密钥并重新包裹其余密钥 | 仅删行无法保证旧的包裹副本不可用；其余 Buddy 的正文不必重写 |
 | S27 | 远端迁移使用需 `Manage` 角色的专用导入命令，已生效的共享记忆保留原版本，不重新审批 | 重新提案会丢失墓碑、撤权与已决状态；导入前由用户在本机确认清单 |
 | S28 | `LeadOutcome` 只以最近 `LeaseAck.task_rev` 接纳，签发版本改名 `launch_task_rev` 仅作审计 | 签发后版本必然推进，同一字段不能同时表示两者 |
+| S29 | 旧库合并的修订号与删除代次不上传原值；Home 侧按共享范围重新起算，本机私库保留原值 | 原计数器混有私密写入，原值或空档都会泄漏私密活动量 |
 
 ## 9. macOS MBP 原始探针样本与结论
 
@@ -2686,12 +2849,14 @@ WKWebView 探针（Swift 小程序，非 Tauri 应用）：
 - 睡眠唤醒、断电、磁盘写满、真实 `m1.db` 迁移。
 - Tauri 应用构建、公证、自动更新，以及 G1–G4、G6。
 
-契约文本另经机器检查（r3）：§3 增量合入现有 proto 后可由仓库所用的 `protox` 0.10 编译；§1.2 通过 `tsc --noEmit --strict`；§5 与 §6.3 的四个 SQL 块在 v1 表结构之上、`foreign_keys = ON` 时执行通过（SQLite 3.54.0，仓库内置为 3.55.0），外键与完整性检查无异常。用内存库实测的约束包括：
+契约文本另经机器检查（r4）：§3 增量合入现有 proto 后可由仓库所用的 `protox` 0.10 编译；§1.2 通过 `tsc --noEmit --strict`；§5 与 §6.3 的五个 SQL 块在 v1 表结构之上、`foreign_keys = ON` 时执行通过（SQLite 3.54.0，仓库内置为 3.55.0），外键与完整性检查无异常。用内存库实测的约束包括：
 
 - 把已有 `task_publish` 行的 `task_id` 改指图任务被拒，`UPDATE`、`INSERT OR REPLACE` 与 `UPSERT` 三种写法均如此；没有回执、回执失败、作业未结算、代次或候选不符、任务未成功、图已重规划时，写入发布授权均被拒；
 - 停机未证实时，释放槽位、释放路径锁、结算与重派均被拒；只有以 `release` 或 `operator` 解除后才可继续；
 - 没有投递行的旧输入可裁决并替换；过期投递号与重复裁决被拒；同一输入由尝试 A 转交 B；
 - 未提交核销阶段、标记来自旧恢复实例或仍有未核销项时，激活查询不为 0；父额度只计剩余部分，超额与重复计费被拒；
+- 恢复出的 `open` 100 单位子额度在没有请求行、已有部分用量、扫描或核销中断三种情形下，未核销前激活查询始终大于 0；重跑扫描不改变冻结值；
+- 空共享导出携带非零删除水位可通过核对；末批重放不重复累加水位；缺批、条目数不符时不能进入 `verified`；仓库绑定与每个范围的检查点行可写入；
 - 撤销 Buddy A 的密钥后，B 的密钥与密文仍在；v1 验证行按三类迁移且无 `NOT NULL` 错误。
 
 这些检查只说明文本自洽，**不代表功能已实现**；§4.5 的崩溃重启用例、§5.3 的密钥销毁与钥匙串操作、`task_rev` 与 U4 的三处判定都没有可运行的实现，须在 M4 编码时自动化。
@@ -2801,3 +2966,12 @@ Summary Verdicts:
 | 7 | P1 | 子额度没有代次标识且可能重复计费；核销阶段未落盘（#7） | §6.3 `billing_allowance` / 剩余部分公式 / 核销阶段、§5.2 `restore_stage`、S20 | 父子两项都按上限计入时总额恰为额度；没有未核销项但未执行核销时不能激活 |
 | 8 | P1 | 外置快照正文没有读取归属；两种包名称不一致（#10、#13） | §4.4 (e) 与槽对应表、§3.5 `FeedObjectGrant`、§5.2 `feed_object_grant`、§5.6 | 跨设备、跨 feed、旧代次、过期许可读取被拒；超限尾块可完整读回；槽、结果与边表种类一致 |
 | 9 | P1 | `LeadOutcome.task_rev` 含义矛盾（#11） | §3.4 `launch_task_rev`、§3.11 版本规则、S28 | 5 → 6 → 7 正常推进后以 7 接纳；以 5 提交、暂停后以旧值提交均被拒 |
+
+### 11.3 第三轮：r3（`707f10e`），`FAIL`（0 P0 / 2 P1）
+
+复审确认 §11.2 的第 1–5、8、9 项在契约层面闭合，第 6、7 项继续处置如下。
+
+| # | 级别 | 问题（对应第二轮编号） | 处置位置 | M4 起须有的验收用例 |
+| --- | --- | --- | --- | --- |
+| 1 | P1 | 远端导入缺少仓库绑定、按范围的删除水位与修订起点（#6） | §3.5 `M1RepoBindingEntry` / `M1ImportCheckpoint`、§5.2 `import_batch` / `import_checkpoint*` / `memory_scope_state`、§5.4 规则 2、4、5 与计数器拆分、S29 | 空共享导出且水位非零；末批 ACK 丢失后重放；缺批与条目数不符；只有私密删除时不泄漏 |
+| 2 | P1 | 恢复出的 `open` 子额度未被扫描，可在费用未知时激活（#7） | §6.3 扫描事务与激活查询、§5.2 `budget_remainder` / `restore_scan_ready`、S20 | 无请求行、部分用量、扫描中断、核销中断；每种情形核销前均不能激活 |
