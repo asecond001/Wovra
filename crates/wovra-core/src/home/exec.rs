@@ -396,7 +396,7 @@ fn complete(tx: &mut Tx<'_>, d: &Device, m: &v1::Complete) -> Result<(), Reject>
         if m.manifest.is_empty() {
             return Err(Reject::new(ErrorCode::InvalidMessage, "missing artifact manifest"));
         }
-        if x.bound_attempt == a.id && !x.bound_manifest.is_empty() && x.bound_manifest != m.manifest {
+        if x.attempt_manifest_binding(&a.id).is_some_and(|(manifest, _)| manifest != m.manifest) {
             return Err(Reject::new(
                 ErrorCode::VersionConflict,
                 "Complete.manifest does not match bound task manifest",

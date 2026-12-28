@@ -227,11 +227,6 @@ fn prepare_publish(tx: &mut Tx<'_>, t: &Task) {
         return;
     };
     let Some(check) = jobs::passed_verification(tx, t, None) else { return };
-    if check.expected_result_commit.is_empty()
-        || check.receipt.as_ref().is_none_or(|r| r.result_commit != check.expected_result_commit)
-    {
-        return;
-    }
     let gen_before = tx.u().publishes.get(&key).map_or(0, |p| p.integration_gen);
     let p = TaskPublish {
         key,

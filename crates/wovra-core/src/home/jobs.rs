@@ -260,10 +260,7 @@ pub(super) fn queue_verify(tx: &mut Tx<'_>, t: &Task, a: &Attempt) {
     let job_budget = tx.u().policy.as_ref().map_or(0, |p| p.verify_job_budget_units);
     // R4 P0 #6: NEVER fall back to `Complete.manifest` as `expected_result_commit`!
     // Leave empty (deferring assignment) unless an immutable `BindTaskManifest` exists for `(attempt, manifest)`.
-    let expected_commit = if x.bound_attempt == a.id
-        && x.bound_manifest == t.manifest
-        && !x.expected_result_commit.is_empty()
-    {
+    let expected_commit = if x.bound_manifest_matches(&a.id, &t.manifest, &x.expected_result_commit) {
         x.expected_result_commit.clone()
     } else {
         String::new()
@@ -362,21 +359,33 @@ pub(super) fn queue_task_build(tx: &mut Tx<'_>, t: &Task, p: &TaskPublish) {
     queue(tx, j);
 }
 
+/// A passing receipt must still match the task's authoritative producing-attempt binding.
+fn verify_authoritative_manifest_binding(task: &Task, ext: &TaskExt, job: &VerificationJob) -> bool {
+    ext.task == task.id
+        && job.kind == JobKind::NodeVerify
+        && job.task.as_ref() == Some(&task.id)
+        && task.last_attempt.as_ref() == Some(&job.attempt)
+        && job.manifest == task.manifest
+        && ext.bound_manifest_matches(&job.attempt, &job.manifest, &job.expected_result_commit)
+        && job.passed()
+        && job.receipt.as_ref().is_some_and(|r| r.result_commit == job.expected_result_commit)
+}
+
 /// The settled, passing check of exactly the result this task has now.
 pub(super) fn passed_verification(
     tx: &Tx<'_>,
     t: &Task,
     graph: Option<(&str, u64)>,
 ) -> Option<VerificationJob> {
-    let job = tx.u().jobs.values().find(|j| {
-        j.kind == JobKind::NodeVerify
-            && j.passed()
-            && j.task.as_ref() == Some(&t.id)
-            && Some(&j.attempt) == t.last_attempt.as_ref()
-            && j.manifest == t.manifest
-            && j.graph.as_ref().map(|(g, v)| (g.as_str(), *v)) == graph
-    });
-    job.cloned()
+    let ext = tx.u().tasks.get(&t.id)?;
+    tx.u()
+        .jobs
+        .values()
+        .find(|j| {
+            j.graph.as_ref().map(|(g, v)| (g.as_str(), *v)) == graph
+                && verify_authoritative_manifest_binding(t, ext, j)
+        })
+        .cloned()
 }
 
 /// Whether the outcome of this job would still change anything.
@@ -502,12 +511,10 @@ fn current(tx: &Tx<'_>, j: &VerificationJob) -> bool {
     );
     // R4 P0 #6: NodeVerify requires a validated immutable BindTaskManifest binding!
     let manifest_bound = j.kind != JobKind::NodeVerify
-        || (!j.expected_result_commit.is_empty()
-            && j.task.as_ref().and_then(|tid| tx.u().tasks.get(tid)).is_some_and(|x| {
-                x.bound_attempt == j.attempt
-                    && x.bound_manifest == j.manifest
-                    && x.expected_result_commit == j.expected_result_commit
-            }));
+        || j.task
+            .as_ref()
+            .and_then(|tid| tx.u().tasks.get(tid))
+            .is_some_and(|x| x.bound_manifest_matches(&j.attempt, &j.manifest, &j.expected_result_commit));
     j.home_epoch == w.epoch
         && j.policy_generation == w.policy_generation
         && tx.now.mono_ms < j.expires_at
@@ -538,12 +545,9 @@ fn job_ready(tx: &Tx<'_>, j: &VerificationJob) -> bool {
         // R4 P0 #6: Defer NodeVerify assignment until an immutable BindTaskManifest binds
         // `(task, attempt, manifest, expected_result_commit)`!
         if j.kind == JobKind::NodeVerify {
-            let bound_ok = !j.expected_result_commit.is_empty()
-                && u.tasks.get(tid).is_some_and(|x| {
-                    x.bound_attempt == j.attempt
-                        && x.bound_manifest == j.manifest
-                        && x.expected_result_commit == j.expected_result_commit
-                });
+            let bound_ok = u.tasks.get(tid).is_some_and(|x| {
+                x.bound_manifest_matches(&j.attempt, &j.manifest, &j.expected_result_commit)
+            });
             if !bound_ok {
                 return false;
             }
@@ -920,7 +924,17 @@ fn settled(tx: &mut Tx<'_>, j: &VerificationJob) {
         return;
     }
     match (j.kind, &j.task) {
-        (JobKind::NodeVerify, Some(t)) => lifecycle::finish_verification(tx, t, j.task_rev, r.passed),
+        (JobKind::NodeVerify, Some(t)) => {
+            if r.passed
+                && !tx
+                    .task(t)
+                    .zip(tx.u().tasks.get(t))
+                    .is_some_and(|(task, ext)| verify_authoritative_manifest_binding(&task, ext, j))
+            {
+                return;
+            }
+            lifecycle::finish_verification(tx, t, j.task_rev, r.passed);
+        }
         (JobKind::BuildCandidate, Some(_)) if r.passed => {
             if let Some(mut p) = j.publish_key.as_ref().and_then(|k| tx.u().publishes.get(k)).cloned() {
                 p.candidate = r.candidate.clone();

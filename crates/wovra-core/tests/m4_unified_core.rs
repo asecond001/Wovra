@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use wovra_core::{
     Now,
     home::{
-        Access, Action, Candidate, CanonicalEffectRequest, CorePolicy, Decision, Device, EffectKind,
-        EffectSubject, GraphWait, HomeState, HostBinding, Identity, Input, InputDeliveryState, InputRef,
-        InputResolution, IsolationProof, JobKind, JobMessage, JobResult, JobState, LeadBounds, LeadTurn,
-        Limits, PolicyLayer, ProbeOutcome, RemoteOutcome, RepoRoot, ResolveRestored, ResolveUncertainInput,
-        RestoreFacts, RestoreItemKind, RestorePhase, RestoreResolution, Role, TaskSpec, UnifiedAction, Usage,
-        VerifyTemplate, WaitReason, Workspace, binding_digest, plan_digest, validate_plan,
+        Access, Action, Candidate, CanonicalEffectRequest, CloseReason, CorePolicy, Decision, Device,
+        EffectKind, EffectSubject, GraphWait, HomeState, HostBinding, Identity, Input, InputDeliveryState,
+        InputRef, InputResolution, IsolationProof, JobKind, JobMessage, JobResult, JobState, LeadBounds,
+        LeadTurn, Limits, PolicyLayer, ProbeOutcome, RemoteOutcome, RepoRoot, ResolveRestored,
+        ResolveUncertainInput, RestoreFacts, RestoreItemKind, RestorePhase, RestoreResolution, Role,
+        TaskSpec, UnifiedAction, Usage, VerifyTemplate, WaitReason, Workspace, binding_digest, plan_digest,
+        validate_plan,
     },
 };
 use wovra_protocol::{
@@ -4507,14 +4508,24 @@ fn astra_r3_p0_5_budget_gates_replan_decide_plan_and_defers_overrun_node_verify(
     h.apply_input(Input::Tick);
     assert_eq!(h.state.tasks["t-r3-5"].state, TaskState::Verifying);
 
-    // Reconcile the overrun -> task advances cleanly ONCE to Succeeded and queues BuildCandidate!
-    let d_rec = h.apply_input(Input::ResolveCost {
+    let reconcile = Input::ResolveCost {
         from: Harness::id("op"),
         command_id: "rc-r3-5".into(),
         attempt: vj.assignment_id.clone(),
         request_id: String::new(),
         units: 5,
-    });
+    };
+    // Reconciling cost succeeds, but cannot promote a receipt whose active binding disappeared.
+    let mut unbound = Harness { state: h.state.clone(), ..h };
+    unbound.state.unified.tasks.get_mut("t-r3-5").unwrap().bound_attempt.clear();
+    assert!(unbound.apply_input(reconcile.clone()).refused.is_none());
+    assert!(!unbound.state.unified.budget.holder_cost_unknown(&vj.assignment_id));
+    unbound.apply_input(Input::Tick);
+    assert_eq!(unbound.state.tasks["t-r3-5"].state, TaskState::Verifying);
+    assert!(unbound.state.unified.publishes.is_empty());
+
+    // With the authoritative binding intact, deferred verification advances only once.
+    let d_rec = h.apply_input(reconcile);
     assert!(d_rec.refused.is_none());
     assert_eq!(h.state.tasks["t-r3-5"].state, TaskState::Succeeded);
     assert_eq!(h.state.unified.publishes.len(), 1);
@@ -4809,7 +4820,7 @@ fn astra_r3_p0_6_freeze_and_compare_expected_result_commit_across_lifecycle() {
             node_spec("a", &[], &["src/ga.rs"], "cargo-test", 15, &[]),
             node_spec("b", &["a"], &["src/gb.rs"], "cargo-test", 15, &[]),
         ],
-        45,
+        50,
         "cargo-test",
     );
     h.cmd(
@@ -4840,17 +4851,23 @@ fn astra_r3_p0_6_freeze_and_compare_expected_result_commit_across_lifecycle() {
         .clone();
     h.pass_job(&vja, None);
 
-    // Trigger replan v2 reusing node `a` (preserving `result_commit == "oid-node-a"`!)
     let g1 = h.state.unified.graphs["g-r3-6"].clone();
-    h.cmd(
-        "op",
-        Kind::TriggerReplan(v1::TriggerReplan {
-            graph_id: "g-r3-6".into(),
-            graph_version: g1.version,
-            expected_rev: g1.rev,
-            reason: "replan reusing a".into(),
-        }),
-    );
+    assert!(h.state.unified.nodes_of("g-r3-6", 1)["a"].accepted.is_some());
+    let replan = Kind::TriggerReplan(v1::TriggerReplan {
+        graph_id: "g-r3-6".into(),
+        graph_version: g1.version,
+        expected_rev: g1.rev,
+        reason: "replan after a passed".into(),
+    });
+    let mut unbound = Harness { state: h.state.clone(), ..h };
+    unbound.state.unified.tasks.get_mut(&ta).unwrap().bound_attempt.clear();
+    let d = unbound.cmd("op", replan.clone());
+    assert!(error_of(&d).is_none(), "{d:?}");
+    let new_a = &unbound.state.unified.nodes_of("g-r3-6", 2)["a"];
+    assert!(new_a.reused_from_task.is_none());
+    assert!(new_a.accepted.is_none());
+
+    h.cmd("op", replan);
     assert_eq!(
         h.state.unified.nodes_of("g-r3-6", 2)["a"].accepted.as_ref().unwrap().result_commit,
         "oid-node-a"
@@ -5600,6 +5617,57 @@ fn astra_r4_p0_9_missing_indexed_second_attempt_blocks_job_issue_claim_and_reuse
 }
 
 #[test]
+fn astra_r5_p0_6_manifest_bindings_are_immutable_across_attempts() {
+    for bind_first in [false, true] {
+        let mut h = Harness::new(vec![dev("op", &all_roles()), dev("r1", &[Role::Read, Role::Execute])]);
+        h.configure_policy_and_repo(default_policy(&["r1"]), "r1");
+        h.bind_host("r1", "h1", false, true);
+        h.heartbeat("r1", &[], 1);
+        let task = "t-r5-6";
+        let d = h.apply_input(Input::SubmitTask {
+            from: Harness::id("op"),
+            command_id: "r5-6-bind".into(),
+            spec: Box::new(standalone_spec(task, "src/p6r5.rs", 20, true)),
+        });
+        assert!(d.refused.is_none(), "{d:?}");
+        let a1 = h.state.tasks[task].active_attempt.clone().unwrap();
+        let bind = |attempt: &str, manifest: &str, commit: &str| Input::BindTaskManifest {
+            task: task.into(),
+            attempt: attempt.into(),
+            manifest: manifest.into(),
+            expected_result_commit: commit.into(),
+        };
+        if bind_first {
+            assert!(h.apply_input(bind(&a1, "M1", "C1")).refused.is_none());
+        }
+        let expires_at = h.state.attempts[&a1].expires_at;
+        h.advance_ms(expires_at - h.now.mono_ms);
+        h.apply_input(Input::Tick);
+        assert_eq!(h.state.attempts[&a1].closed, Some(CloseReason::Expired));
+        h.heartbeat("r1", &[], 1);
+        let a2 = h.start_active_attempt(task).attempt;
+        assert_ne!(a1, a2);
+        assert!(h.apply_input(bind(&a2, "M2", "C2")).refused.is_none());
+
+        let late = h.apply_input(bind(&a1, "M1", "C1"));
+        if bind_first {
+            assert!(late.refused.is_none(), "{late:?}");
+            let different = h.apply_input(bind(&a1, "M1", "C1_alt"));
+            assert_eq!(different.refused.map(|r| r.code), Some(ErrorCode::IdReused));
+        } else {
+            assert_eq!(late.refused.map(|r| r.code), Some(ErrorCode::StaleLease));
+        }
+        let rebind = h.apply_input(bind(&a2, "M2", "C2_alt"));
+        assert_eq!(rebind.refused.map(|r| r.code), Some(ErrorCode::IdReused));
+        assert!(h.apply_input(bind(&a2, "M2", "C2")).refused.is_none());
+        let ext = &h.state.unified.tasks[task];
+        assert_eq!(ext.bound_attempt, a2);
+        assert_eq!(ext.bound_manifest, "M2");
+        assert_eq!(ext.expected_result_commit, "C2");
+    }
+}
+
+#[test]
 fn astra_r4_p1_10_legacy_zero_wall_clock_after_restart_pauses_never_uncapped() {
     let mut h = Harness::new(vec![
         dev("op", &all_roles()),
@@ -5608,6 +5676,7 @@ fn astra_r4_p1_10_legacy_zero_wall_clock_after_restart_pauses_never_uncapped() {
     ]);
     let mut pol = default_policy(&["r1", "r2"]);
     pol.lead_bounds.max_duration_ms = 500;
+    pol.verify_job_budget_units = 5;
     h.configure_policy_and_repo(pol, "r2");
     h.bind_host("r1", "h1", false, true);
     h.bind_host("r2", "h2", false, true);
@@ -5628,6 +5697,7 @@ fn astra_r4_p1_10_legacy_zero_wall_clock_after_restart_pauses_never_uncapped() {
     // Simulate legacy persisted CommandControlState with ZERO wall-clock fields (`started_at_wall_ms = 0`,
     // `deadline_wall_ms = 0`) and `started_at_mono_ms = 10_000`!
     let ctrl = h.state.unified.command_controls.get_mut(&pb).unwrap();
+    ctrl.started_at_home_epoch = None;
     ctrl.started_at_wall_ms = 0;
     ctrl.deadline_wall_ms = 0;
 
@@ -5659,12 +5729,14 @@ fn astra_r4_p1_10_legacy_zero_wall_clock_after_restart_pauses_never_uncapped() {
         TaskState::Queued,
         "legacy zero-wall-clock command after restart MUST stay Queued (UnknownAfterRestartPaused), NEVER treated as Uncapped!"
     );
+    h.advance_ms(10_000);
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+    assert_eq!(h.state.tasks["t-r4-10"].state, TaskState::Queued);
+    assert!(h.state.tasks["t-r4-10"].active_attempt.is_none());
 
     // Also verify a child verification job under a legacy zero-wall-clock control refuses Claim
     // with ResultUnknown and seals once `mono_ms < started_at_mono_ms`!
-    h.now = Now { mono_ms: 20_000, wall_ms: t0_wall + 20_000 };
-    h.heartbeat("r1", &[], 2);
-    h.heartbeat("r2", &[], 2);
     h.apply_input(Input::SubmitTask {
         from: Harness::id("op"),
         command_id: "r4-10-j".into(),
@@ -5682,17 +5754,44 @@ fn astra_r4_p1_10_legacy_zero_wall_clock_after_restart_pauses_never_uncapped() {
         .clone();
     assert_eq!(vj.state, JobState::Assigned);
     let pbj = h.state.unified.tasks["t-r4-10j"].parent_budget.clone();
+    let epoch = h.state.ws().epoch;
     let ctrlj = h.state.unified.command_controls.get_mut(&pbj).unwrap();
+    assert_eq!(ctrlj.started_at_home_epoch, Some(epoch));
     ctrlj.started_at_wall_ms = 0;
     ctrlj.deadline_wall_ms = 0;
     // Drop mono_ms below started_at_mono_ms while keeping job assigned
-    h.now = Now { mono_ms: 100, wall_ms: t0_wall + 20_501 };
-    let d_claim = h.apply_input(Input::Job {
+    h.now = Now { mono_ms: 100, wall_ms: h.now.wall_ms + 501 };
+    let claim = Input::Job {
         from: Harness::id(&vj.verifier_device),
         assignment_id: vj.assignment_id.clone(),
         job_gen: vj.job_gen,
         message: JobMessage::Claim,
-    });
+    };
+    let d_claim = h.apply_input(claim.clone());
     assert_eq!(d_claim.refused.as_ref().map(|r| r.code), Some(ErrorCode::ResultUnknown));
     assert_eq!(h.state.unified.jobs[&vj.assignment_id].state, JobState::StopPending);
+
+    // A clean release queues a replacement in the new Home epoch. It must receive no grant.
+    h.now.mono_ms = 0;
+    h.apply_input(Input::Restarted);
+    let release = h.apply_input(Input::Job {
+        from: Harness::id(&vj.verifier_device),
+        assignment_id: vj.assignment_id.clone(),
+        job_gen: vj.job_gen,
+        message: JobMessage::Release { evidence: ProcessEvidence::NeverStarted },
+    });
+    assert!(release.refused.is_none(), "{release:?}");
+    let replacement =
+        h.state.unified.jobs.values().find(|j| j.job_id == vj.job_id && j.job_gen > vj.job_gen).unwrap();
+    assert_eq!(replacement.state, JobState::Queued);
+    let replacement_id = replacement.assignment_id.clone();
+    h.advance_ms(10_000);
+    for device in ["r1", "r2"] {
+        let heartbeat = h.heartbeat(device, &[], 2);
+        assert!(!heartbeat.unified_actions.iter().any(|a| matches!(a, UnifiedAction::LeaseJob { .. })));
+    }
+    assert_eq!(h.state.tasks["t-r4-10"].state, TaskState::Queued);
+    assert_eq!(h.state.unified.jobs[&replacement_id].state, JobState::Queued);
+    assert!(!h.state.unified.budget.allowances.contains_key(&replacement_id));
+    assert_eq!(h.apply_input(claim).refused.map(|r| r.code), Some(ErrorCode::StaleLease));
 }

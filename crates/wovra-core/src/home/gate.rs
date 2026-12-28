@@ -248,6 +248,7 @@ pub(super) fn submit(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &TaskSpec) -> Re
         bound_attempt: String::new(),
         bound_manifest: String::new(),
         expected_result_commit: String::new(),
+        attempt_manifest_bindings: Default::default(),
         parent_budget: parent,
         budget_units: m.budget_units,
         turn_id: None,

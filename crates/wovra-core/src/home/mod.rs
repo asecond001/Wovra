@@ -822,21 +822,46 @@ fn bind_task_manifest(
         .attempt(attempt)
         .filter(|a| a.task == task)
         .ok_or_else(|| Reject::new(ErrorCode::NotFound, "unknown attempt for task"))?;
-    if a.closed == Some(CloseReason::Completed) && !a.manifest.is_empty() && a.manifest != manifest {
-        return Err(Reject::new(ErrorCode::VersionConflict, "manifest does not match completed attempt"));
-    }
-    if !ext.bound_attempt.is_empty() && (ext.bound_attempt == attempt || ext.bound_manifest == manifest) {
-        if ext.bound_attempt == attempt
-            && ext.bound_manifest == manifest
-            && ext.expected_result_commit == expected_result_commit
-        {
+    if let Some(binding) = ext.attempt_manifest_binding(attempt) {
+        if binding == (manifest, expected_result_commit) {
             return Ok(());
         }
         return Err(Reject::new(
             ErrorCode::IdReused,
-            "attempt or manifest is already immutably bound to a different result commit",
+            "attempt is already bound to a different manifest or result commit",
         ));
     }
+    let t = tx.task(task).ok_or_else(|| Reject::new(ErrorCode::NotFound, "no such task"))?;
+    let current = t.active_attempt.as_deref() == Some(attempt)
+        && a.phase != Phase::Closed
+        && a.epoch == tx.ws().epoch
+        && tx.now.mono_ms < a.expires_at;
+    let completed = t.state == v1::TaskState::Verifying && a.closed == Some(CloseReason::Completed);
+    if t.last_attempt.as_deref() != Some(attempt) || (!current && !completed) {
+        return Err(Reject::new(ErrorCode::StaleLease, "attempt no longer produces the task result"));
+    }
+    if completed && (a.manifest != manifest || t.manifest != manifest) {
+        return Err(Reject::new(ErrorCode::VersionConflict, "manifest does not match completed attempt"));
+    }
+    // Preserve a legacy active binding before the first write to the attempt history.
+    if ext.attempt_manifest_bindings.is_empty()
+        && let Some((old_manifest, old_commit)) = ext.attempt_manifest_binding(&ext.bound_attempt)
+    {
+        ext.attempt_manifest_bindings.insert(
+            ext.bound_attempt.clone(),
+            ManifestBinding {
+                manifest: old_manifest.to_owned(),
+                expected_result_commit: old_commit.to_owned(),
+            },
+        );
+    }
+    ext.attempt_manifest_bindings.insert(
+        attempt.to_owned(),
+        ManifestBinding {
+            manifest: manifest.to_owned(),
+            expected_result_commit: expected_result_commit.to_owned(),
+        },
+    );
     ext.bound_attempt = attempt.to_owned();
     ext.bound_manifest = manifest.to_owned();
     ext.expected_result_commit = expected_result_commit.to_owned();

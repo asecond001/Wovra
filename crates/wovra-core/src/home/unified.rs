@@ -130,6 +130,13 @@ pub struct NodeRef {
     pub execution_generation: u64,
 }
 
+/// The validated manifest and expected result commit of one attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestBinding {
+    pub manifest: String,
+    pub expected_result_commit: String,
+}
+
 /// The unified core's part of a task. The task itself keeps the execution state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskExt {
@@ -168,10 +175,37 @@ pub struct TaskExt {
     /// Expected result commit frozen from the task's validated artifact manifest (R3/R4 P0 #6).
     #[serde(default)]
     pub expected_result_commit: String,
+    /// Immutable bindings by attempt, including attempts that no longer produce the active result.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attempt_manifest_bindings: BTreeMap<String, ManifestBinding>,
     pub parent_budget: String,
     pub budget_units: u64,
     /// Lead work only: the turn its outcome must name.
     pub turn_id: Option<String>,
+}
+
+impl TaskExt {
+    pub(super) fn attempt_manifest_binding(&self, attempt: &str) -> Option<(&str, &str)> {
+        if let Some(binding) = self.attempt_manifest_bindings.get(attempt) {
+            return Some((&binding.manifest, &binding.expected_result_commit));
+        }
+        // Older records stored only the active binding.
+        (self.attempt_manifest_bindings.is_empty()
+            && !attempt.is_empty()
+            && self.bound_attempt == attempt
+            && !self.bound_manifest.is_empty()
+            && !self.expected_result_commit.is_empty())
+        .then_some((&self.bound_manifest, &self.expected_result_commit))
+    }
+
+    pub(super) fn bound_manifest_matches(&self, attempt: &str, manifest: &str, commit: &str) -> bool {
+        self.bound_attempt == attempt
+            && self.bound_manifest == manifest
+            && self.expected_result_commit == commit
+            && !manifest.is_empty()
+            && !commit.is_empty()
+            && self.attempt_manifest_binding(attempt) == Some((manifest, commit))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,6 +603,9 @@ pub struct CommandControlState {
     pub parent_budget: String,
     pub origin_command_id: String,
     pub started_at_mono_ms: u64,
+    /// The Home epoch in which the monotonic start timestamp was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_home_epoch: Option<u64>,
     /// Restart-safe wall-clock command start timestamp (R3 P1 #10).
     #[serde(default)]
     pub started_at_wall_ms: u64,

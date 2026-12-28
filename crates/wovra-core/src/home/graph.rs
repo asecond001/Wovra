@@ -310,6 +310,7 @@ pub(super) fn ensure_control(
         parent_budget: parent_budget.to_owned(),
         origin_command_id: origin_command_id.to_owned(),
         started_at_mono_ms: tx.now.mono_ms,
+        started_at_home_epoch: Some(tx.ws().epoch),
         started_at_wall_ms: tx.now.wall_ms,
         deadline_wall_ms,
         replans: 0,
@@ -323,9 +324,7 @@ pub(super) fn ensure_control(
     ctrl
 }
 
-/// R4 P1 #10: Restart-safe command duration status.
-/// Explicitly distinguishes `UnknownAfterRestartPaused` (legacy zero wall-clock fields when
-/// `now.mono_ms < started_at_mono_ms` under `max_duration_ms > 0`) from `Uncapped`!
+/// A capped command with no persisted wall deadline requires a start in the current Home epoch.
 pub(super) fn duration_for_control(tx: &Tx<'_>, ctrl: &CommandControlState) -> CommandDurationStatus {
     let max_ms = tx
         .u()
@@ -334,6 +333,9 @@ pub(super) fn duration_for_control(tx: &Tx<'_>, ctrl: &CommandControlState) -> C
         .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
     if max_ms == 0 && ctrl.deadline_wall_ms == 0 {
         return CommandDurationStatus::Uncapped;
+    }
+    if ctrl.deadline_wall_ms == 0 && ctrl.started_at_home_epoch != Some(tx.ws().epoch) {
+        return CommandDurationStatus::UnknownAfterRestartPaused;
     }
     let wall_rem = if ctrl.deadline_wall_ms > 0 {
         let wall_deadline = if max_ms > 0 && ctrl.started_at_wall_ms > 0 {
@@ -488,11 +490,17 @@ pub(super) fn admit(tx: &mut Tx<'_>, p: &Proposal<'_>, cause: &str) -> Result<Gr
             accepted: None,
             waiting_path: false,
         };
-        // Reuse needs all four to match PLUS valid frozen originating attempt host provenance
-        // and verified non-empty result_commit (R3 P0 #6 & #9).
+        // Reuse needs matching plan inputs, frozen executor provenance, and the originating receipt.
         if let Some(o) = old.get(id)
             && let Some(done) = &o.accepted
-            && !done.result_commit.is_empty()
+            && let Some(task) = tx.task(&done.task)
+            && task.state == TaskState::Succeeded
+            && task.manifest == done.manifest
+            && let Some(origin) = tx.u().tasks.get(&done.task).and_then(|x| x.node.as_ref())
+            && origin.graph_id == o.key.graph_id
+            && origin.node_id == o.key.node_id
+            && jobs::passed_verification(tx, &task, Some((&origin.graph_id, origin.graph_version)))
+                .is_some_and(|j| j.expected_result_commit == done.result_commit)
             && {
                 let prov = jobs::provenance_of_task(tx, &done.task);
                 !prov.is_empty() && !prov.contains("")
@@ -938,14 +946,10 @@ fn run(tx: &mut Tx<'_>, g: &mut Graph) {
                 live = true;
                 continue;
             }
-            let Some(job) = jobs::passed_verification(tx, &t, Some((&g.id, g.version))) else { continue };
-            // R3 P0 #6: Require verified result_commit == frozen expected_result_commit at acceptance!
-            if job.expected_result_commit.is_empty()
-                || job.receipt.as_ref().is_none_or(|r| r.result_commit != job.expected_result_commit)
-            {
+            let Some(job) = jobs::passed_verification(tx, &t, Some((&g.id, g.version))) else {
                 live = true;
                 continue;
-            }
+            };
             let executor_hosts = jobs::all_upstream_hosts(tx, &t.id);
             // P0 #9: Never accept a node with missing frozen historical host_id!
             if executor_hosts.is_empty() || executor_hosts.contains("") {
@@ -1093,6 +1097,7 @@ fn start_node(
         bound_attempt: String::new(),
         bound_manifest: String::new(),
         expected_result_commit: String::new(),
+        attempt_manifest_bindings: BTreeMap::new(),
         parent_budget: g.parent_budget.clone(),
         budget_units: spec.budget_units,
         turn_id: None,
