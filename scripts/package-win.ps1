@@ -59,8 +59,10 @@ try {
   if (Test-Path $Dist) {
     Remove-Item -Recurse -Force $Dist
   }
-  npx electron-builder --win nsis --x64 --publish never -c.generateUpdatesFilesForAllChannels=true
-  if ($LASTEXITCODE -ne 0) { throw "electron-builder failed with exit code $LASTEXITCODE" }
+  # Use `npm run pack:win` instead of passing `-c.generateUpdatesFilesForAllChannels=true` directly
+  # in PowerShell, because PowerShell splits unquoted `-flag.prop=val` tokens at `.`.
+  npm run pack:win
+  if ($LASTEXITCODE -ne 0) { throw "electron-builder (npm run pack:win) failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }
@@ -83,7 +85,7 @@ foreach ($f in @($Installer, $LatestYml, $ResWovrad, $ResWovra, $ResProto)) {
 }
 
 # Verify latest.yml: exact version, referenced installer filename, byte size, and computed SHA-512!
-$YmlLines = Get-Content $LatestYml
+$YmlLines = @(Get-Content -Path $LatestYml -Encoding UTF8)
 $YmlVersion = $null
 $TopPath = $null
 $TopSha512 = $null
@@ -93,7 +95,7 @@ $InFiles = $false
 
 function Unquote-Yaml([string]$s) {
   $t = $s.Trim()
-  if (($t.StartsWith("'") -and $t.EndsWith("'")) -or ($t.StartsWith('"') -and $t.EndsWith('"'))) {
+  if ($t.Length -ge 2 -and (($t.StartsWith("'") -and $t.EndsWith("'")) -or ($t.StartsWith('"') -and $t.EndsWith('"')))) {
     return $t.Substring(1, $t.Length - 2)
   }
   return $t
@@ -125,7 +127,7 @@ foreach ($line in $YmlLines) {
   }
 }
 
-if ($YmlVersion -ne $Version) {
+if ($YmlVersion -cne $Version) {
   throw "latest.yml version mismatch: got '$YmlVersion', expected '$Version'"
 }
 if (-not $TopPath -or -not $TopSha512 -or $Files.Count -eq 0) {
@@ -167,8 +169,12 @@ foreach ($Entry in $Files) {
   if (-not $Entry["url"] -or -not $Entry["sha512"] -or -not $Entry["size"]) {
     throw "Incomplete file entry in latest.yml"
   }
-  Verify-YmlArtifact $Entry["url"] $Entry["sha512"] ([long]$Entry["size"])
-  if ($Entry["url"] -eq $ExpectedInstallerName) { $SawInstaller = $true }
+  $EntrySize = [long]$Entry["size"]
+  if ($EntrySize -le 0) {
+    throw "Invalid size in latest.yml for $($Entry['url']): $($Entry['size'])"
+  }
+  Verify-YmlArtifact $Entry["url"] $Entry["sha512"] $EntrySize
+  if ($Entry["url"] -ceq $ExpectedInstallerName) { $SawInstaller = $true }
 }
 if (-not $SawInstaller) {
   throw "latest.yml did not reference expected installer: $ExpectedInstallerName"
