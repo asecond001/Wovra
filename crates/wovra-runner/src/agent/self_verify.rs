@@ -105,8 +105,11 @@ pub struct VerifyLeaseHosts {
     pub input_trust: Option<VerificationTrustLevel>,
     #[serde(default)]
     pub self_verify_grant: Option<SelfVerifyGrant>,
+    /// Inline `claim_ack` on a lease is FORBIDDEN (Round-2 P0 #2); present only so we actively
+    /// reject any lease attempting to smuggle an unverified inline ACK instead of completing the
+    /// `verification_job_claim` -> `verification_job_claim_ack` handshake!
     #[serde(default)]
-    pub claim_ack: Option<VerificationJobClaimAck>,
+    pub claim_ack: Option<serde_json::Value>,
 }
 
 impl VerifyLeaseHosts {
@@ -164,6 +167,12 @@ pub fn validate_verification_trust(
 ) -> std::result::Result<VerifierVerdict, String> {
     use VerificationTrustLevel::{IndependentVerified, SelfVerifiedSingleHost};
     let refuse = |why: &str| Err(format!("{ERR_SELF_VERIFY_FORBIDDEN}: {why}"));
+
+    if lease.claim_ack.is_some() {
+        return refuse(
+            "inline claim_ack on lease is forbidden; a matched pending claim handshake is required",
+        );
+    }
 
     let said = lease.verifier_host_id.as_deref();
     if site.host_id.is_some() && said.is_some() && site.host_id != said {
@@ -328,6 +337,45 @@ pub fn build_verification_claim(
         verifier_workdir_nonce,
         grant_id,
     })
+}
+
+/// Validates that Home's [`VerificationJobClaimAck`] matches the exact pending
+/// [`VerificationJobClaim`] previously emitted by this runner, in addition to site/lease/verdict
+/// checks (Round-2 P0 #2).
+pub fn validate_claim_ack_for_pending(
+    site: &VerifierSite<'_>,
+    lease: &VerifyLeaseHosts,
+    verdict: &VerifierVerdict,
+    pending_claim: &VerificationJobClaim,
+    ack: &VerificationJobClaimAck,
+) -> std::result::Result<(), String> {
+    let refuse = |why: &str| Err(format!("{ERR_SELF_VERIFY_FORBIDDEN}: claim_ack rejected: {why}"));
+    let set = |ids: &[String]| ids.iter().cloned().collect::<BTreeSet<_>>();
+    let matches_pending = [
+        (ack.assignment_id == pending_claim.assignment_id, "pending assignment_id mismatch"),
+        (ack.job_kind == pending_claim.job_kind, "pending job_kind mismatch"),
+        (ack.verifier_device_id == pending_claim.verifier_device_id, "pending verifier_device_id mismatch"),
+        (ack.verifier_host_id == pending_claim.verifier_host_id, "pending verifier_host_id mismatch"),
+        (ack.binding_generation == pending_claim.binding_generation, "pending binding_generation mismatch"),
+        (ack.policy_generation == pending_claim.policy_generation, "pending policy_generation mismatch"),
+        (
+            ack.trusted_toolchain_digest == pending_claim.trusted_toolchain_digest,
+            "pending trusted_toolchain_digest mismatch",
+        ),
+        (
+            ack.verifier_workdir_nonce == pending_claim.verifier_workdir_nonce,
+            "pending verifier_workdir_nonce mismatch",
+        ),
+        (
+            set(&ack.upstream_execution_nonces) == set(&pending_claim.upstream_execution_nonces),
+            "pending upstream_execution_nonces mismatch",
+        ),
+        (ack.grant_id == pending_claim.grant_id, "pending grant_id mismatch"),
+    ];
+    if let Some((_, why)) = matches_pending.iter().find(|(ok, _)| !ok) {
+        return refuse(why);
+    }
+    validate_claim_ack(site, lease, verdict, ack)
 }
 
 /// Validates Home's [`VerificationJobClaimAck`] strictly against the site, lease, and verdict
@@ -513,7 +561,7 @@ mod tests {
             verifier_workdir_nonce: grant.as_ref().map(|g| g.verifier_workdir_nonce.clone()),
             policy_generation: Some(7),
             input_trust: Some(IndependentVerified),
-            claim_ack: grant.as_ref().map(claim_ack_for),
+            claim_ack: None,
             self_verify_grant: grant,
         }
     }

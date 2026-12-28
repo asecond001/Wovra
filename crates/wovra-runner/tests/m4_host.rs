@@ -404,11 +404,32 @@ async fn a_runner_does_not_verify_its_own_work_without_a_grant() {
     let Some(iso) = isolation() else { return };
     let dir = tempfile::tempdir().unwrap();
     let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-self")).await.unwrap();
-    let id = pair(&srv, "mac").await;
-    let verified = Arc::new(AtomicUsize::new(0));
-    let verifier = Arc::new(CountingVerifier(Arc::clone(&verified)));
-    let (cfg, work) = runner_config("mac", id, dir.path(), &iso, Arc::new(Ticker::default()), verifier);
-    let runner = RunnerAgent::start(cfg).await.unwrap();
+    let id_prod = pair(&srv, "mac-prod").await;
+    let verified_prod = Arc::new(AtomicUsize::new(0));
+    let (cfg_prod, work_prod) = runner_config(
+        "mac-prod",
+        id_prod,
+        dir.path(),
+        &iso,
+        Arc::new(Ticker::default()),
+        Arc::new(CountingVerifier(Arc::clone(&verified_prod))),
+    );
+    // Production default (`RunnerConfig::new`, `allow_legacy_v1_verify = false`) MUST refuse
+    // hostless v1 `VerifyLease` from BOTH self AND another device!
+    let runner_prod = RunnerAgent::start(cfg_prod).await.unwrap();
+
+    let id_legacy = pair(&srv, "mac-legacy").await;
+    let verified_legacy = Arc::new(AtomicUsize::new(0));
+    let (cfg_legacy, work_legacy) = runner_config(
+        "mac-legacy",
+        id_legacy,
+        dir.path(),
+        &iso,
+        Arc::new(Ticker::default()),
+        Arc::new(CountingVerifier(Arc::clone(&verified_legacy))),
+    );
+    let runner_legacy = RunnerAgent::start(cfg_legacy.allow_legacy_v1_verify_for_test()).await.unwrap();
+
     let manifest = ArtifactManifest {
         task_id: "t1".into(),
         attempt_id: "t1/a1".into(),
@@ -436,15 +457,26 @@ async fn a_runner_does_not_verify_its_own_work_without_a_grant() {
         expected_allowed_paths: vec!["a.txt".into()],
         expected_history_access: true,
     };
-    wait_for("the runner at Home", || srv.runtime().list_runners().unwrap().iter().any(|r| r.online)).await;
-    srv.runtime().send_runner_control_for_test("mac", &lease("mac", "va-1"));
-    srv.runtime().send_runner_control_for_test("mac", &lease("other", "va-2"));
-    // Frames are handled in order, so the refused one is through when the second one runs.
-    wait_for("the other device's work", || verified.load(Ordering::SeqCst) > 0).await;
+    wait_for("both runners at Home", || {
+        let list = srv.runtime().list_runners().unwrap();
+        list.iter().any(|r| r.device_id == "mac-prod" && r.online)
+            && list.iter().any(|r| r.device_id == "mac-legacy" && r.online)
+    })
+    .await;
+    // Production runner refuses BOTH same-device AND other-device hostless v1 leases.
+    srv.runtime().send_runner_control_for_test("mac-prod", &lease("mac-prod", "va-p1"));
+    srv.runtime().send_runner_control_for_test("mac-prod", &lease("other", "va-p2"));
+    // Legacy test opt-in runner still refuses same-device, only allows other-device.
+    srv.runtime().send_runner_control_for_test("mac-legacy", &lease("mac-legacy", "va-l1"));
+    srv.runtime().send_runner_control_for_test("mac-legacy", &lease("other", "va-l2"));
+    wait_for("legacy other-device work", || verified_legacy.load(Ordering::SeqCst) > 0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(verified.load(Ordering::SeqCst), 1);
-    assert!(!work.join("self-verify").exists());
-    runner.stop().await;
+    assert_eq!(verified_prod.load(Ordering::SeqCst), 0, "production runner must refuse hostless VerifyLease");
+    assert_eq!(verified_legacy.load(Ordering::SeqCst), 1, "legacy opt-in runner still refuses self-verify");
+    assert!(!work_prod.join("self-verify").exists());
+    assert!(!work_legacy.join("self-verify").exists());
+    runner_prod.stop().await;
+    runner_legacy.stop().await;
     srv.stop().await;
 }
 
@@ -726,7 +758,164 @@ async fn v2_verification_refuses_unbound_hosts_requires_claim_ack_and_runs_in_cl
         };
         ws.send(WsMessage::Text(serde_json::to_string(&ack_u4).unwrap().into())).await.unwrap();
 
-        // 5. Independent bound host with downgraded `input_trust = self_verified_single_host`
+        // 5. Inline `claim_ack` embedded directly on a lease MUST be rejected fail-closed!
+        let grant_inline = SelfVerifyGrant {
+            grant_id: "g-inline".into(),
+            assignment_id: "va-inline-ack".into(),
+            job_kind: VerificationJobKind::NodeVerify,
+            verifier_device_id: "mac-cert-2".into(),
+            host_id: "h-mac-1".into(),
+            binding_generation: 3,
+            trusted_toolchain_digest: "sha256:xcode-27.3".into(),
+            policy_generation: 7,
+            upstream_host_ids: vec!["h-mac-1".into()],
+            upstream_execution_nonces: vec!["exec-nonce-0000001".into()],
+            verifier_workdir_nonce: "ver-nonce-inline-01".into(),
+        };
+        let mut u4_inline = base_lease("mac-cert-1", "va-inline-ack");
+        u4_inline["schema_version"] = 2.into();
+        u4_inline["verifier_host_id"] = "h-mac-1".into();
+        u4_inline["binding_generation"] = 3.into();
+        u4_inline["policy_generation"] = 7.into();
+        u4_inline["upstream_host_ids"] = serde_json::json!(["h-mac-1"]);
+        u4_inline["self_verify_grant"] = serde_json::to_value(&grant_inline).unwrap();
+        u4_inline["claim_ack"] = serde_json::json!({
+            "assignment_id": "va-inline-ack",
+            "job_kind": "node_verify",
+            "verifier_device_id": "mac-cert-2",
+            "verifier_host_id": "h-mac-1",
+            "binding_generation": 3,
+            "policy_generation": 7,
+            "trusted_toolchain_digest": "sha256:xcode-27.3",
+            "upstream_execution_nonces": ["exec-nonce-0000001"],
+            "verifier_workdir_nonce": "ver-nonce-inline-01",
+            "grant_id": "g-inline",
+            "approved": true,
+            "reason": "",
+        });
+        ws.send(WsMessage::Text(u4_inline.to_string().into())).await.unwrap();
+        let r_inline = loop {
+            let v = next_non_caps_text(&mut ws).await;
+            if v["assignment_id"] == "va-inline-ack" {
+                break v;
+            }
+        };
+        assert_eq!(r_inline["type"], "verify_release", "{r_inline}");
+        assert!(r_inline["reason"].as_str().unwrap().contains("inline claim_ack"), "{r_inline}");
+
+        // 6. Unsolicited `verification_job_claim_ack` with no matching pending claim MUST be ignored!
+        let unsolicited_ack = serde_json::json!({
+            "type": "verification_job_claim_ack",
+            "assignment_id": "va-never-claimed",
+            "job_kind": "node_verify",
+            "verifier_device_id": "mac-cert-2",
+            "verifier_host_id": "h-mac-1",
+            "binding_generation": 3,
+            "policy_generation": 7,
+            "trusted_toolchain_digest": "sha256:xcode-27.3",
+            "upstream_execution_nonces": ["exec-nonce-0000001"],
+            "verifier_workdir_nonce": "ver-nonce-unsolicited",
+            "grant_id": "g-unsolicited",
+            "approved": true,
+            "reason": "",
+        });
+        ws.send(WsMessage::Text(unsolicited_ack.to_string().into())).await.unwrap();
+
+        // 7. Native v2 `verification_job_lease` frame -> Runner emits `verification_job_claim`,
+        //    waits for matched `verification_job_claim_ack`, executes inside exact claimed nonce
+        //    directory, and reports downgraded trust!
+        let grant_v2 = SelfVerifyGrant {
+            grant_id: "g-v2-native".into(),
+            assignment_id: "va-v2-native".into(),
+            job_kind: VerificationJobKind::NodeVerify,
+            verifier_device_id: "mac-cert-2".into(),
+            host_id: "h-mac-1".into(),
+            binding_generation: 3,
+            trusted_toolchain_digest: "sha256:xcode-27.3".into(),
+            policy_generation: 7,
+            upstream_host_ids: vec!["h-mac-1".into()],
+            upstream_execution_nonces: vec!["exec-nonce-v2-001".into()],
+            verifier_workdir_nonce: "ver-nonce-v2-native-01".into(),
+        };
+        let v2_native = serde_json::json!({
+            "type": "verification_job_lease",
+            "schema_version": 2,
+            "required_capabilities": ["task_kind_v1"],
+            "job": {
+                "home_id": "home-v2",
+                "home_epoch": 1,
+                "job_kind": "node_verify",
+                "task_id": "t-v2",
+                "attempt_id": "t-v2/a1",
+                "task_rev": 1,
+                "manifest_digest": "d".repeat(64),
+                "job_gen": 1,
+                "assignment_id": "va-v2-native",
+                "verifier_device_id": "mac-cert-2",
+                "policy_generation": 7,
+                "input_digest": "d".repeat(64),
+            },
+            "session": "main",
+            "ttl_ms": 30_000,
+            "write_policy": {
+                "mode": "read_only_snapshot",
+                "allowed_read_paths": ["check.sh"],
+            },
+            "input_trust": "independent_verified",
+            "executor_device_id": "mac-cert-1",
+            "manifest_json": manifest_json,
+            "expected_baseline_commit": "a".repeat(40),
+            "expected_verify_cmd": "sh check.sh",
+            "expected_history_access": false,
+            "verifier_host_id": "h-mac-1",
+            "binding_generation": 3,
+            "upstream_host_ids": ["h-mac-1"],
+            "self_verify_grant": grant_v2,
+        });
+        ws.send(WsMessage::Text(v2_native.to_string().into())).await.unwrap();
+        let claim_v2 = loop {
+            let v = next_non_caps_text(&mut ws).await;
+            if v["assignment_id"] == "va-v2-native" {
+                break v;
+            }
+        };
+        assert_eq!(claim_v2["type"], "verification_job_claim", "{claim_v2}");
+        assert_eq!(claim_v2["assignment_id"], "va-v2-native");
+        assert_eq!(claim_v2["verifier_workdir_nonce"], "ver-nonce-v2-native-01");
+        let ack_v2_claim = serde_json::json!({
+            "type": "verification_job_claim_ack",
+            "assignment_id": "va-v2-native",
+            "job_kind": "node_verify",
+            "verifier_device_id": "mac-cert-2",
+            "verifier_host_id": "h-mac-1",
+            "binding_generation": 3,
+            "policy_generation": 7,
+            "trusted_toolchain_digest": "sha256:xcode-27.3",
+            "upstream_execution_nonces": ["exec-nonce-v2-001"],
+            "verifier_workdir_nonce": "ver-nonce-v2-native-01",
+            "grant_id": "g-v2-native",
+            "approved": true,
+            "reason": "",
+        });
+        ws.send(WsMessage::Text(ack_v2_claim.to_string().into())).await.unwrap();
+        let report_v2 = loop {
+            let v = next_non_caps_text(&mut ws).await;
+            if v["type"] == "verify_report" && v["assignment_id"] == "va-v2-native" {
+                break v;
+            }
+        };
+        assert_eq!(report_v2["passed"], true);
+        assert_eq!(report_v2["verification_trust"], "self_verified_single_host");
+        let ack_v2_rep = RunnerControlFrame::VerifyReportAck {
+            task_id: "t-v2".into(),
+            attempt_id: "t-v2/a1".into(),
+            assignment_id: "va-v2-native".into(),
+            accepted: true,
+            message: String::new(),
+        };
+        ws.send(WsMessage::Text(serde_json::to_string(&ack_v2_rep).unwrap().into())).await.unwrap();
+
+        // 8. Independent bound host with downgraded `input_trust = self_verified_single_host`
         //    MUST propagate downgraded trust into `VerifyReport`!
         let mut ind_downgraded = base_lease("other-dev", "va-ind-down");
         ind_downgraded["verifier_host_id"] = "h-mac-1".into();
@@ -764,16 +953,23 @@ async fn v2_verification_refuses_unbound_hosts_requires_claim_ack_and_runs_in_cl
 
     server_task.await.unwrap();
     let seen = observed_pwds.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2, "only approved U4 + independent bound leases may run");
+    assert_eq!(seen.len(), 3, "only approved U4 + native v2 U4 + independent bound leases may run");
     assert!(
-        seen[0].0.contains("self-verify/ver-nonce-approved-01/work/verify-snapshot"),
-        "verification must run inside the claimed nonce workdir, got: {}",
+        seen[0].0.ends_with("self-verify/ver-nonce-approved-01/work"),
+        "verification must run directly inside the exact claimed nonce workdir, got: {}",
         seen[0].0
     );
     assert_eq!(seen[0].1, VerificationTrustLevel::SelfVerifiedSingleHost);
     assert_eq!(seen[0].2.as_deref(), Some("ver-nonce-approved-01"));
     assert_eq!(seen[0].3, ["exec-nonce-0000001", "exec-nonce-0000002"]);
+    assert!(
+        seen[1].0.ends_with("self-verify/ver-nonce-v2-native-01/work"),
+        "native v2 verification must run inside exact claimed nonce workdir, got: {}",
+        seen[1].0
+    );
     assert_eq!(seen[1].1, VerificationTrustLevel::SelfVerifiedSingleHost);
+    assert_eq!(seen[1].2.as_deref(), Some("ver-nonce-v2-native-01"));
+    assert_eq!(seen[2].1, VerificationTrustLevel::SelfVerifiedSingleHost);
     runner.stop().await;
 }
 
@@ -845,6 +1041,177 @@ async fn escaped_descendant_and_unproven_cutoff_propagate_indeterminate_never_st
     );
     runner.stop().await;
     srv.stop().await;
+
+    // Part C (Round-2 P0 #4): Ordinary non-Cancelled error on cancel MUST map to `Indeterminate`
+    // (never `Stopped`), AND verifier returning `Indeterminate` on `VerifyCancel` MUST emit
+    // `VerifyRelease { reason: "indeterminate: ..." }`!
+    struct OrdinaryErrorOnCancelExec;
+    impl TaskExecutor for OrdinaryErrorOnCancelExec {
+        fn execute(&self, mut ctx: TaskExecutionContext) -> BoxFuture<Result<TaskExecutionOutput>> {
+            Box::pin(async move {
+                let _ = ctx.cancel_rx.changed().await;
+                Err(RunnerError::Invalid("ordinary error without cutoff proof".into()))
+            })
+        }
+    }
+
+    let dir_c = tempfile::tempdir().unwrap();
+    let mut cfg_c = HomeServerConfig::local(dir_c.path().join("home"), "ws-indet-err");
+    cfg_c.lease_ttl_ms = 600;
+    cfg_c.heartbeat_timeout_ms = 400;
+    cfg_c.tick_interval_ms = 40;
+    let srv_c = HomeServer::start(cfg_c).await.unwrap();
+    let id_c = pair(&srv_c, "mac-indet-err").await;
+    let (rcfg_c, _w) = runner_config(
+        "mac-indet-err",
+        id_c,
+        dir_c.path(),
+        &iso,
+        Arc::new(OrdinaryErrorOnCancelExec),
+        Arc::new(DisabledVerifier),
+    );
+    let db_c = rcfg_c.db_path.clone();
+    let runner_c = RunnerAgent::start(rcfg_c).await.unwrap();
+    submit(&srv_c);
+    wait_for("task launched", || runner_c.launched_attempt_count() >= 1).await;
+    runner_c.simulate_disconnect_for_test();
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    runner_c.resume_reconnect_for_test();
+    wait_for("task enters reconciling on ordinary-error cancel", || {
+        srv_c.runtime().list_m3_tasks(Some("main")).unwrap().iter().any(|t| t.state == "reconciling")
+    })
+    .await;
+    let rdb_c = wovra_store::RunnerDb::open(&db_c, "mac-indet-err", wovra_store::Durability::Full).unwrap();
+    assert!(
+        !rdb_c.state().runs.values().any(|r| r.evidence == Some(v1::ProcessEvidence::Stopped as i32)),
+        "ordinary error on cancel must NEVER be falsely recorded as ProcessEvidence::Stopped"
+    );
+    runner_c.stop().await;
+    srv_c.stop().await;
+
+    // Part D: Verifier cancellation with unproven cutoff (`Indeterminate`) emits `VerifyRelease`
+    // carrying `"indeterminate:"` instead of silently swallowing the unproven state!
+    let dir_d = tempfile::tempdir().unwrap();
+    let pki = HomePki::load_or_create(dir_d.path().join("pki"), "ws-vcancel", &["127.0.0.1".into()]).unwrap();
+    let (cert_pem, key_pem) = pki.issue_local_client_identity("mac-vcancel").unwrap();
+    let acceptor = TlsAcceptor::from(pki.business_server_config(Arc::new(|_| true)).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let started_v = Arc::new(AtomicUsize::new(0));
+    struct IndeterminateOnCancelVerifier(Arc<AtomicUsize>);
+    impl TaskVerifier for IndeterminateOnCancelVerifier {
+        fn verify(&self, mut ctx: TaskVerificationContext) -> BoxFuture<Result<TaskVerificationOutput>> {
+            let started = Arc::clone(&self.0);
+            Box::pin(async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _ = ctx.cancel_rx.changed().await;
+                Err(RunnerError::Indeterminate("verifier descendant escaped".into()))
+            })
+        }
+    }
+
+    let started_srv = Arc::clone(&started_v);
+    let server_d = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+        let WsMessage::Binary(b) = ws.next().await.unwrap().unwrap() else { panic!("expected Hello") };
+        let _ = decode(&b, DEFAULT_MAX_FRAME).unwrap();
+        let welcome = Body::Welcome(v1::Welcome {
+            version: PROTOCOL_VERSION,
+            features: RUNNER_ENABLED_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+            max_frame_bytes: DEFAULT_MAX_FRAME as u32,
+            home: Some(v1::HomeIdentity { home_id: "home-vc".into(), epoch: 1 }),
+            mode: v1::HomeMode::Active as i32,
+        });
+        ws.send(WsMessage::Binary(encode(&envelope("ws-vcancel", "w1", welcome)).unwrap().into()))
+            .await
+            .unwrap();
+
+        let manifest = ArtifactManifest {
+            task_id: "t-vc".into(),
+            attempt_id: "t-vc/a1".into(),
+            baseline_commit: "a".repeat(40),
+            result_commit_or_patch: "b".repeat(40),
+            toolchain: String::new(),
+            test_cmd: "true".into(),
+            test_exit_code: 0,
+            log_object: String::new(),
+            bundle_or_patch_object: "0".repeat(64),
+            omitted_items: vec![],
+            handoff_kind: HandoffKind::RestrictedSnapshot,
+        };
+        let lease = serde_json::json!({
+            "type": "verify_lease",
+            "task_id": "t-vc",
+            "attempt_id": "t-vc/a1",
+            "rev": 1,
+            "assignment_id": "va-vc-1",
+            "session": "main",
+            "executor_device_id": "other-dev",
+            "manifest_digest": "d".repeat(64),
+            "manifest_json": serde_json::to_string(&manifest).unwrap(),
+            "expected_baseline_commit": "a".repeat(40),
+            "expected_verify_cmd": "true",
+            "expected_allowed_paths": ["a.txt"],
+            "expected_history_access": false,
+            "verifier_host_id": "h-vc-1",
+            "binding_generation": 1,
+            "policy_generation": 1,
+            "upstream_host_ids": ["h-other-1"],
+        });
+        ws.send(WsMessage::Text(lease.to_string().into())).await.unwrap();
+        wait_for("verifier started", || started_srv.load(Ordering::SeqCst) == 1).await;
+
+        let cancel = RunnerControlFrame::VerifyCancel {
+            task_id: "t-vc".into(),
+            attempt_id: "t-vc/a1".into(),
+            assignment_id: "va-vc-1".into(),
+            reason: "stop verifier".into(),
+        };
+        ws.send(WsMessage::Text(serde_json::to_string(&cancel).unwrap().into())).await.unwrap();
+
+        let release = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("timeout waiting for indeterminate VerifyRelease")
+                .unwrap()
+                .unwrap();
+            if let WsMessage::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "verify_release" && v["assignment_id"] == "va-vc-1" {
+                    break v;
+                }
+            }
+        };
+        assert!(
+            release["reason"].as_str().unwrap().starts_with("indeterminate:"),
+            "cancelled verifier with unproven cutoff must emit indeterminate VerifyRelease, got: {release}"
+        );
+    });
+
+    let id_d = PairedIdentity {
+        workspace: "ws-vcancel".into(),
+        device_id: "mac-vcancel".into(),
+        sync_addr: addr,
+        home_cert_fp: pki.home_cert_fp().to_owned(),
+        home_cert_pem: pki.home_cert_pem().to_owned(),
+        client_cert_pem: cert_pem,
+        client_key_pem: key_pem,
+    };
+    let (mut cfg_d, _) = runner_config(
+        "mac-vcancel",
+        id_d,
+        dir_d.path(),
+        &iso,
+        Arc::new(Ticker::default()),
+        Arc::new(IndeterminateOnCancelVerifier(started_v)),
+    );
+    cfg_d = cfg_d.with_host_binding("h-vc-1", 1);
+    let runner_d = RunnerAgent::start(cfg_d).await.unwrap();
+    server_d.await.unwrap();
+    runner_d.stop().await;
 }
 
 /// P1 #8: Closing the `ClockJumpMonitor` freeze gate IMMEDIATELY halts BOTH a running sandboxed

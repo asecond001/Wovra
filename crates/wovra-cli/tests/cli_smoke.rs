@@ -1392,3 +1392,217 @@ fn wovra_multiprocess_hanging_verify_times_out_kills_process_group_and_fails_cle
     drop(ver_child);
     drop(home_child);
 }
+
+#[cfg(unix)]
+#[test]
+fn wovra_runner_start_refuses_hostless_v1_verify_lease() {
+    use std::sync::Arc;
+    use wovra_net::{
+        HomeServer, HomeServerConfig, IsolationLevel, M3TaskSubmitSpec, PairedIdentity, RunnerCapabilities,
+        SessionAccessSpec, pair_begin, pair_finish,
+    };
+    use wovra_runner::{
+        ArtifactManifest, BoxFuture, HandoffKind, Result as RunnerResult, RunnerAgent, RunnerConfig,
+        TaskExecutionContext, TaskExecutionOutput, TaskExecutor, create_git_bundle_from_worktree,
+        probe_platform_isolation, upload_artifact_bytes,
+    };
+
+    // Round-2 P0 #1: Production `wovra runner start` MUST default to `allow_legacy_v1_verify = false`
+    // and refuse hostless v1 `VerifyLease` frames rather than executing unbound verification!
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let _ = init_test_repo(&repo);
+    // Write a verify script that creates a sentinel file if executed.
+    let sentinel = dir.path().join("hostless-ran.marker");
+    fs::write(
+        repo.join("check_hostless.sh"),
+        format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", sentinel.display()),
+    )
+    .unwrap();
+    let out = git_safe(&repo).args(["add", "check_hostless.sh"]).output().unwrap();
+    assert!(out.status.success());
+    let out = git_safe(&repo).args(["commit", "-m", "add hostless check"]).output().unwrap();
+    assert!(out.status.success());
+    let baseline =
+        String::from_utf8_lossy(&git_safe(&repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+            .trim()
+            .to_owned();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt
+        .block_on(HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-hostless")))
+        .unwrap();
+
+    let pair_dev = |dev: &str| -> PairedIdentity {
+        rt.block_on(async {
+            let inv = srv.runtime().create_invite(Some(120)).unwrap();
+            let sess = pair_begin(&inv.qr_payload, dev).await.unwrap();
+            srv.runtime()
+                .approve_pairing(
+                    &sess.pairing_id,
+                    &sess.short_code,
+                    Some(dev),
+                    vec![Role::Read, Role::Execute],
+                    SessionAccessSpec::All,
+                )
+                .unwrap();
+            pair_finish(&sess).await.unwrap()
+        })
+    };
+
+    let exec_id = pair_dev("r-hl-exec");
+    let ver_id = pair_dev("r-hl-ver");
+    let ver_id_path = dir.path().join("r-hl-ver.json");
+    fs::write(&ver_id_path, serde_json::to_string(&ver_id).unwrap()).unwrap();
+
+    let ver_ready = dir.path().join("r-hl-ver-ready.json");
+    let _ver_child = ChildGuard(
+        Command::new(wovra_bin())
+            .args([
+                "runner",
+                "start",
+                "--identity",
+                ver_id_path.to_str().unwrap(),
+                "--db",
+                dir.path().join("rv-hl.db").to_str().unwrap(),
+                "--work-dir",
+                dir.path().join("rv-hl-w").to_str().unwrap(),
+                "--repo",
+                repo.to_str().unwrap(),
+                "--verifier-only",
+                "--isolation",
+                "workspace_sandbox",
+                "--ready-file",
+                ver_ready.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let _ = wait_for_file(&ver_ready, Duration::from_secs(10));
+
+    struct BundleExec {
+        repo: std::path::PathBuf,
+    }
+    impl TaskExecutor for BundleExec {
+        fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<RunnerResult<TaskExecutionOutput>> {
+            let repo = self.repo.clone();
+            Box::pin(async move {
+                let pl = ctx.payload.expect("payload");
+                let base = pl.baseline_commit.expect("baseline");
+                let handoff = create_git_bundle_from_worktree(
+                    &repo,
+                    &base,
+                    &ctx.attempt_id,
+                    "feat: hostless verify refusal test",
+                    |iso| {
+                        fs::write(iso.join("hello.txt"), "baseline-multiprocess\nhostless-test\n")?;
+                        Ok(())
+                    },
+                )?;
+                let bsha = upload_artifact_bytes(&ctx.identity, &ctx.session, &handoff.bundle_bytes).await?;
+                let lsha = upload_artifact_bytes(&ctx.identity, &ctx.session, b"ok\n").await?;
+                Ok(TaskExecutionOutput {
+                    manifest: ArtifactManifest {
+                        task_id: ctx.task_id,
+                        attempt_id: ctx.attempt_id,
+                        baseline_commit: base,
+                        result_commit_or_patch: handoff.result_commit,
+                        toolchain: "git+sandbox".into(),
+                        test_cmd: pl.verify_cmd.unwrap(),
+                        test_exit_code: 0,
+                        log_object: lsha,
+                        bundle_or_patch_object: bsha,
+                        omitted_items: vec![],
+                        handoff_kind: HandoffKind::GitBundle,
+                    },
+                    cost_units: 1,
+                })
+            })
+        }
+    }
+
+    let iso = probe_platform_isolation(IsolationLevel::WorkspaceSandbox, None);
+    let r_exec = rt.block_on(async {
+        RunnerAgent::start(RunnerConfig::new(
+            "r-hl-exec",
+            exec_id,
+            dir.path().join("re-hl.db"),
+            dir.path().join("re-hl-w"),
+            RunnerCapabilities {
+                os: iso.os.clone(),
+                arch: iso.arch.clone(),
+                toolchains: vec!["git".into()],
+                repo_baselines: vec![baseline.clone()],
+                isolation_level: iso.isolation_level,
+                free_slots: 1,
+                on_ac_power: true,
+                verified_platform: iso.verified_platform,
+                arbitrary_cli_allowed: iso.arbitrary_cli_allowed,
+                healthy: true,
+                can_execute: true,
+                can_verify: false,
+                supported_engines: vec!["codex".into()],
+                ..Default::default()
+            },
+            iso,
+            Arc::new(BundleExec { repo: repo.clone() }),
+            Arc::new(wovra_runner::agent::DisabledVerifier),
+        ))
+        .await
+        .unwrap()
+    });
+
+    let sub = srv
+        .runtime()
+        .submit_m3_task(M3TaskSubmitSpec {
+            task_id: None,
+            session: "main".into(),
+            prompt: "hostless-v1-refusal".into(),
+            needs: vec![],
+            pinned_runner: Some("r-hl-exec".into()),
+            verifier_runner: Some("r-hl-ver".into()),
+            engine: "codex".into(),
+            required_model: None,
+            residency: None,
+            min_isolation_level: Some(IsolationLevel::WorkspaceSandbox),
+            repo_baseline: Some(baseline),
+            allowed_paths: vec!["hello.txt".into()],
+            verify_cmd: Some("sh check_hostless.sh".into()),
+            budget_units: 1,
+            retry_safe: false,
+            history_access: true,
+        })
+        .unwrap();
+
+    // Wait for executor to finish and Home to dispatch the hostless v1 VerifyLease to `wovra runner start`.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut reached_verifying = false;
+    while Instant::now() < deadline {
+        let tasks = srv.runtime().list_m3_tasks(Some("main")).unwrap();
+        if let Some(t) = tasks.iter().find(|t| t.task_id == sub.task_id) {
+            assert_ne!(
+                t.verification_status, "verified",
+                "production `wovra runner start` MUST refuse hostless v1 VerifyLease!"
+            );
+            if t.state == "verifying" || t.verification_status == "verifying" {
+                reached_verifying = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(reached_verifying, "task must have finished execution and entered verifying");
+    // Give extra time for any erroneous verification to settle and confirm it NEVER ran!
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        !sentinel.exists(),
+        "hostless verify script MUST NOT execute under production `wovra runner start`"
+    );
+    let tasks = srv.runtime().list_m3_tasks(Some("main")).unwrap();
+    let t = tasks.iter().find(|t| t.task_id == sub.task_id).unwrap();
+    assert_ne!(t.verification_status, "verified");
+
+    rt.block_on(r_exec.stop());
+    rt.block_on(srv.stop());
+}

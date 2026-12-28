@@ -504,46 +504,48 @@ fn prepare_and_check_git_bundle_in_dir(
     baseline_commit: &str,
     bundle_bytes: &[u8],
     expected_allowed_paths: &[String],
-    root_dir: &Path,
+    verify_dir: &Path,
 ) -> Result<(PathBuf, String, Option<String>)> {
     // P0-1: Verifier strictly requires a full immutable commit OID (refuses symbolic refs like `main`/`HEAD`).
     let expected_base_full = require_immutable_git_oid(baseline_commit, "baseline_commit")?;
-    let verify_dir = root_dir.join("verify-repo");
-    let bundle_path = root_dir.join("incoming.bundle");
+    // Keep bundle staging OUTSIDE `verify_dir` so the claimed nonce workdir holds ONLY the
+    // verified repository checkout (Round-2 P0 #2)!
+    let stage_tmp = tempfile::tempdir()?;
+    let bundle_path = stage_tmp.path().join("incoming.bundle");
     fs::write(&bundle_path, bundle_bytes)?;
 
-    let mut clone_cmd = git_safe(root_dir);
-    clone_cmd.args(["clone", "--no-hardlinks", "--local"]).arg(baseline_repo).arg(&verify_dir);
+    let mut clone_cmd = git_safe(stage_tmp.path());
+    clone_cmd.args(["clone", "--no-hardlinks", "--local"]).arg(baseline_repo).arg(verify_dir);
     git_output_ok(clone_cmd, "verifier isolated clone")?;
 
-    let mut co_base = git_safe(&verify_dir);
+    let mut co_base = git_safe(verify_dir);
     co_base.args(["checkout", "--detach", &expected_base_full]);
     git_output_ok(co_base, "verifier checkout baseline")?;
 
-    let mut verify_cmd = git_safe(&verify_dir);
+    let mut verify_cmd = git_safe(verify_dir);
     verify_cmd.args(["bundle", "verify"]).arg(&bundle_path);
     git_output_ok(verify_cmd, "git bundle verify")?;
 
-    let mut fetch_cmd = git_safe(&verify_dir);
+    let mut fetch_cmd = git_safe(verify_dir);
     fetch_cmd.args(["fetch", "--no-tags"]).arg(&bundle_path).arg("HEAD");
     git_output_ok(fetch_cmd, "git fetch bundle HEAD")?;
 
-    let mut co_head = git_safe(&verify_dir);
+    let mut co_head = git_safe(verify_dir);
     co_head.args(["checkout", "--detach", "FETCH_HEAD"]);
     git_output_ok(co_head, "checkout FETCH_HEAD")?;
 
-    let mut rev_cmd = git_safe(&verify_dir);
+    let mut rev_cmd = git_safe(verify_dir);
     rev_cmd.args(["rev-parse", "HEAD"]);
     let result_commit = git_output_ok(rev_cmd, "rev-parse verified HEAD")?;
 
     // P0-1 & P0-6: Verify actual parent commit strictly equals immutable `expected_base_full` OID!
-    let mut parents_cmd = git_safe(&verify_dir);
+    let mut parents_cmd = git_safe(verify_dir);
     parents_cmd.args(["rev-list", "--parents", "-n", "1", "HEAD"]);
     let parents_line = git_output_ok(parents_cmd, "rev-list parents")?;
     let parent_shas: Vec<&str> = parents_line.split_whitespace().skip(1).collect();
     if parent_shas.len() != 1 || parent_shas[0] != expected_base_full {
         return Ok((
-            verify_dir,
+            verify_dir.to_path_buf(),
             result_commit,
             Some(format!(
                 "candidate commit parent {:?} does not match frozen baseline_commit {}",
@@ -561,7 +563,7 @@ fn prepare_and_check_git_bundle_in_dir(
                 allowed_norm.insert(norm);
             }
         }
-        let diff_out = git_safe(&verify_dir)
+        let diff_out = git_safe(verify_dir)
             .args(["diff", "--no-renames", "--name-only", "-z", &expected_base_full, "HEAD"])
             .output()?;
         if !diff_out.status.success() {
@@ -578,7 +580,7 @@ fn prepare_and_check_git_bundle_in_dir(
             let norm = normalize_relative_path(&s).unwrap_or_else(|_| s.into_owned());
             if !allowed_norm.contains(&norm) {
                 return Ok((
-                    verify_dir,
+                    verify_dir.to_path_buf(),
                     result_commit,
                     Some(format!("bundle modifies out-of-scope path '{norm}' outside frozen allowed_paths")),
                 ));
@@ -586,7 +588,7 @@ fn prepare_and_check_git_bundle_in_dir(
         }
     }
 
-    Ok((verify_dir, result_commit, None))
+    Ok((verify_dir.to_path_buf(), result_commit, None))
 }
 
 fn prepare_and_check_git_bundle_for_verify(
@@ -596,12 +598,13 @@ fn prepare_and_check_git_bundle_for_verify(
     expected_allowed_paths: &[String],
 ) -> Result<(tempfile::TempDir, PathBuf, String, Option<String>)> {
     let tmp = tempfile::tempdir()?;
+    let verify_repo = tmp.path().join("verify-repo");
     let (verify_dir, result_commit, violation) = prepare_and_check_git_bundle_in_dir(
         baseline_repo,
         baseline_commit,
         bundle_bytes,
         expected_allowed_paths,
-        tmp.path(),
+        &verify_repo,
     )?;
     Ok((tmp, verify_dir, result_commit, violation))
 }
@@ -695,12 +698,22 @@ pub async fn verify_git_bundle_in_isolated_repo_async(
     isolation.ensure_arbitrary_cli_allowed()?;
     let (prog, prog_args) = parse_controlled_verify_cmd(test_cmd)?;
 
-    let (_tmp, verify_dir, result_commit, violation) = prepare_and_check_git_bundle_for_verify(
-        baseline_repo,
-        baseline_commit,
-        bundle_bytes,
-        expected_allowed_paths,
-    )?;
+    let (baseline_repo, baseline_commit, bundle_bytes, expected_allowed_paths) = (
+        baseline_repo.to_path_buf(),
+        baseline_commit.to_owned(),
+        bundle_bytes.to_vec(),
+        expected_allowed_paths.to_vec(),
+    );
+    let (_tmp, verify_dir, result_commit, violation) = tokio::task::spawn_blocking(move || {
+        prepare_and_check_git_bundle_for_verify(
+            &baseline_repo,
+            &baseline_commit,
+            &bundle_bytes,
+            &expected_allowed_paths,
+        )
+    })
+    .await
+    .map_err(|e| RunnerError::Invalid(format!("verifier git prep task failed: {e}")))??;
     if let Some(msg) = violation {
         return Ok(BundleVerificationResult {
             passed: false,
@@ -740,13 +753,23 @@ pub async fn verify_git_bundle_in_workdir_async(
     let (prog, prog_args) = parse_controlled_verify_cmd(test_cmd)?;
     let claimed = ensure_claimed_empty_workdir(claimed_work_dir)?;
 
-    let (verify_dir, result_commit, violation) = prepare_and_check_git_bundle_in_dir(
-        baseline_repo,
-        baseline_commit,
-        bundle_bytes,
-        expected_allowed_paths,
-        &claimed,
-    )?;
+    let (baseline_repo, baseline_commit, bundle_bytes, expected_allowed_paths) = (
+        baseline_repo.to_path_buf(),
+        baseline_commit.to_owned(),
+        bundle_bytes.to_vec(),
+        expected_allowed_paths.to_vec(),
+    );
+    let (verify_dir, result_commit, violation) = tokio::task::spawn_blocking(move || {
+        prepare_and_check_git_bundle_in_dir(
+            &baseline_repo,
+            &baseline_commit,
+            &bundle_bytes,
+            &expected_allowed_paths,
+            &claimed,
+        )
+    })
+    .await
+    .map_err(|e| RunnerError::Invalid(format!("verifier git prep task failed: {e}")))??;
     if let Some(msg) = violation {
         return Ok(BundleVerificationResult {
             passed: false,
@@ -913,8 +936,7 @@ pub async fn verify_restricted_snapshot_in_workdir_async(
     let (prog, prog_args) = parse_controlled_verify_cmd(test_cmd)?;
     let claimed = ensure_claimed_empty_workdir(claimed_work_dir)?;
 
-    let verify_dir = claimed.join("verify-snapshot");
-    let extracted = extract_restricted_snapshot_full(snapshot_bytes, &verify_dir)?;
+    let extracted = extract_restricted_snapshot_full(snapshot_bytes, &claimed)?;
     let snap_digest = hex(&sha256(snapshot_bytes));
     if let Some(msg) = check_snapshot_paths_within_allowed(
         &extracted.included_paths,
@@ -931,7 +953,7 @@ pub async fn verify_restricted_snapshot_in_workdir_async(
 
     let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
     let output =
-        run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
+        run_sandboxed_command_async(&claimed, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
             .await?;
     Ok(BundleVerificationResult {
         passed: output.status.success(),
@@ -1287,8 +1309,8 @@ pub fn publish_preapproved_candidate_cas(
     let (target_ref, publish_ref) =
         validate_distinct_review_branch(target_repo, target_branch, publish_branch)?;
 
-    // Acquire exclusive publisher lock BEFORE persisting intent or touching Git.
-    let lock = DurablePublisherLock::acquire(target_repo)?;
+    // Acquire canonical per-ref exclusive publisher lock BEFORE persisting intent or touching Git.
+    let lock = DurablePublisherLock::acquire(target_repo, &publish_ref)?;
     let mut receipt = DurablePublishReceipt {
         effect_id: binding.effect_id.to_owned(),
         send_gen: binding.send_gen,
@@ -1337,7 +1359,7 @@ pub fn safe_cas_publish_bundle(
     let expected_candidate_sha = require_immutable_git_oid(expected_candidate_sha, "expected_candidate_sha")?;
     let (target_ref, publish_ref) =
         validate_distinct_review_branch(target_repo, target_branch, publish_branch)?;
-    let _lock = DurablePublisherLock::acquire(target_repo)?;
+    let _lock = DurablePublisherLock::acquire(target_repo, &publish_ref)?;
     execute_atomic_cas_create_locked(
         target_repo,
         &target_ref,
@@ -1870,8 +1892,9 @@ where
 
 /// Persists `bytes` into `pending_dir` BEFORE starting a 1 MiB chunked upload, then retries
 /// transient mid-upload network drops with exponential backoff while querying Home's
-/// `GET /v1/objects/<sha256>/upload-status` and supervising `cancel_rx` & `stop_deadline_rx`
-/// across BOTH offset probes AND EVERY 1 MiB chunk PUT (P0-3, P1-10).
+/// `GET /v1/objects/<sha256>/upload-status` and supervising `cancel_rx`, `stop_deadline_rx`, AND
+/// the live [`FreezeGate`] across BOTH offset probes AND EVERY 1 MiB chunk PUT (P0-3, P1-10,
+/// Round-2 P1 #6 — NEVER creates a fresh disconnected default gate!).
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_artifact_with_resume_retry(
     identity: &PairedIdentity,
@@ -1881,6 +1904,7 @@ pub async fn upload_artifact_with_resume_retry(
     label: &str,
     cancel_rx: &watch::Receiver<bool>,
     stop_deadline_rx: &watch::Receiver<Option<Instant>>,
+    freeze: &FreezeGate,
 ) -> Result<String> {
     upload_artifact_with_resume_retry_with_freeze(
         identity,
@@ -1890,7 +1914,7 @@ pub async fn upload_artifact_with_resume_retry(
         label,
         cancel_rx,
         stop_deadline_rx,
-        &FreezeGate::default(),
+        freeze,
     )
     .await
 }

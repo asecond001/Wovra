@@ -14,7 +14,7 @@ mod self_verify;
 pub use self_verify::{
     ERR_SELF_VERIFY_FORBIDDEN, FreshWorkdir, SelfVerifyGrant, VerificationJobClaim, VerificationJobClaimAck,
     VerifierSite, VerifierVerdict, VerifyLeaseHosts, build_verification_claim, check_verifier,
-    validate_claim_ack, validate_verification_trust,
+    validate_claim_ack, validate_claim_ack_for_pending, validate_verification_trust,
 };
 
 use crate::{
@@ -45,8 +45,9 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
 use wovra_core::runner::{Finish, Probe, RunnerInput, RunnerOut, Stage};
 use wovra_net::{
-    M3TaskPayload, NetError, PairedIdentity, RunnerCapabilities, RunnerControlFrame, VerificationJobKind,
-    VerificationTrustLevel,
+    M3TaskPayload, NetError, PairedIdentity, RUNNER_PROTO_SCHEMA_VERSION_V2, RunnerCapabilities,
+    RunnerControlFrame, VerificationJobIdentity, VerificationJobKind, VerificationTrustLevel,
+    WritePolicySpec,
     pki::{mtls_client_config, server_name_for_addr},
     validate_edit_paths,
 };
@@ -158,11 +159,9 @@ pub struct RunnerConfig {
     pub binding_generation: u64,
     /// Frozen trusted toolchain digests registered on this Mac runner (for U4 grant validation).
     pub trusted_toolchain_digests: Vec<String>,
-    /// Legacy v1 compatibility switch for pre-M4 Home harnesses that send v1 `VerifyLease` frames
-    /// without host bindings when `host_id` is unset. Any runner with `host_id` set, or any v2 /
-    /// host-carrying lease, or any runner with `allow_legacy_v1_verify = false` strictly fails
-    /// closed on missing `host_id` bindings.
-    pub allow_legacy_v1_verify: bool,
+    /// Strictly `false` in production! Only legacy pre-M4 integration test fixtures may opt in
+    /// explicitly via [`Self::allow_legacy_v1_verify_for_test`].
+    allow_legacy_v1_verify: bool,
     pub identity: PairedIdentity,
     pub db_path: PathBuf,
     pub work_dir: PathBuf,
@@ -192,7 +191,7 @@ impl RunnerConfig {
             host_id: None,
             binding_generation: 0,
             trusted_toolchain_digests: Vec::new(),
-            allow_legacy_v1_verify: true,
+            allow_legacy_v1_verify: false,
             identity,
             db_path,
             work_dir,
@@ -206,8 +205,8 @@ impl RunnerConfig {
         }
     }
 
-    /// Binds this runner to a Home-issued `host_id` & `binding_generation` and enables strict
-    /// fail-closed verification (disabling legacy unbound v1 fallback).
+    /// Binds this runner to a Home-issued `host_id` & `binding_generation` and enforces strict
+    /// fail-closed verification.
     pub fn with_host_binding(mut self, host_id: impl Into<String>, binding_generation: u64) -> Self {
         self.host_id = Some(host_id.into());
         self.binding_generation = binding_generation;
@@ -215,10 +214,17 @@ impl RunnerConfig {
         self
     }
 
-    /// Disables legacy v1 unbound verification fallback even before `host_id` is bound, so any
-    /// verification lease without trusted host bindings is refused fail-closed.
+    /// Explicitly asserts strict fail-closed v2 verification (already the production default).
     pub fn require_strict_v2_verification(mut self) -> Self {
         self.allow_legacy_v1_verify = false;
+        self
+    }
+
+    /// Test-only opt-in for legacy pre-M4 test harnesses talking to hostless v1 Home.
+    /// NEVER call this in production code (`wovra-cli`).
+    #[doc(hidden)]
+    pub fn allow_legacy_v1_verify_for_test(mut self) -> Self {
+        self.allow_legacy_v1_verify = true;
         self
     }
 }
@@ -273,13 +279,12 @@ enum RunnerInternalEvent {
     },
 }
 
-/// A `verify_report` with propagated trust & echoed nonces.
+/// A `verify_report` carrying explicit `VerificationTrustLevel` on EVERY report (Round-2 P0 #1).
 #[derive(Debug, Clone, serde::Serialize)]
 struct PendingVerifyReport {
     #[serde(flatten)]
     frame: RunnerControlFrame,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    verification_trust: Option<VerificationTrustLevel>,
+    verification_trust: VerificationTrustLevel,
     #[serde(skip_serializing_if = "Option::is_none")]
     verifier_workdir_nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -304,7 +309,34 @@ struct ClaimAckWireFrame {
     ack: VerificationJobClaimAck,
 }
 
-/// Lease awaiting Home's [`VerificationJobClaimAck`] before workdir claim & execution.
+/// Wire envelope for Home -> Runner native v2 `verification_job_lease` (allows optional host/grant
+/// and manifest metadata alongside the strict `VerificationJobLease` core fields).
+#[derive(Debug, Clone, serde::Deserialize)]
+struct V2VerificationJobLeaseWire {
+    r#type: String,
+    schema_version: u32,
+    #[serde(default)]
+    required_capabilities: Vec<String>,
+    job: VerificationJobIdentity,
+    session: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    ttl_ms: u64,
+    write_policy: WritePolicySpec,
+    input_trust: VerificationTrustLevel,
+    #[serde(default)]
+    executor_device_id: String,
+    #[serde(default)]
+    manifest_json: Option<String>,
+    #[serde(default)]
+    expected_baseline_commit: Option<String>,
+    #[serde(default)]
+    expected_verify_cmd: Option<String>,
+    #[serde(default)]
+    expected_history_access: Option<bool>,
+}
+
+/// Lease awaiting Home's [`VerificationJobClaimAck`] matching `claim` before workdir claim & launch.
 struct PendingClaimedLease {
     task_id: String,
     attempt_id: String,
@@ -318,8 +350,10 @@ struct PendingClaimedLease {
     expected_verify_cmd: Option<String>,
     expected_allowed_paths: Vec<String>,
     expected_history_access: bool,
+    job_kind: VerificationJobKind,
     hosts: VerifyLeaseHosts,
     verdict: VerifierVerdict,
+    claim: VerificationJobClaim,
 }
 
 /// Watches the clocks for one runner and closes its gate, from whichever task looks first.
@@ -402,10 +436,12 @@ fn live_attempts_for_reverify(db: &Mutex<RunnerDb>) -> BTreeMap<String, PendingL
 }
 
 /// Validates a persisted `LeaseAck` against the full pending lease identity
-/// `(task_id, attempt_id, epoch, fence, renewal_echo >= since_ms, unexpired TTL)` (P1 #7).
+/// `(task_id, attempt_id, epoch, fence, renewal_echo >= since_ms, echo + ttl > now)` (Round-2 P1 #5).
 ///
 /// MUST ONLY be called AFTER `RunnerDb::step(RunnerInput::Message(LeaseAck), now_ms)` has
-/// succeeded and persisted the renewed lease state durably!
+/// succeeded and persisted the renewed lease state durably! Crucially checks THIS renewal ACK's
+/// OWN `ack_echo.saturating_add(ack_ttl_ms) > now_ms` rather than relying on an older accumulated
+/// `stop_line_ms`!
 fn confirm_lease_reverify_after_persist(
     reverify: &mut Reverification,
     db: &RunnerDb,
@@ -415,7 +451,11 @@ fn confirm_lease_reverify_after_persist(
     now_ms: u64,
     cancelled: bool,
 ) -> bool {
-    if cancelled || ack_echo < reverify.since_ms || ack_ttl_ms == 0 {
+    if cancelled
+        || ack_echo < reverify.since_ms
+        || ack_ttl_ms == 0
+        || ack_echo.saturating_add(ack_ttl_ms) <= now_ms
+    {
         return false;
     }
     let Some(expected) = reverify.attempts.get(&ack_ref.attempt) else {
@@ -1380,8 +1420,9 @@ async fn run_runner_loop(
                         }
                     }
                     WsMessage::Text(txt) => {
-                        // P0 #2: Handle Home's pre-execution `verification_job_claim_ack` before
-                        // claiming the workdir nonce or launching any v2 / U4 verification!
+                        // Round-2 P0 #2: Handle Home's `verification_job_claim_ack` ONLY when a
+                        // real matched pending claim exists in `pending_claim_acks`! Unsolicited
+                        // ACKs without a matched pending claim are rejected/ignored.
                         if let Ok(claim_ack_frame) = serde_json::from_str::<ClaimAckWireFrame>(txt.as_str())
                             && claim_ack_frame.r#type == "verification_job_claim_ack"
                         {
@@ -1403,10 +1444,16 @@ async fn run_runner_loop(
                                     trusted_toolchain_digests: &cfg.trusted_toolchain_digests,
                                     policy_generation,
                                     assignment_id: &pending.assignment_id,
-                                    job_kind: VerificationJobKind::NodeVerify,
+                                    job_kind: pending.job_kind,
                                     executor_device_id: &pending.executor_device_id,
                                 };
-                                match validate_claim_ack(&site, &pending.hosts, &pending.verdict, &ack) {
+                                match validate_claim_ack_for_pending(
+                                    &site,
+                                    &pending.hosts,
+                                    &pending.verdict,
+                                    &pending.claim,
+                                    &ack,
+                                ) {
                                     Ok(()) => {
                                         policy_generation = policy_generation.max(ack.policy_generation);
                                         binding_generation = binding_generation.max(ack.binding_generation);
@@ -1427,7 +1474,6 @@ async fn run_runner_loop(
                                             pending.expected_allowed_paths,
                                             pending.expected_history_access,
                                             pending.verdict.trust,
-                                            true,
                                             Some(ack.verifier_workdir_nonce),
                                             ack.upstream_execution_nonces,
                                             ack.grant_id,
@@ -1448,6 +1494,170 @@ async fn run_runner_loop(
                                             frame: Box::new(frame),
                                         });
                                     }
+                                }
+                            }
+                            continue;
+                        }
+                        // Round-2 P0 #2: Native v2 `verification_job_lease`
+                        // ALWAYS validates host bindings, sends `verification_job_claim`, and
+                        // waits for a matched `verification_job_claim_ack` before launching!
+                        if let Ok(v2_lease) =
+                            serde_json::from_str::<V2VerificationJobLeaseWire>(txt.as_str())
+                            && v2_lease.r#type == "verification_job_lease"
+                        {
+                            if clock.is_frozen() {
+                                if deferred.len() < MAX_DEFERRED_LEASES {
+                                    deferred.push_back(WsMessage::Text(txt));
+                                }
+                                continue;
+                            }
+                            let task_id = v2_lease.job.task_id.clone().unwrap_or_default();
+                            let attempt_id = v2_lease.job.attempt_id.clone().unwrap_or_default();
+                            let rev = v2_lease.job.task_rev.unwrap_or(0);
+                            let assignment_id = v2_lease.job.assignment_id.clone();
+                            let lease_key = (task_id.clone(), attempt_id.clone(), assignment_id.clone());
+                            if cancelled_verify_assignments.contains(&lease_key) {
+                                continue;
+                            }
+                            if v2_lease.schema_version != RUNNER_PROTO_SCHEMA_VERSION_V2
+                                || v2_lease.job.verifier_device_id != cfg.device_id
+                                || v2_lease
+                                    .required_capabilities
+                                    .iter()
+                                    .any(|c| !RUNNER_ENABLED_FEATURES.contains(&c.as_str()))
+                            {
+                                let frame = RunnerControlFrame::VerifyRelease {
+                                    task_id: task_id.clone(),
+                                    attempt_id: attempt_id.clone(),
+                                    rev,
+                                    assignment_id: assignment_id.clone(),
+                                    reason: format!(
+                                        "never_started: invalid v2 verification_job_lease header (schema={}, target={})",
+                                        v2_lease.schema_version, v2_lease.job.verifier_device_id
+                                    ),
+                                };
+                                let _ = ev_tx.send(RunnerInternalEvent::VerificationReleased {
+                                    task_id,
+                                    attempt_id,
+                                    assignment_id,
+                                    frame: Box::new(frame),
+                                });
+                                continue;
+                            }
+                            let mut hosts =
+                                serde_json::from_str::<VerifyLeaseHosts>(txt.as_str()).unwrap_or_default();
+                            hosts.schema_version = Some(v2_lease.schema_version);
+                            hosts.policy_generation = Some(v2_lease.job.policy_generation);
+                            hosts.input_trust = Some(v2_lease.input_trust);
+                            let executor_device_id = v2_lease.executor_device_id;
+                            let manifest_json =
+                                v2_lease.manifest_json.unwrap_or_else(|| "{}".to_owned());
+                            let expected_baseline_commit = v2_lease.expected_baseline_commit;
+                            let expected_verify_cmd = v2_lease.expected_verify_cmd;
+                            let expected_history_access =
+                                v2_lease.expected_history_access.unwrap_or(true);
+                            let expected_allowed_paths = match &v2_lease.write_policy {
+                                WritePolicySpec::WriteSubset { allowed_paths, .. } => allowed_paths.clone(),
+                                WritePolicySpec::ReadOnlySnapshot { allowed_read_paths } => {
+                                    allowed_read_paths.clone()
+                                }
+                                WritePolicySpec::DenyAll {} => Vec::new(),
+                            };
+                            let site = VerifierSite {
+                                device_id: &cfg.device_id,
+                                host_id: cfg.host_id.as_deref(),
+                                binding_generation,
+                                os: &cfg.isolation.os,
+                                trusted_toolchain_digests: &cfg.trusted_toolchain_digests,
+                                policy_generation,
+                                assignment_id: &assignment_id,
+                                job_kind: v2_lease.job.job_kind,
+                                executor_device_id: &executor_device_id,
+                            };
+                            let verdict = match validate_verification_trust(&site, &hosts) {
+                                Ok(v) => v,
+                                Err(why) => {
+                                    let frame = RunnerControlFrame::VerifyRelease {
+                                        task_id: task_id.clone(),
+                                        attempt_id: attempt_id.clone(),
+                                        rev,
+                                        assignment_id: assignment_id.clone(),
+                                        reason: format!("never_started: {why}"),
+                                    };
+                                    let _ = ev_tx.send(RunnerInternalEvent::VerificationReleased {
+                                        task_id,
+                                        attempt_id,
+                                        assignment_id,
+                                        frame: Box::new(frame),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let known = verify_cancel_map.contains_key(&lease_key)
+                                || pending_verify_reports.contains_key(&lease_key)
+                                || pending_claim_acks.contains_key(&assignment_id);
+                            if known {
+                                continue;
+                            }
+                            match build_verification_claim(&site, &hosts, &verdict) {
+                                Ok(claim) => {
+                                    let wire = ClaimWireFrame {
+                                        r#type: "verification_job_claim",
+                                        claim: claim.clone(),
+                                    };
+                                    if let Some(ws) = ws_opt.as_mut()
+                                        && let Ok(claim_txt) = serde_json::to_string(&wire)
+                                        && ws.send(WsMessage::Text(claim_txt.into())).await.is_ok()
+                                    {
+                                        pending_claim_acks.insert(
+                                            assignment_id.clone(),
+                                            PendingClaimedLease {
+                                                task_id,
+                                                attempt_id,
+                                                rev,
+                                                assignment_id,
+                                                session: v2_lease.session,
+                                                executor_device_id,
+                                                manifest_digest: v2_lease
+                                                    .job
+                                                    .manifest_digest
+                                                    .unwrap_or(v2_lease.job.input_digest),
+                                                manifest_json,
+                                                expected_baseline_commit,
+                                                expected_verify_cmd,
+                                                expected_allowed_paths,
+                                                expected_history_access,
+                                                job_kind: v2_lease.job.job_kind,
+                                                hosts,
+                                                verdict,
+                                                claim,
+                                            },
+                                        );
+                                    } else {
+                                        pending_claim_acks.clear();
+                                        on_ws_disconnected(
+                                            &mut ws_opt,
+                                            &connected,
+                                            &mut next_reconnect_at,
+                                            reconnect_backoff_ms,
+                                            &mut verify_cancel_map,
+                                        );
+                                    }
+                                }
+                                Err(why) => {
+                                    let frame = RunnerControlFrame::VerifyRelease {
+                                        task_id: task_id.clone(),
+                                        attempt_id: attempt_id.clone(),
+                                        rev,
+                                        assignment_id: assignment_id.clone(),
+                                        reason: format!("never_started: {why}"),
+                                    };
+                                    let _ = ev_tx.send(RunnerInternalEvent::VerificationReleased {
+                                        task_id,
+                                        attempt_id,
+                                        assignment_id,
+                                        frame: Box::new(frame),
+                                    });
                                 }
                             }
                             continue;
@@ -1513,9 +1723,10 @@ async fn run_runner_loop(
                                 if cancelled_verify_assignments.contains(&lease_key) {
                                     continue;
                                 }
-                                // P0 #1 & P0 #2: Strictly refuse unbound verification unless an
-                                // untouched pre-M4 legacy v1 harness explicitly runs without host
-                                // bindings (`allow_legacy_v1_verify && host_id.is_none() && !says_hosts`).
+                                // Round-2 P0 #1: In production (`allow_legacy_v1_verify == false`),
+                                // EVERY hostless/unbound VerifyLease is refused fail-closed!
+                                // Only explicit test fixtures calling `allow_legacy_v1_verify_for_test`
+                                // may enter the legacy v1 path when `host_id.is_none() && !says_hosts`.
                                 let hosts_res = serde_json::from_str::<VerifyLeaseHosts>(txt.as_str());
                                 let says_hosts = hosts_res.as_ref().is_ok_and(VerifyLeaseHosts::has_v2_or_host_fields);
                                 let use_legacy_v1 = cfg.allow_legacy_v1_verify
@@ -1557,7 +1768,6 @@ async fn run_runner_loop(
                                         expected_allowed_paths,
                                         expected_history_access,
                                         VerificationTrustLevel::IndependentVerified,
-                                        false,
                                         None,
                                         Vec::new(),
                                         None,
@@ -1625,11 +1835,53 @@ async fn run_runner_loop(
                                     continue;
                                 }
 
-                                // P0 #2: v2 `NodeVerify` and U4 self-verify MUST pass a fresh
-                                // `VerificationJobClaimAck` check BEFORE workdir claim or launch!
+                                // Round-2 P0 #2: NEVER accept an inline `claim_ack`; ALWAYS perform
+                                // the matched `verification_job_claim` -> `verification_job_claim_ack`
+                                // round-trip before claiming the workdir or launching!
                                 if hosts.requires_claim_ack(&verdict) {
-                                    if let Some(ref ack) = hosts.claim_ack {
-                                        if let Err(why) = validate_claim_ack(&site, &hosts, &verdict, ack) {
+                                    match build_verification_claim(&site, &hosts, &verdict) {
+                                        Ok(claim) => {
+                                            let wire = ClaimWireFrame {
+                                                r#type: "verification_job_claim",
+                                                claim: claim.clone(),
+                                            };
+                                            if let Some(ws) = ws_opt.as_mut()
+                                                && let Ok(claim_txt) = serde_json::to_string(&wire)
+                                                && ws.send(WsMessage::Text(claim_txt.into())).await.is_ok()
+                                            {
+                                                pending_claim_acks.insert(
+                                                    assignment_id.clone(),
+                                                    PendingClaimedLease {
+                                                        task_id,
+                                                        attempt_id,
+                                                        rev,
+                                                        assignment_id,
+                                                        session,
+                                                        executor_device_id,
+                                                        manifest_digest,
+                                                        manifest_json,
+                                                        expected_baseline_commit,
+                                                        expected_verify_cmd,
+                                                        expected_allowed_paths,
+                                                        expected_history_access,
+                                                        job_kind: VerificationJobKind::NodeVerify,
+                                                        hosts,
+                                                        verdict,
+                                                        claim,
+                                                    },
+                                                );
+                                            } else {
+                                                pending_claim_acks.clear();
+                                                on_ws_disconnected(
+                                                    &mut ws_opt,
+                                                    &connected,
+                                                    &mut next_reconnect_at,
+                                                    reconnect_backoff_ms,
+                                                    &mut verify_cancel_map,
+                                                );
+                                            }
+                                        }
+                                        Err(why) => {
                                             let frame = RunnerControlFrame::VerifyRelease {
                                                 task_id: task_id.clone(),
                                                 attempt_id: attempt_id.clone(),
@@ -1643,88 +1895,6 @@ async fn run_runner_loop(
                                                 assignment_id,
                                                 frame: Box::new(frame),
                                             });
-                                            continue;
-                                        }
-                                        launch_verified_lease(
-                                            &cfg,
-                                            &ev_tx,
-                                            &mut verify_cancel_map,
-                                            task_id,
-                                            attempt_id,
-                                            rev,
-                                            assignment_id,
-                                            session,
-                                            executor_device_id,
-                                            manifest_digest,
-                                            manifest_json,
-                                            expected_baseline_commit,
-                                            expected_verify_cmd,
-                                            expected_allowed_paths,
-                                            expected_history_access,
-                                            verdict.trust,
-                                            true,
-                                            Some(ack.verifier_workdir_nonce.clone()),
-                                            ack.upstream_execution_nonces.clone(),
-                                            ack.grant_id.clone(),
-                                        );
-                                    } else {
-                                        // Send `verification_job_claim` and wait for Home's
-                                        // `verification_job_claim_ack` before launching!
-                                        match build_verification_claim(&site, &hosts, &verdict) {
-                                            Ok(claim) => {
-                                                let wire = ClaimWireFrame {
-                                                    r#type: "verification_job_claim",
-                                                    claim,
-                                                };
-                                                if let Some(ws) = ws_opt.as_mut()
-                                                    && let Ok(claim_txt) = serde_json::to_string(&wire)
-                                                    && ws.send(WsMessage::Text(claim_txt.into())).await.is_ok()
-                                                {
-                                                    pending_claim_acks.insert(
-                                                        assignment_id.clone(),
-                                                        PendingClaimedLease {
-                                                            task_id,
-                                                            attempt_id,
-                                                            rev,
-                                                            assignment_id,
-                                                            session,
-                                                            executor_device_id,
-                                                            manifest_digest,
-                                                            manifest_json,
-                                                            expected_baseline_commit,
-                                                            expected_verify_cmd,
-                                                            expected_allowed_paths,
-                                                            expected_history_access,
-                                                            hosts,
-                                                            verdict,
-                                                        },
-                                                    );
-                                                } else {
-                                                    pending_claim_acks.clear();
-                                                    on_ws_disconnected(
-                                                        &mut ws_opt,
-                                                        &connected,
-                                                        &mut next_reconnect_at,
-                                                        reconnect_backoff_ms,
-                                                        &mut verify_cancel_map,
-                                                    );
-                                                }
-                                            }
-                                            Err(why) => {
-                                                let frame = RunnerControlFrame::VerifyRelease {
-                                                    task_id: task_id.clone(),
-                                                    attempt_id: attempt_id.clone(),
-                                                    rev,
-                                                    assignment_id: assignment_id.clone(),
-                                                    reason: format!("never_started: {why}"),
-                                                };
-                                                let _ = ev_tx.send(RunnerInternalEvent::VerificationReleased {
-                                                    task_id,
-                                                    attempt_id,
-                                                    assignment_id,
-                                                    frame: Box::new(frame),
-                                                });
-                                            }
                                         }
                                     }
                                     continue;
@@ -1748,7 +1918,6 @@ async fn run_runner_loop(
                                     expected_allowed_paths,
                                     expected_history_access,
                                     verdict.trust,
-                                    true,
                                     verdict.verifier_workdir_nonce,
                                     verdict.upstream_execution_nonces,
                                     grant_id,
@@ -1912,7 +2081,6 @@ fn launch_verified_lease(
     expected_allowed_paths: Vec<String>,
     expected_history_access: bool,
     verification_trust: VerificationTrustLevel,
-    propagate_trust_in_report: bool,
     verifier_workdir_nonce: Option<String>,
     upstream_execution_nonces: Vec<String>,
     grant_id: Option<String>,
@@ -1946,7 +2114,7 @@ fn launch_verified_lease(
     let to_report = move |frame| {
         Box::new(PendingVerifyReport {
             frame,
-            verification_trust: propagate_trust_in_report.then_some(verification_trust),
+            verification_trust,
             verifier_workdir_nonce: report_nonce,
             upstream_execution_nonces: report_upstream_nonces,
             grant_id: report_grant_id,
@@ -2051,17 +2219,53 @@ fn launch_verified_lease(
         };
         let _ = renew_stop_tx.send(true);
         let _ = renew_task.await;
-        // P1-3: If cancelled via Home `VerifyCancel`, stop immediately without
-        // emitting a spurious VerifyReport or VerifyRelease!
-        if *vcancel_check.borrow() {
-            let _ = ev_tx_v.send(RunnerInternalEvent::VerificationCancelled {
+        drop(fresh_dir);
+        // Round-2 P0 #4: Check `verify_result` even when cancelled! Unproven descendant exit or
+        // stream cutoff MUST emit `VerifyRelease { reason: "indeterminate: ..." }` — NEVER hide
+        // an `Indeterminate` result behind `VerificationCancelled` or map it to `Stopped`!
+        if let Err(RunnerError::Indeterminate(why)) = verify_result {
+            let frame = RunnerControlFrame::VerifyRelease {
+                task_id: task_id.clone(),
+                attempt_id: attempt_id.clone(),
+                rev,
+                assignment_id: assignment_id.clone(),
+                reason: format!("indeterminate: {why}"),
+            };
+            let _ = ev_tx_v.send(RunnerInternalEvent::VerificationReleased {
                 task_id,
                 attempt_id,
                 assignment_id,
+                frame: Box::new(frame),
             });
             return;
         }
-        drop(fresh_dir);
+        if *vcancel_check.borrow() {
+            match verify_result {
+                Err(RunnerError::Cancelled(_)) => {
+                    let _ = ev_tx_v.send(RunnerInternalEvent::VerificationCancelled {
+                        task_id,
+                        attempt_id,
+                        assignment_id,
+                    });
+                }
+                _ => {
+                    let frame = RunnerControlFrame::VerifyRelease {
+                        task_id: task_id.clone(),
+                        attempt_id: attempt_id.clone(),
+                        rev,
+                        assignment_id: assignment_id.clone(),
+                        reason: "indeterminate: verifier did not prove cancellation cutoff".into(),
+                    };
+                    let _ = ev_tx_v.send(RunnerInternalEvent::VerificationReleased {
+                        task_id,
+                        attempt_id,
+                        assignment_id,
+                        frame: Box::new(frame),
+                    });
+                }
+            }
+            return;
+        }
         match verify_result {
             Ok(out) => {
                 let frame = RunnerControlFrame::VerifyReport {
@@ -2083,22 +2287,7 @@ fn launch_verified_lease(
                     report: to_report(frame),
                 });
             }
-            // P0 #5: Unproven termination or stream cutoff releases explicitly as `indeterminate:`!
-            Err(RunnerError::Indeterminate(why)) => {
-                let frame = RunnerControlFrame::VerifyRelease {
-                    task_id: task_id.clone(),
-                    attempt_id: attempt_id.clone(),
-                    rev,
-                    assignment_id: assignment_id.clone(),
-                    reason: format!("indeterminate: {why}"),
-                };
-                let _ = ev_tx_v.send(RunnerInternalEvent::VerificationReleased {
-                    task_id,
-                    attempt_id,
-                    assignment_id,
-                    frame: Box::new(frame),
-                });
-            }
+            Err(RunnerError::Indeterminate(_)) => unreachable!("handled above"),
             // P1-4 & P1-8: Transient transfer/IO/cancel errors release the EXACT
             // `assignment_id` back to Home — NEVER submit `VerifyReport { passed: false }`!
             Err(e @ (RunnerError::Net(_) | RunnerError::Io(_) | RunnerError::Cancelled(_))) => {
@@ -2357,9 +2546,9 @@ async fn handle_runner_out(
         cancel_map.insert(att.clone(), cancel_tx.clone());
         deadline_map.insert(att.clone(), deadline_tx);
 
-        // P0-4: Independent stop-line watchdog task running OUTSIDE the WSS reconnect loop!
-        // Even if the main WSS loop is blocked reconnecting, this watchdog fires `cancel_tx`
-        // immediately at `stop_deadline` so the real child process group is killed on time!
+        // P0-4 & Round-2 P0 #4: Independent stop-line watchdog running OUTSIDE the WSS reconnect
+        // loop, firing slightly inside the single original `stop_deadline` so executors watching
+        // `cancel_rx` can terminate & cut off streams strictly BEFORE `stop_deadline`!
         let watchdog_cancel_tx = cancel_tx.clone();
         let mut watchdog_dl_rx = stop_deadline_rx.clone();
         let watchdog_killed = Arc::clone(killed_count);
@@ -2368,7 +2557,18 @@ async fn handle_runner_out(
                 let maybe_dl = *watchdog_dl_rx.borrow();
                 let sleep_fut = async move {
                     match maybe_dl {
-                        Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                        Some(dl) => {
+                            let now = Instant::now();
+                            let rem = dl.saturating_duration_since(now);
+                            let fire_at = if rem > Duration::from_millis(400) {
+                                dl.checked_sub(Duration::from_millis(250)).unwrap_or(now)
+                            } else if !rem.is_zero() {
+                                now + rem / 2
+                            } else {
+                                dl
+                            };
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(fire_at)).await
+                        }
                         None => std::future::pending::<()>().await,
                     }
                 };
@@ -2533,10 +2733,10 @@ async fn handle_runner_out(
                 Ok(opt_p)
             });
 
-            let res = match precheck_res {
+            let (executor_started, res) = match precheck_res {
                 Err(e) => {
                     drop(chunk_tx);
-                    Err(e)
+                    (false, Err(e))
                 }
                 Ok(payload) => {
                     let prompt = payload
@@ -2558,20 +2758,37 @@ async fn handle_runner_out(
                         stop_deadline_rx: stop_deadline_rx.clone(),
                         chunk_tx,
                     };
-                    executor.execute(ctx).await
+                    (true, executor.execute(ctx).await)
                 }
             };
 
-            let stream_cutoff_ok =
-                tokio::time::timeout(Duration::from_secs(2), aggregator).await.is_ok_and(|r| r.is_ok());
-            let completion = if !stream_cutoff_ok {
+            // Round-2 P0 #4: Bound stream cutoff strictly by the SAME original `stop_deadline`
+            // (ZERO extra post-deadline 2s forwarding grace!).
+            let orig_deadline = *stop_deadline_rx.borrow();
+            let agg_budget = match orig_deadline {
+                Some(dl) => dl.saturating_duration_since(Instant::now()),
+                None => Duration::from_secs(2),
+            };
+            let stream_cutoff_ok = if orig_deadline.is_some_and(|dl| Instant::now() > dl) {
+                aggregator.abort();
+                false
+            } else {
+                tokio::time::timeout(agg_budget, aggregator).await.is_ok_and(|r| r.is_ok())
+            };
+            let deadline_overrun = stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() > dl);
+
+            let completion = if !executor_started {
+                // Pre-launch rejection before any child process was ever spawned.
+                ExecutionCompletion::Stopped
+            } else if !stream_cutoff_ok || deadline_overrun {
                 ExecutionCompletion::Indeterminate
             } else {
                 match res {
                     Err(RunnerError::Indeterminate(_)) => ExecutionCompletion::Indeterminate,
+                    Err(RunnerError::Cancelled(_)) => ExecutionCompletion::Stopped,
                     Ok(out) => {
                         let _ = thawed("cancelled while frozen, before upload").await;
-                        // P0-4 & P0 #5: Never upload artifacts after cancellation or stop-line expiry!
+                        // P0-4 & Round-2 P0 #4: Never upload artifacts after cancellation or stop-line expiry!
                         let expired = *cancel_rx.borrow()
                             || stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() >= dl);
                         if expired {
@@ -2584,7 +2801,7 @@ async fn handle_runner_out(
                                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                                     .collect::<String>(),
                             );
-                            match upload_artifact_with_resume_retry_with_freeze(
+                            let up_res = upload_artifact_with_resume_retry_with_freeze(
                                 &upload_identity,
                                 &upload_session,
                                 &manifest_bytes,
@@ -2594,20 +2811,28 @@ async fn handle_runner_out(
                                 &stop_deadline_rx,
                                 &isolation.freeze,
                             )
-                            .await
-                            {
-                                Ok(manifest_sha) => ExecutionCompletion::Completed(Finish::Complete {
-                                    manifest: manifest_sha,
-                                    cost_units: out.cost_units,
-                                }),
-                                Err(RunnerError::Indeterminate(_)) => ExecutionCompletion::Indeterminate,
-                                Err(_) => ExecutionCompletion::Stopped,
+                            .await;
+                            let post_up_overrun =
+                                stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() > dl);
+                            match up_res {
+                                Ok(manifest_sha) if !post_up_overrun => {
+                                    ExecutionCompletion::Completed(Finish::Complete {
+                                        manifest: manifest_sha,
+                                        cost_units: out.cost_units,
+                                    })
+                                }
+                                Err(RunnerError::Cancelled(_)) if !post_up_overrun => {
+                                    ExecutionCompletion::Stopped
+                                }
+                                _ => ExecutionCompletion::Indeterminate,
                             }
                         } else {
-                            ExecutionCompletion::Stopped
+                            ExecutionCompletion::Indeterminate
                         }
                     }
-                    Err(_) => ExecutionCompletion::Stopped,
+                    // Ordinary non-Cancelled error AFTER executor started without proven cutoff:
+                    // fail closed as `Indeterminate`, NEVER falsely claim `Stopped`!
+                    Err(_) => ExecutionCompletion::Indeterminate,
                 }
             };
             watchdog_handle.abort();
@@ -2681,13 +2906,15 @@ mod tests {
         };
         let mut report = PendingVerifyReport {
             frame: plain.clone(),
-            verification_trust: None,
+            verification_trust: VerificationTrustLevel::IndependentVerified,
             verifier_workdir_nonce: None,
             upstream_execution_nonces: vec![],
             grant_id: None,
         };
-        assert_eq!(serde_json::to_value(&report).unwrap(), serde_json::to_value(&plain).unwrap());
-        report.verification_trust = Some(VerificationTrustLevel::SelfVerifiedSingleHost);
+        let sent_ind = serde_json::to_value(&report).unwrap();
+        assert_eq!(sent_ind["verification_trust"], "independent_verified");
+        assert_eq!(serde_json::from_value::<RunnerControlFrame>(sent_ind).unwrap(), plain);
+        report.verification_trust = VerificationTrustLevel::SelfVerifiedSingleHost;
         report.verifier_workdir_nonce = Some("verifier-nonce-0001".into());
         report.upstream_execution_nonces = vec!["executor-nonce-0001".into()];
         report.grant_id = Some("g-1".into());
@@ -2779,6 +3006,24 @@ mod tests {
             20_000,
             false
         ));
+        // 4b. Round-2 P1 #5: Even while the older accumulated stop_line is ~5100, a renewal ACK
+        //     whose OWN `echo + ttl <= now` (echo=600, ttl=1, now=610) MUST NOT clear pending freeze!
+        let _ = db
+            .step(
+                RunnerInput::Message(Body::LeaseAck(v1::LeaseAck {
+                    r#ref: Some(lease_ref.clone()),
+                    echo: 600,
+                    ttl_ms: 1,
+                    phase: v1::LeasePhase::Renewed as i32,
+                })),
+                610,
+            )
+            .unwrap();
+        assert!(db.state().runs["t-1/a1"].stop_line_ms().unwrap() > 610);
+        assert!(
+            !confirm_lease_reverify_after_persist(&mut reverify, &db, &lease_ref, 600, 1, 610, false),
+            "renewal ACK with echo=600, ttl=1, now=610 must NOT thaw even under an older 5100 stop line"
+        );
         assert_eq!(reverify.attempts.len(), 1);
 
         // 5. After durable LeaseAck persistence with valid full identity & unexpired TTL -> thaws!

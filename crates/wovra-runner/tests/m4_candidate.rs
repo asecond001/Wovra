@@ -62,6 +62,15 @@ fn repo_in(format: &str) -> Repo {
     repo
 }
 
+/// Every file under `.git` with its content, ignoring `.git/wovra-publish-locks` where reconcile
+/// atomically acquires the shared canonical publisher lock before scanning refs/receipts.
+fn git_dir_state_excluding_publish_locks(repo: &Path) -> BTreeMap<String, String> {
+    let mut out = git_dir_state(repo);
+    let prefix = repo.join(".git/wovra-publish-locks").display().to_string();
+    out.retain(|k, _| !k.starts_with(&prefix));
+    out
+}
+
 /// Every file under `.git` with its content: refs, `HEAD`, index, logs and objects.
 fn git_dir_state(repo: &Path) -> BTreeMap<String, String> {
     fn walk(dir: &Path, out: &mut BTreeMap<String, String>) {
@@ -548,9 +557,9 @@ fn reconciling_looks_for_the_publish_first_and_guesses_nothing() {
         reconcile_publish_after_disconnect(dir, "main", &target, publish_ref, &candidate, record)
     };
     let ask = |record: PublisherRecord<'_>| {
-        let before = git_dir_state(repo.path());
+        let before = git_dir_state_excluding_publish_locks(repo.path());
         let r = ask_at(repo.path(), record);
-        assert_eq!(git_dir_state(repo.path()), before);
+        assert_eq!(git_dir_state_excluding_publish_locks(repo.path()), before);
         r
     };
     let unknown = |r: Outcome| matches!(r, Outcome::FrozenUnknown { .. });
@@ -739,7 +748,7 @@ fn reconcile_freezes_unknown_while_git_update_ref_is_paused_at_prepare() {
     };
 
     // 1. Acquire durable publisher lock, persist unsettled intent, and pause `git update-ref` at `prepare`.
-    let lock = DurablePublisherLock::acquire(repo.path()).unwrap();
+    let lock = DurablePublisherLock::acquire(repo.path(), publish_ref).unwrap();
     lock.write_receipt(&receipt).unwrap();
 
     let mut child = git_safe(repo.path())
@@ -801,7 +810,7 @@ fn reconcile_freezes_unknown_while_git_update_ref_is_paused_at_prepare() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    let lock = DurablePublisherLock::acquire(repo.path()).unwrap();
+    let lock = DurablePublisherLock::acquire(repo.path(), publish_ref).unwrap();
     receipt.committed = true;
     lock.write_receipt(&receipt).unwrap();
     drop(lock);
@@ -816,6 +825,81 @@ fn reconcile_freezes_unknown_while_git_update_ref_is_paused_at_prepare() {
             PublisherRecord::Found(&receipt),
         ),
         Outcome::AlreadyPublishedDone
+    );
+}
+
+/// Round-2 P0 #3: On a brand-new repository where NO `.git/wovra-publish-locks/` directory or
+/// lockfile existed beforehand, pausing the VERY FIRST publisher at `prepare: ok` (before any
+/// receipt file is even written!) MUST cause `reconcile_publish_after_disconnect` to contend on
+/// the same canonical per-ref lockfile and return `FrozenUnknown` (NEVER `ConfirmedNotPublished`)!
+#[test]
+fn first_publisher_paused_at_prepare_with_no_prior_lockfile_freezes_unknown() {
+    let repo = repo_in("sha1");
+    let target = repo.root.clone();
+    let candidate = repo.branch(&target, "a.txt", "first-publisher\n");
+    let publish_ref = "refs/heads/wovra/first-pub-1";
+    let locks_dir = repo.path().join(".git/wovra-publish-locks");
+    assert!(!locks_dir.exists(), "repo must start with NO prior lock directory");
+
+    // First publisher acquires the canonical lockfile (creating it for the first time) and pauses
+    // `git update-ref --stdin` at `prepare` BEFORE writing any receipt file!
+    let lock = DurablePublisherLock::acquire(repo.path(), publish_ref).unwrap();
+    assert!(locks_dir.is_dir());
+
+    let mut child = git_safe(repo.path())
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "start\nverify refs/heads/main {target}\ncreate {publish_ref} {candidate}\nprepare")
+        .unwrap();
+    stdin.flush().unwrap();
+
+    // Wait for `prepare: ok` on stdout so Git has staged the prepared transaction.
+    let ref_lock = repo.path().join(".git").join(format!("{publish_ref}.lock"));
+    for _ in 0..50 {
+        if ref_lock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ref_lock.exists(), "first publisher prepare must materialize ref lock");
+
+    // Reconcile MUST atomically open the same canonical lockfile, hit WouldBlock, and return FrozenUnknown!
+    let during = reconcile_publish_after_disconnect(
+        repo.path(),
+        "main",
+        &target,
+        publish_ref,
+        &candidate,
+        PublisherRecord::Absent,
+    );
+    assert!(
+        matches!(during, Outcome::FrozenUnknown { .. }),
+        "reconcile during first publisher prepare MUST return FrozenUnknown, got: {during:?}"
+    );
+
+    // Abort cleanly and drop lock -> now reconcile confirms not published.
+    writeln!(stdin, "abort").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    drop(lock);
+
+    assert_eq!(
+        reconcile_publish_after_disconnect(
+            repo.path(),
+            "main",
+            &target,
+            publish_ref,
+            &candidate,
+            PublisherRecord::Absent,
+        ),
+        Outcome::ConfirmedNotPublished
     );
 }
 

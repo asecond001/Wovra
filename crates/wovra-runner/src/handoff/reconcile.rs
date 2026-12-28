@@ -1,6 +1,6 @@
 //! What became of a publish whose answer was lost (ADR-002 §1.6 #3), serialized with
-//! exclusive advisory locking and durable intent/receipt files under
-//! `<git_common_dir>/wovra-publish-locks/`.
+//! an atomically opened/created exclusive advisory lockfile per canonical `publish_ref`
+//! under `<git_common_dir>/wovra-publish-locks/<key>.lock` on BOTH publish AND reconcile paths.
 
 use super::{
     is_immutable_git_oid,
@@ -15,11 +15,9 @@ use std::{
 };
 use wovra_protocol::{hex, sha256};
 
-/// Subdirectory inside the repository's common `.git` directory storing the exclusive
-/// publisher advisory lock and durable intent/receipt files.
+/// Subdirectory inside the repository's common `.git` directory storing canonical per-ref
+/// exclusive publisher lock files and durable intent/receipt files.
 pub const PUBLISH_LOCKS_SUBDIR: &str = "wovra-publish-locks";
-
-const LOCK_FILENAME: &str = "publish.lock";
 
 /// Immutable authorization binding for a single publish attempt (ADR-002 §1.6 #3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +97,13 @@ fn is_lower_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn lock_filename_for_ref(publish_ref: &str) -> String {
+    let mut data = b"wovra/publish-lock/v1".to_vec();
+    data.extend((publish_ref.len() as u64).to_be_bytes());
+    data.extend(publish_ref.as_bytes());
+    format!("{}.lock", hex(&sha256(&data)))
+}
+
 fn receipt_filename(effect_id: &str, send_gen: u64, publish_ref: &str) -> String {
     let mut data = b"wovra/publish-receipt/v1".to_vec();
     for part in [effect_id, &send_gen.to_string(), publish_ref] {
@@ -108,50 +113,45 @@ fn receipt_filename(effect_id: &str, send_gen: u64, publish_ref: &str) -> String
     format!("{}.receipt.json", hex(&sha256(&data)))
 }
 
-/// Exclusive advisory file lock under `<git_common_dir>/wovra-publish-locks/publish.lock`
+/// Exclusive advisory file lock under `<git_common_dir>/wovra-publish-locks/<key>.lock`
 /// serializing publish transactions (`prepare` -> `commit`) and post-disconnect reconciliation.
 pub struct DurablePublisherLock {
     lock_file: File,
     locks_dir: PathBuf,
+    lock_path: PathBuf,
 }
 
 pub(crate) enum TryLockStatus {
-    NoLockFile,
     Contended,
     Acquired(DurablePublisherLock),
 }
 
 impl DurablePublisherLock {
-    /// Blocks until the exclusive publisher lock for `repo_dir` is acquired.
-    pub fn acquire(repo_dir: &Path) -> Result<Self> {
+    /// Atomically creates/opens the canonical lock file for `publish_ref` and blocks until
+    /// exclusive lock ownership is acquired.
+    pub fn acquire(repo_dir: &Path, publish_ref: &str) -> Result<Self> {
         let common = git_common_dir(repo_dir)?;
-        let locks_dir = common.join(PUBLISH_LOCKS_SUBDIR);
-        fs::create_dir_all(&locks_dir)?;
-        let lock_path = locks_dir.join(LOCK_FILENAME);
-        let lock_file =
-            OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path)?;
+        let (locks_dir, lock_path, lock_file) = open_canonical_lock_file(&common, publish_ref)?;
         lock_file.lock()?;
-        Ok(Self { lock_file, locks_dir })
+        Ok(Self { lock_file, locks_dir, lock_path })
     }
 
-    /// Non-blocking lock check used by read-only reconciliation so it NEVER creates lockfiles
-    /// in a clean repository yet reliably detects any active in-flight publisher.
-    pub(crate) fn try_acquire_existing(common_dir: &Path) -> Result<TryLockStatus> {
-        let locks_dir = common_dir.join(PUBLISH_LOCKS_SUBDIR);
-        let lock_path = locks_dir.join(LOCK_FILENAME);
-        if !lock_path.exists() {
-            return Ok(TryLockStatus::NoLockFile);
-        }
-        let lock_file = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+    /// Atomically creates/opens the SAME canonical lock file for `publish_ref` and attempts
+    /// non-blocking exclusive flock BEFORE any receipt or ref scan (P0 #3).
+    ///
+    /// NEVER skips locking when the lock file did not exist yet — even the very first publisher
+    /// paused at `prepare` is serialized deterministically with reconciliation!
+    pub(crate) fn try_acquire(common_dir: &Path, publish_ref: &str) -> Result<TryLockStatus> {
+        let (locks_dir, lock_path, lock_file) = open_canonical_lock_file(common_dir, publish_ref)?;
         match lock_file.try_lock() {
-            Ok(()) => Ok(TryLockStatus::Acquired(Self { lock_file, locks_dir })),
+            Ok(()) => Ok(TryLockStatus::Acquired(Self { lock_file, locks_dir, lock_path })),
             Err(TryLockError::WouldBlock) => Ok(TryLockStatus::Contended),
             Err(TryLockError::Error(e)) => Err(RunnerError::Io(e)),
         }
     }
 
     /// Atomically persists a durable publish intent (`committed = false`) or committed receipt
-    /// (`committed = true`) with `sync_all` while holding the exclusive publisher lock.
+    /// (`committed = true`) with file `sync_all`, atomic rename, and Unix parent-directory sync.
     pub fn write_receipt(&self, receipt: &DurablePublishReceipt) -> Result<PathBuf> {
         receipt.validate_binding()?;
         let final_path =
@@ -164,6 +164,11 @@ impl DurablePublisherLock {
             f.sync_all()?;
         }
         fs::rename(&tmp_path, &final_path)?;
+        #[cfg(unix)]
+        {
+            let dir_file = File::open(&self.locks_dir)?;
+            dir_file.sync_all()?;
+        }
         Ok(final_path)
     }
 
@@ -171,12 +176,26 @@ impl DurablePublisherLock {
     pub fn locks_dir(&self) -> &Path {
         &self.locks_dir
     }
+
+    /// Canonical lockfile path `<git_common_dir>/wovra-publish-locks/<key>.lock`.
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
 }
 
 impl Drop for DurablePublisherLock {
     fn drop(&mut self) {
         let _ = self.lock_file.unlock();
     }
+}
+
+fn open_canonical_lock_file(common_dir: &Path, publish_ref: &str) -> Result<(PathBuf, PathBuf, File)> {
+    let locks_dir = common_dir.join(PUBLISH_LOCKS_SUBDIR);
+    fs::create_dir_all(&locks_dir)?;
+    let lock_path = locks_dir.join(lock_filename_for_ref(publish_ref));
+    let lock_file =
+        OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path)?;
+    Ok((locks_dir, lock_path, lock_file))
 }
 
 /// Reads all durable receipts stored in `<git_common_dir>/wovra-publish-locks/` for `publish_ref`.
@@ -240,9 +259,10 @@ pub enum PublishReconcileOutcome {
     FrozenUnknown { reason: String },
 }
 
-/// Finds out what happened, strictly serialized with any active publisher lock and strictly in
-/// this order: active lock / ref-lock check -> was it published -> unsettled intent check ->
-/// only if certainly never started, did the target move. Reads only.
+/// Finds out what happened, strictly serialized via atomic creation/locking of the canonical
+/// per-ref publisher lockfile BEFORE any receipt or ref scan, then strictly in order:
+/// active lock / ref-lock check -> was it published -> unsettled intent check -> only if
+/// certainly never started, did the target move.
 pub fn reconcile_publish_after_disconnect(
     repo_dir: &Path,
     target_branch: &str,
@@ -300,11 +320,11 @@ impl Publish<'_> {
             return unknown("the publisher's record is about another publish");
         }
 
-        // Resolve common `.git` directory and serialize against any active publisher lock FIRST.
+        // Resolve common `.git` directory and atomically open/create + try-lock the canonical
+        // per-ref lockfile BEFORE any receipt or ref scan (P0 #3).
         let common_dir = git_common_dir(self.repo_dir)?;
-        let _lock_guard = match DurablePublisherLock::try_acquire_existing(&common_dir)? {
-            TryLockStatus::NoLockFile => None,
-            TryLockStatus::Acquired(guard) => Some(guard),
+        let _lock_guard = match DurablePublisherLock::try_acquire(&common_dir, self.publish_ref)? {
+            TryLockStatus::Acquired(guard) => guard,
             TryLockStatus::Contended => {
                 return unknown("active publisher lock is held; publish transaction in flight");
             }

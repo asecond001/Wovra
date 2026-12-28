@@ -48,7 +48,7 @@ pub use agent::{
     BoxFuture, RunnerAgent, RunnerConfig, RunnerHandle, SelfVerifyGrant, TaskExecutionContext,
     TaskExecutionOutput, TaskExecutor, TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
     VerificationJobClaim, VerificationJobClaimAck, build_verification_claim, validate_claim_ack,
-    validate_verification_trust,
+    validate_claim_ack_for_pending, validate_verification_trust,
 };
 pub use handoff::{
     ArtifactManifest, BaselineManifest, BaselineSource, BuildCandidateOutcome, BuildCandidateSpec,
