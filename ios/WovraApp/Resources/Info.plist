@@ -27,7 +27,11 @@
 	<key>NSFaceIDUsageDescription</key>
 	<string>Wovra 需要使用面容 ID 对高风险审批操作执行本机身份复核。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Wovra 需要访问本地网络以直连局域网内的工作区主机（Wovra Home）进行同步。</string>
+	<string>局域网发现为可选功能，仅在你主动启用后，Wovra 才会访问本地网络以发现并直连工作区主机（Wovra Home）。若拒绝授权，仍可手动输入主机地址或通过中继连接。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_wovra._tcp</string>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
