@@ -1801,10 +1801,9 @@ impl Client<'_> {
             self.cutoff_guard.trigger_async();
             match self.cancel_sent {
                 None if self.turn.is_some() && self.capabilities.cancel => {
-                    let cancel_cap = self
-                        .stop_deadline
-                        .checked_sub(Duration::from_millis(50))
-                        .unwrap_or(self.stop_deadline);
+                    let window = self.stop_deadline.saturating_duration_since(self.started);
+                    let margin = Duration::from_millis(310).min(window / 2);
+                    let cancel_cap = self.stop_deadline.checked_sub(margin).unwrap_or(self.stop_deadline);
                     let grace = bounded_cancel_grace(now, cancel_cap);
                     if grace.is_zero() {
                         if !self.cancelled {

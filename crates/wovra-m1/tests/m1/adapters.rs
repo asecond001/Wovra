@@ -2820,7 +2820,7 @@ fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
     );
     assert_eq!(code(res_claude), ErrorCode::ProcessUnconfirmed);
     assert!(
-        begun_claude.elapsed() < Duration::from_millis(1200),
+        begun_claude.elapsed() <= Duration::from_millis(650),
         "claude delayed cutoff overran 600ms stop_deadline: {:?}",
         begun_claude.elapsed()
     );
@@ -2863,12 +2863,72 @@ fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
     );
     assert_eq!(code(res_codex), ErrorCode::ProcessUnconfirmed);
     assert!(
-        begun_codex.elapsed() < Duration::from_millis(1200),
+        begun_codex.elapsed() <= Duration::from_millis(650),
         "codex delayed cutoff overran 600ms stop_deadline: {:?}",
         begun_codex.elapsed()
     );
     assert!(matches!(codex_ctrl.exit_proof(), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
     handle.shutdown();
+}
+
+#[test]
+fn crash_before_pending_stop_persists_durable_pending_stop_and_blocks_retry_and_disjoint_slot() {
+    let f = fixture(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let config = f.config();
+    let e = f.open();
+    let mut na = node("w", &[], &[("a.txt", "")]);
+    na.engine = acp_spec(None);
+    let nb = node("b", &[], &[("b.txt", "b-ok\n")]);
+    let mut p = plan(&f, "g", vec![na, nb]);
+    p.max_concurrency = Some(1);
+    e.create_graph(p).unwrap();
+
+    // Simulate a hard crash during `engine` phase BEFORE `m1_pending_stop` was ever written and
+    // with NO recorded PID in `m1_process`!
+    let aid = "attempt-0000000000000000000000000000c4a5";
+    let db_path = e.store_dir().join("m1.db");
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(&format!(
+            "UPDATE m1_node SET body = json_set(body, '$.status', 'running', '$.attempt_token', 1,
+                                                '$.run_count', 1, '$.attempt_id', '{aid}')
+             WHERE graph_id = 'g' AND node_id = 'w';
+             UPDATE m1_graph SET started = 1, body = json_set(body, '$.started_at_ms', 5) WHERE id = 'g';
+             INSERT INTO m1_attempt (id, graph_id, node_id, token, phase, engine, status, started_at_ms)
+             VALUES ('{aid}', 'g', 'w', 1, 'engine', 'acp', 'running', 1);"
+        ))
+        .unwrap();
+    }
+    drop(e);
+
+    // First restart: `recover_attempts` MUST atomically persist `m1_pending_stop`!
+    let e1 = reopen(&config);
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let (cnt, req_iso): (i64, i64) = raw
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(requires_isolation), 0) FROM m1_pending_stop WHERE attempt_id = ?1",
+                [aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((cnt, req_iso), (1, 1), "recover_attempts must atomically persist pending_stop");
+    }
+    let g1 = e1.get_graph("g").unwrap();
+    assert_eq!((g1.status, g1.node("w").unwrap().status), (GraphStatus::Paused, NodeStatus::Reconciling));
+    assert_eq!(g1.node("b").unwrap().status, NodeStatus::Pending);
+    assert_eq!(code(e1.run_graph("g")), ErrorCode::GraphNotStartable);
+    assert_eq!(code(e1.retry_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+    assert_eq!(code(e1.discard_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+
+    // Second restart: durable `m1_pending_stop` stays blocked until explicit operator isolation!
+    drop(e1);
+    let e2 = reopen(&config);
+    assert_eq!(code(e2.retry_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+    assert_eq!(code(e2.discard_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+    assert_eq!(code(e2.run_graph("g")), ErrorCode::GraphNotStartable);
+    e2.resolve_pending_stop_isolated(aid).unwrap();
+    assert_eq!(e2.retry_node("g", "w").unwrap().node("w").unwrap().status, NodeStatus::Queued);
 }
 
 #[test]

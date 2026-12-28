@@ -227,8 +227,9 @@ impl M1Engine {
         // P0 #3: Reload durably persisted unresolved `Indeterminate` stops BEFORE recovery runs
         // so restart recovery NEVER silently clears them or unblocks retry/reclaim!
         let mut initial_exit_proofs = HashMap::new();
-        for (aid, reason) in store::load_all_pending_stops(&conn)? {
-            initial_exit_proofs.insert(aid, crate::process::ProcessExitProof::Indeterminate { reason });
+        for (aid, rec) in store::load_all_pending_stops(&conn)? {
+            initial_exit_proofs
+                .insert(aid, crate::process::ProcessExitProof::Indeterminate { reason: rec.reason });
         }
         let engine = Self {
             work: WorkRoot::open(&store_dir)?,

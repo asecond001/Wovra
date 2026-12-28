@@ -156,12 +156,26 @@ pub(crate) fn parse_tasklist_pid_present(csv: &str, pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn ps(args: &[&str]) -> Result<String> {
+fn ps_bounded(args: &[&str], deadline: Option<Instant>) -> Result<String> {
+    let timeout = match deadline {
+        Some(dl) => {
+            let left = dl.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return fail(
+                    ErrorCode::ProcessUnconfirmed,
+                    "stop_deadline reached before process table check",
+                );
+            }
+            left.min(Duration::from_secs(10))
+        }
+        None => Duration::from_secs(10),
+    };
     let mut cmd = Command::new("/bin/ps");
     // A fixed locale and time zone keep start times comparable between daemon runs.
     cmd.args(args).env_clear().env("LC_ALL", "C").env("TZ", "UTC");
-    let limits = Limits::new(Duration::from_secs(10), 32 * 1024 * 1024, 4096);
-    let out = supervisor::run(cmd, limits, Hooks::default())?.completed("ps")?;
+    let limits = Limits::new(timeout, 32 * 1024 * 1024, 4096);
+    let hooks = Hooks { stop_deadline: deadline, ..Hooks::default() };
+    let out = supervisor::run(cmd, limits, hooks)?.completed("ps")?;
     if out.exit_code != Some(0) {
         return fail(ErrorCode::ProcessUnconfirmed, "the process list is unavailable");
     }
@@ -185,8 +199,8 @@ fn parse_entry(line: &str) -> Option<Entry> {
 }
 
 #[cfg(unix)]
-fn table() -> Result<Vec<Entry>> {
-    let text = ps(&["-axww", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command="])?;
+fn table_bounded(deadline: Option<Instant>) -> Result<Vec<Entry>> {
+    let text = ps_bounded(&["-axww", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command="], deadline)?;
     let entries: Vec<Entry> = text.lines().filter_map(parse_entry).collect();
     // A list without this very process is not a complete list.
     if !entries.iter().any(|e| e.pid == std::process::id()) {
@@ -195,15 +209,29 @@ fn table() -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Start time of a live child of ours, recorded before the child may do any work.
+#[cfg(all(test, unix))]
+fn table() -> Result<Vec<Entry>> {
+    table_bounded(None)
+}
+
+/// Start time of a live child of ours, recorded before the child may do any work, strictly
+/// bounded by `deadline` when `Some` so `ps` never blocks past `stop_deadline` (P0 #4).
 #[cfg(unix)]
-pub(crate) fn identify(pid: u32) -> Result<Recorded> {
-    let start =
-        ps(&["-o", "lstart=", "-p", &pid.to_string()])?.split_whitespace().collect::<Vec<_>>().join(" ");
+pub(crate) fn identify_bounded(pid: u32, deadline: Option<Instant>) -> Result<Recorded> {
+    let start = ps_bounded(&["-o", "lstart=", "-p", &pid.to_string()], deadline)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if start.is_empty() {
         return fail(ErrorCode::ProcessUnconfirmed, format!("process {pid} has no start time"));
     }
     Ok(Recorded { pid, start })
+}
+
+/// Start time of a live child of ours, recorded before the child may do any work.
+#[cfg(unix)]
+pub(crate) fn identify(pid: u32) -> Result<Recorded> {
+    identify_bounded(pid, None)
 }
 
 #[cfg(windows)]
@@ -236,6 +264,16 @@ pub(crate) fn identify(pid: u32) -> Result<Recorded> {
     fail(ErrorCode::ProcessUnconfirmed, format!("cannot probe process {pid} on this platform"))
 }
 
+#[cfg(windows)]
+pub(crate) fn identify_bounded(pid: u32, _deadline: Option<Instant>) -> Result<Recorded> {
+    identify(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn identify_bounded(pid: u32, _deadline: Option<Instant>) -> Result<Recorded> {
+    identify(pid)
+}
+
 #[cfg(unix)]
 fn kill(target: &str) {
     let _ = Command::new("/bin/kill")
@@ -262,15 +300,54 @@ fn with_descendants(table: &[Entry], members: BTreeSet<u32>) -> BTreeSet<u32> {
 }
 
 /// Kills the group of a child that is still our own, and descendants that left that group.
+/// Uses the compact `pid,ppid,pgid` table (~16x smaller and ~2.5x faster than `-axww command=`)
+/// strictly bounded by `deadline` when `Some` (P0 #4).
 #[cfg(unix)]
-pub(crate) fn kill_tree(leader: u32) {
-    if let Ok(table) = table() {
-        let group = table.iter().filter(|e| e.pgid == leader).map(|e| e.pid).collect();
-        for pid in with_descendants(&table, group) {
-            kill(&pid.to_string());
+pub(crate) fn kill_tree_bounded(leader: u32, deadline: Option<Instant>) {
+    let Ok(text) = ps_bounded(&["-axo", "pid=,ppid=,pgid="], deadline) else {
+        return;
+    };
+    let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(p), Some(pp), Some(pg)) = (
+            it.next().and_then(|s| s.parse::<u32>().ok()),
+            it.next().and_then(|s| s.parse::<u32>().ok()),
+            it.next().and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            rows.push((p, pp, pg));
         }
     }
+    let mut all: BTreeSet<u32> = rows.iter().filter(|(_, _, pg)| *pg == leader).map(|(p, _, _)| *p).collect();
+    loop {
+        let more: Vec<u32> = rows
+            .iter()
+            .filter(|(p, pp, _)| all.contains(pp) && !all.contains(p))
+            .map(|(p, _, _)| *p)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        all.extend(more);
+    }
+    for pid in all {
+        kill(&pid.to_string());
+    }
 }
+
+/// Kills the group of a child that is still our own, and descendants that left that group.
+#[cfg(unix)]
+pub(crate) fn kill_tree(leader: u32) {
+    kill_tree_bounded(leader, None);
+}
+
+#[cfg(windows)]
+pub(crate) fn kill_tree_bounded(leader: u32, _deadline: Option<Instant>) {
+    kill_tree(leader);
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn kill_tree_bounded(_leader: u32, _deadline: Option<Instant>) {}
 
 #[cfg(windows)]
 pub(crate) fn kill_tree(leader: u32) {
@@ -337,12 +414,14 @@ pub(crate) fn stop_owned_before_deadline(
     let started = Instant::now();
     let settle_until = stop_deadline.min(started + SETTLE);
     loop {
-        let table = fault::hit("process.table", owner).and_then(|()| table()).map_err(|e| {
-            crate::error::M1Error::new(
-                ErrorCode::ProcessUnconfirmed,
-                format!("an earlier process may still be running: {e}"),
-            )
-        })?;
+        let table = fault::hit("process.table", owner)
+            .and_then(|()| table_bounded(Some(stop_deadline)))
+            .map_err(|e| {
+                crate::error::M1Error::new(
+                    ErrorCode::ProcessUnconfirmed,
+                    format!("an earlier process may still be running: {e}"),
+                )
+            })?;
         let members = match owned(&table, owner, recorded) {
             Ok(m) if m.is_empty() => return Ok(()),
             Ok(m) => m,
@@ -545,7 +624,13 @@ pub fn prove_descendant_tree_exit(
     let started = Instant::now();
     let settle_until = stop_deadline.min(started + SETTLE);
     loop {
-        let table = match fault::hit("process.table", owner).and_then(|()| table()) {
+        if Instant::now() >= stop_deadline {
+            return ProcessExitProof::Indeterminate {
+                reason: "stop_deadline reached before descendant exit could be proven".into(),
+            };
+        }
+        let table = match fault::hit("process.table", owner).and_then(|()| table_bounded(Some(stop_deadline)))
+        {
             Ok(t) => t,
             Err(e) => {
                 return ProcessExitProof::Indeterminate {

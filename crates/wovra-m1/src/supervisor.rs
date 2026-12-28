@@ -37,9 +37,10 @@ static SPAWN: Mutex<()> = Mutex::new(());
 const POLL: Duration = Duration::from_millis(20);
 /// How long pipes may stay open after the child exited, whatever still arrives through them.
 const DRAIN: Duration = Duration::from_secs(2);
-/// Small teardown margin reserved before `Hooks::stop_deadline` so SIGKILL + bounded `try_wait()`
-/// complete strictly within `stop_deadline` (P0 #4).
-const TEARDOWN_MARGIN: Duration = Duration::from_millis(40);
+/// Teardown margin reserved before `Hooks::stop_deadline` for gated/brokered agent processes so
+/// background tree kill + reap + descendant exit proof complete strictly within `stop_deadline`
+/// even under heavy parallel load (clamped to 1/2 of the run window, P0 #4).
+const TEARDOWN_MARGIN: Duration = Duration::from_millis(300);
 /// Unread chunks per run. A full queue makes the child wait instead of filling our memory.
 const QUEUE: usize = 32;
 #[cfg(unix)]
@@ -158,6 +159,8 @@ struct ChildGuard {
     reaped: bool,
     /// Recorded children may start tools in groups of their own; those are stopped too.
     tree: bool,
+    /// Absolute `stop_deadline` carried into `Drop` so gate-error exits also stay strictly bounded!
+    stop_deadline: Option<Instant>,
 }
 
 impl ChildGuard {
@@ -169,10 +172,14 @@ impl ChildGuard {
         self.child.as_ref().map_or(0, Child::id)
     }
 
-    /// Terminates the child (and its process group/tree) and polls `try_wait()` strictly bounded
-    /// by `deadline` when `Some`. Returns `true` iff the child was positively reaped before
-    /// `deadline`. If `deadline` expires before reaping completes, detaches remaining cleanup into
-    /// a background thread and returns `false` (P0 #4).
+    /// Terminates the child (and its process group/tree) and awaits reaping strictly bounded by
+    /// `deadline` when `Some` (P0 #4).
+    ///
+    /// When `deadline` is `Some(dl)`: NEVER calls synchronous `ps`, `/bin/kill`, or blocking
+    /// `child.wait()` on the caller thread! Offloads full tree kill + group kill + wait onto a
+    /// background reaper thread and waits on a `Condvar` strictly up to `dl` — if `dl` expires
+    /// first, returns `false` (`reap_unproven = true`) immediately while the reaper finishes in
+    /// the background.
     fn stop_bounded(&mut self, deadline: Option<Instant>) -> bool {
         if self.reaped {
             return true;
@@ -183,60 +190,53 @@ impl ChildGuard {
         };
         let pid = child.id();
         let tree = self.tree;
-        let mut tree_killed = false;
-        // Kill the full descendant tree (including `setsid` children!) BEFORE killing the group
-        // leader so descendants are not reparented to PID 1 before `kill_tree` sees them!
-        if tree && deadline.is_none_or(|dl| Instant::now() < dl) {
-            process::kill_tree(pid);
-            tree_killed = true;
-        }
-        kill_group(pid);
-        let _ = child.kill();
-        let _ = tree_killed;
+        self.reaped = true;
         match deadline {
             None => {
+                if tree {
+                    process::kill_tree(pid);
+                }
+                kill_group(pid);
+                let _ = child.kill();
                 let _ = child.wait();
-                self.reaped = true;
                 true
             }
-            Some(dl) => loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        self.reaped = true;
-                        return true;
+            Some(dl) => {
+                let done = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let done_bg = std::sync::Arc::clone(&done);
+                std::thread::spawn(move || {
+                    // Kill full descendant tree (including `setsid` children) BEFORE group leader
+                    // exits so descendants are not reparented to PID 1 before `kill_tree` sees them.
+                    if tree {
+                        process::kill_tree_bounded(pid, Some(dl));
                     }
-                    Ok(None) => {
-                        if Instant::now() >= dl {
-                            std::thread::spawn(move || {
-                                if tree {
-                                    process::kill_tree(pid);
-                                }
-                                kill_group(pid);
-                                let _ = child.kill();
-                                let _ = child.wait();
-                            });
-                            self.reaped = true;
-                            return false;
-                        }
-                        let slice =
-                            dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(5));
-                        if !slice.is_zero() {
-                            std::thread::sleep(slice);
-                        }
-                    }
-                    Err(_) => {
-                        self.reaped = true;
+                    kill_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let (lock, cvar) = &*done_bg;
+                    *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    cvar.notify_all();
+                });
+                let (lock, cvar) = &*done;
+                let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*finished {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
                         return false;
                     }
+                    let (next, _) =
+                        cvar.wait_timeout(finished, remaining).unwrap_or_else(PoisonError::into_inner);
+                    finished = next;
                 }
-            },
+                true
+            }
         }
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.stop_bounded(None);
+        let _ = self.stop_bounded(self.stop_deadline);
     }
 }
 
@@ -343,9 +343,13 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         cmd.spawn()
     };
     let child = spawned.map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
-    let mut guard = ChildGuard { child: Some(child), reaped: false, tree: use_gate };
-    let root_pid =
-        if use_gate || hooks.on_cutoff.is_some() { process::identify(guard.pid()).ok() } else { None };
+    let mut guard =
+        ChildGuard { child: Some(child), reaped: false, tree: use_gate, stop_deadline: hooks.stop_deadline };
+    let root_pid = if use_gate || hooks.on_cutoff.is_some() {
+        process::identify_bounded(guard.pid(), hooks.stop_deadline).ok()
+    } else {
+        None
+    };
     if let Some(on_spawn) = hooks.on_spawn.as_mut() {
         on_spawn(guard.pid())?;
     }
@@ -383,15 +387,24 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     let mut exit: Option<std::process::ExitStatus> = None;
     let mut clean = true;
     let deadline = match hooks.stop_deadline {
-        Some(dl) => {
-            let reserved = dl.checked_sub(TEARDOWN_MARGIN).unwrap_or(dl);
+        Some(dl) if use_gate || hooks.on_cutoff.is_some() => {
+            let window = dl.saturating_duration_since(started);
+            let margin = TEARDOWN_MARGIN.min(window / 2);
+            let reserved = dl.checked_sub(margin).unwrap_or(dl);
             (started + limits.timeout).min(reserved)
         }
+        Some(dl) => (started + limits.timeout).min(dl),
         None => started + limits.timeout,
     };
     let mut drain_until = deadline;
     let termination = loop {
-        let event = rx.recv_timeout(POLL);
+        let active_deadline = if exit.is_none() { deadline } else { drain_until };
+        let poll_wait = POLL.min(active_deadline.saturating_duration_since(Instant::now()));
+        let event = if poll_wait.is_zero() {
+            Err(mpsc::RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(poll_wait)
+        };
         let over = match event {
             Ok(Event::Out(bytes)) => {
                 let over = !hooks.stream_only && append(&mut stdout, &bytes, limits.max_stdout);
@@ -435,6 +448,12 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
             if let Some(status) = guard.child_mut().try_wait()? {
                 exit = Some(status);
                 guard.reaped = true;
+                if open == 0 {
+                    if guard.tree {
+                        kill_group(guard.pid());
+                    }
+                    break if clean { Termination::Exited } else { Termination::ReadError };
+                }
                 // Background processes left in the group would keep the pipes open.
                 kill_group(guard.pid());
                 drain_until = deadline.min(Instant::now() + DRAIN);

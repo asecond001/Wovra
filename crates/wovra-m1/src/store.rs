@@ -237,12 +237,31 @@ CREATE TABLE IF NOT EXISTS m1_pending_stop (
   graph_id TEXT NOT NULL,
   node_id TEXT NOT NULL,
   reason TEXT NOT NULL,
+  requires_isolation INTEGER NOT NULL DEFAULT 1,
   recorded_at_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
 ";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingStopRecord {
+    pub reason: String,
+    pub requires_isolation: bool,
+}
+
 pub(crate) fn ensure_pending_stop_table(conn: &Connection) -> Result<()> {
     conn.execute_batch(PENDING_STOP_SCHEMA)?;
+    // Upgrade earlier databases created before `requires_isolation` column existed.
+    let has_col: bool = conn
+        .prepare("PRAGMA table_info(m1_pending_stop)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|name| name == "requires_isolation");
+    if !has_col {
+        conn.execute(
+            "ALTER TABLE m1_pending_stop ADD COLUMN requires_isolation INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -252,18 +271,24 @@ pub(crate) fn put_pending_stop(
     graph_id: &str,
     node_id: &str,
     reason: &str,
+    requires_isolation: bool,
 ) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO m1_pending_stop (attempt_id, graph_id, node_id, reason, recorded_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![attempt_id, graph_id, node_id, reason, now_wall_ms() as i64],
+        "INSERT OR REPLACE INTO m1_pending_stop
+         (attempt_id, graph_id, node_id, reason, requires_isolation, recorded_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![attempt_id, graph_id, node_id, reason, i64::from(requires_isolation), now_wall_ms() as i64],
     )?;
     Ok(())
 }
 
-pub(crate) fn get_pending_stop(conn: &Connection, attempt_id: &str) -> Result<Option<String>> {
+pub(crate) fn get_pending_stop(conn: &Connection, attempt_id: &str) -> Result<Option<PendingStopRecord>> {
     Ok(conn
-        .query_row("SELECT reason FROM m1_pending_stop WHERE attempt_id = ?1", [attempt_id], |r| r.get(0))
+        .query_row(
+            "SELECT reason, requires_isolation FROM m1_pending_stop WHERE attempt_id = ?1",
+            [attempt_id],
+            |r| Ok(PendingStopRecord { reason: r.get(0)?, requires_isolation: r.get::<_, i64>(1)? != 0 }),
+        )
         .optional()?)
 }
 
@@ -272,9 +297,16 @@ pub(crate) fn delete_pending_stop(conn: &Connection, attempt_id: &str) -> Result
     Ok(())
 }
 
-pub(crate) fn load_all_pending_stops(conn: &Connection) -> Result<Vec<(String, String)>> {
-    let mut st = conn.prepare("SELECT attempt_id, reason FROM m1_pending_stop")?;
-    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+pub(crate) fn load_all_pending_stops(conn: &Connection) -> Result<Vec<(String, PendingStopRecord)>> {
+    let mut st = conn.prepare("SELECT attempt_id, reason, requires_isolation FROM m1_pending_stop")?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                PendingStopRecord { reason: r.get(1)?, requires_isolation: r.get::<_, i64>(2)? != 0 },
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
     Ok(rows)
 }
 
