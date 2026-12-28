@@ -767,17 +767,25 @@ impl fmt::Debug for ProxyCutoffHook {
 }
 
 #[derive(Debug)]
+enum CutoffState {
+    Idle,
+    InFlight,
+    Done(std::result::Result<(), String>),
+}
+
+#[derive(Debug)]
 struct CutoffGuardInner {
     hook: Option<ProxyCutoffHook>,
     require_hook: bool,
-    result: Option<std::result::Result<(), String>>,
+    state: CutoffState,
 }
 
-/// Shared, idempotent proxy cutoff guard invoked AT stop initiation (e.g. inside `AttemptControl::stop`
-/// or `Client::poll`) and checked again on termination so cutoff happens BEFORE waiting for child
-/// exit and errors are NEVER lost or double-invoked.
+/// Shared, idempotent, deadline-bounded proxy cutoff guard invoked AT stop initiation (e.g. inside
+/// `AttemptControl::stop`, `Client::poll`, or `supervisor::Hooks::on_cutoff`) and awaited strictly
+/// within `stop_deadline` so a slow/hung cutoff hook NEVER delays `ChildGuard::stop` or overruns
+/// `stop_deadline` (ADR-002 §2.4, P0 #4).
 #[derive(Debug, Clone)]
-pub struct CutoffGuard(Arc<Mutex<CutoffGuardInner>>);
+pub struct CutoffGuard(Arc<(Mutex<CutoffGuardInner>, std::sync::Condvar)>);
 
 impl CutoffGuard {
     /// Creates a guard bound to `egress`. Real proxy profiles (`BrokeredStrict` /
@@ -785,13 +793,14 @@ impl CutoffGuard {
     pub fn from_egress(egress: &EgressLaunchConfig) -> Self {
         match egress {
             EgressLaunchConfig::BrokeredStrict { cutoff_hook, .. }
-            | EgressLaunchConfig::ScopedEgressSubscription { cutoff_hook, .. } => {
-                Self(Arc::new(Mutex::new(CutoffGuardInner {
+            | EgressLaunchConfig::ScopedEgressSubscription { cutoff_hook, .. } => Self(Arc::new((
+                Mutex::new(CutoffGuardInner {
                     hook: cutoff_hook.clone(),
                     require_hook: true,
-                    result: None,
-                })))
-            }
+                    state: CutoffState::Idle,
+                }),
+                std::sync::Condvar::new(),
+            ))),
             #[cfg(any(test, feature = "test-fixtures"))]
             EgressLaunchConfig::TestFake { .. } => Self::noop(),
         }
@@ -799,30 +808,88 @@ impl CutoffGuard {
 
     /// No-op cutoff guard for offline scripted / test-fake turns with no host proxy.
     pub fn noop() -> Self {
-        Self(Arc::new(Mutex::new(CutoffGuardInner { hook: None, require_hook: false, result: None })))
+        Self(Arc::new((
+            Mutex::new(CutoffGuardInner { hook: None, require_hook: false, state: CutoffState::Idle }),
+            std::sync::Condvar::new(),
+        )))
+    }
+
+    /// Starts the proxy cutoff hook AT MOST ONCE without blocking the caller so child process
+    /// termination can run concurrently and strictly within `stop_deadline` (P0 #4).
+    pub fn trigger_async(&self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(guard.state, CutoffState::Idle) {
+            return;
+        }
+        match guard.hook.clone() {
+            Some(hook) => {
+                guard.state = CutoffState::InFlight;
+                let shared = Arc::clone(&self.0);
+                std::thread::spawn(move || {
+                    let res = hook.invoke();
+                    let (lock, cvar) = &*shared;
+                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.state = CutoffState::Done(res);
+                    cvar.notify_all();
+                });
+            }
+            None if guard.require_hook => {
+                guard.state = CutoffState::Done(Err("no proxy cutoff hook bound to attempt egress".into()));
+                cvar.notify_all();
+            }
+            None => {
+                guard.state = CutoffState::Done(Ok(()));
+                cvar.notify_all();
+            }
+        }
+    }
+
+    /// Initiates proxy cutoff (idempotently) and waits for completion strictly up to
+    /// `stop_deadline`. If cutoff does not finish by `stop_deadline`, returns `Err` immediately
+    /// (keeping unfinished cleanup in background) so `ProcessExitProof::Indeterminate` is reported
+    /// without overrunning `stop_deadline` (P0 #4).
+    pub fn trigger_bounded(&self, stop_deadline: Instant) -> std::result::Result<(), String> {
+        self.trigger_async();
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match &guard.state {
+                CutoffState::Done(res) => return res.clone(),
+                CutoffState::Idle => {
+                    drop(guard);
+                    self.trigger_async();
+                    guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                }
+                CutoffState::InFlight => {
+                    let remaining = stop_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("proxy cutoff did not complete before stop_deadline".into());
+                    }
+                    let (next, _) =
+                        cvar.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+                    guard = next;
+                }
+            }
+        }
     }
 
     /// Invokes the proxy cutoff hook AT MOST ONCE and caches its result.
     pub fn trigger(&self) -> std::result::Result<(), String> {
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(res) = &guard.result {
-            return res.clone();
-        }
-        let res = match &guard.hook {
-            Some(hook) => hook.invoke(),
-            None if guard.require_hook => Err("no proxy cutoff hook bound to attempt egress".into()),
-            None => Ok(()),
-        };
-        guard.result = Some(res.clone());
-        res
+        self.trigger_bounded(Instant::now() + std::time::Duration::from_secs(30))
     }
 
     pub fn was_triggered(&self) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).result.is_some()
+        let (lock, _) = &*self.0;
+        !matches!(lock.lock().unwrap_or_else(PoisonError::into_inner).state, CutoffState::Idle)
     }
 
     pub fn last_result(&self) -> Option<std::result::Result<(), String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).result.clone()
+        let (lock, _) = &*self.0;
+        match &lock.lock().unwrap_or_else(PoisonError::into_inner).state {
+            CutoffState::Done(res) => Some(res.clone()),
+            _ => None,
+        }
     }
 }
 

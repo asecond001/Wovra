@@ -2406,7 +2406,7 @@ fn indeterminate_exit_proof_blocks_completed_preserves_process_and_blocks_retry(
     };
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let f = fixture(&[("a.txt", "a\n")]);
+    let f = fixture(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     let handle = rt.block_on(async {
         let mut vault = CredentialVault::new();
         vault.insert("anthropic", ProviderAuth::AnthropicApiKey(SecretString::new("sk-ant-indet-1")));
@@ -2441,38 +2441,83 @@ fn indeterminate_exit_proof_blocks_completed_preserves_process_and_blocks_retry(
     });
 
     let acp = agent(&f, ALL, "write('a.txt', 'changed')\nsay('all done')\ndone()");
-    let e = Arc::new(
-        M1Engine::open_with(
-            f.config(),
-            AdapterSettings {
-                acp,
-                claude: no_claude(&f),
-                egress_provider: Some(provider),
-                ..Default::default()
-            },
+    let open_engine = || {
+        Arc::new(
+            M1Engine::open_with(
+                f.config(),
+                AdapterSettings {
+                    acp: acp.clone(),
+                    claude: no_claude(&f),
+                    egress_provider: Some(Arc::clone(&provider)),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
-    let (g, _, _) = run(&f, &e, acp_spec(None), None);
-    let n = &g.nodes[0];
-    // P0 #3: NEVER transition to Completed when exit_proof is Indeterminate!
+    };
+    let e = open_engine();
+    // P0 #3: 1-slot graph with Task A (`a.txt`, ACP) and disjoint Task B (`b.txt`, Scripted).
+    // When Task A enters `Reconciling` (Indeterminate), it MUST still occupy the 1 physical slot
+    // so disjoint Task B stays `Pending` and NEVER runs!
+    let mut na = node("w", &[], &[("a.txt", "")]);
+    na.engine = acp_spec(None);
+    let nb = node("b", &[], &[("b.txt", "b-changed\n")]);
+    let mut p = plan(&f, "g", vec![na, nb]);
+    p.max_concurrency = Some(1);
+    e.create_graph(p).unwrap();
+    let g = e.run_graph("g").unwrap();
+    let n = g.node("w").unwrap();
+    let nb_after = g.node("b").unwrap();
+    // P0 #3: NEVER transition to Completed when exit_proof is Indeterminate, and block disjoint B!
     assert_eq!((g.status, n.status), (GraphStatus::Paused, NodeStatus::Reconciling));
+    assert_eq!(
+        nb_after.status,
+        NodeStatus::Pending,
+        "1-slot Reconciling node A MUST block disjoint-path node B from starting!"
+    );
     assert!(n.summary.starts_with("ERR_PROCESS_UNCONFIRMED"), "{}", n.summary);
     assert!(n.candidate_commit.is_none());
-    let aid = n.attempt_id.as_deref().unwrap();
-    assert!(matches!(e.attempt_exit_proof(aid), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
-    // Attempt workdir & m1_process state MUST remain retained (NOT reclaimed / NOT cleared)!
-    assert!(
-        e.store_dir().join("work").join(aid).exists(),
-        "attempt slot/workdir must stay retained while exit proof is Indeterminate"
-    );
-    let conn = rusqlite::Connection::open(e.store_dir().join("m1.db")).unwrap();
-    let proc_count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM m1_process WHERE owner = ?1", [aid], |r| r.get(0)).unwrap();
-    assert!(proc_count >= 1, "m1_process rows must stay preserved on Indeterminate exit proof");
+    let aid = n.attempt_id.as_deref().unwrap().to_owned();
+    assert!(matches!(e.attempt_exit_proof(&aid), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
+    let work_dir = e.store_dir().join("work").join(&aid);
+    assert!(work_dir.exists(), "attempt slot/workdir must stay retained while exit proof is Indeterminate");
+    let db_path = e.store_dir().join("m1.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let proc_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM m1_process WHERE owner = ?1", [&aid], |r| r.get(0)).unwrap();
+        assert!(proc_count >= 1, "m1_process rows must stay preserved on Indeterminate exit proof");
+        let pending_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM m1_pending_stop WHERE attempt_id = ?1", [&aid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 1, "m1_pending_stop must durably record the unproven stop");
+    }
     // Retry and discard MUST be blocked while Indeterminate remains unresolved!
     assert_eq!(code(e.retry_node("g", "w")), ErrorCode::ProcessUnconfirmed);
     assert_eq!(code(e.discard_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+
+    // P0 #3 restart regression: close engine, vanish the workdir AND empty `m1_process` (process count 0),
+    // then restart! Recovery MUST NOT silently clear the durable pending stop or allow retry/B to run!
+    close(e);
+    fs::remove_dir_all(&work_dir).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM m1_process WHERE owner = ?1", [&aid]).unwrap();
+    }
+    let e2 = open_engine();
+    let g_reopened = e2.get_graph("g").unwrap();
+    assert_eq!(g_reopened.node("w").unwrap().status, NodeStatus::Reconciling);
+    assert_eq!(g_reopened.node("b").unwrap().status, NodeStatus::Pending);
+    // Disjoint Task B is STILL blocked by the 1-slot Reconciling node after restart!
+    assert_eq!(code(e2.run_graph("g")), ErrorCode::GraphNotStartable);
+    assert!(e2.resume_accepted_graphs().unwrap().is_empty());
+    assert_eq!(e2.get_graph("g").unwrap().node("b").unwrap().status, NodeStatus::Pending);
+    // Retry & discard are STILL blocked even though workdir vanished and m1_process == 0!
+    assert_eq!(code(e2.retry_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+    assert_eq!(code(e2.discard_node("g", "w")), ErrorCode::ProcessUnconfirmed);
+    // Explicit operator isolation unblocks retry cleanly!
+    e2.resolve_pending_stop_isolated(&aid).unwrap();
+    assert_eq!(e2.retry_node("g", "w").unwrap().node("w").unwrap().status, NodeStatus::Queued);
     handle.shutdown();
 }
 
@@ -2554,4 +2599,366 @@ fn claude_and_codex_enforce_stop_deadline_across_start_gate_exec_and_cleanup() {
         |_, _| {},
     );
     assert_eq!((code(res_cexp), started_cexp), (ErrorCode::ProcessTimeout, false));
+}
+
+#[test]
+fn persona_model_restriction_denies_acp_resume_without_engine_name_fallback() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let persistent_home = f.dir.join("persisted-home-persona");
+    fs::create_dir_all(&persistent_home).unwrap();
+    let canon_home = fs::canonicalize(&persistent_home).unwrap();
+    let mut acp_cfg = agent(&f, ALL, "say('res=' + SESSION + ' home=' + os.environ['HOME'])\ndone()");
+    acp_cfg.resolved_model = Some("gpt-5.4".into());
+    acp_cfg.provider_account_id = Some("prov-openai-1".into());
+    acp_cfg.policy_generation = Some(1);
+    acp_cfg.accesses_buddy_private = Some(false);
+    let e = with_acp(&f, acp_cfg);
+    register_live_session(&f, &e, "sess-old", &persistent_home);
+
+    // P0 #1: Restrict live persona `allowed_models` to `["different-model"]` — MUST deny resuming
+    // `"gpt-5.4"` even though `node.policy.models` carries `"acp"`!
+    let db_path = e.store_dir().join("m1.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE m1_persona SET body = json_set(body, '$.allowed_models', json('[\"different-model\"]'))
+             WHERE id = 'persona-worker-coder'",
+            [],
+        )
+        .unwrap();
+    }
+    let (g1, log1, _) = run(&f, &e, acp_spec(Some("sess-old")), None);
+    assert_eq!(g1.nodes[0].status, NodeStatus::Completed);
+    assert!(
+        g1.nodes[0].summary.starts_with("res=sess-1 ")
+            && !g1.nodes[0].summary.contains(&canon_home.display().to_string()),
+        "restricted persona MUST force session/new and fresh $HOME: {}",
+        g1.nodes[0].summary
+    );
+    assert_eq!(received(&log1), ["initialize", "session/new", "session/prompt"]);
+
+    // Updating live persona to explicitly allow `"gpt-5.4"` permits resume cleanly!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE m1_persona SET body = json_set(body, '$.allowed_models', json('[\"gpt-5.4\"]'))
+             WHERE id = 'persona-worker-coder'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut n2 = node("w", &[], &[("a.txt", "")]);
+    n2.engine = acp_spec(Some("sess-old"));
+    e.create_graph(plan(&f, "g-allowed", vec![n2])).unwrap();
+    let g2 = e.run_graph("g-allowed").unwrap();
+    let log2 = e.node_log("g-allowed", "w").unwrap();
+    assert_eq!(g2.nodes[0].status, NodeStatus::Completed);
+    assert_eq!(g2.nodes[0].summary, format!("res=sess-old home={}", canon_home.display()));
+    assert_eq!(received(&log2), ["initialize", "session/resume", "session/prompt"]);
+}
+
+#[test]
+fn acp_unproven_terminal_exit_propagates_indeterminate_to_turn() {
+    use std::collections::BTreeSet;
+    use wovra_proxy::{
+        AttemptRegistration, BudgetSubAllowance, CredentialVault, ProviderAuth, SecretString,
+        StrictBrokerConfig, StrictBrokerProxy, UpstreamTarget,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = fixture(&[("a.txt", "a\n")]);
+    let (handle, token) = rt.block_on(async {
+        let mut vault = CredentialVault::new();
+        vault.insert("anthropic", ProviderAuth::AnthropicApiKey(SecretString::new("sk-ant-term-indet")));
+        let upstream = UpstreamTarget::HttpLocalTestOnly {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            host_header: "api.anthropic.com".into(),
+        };
+        let sock_path = f.dir.join("term-indet-broker.sock");
+        let handle =
+            StrictBrokerProxy::start_uds(&sock_path, StrictBrokerConfig::new(vault, upstream)).unwrap();
+        let allowed_models: BTreeSet<String> = ["claude-sonnet-4-5".to_owned()].into_iter().collect();
+        let token = handle
+            .register_attempt(AttemptRegistration {
+                attempt_id: "att-term-indet-1".into(),
+                workspace_id: "ws-ti".into(),
+                provider_id: "anthropic".into(),
+                fence: 1,
+                policy_generation: 1,
+                allowed_models,
+                sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
+            })
+            .unwrap();
+        (handle, token)
+    });
+
+    // P0 #2: Terminal child forks a `setsid` survivor holding stdout open -> terminal supervisor
+    // ends with `Termination::Undrained` -> MUST propagate as `ProcessExitProof::Indeterminate`
+    // and fail the overall turn with `ErrorCode::ProcessUnconfirmed` (NEVER Ok/Stopped)!
+    let body = "\
+send(id='t-leak', method='terminal/create', params={
+    'sessionId': SESSION,
+    'command': '/bin/sh',
+    'args': ['-c', \"perl -MPOSIX -e 'setsid(); sleep 4' & sleep 0.2; echo done\"]
+})
+t_created = read()
+tid = t_created['result']['terminalId']
+send(id='t-wait', method='terminal/wait_for_exit', params={'sessionId': SESSION, 'terminalId': tid})
+_ = read()
+send(id='t-rel', method='terminal/release', params={'sessionId': SESSION, 'terminalId': tid})
+_ = read()
+say('finished')
+done()";
+    let mut cfg = agent(&f, ALL, body);
+    cfg.egress = Some(EgressLaunchConfig::brokered_strict_with_handle(handle.clone(), token));
+    let adapter = AcpAdapter::new(cfg);
+    let control = TurnControl::default();
+    let req = AgentTurnRequest {
+        prompt: "p".into(),
+        control: control.clone(),
+        attempt: Some(AttemptIdentity {
+            task_id: "t-ti".into(),
+            attempt_id: "att-term-indet-1".into(),
+            fence: 1,
+        }),
+        stop_deadline: Some(Instant::now() + Duration::from_secs(10)),
+        ..Default::default()
+    };
+    let (res, _, _) = turn(&adapter, &f, &req, |_, _| {});
+    assert_eq!(code(res), ErrorCode::ProcessUnconfirmed);
+    assert!(
+        matches!(control.exit_proof(), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })),
+        "unproven terminal exit MUST propagate Indeterminate: {:?}",
+        control.exit_proof()
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn delayed_cutoff_hook_never_overruns_stop_deadline_for_claude_and_codex() {
+    use std::collections::BTreeSet;
+    use wovra_proxy::{
+        AttemptRegistration, BudgetSubAllowance, CredentialVault, ProviderAuth, SecretString,
+        StrictBrokerConfig, StrictBrokerProxy, UpstreamTarget,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = fixture(&[("a.txt", "a\n")]);
+    let (handle, tok_claude, tok_codex) = rt.block_on(async {
+        let mut vault = CredentialVault::new();
+        vault.insert("anthropic", ProviderAuth::AnthropicApiKey(SecretString::new("sk-ant-delay-1")));
+        vault.insert("openai", ProviderAuth::Bearer(SecretString::new("sk-proj-delay-1")));
+        let upstream = UpstreamTarget::HttpLocalTestOnly {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            host_header: "api.anthropic.com".into(),
+        };
+        let sock_path = f.dir.join("delay-cutoff.sock");
+        let handle =
+            StrictBrokerProxy::start_uds(&sock_path, StrictBrokerConfig::new(vault, upstream)).unwrap();
+        let claude_models: BTreeSet<String> = ["claude-sonnet-4-5".to_owned()].into_iter().collect();
+        let codex_models: BTreeSet<String> = ["gpt-5.4".to_owned()].into_iter().collect();
+        let tok_claude = handle
+            .register_attempt(AttemptRegistration {
+                attempt_id: "att-delay-claude".into(),
+                workspace_id: "ws-delay".into(),
+                provider_id: "anthropic".into(),
+                fence: 1,
+                policy_generation: 1,
+                allowed_models: claude_models,
+                sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
+            })
+            .unwrap();
+        let tok_codex = handle
+            .register_attempt(AttemptRegistration {
+                attempt_id: "att-delay-codex".into(),
+                workspace_id: "ws-delay".into(),
+                provider_id: "openai".into(),
+                fence: 1,
+                policy_generation: 1,
+                allowed_models: codex_models,
+                sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
+            })
+            .unwrap();
+        (handle, tok_claude, tok_codex)
+    });
+
+    // 1. Claude: 600ms stop_deadline + 1.6s delayed cutoff hook MUST return near 600ms (< 1.2s)
+    //    with ProcessUnconfirmed + Indeterminate (NEVER blocking 2.2s+!).
+    let slow_hook = || {
+        ProxyCutoffHook::new(|| {
+            std::thread::sleep(Duration::from_millis(1600));
+            Ok(())
+        })
+    };
+    let claude_cfg = claude(&f, &format!("sleep 2.5\n{DONE}"));
+    let claude_egress = EgressLaunchConfig::BrokeredStrict {
+        proxy_endpoint: handle.endpoint().clone(),
+        ephemeral_channel_token: tok_claude.clone(),
+        allowed_models: tok_claude.allowed_models.clone(),
+        cutoff_hook: Some(slow_hook()),
+    };
+    let claude_adapter = ClaudeAdapter::with_egress(claude_cfg, claude_egress);
+    let _ = claude_adapter.info(); // warm up probe
+    let claude_ctrl = TurnControl::default();
+    let begun_claude = Instant::now();
+    let (res_claude, _, _) = turn(
+        &claude_adapter,
+        &f,
+        &AgentTurnRequest {
+            prompt: "p".into(),
+            model: Some("claude-sonnet-4-5".into()),
+            control: claude_ctrl.clone(),
+            attempt: Some(AttemptIdentity {
+                task_id: "t-dc".into(),
+                attempt_id: "att-delay-claude".into(),
+                fence: 1,
+            }),
+            stop_deadline: Some(Instant::now() + Duration::from_millis(600)),
+            ..Default::default()
+        },
+        |_, _| {},
+    );
+    assert_eq!(code(res_claude), ErrorCode::ProcessUnconfirmed);
+    assert!(
+        begun_claude.elapsed() < Duration::from_millis(1200),
+        "claude delayed cutoff overran 600ms stop_deadline: {:?}",
+        begun_claude.elapsed()
+    );
+    assert!(matches!(claude_ctrl.exit_proof(), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
+
+    // 2. Codex: 600ms stop_deadline + 1.6s delayed cutoff hook MUST return near 600ms (< 1.2s)
+    //    with ProcessUnconfirmed + Indeterminate (NEVER blocking 2.2s+!).
+    fs::remove_dir_all(f.dir.join("turn")).unwrap();
+    let codex_bin = f.dir.join("fake-codex-delay-cutoff.sh");
+    script(
+        &codex_bin,
+        "#!/bin/sh\nsleep 2.5\necho '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n",
+    );
+    let codex_egress = EgressLaunchConfig::BrokeredStrict {
+        proxy_endpoint: handle.endpoint().clone(),
+        ephemeral_channel_token: tok_codex.clone(),
+        allowed_models: tok_codex.allowed_models.clone(),
+        cutoff_hook: Some(slow_hook()),
+    };
+    let codex_adapter =
+        CodexAdapter::with_egress(CodexConfig { binary: Some(codex_bin), auth_home: None }, codex_egress);
+    let codex_ctrl = TurnControl::default();
+    let begun_codex = Instant::now();
+    let (res_codex, _, _) = turn(
+        &codex_adapter,
+        &f,
+        &AgentTurnRequest {
+            prompt: "p".into(),
+            model: Some("gpt-5.4".into()),
+            control: codex_ctrl.clone(),
+            attempt: Some(AttemptIdentity {
+                task_id: "t-dx".into(),
+                attempt_id: "att-delay-codex".into(),
+                fence: 1,
+            }),
+            stop_deadline: Some(Instant::now() + Duration::from_millis(600)),
+            ..Default::default()
+        },
+        |_, _| {},
+    );
+    assert_eq!(code(res_codex), ErrorCode::ProcessUnconfirmed);
+    assert!(
+        begun_codex.elapsed() < Duration::from_millis(1200),
+        "codex delayed cutoff overran 600ms stop_deadline: {:?}",
+        begun_codex.elapsed()
+    );
+    assert!(matches!(codex_ctrl.exit_proof(), Some(wovra_m1::ProcessExitProof::Indeterminate { .. })));
+    handle.shutdown();
+}
+
+#[test]
+fn pinned_node_modules_layout_denies_unpinned_sibling_reads() {
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+
+    let f = fixture(&[]);
+    let nm_root = f.dir.join("pkg/node_modules");
+    let pkg_dir = nm_root.join("@lody/acp-adapter");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let adapter_bin = pkg_dir.join("adapter.py");
+    let cli_bin = pkg_dir.join("cli-bin");
+    let sdk_file = pkg_dir.join("sdk.js");
+    let nm_sibling = nm_root.join("unpinned-sibling.txt");
+    let pkg_neighbor = pkg_dir.join("unpinned-neighbor.txt");
+    script(&cli_bin, "#!/bin/sh\necho CLI-PKG-OK\n");
+    fs::write(&sdk_file, b"sdk-pkg-v1").unwrap();
+    fs::write(&nm_sibling, b"NODE-MODULES-SECRET").unwrap();
+    fs::write(&pkg_neighbor, b"SAME-DIR-SECRET").unwrap();
+
+    let body = format!(
+        "\
+cli_out = subprocess.check_output([os.environ['WOVRA_PINNED_CLI_BIN']], text=True).strip()
+assert cli_out == 'CLI-PKG-OK', cli_out
+assert open(os.environ['WOVRA_PINNED_SDK_PATH']).read() == 'sdk-pkg-v1'
+for forbidden in ['{nm_sib}', '{pkg_nb}']:
+    try:
+        open(forbidden).read()
+        raise RuntimeError('unpinned node_modules file unexpectedly readable: ' + forbidden)
+    except PermissionError:
+        pass
+say('node-modules-pinned-ok')
+done()",
+        nm_sib = fs::canonicalize(&nm_sibling).unwrap().display(),
+        pkg_nb = fs::canonicalize(&pkg_neighbor).unwrap().display(),
+    );
+    let body_indented: String = body.lines().map(|l| format!("    {l}\n")).collect();
+    let init = format!("{{\"protocolVersion\": 1, \"capabilities\": {ALL}}}");
+    script(&adapter_bin, &AGENT.replace("@BODY@", &body_indented).replace("@INIT@", &init));
+
+    let hex_sha = |p: &Path| -> String {
+        let bytes = fs::read(p).unwrap();
+        <sha2::Sha256 as sha2::Digest>::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let trusted_pub: [u8; 32] = key_pair.public_key().as_ref().try_into().unwrap();
+    let host_platform = wovra_m1::current_artifact_platform();
+
+    let mut pin = wovra_m1::AdapterArtifactPin {
+        adapter_name: "lody-pkg-acp".into(),
+        version: "0.4.0".into(),
+        platform: host_platform,
+        binary_sha256: hex_sha(&adapter_bin),
+        cli_artifact: Some(BinaryArtifactSpec {
+            name: "lody-cli".into(),
+            version: "1.0.0".into(),
+            sha256: hex_sha(&cli_bin),
+        }),
+        sdk_artifact: Some(BinaryArtifactSpec {
+            name: "acp-extension-core".into(),
+            version: "0.4.0".into(),
+            sha256: hex_sha(&sdk_file),
+        }),
+        ed25519_signature_hex: String::new(),
+    };
+    let sig = key_pair.sign(&pin.canonical_signing_bytes());
+    pin.ed25519_signature_hex = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+    let cfg = AcpConfig {
+        binary: Some(adapter_bin),
+        egress: Some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
+        require_verified_pins: true,
+        artifact_pin: Some(PinnedAdapterArtifact {
+            pin,
+            trusted_ed25519_pubkey: trusted_pub,
+            resolved_cli_binary: Some(cli_bin),
+            resolved_sdk_artifact: Some(sdk_file),
+        }),
+        ..AcpConfig::default()
+    };
+    let (res, _, log) = turn(
+        &AcpAdapter::new(cfg),
+        &f,
+        &AgentTurnRequest { prompt: "p".into(), ..Default::default() },
+        |_, _| {},
+    );
+    assert_eq!(res.unwrap().summary, "node-modules-pinned-ok", "{log}");
 }

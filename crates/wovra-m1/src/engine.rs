@@ -224,13 +224,19 @@ impl M1Engine {
                 let _ = store::delete_resume_session(&conn, &sid);
             }
         }
+        // P0 #3: Reload durably persisted unresolved `Indeterminate` stops BEFORE recovery runs
+        // so restart recovery NEVER silently clears them or unblocks retry/reclaim!
+        let mut initial_exit_proofs = HashMap::new();
+        for (aid, reason) in store::load_all_pending_stops(&conn)? {
+            initial_exit_proofs.insert(aid, crate::process::ProcessExitProof::Indeterminate { reason });
+        }
         let engine = Self {
             work: WorkRoot::open(&store_dir)?,
             adapters: AdapterSet::new(config.codex.clone(), settings),
             limits: config.limits,
             session_registry,
             attempt_usage: Mutex::default(),
-            attempt_exit_proof: Mutex::default(),
+            attempt_exit_proof: Mutex::new(initial_exit_proofs),
             config,
             workspace,
             binding: Mutex::new(binding),
@@ -310,6 +316,18 @@ impl M1Engine {
     /// Returns the honest ADR-002 §2.4 stop-line exit proof recorded for a specific `attempt_id`.
     pub fn attempt_exit_proof(&self, attempt_id: &str) -> Option<crate::process::ProcessExitProof> {
         self.attempt_exit_proof.lock().unwrap_or_else(PoisonError::into_inner).get(attempt_id).cloned()
+    }
+
+    /// Explicit operator resolution for an unresolved `m1_pending_stop` record after verifying
+    /// isolation and confirming zero live processes for `attempt_id` (P0 #3).
+    pub fn resolve_pending_stop_isolated(&self, attempt_id: &str) -> Result<()> {
+        self.stop_leftover(attempt_id)?;
+        store::delete_pending_stop(&self.db(), attempt_id)?;
+        self.attempt_exit_proof
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(attempt_id.to_owned(), crate::process::ProcessExitProof::Stopped);
+        Ok(())
     }
 
     /// Returns the most recent normalized & accumulated ACP usage summary recorded for
@@ -1285,6 +1303,7 @@ fn open_database(path: &Path) -> Result<Connection> {
         3 => [&revisions, store::ARTIFACT_SCHEMA, store::MIGRATE_BLOBS, store::REVOKE_APPROVALS].concat(),
         SCHEMA_VERSION => {
             store::ensure_resume_sessions_table(&conn)?;
+            store::ensure_pending_stop_table(&conn)?;
             return Ok(conn);
         }
         other => {
@@ -1298,6 +1317,7 @@ fn open_database(path: &Path) -> Result<Connection> {
         "BEGIN IMMEDIATE; {change} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
     store::ensure_resume_sessions_table(&conn)?;
+    store::ensure_pending_stop_table(&conn)?;
     Ok(conn)
 }
 

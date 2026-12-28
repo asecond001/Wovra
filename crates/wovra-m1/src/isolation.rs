@@ -173,6 +173,9 @@ pub(crate) struct AgentBox<'a> {
     /// Exact canonical files allowlisted for read-only access without exposing sibling files in
     /// the same parent directory (P1 #5: pinned CLI/SDK artifacts).
     pub allowed_files: &'a [PathBuf],
+    /// When `true` (pinned launches), disables the implicit `node_modules` ancestor directory read
+    /// grant so ONLY the exact verified pinned files are readable inside the sandbox (P1 #5).
+    pub pinned_launch: bool,
     /// Optional preserved `$HOME` directory mounted strictly for authenticated `session/resume`
     /// (P0 #1). When `None`, a fresh `private/home` directory is created for the attempt.
     pub home_override: Option<&'a Path>,
@@ -212,9 +215,13 @@ impl AgentBox<'_> {
         for dir in self.runtime {
             runtime.push(fs::canonicalize(dir)?);
         }
-        // An npm installation loads its packages from the directories next to it.
-        runtime
-            .extend(program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned));
+        // An npm installation loads its packages from the directories next to it, EXCEPT on
+        // pinned launches where ONLY the exact verified pinned files are readable (P1 #5).
+        if !self.pinned_launch {
+            runtime.extend(
+                program.ancestors().filter(|p| p.ends_with("node_modules")).last().map(Path::to_owned),
+            );
+        }
 
         let mut profile = PROFILE.to_owned();
         let mut params = vec![
@@ -373,6 +380,7 @@ pub(crate) fn build_confined_sanitized_tool_command(
         program: &resolved_program,
         runtime: &[],
         allowed_files: &[],
+        pinned_launch: false,
         home_override: None,
         network: AgentNetworkMode::Disabled,
     }

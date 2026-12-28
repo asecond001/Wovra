@@ -1110,12 +1110,17 @@ impl AgentAdapter for AcpAdapter {
             }
         });
 
+        // P1 #5: On pinned launches, disable implicit `node_modules` ancestor read grants AND
+        // grant read access ONLY to the exact verified pinned files (no wildcard dirs!).
+        let pinned_launch = verified_pins.is_some();
+        let runtime_dirs: &[PathBuf] = if pinned_launch { &[] } else { &self.config.runtime_dirs };
         let mut cmd = AgentBox {
             work: ctx.work,
             private: ctx.private,
             program: launch_program,
-            runtime: &self.config.runtime_dirs,
+            runtime: runtime_dirs,
             allowed_files: &allowed_files,
+            pinned_launch,
             home_override: preserved_resume_home.as_deref(),
             network: network_mode,
         }
@@ -1171,6 +1176,7 @@ impl AgentAdapter for AcpAdapter {
         let terminal_cancel = std::sync::Arc::new(AtomicBool::new(false));
         let terminal_pids =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::<process::RecordedProcess>::new()));
+        let terminal_exit_failures = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let (tx, input) = mpsc::channel();
         let client = RefCell::new(Client {
             request,
@@ -1183,6 +1189,7 @@ impl AgentAdapter for AcpAdapter {
             terminals: HashMap::new(),
             terminal_cancel: std::sync::Arc::clone(&terminal_cancel),
             terminal_pids: std::sync::Arc::clone(&terminal_pids),
+            terminal_exit_failures: std::sync::Arc::clone(&terminal_exit_failures),
             cancel: ctx.cancel,
             ran: ctx.started,
             on_event: &mut *ctx.on_event,
@@ -1236,12 +1243,14 @@ impl AgentAdapter for AcpAdapter {
                 now_wall_ms(),
             )
         };
-        // P0 #5: Trigger host-side proxy cutoff BEFORE `ChildGuard::stop` on EVERY stop cause!
+        // P0 #4: Initiate host-side proxy cutoff asynchronously BEFORE `guard.stop_bounded` on
+        // EVERY stop cause so a delayed cutoff NEVER delays child kill or overruns `stop_deadline`!
         let cutoff_teardown = cutoff_guard.clone();
         let terminal_cancel_cutoff = std::sync::Arc::clone(&terminal_cancel);
         let mut on_cutoff = || {
             terminal_cancel_cutoff.store(true, Ordering::SeqCst);
-            cutoff_teardown.trigger()
+            cutoff_teardown.trigger_async();
+            Ok(())
         };
         let hooks = Hooks {
             input: Some(input),
@@ -1251,11 +1260,13 @@ impl AgentAdapter for AcpAdapter {
             on_stdout: Some(&mut on_stdout),
             on_poll: Some(&mut on_poll),
             stream_only: true,
+            stop_deadline: Some(stop_deadline),
             ..Hooks::default()
         };
         let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
         let out = supervisor::run(cmd, Limits::new(effective_timeout, 0, 1024 * 1024), hooks);
-        let cutoff_result = cutoff_guard.trigger();
+        // P0 #4: Bound cutoff completion strictly within the absolute `stop_deadline`!
+        let cutoff_result = cutoff_guard.trigger_bounded(stop_deadline);
         let mut client = client.into_inner();
         client.end();
         let Client { log, received, outcome, answer, session, cancelled, usage_accumulator, .. } = client;
@@ -1270,20 +1281,26 @@ impl AgentAdapter for AcpAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        // P0 #3: Honest ADR-002 §2.4 exit proof — missing PID after spawn is ALWAYS Unproven!
+        // P0 #2, P0 #3 & P0 #4: Honest ADR-002 §2.4 exit proof — missing PID after spawn,
+        // unproven reap, OR any unproven terminal child exit ALWAYS yields `Indeterminate`!
         let owner = fs::canonicalize(ctx.work)
             .unwrap_or_else(|_| ctx.work.to_path_buf())
             .to_string_lossy()
             .into_owned();
         let tracked_terminal_pids =
             terminal_pids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let term_failures =
+            terminal_exit_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let effective_cutoff = out.cutoff_error.clone().map(Err).unwrap_or(cutoff_result);
         let exit_proof = match effective_cutoff {
+            Ok(()) if !term_failures.is_empty() => ProcessExitProof::Indeterminate {
+                reason: format!("terminal descendant exit unproven: {}", term_failures.join("; ")),
+            },
             Ok(()) => {
                 let recorded = out.root_pid.as_slice();
                 let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
-                } else if recorded.is_empty() {
+                } else if recorded.is_empty() || out.reap_unproven {
                     DescendantCoverage::Unproven
                 } else if cfg!(target_os = "macos") {
                     DescendantCoverage::MacOsSeatbeltTreeVerified {
@@ -1322,7 +1339,8 @@ impl AgentAdapter for AcpAdapter {
         }
         // `Cancelled` means that the client ended the run and is explained by `outcome`.
         let exit_code = out.exit_code;
-        let stopped = out.termination == Termination::Cancelled;
+        let stopped = out.termination == Termination::Cancelled
+            || (cancelled && out.termination == Termination::TimedOut);
         if !stopped {
             out.completed("the ACP agent")?;
         }
@@ -1481,11 +1499,33 @@ struct SanitizedTerminalHandle {
 }
 
 impl SanitizedTerminalHandle {
-    fn cancel_and_join(&mut self) {
+    /// Cancels the terminal and waits for its supervisor thread strictly bounded by
+    /// `stop_deadline`. Returns `Err` if the thread panicked or did not complete by
+    /// `stop_deadline` (propagated as `ProcessExitProof::Indeterminate`, P0 #2).
+    fn cancel_and_join(&mut self, stop_deadline: Instant) -> std::result::Result<(), String> {
         self.cancel.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        let Some(handle) = self.thread.take() else {
+            return Ok(());
+        };
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !st.done {
+            let remaining = stop_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                drop(st);
+                // Detach unfinished thread join so `stop_deadline` is never overrun, and signal unproven!
+                std::thread::spawn(move || {
+                    let _ = handle.join();
+                });
+                return Err("terminal supervisor did not finish before stop_deadline".into());
+            }
+            let (next, _) = cvar
+                .wait_timeout(st, remaining.min(Duration::from_millis(20)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = next;
         }
+        drop(st);
+        handle.join().map_err(|_| "terminal supervisor thread panicked".to_owned())
     }
 }
 
@@ -1503,6 +1543,7 @@ struct Client<'a> {
     terminals: HashMap<String, SanitizedTerminalHandle>,
     terminal_cancel: std::sync::Arc<AtomicBool>,
     terminal_pids: std::sync::Arc<std::sync::Mutex<Vec<process::RecordedProcess>>>,
+    terminal_exit_failures: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     cancel: &'a AtomicBool,
     ran: &'a Cell<bool>,
     on_event: &'a mut dyn FnMut(&StreamEvent),
@@ -1669,8 +1710,14 @@ impl Client<'_> {
 
     fn join_all_terminals(&mut self) {
         self.cancel_all_terminals();
-        for (_, mut handle) in self.terminals.drain() {
-            handle.cancel_and_join();
+        let dl = self.stop_deadline;
+        for (tid, mut handle) in self.terminals.drain() {
+            if let Err(reason) = handle.cancel_and_join(dl) {
+                self.terminal_exit_failures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!("{tid}: {reason}"));
+            }
         }
     }
 
@@ -1730,8 +1777,8 @@ impl Client<'_> {
             return self.leave_until.is_none_or(|until| now >= until) || now >= self.stop_deadline;
         }
         if now >= self.stop_deadline {
-            // P0 #5: Invoke proxy cutoff AT stop initiation (BEFORE waiting for child exit)!
-            let _ = self.cutoff_guard.trigger();
+            // P0 #4: Initiate proxy cutoff asynchronously AT stop initiation!
+            self.cutoff_guard.trigger_async();
             let uncertain = self.steer_tracker.settle_remaining_uncertain("stop_deadline reached");
             for u in uncertain {
                 self.record_steer_outcome(u);
@@ -1742,7 +1789,7 @@ impl Client<'_> {
             return true;
         }
         if self.session.is_none() && self.started.elapsed() >= HANDSHAKE {
-            let _ = self.cutoff_guard.trigger();
+            self.cutoff_guard.trigger_async();
             self.fail(ErrorCode::ProcessTimeout, "the agent did not open a session in time");
             return true;
         }
@@ -1750,12 +1797,15 @@ impl Client<'_> {
         // so it NEVER overruns `stop_deadline` (ADR-002 §2.4).
         let margin = MAX_CANCEL_GRACE.min(self.timeout / 10);
         if stop || now + margin >= self.stop_deadline {
-            // P0 #5: Cut off host proxy streams IMMEDIATELY at stop initiation (BEFORE waiting for
-            // cancel grace or child process exit!). Result is cached in `CutoffGuard` and checked!
-            let _ = self.cutoff_guard.trigger();
+            // P0 #4: Initiate host proxy cutoff asynchronously AT stop initiation!
+            self.cutoff_guard.trigger_async();
             match self.cancel_sent {
                 None if self.turn.is_some() && self.capabilities.cancel => {
-                    let grace = bounded_cancel_grace(now, self.stop_deadline);
+                    let cancel_cap = self
+                        .stop_deadline
+                        .checked_sub(Duration::from_millis(50))
+                        .unwrap_or(self.stop_deadline);
+                    let grace = bounded_cancel_grace(now, cancel_cap);
                     if grace.is_zero() {
                         if !self.cancelled {
                             self.fail(ErrorCode::ProcessTimeout, "the turn reached stop_deadline");
@@ -2230,8 +2280,14 @@ impl Client<'_> {
             }
             "terminal/release" if known && self.sanitized_terminal_enabled => {
                 let tid = params.get("terminalId").and_then(Value::as_str).unwrap_or_default();
-                if let Some(mut handle) = self.terminals.remove(tid) {
-                    handle.cancel_and_join();
+                let dl = self.stop_deadline;
+                if let Some(mut handle) = self.terminals.remove(tid)
+                    && let Err(reason) = handle.cancel_and_join(dl)
+                {
+                    self.terminal_exit_failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("{tid}: {reason}"));
                 }
                 self.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
             }
@@ -2258,8 +2314,14 @@ impl Client<'_> {
             if stop {
                 drop(guard);
                 self.cancel_all_terminals();
-                if let Some(handle) = self.terminals.get_mut(tid) {
-                    handle.cancel_and_join();
+                let dl = self.stop_deadline;
+                if let Some(handle) = self.terminals.get_mut(tid)
+                    && let Err(reason) = handle.cancel_and_join(dl)
+                {
+                    self.terminal_exit_failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("{tid}: {reason}"));
                 }
                 return Err((JSON_RPC_INVALID_REQUEST, "terminal cancelled or stop_deadline reached".into()));
             }
@@ -2377,15 +2439,24 @@ impl Client<'_> {
         let per_term_cancel_bg = std::sync::Arc::clone(&per_term_cancel);
         let turn_cancel_bg = std::sync::Arc::clone(&self.terminal_cancel);
         let terminal_pids_bg = std::sync::Arc::clone(&self.terminal_pids);
+        let terminal_failures_bg = std::sync::Arc::clone(&self.terminal_exit_failures);
         let state_bg = std::sync::Arc::clone(&state);
         let stop_deadline = self.stop_deadline;
         let secrets_owned: Vec<String> = self.secrets.to_vec();
         let control_bg = self.request.control.clone();
+        let term_id_bg = term_id.clone();
+        // Use the per-terminal scratch dir as the owner tag (present in this terminal's Seatbelt
+        // `-D SCRATCH=...` argv) so verifying this terminal's exit while the parent ACP agent is
+        // still running never mistakes the parent agent for an unrecorded terminal descendant!
+        let term_owner = fs::canonicalize(&tool_scratch)
+            .unwrap_or_else(|_| tool_scratch.clone())
+            .to_string_lossy()
+            .into_owned();
         let thread = std::thread::spawn(move || {
+            // P0 #2: Require positive PID registration BEFORE releasing the terminal start gate!
             let mut on_spawn = |pid: u32| -> Result<()> {
-                if let Ok(rec) = process::identify(pid) {
-                    terminal_pids_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(rec);
-                }
+                let rec = process::identify(pid)?;
+                terminal_pids_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(rec);
                 Ok(())
             };
             let mut on_poll = || {
@@ -2403,10 +2474,44 @@ impl Client<'_> {
                 cancel: Some(&per_term_cancel_bg),
                 on_spawn: Some(&mut on_spawn),
                 on_poll: Some(&mut on_poll),
+                stop_deadline: Some(stop_deadline),
                 ..Hooks::default()
             };
             let (output, exit_code) = match supervisor::run(cmd, limits, hooks) {
                 Ok(out) => {
+                    // P0 #2: Verify EVERY terminal child's own termination & descendant exit proof
+                    // and propagate any unproven outcome as `Indeterminate` on the turn!
+                    let recorded = out.root_pid.as_slice();
+                    let coverage = if !out.spawned {
+                        DescendantCoverage::NeverSpawned
+                    } else if recorded.is_empty() || out.reap_unproven {
+                        DescendantCoverage::Unproven
+                    } else if cfg!(target_os = "macos") {
+                        DescendantCoverage::MacOsSeatbeltTreeVerified {
+                            pipes_cleanly_drained: !matches!(
+                                out.termination,
+                                Termination::Undrained | Termination::ReadError
+                            ),
+                        }
+                    } else {
+                        DescendantCoverage::ProcessGroupOnly
+                    };
+                    let tree_proof = process::prove_descendant_tree_exit(
+                        &term_owner,
+                        recorded,
+                        &[],
+                        coverage,
+                        true,
+                        stop_deadline,
+                    );
+                    let term_proof =
+                        ProcessExitProof::from_supervised_termination(out.termination, tree_proof);
+                    if let ProcessExitProof::Indeterminate { reason } = term_proof {
+                        terminal_failures_bg
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(format!("{term_id_bg}: {reason}"));
+                    }
                     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !stderr.is_empty() {
@@ -2414,7 +2519,13 @@ impl Client<'_> {
                     }
                     (redact(&combined, &secrets_owned), out.exit_code.unwrap_or(-1))
                 }
-                Err(e) => (redact(&e.to_string(), &secrets_owned), -1),
+                Err(e) => {
+                    terminal_failures_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("{term_id_bg}: terminal supervisor/registration failed: {e}"));
+                    (redact(&e.to_string(), &secrets_owned), -1)
+                }
             };
             let _ = fs::remove_dir_all(&tool_scratch);
             let (lock, cvar) = &*state_bg;

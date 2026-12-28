@@ -37,6 +37,9 @@ static SPAWN: Mutex<()> = Mutex::new(());
 const POLL: Duration = Duration::from_millis(20);
 /// How long pipes may stay open after the child exited, whatever still arrives through them.
 const DRAIN: Duration = Duration::from_secs(2);
+/// Small teardown margin reserved before `Hooks::stop_deadline` so SIGKILL + bounded `try_wait()`
+/// complete strictly within `stop_deadline` (P0 #4).
+const TEARDOWN_MARGIN: Duration = Duration::from_millis(40);
 /// Unread chunks per run. A full queue makes the child wait instead of filling our memory.
 const QUEUE: usize = 32;
 #[cfg(unix)]
@@ -83,6 +86,10 @@ pub struct Supervised {
     /// Always `true` once `cmd.spawn()` succeeded; distinguishes a spawned process whose PID
     /// start-time identification failed (`Unproven`) from an attempt that never spawned a child.
     pub spawned: bool,
+    /// `true` when `Hooks::stop_deadline` expired before the child could be positively reaped
+    /// (cleanup was detached to background so `stop_deadline` is never overrun; callers MUST report
+    /// `ProcessExitProof::Indeterminate`).
+    pub reap_unproven: bool,
 }
 
 impl Supervised {
@@ -141,32 +148,95 @@ pub struct Hooks<'a> {
     pub on_poll: Option<PollHook<'a>>,
     /// Standard output goes to `on_stdout` only. It is neither kept nor limited in size.
     pub stream_only: bool,
+    /// Optional absolute `stop_deadline` that bounds BOTH execution AND child teardown/reap so
+    /// neither cutoff nor `wait()` can overrun `stop_deadline` (P0 #4).
+    pub stop_deadline: Option<Instant>,
 }
 
 struct ChildGuard {
-    child: Child,
+    child: Option<Child>,
     reaped: bool,
     /// Recorded children may start tools in groups of their own; those are stopped too.
     tree: bool,
 }
 
 impl ChildGuard {
-    fn stop(&mut self) {
-        if !self.reaped {
-            if self.tree {
-                process::kill_tree(self.child.id());
-            }
-            kill_group(self.child.id());
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child handle still present while running")
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// Terminates the child (and its process group/tree) and polls `try_wait()` strictly bounded
+    /// by `deadline` when `Some`. Returns `true` iff the child was positively reaped before
+    /// `deadline`. If `deadline` expires before reaping completes, detaches remaining cleanup into
+    /// a background thread and returns `false` (P0 #4).
+    fn stop_bounded(&mut self, deadline: Option<Instant>) -> bool {
+        if self.reaped {
+            return true;
+        }
+        let Some(mut child) = self.child.take() else {
             self.reaped = true;
+            return true;
+        };
+        let pid = child.id();
+        let tree = self.tree;
+        let mut tree_killed = false;
+        // Kill the full descendant tree (including `setsid` children!) BEFORE killing the group
+        // leader so descendants are not reparented to PID 1 before `kill_tree` sees them!
+        if tree && deadline.is_none_or(|dl| Instant::now() < dl) {
+            process::kill_tree(pid);
+            tree_killed = true;
+        }
+        kill_group(pid);
+        let _ = child.kill();
+        let _ = tree_killed;
+        match deadline {
+            None => {
+                let _ = child.wait();
+                self.reaped = true;
+                true
+            }
+            Some(dl) => loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        self.reaped = true;
+                        return true;
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= dl {
+                            std::thread::spawn(move || {
+                                if tree {
+                                    process::kill_tree(pid);
+                                }
+                                kill_group(pid);
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            });
+                            self.reaped = true;
+                            return false;
+                        }
+                        let slice =
+                            dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(5));
+                        if !slice.is_zero() {
+                            std::thread::sleep(slice);
+                        }
+                    }
+                    Err(_) => {
+                        self.reaped = true;
+                        return false;
+                    }
+                }
+            },
         }
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop_bounded(None);
     }
 }
 
@@ -273,11 +343,11 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         cmd.spawn()
     };
     let child = spawned.map_err(|e| M1Error::new(ErrorCode::Io, format!("cannot start {what}: {e}")))?;
-    let mut guard = ChildGuard { child, reaped: false, tree: use_gate };
+    let mut guard = ChildGuard { child: Some(child), reaped: false, tree: use_gate };
     let root_pid =
-        if use_gate || hooks.on_cutoff.is_some() { process::identify(guard.child.id()).ok() } else { None };
+        if use_gate || hooks.on_cutoff.is_some() { process::identify(guard.pid()).ok() } else { None };
     if let Some(on_spawn) = hooks.on_spawn.as_mut() {
-        on_spawn(guard.child.id())?;
+        on_spawn(guard.pid())?;
     }
     // P0 #4: Re-validate live authorization IMMEDIATELY BEFORE releasing the start gate!
     // If this returns Err, `guard` drops and kills/reaps the gated shell before exec ever occurs.
@@ -285,7 +355,7 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         pre_release()?;
     }
 
-    if let (Some(bytes), Some(mut pipe)) = (stdin, guard.child.stdin.take()) {
+    if let (Some(bytes), Some(mut pipe)) = (stdin, guard.child_mut().stdin.take()) {
         // A child that exits early closes the pipe; that is reported through its exit status.
         std::thread::spawn(move || {
             if pipe.write_all(&bytes).is_ok() {
@@ -299,11 +369,11 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     }
     let (tx, rx) = mpsc::sync_channel(QUEUE);
     let mut open = 0;
-    if let Some(p) = guard.child.stdout.take() {
+    if let Some(p) = guard.child_mut().stdout.take() {
         open += 1;
         pump(p, tx.clone(), Event::Out);
     }
-    if let Some(p) = guard.child.stderr.take() {
+    if let Some(p) = guard.child_mut().stderr.take() {
         open += 1;
         pump(p, tx.clone(), Event::Err);
     }
@@ -312,7 +382,13 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut exit: Option<std::process::ExitStatus> = None;
     let mut clean = true;
-    let deadline = started + limits.timeout;
+    let deadline = match hooks.stop_deadline {
+        Some(dl) => {
+            let reserved = dl.checked_sub(TEARDOWN_MARGIN).unwrap_or(dl);
+            (started + limits.timeout).min(reserved)
+        }
+        None => started + limits.timeout,
+    };
     let mut drain_until = deadline;
     let termination = loop {
         let event = rx.recv_timeout(POLL);
@@ -356,21 +432,21 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
             if Instant::now() >= deadline {
                 break Termination::TimedOut;
             }
-            if let Some(status) = guard.child.try_wait()? {
+            if let Some(status) = guard.child_mut().try_wait()? {
                 exit = Some(status);
                 guard.reaped = true;
                 // Background processes left in the group would keep the pipes open.
-                kill_group(guard.child.id());
+                kill_group(guard.pid());
                 drain_until = deadline.min(Instant::now() + DRAIN);
             }
         } else if Instant::now() >= drain_until {
             break Termination::Undrained;
         }
     };
-    // P0 #5: ALWAYS trigger host-side proxy cutoff BEFORE `guard.stop()` on EVERY stop cause
-    // (cancellation, timeout, output limit, undrained, read error, and normal exit)!
+    // P0 #4: Initiate host-side proxy cutoff BEFORE `guard.stop_bounded` on EVERY stop cause,
+    // and bound teardown/reap strictly within `hooks.stop_deadline`!
     let cutoff_error = hooks.on_cutoff.as_mut().and_then(|cutoff| cutoff().err());
-    guard.stop();
+    let reaped = guard.stop_bounded(hooks.stop_deadline);
     Ok(Supervised {
         termination,
         exit_code: exit.and_then(|s| s.code()),
@@ -380,6 +456,7 @@ pub fn run(mut cmd: Command, limits: Limits, mut hooks: Hooks<'_>) -> Result<Sup
         cutoff_error,
         root_pid,
         spawned: true,
+        reap_unproven: !reaped,
     })
 }
 

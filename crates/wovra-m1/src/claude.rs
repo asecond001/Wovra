@@ -415,6 +415,7 @@ impl AgentAdapter for ClaudeAdapter {
             program: binary,
             runtime: &[],
             allowed_files: &[],
+            pinned_launch: false,
             home_override: None,
             network: network_mode,
         }
@@ -466,14 +467,19 @@ impl AgentAdapter for ClaudeAdapter {
             Ok(())
         };
         let cutoff_teardown = cutoff.clone();
-        let mut on_cutoff = || cutoff_teardown.trigger();
+        let mut on_cutoff = || {
+            // P0 #4: Initiate cutoff asynchronously BEFORE `guard.stop_bounded` so a delayed
+            // cutoff hook NEVER delays child kill or overruns `stop_deadline`!
+            cutoff_teardown.trigger_async();
+            Ok(())
+        };
         let _turn = request.control.begin(Self::capabilities());
         let cancel_flag = ctx.cancel;
         let cutoff_poll = cutoff.clone();
         let mut on_poll = || {
             if cancel_flag.load(Ordering::SeqCst) || request.control.cancel_requested() {
-                // P0 #5: Trigger host proxy cutoff AT stop initiation (BEFORE waiting for exit)!
-                let _ = cutoff_poll.trigger();
+                // P0 #4: Initiate host proxy cutoff asynchronously AT stop initiation!
+                cutoff_poll.trigger_async();
                 return true;
             }
             false
@@ -486,12 +492,14 @@ impl AgentAdapter for ClaudeAdapter {
             on_cutoff: Some(&mut on_cutoff),
             on_stdout: Some(&mut on_stdout),
             on_poll: Some(&mut on_poll),
+            stop_deadline: Some(stop_deadline),
             ..Hooks::default()
         };
         // Compute effective timeout AFTER `self.args(...)` (which may run `probe()`).
         let effective_timeout = stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout);
         let out = supervisor::run(cmd, Limits::new(effective_timeout, 16 * 1024 * 1024, 1024 * 1024), hooks);
-        let cutoff_result = cutoff.trigger();
+        // P0 #4: Bound cutoff completion strictly within the absolute `stop_deadline`!
+        let cutoff_result = cutoff.trigger_bounded(stop_deadline);
         reader.finish(&mut *ctx.on_event);
         ctx.log.push_str(&reader.log.text);
         let out = out?;
@@ -499,7 +507,8 @@ impl AgentAdapter for ClaudeAdapter {
         if !stderr.trim().is_empty() {
             ctx.log.push_str(&format!("[stderr]\n{stderr}\n"));
         }
-        // P0 #3: Honest ADR-002 §2.4 exit proof — missing PID after spawn is ALWAYS Unproven!
+        // P0 #3 & P0 #4: Honest ADR-002 §2.4 exit proof — missing PID after spawn or unproven reap
+        // is ALWAYS Unproven!
         let owner = fs::canonicalize(ctx.work)
             .unwrap_or_else(|_| ctx.work.to_path_buf())
             .to_string_lossy()
@@ -510,7 +519,7 @@ impl AgentAdapter for ClaudeAdapter {
                 let recorded = out.root_pid.as_slice();
                 let coverage = if !out.spawned {
                     DescendantCoverage::NeverSpawned
-                } else if recorded.is_empty() {
+                } else if recorded.is_empty() || out.reap_unproven {
                     DescendantCoverage::Unproven
                 } else if cfg!(target_os = "macos") {
                     DescendantCoverage::MacOsSeatbeltTreeVerified {

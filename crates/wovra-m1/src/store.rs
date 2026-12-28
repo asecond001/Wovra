@@ -227,6 +227,57 @@ pub(crate) fn ensure_resume_sessions_table(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Durable table of unresolved `Indeterminate` / unproven stop records (ADR-002 §2.4, P0 #3).
+/// Persists across engine restarts even if attempt workdirs disappear or `m1_process` reads 0,
+/// keeping slots/path locks held and blocking retry/reclaim until positive proof or explicit
+/// operator isolation.
+pub(crate) const PENDING_STOP_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS m1_pending_stop (
+  attempt_id TEXT PRIMARY KEY,
+  graph_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  recorded_at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
+pub(crate) fn ensure_pending_stop_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(PENDING_STOP_SCHEMA)?;
+    Ok(())
+}
+
+pub(crate) fn put_pending_stop(
+    conn: &Connection,
+    attempt_id: &str,
+    graph_id: &str,
+    node_id: &str,
+    reason: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO m1_pending_stop (attempt_id, graph_id, node_id, reason, recorded_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![attempt_id, graph_id, node_id, reason, now_wall_ms() as i64],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn get_pending_stop(conn: &Connection, attempt_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT reason FROM m1_pending_stop WHERE attempt_id = ?1", [attempt_id], |r| r.get(0))
+        .optional()?)
+}
+
+pub(crate) fn delete_pending_stop(conn: &Connection, attempt_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM m1_pending_stop WHERE attempt_id = ?1", [attempt_id])?;
+    Ok(())
+}
+
+pub(crate) fn load_all_pending_stops(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut st = conn.prepare("SELECT attempt_id, reason FROM m1_pending_stop")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
 pub(crate) fn put_resume_session(
     conn: &Connection,
     session_id: &str,
