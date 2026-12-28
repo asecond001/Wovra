@@ -159,10 +159,13 @@ pub struct TaskExt {
     /// Publish root frozen at admission for standalone tasks (never re-read from mutable repo config).
     #[serde(default)]
     pub frozen_root: Option<RepoRoot>,
-    /// Validated artifact manifest bound to `expected_result_commit` (R3 P0 #6).
+    /// Attempt ID bound to `bound_manifest` & `expected_result_commit` (R4 P0 #6).
+    #[serde(default)]
+    pub bound_attempt: String,
+    /// Validated artifact manifest bound to `expected_result_commit` (R3/R4 P0 #6).
     #[serde(default)]
     pub bound_manifest: String,
-    /// Expected result commit frozen from the task's validated artifact manifest (R3 P0 #6).
+    /// Expected result commit frozen from the task's validated artifact manifest (R3/R4 P0 #6).
     #[serde(default)]
     pub expected_result_commit: String,
     pub parent_budget: String,
@@ -548,6 +551,16 @@ pub struct EffectV2 {
     /// Zero until it was sent; every send gets its own number.
     pub send_gen: u64,
     pub receipt: String,
+}
+
+/// Explicit command duration status (R4 P1 #10).
+/// Never conflates an unknown post-restart deadline (legacy zero wall-clock fields) with `Uncapped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandDurationStatus {
+    Uncapped,
+    Remaining(u64),
+    Expired,
+    UnknownAfterRestartPaused,
 }
 
 /// Durable control counters for one top-level command (keyed by `parent_budget_id`).

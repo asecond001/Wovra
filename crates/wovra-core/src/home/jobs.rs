@@ -126,12 +126,33 @@ fn blank(kind: JobKind, session: &str, repo_id: &str, id: Canon) -> Verification
 }
 
 /// Hosts of every attempt that may have contributed, using ONLY the `(host_id, binding_gen)`
-/// FROZEN at lease time (R2/R3 P0 #9: NEVER reconstruct missing frozen historical `host_id` from
-/// current device bindings; return `""` sentinel if ANY attempt lacks frozen provenance or no
-/// originating attempt exists!).
-fn executors(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
-    let ran: Vec<_> =
-        tx.attempts_of(task).into_iter().filter(|a| a.evidence != ProcessEvidence::NeverStarted).collect();
+/// FROZEN at lease time (R4 P0 #9: requires EVERY attempt ID indexed in `task_attempts` to resolve
+/// to `task` AND requires the exact manifest-producing attempt(s) to exist with non-empty frozen
+/// `(host_id, host_binding_gen)` — NEVER silently `filter_map`ping missing attempts!).
+fn executors(tx: &Tx<'_>, task: &str, required_attempt: Option<&str>) -> BTreeSet<String> {
+    let Ok(attempts) = tx.resolved_attempts_of(task) else {
+        return BTreeSet::from([String::new()]);
+    };
+    let task_last = tx.task(task).and_then(|t| t.last_attempt);
+    let bound_att = tx.u().tasks.get(task).map(|x| x.bound_attempt.as_str()).filter(|s| !s.is_empty());
+    let required: BTreeSet<&str> =
+        required_attempt.into_iter().chain(task_last.as_deref()).chain(bound_att).collect();
+    if required.is_empty() {
+        return BTreeSet::from([String::new()]);
+    }
+    for req_id in required {
+        let ok = attempts.iter().any(|a| {
+            a.id == req_id
+                && a.task == task
+                && a.evidence != ProcessEvidence::NeverStarted
+                && !a.host_id.is_empty()
+                && a.host_binding_gen > 0
+        });
+        if !ok {
+            return BTreeSet::from([String::new()]);
+        }
+    }
+    let ran: Vec<_> = attempts.into_iter().filter(|a| a.evidence != ProcessEvidence::NeverStarted).collect();
     if ran.is_empty() {
         return BTreeSet::from([String::new()]);
     }
@@ -140,11 +161,16 @@ fn executors(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn provenance_inner(tx: &Tx<'_>, task: &str, visited: &mut BTreeSet<String>) -> BTreeSet<String> {
+fn provenance_inner(
+    tx: &Tx<'_>,
+    task: &str,
+    required_attempt: Option<&str>,
+    visited: &mut BTreeSet<String>,
+) -> BTreeSet<String> {
     if !visited.insert(task.to_owned()) {
         return BTreeSet::new();
     }
-    let mut hosts = executors(tx, task);
+    let mut hosts = executors(tx, task, required_attempt);
     let u = tx.u();
     if let Some(key) = u.tasks.get(task).and_then(|x| x.node.as_ref())
         && let Some(g) = u.graphs.get(&key.graph_id)
@@ -153,7 +179,7 @@ fn provenance_inner(tx: &Tx<'_>, task: &str, visited: &mut BTreeSet<String>) -> 
         let nodes = u.nodes_of(&key.graph_id, key.graph_version);
         for dep in &spec.deps {
             if let Some(acc) = nodes.get(dep).and_then(|n| n.accepted.as_ref()) {
-                hosts.extend(provenance_inner(tx, &acc.task, visited));
+                hosts.extend(provenance_inner(tx, &acc.task, None, visited));
                 if acc.executor_hosts.is_empty() {
                     hosts.insert(String::new());
                 } else {
@@ -165,25 +191,26 @@ fn provenance_inner(tx: &Tx<'_>, task: &str, visited: &mut BTreeSet<String>) -> 
     hosts
 }
 
-/// R3 P0 #9: Authoritative provenance recomputed directly from originating attempts (and transitive
-/// upstream accepted nodes' originating attempts). Returns `""` sentinel if ANY originating attempt
-/// lacks frozen `(host_id, host_binding_gen)`.
+/// R3/R4 P0 #9: Authoritative provenance recomputed directly from originating attempts (and
+/// transitive upstream accepted nodes' originating attempts). Returns `""` sentinel if ANY indexed
+/// or producing attempt is missing or lacks frozen `(host_id, host_binding_gen)`.
 pub(super) fn provenance_of_task(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
-    provenance_inner(tx, task, &mut BTreeSet::new())
+    provenance_inner(tx, task, None, &mut BTreeSet::new())
 }
 
 /// Complete set of frozen execution hosts for `task` plus all of its transitive upstream graph
-/// dependencies (R2/R3 P0 #9: retained across retries and replan reuse; missing host -> `""` sentinel!).
+/// dependencies (R2/R3/R4 P0 #9: retained across retries and replan reuse; missing host -> `""` sentinel!).
 pub(super) fn all_upstream_hosts(tx: &Tx<'_>, task: &str) -> BTreeSet<String> {
     provenance_of_task(tx, task)
 }
 
-/// R3 P0 #9: Revalidates a job's cached `upstream_hosts` directly against originating attempts'
+/// R3/R4 P0 #9: Revalidates a job's cached `upstream_hosts` directly against originating attempts'
 /// frozen `(host_id, binding_gen)` provenance before issue, claim, renew, report, or reuse!
 fn live_upstream_hosts(tx: &Tx<'_>, j: &VerificationJob) -> BTreeSet<String> {
     let mut hosts = j.upstream_hosts.clone();
     if let Some(tid) = &j.task {
-        hosts.extend(provenance_of_task(tx, tid));
+        let req_att = (!j.attempt.is_empty()).then_some(j.attempt.as_str());
+        hosts.extend(provenance_inner(tx, tid, req_att, &mut BTreeSet::new()));
     } else if let Some((gid, ver)) = &j.graph {
         let u = tx.u();
         let nodes = u.nodes_of(gid, *ver);
@@ -231,10 +258,15 @@ pub(super) fn queue_verify(tx: &mut Tx<'_>, t: &Task, a: &Attempt) {
     let id = Canon::new("wovra/node-verify/v1").str(&t.id).num(t.rev).str(&a.id).str(&t.manifest);
     let trust = upstream_trust(tx, &t.id);
     let job_budget = tx.u().policy.as_ref().map_or(0, |p| p.verify_job_budget_units);
-    let expected_commit = if x.bound_manifest == t.manifest && !x.expected_result_commit.is_empty() {
+    // R4 P0 #6: NEVER fall back to `Complete.manifest` as `expected_result_commit`!
+    // Leave empty (deferring assignment) unless an immutable `BindTaskManifest` exists for `(attempt, manifest)`.
+    let expected_commit = if x.bound_attempt == a.id
+        && x.bound_manifest == t.manifest
+        && !x.expected_result_commit.is_empty()
+    {
         x.expected_result_commit.clone()
     } else {
-        t.manifest.clone()
+        String::new()
     };
     let j = VerificationJob {
         graph: x.node.as_ref().map(|n| (n.graph_id.clone(), n.graph_version)),
@@ -463,8 +495,19 @@ fn current(tx: &Tx<'_>, j: &VerificationJob) -> bool {
         } else {
             !live_hosts.contains(&j.verifier_host)
         };
-    // R3 P1 #10: Restart-safe command duration cap also applies to active verification jobs!
-    let within_deadline = graph::remaining_budget_ms(tx, &j.parent_budget) != Some(0);
+    // R4 P1 #10: Restart-safe command duration cap (rejects BOTH Expired and UnknownAfterRestartPaused!).
+    let within_deadline = matches!(
+        graph::duration_for_budget(tx, &j.parent_budget),
+        CommandDurationStatus::Uncapped | CommandDurationStatus::Remaining(_)
+    );
+    // R4 P0 #6: NodeVerify requires a validated immutable BindTaskManifest binding!
+    let manifest_bound = j.kind != JobKind::NodeVerify
+        || (!j.expected_result_commit.is_empty()
+            && j.task.as_ref().and_then(|tid| tx.u().tasks.get(tid)).is_some_and(|x| {
+                x.bound_attempt == j.attempt
+                    && x.bound_manifest == j.manifest
+                    && x.expected_result_commit == j.expected_result_commit
+            }));
     j.home_epoch == w.epoch
         && j.policy_generation == w.policy_generation
         && tx.now.mono_ms < j.expires_at
@@ -474,6 +517,7 @@ fn current(tx: &Tx<'_>, j: &VerificationJob) -> bool {
         && host_ok
         && caps_ok
         && provenance_ok
+        && manifest_bound
         && template_still_valid(tx, j)
         && wanted(tx, j)
 }
@@ -490,6 +534,19 @@ fn job_ready(tx: &Tx<'_>, j: &VerificationJob) -> bool {
         let Some(t) = tx.task(tid) else { return false };
         if !t.unproven.is_empty() || u.budget.cost_unknown(tid) || tx.has_unresolved_effects(tid) {
             return false;
+        }
+        // R4 P0 #6: Defer NodeVerify assignment until an immutable BindTaskManifest binds
+        // `(task, attempt, manifest, expected_result_commit)`!
+        if j.kind == JobKind::NodeVerify {
+            let bound_ok = !j.expected_result_commit.is_empty()
+                && u.tasks.get(tid).is_some_and(|x| {
+                    x.bound_attempt == j.attempt
+                        && x.bound_manifest == j.manifest
+                        && x.expected_result_commit == j.expected_result_commit
+                });
+            if !bound_ok {
+                return false;
+            }
         }
     }
     if let Some((gid, _)) = &j.graph
@@ -543,11 +600,12 @@ pub(super) fn assign(tx: &mut Tx<'_>) {
         if !job_ready(tx, &j) {
             continue;
         }
-        // R3 P1 #10: Clamp child verification job grants strictly to remaining command duration!
-        let eff_ttl = match graph::remaining_budget_ms(tx, &j.parent_budget) {
-            Some(0) => continue,
-            Some(rem) => tx.ws().limits.lease_ttl_ms.min(rem),
-            None => tx.ws().limits.lease_ttl_ms,
+        // R4 P1 #10: Clamp child verification job grants strictly to remaining command duration;
+        // refuse on BOTH Expired AND UnknownAfterRestartPaused!
+        let eff_ttl = match graph::duration_for_budget(tx, &j.parent_budget) {
+            CommandDurationStatus::Expired | CommandDurationStatus::UnknownAfterRestartPaused => continue,
+            CommandDurationStatus::Remaining(rem) => tx.ws().limits.lease_ttl_ms.min(rem),
+            CommandDurationStatus::Uncapped => tx.ws().limits.lease_ttl_ms,
         };
         if let Some((id, _)) = &j.graph
             && let Some(g) = tx.u().graphs.get(id)
@@ -690,12 +748,22 @@ pub(super) fn message(
             Err(Reject::new(ErrorCode::IdReused, "another result was reported"))
         };
     }
-    // R3 P1 #10: Refuse Claim/Renew/Report once command duration cap elapsed, sealing the job!
-    if matches!(j.state, JobState::Assigned | JobState::Claimed)
-        && graph::remaining_budget_ms(tx, &j.parent_budget) == Some(0)
-    {
-        seal(tx, j);
-        return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+    // R4 P1 #10: Refuse Claim/Renew/Report once command duration cap elapsed OR unknown after restart!
+    if matches!(j.state, JobState::Assigned | JobState::Claimed) {
+        match graph::duration_for_budget(tx, &j.parent_budget) {
+            CommandDurationStatus::Expired => {
+                seal(tx, j);
+                return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+            }
+            CommandDurationStatus::UnknownAfterRestartPaused => {
+                seal(tx, j);
+                return Err(Reject::new(
+                    ErrorCode::ResultUnknown,
+                    "command deadline unknown after restart; paused pending reconciliation",
+                ));
+            }
+            CommandDurationStatus::Uncapped | CommandDurationStatus::Remaining(_) => {}
+        }
     }
     let expected = if *m == JobMessage::Claim { JobState::Assigned } else { JobState::Claimed };
     // A repeated claim is answered, not extended.
@@ -712,13 +780,20 @@ pub(super) fn message(
     }
     match m {
         JobMessage::Claim | JobMessage::Renew => {
-            let eff_ttl = match graph::remaining_budget_ms(tx, &j.parent_budget) {
-                Some(0) => {
+            let eff_ttl = match graph::duration_for_budget(tx, &j.parent_budget) {
+                CommandDurationStatus::Expired => {
                     seal(tx, j);
                     return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
                 }
-                Some(rem) => tx.ws().limits.lease_ttl_ms.min(rem),
-                None => tx.ws().limits.lease_ttl_ms,
+                CommandDurationStatus::UnknownAfterRestartPaused => {
+                    seal(tx, j);
+                    return Err(Reject::new(
+                        ErrorCode::ResultUnknown,
+                        "command deadline unknown after restart; paused pending reconciliation",
+                    ));
+                }
+                CommandDurationStatus::Remaining(rem) => tx.ws().limits.lease_ttl_ms.min(rem),
+                CommandDurationStatus::Uncapped => tx.ws().limits.lease_ttl_ms,
             };
             j.claimed = true;
             j.state = JobState::Claimed;

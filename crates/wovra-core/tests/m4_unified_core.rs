@@ -139,6 +139,17 @@ impl Harness {
     }
 
     fn complete_and_stop(&mut self, lref: &v1::LeaseRef, manifest: &str, cost: u64) -> Decision {
+        if let Some(x) = self.state.unified.tasks.get(&lref.task)
+            && x.bound_attempt != lref.attempt
+        {
+            let d_bind = self.apply_input(Input::BindTaskManifest {
+                task: lref.task.clone(),
+                attempt: lref.attempt.clone(),
+                manifest: manifest.into(),
+                expected_result_commit: format!("commit-{manifest}"),
+            });
+            assert!(d_bind.refused.is_none(), "{d_bind:?}");
+        }
         let runner = self.state.attempts[&lref.attempt].runner.clone();
         let d = self.msg(
             &runner,
@@ -163,12 +174,14 @@ impl Harness {
             message: JobMessage::Claim,
         });
         assert!(d.refused.is_none(), "{d:?}");
-        let result_commit = candidate
-            .as_ref()
-            .map(|c| c.candidate_sha.clone())
-            .or_else(|| j.candidate.as_ref().map(|c| c.candidate_sha.clone()))
-            .or_else(|| (!j.expected_result_commit.is_empty()).then(|| j.expected_result_commit.clone()))
-            .unwrap_or_else(|| format!("commit-{assignment_id}"));
+        let result_commit = match j.kind {
+            JobKind::NodeVerify => j.expected_result_commit.clone(),
+            _ => candidate
+                .as_ref()
+                .map(|c| c.candidate_sha.clone())
+                .or_else(|| j.candidate.as_ref().map(|c| c.candidate_sha.clone()))
+                .unwrap_or_else(|| format!("commit-{assignment_id}")),
+        };
         let d = self.apply_input(Input::Job {
             from,
             assignment_id: assignment_id.into(),
@@ -2925,7 +2938,7 @@ fn astra_p1_12_internal_job_cost_reserved_and_settled_under_parent_budget() {
                 exit_code: 0,
                 result_digest: sha256(b"ok"),
                 log_object_sha256: sha256(b"log"),
-                result_commit: "man-p12".into(),
+                result_commit: "commit-man-p12".into(),
                 composed_bundle_sha256: [0; 32],
                 candidate: None,
                 cost_units: 3,
@@ -4361,7 +4374,7 @@ fn astra_r3_p0_3_fail_closed_capability_evidence_and_strict_mac_only_platform() 
         exit_code: 0,
         result_digest: sha256(b"mac-ok"),
         log_object_sha256: sha256(b"mac-log"),
-        result_commit: "man-mac".into(),
+        result_commit: "commit-man-mac".into(),
         composed_bundle_sha256: [0; 32],
         candidate: None,
         cost_units: 0,
@@ -4476,7 +4489,7 @@ fn astra_r3_p0_5_budget_gates_replan_decide_plan_and_defers_overrun_node_verify(
                 exit_code: 0,
                 result_digest: sha256(b"ovr-ok"),
                 log_object_sha256: sha256(b"ovr-log"),
-                result_commit: "man-r3-5".into(),
+                result_commit: "commit-man-r3-5".into(),
                 composed_bundle_sha256: [0; 32],
                 candidate: None,
                 cost_units: 9, // Overrun against grant 5!
@@ -4546,7 +4559,7 @@ fn astra_r3_p0_5_budget_gates_replan_decide_plan_and_defers_overrun_node_verify(
                 exit_code: 0,
                 result_digest: sha256(b"g5-ok"),
                 log_object_sha256: sha256(b"g5-log"),
-                result_commit: "man-g5".into(),
+                result_commit: "commit-man-g5".into(),
                 composed_bundle_sha256: [0; 32],
                 candidate: None,
                 cost_units: 9,
@@ -4679,6 +4692,7 @@ fn astra_r3_p0_6_freeze_and_compare_expected_result_commit_across_lifecycle() {
     let a1 = h.start_active_attempt("t-r3-6");
     let d_bind = h.apply_input(Input::BindTaskManifest {
         task: "t-r3-6".into(),
+        attempt: a1.attempt.clone(),
         manifest: "man-sha-6".into(),
         expected_result_commit: "git-oid-666".into(),
     });
@@ -4810,6 +4824,7 @@ fn astra_r3_p0_6_freeze_and_compare_expected_result_commit_across_lifecycle() {
     let aa = h.start_active_attempt(&ta);
     h.apply_input(Input::BindTaskManifest {
         task: ta.clone(),
+        attempt: aa.attempt.clone(),
         manifest: "man-ga".into(),
         expected_result_commit: "oid-node-a".into(),
     });
@@ -5305,4 +5320,379 @@ fn astra_r3_p1_10_restart_safe_wall_clock_deadline_and_child_job_clamping() {
         TaskState::Queued,
         "command expired by restart-safe wall-clock deadline MUST NOT be re-dispatched when mono_ms resets to 0"
     );
+}
+
+// ============================================================================
+// 10. Astra Round-4 Compliance Regression Tests (2 P0 + 1 P1)
+// ============================================================================
+
+#[test]
+fn astra_r4_p0_6_unbound_manifest_cannot_echo_to_succeed_and_immutable_binding() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    h.configure_policy_and_repo(default_policy(&["r1", "r2"]), "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+
+    // 1. Complete a task WITHOUT BindTaskManifest -> NodeVerify stays Queued (deferred, NEVER
+    //    assigned!) and CANNOT reach Succeeded by echoing Complete.manifest!
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r4-6-a".into(),
+        spec: Box::new(standalone_spec("t-r4-6a", "src/p6r4a.rs", 20, false)),
+    });
+    let a1 = h.start_active_attempt("t-r4-6a");
+    let r1 = h.state.attempts[&a1.attempt].runner.clone();
+    let d_comp = h.msg(
+        &r1,
+        Body::Complete(v1::Complete {
+            r#ref: Some(a1.clone()),
+            last_chunk: 0,
+            manifest: "unbound-manifest-digest".into(),
+            cost_units: 2,
+        }),
+    );
+    assert!(error_of(&d_comp).is_none());
+    h.report_stopped(&a1);
+    let vj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r4-6a"))
+        .unwrap()
+        .clone();
+    assert_eq!(vj.state, JobState::Queued, "NodeVerify must stay deferred without BindTaskManifest");
+    assert!(vj.expected_result_commit.is_empty());
+    assert_eq!(h.state.tasks["t-r4-6a"].state, TaskState::Verifying);
+
+    // 2. Pre-bind immutable `(task, attempt, manifest, expected_result_commit)`:
+    //    - mismatched Complete.manifest is REJECTED with VersionConflict!
+    //    - re-binding to a different commit is REJECTED with IdReused!
+    //    - matching Complete assigns NodeVerify, rejects echoing manifest as result_commit, and
+    //      succeeds ONLY with the bound expected_result_commit!
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r4-6-b".into(),
+        spec: Box::new(standalone_spec("t-r4-6b", "src/p6r4b.rs", 20, false)),
+    });
+    let b1 = h.start_active_attempt("t-r4-6b");
+    let rb = h.state.attempts[&b1.attempt].runner.clone();
+    let d_bind = h.apply_input(Input::BindTaskManifest {
+        task: "t-r4-6b".into(),
+        attempt: b1.attempt.clone(),
+        manifest: "man-good-digest".into(),
+        expected_result_commit: "oid-real-commit-42".into(),
+    });
+    assert!(d_bind.refused.is_none());
+
+    // Re-binding same attempt/manifest to a different commit is refused (immutable)!
+    let d_rebind = h.apply_input(Input::BindTaskManifest {
+        task: "t-r4-6b".into(),
+        attempt: b1.attempt.clone(),
+        manifest: "man-good-digest".into(),
+        expected_result_commit: "oid-evil-commit".into(),
+    });
+    assert_eq!(d_rebind.refused.as_ref().map(|r| r.code), Some(ErrorCode::IdReused));
+
+    // Mismatched Complete.manifest is rejected!
+    let d_mismatch = h.msg(
+        &rb,
+        Body::Complete(v1::Complete {
+            r#ref: Some(b1.clone()),
+            last_chunk: 0,
+            manifest: "man-wrong-digest".into(),
+            cost_units: 2,
+        }),
+    );
+    assert_eq!(error_of(&d_mismatch), Some(ErrorCode::VersionConflict));
+    assert_eq!(h.state.tasks["t-r4-6b"].state, TaskState::Running);
+
+    // Matching Complete assigns NodeVerify with expected_result_commit == "oid-real-commit-42"
+    let d_ok_comp = h.msg(
+        &rb,
+        Body::Complete(v1::Complete {
+            r#ref: Some(b1.clone()),
+            last_chunk: 0,
+            manifest: "man-good-digest".into(),
+            cost_units: 2,
+        }),
+    );
+    assert!(error_of(&d_ok_comp).is_none());
+    h.report_stopped(&b1);
+    let vjb = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r4-6b"))
+        .unwrap()
+        .clone();
+    assert_eq!(vjb.state, JobState::Assigned);
+    assert_eq!(vjb.expected_result_commit, "oid-real-commit-42");
+
+    // Claim & try echoing Complete.manifest ("man-good-digest") as result_commit -> REJECTED!
+    let vdev = Harness::id(&vjb.verifier_device);
+    h.apply_input(Input::Job {
+        from: vdev.clone(),
+        assignment_id: vjb.assignment_id.clone(),
+        job_gen: vjb.job_gen,
+        message: JobMessage::Claim,
+    });
+    let d_echo = h.apply_input(Input::Job {
+        from: vdev.clone(),
+        assignment_id: vjb.assignment_id.clone(),
+        job_gen: vjb.job_gen,
+        message: JobMessage::Report {
+            result: Box::new(JobResult {
+                passed: true,
+                exit_code: 0,
+                result_digest: sha256(b"ok"),
+                log_object_sha256: sha256(b"log"),
+                result_commit: "man-good-digest".into(),
+                composed_bundle_sha256: [0; 32],
+                candidate: None,
+                cost_units: 0,
+            }),
+            evidence: ProcessEvidence::Stopped,
+        },
+    });
+    assert_eq!(d_echo.refused.as_ref().map(|r| r.code), Some(ErrorCode::InvalidMessage));
+    assert_eq!(h.state.tasks["t-r4-6b"].state, TaskState::Verifying);
+
+    // Report exact bound expected_result_commit -> Succeeded!
+    let d_exact = h.apply_input(Input::Job {
+        from: vdev,
+        assignment_id: vjb.assignment_id.clone(),
+        job_gen: vjb.job_gen,
+        message: JobMessage::Report {
+            result: Box::new(JobResult {
+                passed: true,
+                exit_code: 0,
+                result_digest: sha256(b"ok"),
+                log_object_sha256: sha256(b"log"),
+                result_commit: "oid-real-commit-42".into(),
+                composed_bundle_sha256: [0; 32],
+                candidate: None,
+                cost_units: 0,
+            }),
+            evidence: ProcessEvidence::Stopped,
+        },
+    });
+    assert!(d_exact.refused.is_none());
+    assert_eq!(h.state.tasks["t-r4-6b"].state, TaskState::Succeeded);
+}
+
+#[test]
+fn astra_r4_p0_9_missing_indexed_second_attempt_blocks_job_issue_claim_and_reuse() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    h.configure_policy_and_repo(default_policy(&["r1", "r2"]), "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+    h.heartbeat("r1", &[], 4);
+    h.heartbeat("r2", &[], 4);
+
+    // Produce a two-attempt task `[a1, a2]`: a1 expires & settles, a2 runs and completes on r1/r2.
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r4-9-sub".into(),
+        spec: Box::new(standalone_spec("t-r4-9", "src/p9r4.rs", 25, true)),
+    });
+    let a1 = h.start_active_attempt("t-r4-9");
+    h.advance_ms(h.state.ws().limits.lease_ttl_ms + 1);
+    h.apply_input(Input::Tick);
+    h.heartbeat("r1", &[], 4);
+    h.heartbeat("r2", &[], 4);
+    h.apply_input(Input::ResolveCost {
+        from: Harness::id("op"),
+        command_id: "rc-a1".into(),
+        attempt: a1.attempt.clone(),
+        request_id: String::new(),
+        units: 1,
+    });
+    h.report_stopped(&a1);
+    // Auto-retry #1 leases attempt a2!
+    let a2 = h.start_active_attempt("t-r4-9");
+    assert_ne!(a1.attempt, a2.attempt);
+
+    // Part A (Issue): Complete a2 WITHOUT binding yet so NodeVerify stays Queued; then remove a2
+    // from `state.attempts` (keeping a1 intact AND keeping a2 indexed in `task_attempts`!) and
+    // verify NodeVerify is NOT assigned even after binding!
+    let r2_exec = h.state.attempts[&a2.attempt].runner.clone();
+    h.apply_input(Input::BindTaskManifest {
+        task: "t-r4-9".into(),
+        attempt: a2.attempt.clone(),
+        manifest: "man-r4-9".into(),
+        expected_result_commit: "commit-r4-9".into(),
+    });
+    let d_c2 = h.msg(
+        &r2_exec,
+        Body::Complete(v1::Complete {
+            r#ref: Some(a2.clone()),
+            last_chunk: 0,
+            manifest: "man-r4-9".into(),
+            cost_units: 2,
+        }),
+    );
+    assert!(error_of(&d_c2).is_none());
+    // Before reporting Stopped on a2, clone state to test BOTH Issue (Part A) and Claim (Part B)!
+    let mut state_issue = h.state.clone();
+    // In `state_issue`: finish Stopped via normal path first? No: a2 is still unproven so NodeVerify
+    // is Queued! Remove a2 from `attempts` (leaving a2 indexed in `task_attempts`!) AND clear
+    // unproven so only missing attempt provenance can block `assign`!
+    state_issue.tasks.get_mut("t-r4-9").unwrap().unproven.clear();
+    state_issue.attempts.remove(&a2.attempt);
+    assert!(state_issue.attempts.contains_key(&a1.attempt));
+    assert!(state_issue.task_attempts["t-r4-9"].contains(&a2.attempt));
+    let vj_id = state_issue
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r4-9"))
+        .unwrap()
+        .assignment_id
+        .clone();
+    let d_tick = state_issue.decide(&Input::Tick, h.now);
+    apply(&mut state_issue, &d_tick);
+    assert_eq!(
+        state_issue.unified.jobs[&vj_id].state,
+        JobState::Queued,
+        "missing indexed second attempt MUST block NodeVerify issue (no silent filter_map!)"
+    );
+
+    // Part B (`Claim`): Let a2 stop normally so NodeVerify IS assigned; THEN remove a2 from
+    // `state.attempts` (leaving a1 intact & a2 indexed in `task_attempts`) and send `Claim` ->
+    // MUST be rejected with StaleLease and sealed!
+    h.report_stopped(&a2);
+    let vj_assigned = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r4-9"))
+        .unwrap()
+        .clone();
+    assert_eq!(vj_assigned.state, JobState::Assigned);
+    h.state.attempts.remove(&a2.attempt);
+    assert!(h.state.attempts.contains_key(&a1.attempt));
+    assert!(h.state.task_attempts["t-r4-9"].contains(&a2.attempt));
+    let d_claim = h.apply_input(Input::Job {
+        from: Harness::id(&vj_assigned.verifier_device),
+        assignment_id: vj_assigned.assignment_id.clone(),
+        job_gen: vj_assigned.job_gen,
+        message: JobMessage::Claim,
+    });
+    assert_eq!(
+        d_claim.refused.as_ref().map(|r| r.code),
+        Some(ErrorCode::StaleLease),
+        "missing indexed second attempt MUST reject Claim and seal assignment"
+    );
+    assert_eq!(h.state.unified.jobs[&vj_assigned.assignment_id].state, JobState::StopPending);
+}
+
+#[test]
+fn astra_r4_p1_10_legacy_zero_wall_clock_after_restart_pauses_never_uncapped() {
+    let mut h = Harness::new(vec![
+        dev("op", &all_roles()),
+        dev("r1", &[Role::Read, Role::Execute]),
+        dev("r2", &[Role::Read, Role::Execute]),
+    ]);
+    let mut pol = default_policy(&["r1", "r2"]);
+    pol.lead_bounds.max_duration_ms = 500;
+    h.configure_policy_and_repo(pol, "r2");
+    h.bind_host("r1", "h1", false, true);
+    h.bind_host("r2", "h2", false, true);
+
+    // Start a 500 ms task at mono = 10_000, wall = t0_wall + 10_000
+    let t0_wall = h.now.wall_ms;
+    h.now = Now { mono_ms: 10_000, wall_ms: t0_wall + 10_000 };
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r4-10-leg".into(),
+        spec: Box::new(standalone_spec("t-r4-10", "src/p10r4.rs", 20, true)),
+    });
+    let a1 = h.start_active_attempt("t-r4-10");
+    let pb = h.state.unified.tasks["t-r4-10"].parent_budget.clone();
+
+    // Simulate legacy persisted CommandControlState with ZERO wall-clock fields (`started_at_wall_ms = 0`,
+    // `deadline_wall_ms = 0`) and `started_at_mono_ms = 10_000`!
+    let ctrl = h.state.unified.command_controls.get_mut(&pb).unwrap();
+    ctrl.started_at_wall_ms = 0;
+    ctrl.deadline_wall_ms = 0;
+
+    // Home restarts: `mono_ms` resets to 0 (< `started_at_mono_ms = 10_000`) at +501 ms wall time!
+    h.now = Now { mono_ms: 0, wall_ms: t0_wall + 10_501 };
+    h.apply_input(Input::Restarted);
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+    h.apply_input(Input::ResolveCost {
+        from: Harness::id("op"),
+        command_id: "rc-r4-10".into(),
+        attempt: a1.attempt.clone(),
+        request_id: String::new(),
+        units: 1,
+    });
+    h.report_stopped(&a1);
+    let rev = h.state.tasks["t-r4-10"].rev;
+    h.cmd(
+        "op",
+        Kind::ResolveTask(v1::ResolveTask {
+            task: "t-r4-10".into(),
+            expected_rev: rev,
+            resolution: v1::Resolution::Retry as i32,
+        }),
+    );
+    h.heartbeat("r1", &[], 2);
+    assert_eq!(
+        h.state.tasks["t-r4-10"].state,
+        TaskState::Queued,
+        "legacy zero-wall-clock command after restart MUST stay Queued (UnknownAfterRestartPaused), NEVER treated as Uncapped!"
+    );
+
+    // Also verify a child verification job under a legacy zero-wall-clock control refuses Claim
+    // with ResultUnknown and seals once `mono_ms < started_at_mono_ms`!
+    h.now = Now { mono_ms: 20_000, wall_ms: t0_wall + 20_000 };
+    h.heartbeat("r1", &[], 2);
+    h.heartbeat("r2", &[], 2);
+    h.apply_input(Input::SubmitTask {
+        from: Harness::id("op"),
+        command_id: "r4-10-j".into(),
+        spec: Box::new(standalone_spec("t-r4-10j", "src/p10r4j.rs", 20, false)),
+    });
+    let ja1 = h.start_active_attempt("t-r4-10j");
+    h.complete_and_stop(&ja1, "man-10j", 2);
+    let vj = h
+        .state
+        .unified
+        .jobs
+        .values()
+        .find(|j| j.kind == JobKind::NodeVerify && j.task.as_deref() == Some("t-r4-10j"))
+        .unwrap()
+        .clone();
+    assert_eq!(vj.state, JobState::Assigned);
+    let pbj = h.state.unified.tasks["t-r4-10j"].parent_budget.clone();
+    let ctrlj = h.state.unified.command_controls.get_mut(&pbj).unwrap();
+    ctrlj.started_at_wall_ms = 0;
+    ctrlj.deadline_wall_ms = 0;
+    // Drop mono_ms below started_at_mono_ms while keeping job assigned
+    h.now = Now { mono_ms: 100, wall_ms: t0_wall + 20_501 };
+    let d_claim = h.apply_input(Input::Job {
+        from: Harness::id(&vj.verifier_device),
+        assignment_id: vj.assignment_id.clone(),
+        job_gen: vj.job_gen,
+        message: JobMessage::Claim,
+    });
+    assert_eq!(d_claim.refused.as_ref().map(|r| r.code), Some(ErrorCode::ResultUnknown));
+    assert_eq!(h.state.unified.jobs[&vj.assignment_id].state, JobState::StopPending);
 }

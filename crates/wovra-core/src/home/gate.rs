@@ -72,9 +72,12 @@ fn task_ready(tx: &Tx<'_>, t: &Task) -> Result<u64, WaitReason> {
     if u.budget.parent_has_cost_unknown(&x.parent_budget) {
         return Err(WaitReason::CostUnknown);
     }
-    // P1 #10: Refuse downstream dispatch/restarts once the command duration deadline has elapsed.
-    if graph::remaining_command_ms(tx, &t.id) == Some(0) {
-        return Err(WaitReason::Budget);
+    // R4 P1 #10: Refuse downstream dispatch/restarts once expired OR unknown after restart!
+    match graph::duration_for_task(tx, &t.id) {
+        CommandDurationStatus::Expired | CommandDurationStatus::UnknownAfterRestartPaused => {
+            return Err(WaitReason::Budget);
+        }
+        CommandDurationStatus::Uncapped | CommandDurationStatus::Remaining(_) => {}
     }
     if let Some(n) = &x.node {
         if !graph::node_may_run(tx, n) {
@@ -242,6 +245,7 @@ pub(super) fn submit(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &TaskSpec) -> Re
         node: None,
         publish_key: Some(Canon::new("wovra/task-publish-key/v1").str(&d.id).str(cmd).str(&m.task).id("tp")),
         frozen_root: Some(root.clone()),
+        bound_attempt: String::new(),
         bound_manifest: String::new(),
         expected_result_commit: String::new(),
         parent_budget: parent,

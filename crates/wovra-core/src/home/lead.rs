@@ -88,6 +88,7 @@ pub(super) fn start(tx: &mut Tx<'_>, d: &Device, cmd: &str, m: &LeadTurn) -> Res
         node: None,
         publish_key: None,
         frozen_root: None,
+        bound_attempt: String::new(),
         bound_manifest: String::new(),
         expected_result_commit: String::new(),
         parent_budget: parent,

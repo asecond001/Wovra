@@ -112,8 +112,8 @@ fn heartbeat(tx: &mut Tx<'_>, d: &Device, m: &v1::Heartbeat) -> Result<(), Rejec
     Ok(())
 }
 
-/// P1 #10: If this live attempt's command has reached or passed its hard duration deadline,
-/// emit `StopOrder` and refuse with `BudgetExceeded` (even if the capped lease TTL also expired).
+/// R4 P1 #10: If this live attempt's command has reached/passed its hard duration deadline or has
+/// an unknown post-restart deadline, emit `StopOrder` and refuse.
 pub(super) fn check_command_deadline(tx: &mut Tx<'_>, d: &Device, r: &v1::LeaseRef) -> Result<(), Reject> {
     let Some(a) = known_attempt(tx, d, r) else { return Ok(()) };
     let Some(t) = tx.task(&a.task) else { return Ok(()) };
@@ -122,11 +122,23 @@ pub(super) fn check_command_deadline(tx: &mut Tx<'_>, d: &Device, r: &v1::LeaseR
         && t.active_attempt.as_ref() == Some(&a.id)
         && a.epoch == tx.ws().epoch
         && a.fence == t.fence;
-    if live && graph::remaining_command_ms(tx, &t.id) == Some(0) {
-        lifecycle::order_stop(tx, &t);
-        return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+    if !live {
+        return Ok(());
     }
-    Ok(())
+    match graph::duration_for_task(tx, &t.id) {
+        CommandDurationStatus::Expired => {
+            lifecycle::order_stop(tx, &t);
+            Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"))
+        }
+        CommandDurationStatus::UnknownAfterRestartPaused => {
+            lifecycle::order_stop(tx, &t);
+            Err(Reject::new(
+                ErrorCode::ResultUnknown,
+                "command deadline unknown after restart; paused pending reconciliation",
+            ))
+        }
+        CommandDurationStatus::Uncapped | CommandDurationStatus::Remaining(_) => Ok(()),
+    }
 }
 
 fn phase(
@@ -156,15 +168,21 @@ fn phase(
         _ => return Err(Reject::new(ErrorCode::StaleLease, "lease was not claimed")),
     };
     if extend {
-        // P1 #10: Hard command duration cap on Claimed/Started/Renewed! Once `now >= deadline`,
-        // refuse renewal, emit StopOrder, and prevent any extension beyond `deadline`.
-        let eff_ttl = match graph::remaining_command_ms(tx, &t.id) {
-            Some(0) => {
+        // R4 P1 #10: Hard command duration cap on Claimed/Started/Renewed!
+        let eff_ttl = match graph::duration_for_task(tx, &t.id) {
+            CommandDurationStatus::Expired => {
                 lifecycle::order_stop(tx, &t);
                 return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
             }
-            Some(rem) => ttl.min(rem),
-            None => ttl,
+            CommandDurationStatus::UnknownAfterRestartPaused => {
+                lifecycle::order_stop(tx, &t);
+                return Err(Reject::new(
+                    ErrorCode::ResultUnknown,
+                    "command deadline unknown after restart; paused pending reconciliation",
+                ));
+            }
+            CommandDurationStatus::Remaining(rem) => ttl.min(rem),
+            CommandDurationStatus::Uncapped => ttl,
         };
         a.expires_at = tx.now.mono_ms + eff_ttl;
     }
@@ -372,6 +390,19 @@ fn complete(tx: &mut Tx<'_>, d: &Device, m: &v1::Complete) -> Result<(), Reject>
         return Err(Reject::new(ErrorCode::ResultUnknown, "an external action is unresolved"));
     }
     let ext = tx.u().tasks.get(&t.id).cloned();
+    // R4 P0 #6: Reject mismatched Complete against a pre-bound `(attempt, manifest)` BEFORE
+    // closing the attempt, and NEVER synthesize `expected_result_commit` from `Complete.manifest`!
+    if let Some(x) = &ext {
+        if m.manifest.is_empty() {
+            return Err(Reject::new(ErrorCode::InvalidMessage, "missing artifact manifest"));
+        }
+        if x.bound_attempt == a.id && !x.bound_manifest.is_empty() && x.bound_manifest != m.manifest {
+            return Err(Reject::new(
+                ErrorCode::VersionConflict,
+                "Complete.manifest does not match bound task manifest",
+            ));
+        }
+    }
     // Decided by the ledger as it was before the attempt ended, in the transaction that ends it.
     let undecided = inputs::undecided(tx, &t);
     // Close unified attempt budget BEFORE `close_attempt` (so an Open share settles with
@@ -417,17 +448,9 @@ fn complete(tx: &mut Tx<'_>, d: &Device, m: &v1::Complete) -> Result<(), Reject>
     } else {
         t.pause_requested = false;
         t.manifest = m.manifest.clone();
-        // R3 P0 #6: Freeze `expected_result_commit` from the task's validated artifact manifest.
-        if let Some(mut x) = ext.clone()
-            && (x.bound_manifest != m.manifest || x.expected_result_commit.is_empty())
-        {
-            if m.manifest.is_empty() {
-                return Err(Reject::new(ErrorCode::InvalidMessage, "missing artifact manifest"));
-            }
-            x.bound_manifest = m.manifest.clone();
-            x.expected_result_commit = m.manifest.clone();
-            tx.put_u(UnifiedChange::TaskExt(x));
-        }
+        // R4 P0 #6: NEVER synthesize `expected_result_commit` from `Complete.manifest`!
+        // `NodeVerify` stays Queued (deferred) until `Input::BindTaskManifest` binds the validated
+        // `(task, attempt, manifest, expected_result_commit)` immutably.
         tx.transition(&mut t, TaskState::Verifying, "checking the result", &a.id);
         if ext.is_some() {
             jobs::queue_verify(tx, &t, &a);

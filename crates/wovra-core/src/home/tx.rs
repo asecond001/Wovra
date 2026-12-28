@@ -158,6 +158,23 @@ impl<'a> Tx<'a> {
         ids.extend(self.attempts.values().filter(|a| a.task == task).map(|a| a.id.clone()));
         ids.iter().filter_map(|id| self.attempt(id)).collect()
     }
+
+    /// R4 P0 #9: Resolves EVERY attempt ID indexed in `task_attempts` (plus overlay attempts) and
+    /// verifies each resolves to an `Attempt` owned by `task`. Returns `Err(())` if ANY indexed
+    /// attempt is missing or belongs to another task (never silently `filter_map`ping gaps!).
+    pub fn resolved_attempts_of(&self, task: &str) -> Result<Vec<Attempt>, ()> {
+        let mut ids = self.base.task_attempts.get(task).cloned().unwrap_or_default();
+        ids.extend(self.attempts.values().filter(|a| a.task == task).map(|a| a.id.clone()));
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let a = self.attempt(id).ok_or(())?;
+            if a.task != task {
+                return Err(());
+            }
+            out.push(a);
+        }
+        Ok(out)
+    }
     /// Set 3, as far as tasks go: every attempt that is or may still be a process.
     pub fn slot_attempts(&self) -> Vec<Attempt> {
         let mut ids = self.base.slot_attempts.clone();

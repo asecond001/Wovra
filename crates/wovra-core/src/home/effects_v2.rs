@@ -287,8 +287,8 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
             if candidate.integration_gen != g.integration_gen {
                 return Err(conflict("the candidate is out of date"));
             }
-            // R3 P0 #6: Full rebinding of NodeVerify (exact expected_result_commit), BuildCandidate,
-            // and IntegrateGraph receipts (covering reused nodes as well!).
+            // R4 P0 #6: Full rebinding of immutable BindTaskManifest + NodeVerify + BuildCandidate
+            // + IntegrateGraph receipts (covering reused nodes as well!).
             let all_node_receipts_ok = nodes.values().all(|n| {
                 n.accepted.as_ref().is_some_and(|acc| {
                     !acc.result_commit.is_empty()
@@ -299,6 +299,11 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
                                 && j.manifest == acc.manifest
                                 && !j.expected_result_commit.is_empty()
                                 && j.expected_result_commit == acc.result_commit
+                                && u.tasks.get(&acc.task).is_some_and(|x| {
+                                    x.bound_attempt == j.attempt
+                                        && x.bound_manifest == j.manifest
+                                        && x.expected_result_commit == acc.result_commit
+                                })
                                 && j.graph.as_ref().is_some_and(|(gid, v)| gid == id && *v <= *version)
                                 && j.receipt.as_ref().is_some_and(|r| {
                                     r.result_commit == acc.result_commit && r.log_object_sha256 != [0; 32]
@@ -379,6 +384,9 @@ fn publishable(tx: &Tx<'_>, s: &EffectSubject) -> Result<Publishable, Reject> {
                 .filter(|j| {
                     !p.expected_result_commit.is_empty()
                         && j.expected_result_commit == p.expected_result_commit
+                        && ext.bound_attempt == j.attempt
+                        && ext.bound_manifest == j.manifest
+                        && ext.expected_result_commit == p.expected_result_commit
                         && j.receipt.as_ref().is_some_and(|r| {
                             r.result_commit == p.expected_result_commit && r.log_object_sha256 != [0; 32]
                         })

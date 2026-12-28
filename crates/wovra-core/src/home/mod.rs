@@ -196,10 +196,11 @@ pub enum Input {
         command_id: String,
         assignment_id: String,
     },
-    /// Authoritatively binds a task's validated artifact manifest to its expected result commit
-    /// before verification completes (R3 P0 #6).
+    /// Authoritatively binds a task attempt's validated artifact manifest to its expected result
+    /// commit before verification completes (R4 P0 #6).
     BindTaskManifest {
         task: String,
+        attempt: String,
         manifest: String,
         expected_result_commit: String,
     },
@@ -529,8 +530,8 @@ impl HomeState {
                 Ok(())
             }
             Input::BindHost(h) => self.bind_host(&mut tx, h),
-            Input::BindTaskManifest { task, manifest, expected_result_commit } => {
-                bind_task_manifest(&mut tx, task, manifest, expected_result_commit)
+            Input::BindTaskManifest { task, attempt, manifest, expected_result_commit } => {
+                bind_task_manifest(&mut tx, task, attempt, manifest, expected_result_commit)
             }
             Input::Usage { attempt, usage } => record_usage(&mut tx, attempt, usage),
             Input::RequestEffectV2 { from, lease, request, checkpoint, last_chunk, verification_trust } => {
@@ -804,27 +805,39 @@ fn record_usage(tx: &mut Tx<'_>, attempt: &str, u: &Usage) -> Result<(), Reject>
 fn bind_task_manifest(
     tx: &mut Tx<'_>,
     task: &str,
+    attempt: &str,
     manifest: &str,
     expected_result_commit: &str,
 ) -> Result<(), Reject> {
-    if manifest.is_empty() || expected_result_commit.is_empty() {
+    if attempt.is_empty() || manifest.is_empty() || expected_result_commit.is_empty() {
         return Err(Reject::new(
             ErrorCode::InvalidMessage,
-            "manifest and expected_result_commit must be non-empty",
+            "attempt, manifest, and expected_result_commit must be non-empty",
         ));
     }
     let Some(mut ext) = tx.u().tasks.get(task).cloned() else {
         return Err(Reject::new(ErrorCode::NotFound, "no such unified task"));
     };
-    if !ext.bound_manifest.is_empty()
-        && ext.bound_manifest == manifest
-        && ext.expected_result_commit != expected_result_commit
-    {
+    let a = tx
+        .attempt(attempt)
+        .filter(|a| a.task == task)
+        .ok_or_else(|| Reject::new(ErrorCode::NotFound, "unknown attempt for task"))?;
+    if a.closed == Some(CloseReason::Completed) && !a.manifest.is_empty() && a.manifest != manifest {
+        return Err(Reject::new(ErrorCode::VersionConflict, "manifest does not match completed attempt"));
+    }
+    if !ext.bound_attempt.is_empty() && (ext.bound_attempt == attempt || ext.bound_manifest == manifest) {
+        if ext.bound_attempt == attempt
+            && ext.bound_manifest == manifest
+            && ext.expected_result_commit == expected_result_commit
+        {
+            return Ok(());
+        }
         return Err(Reject::new(
             ErrorCode::IdReused,
-            "manifest is already bound to a different expected_result_commit",
+            "attempt or manifest is already immutably bound to a different result commit",
         ));
     }
+    ext.bound_attempt = attempt.to_owned();
     ext.bound_manifest = manifest.to_owned();
     ext.expected_result_commit = expected_result_commit.to_owned();
     tx.put_u(UnifiedChange::TaskExt(ext));
@@ -836,6 +849,7 @@ fn bind_task_manifest(
             j.kind == JobKind::NodeVerify
                 && j.state == JobState::Queued
                 && j.task.as_deref() == Some(task)
+                && j.attempt == attempt
                 && j.manifest == manifest
         })
         .cloned()

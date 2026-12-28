@@ -323,17 +323,17 @@ pub(super) fn ensure_control(
     ctrl
 }
 
-/// R3 P1 #10: Restart-safe remaining command duration in milliseconds.
-/// Uses `deadline_wall_ms.saturating_sub(now.wall_ms)` across restarts (when `now.mono_ms` resets
-/// below `started_at_mono_ms`) AND takes `min` with monotonic remaining within the same process.
-pub(super) fn remaining_for_control(tx: &Tx<'_>, ctrl: &CommandControlState) -> Option<u64> {
+/// R4 P1 #10: Restart-safe command duration status.
+/// Explicitly distinguishes `UnknownAfterRestartPaused` (legacy zero wall-clock fields when
+/// `now.mono_ms < started_at_mono_ms` under `max_duration_ms > 0`) from `Uncapped`!
+pub(super) fn duration_for_control(tx: &Tx<'_>, ctrl: &CommandControlState) -> CommandDurationStatus {
     let max_ms = tx
         .u()
         .policy
         .as_ref()
         .map_or(LeadBounds::default().max_duration_ms, |p| p.lead_bounds.max_duration_ms);
     if max_ms == 0 && ctrl.deadline_wall_ms == 0 {
-        return None;
+        return CommandDurationStatus::Uncapped;
     }
     let wall_rem = if ctrl.deadline_wall_ms > 0 {
         let wall_deadline = if max_ms > 0 && ctrl.started_at_wall_ms > 0 {
@@ -352,35 +352,45 @@ pub(super) fn remaining_for_control(tx: &Tx<'_>, ctrl: &CommandControlState) -> 
     } else {
         None
     };
-    match (wall_rem, mono_rem) {
-        (Some(w), Some(m)) => Some(w.min(m)),
-        (Some(w), None) => Some(w),
-        (None, Some(m)) => Some(m),
-        (None, None) => None,
-    }
+    let rem = match (wall_rem, mono_rem) {
+        (Some(w), Some(m)) => w.min(m),
+        (Some(w), None) => w,
+        (None, Some(m)) => m,
+        (None, None) => return CommandDurationStatus::UnknownAfterRestartPaused,
+    };
+    if rem == 0 { CommandDurationStatus::Expired } else { CommandDurationStatus::Remaining(rem) }
 }
 
 pub(super) fn check_duration(tx: &Tx<'_>, ctrl: &CommandControlState) -> Result<(), Reject> {
-    if remaining_for_control(tx, ctrl) == Some(0) {
-        return Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"));
+    match duration_for_control(tx, ctrl) {
+        CommandDurationStatus::Uncapped | CommandDurationStatus::Remaining(_) => Ok(()),
+        CommandDurationStatus::Expired => {
+            Err(Reject::new(ErrorCode::BudgetExceeded, "command duration limit exceeded"))
+        }
+        CommandDurationStatus::UnknownAfterRestartPaused => Err(Reject::new(
+            ErrorCode::ResultUnknown,
+            "command deadline unknown after restart; paused pending reconciliation",
+        )),
     }
-    Ok(())
 }
 
-/// R3 P1 #10: Remaining duration in milliseconds for `parent_budget` (covers tasks AND child jobs).
-pub(super) fn remaining_budget_ms(tx: &Tx<'_>, parent_budget: &str) -> Option<u64> {
+/// R4 P1 #10: Command duration status for `parent_budget` (covers tasks AND child jobs).
+pub(super) fn duration_for_budget(tx: &Tx<'_>, parent_budget: &str) -> CommandDurationStatus {
     if parent_budget.is_empty() {
-        return None;
+        return CommandDurationStatus::Uncapped;
     }
-    let ctrl = tx.u().command_controls.get(parent_budget)?;
-    remaining_for_control(tx, ctrl)
+    let Some(ctrl) = tx.u().command_controls.get(parent_budget) else {
+        return CommandDurationStatus::Uncapped;
+    };
+    duration_for_control(tx, ctrl)
 }
 
-/// P1 #10: Remaining duration in milliseconds for the command owning `task_id`.
-/// Returns `Some(0)` once `now >= command_deadline`, `None` when the task has no duration cap.
-pub(super) fn remaining_command_ms(tx: &Tx<'_>, task_id: &str) -> Option<u64> {
-    let ext = tx.u().tasks.get(task_id)?;
-    remaining_budget_ms(tx, &ext.parent_budget)
+/// R4 P1 #10: Command duration status for the command owning `task_id`.
+pub(super) fn duration_for_task(tx: &Tx<'_>, task_id: &str) -> CommandDurationStatus {
+    let Some(ext) = tx.u().tasks.get(task_id) else {
+        return CommandDurationStatus::Uncapped;
+    };
+    duration_for_budget(tx, &ext.parent_budget)
 }
 
 /// Creates a graph, or the next version of one. Every way to a plan ends here, and either all
@@ -1080,6 +1090,7 @@ fn start_node(
         node: Some(n.key.clone()),
         publish_key: None,
         frozen_root: None,
+        bound_attempt: String::new(),
         bound_manifest: String::new(),
         expected_result_commit: String::new(),
         parent_budget: g.parent_budget.clone(),

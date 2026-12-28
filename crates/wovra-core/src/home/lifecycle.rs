@@ -93,7 +93,11 @@ pub(super) fn lease_lost(tx: &mut Tx<'_>, t: &mut Task, reason: CloseReason, tex
 pub(super) fn expire(tx: &mut Tx<'_>) {
     for mut t in tx.live_tasks() {
         let expired = t.active_attempt.as_ref().and_then(|a| tx.attempt(a)).is_some_and(|a| {
-            tx.now.mono_ms >= a.expires_at || graph::remaining_command_ms(tx, &t.id) == Some(0)
+            tx.now.mono_ms >= a.expires_at
+                || matches!(
+                    graph::duration_for_task(tx, &t.id),
+                    CommandDurationStatus::Expired | CommandDurationStatus::UnknownAfterRestartPaused
+                )
         });
         if expired {
             lease_lost(tx, &mut t, CloseReason::Expired, "lost contact with the runner");
@@ -134,11 +138,11 @@ pub(super) fn dispatch(tx: &mut Tx<'_>) {
                 continue;
             }
         };
-        // P1 #10: Cap initial lease TTL strictly by remaining command duration (`deadline - now`).
-        let ttl = match graph::remaining_command_ms(tx, &t.id) {
-            Some(0) => continue,
-            Some(rem) => limits.lease_ttl_ms.min(rem),
-            None => limits.lease_ttl_ms,
+        // R4 P1 #10: Cap initial lease TTL by remaining duration; refuse on Expired or UnknownAfterRestartPaused!
+        let ttl = match graph::duration_for_task(tx, &t.id) {
+            CommandDurationStatus::Expired | CommandDurationStatus::UnknownAfterRestartPaused => continue,
+            CommandDurationStatus::Remaining(rem) => limits.lease_ttl_ms.min(rem),
+            CommandDurationStatus::Uncapped => limits.lease_ttl_ms,
         };
         let w = tx.ws().clone();
         t.fence += 1;
