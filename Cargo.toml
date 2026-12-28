@@ -9,6 +9,7 @@ members = [
     "crates/wovra-relay",
     "crates/wovra-runner",
     "crates/wovra-proxy",
+    "crates/wovra-push",
     "crates/wovra-m1",
     "crates/wovra-ffi",
     "crates/wovrad",

@@ -1998,6 +1998,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wovra-push"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "http",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "wovra-relay"
 version = "0.1.0"
 dependencies = [
