@@ -204,6 +204,49 @@ pub fn normalize_windows_drive_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Built-in .NET BCL PowerShell script that hardens a Windows directory or file DACL exclusively
+/// to the exact current user full SID:
+/// 1. Reads ONLY `AccessControlSections::Access` (DACL) so `SetAccessControl` works for both
+///    elevated admins and unprivileged standard users without `SeRestorePrivilege`.
+/// 2. Disables inheritance and removes all inherited ACEs (`SetAccessRuleProtection($true, $false)`).
+/// 3. Dynamically purges EVERY explicit ACE for EVERY principal (e.g., `S-1-5-18` SYSTEM,
+///    `S-1-5-32-544` Administrators, `S-1-5-32-545` Users, `S-1-1-0` Everyone, or any other SID).
+/// 4. Grants ONLY `FullControl` `Allow` to the exact current user full `SecurityIdentifier`.
+///
+/// Uses ZERO `Get-Acl`/`Set-Acl`/`New-Object` cmdlets (pure .NET BCL + language operators).
+pub const WINDOWS_ACL_HARDEN_PS_SCRIPT: &str = concat!(
+    "$ErrorActionPreference = 'Stop'; ",
+    "$p = $env:WOVRA_ACL_PATH; ",
+    "$sidStr = $env:WOVRA_ACL_SID; ",
+    "$isDir = ($env:WOVRA_ACL_IS_DIR -eq '1'); ",
+    "$sidType = [System.Security.Principal.SecurityIdentifier]; ",
+    "$sid = [System.Security.Principal.SecurityIdentifier]::new($sidStr); ",
+    "$sec = [System.Security.AccessControl.AccessControlSections]::Access; ",
+    "if ($isDir) { ",
+    "  if (-not [System.IO.Directory]::Exists($p)) { throw \"Directory not found: $p\" }; ",
+    "  $acl = [System.IO.Directory]::GetAccessControl($p, $sec); ",
+    "} else { ",
+    "  if (-not [System.IO.File]::Exists($p)) { throw \"File not found: $p\" }; ",
+    "  $acl = [System.IO.File]::GetAccessControl($p, $sec); ",
+    "}; ",
+    "$acl.SetAccessRuleProtection($true, $false); ",
+    "foreach ($rule in @($acl.GetAccessRules($true, $true, $sidType))) { ",
+    "  $acl.PurgeAccessRules($rule.IdentityReference); ",
+    "}; ",
+    "$rights = [System.Security.AccessControl.FileSystemRights]::FullControl; ",
+    "$prop = [System.Security.AccessControl.PropagationFlags]::None; ",
+    "$allow = [System.Security.AccessControl.AccessControlType]::Allow; ",
+    "if ($isDir) { ",
+    "  $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit; ",
+    "  $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, $rights, $inherit, $prop, $allow)); ",
+    "  [System.IO.Directory]::SetAccessControl($p, $acl); ",
+    "} else { ",
+    "  $inherit = [System.Security.AccessControl.InheritanceFlags]::None; ",
+    "  $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, $rights, $inherit, $prop, $allow)); ",
+    "  [System.IO.File]::SetAccessControl($p, $acl); ",
+    "}"
+);
+
 /// Built-in .NET BCL PowerShell inspection script (ZERO `Get-Acl` / ZERO
 /// `Microsoft.PowerShell.Security` module autoload dependency; works even when `pwsh` 7 sets an
 /// incompatible `PSModulePath` or in minimal environments).
@@ -267,17 +310,24 @@ fn read_windows_acl_report(path: &Path, is_dir: bool) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Restricts a Windows file or directory ACL via `icacls` by disabling inheritance (`/inheritance:r`)
-/// and granting full control exclusively to the current user's SID, THEN reads back and verifies
-/// the final Owner SID and complete DACL via .NET `Directory/File::GetAccessControl` translated
-/// to canonical `SecurityIdentifier` values so no pre-existing explicit ACE for another principal
-/// can ever survive! Fail-closed on any error (P1-8, P1-1).
+/// Hardens a Windows file or directory ACL exclusively to the current user's full SID:
+/// 1. Verifies current Owner is either the current user SID or `BUILTIN\Administrators`
+///    (`S-1-5-32-544`, Windows default when an elevated admin creates a path); fails closed
+///    immediately if owned by another user! When Owner is `S-1-5-32-544`, normalizes Owner to
+///    the exact current user SID via `icacls /setowner`.
+/// 2. Uses pure .NET `Directory/File::GetAccessControl`, `SetAccessRuleProtection($true, $false)`,
+///    and dynamic `PurgeAccessRules` (clearing ALL inherited and explicit ACEs for unrelated
+///    principals such as `S-1-5-18` SYSTEM, `Administrators`, `Users`, `Everyone`), then adds a
+///    single `FullControl` `Allow` rule for the current user SID via `SetAccessControl`.
+/// 3. Independently reads back and strictly validates the final Owner SID and complete DACL via
+///    `verify_windows_owner_only_acl` (fail-closed on any error).
 #[cfg(windows)]
 pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
     use std::process::{Command, Stdio};
     let norm = normalize_windows_drive_path(path);
     let whoami_exe = windows_system_exe("whoami.exe", "whoami.exe");
     let icacls_exe = windows_system_exe("icacls.exe", "icacls.exe");
+    let ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
     let who = Command::new(&whoami_exe)
         .args(["/user", "/fo", "csv", "/nh"])
         .stdin(Stdio::null())
@@ -294,12 +344,11 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
             "cannot parse current Windows user SID from whoami output",
         )
     })?;
-    // When an elevated administrator creates a directory/file on Windows (e.g., GitHub Actions
-    // `windows-latest` `runneradmin`), NTFS defaults its Owner to `BUILTIN\Administrators`
-    // (`S-1-5-32-544`). Normalize ownership to the exact current user SID ONLY when current Owner
-    // is `S-1-5-32-544` (never taking over a path owned by another user's SID!).
+    // Inspect initial owner first: normalize `BUILTIN\Administrators` (`S-1-5-32-544`) to exact
+    // current user SID, and fail closed immediately if owned by any other user SID!
     let initial_report = read_windows_acl_report(&norm, is_dir)?;
-    if parse_windows_acl_owner_sid(&initial_report) == Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID) {
+    let initial_owner = parse_windows_acl_owner_sid(&initial_report);
+    if initial_owner == Some(WINDOWS_BUILTIN_ADMINISTRATORS_SID) {
         let owner_arg = format!("*{sid}");
         let set_owner = Command::new(&icacls_exe)
             .arg(&norm)
@@ -316,24 +365,33 @@ pub fn tighten_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
                 ),
             ));
         }
-    }
-    let grant = if is_dir {
-        format!("*{sid}:(OI)(CI)F")
-    } else {
-        format!("*{sid}:F")
-    };
-    let out = Command::new(&icacls_exe)
-        .arg(&norm)
-        .args(["/inheritance:r", "/grant:r", &grant])
-        .stdin(Stdio::null())
-        .output()?;
-    if !out.status.success() {
+    } else if initial_owner != Some(sid.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "icacls failed for {}: {}",
+                "ERR_UNSAFE_DIR_ACL: refusing to alter ACL on {} owned by {:?} (expected {sid:?})",
                 norm.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                initial_owner
+            ),
+        ));
+    }
+    // Atomically disable inheritance, dynamically purge ALL explicit ACEs for unrelated principals
+    // (including S-1-5-18 SYSTEM / S-1-5-32-544 Administrators / etc.), and grant FullControl ONLY to `sid`.
+    let harden = Command::new(&ps_exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_HARDEN_PS_SCRIPT])
+        .env_remove("PSModulePath")
+        .env("WOVRA_ACL_PATH", &norm)
+        .env("WOVRA_ACL_SID", &sid)
+        .env("WOVRA_ACL_IS_DIR", if is_dir { "1" } else { "0" })
+        .stdin(Stdio::null())
+        .output()?;
+    if !harden.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "ERR_UNSAFE_DIR_ACL: failed to harden ACL for {}: {}",
+                norm.display(),
+                String::from_utf8_lossy(&harden.stderr).trim()
             ),
         ));
     }
@@ -627,19 +685,26 @@ mod windows_helper_tests {
             );
         }
 
-        // Script MUST use built-in .NET Directory/File::GetAccessControl and NEVER depend on Get-Acl
-        // or Microsoft.PowerShell.Security autoload!
-        assert!(
-            !WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("Get-Acl"),
-            "ACL inspection script must not call Get-Acl"
-        );
-        assert!(
-            !WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("Microsoft.PowerShell.Security"),
-            "ACL inspection script must not depend on Microsoft.PowerShell.Security"
-        );
-        assert!(WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("[System.IO.Directory]::GetAccessControl"));
-        assert!(WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("[System.IO.File]::GetAccessControl"));
-        assert!(WINDOWS_ACL_INSPECT_PS_SCRIPT.contains("[System.Security.Principal.SecurityIdentifier]"));
+        // Scripts MUST use built-in .NET Directory/File::{Get,Set}AccessControl, dynamically purge
+        // all unrelated explicit ACEs, and NEVER depend on Get-Acl / Set-Acl / Microsoft.PowerShell.Security!
+        for script in [WINDOWS_ACL_INSPECT_PS_SCRIPT, WINDOWS_ACL_HARDEN_PS_SCRIPT] {
+            assert!(
+                !script.contains("Get-Acl") && !script.contains("Set-Acl"),
+                "ACL script must not call Get-Acl or Set-Acl: {script}"
+            );
+            assert!(
+                !script.contains("Microsoft.PowerShell.Security"),
+                "ACL script must not depend on Microsoft.PowerShell.Security: {script}"
+            );
+            assert!(script.contains("[System.IO.Directory]::GetAccessControl"));
+            assert!(script.contains("[System.IO.File]::GetAccessControl"));
+            assert!(script.contains("[System.Security.Principal.SecurityIdentifier]"));
+        }
+        assert!(WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("SetAccessRuleProtection($true, $false)"));
+        assert!(WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("PurgeAccessRules("));
+        assert!(WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("[System.IO.Directory]::SetAccessControl"));
+        assert!(WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("[System.IO.File]::SetAccessControl"));
+        assert!(!WINDOWS_ACL_HARDEN_PS_SCRIPT.contains("S-1-5-18"), "must purge dynamically without hardcoding allow/deny SIDs");
     }
 
     #[test]

@@ -130,6 +130,29 @@ fn a_repository_swapped_before_the_import_receives_no_object() {
         }
         all
     };
+    let describe_diff = |before: &std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+                         after: &std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>|
+     -> String {
+        let mut lines = Vec::new();
+        for (k, v) in after {
+            match before.get(k) {
+                None => lines.push(format!("+ {} ({:?} bytes)", k.display(), v.as_ref().map(Vec::len))),
+                Some(bv) if bv != v => lines.push(format!(
+                    "~ {} ({:?} -> {:?} bytes)",
+                    k.display(),
+                    bv.as_ref().map(Vec::len),
+                    v.as_ref().map(Vec::len)
+                )),
+                _ => {}
+            }
+        }
+        for (k, bv) in before {
+            if !after.contains_key(k) {
+                lines.push(format!("- {} ({:?} bytes)", k.display(), bv.as_ref().map(Vec::len)));
+            }
+        }
+        lines.join("\n")
+    };
     // The path is swapped as a whole in one case, and only its Git directory in the other.
     for whole in [true, false] {
         let part = if whole { "" } else { ".git" };
@@ -147,12 +170,22 @@ fn a_repository_swapped_before_the_import_receives_no_object() {
         });
         e.integrate_graph("g", true, Some(&b)).unwrap_err();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert!(contents(&f.repo.join(".git")) == theirs_before, "the other repository changed");
+        let theirs_after = contents(&f.repo.join(".git"));
+        assert!(
+            theirs_after == theirs_before,
+            "the other repository changed (whole={whole}):\n{}",
+            describe_diff(&theirs_before, &theirs_after)
+        );
         assert_eq!(f.git(&["for-each-ref", "refs/heads/wovra"]), "");
         drop(fault);
         std::fs::rename(&here, &theirs).unwrap();
         std::fs::rename(&own, &here).unwrap();
-        assert!(contents(&f.repo.join(".git")) == ours_before, "refused before anything was written");
+        let ours_after = contents(&f.repo.join(".git"));
+        assert!(
+            ours_after == ours_before,
+            "refused before anything was written (whole={whole}):\n{}",
+            describe_diff(&ours_before, &ours_after)
+        );
         // Back in place, the open entry is settled as not published.
         let (g, _) = e.integrate_graph("g", false, None).unwrap();
         assert_eq!(g.integration.unwrap().pending_approval(), Some(b.clone()));

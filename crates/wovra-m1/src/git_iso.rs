@@ -158,6 +158,8 @@ impl Git {
                 "gc.auto=0",
                 "-c",
                 "maintenance.auto=false",
+                "-c",
+                "maintenance.autoDetach=false",
             ])
             .args(args)
             .current_dir(&self.cwd)

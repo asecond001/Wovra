@@ -45,11 +45,25 @@ pub fn python_fixture() -> Fixture {
 
 pub fn git_in(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
-        .args(["-c", "user.name=Test", "-c", "user.email=test@wovra.invalid", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c", "user.name=Test",
+            "-c", "user.email=test@wovra.invalid",
+            "-c", "commit.gpgsign=false",
+            "-c", "gc.auto=0",
+            "-c", "maintenance.auto=false",
+            "-c", "maintenance.autoDetach=false",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "init.templateDir=",
+        ])
         .args(args)
         .current_dir(dir)
+        .env("HOME", "/var/empty")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
