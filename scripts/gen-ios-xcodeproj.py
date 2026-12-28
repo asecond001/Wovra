@@ -58,6 +58,16 @@ IDS = {
     "ref_sample_db": "AA0000000000000000000112",
     "ref_xcfw": "AA0000000000000000000113",
     "ref_tests_swift": "AA0000000000000000000114",
+    "ref_sync_models": "AA0000000000000000000115",
+    "ref_keychain_identity": "AA0000000000000000000116",
+    "ref_live_ffi_transport": "AA0000000000000000000117",
+    "ref_sync_coordinator": "AA0000000000000000000118",
+    "ref_revoked_lockout": "AA0000000000000000000119",
+    "ref_pairing_vc": "AA000000000000000000011A",
+    "ref_diff_viewer_vc": "AA000000000000000000011B",
+    "ref_approval_sheet_vc": "AA000000000000000000011C",
+    "ref_mock_sync_transport": "AA000000000000000000011D",
+    "ref_m2_tests_swift": "AA000000000000000000011E",
     "ref_relay_ca": "AA0000000000000000000199",
 
     "bf_app_delegate": "AA0000000000000000000201",
@@ -73,6 +83,16 @@ IDS = {
     "bf_sample_db": "AA0000000000000000000212",
     "bf_xcfw": "AA0000000000000000000213",
     "bf_tests_swift": "AA0000000000000000000214",
+    "bf_sync_models": "AA0000000000000000000215",
+    "bf_keychain_identity": "AA0000000000000000000216",
+    "bf_live_ffi_transport": "AA0000000000000000000217",
+    "bf_sync_coordinator": "AA0000000000000000000218",
+    "bf_revoked_lockout": "AA0000000000000000000219",
+    "bf_pairing_vc": "AA000000000000000000021A",
+    "bf_diff_viewer_vc": "AA000000000000000000021B",
+    "bf_approval_sheet_vc": "AA000000000000000000021C",
+    "bf_mock_sync_transport": "AA000000000000000000021D",
+    "bf_m2_tests_swift": "AA000000000000000000021E",
     "bf_relay_ca": "AA0000000000000000000299",
 }
 
@@ -99,6 +119,16 @@ PBXPROJ = f"""// !$*UTF8*$!
 		{IDS['bf_sample_db']} /* wovra-sample-100k.db in Resources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_sample_db']} /* wovra-sample-100k.db */; }};
 		{IDS['bf_xcfw']} /* WovraFFI.xcframework in Frameworks */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_xcfw']} /* WovraFFI.xcframework */; }};
 		{IDS['bf_tests_swift']} /* WovraTests.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_tests_swift']} /* WovraTests.swift */; }};
+		{IDS['bf_sync_models']} /* SyncModels.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_sync_models']} /* SyncModels.swift */; }};
+		{IDS['bf_keychain_identity']} /* KeychainIdentityStore.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_keychain_identity']} /* KeychainIdentityStore.swift */; }};
+		{IDS['bf_live_ffi_transport']} /* LiveFfiSyncTransport.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_live_ffi_transport']} /* LiveFfiSyncTransport.swift */; }};
+		{IDS['bf_sync_coordinator']} /* SyncCoordinator.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_sync_coordinator']} /* SyncCoordinator.swift */; }};
+		{IDS['bf_revoked_lockout']} /* RevokedLockoutView.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_revoked_lockout']} /* RevokedLockoutView.swift */; }};
+		{IDS['bf_pairing_vc']} /* PairingViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_pairing_vc']} /* PairingViewController.swift */; }};
+		{IDS['bf_diff_viewer_vc']} /* DiffViewerViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_diff_viewer_vc']} /* DiffViewerViewController.swift */; }};
+		{IDS['bf_approval_sheet_vc']} /* ApprovalSheetViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_approval_sheet_vc']} /* ApprovalSheetViewController.swift */; }};
+		{IDS['bf_mock_sync_transport']} /* MockSyncTransport.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_mock_sync_transport']} /* MockSyncTransport.swift */; }};
+		{IDS['bf_m2_tests_swift']} /* WovraM2Tests.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_m2_tests_swift']} /* WovraM2Tests.swift */; }};
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -129,6 +159,16 @@ PBXPROJ = f"""// !$*UTF8*$!
 		{IDS['ref_sample_db']} /* wovra-sample-100k.db */ = {{isa = PBXFileReference; lastKnownFileType = file; path = "wovra-sample-100k.db"; sourceTree = "<group>"; }};
 		{IDS['ref_xcfw']} /* WovraFFI.xcframework */ = {{isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = WovraFFI.xcframework; sourceTree = "<group>"; }};
 		{IDS['ref_tests_swift']} /* WovraTests.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraTests.swift; sourceTree = "<group>"; }};
+		{IDS['ref_sync_models']} /* SyncModels.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncModels.swift; sourceTree = "<group>"; }};
+		{IDS['ref_keychain_identity']} /* KeychainIdentityStore.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainIdentityStore.swift; sourceTree = "<group>"; }};
+		{IDS['ref_live_ffi_transport']} /* LiveFfiSyncTransport.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveFfiSyncTransport.swift; sourceTree = "<group>"; }};
+		{IDS['ref_sync_coordinator']} /* SyncCoordinator.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCoordinator.swift; sourceTree = "<group>"; }};
+		{IDS['ref_revoked_lockout']} /* RevokedLockoutView.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RevokedLockoutView.swift; sourceTree = "<group>"; }};
+		{IDS['ref_pairing_vc']} /* PairingViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingViewController.swift; sourceTree = "<group>"; }};
+		{IDS['ref_diff_viewer_vc']} /* DiffViewerViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffViewerViewController.swift; sourceTree = "<group>"; }};
+		{IDS['ref_approval_sheet_vc']} /* ApprovalSheetViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalSheetViewController.swift; sourceTree = "<group>"; }};
+		{IDS['ref_mock_sync_transport']} /* MockSyncTransport.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockSyncTransport.swift; sourceTree = "<group>"; }};
+		{IDS['ref_m2_tests_swift']} /* WovraM2Tests.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraM2Tests.swift; sourceTree = "<group>"; }};
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -189,6 +229,14 @@ PBXPROJ = f"""// !$*UTF8*$!
 				{IDS['ref_cells']} /* TimelineCells.swift */,
 				{IDS['ref_panel']} /* MetricsPanelView.swift */,
 				{IDS['ref_timeline']} /* TimelineViewController.swift */,
+				{IDS['ref_sync_models']} /* SyncModels.swift */,
+				{IDS['ref_keychain_identity']} /* KeychainIdentityStore.swift */,
+				{IDS['ref_live_ffi_transport']} /* LiveFfiSyncTransport.swift */,
+				{IDS['ref_sync_coordinator']} /* SyncCoordinator.swift */,
+				{IDS['ref_revoked_lockout']} /* RevokedLockoutView.swift */,
+				{IDS['ref_pairing_vc']} /* PairingViewController.swift */,
+				{IDS['ref_diff_viewer_vc']} /* DiffViewerViewController.swift */,
+				{IDS['ref_approval_sheet_vc']} /* ApprovalSheetViewController.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -225,6 +273,8 @@ PBXPROJ = f"""// !$*UTF8*$!
 			isa = PBXGroup;
 			children = (
 				{IDS['ref_tests_swift']} /* WovraTests.swift */,
+				{IDS['ref_mock_sync_transport']} /* MockSyncTransport.swift */,
+				{IDS['ref_m2_tests_swift']} /* WovraM2Tests.swift */,
 			);
 			path = WovraTests;
 			sourceTree = "<group>";
@@ -339,6 +389,14 @@ PBXPROJ = f"""// !$*UTF8*$!
 				{IDS['bf_panel']} /* MetricsPanelView.swift in Sources */,
 				{IDS['bf_timeline']} /* TimelineViewController.swift in Sources */,
 				{IDS['bf_ffi_swift']} /* wovra_ffi.swift in Sources */,
+				{IDS['bf_sync_models']} /* SyncModels.swift in Sources */,
+				{IDS['bf_keychain_identity']} /* KeychainIdentityStore.swift in Sources */,
+				{IDS['bf_live_ffi_transport']} /* LiveFfiSyncTransport.swift in Sources */,
+				{IDS['bf_sync_coordinator']} /* SyncCoordinator.swift in Sources */,
+				{IDS['bf_revoked_lockout']} /* RevokedLockoutView.swift in Sources */,
+				{IDS['bf_pairing_vc']} /* PairingViewController.swift in Sources */,
+				{IDS['bf_diff_viewer_vc']} /* DiffViewerViewController.swift in Sources */,
+				{IDS['bf_approval_sheet_vc']} /* ApprovalSheetViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
@@ -347,6 +405,8 @@ PBXPROJ = f"""// !$*UTF8*$!
 			buildActionMask = 2147483647;
 			files = (
 				{IDS['bf_tests_swift']} /* WovraTests.swift in Sources */,
+				{IDS['bf_mock_sync_transport']} /* MockSyncTransport.swift in Sources */,
+				{IDS['bf_m2_tests_swift']} /* WovraM2Tests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
