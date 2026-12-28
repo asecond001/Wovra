@@ -123,8 +123,83 @@ pub(super) fn git_version() -> Result<String> {
 /// Mode, type and object id of every file, by path.
 pub(super) type TreeListing = BTreeMap<Vec<u8>, String>;
 
-/// A private bare repository that can read the objects of another one. New objects, refs and
-/// the index stay in here and go away with it.
+/// Result of importing a Git bundle into a [`ScratchRepo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BundleImportOutcome {
+    Imported,
+    MissingPrerequisites(Vec<String>),
+}
+
+/// Resolves the absolute common `.git` directory of `repo`.
+pub(super) fn git_common_dir(repo: &Path) -> Result<PathBuf> {
+    let mut cmd = git_plumbing(repo);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let raw = run_git(cmd, b"", "find git directory")?;
+    if raw.contains('\n') || raw.starts_with('"') {
+        return Err(RunnerError::Git(format!("unsupported repository path {raw:?}")));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn is_git_oid_token(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Extracts prerequisite commit OIDs (`-<oid> ...`) from a Git v2/v3 bundle header.
+pub(super) fn parse_bundle_prerequisite_oids(bytes: &[u8]) -> Vec<String> {
+    let header_limit = bytes.len().min(256 * 1024);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < header_limit {
+        let rel_end = bytes[pos..header_limit].iter().position(|&b| b == b'\n');
+        let line_end = match rel_end {
+            Some(off) => pos + off,
+            None => header_limit,
+        };
+        let mut line = &bytes[pos..line_end];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"-")
+            && let Ok(text) = std::str::from_utf8(rest)
+            && let Some(tok) = text.split_whitespace().next()
+        {
+            let lower = tok.to_ascii_lowercase();
+            if is_git_oid_token(&lower) && !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+        pos = line_end + 1;
+    }
+    out
+}
+
+/// Maps Git's missing-prerequisite bundle error text to the missing commit OIDs.
+fn parse_missing_prereqs_from_stderr(stderr: &str) -> Option<Vec<String>> {
+    let lower = stderr.to_ascii_lowercase();
+    if !lower.contains("lacks these prerequisite")
+        && !lower.contains("missing prerequisite")
+        && !lower.contains("prerequisite commits")
+    {
+        return None;
+    }
+    let mut oids = Vec::new();
+    for token in stderr.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_hexdigit()).to_ascii_lowercase();
+        if is_git_oid_token(&cleaned) && !oids.contains(&cleaned) {
+            oids.push(cleaned);
+        }
+    }
+    if oids.is_empty() {
+        oids.push("bundle_prerequisite_missing".into());
+    }
+    Some(oids)
+}
+
+/// A private bare repository. New objects, refs and the index stay in here and go away with it.
 pub(super) struct ScratchRepo {
     tmp: tempfile::TempDir,
     dir: PathBuf,
@@ -132,23 +207,29 @@ pub(super) struct ScratchRepo {
 }
 
 impl ScratchRepo {
-    pub fn borrowing(repo: &Path) -> Result<Self> {
-        let format = object_format(repo)?;
-        let mut cmd = git_plumbing(repo);
-        cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-        let objects = format!("{}/objects", run_git(cmd, b"", "find git directory")?);
-        if objects.contains('\n') || objects.starts_with('"') {
-            return Err(RunnerError::Git(format!("unsupported repository path {objects:?}")));
-        }
+    /// Creates a completely empty bare repository with ZERO alternates.
+    pub fn empty(format: &str) -> Result<Self> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("scratch.git");
         fs::create_dir(&dir)?;
         let mut cmd = git_plumbing(&dir);
         cmd.args(["init", "--quiet", "--bare", "--template=", &format!("--object-format={format}")]);
         run_git(cmd, b"", "create scratch repository")?;
-        fs::create_dir_all(dir.join("objects/info"))?;
-        fs::write(dir.join("objects/info/alternates"), format!("{objects}\n"))?;
-        Ok(Self { tmp, dir, format })
+        Ok(Self { tmp, dir, format: format.to_owned() })
+    }
+
+    /// Creates a private bare repository borrowing objects read-only from `repo`.
+    pub fn borrowing(repo: &Path) -> Result<Self> {
+        let format = object_format(repo)?;
+        let common = git_common_dir(repo)?;
+        let objects = format!("{}/objects", common.display());
+        if objects.contains('\n') || objects.starts_with('"') {
+            return Err(RunnerError::Git(format!("unsupported repository path {objects:?}")));
+        }
+        let scratch = Self::empty(&format)?;
+        fs::create_dir_all(scratch.dir.join("objects/info"))?;
+        fs::write(scratch.dir.join("objects/info/alternates"), format!("{objects}\n"))?;
+        Ok(scratch)
     }
 
     pub fn object_format(&self) -> &str {
@@ -176,13 +257,32 @@ impl ScratchRepo {
         self.set_ref(&format!("refs/wovra/{oid}"), oid)
     }
 
-    pub fn import_bundle(&self, bytes: &[u8]) -> Result<()> {
+    /// Imports a Git bundle after checking its prerequisite commits first. Missing prerequisites
+    /// return [`BundleImportOutcome::MissingPrerequisites`] instead of an opaque Git error.
+    pub fn import_bundle_checked(&self, bytes: &[u8]) -> Result<BundleImportOutcome> {
+        let prereqs = parse_bundle_prerequisite_oids(bytes);
+        if !prereqs.is_empty() {
+            let refs: Vec<&String> = prereqs.iter().collect();
+            let missing = self.missing_objects(&refs)?;
+            if !missing.is_empty() {
+                return Ok(BundleImportOutcome::MissingPrerequisites(missing));
+            }
+        }
         let file = self.path("import.bundle");
         fs::write(&file, bytes)?;
         let mut cmd = self.git();
         cmd.args(["bundle", "unbundle"]).arg(&file);
-        let heads = run_git(cmd, b"", "import bundle")?;
-        heads.lines().filter_map(|l| l.split(' ').next()).try_for_each(|oid| self.pin(oid))
+        let out = output(cmd, b"")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(missing) = parse_missing_prereqs_from_stderr(&stderr) {
+                return Ok(BundleImportOutcome::MissingPrerequisites(missing));
+            }
+            return Err(failed("import bundle", &out));
+        }
+        let heads = String::from_utf8_lossy(&out.stdout);
+        heads.lines().filter_map(|l| l.split(' ').next()).try_for_each(|oid| self.pin(oid))?;
+        Ok(BundleImportOutcome::Imported)
     }
 
     /// `commit` in a bundle as `HEAD`, without what `known` already contains.

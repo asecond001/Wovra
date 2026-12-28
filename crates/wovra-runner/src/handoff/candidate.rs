@@ -7,7 +7,9 @@ use super::{
     baseline::{ComposeOutcome, MultiMergeBasePolicy, merge_parents},
     check_snapshot_paths_within_allowed, decode_restricted_snapshot, is_excluded_path,
     normalize_relative_path,
-    plumbing::{ScratchRepo, TreeListing, git_plumbing, git_version, run_git, status_git},
+    plumbing::{
+        BundleImportOutcome, ScratchRepo, TreeListing, git_plumbing, git_version, run_git, status_git,
+    },
     require_immutable_git_oid,
 };
 use crate::{Result, RunnerError};
@@ -122,8 +124,6 @@ fn build(
     let target = require_immutable_git_oid(spec.expected_target_sha, "expected_target_sha")?;
     let allowed = write_set(spec.allowed_paths)?;
     let scratch = ScratchRepo::borrowing(target_repo)?;
-    let base = scratch.list_tree(&scratch.tree_of(&target)?)?;
-    scratch.pin(&target)?;
 
     let (commit, tree) = match spec.source {
         CandidateSource::RestrictedSnapshot { snapshot_bytes, snapshot_sha256, baseline_commit } => {
@@ -135,6 +135,7 @@ fn build(
             if hex(&sha256(snapshot_bytes)) != snapshot_sha256.to_ascii_lowercase() {
                 return Err(RunnerError::Snapshot("snapshot does not have the expected sha256".into()));
             }
+            scratch.pin(&target)?;
             let tree = apply_snapshot(&scratch, &target, snapshot_bytes, spec.allowed_paths)?;
             (scratch.commit_tree(&tree, std::slice::from_ref(&target), spec.commit_message)?, tree)
         }
@@ -149,8 +150,16 @@ fn build(
             if parents.len() == 1 {
                 return Err(RunnerError::Invalid("there is no result to integrate".into()));
             }
+            // P1 #6: Import bundles with prerequisite checking BEFORE resolving trees or merging,
+            // mapping missing prerequisite commits deterministically to PausedMissingPrerequisites
+            // in both empty and populated repositories.
             for bundle in upstream_bundles {
-                scratch.import_bundle(bundle)?;
+                if let BundleImportOutcome::MissingPrerequisites(missing) =
+                    scratch.import_bundle_checked(bundle)?
+                {
+                    let outcome = ComposeOutcome::PausedMissingPrerequisites { missing };
+                    return Ok(BuildCandidateOutcome::NotComposed(outcome));
+                }
             }
             let mut missing = scratch.missing_objects(&parents.iter().collect::<Vec<_>>())?;
             if missing.is_empty() {
@@ -160,12 +169,15 @@ fn build(
                 let outcome = ComposeOutcome::PausedMissingPrerequisites { missing };
                 return Ok(BuildCandidateOutcome::NotComposed(outcome));
             }
+            scratch.pin(&target)?;
             match merge_parents(&scratch, &parents, merge_policy, spec.commit_message)? {
                 ComposeOutcome::Composed(c) => (c.commit, c.tree),
                 other => return Ok(BuildCandidateOutcome::NotComposed(other)),
             }
         }
     };
+
+    let base = scratch.list_tree(&scratch.tree_of(&target)?)?;
 
     let changed_paths = changed_within(&base, &scratch.list_tree(&tree)?, &allowed)?;
     let bytes = complete_diff(&scratch, &target, &commit, &tree, max_diff)?;

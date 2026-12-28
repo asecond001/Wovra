@@ -1,24 +1,220 @@
-//! What became of a publish whose answer was lost (ADR-002 §1.6 #3).
+//! What became of a publish whose answer was lost (ADR-002 §1.6 #3), serialized with
+//! exclusive advisory locking and durable intent/receipt files under
+//! `<git_common_dir>/wovra-publish-locks/`.
 
 use super::{
     is_immutable_git_oid,
-    plumbing::{git_plumbing, run_git},
+    plumbing::{git_common_dir, git_plumbing, run_git},
 };
 use crate::{Result, RunnerError};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::Write as _,
+    path::{Path, PathBuf},
+};
+use wovra_protocol::{hex, sha256};
 
-/// What the publisher wrote down. The intent is durable before Git is touched, so a publish
-/// without any record never began.
+/// Subdirectory inside the repository's common `.git` directory storing the exclusive
+/// publisher advisory lock and durable intent/receipt files.
+pub const PUBLISH_LOCKS_SUBDIR: &str = "wovra-publish-locks";
+
+const LOCK_FILENAME: &str = "publish.lock";
+
+/// Immutable authorization binding for a single publish attempt (ADR-002 §1.6 #3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishBinding<'a> {
+    pub effect_id: &'a str,
+    pub send_gen: u64,
+    pub binding_digest: &'a str,
+    pub publisher_device_id: &'a str,
+}
+
+impl PublishBinding<'_> {
+    pub fn validate(&self) -> Result<()> {
+        if self.effect_id.trim().is_empty() {
+            return Err(RunnerError::CasConflict("publish binding effect_id must not be empty".into()));
+        }
+        if self.send_gen == 0 {
+            return Err(RunnerError::CasConflict("publish binding send_gen must be >= 1".into()));
+        }
+        if !is_lower_sha256(self.binding_digest) {
+            return Err(RunnerError::CasConflict(
+                "publish binding_digest must be a 64-char lowercase hex sha256".into(),
+            ));
+        }
+        if self.publisher_device_id.trim().is_empty() {
+            return Err(RunnerError::CasConflict("publish publisher_device_id must not be empty".into()));
+        }
+        Ok(())
+    }
+}
+
+/// What the publisher wrote down durably under exclusive lock.
+///
+/// The intent (`committed = false`) is persisted before Git is touched, and updated to
+/// `committed = true` only after `git update-ref --stdin` commits cleanly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DurablePublishReceipt {
+    pub effect_id: String,
+    pub send_gen: u64,
+    pub binding_digest: String,
+    pub publisher_device_id: String,
     pub target_branch: String,
     pub expected_target_sha: String,
     pub publish_ref: String,
     pub candidate_sha: String,
-    /// `false`: only the intent. `true`: Git reported success.
+    /// `false`: unsettled in-flight intent. `true`: Git reported commit success.
     pub committed: bool,
+}
+
+impl DurablePublishReceipt {
+    pub fn validate_binding(&self) -> Result<()> {
+        PublishBinding {
+            effect_id: &self.effect_id,
+            send_gen: self.send_gen,
+            binding_digest: &self.binding_digest,
+            publisher_device_id: &self.publisher_device_id,
+        }
+        .validate()?;
+        if !is_immutable_git_oid(&self.expected_target_sha) || !is_immutable_git_oid(&self.candidate_sha) {
+            return Err(RunnerError::CasConflict(
+                "durable publish receipt contains non-OID commit references".into(),
+            ));
+        }
+        if !self.publish_ref.starts_with("refs/heads/wovra/")
+            || self.publish_ref.len() <= "refs/heads/wovra/".len()
+            || self.publish_ref == format!("refs/heads/{}", self.target_branch)
+        {
+            return Err(RunnerError::CasConflict(
+                "durable publish receipt publish_ref is not a distinct wovra/ review branch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_lower_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn receipt_filename(effect_id: &str, send_gen: u64, publish_ref: &str) -> String {
+    let mut data = b"wovra/publish-receipt/v1".to_vec();
+    for part in [effect_id, &send_gen.to_string(), publish_ref] {
+        data.extend((part.len() as u64).to_be_bytes());
+        data.extend(part.as_bytes());
+    }
+    format!("{}.receipt.json", hex(&sha256(&data)))
+}
+
+/// Exclusive advisory file lock under `<git_common_dir>/wovra-publish-locks/publish.lock`
+/// serializing publish transactions (`prepare` -> `commit`) and post-disconnect reconciliation.
+pub struct DurablePublisherLock {
+    lock_file: File,
+    locks_dir: PathBuf,
+}
+
+pub(crate) enum TryLockStatus {
+    NoLockFile,
+    Contended,
+    Acquired(DurablePublisherLock),
+}
+
+impl DurablePublisherLock {
+    /// Blocks until the exclusive publisher lock for `repo_dir` is acquired.
+    pub fn acquire(repo_dir: &Path) -> Result<Self> {
+        let common = git_common_dir(repo_dir)?;
+        let locks_dir = common.join(PUBLISH_LOCKS_SUBDIR);
+        fs::create_dir_all(&locks_dir)?;
+        let lock_path = locks_dir.join(LOCK_FILENAME);
+        let lock_file =
+            OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path)?;
+        lock_file.lock()?;
+        Ok(Self { lock_file, locks_dir })
+    }
+
+    /// Non-blocking lock check used by read-only reconciliation so it NEVER creates lockfiles
+    /// in a clean repository yet reliably detects any active in-flight publisher.
+    pub(crate) fn try_acquire_existing(common_dir: &Path) -> Result<TryLockStatus> {
+        let locks_dir = common_dir.join(PUBLISH_LOCKS_SUBDIR);
+        let lock_path = locks_dir.join(LOCK_FILENAME);
+        if !lock_path.exists() {
+            return Ok(TryLockStatus::NoLockFile);
+        }
+        let lock_file = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => Ok(TryLockStatus::Acquired(Self { lock_file, locks_dir })),
+            Err(TryLockError::WouldBlock) => Ok(TryLockStatus::Contended),
+            Err(TryLockError::Error(e)) => Err(RunnerError::Io(e)),
+        }
+    }
+
+    /// Atomically persists a durable publish intent (`committed = false`) or committed receipt
+    /// (`committed = true`) with `sync_all` while holding the exclusive publisher lock.
+    pub fn write_receipt(&self, receipt: &DurablePublishReceipt) -> Result<PathBuf> {
+        receipt.validate_binding()?;
+        let final_path =
+            self.locks_dir.join(receipt_filename(&receipt.effect_id, receipt.send_gen, &receipt.publish_ref));
+        let tmp_path = final_path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(receipt)?;
+        {
+            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(final_path)
+    }
+
+    /// Path of the durable lock directory `<git_common_dir>/wovra-publish-locks`.
+    pub fn locks_dir(&self) -> &Path {
+        &self.locks_dir
+    }
+}
+
+impl Drop for DurablePublisherLock {
+    fn drop(&mut self) {
+        let _ = self.lock_file.unlock();
+    }
+}
+
+/// Reads all durable receipts stored in `<git_common_dir>/wovra-publish-locks/` for `publish_ref`.
+/// Fails closed if any receipt file is unreadable or corrupt.
+pub fn read_durable_publish_receipts(
+    repo_dir: &Path,
+    publish_ref: &str,
+) -> Result<Vec<DurablePublishReceipt>> {
+    let common = git_common_dir(repo_dir)?;
+    read_receipts_in_dir(&common.join(PUBLISH_LOCKS_SUBDIR), publish_ref)
+}
+
+fn read_receipts_in_dir(locks_dir: &Path, publish_ref: &str) -> Result<Vec<DurablePublishReceipt>> {
+    if !locks_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(locks_dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".receipt.json.tmp") {
+            return Err(RunnerError::CasConflict(format!(
+                "incomplete temporary durable publish receipt {name:?} present"
+            )));
+        }
+        if !name.ends_with(".receipt.json") {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        let receipt: DurablePublishReceipt = serde_json::from_slice(&bytes)?;
+        receipt.validate_binding()?;
+        if receipt.publish_ref == publish_ref {
+            found.push(receipt);
+        }
+    }
+    Ok(found)
 }
 
 /// The publisher's record as far as it could be read.
@@ -39,12 +235,14 @@ pub enum PublishReconcileOutcome {
     /// Certainly not published, and the target is where it was. The approval was consumed all
     /// the same, so publishing needs a new one.
     ConfirmedNotPublished,
-    /// Cannot tell. Somebody has to look; never try again automatically.
+    /// Cannot tell (active publisher lock, active Git ref lock, unsettled durable intent, or
+    /// unreadable state). Somebody has to look; never try again automatically.
     FrozenUnknown { reason: String },
 }
 
-/// Finds out what happened, strictly in this order: was it published, and only if certainly
-/// not, did the target move. Reads only.
+/// Finds out what happened, strictly serialized with any active publisher lock and strictly in
+/// this order: active lock / ref-lock check -> was it published -> unsettled intent check ->
+/// only if certainly never started, did the target move. Reads only.
 pub fn reconcile_publish_after_disconnect(
     repo_dir: &Path,
     target_branch: &str,
@@ -76,7 +274,10 @@ impl Publish<'_> {
     /// Every error means that it is not known.
     fn reconcile(&self, target_branch: &str, record: PublisherRecord<'_>) -> Result<PublishReconcileOutcome> {
         let unknown = |why: &str| Err(RunnerError::CasConflict(why.into()));
-        if !self.publish_ref.starts_with("refs/heads/wovra/") || self.publish_ref == self.target_ref {
+        if !self.publish_ref.starts_with("refs/heads/wovra/")
+            || self.publish_ref.len() <= "refs/heads/wovra/".len()
+            || self.publish_ref == self.target_ref
+        {
             return unknown("publish_ref is not a review branch of its own");
         }
         if ![self.expected_target_sha, self.expected_candidate_sha].into_iter().all(is_immutable_git_oid) {
@@ -85,7 +286,10 @@ impl Publish<'_> {
         let receipt = match record {
             PublisherRecord::Unreadable => return unknown("the publisher's record cannot be read"),
             PublisherRecord::Absent => None,
-            PublisherRecord::Found(r) => Some(r),
+            PublisherRecord::Found(r) => {
+                r.validate_binding()?;
+                Some(r)
+            }
         };
         if let Some(r) = receipt
             && (r.target_branch != target_branch
@@ -95,9 +299,37 @@ impl Publish<'_> {
         {
             return unknown("the publisher's record is about another publish");
         }
+
+        // Resolve common `.git` directory and serialize against any active publisher lock FIRST.
+        let common_dir = git_common_dir(self.repo_dir)?;
+        let _lock_guard = match DurablePublisherLock::try_acquire_existing(&common_dir)? {
+            TryLockStatus::NoLockFile => None,
+            TryLockStatus::Acquired(guard) => Some(guard),
+            TryLockStatus::Contended => {
+                return unknown("active publisher lock is held; publish transaction in flight");
+            }
+        };
+
+        // Any active Git ref lockfile (for instance, `git update-ref --stdin` paused at `prepare`)
+        // proves a transaction is still in flight -> MUST return FrozenUnknown!
+        for lock_rel in [
+            format!("{}.lock", self.publish_ref),
+            format!("{}.lock", self.target_ref),
+            "packed-refs.lock".to_owned(),
+        ] {
+            if common_dir.join(&lock_rel).exists() {
+                return unknown(&format!("active git ref lock {lock_rel:?} present; transaction in flight"));
+            }
+        }
+
+        // Inspect any durable on-disk receipts in `.git/wovra-publish-locks/`.
+        let disk_receipts = read_receipts_in_dir(&common_dir.join(PUBLISH_LOCKS_SUBDIR), self.publish_ref)?;
+        let disk_unsettled = disk_receipts.iter().any(|r| !r.committed);
+
         // Another repository, or a damaged one, would seem to say "not published".
         self.require_history(self.expected_target_sha, None)?;
 
+        // Step 1: Check `publish_ref` FIRST — idempotent convergence even if `target_branch` moved.
         if let Some(at) = self.read_ref(self.publish_ref)? {
             if at != self.expected_candidate_sha {
                 return unknown("publish_ref exists, but at another commit");
@@ -108,11 +340,23 @@ impl Publish<'_> {
             self.require_history(&at, Some(self.expected_target_sha))?;
             return Ok(PublishReconcileOutcome::AlreadyPublishedDone);
         }
+
+        // `publish_ref` does not exist. Any durable record — committed OR unsettled in-flight
+        // intent (caller-supplied or on-disk) — MUST freeze as Unknown, NEVER ConfirmedNotPublished!
         if receipt.is_some_and(|r| r.committed) {
             return unknown("the publisher recorded success, but publish_ref does not exist");
         }
+        if receipt.is_some_and(|r| !r.committed) || disk_unsettled {
+            return unknown(
+                "unsettled in-flight durable publish intent exists; refusing to assume not published",
+            );
+        }
+        if disk_receipts.iter().any(|r| r.committed) {
+            return unknown("on-disk durable receipt recorded commit, but publish_ref does not exist");
+        }
+
+        // Step 2: Confirmed no publish intent or lock exists; now check whether target drifted.
         let current_target = self.read_ref(&self.target_ref)?;
-        // A publish that was still under way would be visible by now or refused by Git.
         if self.read_ref(self.publish_ref)?.is_some() {
             return unknown("publish_ref appeared during the check");
         }

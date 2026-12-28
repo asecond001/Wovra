@@ -38,6 +38,8 @@ pub enum RunnerError {
     Invalid(String),
     #[error("execution cancelled or stop-line expired: {0}")]
     Cancelled(String),
+    #[error("process termination or stream cutoff unproven (indeterminate): {0}")]
+    Indeterminate(String),
 }
 
 pub type Result<T> = std::result::Result<T, RunnerError>;
@@ -45,23 +47,28 @@ pub type Result<T> = std::result::Result<T, RunnerError>;
 pub use agent::{
     BoxFuture, RunnerAgent, RunnerConfig, RunnerHandle, SelfVerifyGrant, TaskExecutionContext,
     TaskExecutionOutput, TaskExecutor, TaskVerificationContext, TaskVerificationOutput, TaskVerifier,
+    VerificationJobClaim, VerificationJobClaimAck, build_verification_claim, validate_claim_ack,
+    validate_verification_trust,
 };
 pub use handoff::{
     ArtifactManifest, BaselineManifest, BaselineSource, BuildCandidateOutcome, BuildCandidateSpec,
-    BundleVerificationResult, CandidateBuild, CandidateSource, ComposeOutcome, ComposedBaseline,
-    DurablePublishReceipt, ExtractedRestrictedSnapshot, GitHandoffSession, GitObjectFormat, HandoffKind,
-    IntegrationDiff, MAX_INTEGRATION_DIFF_BYTES, MultiMergeBasePolicy, PublishReconcileOutcome,
-    PublisherRecord, RestrictedSnapshotBundle, UpstreamArtifact, build_candidate_readonly,
-    compose_baseline_deterministic, create_git_bundle_from_worktree, create_git_bundle_from_worktree_scoped,
+    BundleVerificationResult, CandidateBuild, CandidateBundle, CandidateSource, ComposeOutcome,
+    ComposedBaseline, DurablePublishReceipt, DurablePublisherLock, ExtractedRestrictedSnapshot,
+    GitHandoffSession, GitObjectFormat, HandoffKind, IntegrationDiff, MAX_INTEGRATION_DIFF_BYTES,
+    MultiMergeBasePolicy, PUBLISH_LOCKS_SUBDIR, PublishBinding, PublishReconcileOutcome, PublisherRecord,
+    RestrictedSnapshotBundle, UpstreamArtifact, build_candidate_readonly, compose_baseline_deterministic,
+    create_git_bundle_from_worktree, create_git_bundle_from_worktree_scoped,
     create_git_bundle_from_worktree_scoped_async, create_restricted_snapshot,
     create_restricted_snapshot_from_git_commit, create_restricted_snapshot_with_baseline,
     download_artifact_bytes, download_artifact_with_retry, extract_restricted_snapshot,
-    extract_restricted_snapshot_full, is_immutable_git_oid, reconcile_publish_after_disconnect,
-    safe_cas_publish_bundle, safe_cas_publish_restricted_snapshot, upload_artifact_bytes,
-    upload_artifact_with_resume_retry, verify_git_bundle_in_isolated_repo,
+    extract_restricted_snapshot_full, is_immutable_git_oid, publish_preapproved_candidate_cas,
+    read_durable_publish_receipts, reconcile_publish_after_disconnect, safe_cas_publish_bundle,
+    safe_cas_publish_restricted_snapshot, upload_artifact_bytes, upload_artifact_with_resume_retry,
+    upload_artifact_with_resume_retry_with_freeze, verify_git_bundle_in_isolated_repo,
     verify_git_bundle_in_isolated_repo_async, verify_git_bundle_in_isolated_repo_checked,
-    verify_restricted_snapshot_in_isolated_dir, verify_restricted_snapshot_in_isolated_dir_async,
-    verify_restricted_snapshot_in_isolated_dir_checked,
+    verify_git_bundle_in_workdir_async, verify_restricted_snapshot_in_isolated_dir,
+    verify_restricted_snapshot_in_isolated_dir_async, verify_restricted_snapshot_in_isolated_dir_checked,
+    verify_restricted_snapshot_in_workdir_async,
 };
 pub use isolation::{
     ClockAnomaly, ClockJumpMonitor, FreezeGate, PlatformIsolation, SandboxMode, Wsl2QualificationConfig,

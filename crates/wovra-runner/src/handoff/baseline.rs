@@ -1,6 +1,6 @@
 //! `BaselineManifest` and deterministic composition of several parents (ADR-002 §1.5 #1, #2).
 
-use super::plumbing::{ScratchRepo, git_plumbing, git_version, run_git, status_git};
+use super::plumbing::{BundleImportOutcome, ScratchRepo, git_plumbing, git_version, run_git, status_git};
 use crate::{Result, RunnerError};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
@@ -200,25 +200,45 @@ pub fn compose_baseline_deterministic(
             manifest.repo_id
         )));
     }
-    let scratch = ScratchRepo::borrowing(repo_dir)?;
-    if scratch.object_format() != manifest.git_object_format.as_str() {
-        return Err(RunnerError::Invalid(format!(
-            "repository uses {} objects, the manifest {}",
-            scratch.object_format(),
-            manifest.git_object_format.as_str()
-        )));
-    }
-    if let BaselineSource::RootBundle { sha256: expected, .. } = &manifest.source {
-        let Some(bytes) = root_bundle else {
-            return Ok(ComposeOutcome::PausedMissingPrerequisites {
-                missing: vec![format!("root_bundle:{expected}")],
-            });
-        };
-        if hex(&sha256(bytes)) != *expected {
-            return Err(RunnerError::Invalid("root bundle does not have the manifest's sha256".into()));
+    let scratch = match &manifest.source {
+        BaselineSource::RootBundle { sha256: expected, .. } => {
+            let repo_fmt = object_format(repo_dir)?;
+            if repo_fmt != manifest.git_object_format.as_str() {
+                return Err(RunnerError::Invalid(format!(
+                    "repository uses {repo_fmt} objects, the manifest {}",
+                    manifest.git_object_format.as_str()
+                )));
+            }
+            let Some(bytes) = root_bundle else {
+                return Ok(ComposeOutcome::PausedMissingPrerequisites {
+                    missing: vec![format!("root_bundle:{expected}")],
+                });
+            };
+            if hex(&sha256(bytes)) != *expected {
+                return Err(RunnerError::Invalid("root bundle does not have the manifest's sha256".into()));
+            }
+            // P1 #6: RootBundle composes inside a completely empty isolated scratch repo with
+            // ZERO alternates so arbitrary unauthorized local repo objects can never be borrowed.
+            let scratch = ScratchRepo::empty(manifest.git_object_format.as_str())?;
+            if let BundleImportOutcome::MissingPrerequisites(missing) =
+                scratch.import_bundle_checked(bytes)?
+            {
+                return Ok(ComposeOutcome::PausedMissingPrerequisites { missing });
+            }
+            scratch
         }
-        scratch.import_bundle(bytes)?;
-    }
+        BaselineSource::PreprovisionedLocalRepo { .. } => {
+            let scratch = ScratchRepo::borrowing(repo_dir)?;
+            if scratch.object_format() != manifest.git_object_format.as_str() {
+                return Err(RunnerError::Invalid(format!(
+                    "repository uses {} objects, the manifest {}",
+                    scratch.object_format(),
+                    manifest.git_object_format.as_str()
+                )));
+            }
+            scratch
+        }
+    };
 
     let needed: Vec<&String> = std::iter::once(&manifest.trusted_root_oid)
         .chain(&manifest.prerequisite_oids)

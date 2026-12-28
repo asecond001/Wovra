@@ -2,14 +2,15 @@
 //! candidates without touching the target, and finding out what became of a publish.
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
+use std::{collections::BTreeMap, fs, io::Write as _, os::unix::fs::symlink, path::Path, process::Stdio};
 use wovra_protocol::{hex, sha256};
 use wovra_runner::{
     BaselineManifest, BaselineSource, BuildCandidateOutcome, BuildCandidateSpec, CandidateBuild,
-    CandidateSource, ComposeOutcome, ComposedBaseline, DurablePublishReceipt, GitObjectFormat,
-    MAX_INTEGRATION_DIFF_BYTES, MultiMergeBasePolicy, PublishReconcileOutcome as Outcome, PublisherRecord,
-    RestrictedSnapshotBundle, Result, UpstreamArtifact, build_candidate_readonly,
-    compose_baseline_deterministic, create_restricted_snapshot_with_baseline, handoff::git_safe,
+    CandidateBundle, CandidateSource, ComposeOutcome, ComposedBaseline, DurablePublishReceipt,
+    DurablePublisherLock, GitObjectFormat, MAX_INTEGRATION_DIFF_BYTES, MultiMergeBasePolicy, PublishBinding,
+    PublishReconcileOutcome as Outcome, PublisherRecord, RestrictedSnapshotBundle, Result, UpstreamArtifact,
+    build_candidate_readonly, compose_baseline_deterministic, create_restricted_snapshot_with_baseline,
+    handoff::git_safe, publish_preapproved_candidate_cas, read_durable_publish_receipts,
     reconcile_publish_after_disconnect, safe_cas_publish_bundle,
 };
 
@@ -532,6 +533,10 @@ fn reconciling_looks_for_the_publish_first_and_guesses_nothing() {
     let candidate = repo.branch(&target, "a.txt", "candidate\n");
     let publish_ref = "refs/heads/wovra/t1";
     let intent = DurablePublishReceipt {
+        effect_id: "eff-1".into(),
+        send_gen: 1,
+        binding_digest: "b".repeat(64),
+        publisher_device_id: "mac-pub-1".into(),
         target_branch: "main".into(),
         expected_target_sha: target.clone(),
         publish_ref: publish_ref.into(),
@@ -551,9 +556,11 @@ fn reconciling_looks_for_the_publish_first_and_guesses_nothing() {
     let unknown = |r: Outcome| matches!(r, Outcome::FrozenUnknown { .. });
     use PublisherRecord::{Absent, Found, Unreadable};
 
-    // Not published, target unchanged.
-    assert_eq!(ask(Found(&intent)), Outcome::ConfirmedNotPublished);
+    // Not published, target unchanged:
+    // - Absent (never started) -> ConfirmedNotPublished.
+    // - Unsettled in-flight durable intent (committed = false) -> MUST freeze as FrozenUnknown!
     assert_eq!(ask(Absent), Outcome::ConfirmedNotPublished);
+    assert!(unknown(ask(Found(&intent))), "unsettled in-flight intent must freeze as Unknown");
     assert!(unknown(ask(Unreadable)));
     assert!(unknown(ask(Found(&committed))), "recorded as done, but the ref is gone");
 
@@ -561,8 +568,8 @@ fn reconciling_looks_for_the_publish_first_and_guesses_nothing() {
     repo.write("b.txt", "somebody else\n");
     let moved = repo.commit("moved");
     let drifted = Outcome::TargetDriftedNeedsReapproval { current_target: Some(moved) };
-    assert_eq!(ask(Found(&intent)), drifted);
     assert_eq!(ask(Absent), drifted);
+    assert!(unknown(ask(Found(&intent))), "unsettled intent stays FrozenUnknown even if target moved");
     assert!(unknown(ask(Unreadable)));
 
     // Published. That the target moved on does not matter.
@@ -599,4 +606,321 @@ fn reconciling_looks_for_the_publish_first_and_guesses_nothing() {
         Absent,
     );
     assert!(unknown(r));
+}
+
+/// P0 #3: Hard-forbid direct publish to `target_branch` (even when unchecked-out!) and enforce
+/// pre-approved frozen `CandidateBundle` + `expected_candidate_sha` without rebuilding.
+#[test]
+fn publish_forbids_target_branch_and_enforces_preapproved_candidate_sha() {
+    let repo = repo_in("sha1");
+    let target = repo.root.clone();
+    let (paths, snap) = snapshot(&[("a.txt", Some("preapproved\n"))]);
+    let built = build(&repo, &from_snapshot(&target, &paths, &snap)).unwrap();
+
+    // Detach HEAD so `main` is NOT checked out: `publish_branch == target_branch` MUST STILL FAIL!
+    repo.git(&["checkout", "-q", "--detach", &target]);
+    let direct_err = safe_cas_publish_bundle(
+        repo.path(),
+        "main",
+        "main",
+        &target,
+        &built.candidate_sha,
+        &built.bundle_bytes,
+    )
+    .unwrap_err();
+    assert!(direct_err.to_string().contains("distinct"), "{direct_err}");
+
+    // Any branch outside `wovra/<id>` is also refused.
+    let non_review_err = safe_cas_publish_bundle(
+        repo.path(),
+        "main",
+        "feature/direct",
+        &target,
+        &built.candidate_sha,
+        &built.bundle_bytes,
+    )
+    .unwrap_err();
+    assert!(non_review_err.to_string().contains("wovra/"), "{non_review_err}");
+
+    let binding = PublishBinding {
+        effect_id: "eff-preapproved-1",
+        send_gen: 1,
+        binding_digest: &"c".repeat(64),
+        publisher_device_id: "mac-pub-1",
+    };
+    let bundle = CandidateBundle {
+        candidate_sha: &built.candidate_sha,
+        bundle_bytes: &built.bundle_bytes,
+        bundle_sha256: &built.bundle_sha256,
+    };
+
+    // Missing or mismatched expected_candidate_sha MUST fail closed.
+    assert!(
+        publish_preapproved_candidate_cas(repo.path(), "main", "wovra/pre-1", &target, "", bundle, binding)
+            .is_err()
+    );
+    let wrong_sha = "f".repeat(40);
+    assert!(
+        publish_preapproved_candidate_cas(
+            repo.path(),
+            "main",
+            "wovra/pre-1",
+            &target,
+            &wrong_sha,
+            bundle,
+            binding,
+        )
+        .is_err()
+    );
+    let tampered_digest = CandidateBundle { bundle_sha256: &"0".repeat(64), ..bundle };
+    assert!(
+        publish_preapproved_candidate_cas(
+            repo.path(),
+            "main",
+            "wovra/pre-1",
+            &target,
+            &built.candidate_sha,
+            tampered_digest,
+            binding,
+        )
+        .is_err()
+    );
+    assert!(repo.git(&["branch", "--list", "wovra/pre-1"]).is_empty());
+
+    // Valid pre-approved publish succeeds and writes a durable committed receipt under `.git/wovra-publish-locks/`.
+    let receipt = publish_preapproved_candidate_cas(
+        repo.path(),
+        "main",
+        "wovra/pre-1",
+        &target,
+        &built.candidate_sha,
+        bundle,
+        binding,
+    )
+    .unwrap();
+    assert!(receipt.committed);
+    assert_eq!(receipt.candidate_sha, built.candidate_sha);
+    assert_eq!(repo.git(&["rev-parse", "refs/heads/wovra/pre-1"]), built.candidate_sha);
+    assert_eq!(repo.git(&["rev-parse", "refs/heads/main"]), target);
+    let stored = read_durable_publish_receipts(repo.path(), "refs/heads/wovra/pre-1").unwrap();
+    assert_eq!(stored, vec![receipt.clone()]);
+    assert_eq!(
+        reconcile_publish_after_disconnect(
+            repo.path(),
+            "main",
+            &target,
+            "refs/heads/wovra/pre-1",
+            &built.candidate_sha,
+            PublisherRecord::Found(&receipt),
+        ),
+        Outcome::AlreadyPublishedDone
+    );
+}
+
+/// P0 #4: Pause an active `git update-ref --stdin` transaction at `prepare` and prove
+/// reconciliation returns `FrozenUnknown` (NEVER `ConfirmedNotPublished`) both with AND without
+/// the durable publisher lock held, then converges to `AlreadyPublishedDone` after commit.
+#[test]
+fn reconcile_freezes_unknown_while_git_update_ref_is_paused_at_prepare() {
+    let repo = repo_in("sha1");
+    let target = repo.root.clone();
+    let candidate = repo.branch(&target, "a.txt", "prepared\n");
+    let publish_ref = "refs/heads/wovra/paused-prepare";
+    let mut receipt = DurablePublishReceipt {
+        effect_id: "eff-prepare-1".into(),
+        send_gen: 2,
+        binding_digest: "e".repeat(64),
+        publisher_device_id: "mac-pub-1".into(),
+        target_branch: "main".into(),
+        expected_target_sha: target.clone(),
+        publish_ref: publish_ref.into(),
+        candidate_sha: candidate.clone(),
+        committed: false,
+    };
+
+    // 1. Acquire durable publisher lock, persist unsettled intent, and pause `git update-ref` at `prepare`.
+    let lock = DurablePublisherLock::acquire(repo.path()).unwrap();
+    lock.write_receipt(&receipt).unwrap();
+
+    let mut child = git_safe(repo.path())
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "start\nverify refs/heads/main {target}\ncreate {publish_ref} {candidate}\nprepare")
+        .unwrap();
+    stdin.flush().unwrap();
+
+    // Wait briefly for Git to materialize the ref lockfile at `prepare`.
+    let ref_lock = repo.path().join(".git").join(format!("{publish_ref}.lock"));
+    for _ in 0..50 {
+        if ref_lock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ref_lock.exists(), "git update-ref prepare must hold ref lock");
+
+    // While lock + prepare are active: MUST return FrozenUnknown, NEVER ConfirmedNotPublished!
+    let while_locked = reconcile_publish_after_disconnect(
+        repo.path(),
+        "main",
+        &target,
+        publish_ref,
+        &candidate,
+        PublisherRecord::Absent,
+    );
+    assert!(
+        matches!(while_locked, Outcome::FrozenUnknown { .. }),
+        "active lock + prepared tx must freeze as Unknown, got: {while_locked:?}"
+    );
+
+    // Even if the advisory lock were released while Git's `prepare` lockfile or on-disk unsettled
+    // intent still exists, reconciliation STILL MUST return FrozenUnknown!
+    drop(lock);
+    let while_prepared_only = reconcile_publish_after_disconnect(
+        repo.path(),
+        "main",
+        &target,
+        publish_ref,
+        &candidate,
+        PublisherRecord::Absent,
+    );
+    assert!(
+        matches!(while_prepared_only, Outcome::FrozenUnknown { .. }),
+        "prepared git update-ref without advisory lock must STILL freeze as Unknown, got: {while_prepared_only:?}"
+    );
+
+    // Now finish committing the paused transaction and mark the durable receipt committed.
+    writeln!(stdin, "commit").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let lock = DurablePublisherLock::acquire(repo.path()).unwrap();
+    receipt.committed = true;
+    lock.write_receipt(&receipt).unwrap();
+    drop(lock);
+
+    assert_eq!(
+        reconcile_publish_after_disconnect(
+            repo.path(),
+            "main",
+            &target,
+            publish_ref,
+            &candidate,
+            PublisherRecord::Found(&receipt),
+        ),
+        Outcome::AlreadyPublishedDone
+    );
+}
+
+/// P1 #6: `RootBundle` uses a truly isolated empty scratch repo with ZERO alternates, and an
+/// incremental bundle with a missing prerequisite deterministically maps to
+/// `PausedMissingPrerequisites` in BOTH an empty repo AND a populated repo!
+#[test]
+fn root_bundle_is_isolated_and_incremental_missing_prereq_pauses_in_empty_and_populated_repos() {
+    let origin = repo_in("sha1");
+    let mid = origin.branch(&origin.root, "a.txt", "mid\n");
+    let tip = origin.branch(&mid, "b.txt", "tip\n");
+
+    // 1. RootBundle with ONLY `root` (omitting `mid`) against `origin` (which DOES have `mid`
+    // locally!): MUST NOT borrow `mid` from `origin`'s local objects!
+    let root_only_path = origin.path().join("root-only.bundle");
+    origin.git(&["bundle", "create", "-q", root_only_path.to_str().unwrap(), "main"]);
+    let root_only = fs::read(&root_only_path).unwrap();
+    let root_only_sha = hex(&sha256(&root_only));
+    let mut root_m = manifest(&origin, &[&mid]);
+    root_m.source = BaselineSource::RootBundle {
+        verify_digest: BaselineManifest::root_bundle_verify_digest(
+            "repo-1",
+            GitObjectFormat::Sha1,
+            &origin.root,
+            &root_only_sha,
+        ),
+        sha256: root_only_sha,
+    };
+    let iso_outcome = compose_baseline_deterministic(
+        origin.path(),
+        "repo-1",
+        &root_m,
+        Some(&root_only),
+        &MultiMergeBasePolicy::FailClosed,
+    )
+    .unwrap();
+    assert_eq!(iso_outcome, ComposeOutcome::PausedMissingPrerequisites { missing: vec![mid.clone()] });
+
+    // 2. Create an incremental bundle `mid..tip` (prerequisite is `mid`).
+    origin.git(&["update-ref", "refs/heads/tip", &tip]);
+    let inc_path = origin.path().join("inc.bundle");
+    let not_mid = format!("^{mid}");
+    origin.git(&["bundle", "create", "-q", inc_path.to_str().unwrap(), "refs/heads/tip", &not_mid]);
+    let inc_bundle = fs::read(&inc_path).unwrap();
+    let inc_sha = hex(&sha256(&inc_bundle));
+
+    let empty = tempfile::tempdir().unwrap();
+    git(empty.path(), &["init", "-q", "-b", "main"]);
+    let populated = tempfile::tempdir().unwrap();
+    git(populated.path(), &["init", "-q", "-b", "main"]);
+    git(populated.path(), &["fetch", "-q", origin.path().to_str().unwrap(), "main:refs/heads/up"]);
+
+    // 2a. `compose_baseline_deterministic` with incremental RootBundle -> PausedMissingPrerequisites
+    // in BOTH empty repo AND populated repo (even in `origin` which has `mid` locally!).
+    let mut inc_m = manifest(&origin, &[&tip]);
+    inc_m.source = BaselineSource::RootBundle {
+        verify_digest: BaselineManifest::root_bundle_verify_digest(
+            "repo-1",
+            GitObjectFormat::Sha1,
+            &origin.root,
+            &inc_sha,
+        ),
+        sha256: inc_sha,
+    };
+    for (label, dir) in [("empty", empty.path()), ("populated", populated.path()), ("origin", origin.path())]
+    {
+        let out = compose_baseline_deterministic(
+            dir,
+            "repo-1",
+            &inc_m,
+            Some(&inc_bundle),
+            &MultiMergeBasePolicy::FailClosed,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            ComposeOutcome::PausedMissingPrerequisites { missing: vec![mid.clone()] },
+            "compose_baseline_deterministic in {label} repo"
+        );
+    }
+
+    // 2b. `build_candidate_readonly` (GraphIntegration) with incremental bundle missing `mid` ->
+    // `NotComposed(PausedMissingPrerequisites)` in BOTH empty repo AND populated repo!
+    let allowed = strings(&["a.txt", "b.txt"]);
+    let parents = [tip.clone()];
+    let bundles = [inc_bundle.as_slice()];
+    let policy = MultiMergeBasePolicy::FailClosed;
+    let spec = BuildCandidateSpec {
+        expected_target_sha: &origin.root,
+        allowed_paths: &allowed,
+        commit_message: "inc",
+        source: CandidateSource::GraphIntegration {
+            ordered_parents: &parents,
+            upstream_bundles: &bundles,
+            merge_policy: &policy,
+        },
+    };
+    for (label, dir) in [("empty", empty.path()), ("populated", populated.path())] {
+        let out = build_candidate_readonly(dir, &spec).unwrap();
+        assert_eq!(
+            out,
+            BuildCandidateOutcome::NotComposed(ComposeOutcome::PausedMissingPrerequisites {
+                missing: vec![mid.clone()],
+            }),
+            "build_candidate_readonly in {label} repo"
+        );
+    }
 }

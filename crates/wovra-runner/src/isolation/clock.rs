@@ -60,6 +60,12 @@ impl FreezeGate {
         // Cannot fail: `self` keeps the sender alive.
         let _ = self.subscribe().wait_for(|frozen| !frozen).await;
     }
+
+    /// Resolves as soon as this gate becomes frozen (`true`).
+    pub async fn wait_frozen(&self) {
+        // Cannot fail: `self` keeps the sender alive.
+        let _ = self.subscribe().wait_for(|frozen| *frozen).await;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,6 +2,7 @@
 //! read-only mode, freezing after sleep, and refusing to verify the work of the same host.
 #![cfg(unix)]
 
+use futures_util::{SinkExt, StreamExt};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -12,18 +13,27 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{net::TcpListener, sync::watch};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wovra_core::home::Role;
 use wovra_net::{
     HomeServer, HomeServerConfig, IsolationLevel, M3TaskSubmitSpec, PairedIdentity, RunnerCapabilities,
-    RunnerControlFrame, SessionAccessSpec, pair_begin, pair_finish,
+    RunnerControlFrame, SessionAccessSpec, VerificationJobKind, VerificationTrustLevel, pair_begin,
+    pair_finish, pki::HomePki,
+};
+use wovra_protocol::{
+    DEFAULT_MAX_FRAME, PROTOCOL_VERSION, RUNNER_ENABLED_FEATURES, decode, encode, envelope,
+    v1::{self, envelope::Body},
 };
 use wovra_runner::{
     ArtifactManifest, BoxFuture, HandoffKind, PlatformIsolation, Result, RunnerAgent, RunnerConfig,
-    RunnerError, SandboxMode, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
-    TaskVerificationContext, TaskVerificationOutput, TaskVerifier, Wsl2QualificationConfig,
-    agent::DisabledVerifier, probe_platform_isolation, probe_platform_isolation_with_wsl2,
-    run_sandboxed_command_async, run_sandboxed_command_async_in_mode, run_sandboxed_command_in_mode,
+    RunnerError, SandboxMode, SelfVerifyGrant, TaskExecutionContext, TaskExecutionOutput, TaskExecutor,
+    TaskVerificationContext, TaskVerificationOutput, TaskVerifier, VerificationJobClaimAck,
+    Wsl2QualificationConfig, agent::DisabledVerifier, create_restricted_snapshot, probe_platform_isolation,
+    probe_platform_isolation_with_wsl2, run_sandboxed_command_async, run_sandboxed_command_async_in_mode,
+    run_sandboxed_command_in_mode, upload_artifact_with_resume_retry_with_freeze,
+    verify_restricted_snapshot_in_workdir_async,
 };
 
 /// `None` where there is no sandbox to test.
@@ -434,6 +444,534 @@ async fn a_runner_does_not_verify_its_own_work_without_a_grant() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(verified.load(Ordering::SeqCst), 1);
     assert!(!work.join("self-verify").exists());
+    runner.stop().await;
+    srv.stop().await;
+}
+
+/// P0 #1 & P0 #2: End-to-end mTLS WSS test proving:
+/// 1. Unbound verification (missing `upstream_host_ids`) is REFUSED fail-closed (`VerifyRelease`,
+///    never `Ok(SelfVerifiedSingleHost, grant=None)`).
+/// 2. Same-host second certificate without grant is REFUSED.
+/// 3. U4 `SelfVerifyGrant` with all 11 fields requires a fresh `VerificationJobClaimAck` BEFORE
+///    launching (rejected ACK -> `VerifyRelease`, 0 executions; approved ACK -> executes INSIDE
+///    the claimed `self-verify/<verifier_workdir_nonce>/work` directory and echoes trust + nonces
+///    in `VerifyReport`).
+/// 4. Independent bound host with downgraded `input_trust = SelfVerifiedSingleHost` propagates
+///    `verification_trust = "self_verified_single_host"` into `VerifyReport`.
+#[tokio::test]
+async fn v2_verification_refuses_unbound_hosts_requires_claim_ack_and_runs_in_claimed_nonce_dir() {
+    let Some(iso) = isolation() else { return };
+    if iso.os != "macos" {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pki = HomePki::load_or_create(dir.path().join("pki"), "ws-v2", &["127.0.0.1".into()]).unwrap();
+    let (client_cert_pem, client_key_pem) = pki.issue_local_client_identity("mac-cert-2").unwrap();
+    let server_tls = pki.business_server_config(Arc::new(|_| true)).unwrap();
+    let acceptor = TlsAcceptor::from(server_tls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    // Build a tiny restricted snapshot whose verify script prints `$PWD`.
+    let snap_src = tempfile::tempdir().unwrap();
+    fs::write(snap_src.path().join("check.sh"), "#!/bin/sh\npwd\n").unwrap();
+    let snap = create_restricted_snapshot(snap_src.path(), &["check.sh".into()]).unwrap();
+    let snap_bytes = Arc::new(snap.bytes);
+
+    type ObservedVerify = (String, VerificationTrustLevel, Option<String>, Vec<String>);
+    let observed_pwds: Arc<Mutex<Vec<ObservedVerify>>> = Arc::new(Mutex::new(Vec::new()));
+    struct WorkdirRecordingVerifier {
+        snap_bytes: Arc<Vec<u8>>,
+        observed: Arc<Mutex<Vec<ObservedVerify>>>,
+    }
+    impl TaskVerifier for WorkdirRecordingVerifier {
+        fn verify(&self, ctx: TaskVerificationContext) -> BoxFuture<Result<TaskVerificationOutput>> {
+            let snap_bytes = Arc::clone(&self.snap_bytes);
+            let observed = Arc::clone(&self.observed);
+            Box::pin(async move {
+                let (_dl_tx, dl_rx) = watch::channel(None);
+                let pwd = if ctx.verifier_workdir_nonce.is_some() {
+                    let res = verify_restricted_snapshot_in_workdir_async(
+                        &snap_bytes,
+                        "sh check.sh",
+                        &ctx.expected_allowed_paths,
+                        &ctx.work_dir,
+                        &ctx.isolation,
+                        ctx.cancel_rx,
+                        dl_rx,
+                    )
+                    .await?;
+                    assert!(res.passed, "{}", String::from_utf8_lossy(&res.log_bytes));
+                    String::from_utf8_lossy(&res.log_bytes).trim().to_owned()
+                } else {
+                    ctx.work_dir.display().to_string()
+                };
+                observed.lock().unwrap().push((
+                    pwd,
+                    ctx.verification_trust,
+                    ctx.verifier_workdir_nonce,
+                    ctx.upstream_execution_nonces,
+                ));
+                Ok(TaskVerificationOutput {
+                    passed: true,
+                    exit_code: 0,
+                    log_object: None,
+                    result_commit_or_patch: "0".repeat(40),
+                    summary: "ok".into(),
+                })
+            })
+        }
+    }
+
+    let manifest = ArtifactManifest {
+        task_id: "t-v2".into(),
+        attempt_id: "t-v2/a1".into(),
+        baseline_commit: "a".repeat(40),
+        result_commit_or_patch: "b".repeat(40),
+        toolchain: "sha256:xcode-27.3".into(),
+        test_cmd: "sh check.sh".into(),
+        test_exit_code: 0,
+        log_object: String::new(),
+        bundle_or_patch_object: "0".repeat(64),
+        omitted_items: vec![],
+        handoff_kind: HandoffKind::RestrictedSnapshot,
+    };
+    let manifest_json = serde_json::to_string(&manifest).unwrap();
+
+    // Mock Home WSS server driving exact v2 frames & capturing all runner responses.
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+
+        // Handshake Hello -> Welcome
+        let hello = ws.next().await.unwrap().unwrap();
+        let WsMessage::Binary(b) = hello else { panic!("expected Hello binary frame") };
+        let _ = decode(&b, DEFAULT_MAX_FRAME).unwrap();
+        let welcome = Body::Welcome(v1::Welcome {
+            version: PROTOCOL_VERSION,
+            features: RUNNER_ENABLED_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+            max_frame_bytes: DEFAULT_MAX_FRAME as u32,
+            home: Some(v1::HomeIdentity { home_id: "home-v2".into(), epoch: 1 }),
+            mode: v1::HomeMode::Active as i32,
+        });
+        let env = envelope("ws-v2", "h-welcome", welcome);
+        ws.send(WsMessage::Binary(encode(&env).unwrap().into())).await.unwrap();
+
+        let next_non_caps_text = async |ws: &mut tokio_tungstenite::WebSocketStream<_>| -> serde_json::Value {
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                    .await
+                    .expect("timeout waiting for runner frame")
+                    .unwrap()
+                    .unwrap();
+                if let WsMessage::Text(txt) = msg {
+                    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    if v.get("type").and_then(|t| t.as_str()) == Some("register_capabilities") {
+                        continue;
+                    }
+                    return v;
+                }
+            }
+        };
+
+        let base_lease = |executor: &str, assignment: &str| {
+            serde_json::json!({
+                "type": "verify_lease",
+                "task_id": "t-v2",
+                "attempt_id": "t-v2/a1",
+                "rev": 1,
+                "assignment_id": assignment,
+                "session": "main",
+                "executor_device_id": executor,
+                "manifest_digest": "d".repeat(64),
+                "manifest_json": manifest_json,
+                "expected_baseline_commit": "a".repeat(40),
+                "expected_verify_cmd": "sh check.sh",
+                "expected_allowed_paths": ["check.sh"],
+                "expected_history_access": false,
+            })
+        };
+
+        // 1. Unbound lease (missing upstream_host_ids) -> MUST be refused with VerifyRelease!
+        let mut unbound = base_lease("other-dev", "va-unbound");
+        unbound["schema_version"] = 2.into();
+        ws.send(WsMessage::Text(unbound.to_string().into())).await.unwrap();
+        let r1 = next_non_caps_text(&mut ws).await;
+        assert_eq!(r1["type"], "verify_release", "{r1}");
+        assert!(r1["reason"].as_str().unwrap().contains("host_unbound"), "{r1}");
+
+        // 2. Same-host second certificate without grant -> MUST be refused!
+        let mut same_host_no_grant = base_lease("mac-cert-1", "va-nogrant");
+        same_host_no_grant["schema_version"] = 2.into();
+        same_host_no_grant["verifier_host_id"] = "h-mac-1".into();
+        same_host_no_grant["binding_generation"] = 3.into();
+        same_host_no_grant["upstream_host_ids"] = serde_json::json!(["h-mac-1"]);
+        ws.send(WsMessage::Text(same_host_no_grant.to_string().into())).await.unwrap();
+        let r2 = next_non_caps_text(&mut ws).await;
+        assert_eq!(r2["type"], "verify_release", "{r2}");
+        assert!(r2["reason"].as_str().unwrap().contains("no grant"), "{r2}");
+
+        // 3. Valid U4 SelfVerifyGrant -> Runner MUST send `verification_job_claim` first;
+        //    Home rejects it (`approved: false`) -> Runner MUST emit `verify_release` without executing!
+        let grant_denied = SelfVerifyGrant {
+            grant_id: "g-denied".into(),
+            assignment_id: "va-u4-denied".into(),
+            job_kind: VerificationJobKind::NodeVerify,
+            verifier_device_id: "mac-cert-2".into(),
+            host_id: "h-mac-1".into(),
+            binding_generation: 3,
+            trusted_toolchain_digest: "sha256:xcode-27.3".into(),
+            policy_generation: 7,
+            upstream_host_ids: vec!["h-mac-1".into()],
+            upstream_execution_nonces: vec!["exec-nonce-0000001".into()],
+            verifier_workdir_nonce: "ver-nonce-denied-01".into(),
+        };
+        let mut u4_denied = base_lease("mac-cert-1", "va-u4-denied");
+        u4_denied["schema_version"] = 2.into();
+        u4_denied["verifier_host_id"] = "h-mac-1".into();
+        u4_denied["binding_generation"] = 3.into();
+        u4_denied["policy_generation"] = 7.into();
+        u4_denied["upstream_host_ids"] = serde_json::json!(["h-mac-1"]);
+        u4_denied["self_verify_grant"] = serde_json::to_value(&grant_denied).unwrap();
+        ws.send(WsMessage::Text(u4_denied.to_string().into())).await.unwrap();
+
+        let claim1 = next_non_caps_text(&mut ws).await;
+        assert_eq!(claim1["type"], "verification_job_claim", "{claim1}");
+        assert_eq!(claim1["grant_id"], "g-denied");
+        assert_eq!(claim1["verifier_workdir_nonce"], "ver-nonce-denied-01");
+        let reject_ack = serde_json::json!({
+            "type": "verification_job_claim_ack",
+            "assignment_id": "va-u4-denied",
+            "job_kind": "node_verify",
+            "verifier_device_id": "mac-cert-2",
+            "verifier_host_id": "h-mac-1",
+            "binding_generation": 3,
+            "policy_generation": 7,
+            "trusted_toolchain_digest": "sha256:xcode-27.3",
+            "upstream_execution_nonces": ["exec-nonce-0000001"],
+            "verifier_workdir_nonce": "ver-nonce-denied-01",
+            "grant_id": "g-denied",
+            "approved": false,
+            "reason": "second mac came online",
+        });
+        ws.send(WsMessage::Text(reject_ack.to_string().into())).await.unwrap();
+        let r3 = next_non_caps_text(&mut ws).await;
+        assert_eq!(r3["type"], "verify_release", "{r3}");
+        assert!(r3["reason"].as_str().unwrap().contains("second mac"), "{r3}");
+
+        // 4. Valid U4 SelfVerifyGrant + approved VerificationJobClaimAck -> executes INSIDE
+        //    `self-verify/ver-nonce-approved-01/work` and reports downgraded trust + echoed nonces!
+        let grant_ok = SelfVerifyGrant {
+            grant_id: "g-approved".into(),
+            assignment_id: "va-u4-ok".into(),
+            job_kind: VerificationJobKind::NodeVerify,
+            verifier_device_id: "mac-cert-2".into(),
+            host_id: "h-mac-1".into(),
+            binding_generation: 3,
+            trusted_toolchain_digest: "sha256:xcode-27.3".into(),
+            policy_generation: 7,
+            upstream_host_ids: vec!["h-mac-1".into()],
+            upstream_execution_nonces: vec!["exec-nonce-0000001".into(), "exec-nonce-0000002".into()],
+            verifier_workdir_nonce: "ver-nonce-approved-01".into(),
+        };
+        let mut u4_ok = base_lease("mac-cert-1", "va-u4-ok");
+        u4_ok["schema_version"] = 2.into();
+        u4_ok["verifier_host_id"] = "h-mac-1".into();
+        u4_ok["binding_generation"] = 3.into();
+        u4_ok["policy_generation"] = 7.into();
+        u4_ok["upstream_host_ids"] = serde_json::json!(["h-mac-1"]);
+        u4_ok["self_verify_grant"] = serde_json::to_value(&grant_ok).unwrap();
+        ws.send(WsMessage::Text(u4_ok.to_string().into())).await.unwrap();
+
+        let claim2 = next_non_caps_text(&mut ws).await;
+        assert_eq!(claim2["type"], "verification_job_claim", "{claim2}");
+        assert_eq!(claim2["verifier_workdir_nonce"], "ver-nonce-approved-01");
+        let approve_ack = VerificationJobClaimAck {
+            assignment_id: "va-u4-ok".into(),
+            job_kind: VerificationJobKind::NodeVerify,
+            verifier_device_id: "mac-cert-2".into(),
+            verifier_host_id: "h-mac-1".into(),
+            binding_generation: 3,
+            policy_generation: 7,
+            trusted_toolchain_digest: Some("sha256:xcode-27.3".into()),
+            upstream_execution_nonces: vec!["exec-nonce-0000001".into(), "exec-nonce-0000002".into()],
+            verifier_workdir_nonce: "ver-nonce-approved-01".into(),
+            grant_id: Some("g-approved".into()),
+            approved: true,
+            reason: String::new(),
+        };
+        let mut ack_val = serde_json::to_value(&approve_ack).unwrap();
+        ack_val["type"] = "verification_job_claim_ack".into();
+        ws.send(WsMessage::Text(ack_val.to_string().into())).await.unwrap();
+
+        let report_u4 = next_non_caps_text(&mut ws).await;
+        assert_eq!(report_u4["type"], "verify_report", "{report_u4}");
+        assert_eq!(report_u4["assignment_id"], "va-u4-ok");
+        assert_eq!(report_u4["passed"], true);
+        assert_eq!(report_u4["verification_trust"], "self_verified_single_host");
+        assert_eq!(report_u4["verifier_workdir_nonce"], "ver-nonce-approved-01");
+        assert_eq!(
+            report_u4["upstream_execution_nonces"],
+            serde_json::json!(["exec-nonce-0000001", "exec-nonce-0000002"])
+        );
+        assert_eq!(report_u4["grant_id"], "g-approved");
+        // Acknowledge va-u4-ok so periodic unacked-report retry does not retransmit it.
+        let ack_u4 = RunnerControlFrame::VerifyReportAck {
+            task_id: "t-v2".into(),
+            attempt_id: "t-v2/a1".into(),
+            assignment_id: "va-u4-ok".into(),
+            accepted: true,
+            message: String::new(),
+        };
+        ws.send(WsMessage::Text(serde_json::to_string(&ack_u4).unwrap().into())).await.unwrap();
+
+        // 5. Independent bound host with downgraded `input_trust = self_verified_single_host`
+        //    MUST propagate downgraded trust into `VerifyReport`!
+        let mut ind_downgraded = base_lease("other-dev", "va-ind-down");
+        ind_downgraded["verifier_host_id"] = "h-mac-1".into();
+        ind_downgraded["binding_generation"] = 3.into();
+        ind_downgraded["policy_generation"] = 7.into();
+        ind_downgraded["upstream_host_ids"] = serde_json::json!(["h-other-2"]);
+        ind_downgraded["input_trust"] = "self_verified_single_host".into();
+        ws.send(WsMessage::Text(ind_downgraded.to_string().into())).await.unwrap();
+
+        let report_ind = loop {
+            let v = next_non_caps_text(&mut ws).await;
+            if v["type"] == "verify_report" && v["assignment_id"] == "va-ind-down" {
+                break v;
+            }
+        };
+        assert_eq!(report_ind["passed"], true);
+        assert_eq!(report_ind["verification_trust"], "self_verified_single_host");
+    });
+
+    let identity = PairedIdentity {
+        workspace: "ws-v2".into(),
+        device_id: "mac-cert-2".into(),
+        sync_addr: addr,
+        home_cert_fp: pki.home_cert_fp().to_owned(),
+        home_cert_pem: pki.home_cert_pem().to_owned(),
+        client_cert_pem,
+        client_key_pem,
+    };
+    let verifier = Arc::new(WorkdirRecordingVerifier { snap_bytes, observed: Arc::clone(&observed_pwds) });
+    let (mut cfg, _work) =
+        runner_config("mac-cert-2", identity, dir.path(), &iso, Arc::new(Ticker::default()), verifier);
+    cfg = cfg.with_host_binding("h-mac-1", 3);
+    cfg.trusted_toolchain_digests = vec!["sha256:xcode-27.3".into()];
+    let runner = RunnerAgent::start(cfg).await.unwrap();
+
+    server_task.await.unwrap();
+    let seen = observed_pwds.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "only approved U4 + independent bound leases may run");
+    assert!(
+        seen[0].0.contains("self-verify/ver-nonce-approved-01/work/verify-snapshot"),
+        "verification must run inside the claimed nonce workdir, got: {}",
+        seen[0].0
+    );
+    assert_eq!(seen[0].1, VerificationTrustLevel::SelfVerifiedSingleHost);
+    assert_eq!(seen[0].2.as_deref(), Some("ver-nonce-approved-01"));
+    assert_eq!(seen[0].3, ["exec-nonce-0000001", "exec-nonce-0000002"]);
+    assert_eq!(seen[1].1, VerificationTrustLevel::SelfVerifiedSingleHost);
+    runner.stop().await;
+}
+
+/// P0 #5: An escaped descendant holding stdout open outside the process group MUST return
+/// `RunnerError::Indeterminate` (NOT `Cancelled`), and an `Indeterminate` executor completion
+/// MUST report `ProcessEvidence::Indeterminate` rather than falsely recording `Stopped`!
+#[tokio::test]
+async fn escaped_descendant_and_unproven_cutoff_propagate_indeterminate_never_stopped() {
+    let Some(iso) = isolation() else { return };
+
+    // Part A: Spawn a sandboxed script that forks a child into a new session (`setsid`) holding
+    // stdout open for 1.5s, then cancel the parent. Because the escaped descendant keeps stdout
+    // open after `kill -KILL -- -pgid`, cutoff is unproven -> MUST return `Indeterminate`!
+    if Path::new("/usr/bin/python3").is_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("escaped.ready");
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_dl_tx, dl_rx) = watch::channel(None);
+        let py = "import os, time\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    open('escaped.ready', 'w').write('ok')\n    time.sleep(1.5)\nelse:\n    time.sleep(10)\n";
+        let work = dir.path().to_owned();
+        let iso_c = iso.clone();
+        let run = tokio::spawn(async move {
+            run_sandboxed_command_async(&work, "/usr/bin/python3", &["-c", py], &iso_c, cancel_rx, dl_rx)
+                .await
+        });
+        wait_for("escaped descendant ready", || ready.exists()).await;
+        cancel_tx.send(true).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
+        assert!(
+            matches!(res, Err(RunnerError::Indeterminate(_))),
+            "escaped descendant holding stdout must produce Indeterminate, got: {res:?}"
+        );
+    }
+
+    // Part B: RunnerAgent receiving `Err(RunnerError::Indeterminate)` from executor MUST send
+    // `ProcessEvidence::Indeterminate` to Home and MUST NEVER record `ProcessEvidence::Stopped`!
+    struct IndeterminateExec;
+    impl TaskExecutor for IndeterminateExec {
+        fn execute(&self, _ctx: TaskExecutionContext) -> BoxFuture<Result<TaskExecutionOutput>> {
+            Box::pin(async { Err(RunnerError::Indeterminate("escaped descendant holding pipe".into())) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-indet")).await.unwrap();
+    let id = pair(&srv, "mac-indet").await;
+    let (cfg, _work) = runner_config(
+        "mac-indet",
+        id,
+        dir.path(),
+        &iso,
+        Arc::new(IndeterminateExec),
+        Arc::new(DisabledVerifier),
+    );
+    let db_path = cfg.db_path.clone();
+    let runner = RunnerAgent::start(cfg).await.unwrap();
+    submit(&srv);
+
+    wait_for("task enters reconciling on Indeterminate", || {
+        srv.runtime().list_m3_tasks(Some("main")).unwrap().iter().any(|t| t.state == "reconciling")
+    })
+    .await;
+
+    // RunnerDb MUST NOT have falsely recorded `ProcessEvidence::Stopped`!
+    let rdb = wovra_store::RunnerDb::open(&db_path, "mac-indet", wovra_store::Durability::Full).unwrap();
+    assert!(
+        !rdb.state().runs.values().any(|r| r.evidence == Some(v1::ProcessEvidence::Stopped as i32)),
+        "Indeterminate execution must NEVER be mapped to ProcessEvidence::Stopped"
+    );
+    runner.stop().await;
+    srv.stop().await;
+}
+
+/// P1 #8: Closing the `ClockJumpMonitor` freeze gate IMMEDIATELY halts BOTH a running sandboxed
+/// command AND active chunk/upload streams, resuming cleanly ONLY after full-lease revalidation!
+#[tokio::test]
+async fn clock_jump_halts_active_command_and_active_upload_stream_until_revalidated() {
+    let Some(iso) = isolation() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let srv = HomeServer::start(HomeServerConfig::local(dir.path().join("home"), "ws-stream-freeze"))
+        .await
+        .unwrap();
+    let id = pair(&srv, "mac-stream").await;
+
+    let upload_started = Arc::new(AtomicUsize::new(0));
+    let upload_finished = Arc::new(AtomicUsize::new(0));
+    let cmd_finished = Arc::new(AtomicUsize::new(0));
+
+    struct CommandAndStreamExec {
+        upload_started: Arc<AtomicUsize>,
+        upload_finished: Arc<AtomicUsize>,
+        cmd_finished: Arc<AtomicUsize>,
+    }
+
+    impl TaskExecutor for CommandAndStreamExec {
+        fn execute(&self, ctx: TaskExecutionContext) -> BoxFuture<Result<TaskExecutionOutput>> {
+            let up_start = Arc::clone(&self.upload_started);
+            let up_done = Arc::clone(&self.upload_finished);
+            let cmd_done = Arc::clone(&self.cmd_finished);
+            Box::pin(async move {
+                // 1. Emit an initial output chunk, then run a sandboxed ticking command.
+                let _ = ctx.chunk_tx.send("before-freeze\n".into());
+                let cmd_res = run_sandboxed_command_async(
+                    &ctx.work_dir,
+                    "/bin/sh",
+                    &["-c", TICKING],
+                    &ctx.isolation,
+                    ctx.cancel_rx.clone(),
+                    ctx.stop_deadline_rx.clone(),
+                )
+                .await?;
+                assert!(cmd_res.status.success());
+                cmd_done.fetch_add(1, Ordering::SeqCst);
+
+                // 2. Also stream a freeze-aware artifact upload; if frozen mid-flight it halts
+                //    immediately, preserves `.pending`, and resumes cleanly after thaw!
+                up_start.fetch_add(1, Ordering::SeqCst);
+                let payload = vec![b'z'; 64 * 1024];
+                let pending = ctx.work_dir.join("stream-pending");
+                let digest = upload_artifact_with_resume_retry_with_freeze(
+                    &ctx.identity,
+                    &ctx.session,
+                    &payload,
+                    &pending,
+                    "stream",
+                    &ctx.cancel_rx,
+                    &ctx.stop_deadline_rx,
+                    &ctx.isolation.freeze,
+                )
+                .await?;
+                assert_eq!(digest.len(), 64);
+                up_done.fetch_add(1, Ordering::SeqCst);
+                Err(RunnerError::Invalid("stream test complete".into()))
+            })
+        }
+    }
+
+    let exec = Arc::new(CommandAndStreamExec {
+        upload_started: Arc::clone(&upload_started),
+        upload_finished: Arc::clone(&upload_finished),
+        cmd_finished: Arc::clone(&cmd_finished),
+    });
+    let (cfg, work) =
+        runner_config("mac-stream", id.clone(), dir.path(), &iso, exec, Arc::new(DisabledVerifier));
+    let runner = RunnerAgent::start(cfg).await.unwrap();
+    let gate = runner.freeze_gate();
+
+    // Also test an independent active freeze-aware upload stream halting immediately while frozen!
+    let (_c_tx, c_rx) = watch::channel(false);
+    let (_d_tx, d_rx) = watch::channel(None);
+    let upload_id = id.clone();
+    let upload_gate = gate.clone();
+    let upload_pending = dir.path().join("independent-pending");
+
+    submit(&srv);
+    wait_for("command running", || ticks(&work) >= 3).await;
+
+    // Trigger clock-jump freeze while disconnected.
+    runner.simulate_disconnect_for_test();
+    wait_for("disconnect", || !runner.is_connected()).await;
+    runner.simulate_sleep_for_test(Duration::from_secs(10));
+    assert!(gate.is_frozen());
+
+    // Start an active freeze-aware upload stream while frozen: MUST NOT complete while frozen!
+    let active_upload = tokio::spawn(async move {
+        let data = vec![b'u'; 32 * 1024];
+        upload_artifact_with_resume_retry_with_freeze(
+            &upload_id,
+            "main",
+            &data,
+            &upload_pending,
+            "frozen-upload",
+            &c_rx,
+            &d_rx,
+            &upload_gate,
+        )
+        .await
+    });
+
+    // Running command stands completely still while frozen, AND active upload does not finish!
+    assert_stands_still(&work).await;
+    assert!(!active_upload.is_finished(), "active upload stream must stay halted while frozen");
+    assert_eq!(cmd_finished.load(Ordering::SeqCst), 0);
+
+    // Reconnect -> Home confirms full lease identity -> BOTH command AND upload streams resume!
+    runner.resume_reconnect_for_test();
+    wait_for("thaw after full-lease revalidation", || !gate.is_frozen()).await;
+    let uploaded_sha =
+        tokio::time::timeout(Duration::from_secs(10), active_upload).await.unwrap().unwrap().unwrap();
+    assert_eq!(uploaded_sha.len(), 64);
+
+    wait_for("command and executor upload stream complete", || {
+        cmd_finished.load(Ordering::SeqCst) == 1 && upload_finished.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(ticks(&work), 60);
+    assert_eq!(upload_started.load(Ordering::SeqCst), 1);
+
     runner.stop().await;
     srv.stop().await;
 }

@@ -23,12 +23,14 @@ pub use candidate::{
     MAX_INTEGRATION_DIFF_BYTES, build_candidate_readonly,
 };
 pub use reconcile::{
-    DurablePublishReceipt, PublishReconcileOutcome, PublisherRecord, reconcile_publish_after_disconnect,
+    DurablePublishReceipt, DurablePublisherLock, PUBLISH_LOCKS_SUBDIR, PublishBinding,
+    PublishReconcileOutcome, PublisherRecord, read_durable_publish_receipts,
+    reconcile_publish_after_disconnect,
 };
 
 use crate::{
     Result, RunnerError,
-    isolation::{PlatformIsolation, run_sandboxed_command, run_sandboxed_command_async},
+    isolation::{FreezeGate, PlatformIsolation, run_sandboxed_command, run_sandboxed_command_async},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
@@ -497,20 +499,20 @@ fn require_immutable_git_oid(s: &str, label: &str) -> Result<String> {
     }
 }
 
-fn prepare_and_check_git_bundle_for_verify(
+fn prepare_and_check_git_bundle_in_dir(
     baseline_repo: &Path,
     baseline_commit: &str,
     bundle_bytes: &[u8],
     expected_allowed_paths: &[String],
-) -> Result<(tempfile::TempDir, PathBuf, String, Option<String>)> {
+    root_dir: &Path,
+) -> Result<(PathBuf, String, Option<String>)> {
     // P0-1: Verifier strictly requires a full immutable commit OID (refuses symbolic refs like `main`/`HEAD`).
     let expected_base_full = require_immutable_git_oid(baseline_commit, "baseline_commit")?;
-    let tmp = tempfile::tempdir()?;
-    let verify_dir = tmp.path().join("verify-repo");
-    let bundle_path = tmp.path().join("incoming.bundle");
+    let verify_dir = root_dir.join("verify-repo");
+    let bundle_path = root_dir.join("incoming.bundle");
     fs::write(&bundle_path, bundle_bytes)?;
 
-    let mut clone_cmd = git_safe(tmp.path());
+    let mut clone_cmd = git_safe(root_dir);
     clone_cmd.args(["clone", "--no-hardlinks", "--local"]).arg(baseline_repo).arg(&verify_dir);
     git_output_ok(clone_cmd, "verifier isolated clone")?;
 
@@ -541,7 +543,6 @@ fn prepare_and_check_git_bundle_for_verify(
     let parent_shas: Vec<&str> = parents_line.split_whitespace().skip(1).collect();
     if parent_shas.len() != 1 || parent_shas[0] != expected_base_full {
         return Ok((
-            tmp,
             verify_dir,
             result_commit,
             Some(format!(
@@ -577,7 +578,6 @@ fn prepare_and_check_git_bundle_for_verify(
             let norm = normalize_relative_path(&s).unwrap_or_else(|_| s.into_owned());
             if !allowed_norm.contains(&norm) {
                 return Ok((
-                    tmp,
                     verify_dir,
                     result_commit,
                     Some(format!("bundle modifies out-of-scope path '{norm}' outside frozen allowed_paths")),
@@ -586,7 +586,46 @@ fn prepare_and_check_git_bundle_for_verify(
         }
     }
 
-    Ok((tmp, verify_dir, result_commit, None))
+    Ok((verify_dir, result_commit, None))
+}
+
+fn prepare_and_check_git_bundle_for_verify(
+    baseline_repo: &Path,
+    baseline_commit: &str,
+    bundle_bytes: &[u8],
+    expected_allowed_paths: &[String],
+) -> Result<(tempfile::TempDir, PathBuf, String, Option<String>)> {
+    let tmp = tempfile::tempdir()?;
+    let (verify_dir, result_commit, violation) = prepare_and_check_git_bundle_in_dir(
+        baseline_repo,
+        baseline_commit,
+        bundle_bytes,
+        expected_allowed_paths,
+        tmp.path(),
+    )?;
+    Ok((tmp, verify_dir, result_commit, violation))
+}
+
+fn ensure_claimed_empty_workdir(claimed_work_dir: &Path) -> Result<PathBuf> {
+    let meta = fs::metadata(claimed_work_dir).map_err(|e| {
+        RunnerError::Invalid(format!(
+            "claimed verification workdir {} does not exist: {e}",
+            claimed_work_dir.display()
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(RunnerError::Invalid(format!(
+            "claimed verification workdir {} is not a directory",
+            claimed_work_dir.display()
+        )));
+    }
+    if fs::read_dir(claimed_work_dir)?.next().is_some() {
+        return Err(RunnerError::Invalid(format!(
+            "claimed verification workdir {} must be empty before verification",
+            claimed_work_dir.display()
+        )));
+    }
+    Ok(fs::canonicalize(claimed_work_dir)?)
 }
 
 fn collect_output_logs(output: &std::process::Output) -> Vec<u8> {
@@ -661,6 +700,52 @@ pub async fn verify_git_bundle_in_isolated_repo_async(
         baseline_commit,
         bundle_bytes,
         expected_allowed_paths,
+    )?;
+    if let Some(msg) = violation {
+        return Ok(BundleVerificationResult {
+            passed: false,
+            exit_code: 1,
+            result_commit,
+            log_bytes: format!("verification rejected: {msg}\n").into_bytes(),
+        });
+    }
+
+    let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
+    let output =
+        run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
+            .await?;
+    Ok(BundleVerificationResult {
+        passed: output.status.success(),
+        exit_code: output.status.code().unwrap_or(-1),
+        result_commit,
+        log_bytes: collect_output_logs(&output),
+    })
+}
+
+/// Async cancellable Git bundle verification executing strictly INSIDE a claimed, empty
+/// workspace directory tagged with `verifier_workdir_nonce` (ADR-002 §1.6 #2, P0 #2).
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_git_bundle_in_workdir_async(
+    baseline_repo: &Path,
+    baseline_commit: &str,
+    bundle_bytes: &[u8],
+    test_cmd: &str,
+    expected_allowed_paths: &[String],
+    claimed_work_dir: &Path,
+    isolation: &PlatformIsolation,
+    cancel_rx: watch::Receiver<bool>,
+    stop_deadline_rx: watch::Receiver<Option<Instant>>,
+) -> Result<BundleVerificationResult> {
+    isolation.ensure_arbitrary_cli_allowed()?;
+    let (prog, prog_args) = parse_controlled_verify_cmd(test_cmd)?;
+    let claimed = ensure_claimed_empty_workdir(claimed_work_dir)?;
+
+    let (verify_dir, result_commit, violation) = prepare_and_check_git_bundle_in_dir(
+        baseline_repo,
+        baseline_commit,
+        bundle_bytes,
+        expected_allowed_paths,
+        &claimed,
     )?;
     if let Some(msg) = violation {
         return Ok(BundleVerificationResult {
@@ -785,6 +870,50 @@ pub async fn verify_restricted_snapshot_in_isolated_dir_async(
 
     let tmp = tempfile::tempdir()?;
     let verify_dir = tmp.path().join("verify-snapshot");
+    let extracted = extract_restricted_snapshot_full(snapshot_bytes, &verify_dir)?;
+    let snap_digest = hex(&sha256(snapshot_bytes));
+    if let Some(msg) = check_snapshot_paths_within_allowed(
+        &extracted.included_paths,
+        &extracted.deleted_paths,
+        expected_allowed_paths,
+    ) {
+        return Ok(BundleVerificationResult {
+            passed: false,
+            exit_code: 1,
+            result_commit: snap_digest,
+            log_bytes: format!("verification rejected: {msg}\n").into_bytes(),
+        });
+    }
+
+    let arg_refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
+    let output =
+        run_sandboxed_command_async(&verify_dir, &prog, &arg_refs, isolation, cancel_rx, stop_deadline_rx)
+            .await?;
+    Ok(BundleVerificationResult {
+        passed: output.status.success(),
+        exit_code: output.status.code().unwrap_or(-1),
+        result_commit: snap_digest,
+        log_bytes: collect_output_logs(&output),
+    })
+}
+
+/// Async cancellable restricted snapshot verification executing strictly INSIDE a claimed,
+/// empty workspace directory tagged with `verifier_workdir_nonce` (ADR-002 §1.6 #2, P0 #2).
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_restricted_snapshot_in_workdir_async(
+    snapshot_bytes: &[u8],
+    test_cmd: &str,
+    expected_allowed_paths: &[String],
+    claimed_work_dir: &Path,
+    isolation: &PlatformIsolation,
+    cancel_rx: watch::Receiver<bool>,
+    stop_deadline_rx: watch::Receiver<Option<Instant>>,
+) -> Result<BundleVerificationResult> {
+    isolation.ensure_arbitrary_cli_allowed()?;
+    let (prog, prog_args) = parse_controlled_verify_cmd(test_cmd)?;
+    let claimed = ensure_claimed_empty_workdir(claimed_work_dir)?;
+
+    let verify_dir = claimed.join("verify-snapshot");
     let extracted = extract_restricted_snapshot_full(snapshot_bytes, &verify_dir)?;
     let snap_digest = hex(&sha256(snapshot_bytes));
     if let Some(msg) = check_snapshot_paths_within_allowed(
@@ -998,27 +1127,39 @@ impl Drop for StagingRefGuard {
     }
 }
 
-/// Safe desktop CAS branch publisher using ONE atomic `git update-ref --stdin` transaction (P0-6):
-/// - **NEVER runs `git reset --hard`** and **NEVER touches `FETCH_HEAD` or user's checked-out tree**!
-/// - Fetches bundle into a call-unique private ref `refs/wovra-staging/<random>` (cleaned on drop)
-///   and verifies its commit SHA EXACTLY equals `expected_candidate_sha`!
-/// - Runs ONE single atomic `git update-ref --stdin` transaction (`start` -> `verify` -> `create`/`update`
-///   -> `prepare` -> `commit`) so concurrent branch advances or duplicate review branches abort cleanly!
-pub fn safe_cas_publish_bundle(
+/// Pre-built candidate bundle produced by [`build_candidate_readonly`] prior to approval.
+#[derive(Debug, Clone, Copy)]
+pub struct CandidateBundle<'a> {
+    pub candidate_sha: &'a str,
+    pub bundle_bytes: &'a [u8],
+    pub bundle_sha256: &'a str,
+}
+
+fn validate_distinct_review_branch(
     target_repo: &Path,
     target_branch: &str,
     publish_branch: &str,
-    expected_target_head: &str,
-    expected_candidate_sha: &str,
-    bundle_bytes: &[u8],
-) -> Result<String> {
-    let expected_target_head = require_immutable_git_oid(expected_target_head, "expected_target_head")?;
-    let expected_candidate_sha = require_immutable_git_oid(expected_candidate_sha, "expected_candidate_sha")?;
-    let expected_target_head = expected_target_head.as_str();
-    let expected_candidate_sha = expected_candidate_sha.as_str();
+) -> Result<(String, String)> {
     let target_ref = format!("refs/heads/{target_branch}");
     let publish_ref = format!("refs/heads/{publish_branch}");
-
+    if publish_ref == target_ref {
+        return Err(RunnerError::CasConflict(format!(
+            "refusing to publish directly onto target branch {target_branch}; publish_ref MUST be a distinct refs/heads/wovra/<id> review branch"
+        )));
+    }
+    if !publish_branch.starts_with("wovra/") || publish_branch.len() <= "wovra/".len() {
+        return Err(RunnerError::CasConflict(format!(
+            "publish_branch {publish_branch:?} must be under wovra/<distinct_id>"
+        )));
+    }
+    let valid_ref = git_safe(target_repo)
+        .args(["check-ref-format", "--branch", publish_branch])
+        .output()?
+        .status
+        .success();
+    if !valid_ref {
+        return Err(RunnerError::CasConflict(format!("invalid publish_branch name {publish_branch:?}")));
+    }
     // Check whether `publish_ref` is currently checked out as HEAD: NEVER touch a checked-out branch!
     let head_sym = git_output_ok(
         {
@@ -1034,7 +1175,17 @@ pub fn safe_cas_publish_bundle(
             "refusing to overwrite checked-out branch {publish_branch}; publish to a dedicated review branch (e.g. wovra/m3-<task>) to protect user worktree"
         )));
     }
+    Ok((target_ref, publish_ref))
+}
 
+fn execute_atomic_cas_create_locked(
+    target_repo: &Path,
+    target_ref: &str,
+    publish_ref: &str,
+    expected_target_head: &str,
+    expected_candidate_sha: &str,
+    bundle_bytes: &[u8],
+) -> Result<String> {
     let tmp = tempfile::tempdir()?;
     let bundle_path = tmp.path().join("merge.bundle");
     fs::write(&bundle_path, bundle_bytes)?;
@@ -1056,7 +1207,7 @@ pub fn safe_cas_publish_bundle(
     rev_cmd.args(["rev-parse", &staging_ref]);
     let new_commit = git_output_ok(rev_cmd, "resolve private staging ref")?;
 
-    // P0-6: Strictly verify fetched commit equals the independently verified & approved candidate_sha!
+    // P0-3 & P0-6: Strictly verify fetched commit equals the approved candidate_sha!
     if new_commit != expected_candidate_sha {
         return Err(RunnerError::CasConflict(format!(
             "bundle commit {new_commit} does not match approved candidate_sha {expected_candidate_sha}"
@@ -1074,15 +1225,12 @@ pub fn safe_cas_publish_bundle(
         )));
     }
 
-    // P0-6: Single atomic `git update-ref --stdin` transaction verifying `target_ref` and
-    // atomically creating `publish_ref` (or updating unchecked-out `target_ref`).
-    let tx_script = if publish_ref == target_ref {
-        format!("start\nupdate {target_ref} {new_commit} {expected_target_head}\nprepare\ncommit\n")
-    } else {
-        format!(
-            "start\nverify {target_ref} {expected_target_head}\ncreate {publish_ref} {new_commit}\nprepare\ncommit\n"
-        )
-    };
+    // P0-3 & P0-6: Single atomic `git update-ref --stdin` transaction permitting ONLY
+    // `verify <target_ref> <expected_target_head>` + `create <publish_ref> <new_commit>`.
+    // NEVER updates `target_ref` directly!
+    let tx_script = format!(
+        "start\nverify {target_ref} {expected_target_head}\ncreate {publish_ref} {new_commit}\nprepare\ncommit\n"
+    );
     let mut child = git_safe(target_repo)
         .args(["update-ref", "--stdin"])
         .stdin(Stdio::piped())
@@ -1101,6 +1249,103 @@ pub fn safe_cas_publish_bundle(
     }
 
     Ok(new_commit)
+}
+
+/// Strict ADR-002 §1.6 #3 pre-approved candidate CAS publisher:
+/// - Accepts ONLY a frozen pre-built [`CandidateBundle`] and `expected_candidate_sha` (NEVER
+///   rebuilds commits at publish time or substitutes its own freshly built SHA!).
+/// - Rejects missing/mismatched `expected_candidate_sha`, bundle digest mismatch, or any
+///   `publish_branch` that is not a distinct `wovra/<id>` review branch.
+/// - Serializes the entire intent -> `git update-ref --stdin` (`verify` + `create` + `prepare` ->
+///   `commit`) -> committed receipt flow under [`DurablePublisherLock`].
+pub fn publish_preapproved_candidate_cas(
+    target_repo: &Path,
+    target_branch: &str,
+    publish_branch: &str,
+    expected_target_head: &str,
+    expected_candidate_sha: &str,
+    candidate_bundle: CandidateBundle<'_>,
+    binding: PublishBinding<'_>,
+) -> Result<DurablePublishReceipt> {
+    binding.validate()?;
+    let expected_target_head = require_immutable_git_oid(expected_target_head, "expected_target_head")?;
+    let expected_candidate_sha = require_immutable_git_oid(expected_candidate_sha, "expected_candidate_sha")?;
+    let bundle_candidate_sha =
+        require_immutable_git_oid(candidate_bundle.candidate_sha, "candidate_bundle.candidate_sha")?;
+    if bundle_candidate_sha != expected_candidate_sha {
+        return Err(RunnerError::CasConflict(format!(
+            "pre-built candidate_sha {bundle_candidate_sha} does not match approved expected_candidate_sha {expected_candidate_sha}"
+        )));
+    }
+    let actual_bundle_sha = hex(&sha256(candidate_bundle.bundle_bytes));
+    if actual_bundle_sha != candidate_bundle.bundle_sha256.to_ascii_lowercase() {
+        return Err(RunnerError::CasConflict(format!(
+            "candidate bundle sha256 {actual_bundle_sha} does not match approved digest {}",
+            candidate_bundle.bundle_sha256
+        )));
+    }
+    let (target_ref, publish_ref) =
+        validate_distinct_review_branch(target_repo, target_branch, publish_branch)?;
+
+    // Acquire exclusive publisher lock BEFORE persisting intent or touching Git.
+    let lock = DurablePublisherLock::acquire(target_repo)?;
+    let mut receipt = DurablePublishReceipt {
+        effect_id: binding.effect_id.to_owned(),
+        send_gen: binding.send_gen,
+        binding_digest: binding.binding_digest.to_owned(),
+        publisher_device_id: binding.publisher_device_id.to_owned(),
+        target_branch: target_branch.to_owned(),
+        expected_target_sha: expected_target_head.clone(),
+        publish_ref: publish_ref.clone(),
+        candidate_sha: expected_candidate_sha.clone(),
+        committed: false,
+    };
+    lock.write_receipt(&receipt)?;
+
+    let committed_sha = execute_atomic_cas_create_locked(
+        target_repo,
+        &target_ref,
+        &publish_ref,
+        &expected_target_head,
+        &expected_candidate_sha,
+        candidate_bundle.bundle_bytes,
+    )?;
+    debug_assert_eq!(committed_sha, expected_candidate_sha);
+
+    receipt.committed = true;
+    lock.write_receipt(&receipt)?;
+    Ok(receipt)
+}
+
+/// Safe desktop CAS branch publisher using ONE atomic `git update-ref --stdin` transaction (P0-3, P0-6):
+/// - **NEVER runs `git reset --hard`** and **NEVER touches `FETCH_HEAD`, `target_branch`, or user's checked-out tree**!
+/// - Hard-forbids `publish_branch == target_branch` and requires a distinct `wovra/<id>` review branch.
+/// - Serializes the transaction under [`DurablePublisherLock`] so reconciliation cannot race `prepare -> commit`.
+/// - Fetches bundle into a call-unique private ref `refs/wovra-staging/<random>` (cleaned on drop)
+///   and verifies its commit SHA EXACTLY equals `expected_candidate_sha`!
+/// - Runs ONE single atomic `git update-ref --stdin` transaction (`start` -> `verify` -> `create`
+///   -> `prepare` -> `commit`).
+pub fn safe_cas_publish_bundle(
+    target_repo: &Path,
+    target_branch: &str,
+    publish_branch: &str,
+    expected_target_head: &str,
+    expected_candidate_sha: &str,
+    bundle_bytes: &[u8],
+) -> Result<String> {
+    let expected_target_head = require_immutable_git_oid(expected_target_head, "expected_target_head")?;
+    let expected_candidate_sha = require_immutable_git_oid(expected_candidate_sha, "expected_candidate_sha")?;
+    let (target_ref, publish_ref) =
+        validate_distinct_review_branch(target_repo, target_branch, publish_branch)?;
+    let _lock = DurablePublisherLock::acquire(target_repo)?;
+    execute_atomic_cas_create_locked(
+        target_repo,
+        &target_ref,
+        &publish_ref,
+        &expected_target_head,
+        &expected_candidate_sha,
+        bundle_bytes,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1637,6 +1882,34 @@ pub async fn upload_artifact_with_resume_retry(
     cancel_rx: &watch::Receiver<bool>,
     stop_deadline_rx: &watch::Receiver<Option<Instant>>,
 ) -> Result<String> {
+    upload_artifact_with_resume_retry_with_freeze(
+        identity,
+        session,
+        bytes,
+        pending_dir,
+        label,
+        cancel_rx,
+        stop_deadline_rx,
+        &FreezeGate::default(),
+    )
+    .await
+}
+
+/// [`upload_artifact_with_resume_retry`] wired directly to a [`FreezeGate`] (ADR-002 §3.1, P1 #8):
+/// closing the clock-jump gate IMMEDIATELY cancels any in-flight status probe or 1 MiB chunk PUT,
+/// preserves the `.pending` file on disk, and resumes from the server-confirmed offset only after
+/// full-lease revalidation releases `freeze` (or aborts if `cancel_rx` / `stop_deadline_rx` fires).
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_artifact_with_resume_retry_with_freeze(
+    identity: &PairedIdentity,
+    session: &str,
+    bytes: &[u8],
+    pending_dir: &Path,
+    label: &str,
+    cancel_rx: &watch::Receiver<bool>,
+    stop_deadline_rx: &watch::Receiver<Option<Instant>>,
+    freeze: &FreezeGate,
+) -> Result<String> {
     fs::create_dir_all(pending_dir)?;
     let digest = hex(&sha256(bytes));
     let pending_path = pending_dir.join(format!("{}-{}.pending", sanitize_ref_slug(label), digest));
@@ -1646,56 +1919,133 @@ pub async fn upload_artifact_with_resume_retry(
 
     let mut backoff_ms = 80u64;
     loop {
+        if freeze.is_frozen() {
+            wait_or_cancel(
+                freeze.wait_released(),
+                cancel_rx,
+                stop_deadline_rx,
+                "upload halted while frozen and aborted by cancel/stop-line (pending artifact preserved on disk)",
+            )
+            .await?;
+        }
+
+        // Derive a per-attempt cancel watch that trips immediately on EITHER cancel_rx OR freeze!
+        let (eff_cancel_tx, eff_cancel_rx) = watch::channel(*cancel_rx.borrow() || freeze.is_frozen());
+        let mut c_watch = cancel_rx.clone();
+        let mut f_watch = freeze.subscribe();
+        let bridge = tokio::spawn(async move {
+            loop {
+                if *c_watch.borrow() || *f_watch.borrow() {
+                    let _ = eff_cancel_tx.send(true);
+                    break;
+                }
+                tokio::select! {
+                    r = c_watch.changed() => {
+                        if r.is_err() || *c_watch.borrow() {
+                            let _ = eff_cancel_tx.send(true);
+                            break;
+                        }
+                    }
+                    r = f_watch.changed() => {
+                        if r.is_err() || *f_watch.borrow() {
+                            let _ = eff_cancel_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let status_res = wait_or_cancel(
             query_upload_status_mtls(identity, &digest, session),
-            cancel_rx,
+            &eff_cancel_rx,
             stop_deadline_rx,
-            "upload status probe aborted by cancel/stop-line (pending artifact preserved on disk)",
+            "upload status probe aborted by cancel/freeze/stop-line (pending artifact preserved on disk)",
         )
-        .await?;
+        .await;
+
+        let status_res = match status_res {
+            Ok(r) => r,
+            Err(RunnerError::Cancelled(_))
+                if freeze.is_frozen()
+                    && !*cancel_rx.borrow()
+                    && !stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() >= dl) =>
+            {
+                bridge.abort();
+                continue;
+            }
+            Err(e) => {
+                bridge.abort();
+                return Err(e);
+            }
+        };
 
         let start_offset = match status_res {
             Ok(st) if st.complete => {
+                bridge.abort();
                 let _ = fs::remove_file(&pending_path);
                 return Ok(digest);
             }
             Ok(st) => resume_offset_for_incomplete(st.received_through, bytes.len()),
             Err(NetError::Network(_) | NetError::Io(_)) => {
-                wait_or_cancel(
+                let wait_res = wait_or_cancel(
                     tokio::time::sleep(Duration::from_millis(backoff_ms)),
-                    cancel_rx,
+                    &eff_cancel_rx,
                     stop_deadline_rx,
                     "upload retry backoff aborted by cancel/stop-line",
                 )
-                .await?;
+                .await;
+                bridge.abort();
+                if let Err(RunnerError::Cancelled(_)) = wait_res
+                    && freeze.is_frozen()
+                    && !*cancel_rx.borrow()
+                    && !stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() >= dl)
+                {
+                    continue;
+                }
+                wait_res?;
                 backoff_ms = (backoff_ms * 2).min(500);
                 continue;
             }
-            Err(e) => return Err(RunnerError::Net(e)),
+            Err(e) => {
+                bridge.abort();
+                return Err(RunnerError::Net(e));
+            }
         };
 
-        match upload_object_chunked_from_cancellable(
+        let upload_res = upload_object_chunked_from_cancellable(
             identity,
             bytes,
             Some(session),
             start_offset,
-            cancel_rx,
+            &eff_cancel_rx,
             stop_deadline_rx,
         )
-        .await
-        {
+        .await;
+        bridge.abort();
+
+        match upload_res {
             Ok(uploaded) => {
                 let _ = fs::remove_file(&pending_path);
                 return Ok(uploaded);
             }
+            Err(NetError::Invalid(m))
+                if (m.contains("cancelled") || m.contains("stop-line"))
+                    && freeze.is_frozen()
+                    && !*cancel_rx.borrow()
+                    && !stop_deadline_rx.borrow().is_some_and(|dl| Instant::now() >= dl) =>
+            {
+                continue;
+            }
             Err(NetError::Network(_) | NetError::Io(_)) => {
-                wait_or_cancel(
+                let wait_res = wait_or_cancel(
                     tokio::time::sleep(Duration::from_millis(backoff_ms)),
                     cancel_rx,
                     stop_deadline_rx,
                     "upload chunk retry aborted by cancel/stop-line",
                 )
-                .await?;
+                .await;
+                wait_res?;
                 backoff_ms = (backoff_ms * 2).min(500);
                 continue;
             }
