@@ -3,8 +3,14 @@ import UIKit
 /// Collapsible live telemetry panel for on-device verification (iPhone 18 Pro Max),
 /// reporting both M0 cold-start/scroll/outbox baselines and M2 sync/reconnect metrics.
 final class MetricsPanelView: UIView {
+    private let cardView = UIView()
     private let headerButton = UIButton(type: .system)
+    private let headerIcon = UIImageView()
+    private let headerSummaryLabel = UILabel()
+    private let chevronIcon = UIImageView()
+    private let dividerView = UIView()
     private let detailStack = UIStackView()
+    private let detailsCard = UIView()
     private let detailsLabel = UILabel()
     private let scrubButton = UIButton(type: .system)
     private let jumpGapButton = UIButton(type: .system)
@@ -21,78 +27,179 @@ final class MetricsPanelView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .secondarySystemBackground
-        layer.borderWidth = 0.5
-        layer.borderColor = UIColor.separator.cgColor
+        backgroundColor = .clear
 
-        headerButton.contentHorizontalAlignment = .leading
-        headerButton.titleLabel?.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
-        headerButton.setTitleColor(.label, for: .normal)
-        headerButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-        headerButton.addTarget(self, action: #selector(toggleExpanded), for: .touchUpInside)
+        cardView.backgroundColor = WovraTheme.surface
+        cardView.layer.cornerRadius = 12
+        cardView.layer.cornerCurve = .continuous
+        cardView.layer.borderWidth = 0.5
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(cardView)
+
         headerButton.accessibilityIdentifier = "metrics-panel-toggle"
+        headerButton.addTarget(self, action: #selector(toggleExpanded), for: .touchUpInside)
+        headerButton.translatesAutoresizingMaskIntoConstraints = false
 
-        detailsLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        headerIcon.image = UIImage(systemName: "waveform.path.ecg", withConfiguration: iconCfg)
+        headerIcon.tintColor = .tertiaryLabel
+        headerIcon.contentMode = .scaleAspectFit
+        headerIcon.isUserInteractionEnabled = false
+        headerIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        headerSummaryLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        headerSummaryLabel.textColor = .secondaryLabel
+        headerSummaryLabel.lineBreakMode = .byTruncatingTail
+        headerSummaryLabel.isUserInteractionEnabled = false
+        headerSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        chevronIcon.image = UIImage(systemName: "chevron.right", withConfiguration: chevronCfg)
+        chevronIcon.tintColor = .tertiaryLabel
+        chevronIcon.contentMode = .scaleAspectFit
+        chevronIcon.isUserInteractionEnabled = false
+        chevronIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        headerButton.addSubview(headerIcon)
+        headerButton.addSubview(headerSummaryLabel)
+        headerButton.addSubview(chevronIcon)
+
+        NSLayoutConstraint.activate([
+            headerButton.heightAnchor.constraint(equalToConstant: 30),
+
+            headerIcon.leadingAnchor.constraint(equalTo: headerButton.leadingAnchor, constant: 11),
+            headerIcon.centerYAnchor.constraint(equalTo: headerButton.centerYAnchor),
+            headerIcon.widthAnchor.constraint(equalToConstant: 14),
+            headerIcon.heightAnchor.constraint(equalToConstant: 14),
+
+            headerSummaryLabel.leadingAnchor.constraint(equalTo: headerIcon.trailingAnchor, constant: 7),
+            headerSummaryLabel.centerYAnchor.constraint(equalTo: headerButton.centerYAnchor),
+            headerSummaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: chevronIcon.leadingAnchor, constant: -8),
+
+            chevronIcon.trailingAnchor.constraint(equalTo: headerButton.trailingAnchor, constant: -11),
+            chevronIcon.centerYAnchor.constraint(equalTo: headerButton.centerYAnchor),
+            chevronIcon.widthAnchor.constraint(equalToConstant: 12),
+            chevronIcon.heightAnchor.constraint(equalToConstant: 12),
+        ])
+
+        dividerView.backgroundColor = WovraTheme.hairline
+        dividerView.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+
+        detailsCard.backgroundColor = WovraTheme.surfaceSecondary
+        detailsCard.layer.cornerRadius = 10
+        detailsCard.layer.cornerCurve = .continuous
+        detailsCard.layer.borderWidth = 0.5
+        detailsCard.translatesAutoresizingMaskIntoConstraints = false
+
+        detailsLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         detailsLabel.textColor = .secondaryLabel
         detailsLabel.numberOfLines = 0
         detailsLabel.accessibilityIdentifier = "metrics-panel-details"
+        detailsLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        var b1 = UIButton.Configuration.tinted()
-        b1.title = "Scrub WAL"
-        b1.buttonSize = .mini
-        scrubButton.configuration = b1
+        detailsCard.addSubview(detailsLabel)
+        NSLayoutConstraint.activate([
+            detailsLabel.topAnchor.constraint(equalTo: detailsCard.topAnchor, constant: 9),
+            detailsLabel.bottomAnchor.constraint(equalTo: detailsCard.bottomAnchor, constant: -9),
+            detailsLabel.leadingAnchor.constraint(equalTo: detailsCard.leadingAnchor, constant: 10),
+            detailsLabel.trailingAnchor.constraint(equalTo: detailsCard.trailingAnchor, constant: -10),
+        ])
+
+        configureActionPill(scrubButton, title: "Scrub WAL", symbol: "sparkles", tint: WovraTheme.accent)
         scrubButton.addTarget(self, action: #selector(tappedScrub), for: .touchUpInside)
 
-        var b2 = UIButton.Configuration.tinted()
-        b2.title = "翻页至缺页"
-        b2.buttonSize = .mini
-        jumpGapButton.configuration = b2
+        configureActionPill(jumpGapButton, title: "翻页至缺页", symbol: "arrow.up.to.line", tint: WovraTheme.amber)
         jumpGapButton.addTarget(self, action: #selector(tappedJumpGap), for: .touchUpInside)
 
-        var b3 = UIButton.Configuration.tinted()
-        b3.title = "10次翻页测漂移"
-        b3.buttonSize = .mini
-        benchButton.configuration = b3
+        configureActionPill(benchButton, title: "10次翻页测漂移", symbol: "gauge.with.needle", tint: WovraTheme.pending)
         benchButton.addTarget(self, action: #selector(tappedBench), for: .touchUpInside)
 
         let actionRow = UIStackView(arrangedSubviews: [scrubButton, jumpGapButton, benchButton, UIView()])
         actionRow.axis = .horizontal
         actionRow.spacing = 6
+        actionRow.alignment = .center
+        scrubButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        jumpGapButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        benchButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         detailStack.axis = .vertical
         detailStack.spacing = 8
         detailStack.isLayoutMarginsRelativeArrangement = true
-        detailStack.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 10, right: 12)
-        detailStack.addArrangedSubview(detailsLabel)
+        detailStack.layoutMargins = UIEdgeInsets(top: 0, left: 10, bottom: 10, right: 10)
+        detailStack.addArrangedSubview(dividerView)
+        detailStack.addArrangedSubview(detailsCard)
         detailStack.addArrangedSubview(actionRow)
         detailStack.isHidden = true
 
         let root = UIStackView(arrangedSubviews: [headerButton, detailStack])
         root.axis = .vertical
         root.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(root)
+        cardView.addSubview(root)
 
         NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo: topAnchor),
-            root.bottomAnchor.constraint(equalTo: bottomAnchor),
-            root.leadingAnchor.constraint(equalTo: leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: trailingAnchor),
+            cardView.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            cardView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            cardView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            cardView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+
+            root.topAnchor.constraint(equalTo: cardView.topAnchor),
+            root.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
+            root.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
         ])
+
+        updateBorderColors()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: MetricsPanelView, _) in
+            self.updateBorderColors()
+        }
 
         refresh()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private func configureActionPill(_ button: UIButton, title: String, symbol: String, tint: UIColor) {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .mini
+        cfg.baseForegroundColor = tint
+        cfg.baseBackgroundColor = tint
+        cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
+        cfg.imagePadding = 3.5
+        cfg.titleLineBreakMode = .byClipping
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8)
+        cfg.attributedTitle = AttributedString(
+            title,
+            attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 10.5, weight: .semibold)])
+        )
+        button.configuration = cfg
+    }
+
+    private func updateBorderColors() {
+        let hairline = WovraTheme.hairline.resolvedColor(with: traitCollection).cgColor
+        cardView.layer.borderColor = hairline
+        detailsCard.layer.borderColor = hairline
+    }
+
+    func setExpanded(_ expanded: Bool) {
+        guard isExpanded != expanded else { return }
+        isExpanded = expanded
+        detailStack.isHidden = !isExpanded
+        refresh()
+    }
+
     func refresh() {
         let m = MetricsTracker.shared
-        let arrow = isExpanded ? "▾" : "▸"
         let coldStr = m.coldStartToFirstRowMs > 0 ? String(format: "%.1fms", m.coldStartToFirstRowMs) : "…"
         let memStr = String(format: "%.1fMiB", m.residentMemoryMiB)
-        headerButton.setTitle(
-            "\(arrow) \(m.syncStateLabel) · 首行 \(coldStr) · 待发 \(m.pendingOutboxCount) · 内存 \(memStr)",
-            for: .normal
+        headerSummaryLabel.text = "\(m.syncStateLabel) · 首行 \(coldStr) · 待发 \(m.pendingOutboxCount) · 内存 \(memStr)"
+
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        chevronIcon.image = UIImage(
+            systemName: isExpanded ? "chevron.down" : "chevron.right",
+            withConfiguration: chevronCfg
         )
+        headerIcon.tintColor = isExpanded ? WovraTheme.accent : .tertiaryLabel
 
         let pageP50 = m.percentile(m.pageUpDurationsMs, p: 0.5).map { String(format: "%.2fms", $0) } ?? "—"
         let pageLast = m.pageUpDurationsMs.last.map { String(format: "%.2fms", $0) } ?? "—"
@@ -117,7 +224,7 @@ final class MetricsPanelView: UIView {
             lastSyncStr = "从未"
         }
 
-        detailsLabel.text = """
+        let rawDetails = """
         目标机型基线: iPhone 18 Pro Max | 当前: \(m.deviceLabel)
         冷启→首行可点: \(String(format: "%.1fms", m.coldStartToFirstRowMs)) (进程启动 \(String(format: "%.1fms", m.processToFirstRowMs)) / 预算 ≤800ms)
         分解: 拷贝 \(String(format: "%.1fms", m.dbCopyMs)) | 开库 \(String(format: "%.2fms", m.dbOpenMs)) | 首页60 FFI \(String(format: "%.2fms", m.firstPageFfiMs)) (总 \(String(format: "%.2fms", m.firstPageTotalMs)))
@@ -128,6 +235,28 @@ final class MetricsPanelView: UIView {
         库与缓存: max_ord \(m.maxOrd) | 缺页段 \(m.gapCount) | 高度缓存 \(m.heightCacheCount) | 内存 \(memStr) (预算 ≤250MiB)
         文件保护: \(m.fileProtectionSummary) | DB \(Self.fmtBytes(m.dbBytes)) · Scrub: \(scrubStr)
         """
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3.5
+        let attr = NSMutableAttributedString(
+            string: rawDetails,
+            attributes: [
+                .font: UIFont.monospacedSystemFont(ofSize: 10.5, weight: .regular),
+                .foregroundColor: UIColor.secondaryLabel,
+                .paragraphStyle: paragraph,
+            ]
+        )
+        let nsRaw = rawDetails as NSString
+        for prefix in ["目标机型基线:", "冷启→首行可点:", "分解:", "向上翻页", "待发提交", "M2 同步:", "M2 网络:", "库与缓存:", "文件保护:"] {
+            let range = nsRaw.range(of: prefix)
+            if range.location != NSNotFound {
+                attr.addAttributes([
+                    .font: UIFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold),
+                    .foregroundColor: UIColor.label,
+                ], range: range)
+            }
+        }
+        detailsLabel.attributedText = attr
     }
 
     @objc private func toggleExpanded() {
