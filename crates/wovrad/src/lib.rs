@@ -22,6 +22,8 @@ mod provider_auth;
 mod pty_manager;
 mod redaction;
 mod role;
+mod team_orchestrator;
+mod team_store;
 mod transport;
 mod turns;
 mod v2_rpc;
@@ -368,6 +370,8 @@ impl DaemonState {
         let events = Arc::new(EventBus::with_instance(daemon_instance_id.clone()));
         let v2_store =
             Arc::new(v2_store::V2Store::open_bound(&state_root, &binding, workspace_dir.as_deref())?);
+        let team_store = Arc::new(team_store::TeamStore::open_bound(&state_root, &binding)?);
+        let team_worktree_root = binding.workbench_dir(&state_root).join("team-worktrees");
         let presence = Arc::new(presence::SessionPresenceLeaseManager::new(Arc::clone(&events)));
         let (mut settings, credentials, providers) = match config.agents {
             Some(host) => {
@@ -413,6 +417,8 @@ impl DaemonState {
         };
         let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
             store: v2_store,
+            team_store,
+            team_worktree_root,
             events: Arc::clone(&events),
             client: Arc::clone(&client),
             m1: m1.clone(),
@@ -614,6 +620,7 @@ impl DaemonState {
             })
             .collect();
         active.extend(m3_blockers);
+        active.extend(self.v2.active_team_blockers()?);
         Ok(active)
     }
 

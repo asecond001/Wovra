@@ -20,6 +20,12 @@ use crate::local_v1::LocalEvent;
 pub const READY: &str = "stream.ready";
 /// Events were lost, or the daemon is another one than before. The client has to reload.
 pub const GAP: &str = "stream.gap";
+/// Multi-agent team lifecycle update.
+pub const TEAM_UPDATED: &str = "team.updated";
+/// Individual team worker state update.
+pub const TEAM_WORKER_UPDATED: &str = "team.worker.updated";
+/// Real-time worker message, progress, or user steer record.
+pub const TEAM_WORKER_MESSAGE: &str = "team.worker.message";
 
 const CHANNEL: usize = 512;
 /// What a client that comes back can still be told about.

@@ -20,6 +20,11 @@ use crate::{
     provider_auth::ProviderAuthManager,
     pty_manager::PtyManager,
     role::DaemonRoleMode,
+    team_orchestrator::{
+        CreateTeamInput, PlanParseInput, RoleBindingInput, SaveTemplateRequest, TeamOrchestrator,
+        TeamOrchestratorParts, UserDecisionKind,
+    },
+    team_store::TeamStore,
     turns::{RunnerParts, TurnRunner},
     v2_store::{
         ApprovalDecision, ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, NewHandoff,
@@ -62,6 +67,20 @@ pub fn is_slow(method: &str) -> bool {
             | "v2.worker.create"
             | "v2.pty.spawn"
             | "v2.pty.kill"
+            | "v2.team.templates.list"
+            | "v2.team.templates.save"
+            | "v2.team.templates.delete"
+            | "v2.team.plan.parse"
+            | "v2.team.create"
+            | "v2.team.get"
+            | "v2.team.list"
+            | "v2.team.worker.messages"
+            | "v2.team.worker.steer"
+            | "v2.team.worker.pause"
+            | "v2.team.worker.discard"
+            | "v2.team.user_decision"
+            | "v2.team.approve_integration"
+            | "v2.team.cancel"
     )
 }
 
@@ -71,6 +90,8 @@ const SWITCH_ATTEMPTS: usize = 4;
 /// What the manager works with, made by the daemon.
 pub struct Parts {
     pub store: Arc<V2Store>,
+    pub team_store: Arc<TeamStore>,
+    pub team_worktree_root: PathBuf,
     pub events: Arc<EventBus>,
     pub client: Arc<WovraClient>,
     pub m1: Option<Arc<M1Engine>>,
@@ -93,6 +114,8 @@ pub struct V2Manager {
     m1: Option<Arc<M1Engine>>,
     /// Answers messages here. `None` where the Home is another computer.
     turns: Option<Arc<TurnRunner>>,
+    /// Multi-agent team orchestrator. `None` where the Home is another computer.
+    teams: Option<Arc<TeamOrchestrator>>,
     /// Opens tunnels and brokers, and keeps them open for as long as the daemon runs.
     egress: Option<Arc<EgressManager>>,
     /// The memory revision waiting handoffs were last compared with.
@@ -117,6 +140,18 @@ impl V2Manager {
                 workspace_dir: p.workspace_dir.clone(),
             }))
         });
+        let teams = p.m1.as_ref().map(|m1| {
+            Arc::new(TeamOrchestrator::new(TeamOrchestratorParts {
+                team_store: Arc::clone(&p.team_store),
+                v2_store: Arc::clone(&p.store),
+                events: Arc::clone(&p.events),
+                m1: Arc::clone(m1),
+                providers: Arc::clone(&p.providers),
+                catalog: Arc::clone(&catalog),
+                egress: p.egress.clone(),
+                worktree_root: p.team_worktree_root,
+            }))
+        });
         Self {
             pty: Arc::new(PtyManager::new(Arc::clone(&p.events))),
             store: p.store,
@@ -127,6 +162,7 @@ impl V2Manager {
             client: p.client,
             m1: p.m1,
             turns,
+            teams,
             egress: p.egress,
             memory_seen: std::sync::Mutex::default(),
             role_mode: p.role_mode,
@@ -134,13 +170,21 @@ impl V2Manager {
         }
     }
 
-    /// Goes on with messages from before a restart, once the engine has done the same.
+    /// Goes on with messages and multi-agent teams from before a restart, once the engine has done the same.
     pub fn resume_turns(&self) -> Result<(), M1Error> {
-        self.turns.as_ref().map_or(Ok(()), TurnRunner::resume)
+        self.turns.as_ref().map_or(Ok(()), TurnRunner::resume)?;
+        self.teams.as_ref().map_or(Ok(()), TeamOrchestrator::resume)
+    }
+
+    pub fn active_team_blockers(&self) -> Result<Vec<Value>, M1Error> {
+        self.teams.as_ref().map_or(Ok(Vec::new()), |t| t.active_update_blockers())
     }
 
     pub fn shutdown(&self) {
         if let Some(t) = &self.turns {
+            t.close();
+        }
+        if let Some(t) = &self.teams {
             t.close();
         }
         self.pty.shutdown_all();
@@ -364,6 +408,11 @@ impl V2Manager {
         self.m1.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no workspace engine"))
     }
 
+    fn team_orchestrator(&self, method: &str) -> Result<&Arc<TeamOrchestrator>, M1Error> {
+        self.role_mode.check_local_home(method)?;
+        self.teams.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no team orchestrator"))
+    }
+
     /// Changes what a session runs with. The handoff is written for exactly the state that is
     /// replaced; if that changes meanwhile, everything is prepared again.
     fn switch_runtime(
@@ -579,6 +628,13 @@ impl V2Manager {
                     None => (change()?, 0),
                 };
                 if before != project.policy_version {
+                    if let Some(teams) = &self.teams {
+                        teams.on_project_policy_changed(
+                            &project.project_id,
+                            project.policy_version,
+                            project.is_strict(),
+                        );
+                    }
                     self.events.emit("approval.changed", json!({ "project_id": project.project_id }));
                 }
                 self.events.emit(
@@ -594,6 +650,9 @@ impl V2Manager {
                 // Both stay closed until the project is gone.
                 let _stopped = self.turns.as_ref().map(|t| t.close_sessions(&sessions)).transpose()?;
                 let _cut = self.egress.as_ref().map(|e| e.close_project(&a.project_id)).transpose()?;
+                if let Some(teams) = &self.teams {
+                    teams.on_project_removed(&a.project_id);
+                }
                 self.pty.kill_project(&a.project_id);
                 let removed = self.store.remove_project(&a.project_id)?;
                 if let Some(m1) = &self.m1 {
@@ -789,7 +848,11 @@ impl V2Manager {
                 self.engine(method)?;
                 let turns =
                     self.turns.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no engine"))?;
-                Ok(json!({ "approval": turns.decide(&d)? }))
+                let approval = turns.decide(&d)?;
+                if let Some(teams) = &self.teams {
+                    teams.on_approval_decided(&approval, d.approve);
+                }
+                Ok(json!({ "approval": approval }))
             }
 
             // ---------------------------------------------------------- Work in a project
@@ -988,6 +1051,95 @@ impl V2Manager {
                 self.role_mode.check_local_home(method)?;
                 let _: Nothing = parse_args(params)?;
                 Ok(json!({ "ptys": self.pty.list() }))
+            }
+
+            // ---------------------------------------------------------- Multi-Agent Teams
+            "v2.team.templates.list" => {
+                let a: TeamTemplatesListArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                Ok(json!({ "templates": orch.list_templates(a.project_id.as_deref())? }))
+            }
+            "v2.team.templates.save" => {
+                let a: TeamTemplateSaveArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let tpl = orch.save_template(SaveTemplateRequest {
+                    template_id: a.template_id,
+                    project_id: a.project_id,
+                    name: a.name,
+                    description: a.description.unwrap_or_default(),
+                    role_bindings: a.role_bindings,
+                    loop_policy: a.loop_policy,
+                    max_review_rounds: a.max_review_rounds,
+                })?;
+                Ok(json!({ "template": tpl }))
+            }
+            "v2.team.templates.delete" => {
+                let a: TeamTemplateDeleteArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let deleted = orch.delete_template(&a.template_id, a.project_id.as_deref())?;
+                Ok(json!({ "template_id": a.template_id, "deleted": deleted }))
+            }
+            "v2.team.plan.parse" => {
+                let a: PlanParseInput = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                Ok(serde_json::to_value(orch.parse_plan(&a)?)?)
+            }
+            "v2.team.create" => {
+                let a: CreateTeamInput = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.create_team(a)
+            }
+            "v2.team.get" => {
+                let a: TeamIdArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.get_team(&a.team_id)
+            }
+            "v2.team.list" => {
+                let a: TeamListArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let teams =
+                    orch.list_teams(a.project_id.as_deref(), a.session_id.as_deref(), a.limit.unwrap_or(50))?;
+                Ok(json!({ "teams": teams }))
+            }
+            "v2.team.worker.messages" => {
+                let a: TeamWorkerMessagesArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let messages = orch.list_worker_messages(&a.worker_id, a.after_id, a.limit.unwrap_or(200))?;
+                Ok(json!({ "worker_id": a.worker_id, "messages": messages }))
+            }
+            "v2.team.worker.steer" => {
+                let a: TeamWorkerSteerArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.steer_worker(&a.worker_id, &a.message)
+            }
+            "v2.team.worker.pause" => {
+                let a: TeamWorkerPauseArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let worker = orch.pause_worker(&a.worker_id, a.resume)?;
+                Ok(json!({ "worker": worker }))
+            }
+            "v2.team.worker.discard" => {
+                let a: TeamWorkerDiscardArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.discard_worker(&a.worker_id, a.reason.as_deref())
+            }
+            "v2.team.user_decision" => {
+                let a: TeamUserDecisionArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let team =
+                    orch.user_decision(&a.team_id, a.decision, a.feature_id.as_deref(), a.note.as_deref())?;
+                Ok(json!({ "team": team }))
+            }
+            "v2.team.approve_integration" => {
+                let a: TeamApproveIntegrationArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.approve_integration(&a.team_id, &a.candidate_sha, &a.expected_target_sha)
+            }
+            "v2.team.cancel" => {
+                let a: TeamCancelArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let team = orch.cancel_team(&a.team_id, a.reason.as_deref())?;
+                Ok(json!({ "team": team }))
             }
 
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
@@ -1335,4 +1487,112 @@ struct PtyIdArgs {
     pty_id: String,
     #[serde(default)]
     project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamTemplatesListArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamTemplateSaveArgs {
+    #[serde(default)]
+    template_id: Option<String>,
+    project_id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    role_bindings: std::collections::BTreeMap<String, RoleBindingInput>,
+    #[serde(default)]
+    loop_policy: Option<String>,
+    #[serde(default)]
+    max_review_rounds: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamTemplateDeleteArgs {
+    template_id: String,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamIdArgs {
+    team_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamListArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerMessagesArgs {
+    worker_id: String,
+    #[serde(default)]
+    after_id: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerSteerArgs {
+    worker_id: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerPauseArgs {
+    worker_id: String,
+    #[serde(default)]
+    resume: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerDiscardArgs {
+    worker_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamUserDecisionArgs {
+    team_id: String,
+    decision: UserDecisionKind,
+    #[serde(default)]
+    feature_id: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamApproveIntegrationArgs {
+    team_id: String,
+    candidate_sha: String,
+    expected_target_sha: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamCancelArgs {
+    team_id: String,
+    #[serde(default)]
+    reason: Option<String>,
 }

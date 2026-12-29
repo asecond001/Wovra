@@ -26,7 +26,16 @@ use wovra_m1::{
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 const FILE_NAME: &str = "workbench_v2.db";
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+
+const TEAM_WORKTREES_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS v2_team_worktrees (
+    worktree_path TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES v2_projects(project_id) ON DELETE CASCADE,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_project ON v2_team_worktrees(project_id);
+";
 
 const HANDOFF_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS v2_handoff_packets (
@@ -686,7 +695,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
             format!("{FILE_NAME} has schema {version}, expected {SCHEMA_VERSION}"),
         ));
     }
-    if version < SCHEMA_VERSION {
+    if version < 4 {
         // Whoever was signed in first used to count as the owner of a list. That proves nothing.
         tx.execute_batch("DROP TABLE IF EXISTS v2_model_list_owner;")?;
         tx.execute_batch(SCHEMA_SQL)?;
@@ -767,6 +776,9 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
                (SELECT turn_id FROM v2_approvals WHERE state = 'pending' AND turn_id IS NOT NULL);
              DELETE FROM v2_session_history;",
         )?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.execute_batch(TEAM_WORKTREES_TABLE)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     tx.commit()?;
@@ -1118,16 +1130,45 @@ impl V2Store {
         Ok(v.map(|v| v.max(0) as u64))
     }
 
-    /// The projects in use that work in `path`: it is their directory, or the worktree of one of
-    /// their sessions.
+    /// The projects in use that work in `path`: it is their directory, the worktree of one of
+    /// their sessions, or an isolated team worker worktree.
     fn projects_at(&self, path: &Path) -> Result<Vec<ProjectRecord>, M1Error> {
         let conn = self.db();
         let mut stmt = conn.prepare(&format!(
             "SELECT {PROJECT_COLUMNS} FROM v2_projects WHERE archived = 0 AND (repo_path = ?1 OR project_id IN
-               (SELECT project_id FROM v2_sessions WHERE worktree_path = ?1))"
+               (SELECT project_id FROM v2_sessions WHERE worktree_path = ?1) OR project_id IN
+               (SELECT project_id FROM v2_team_worktrees WHERE worktree_path = ?1))"
         ))?;
         let rows = stmt.query_map([path.display().to_string()], map_project_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Registers an isolated git worktree owned by a multi-agent team worker under `project_id`,
+    /// so `EgressManager` and `M1Engine` enforce the exact policy of that project on it.
+    pub fn register_team_worktree(&self, project_id: &str, worktree_path: &Path) -> Result<(), M1Error> {
+        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let now = now_wall_ms() as i64;
+        self.write(|tx| {
+            let _ = project_in(tx, project_id)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO v2_team_worktrees (worktree_path, project_id, created_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![canon.display().to_string(), project_id, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Unregisters an isolated team worktree after discard, cancellation, or cleanup.
+    pub fn unregister_team_worktree(&self, worktree_path: &Path) -> Result<(), M1Error> {
+        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM v2_team_worktrees WHERE worktree_path = ?1 OR worktree_path = ?2",
+                params![worktree_path.display().to_string(), canon.display().to_string()],
+            )?;
+            Ok(())
+        })
     }
 
     /// The one project at `path`. Only for finding out whose a new task is; afterwards the task
