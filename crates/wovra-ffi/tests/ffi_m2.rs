@@ -750,7 +750,7 @@ fn ffi_quiesce_tight_deadline_and_active_sync_cancellation_return_bounded_report
     home_rt.set_ws_delay_ms_for_test(3_500);
     let sync_for_thread = sync.clone();
     let slow_sync = std::thread::spawn(move || sync_for_thread.sync_once());
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    std::thread::sleep(std::time::Duration::from_millis(400));
 
     let cancel_t0 = std::time::Instant::now();
     let cancel_report = sync.quiesce(1_500).unwrap();

@@ -1185,7 +1185,17 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// P1 #1: Durable `FileRouteMetadataStore` persists rotation & pinned pubkey BEFORE ACK,
+/// The durable metadata store this platform supports: `FileRouteMetadataStore` replaces files
+/// atomically on Unix only and refuses to save elsewhere, where `SqliteRouteMetadataStore` is used.
+fn durable_store(dir: &std::path::Path) -> Arc<dyn RouteMetadataStore> {
+    if cfg!(unix) {
+        Arc::new(FileRouteMetadataStore::open(dir).unwrap())
+    } else {
+        Arc::new(SqliteRouteMetadataStore::open(dir.join("routes.db")).unwrap())
+    }
+}
+
+/// P1 #1: Durable route metadata store persists rotation & pinned pubkey BEFORE ACK,
 /// replays `durable_ack_id` idempotently on lost-ACK retry, survives full server restart &
 /// hibernation wake with valid overlap, and rejects expired overlap windows.
 #[tokio::test]
@@ -1199,8 +1209,8 @@ async fn p1_1_durable_rotation_metadata_restart_overlap_and_idempotent_retry() {
     let (dev_gen2_secret, dev_gen2_rec) =
         TicketIssuer::issue_device_ticket("dev-dur-gen2", 2, None, 4).unwrap();
 
-    // Server instance #1 backed by atomic FileRouteMetadataStore.
-    let store1 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    // Server instance #1 backed by the durable metadata store.
+    let store1 = durable_store(&tmp.0);
     let server1 = RelayServer::bind(
         loopback(),
         RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store1, ..RelayServerConfig::default() },
@@ -1230,7 +1240,7 @@ async fn p1_1_durable_rotation_metadata_restart_overlap_and_idempotent_retry() {
     drop(server1);
 
     // Server instance #2 opens the SAME durable metadata directory.
-    let store2 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    let store2 = durable_store(&tmp.0);
     let server2 = RelayServer::bind(
         loopback(),
         RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store2, ..RelayServerConfig::default() },
@@ -2258,7 +2268,7 @@ async fn r2_p1_2_immutable_rotation_receipt_replay_after_expiry_and_ack_gen_mism
     let (gen2_secret, gen2_rec) = TicketIssuer::issue_device_ticket("dev-rcpt-g2", 2, None, 4).unwrap();
 
     // Server #1: rotate 1 -> 2 with short 120ms overlap window, then shut down.
-    let store1 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    let store1 = durable_store(&tmp.0);
     let server1 = RelayServer::bind(
         loopback(),
         RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store1, ..RelayServerConfig::default() },
@@ -2279,7 +2289,7 @@ async fn r2_p1_2_immutable_rotation_receipt_replay_after_expiry_and_ack_gen_mism
     // Wait strictly past overlap deadline before restarting Server #2!
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let store2 = Arc::new(FileRouteMetadataStore::open(&tmp.0).unwrap());
+    let store2 = durable_store(&tmp.0);
     let server2 = RelayServer::bind(
         loopback(),
         RelayServerConfig { mux: mux_cfg.clone(), metadata_store: store2, ..RelayServerConfig::default() },

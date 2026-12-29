@@ -635,7 +635,9 @@ mod tests {
             let elapsed_past_deadline = deadline.elapsed();
             let _ = release.send(());
             assert!(fault.is_some());
-            assert!(elapsed_past_deadline < Duration::from_millis(100), "{elapsed_past_deadline:?}");
+            // The group signal stays blocked for 3 s, so waiting for it would be far over this. The
+            // allowance is for a busy machine waking this thread late, not for work past the deadline.
+            assert!(elapsed_past_deadline < Duration::from_secs(1), "{elapsed_past_deadline:?}");
             if fail_registration {
                 let failure = out.unwrap_err();
                 assert!(matches!(failure.exit_proof, Some(ProcessExitProof::Indeterminate { .. })));

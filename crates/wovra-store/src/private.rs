@@ -27,7 +27,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
@@ -1159,7 +1159,8 @@ impl PrivateMemoryDb {
                 "post-VACUUM wal_checkpoint(TRUNCATE) blocked during key destruction".into(),
             ));
         }
-        File::open(&self.path)?.sync_all()?;
+        // Windows refuses to flush a read-only handle (`ERROR_ACCESS_DENIED`).
+        OpenOptions::new().read(true).write(true).open(&self.path)?.sync_all()?;
         if self.destroy_fault == Some(PrivateDestroyFault::AfterStep3Vacuum) {
             return Err(StoreError::Crashed(crate::Fault::AfterCommit));
         }

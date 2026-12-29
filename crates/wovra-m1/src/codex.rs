@@ -1219,28 +1219,31 @@ mod tests {
             .unwrap_err();
         assert_eq!(fence_err.code(), ErrorCode::PolicyDenied);
 
-        let (cmd, secrets, _last) = adapter
-            .prepare_launch(&CodexLaunchSpec {
-                bin: &codex_bin,
-                work: &work,
-                private: &private,
-                allowed_write: &["a.txt".into()],
-                model: Some("gpt-5.4"),
-                timeout: Duration::from_secs(30),
-                attempt: Some(&good_attempt),
-                egress_override: None,
-                accesses_buddy_private: true, // BrokeredStrict permits BuddyPrivate memory (U2)
-            })
-            .unwrap();
+        let launch = adapter.prepare_launch(&CodexLaunchSpec {
+            bin: &codex_bin,
+            work: &work,
+            private: &private,
+            allowed_write: &["a.txt".into()],
+            model: Some("gpt-5.4"),
+            timeout: Duration::from_secs(30),
+            attempt: Some(&good_attempt),
+            egress_override: None,
+            accesses_buddy_private: true, // BrokeredStrict permits BuddyPrivate memory (U2)
+        });
+        // Without a verified OS sandbox (e.g. Windows) even an authorized launch MUST be refused.
+        if !isolation::available() {
+            assert_eq!(launch.unwrap_err().code(), ErrorCode::IsolationUnavailable);
+            assert!(!private.join("home/auth.json").exists());
+            handle.shutdown();
+            return;
+        }
+        let (cmd, secrets, _last) = launch.unwrap();
 
         // P0 #3: Verify Codex is launched inside sandbox-exec with broker-only network (no general TCP)!
-        if isolation::available() {
-            assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/sandbox-exec"));
-            let args_joined: String =
-                cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
-            assert!(args_joined.contains("(deny network-outbound)"), "{args_joined}");
-            assert!(!args_joined.contains("(allow network-outbound (remote tcp))"), "{args_joined}");
-        }
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/sandbox-exec"));
+        let args_joined: String = cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        assert!(args_joined.contains("(deny network-outbound)"), "{args_joined}");
+        assert!(!args_joined.contains("(allow network-outbound (remote tcp))"), "{args_joined}");
 
         // ZERO auth.json in sandbox private home!
         assert!(!private.join("home/auth.json").exists(), "BrokeredStrict MUST NEVER write auth.json");
@@ -1451,19 +1454,24 @@ mod tests {
         auth_private_flag.store(false, Ordering::SeqCst);
 
         // Standard task without BuddyPrivate succeeds with stripped access token ONLY.
-        let (cmd, secrets, _) = adapter
-            .prepare_launch(&CodexLaunchSpec {
-                bin: &codex_bin,
-                work: &work,
-                private: &private,
-                allowed_write: &["a.txt".into()],
-                model: None,
-                timeout: Duration::from_secs(30),
-                attempt: Some(&attempt),
-                egress_override: None,
-                accesses_buddy_private: false,
-            })
-            .unwrap();
+        let launch = adapter.prepare_launch(&CodexLaunchSpec {
+            bin: &codex_bin,
+            work: &work,
+            private: &private,
+            allowed_write: &["a.txt".into()],
+            model: None,
+            timeout: Duration::from_secs(30),
+            attempt: Some(&attempt),
+            egress_override: None,
+            accesses_buddy_private: false,
+        });
+        // Without a verified OS sandbox (e.g. Windows) even an authorized launch MUST be refused.
+        if !isolation::available() {
+            assert_eq!(launch.unwrap_err().code(), ErrorCode::IsolationUnavailable);
+            assert!(!private.join("home/auth.json").exists());
+            return;
+        }
+        let (cmd, secrets, _) = launch.unwrap();
         let written = fs::read_to_string(private.join("home/auth.json")).unwrap();
         assert!(written.contains("sub-access-123"));
         assert!(

@@ -177,6 +177,9 @@ async fn stock_runner_and_sync_client_authorize_one_canonical_external_request()
     );
     let reviewer = SyncClient::connect(replica, reviewer_id, "main".into()).await.unwrap();
     let isolation = probe_platform_isolation(IsolationLevel::Worktree, None);
+    // The executor runs no local command, so the task asks only for what this host verified. An
+    // unverified platform (Windows) honestly reports `none` and never gets the `worktree` default.
+    let isolation_level = isolation.isolation_level;
     let (results_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
     let mut config = RunnerConfig::new(
         "stock-runner",
@@ -202,6 +205,7 @@ async fn stock_runner_and_sync_client_authorize_one_canonical_external_request()
         .submit_m3_task(
             serde_json::from_value(serde_json::json!({
                 "session": "main", "prompt": "Call a reviewed endpoint", "task_id": "live-effect-task",
+                "min_isolation_level": isolation_level,
                 "allowed_paths": ["hello.txt"], "repo_baseline": "1".repeat(40), "verify_cmd": "true",
             }))
             .unwrap(),
