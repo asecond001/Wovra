@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { M1Overview, MemoryEntry, MemoryScopeInput } from "../shared/types";
 import { errorText } from "./errors";
 import { usePages } from "./pages";
+import "./panels.css";
 
 type ScopeKind = MemoryScopeInput["kind"];
 
@@ -12,6 +13,21 @@ export interface MemoryForm {
 }
 
 export const EMPTY_MEMORY_FORM: MemoryForm = { scope: "project", title: "", content: "" };
+
+const SCOPE_NAME: Record<string, string> = {
+  project: "项目域",
+  buddy_private: "伙伴私密域",
+  user: "用户域",
+  task_note: "任务笔记",
+};
+
+const PROPOSAL_STATUS: Record<string, { text: string; tone: string }> = {
+  pending: { text: "待审", tone: "warn" },
+  approved: { text: "已批准", tone: "ok" },
+  rejected: { text: "已拒绝", tone: "err" },
+  tombstoned: { text: "已删除", tone: "idle" },
+  deduplicated: { text: "已去重", tone: "idle" },
+};
 
 interface Expiring {
   expires_at_ms: number | null;
@@ -274,11 +290,12 @@ export function MemoryPanel({
     });
 
   return (
-    <div className="scroll-pane">
-      <div className="sub-card">
-        <div className="sub-title">提交记忆提案（三域隔离 + 自动去重 + 用户确认）</div>
-        <div className="form-row">
+    <div className="wv wv-scroll">
+      <div className="wv-card wv-stack">
+        <label className="wv-scope">
+          <span className="wv-title">记忆域</span>
           <select
+            className="wv-input"
             aria-label="记忆域"
             value={form.scope}
             onChange={(e) => onForm({ ...form, scope: e.target.value as ScopeKind })}
@@ -287,54 +304,81 @@ export function MemoryPanel({
             <option value="buddy_private">伙伴私密域 ({buddyId})</option>
             <option value="user">用户域</option>
           </select>
-          <input
-            value={form.title}
-            maxLength={200}
-            aria-label="提案标题"
-            onChange={(e) => onForm({ ...form, title: e.target.value })}
-            placeholder="标题（例如：合入前必须跑组合测试）"
-          />
-        </div>
-        <div className="form-row">
-          <input
-            value={form.content}
-            maxLength={8000}
-            aria-label="提案正文"
-            onChange={(e) => onForm({ ...form, content: e.target.value })}
-            placeholder="记忆正文（支持中文）"
-          />
-          <button
-            className="primary"
-            disabled={busy || !form.content.trim()}
-            onClick={() => void propose()}
-          >
-            提议
-          </button>
-        </div>
-        <div className="form-row">
-          <input
-            value={keyword}
-            maxLength={200}
-            aria-label="检索关键词"
-            onChange={(e) => setKeyword(e.target.value)}
-            placeholder="在所选域内检索（可留空）"
-          />
-          <button disabled={busy} onClick={() => void search()}>
-            检索
-          </button>
-        </div>
-        {results && (
-          <div className="meta" data-memory-results={results.length}>
-            {results.length === 0
-              ? "没有匹配的记忆"
-              : results.map((m) => <div key={m.id}>{m.title}: {m.content}</div>)}
+          <span className="wv-note">三域互相隔离，提案与检索都只作用于所选域</span>
+        </label>
+        <hr className="wv-divider" />
+        <div className="wv-halves">
+          <div className="wv-stack">
+            <h4 className="wv-h4">提交提案</h4>
+            <input
+              className="wv-input"
+              value={form.title}
+              maxLength={200}
+              aria-label="提案标题"
+              onChange={(e) => onForm({ ...form, title: e.target.value })}
+              placeholder="标题，例如：合入前必须跑组合测试"
+            />
+            <div className="wv-inline">
+              <input
+                className="wv-input"
+                value={form.content}
+                maxLength={8000}
+                aria-label="提案正文"
+                onChange={(e) => onForm({ ...form, content: e.target.value })}
+                placeholder="记忆正文"
+              />
+              <button
+                className="wv-btn wv-primary"
+                disabled={busy || !form.content.trim()}
+                onClick={() => void propose()}
+              >
+                提议
+              </button>
+            </div>
+            <div className="wv-note">重复内容会自动去重；你批准之后才会入库。</div>
           </div>
-        )}
+          <div className="wv-stack">
+            <h4 className="wv-h4">检索记忆</h4>
+            <div className="wv-inline">
+              <input
+                className="wv-input"
+                value={keyword}
+                maxLength={200}
+                aria-label="检索关键词"
+                onChange={(e) => setKeyword(e.target.value)}
+                placeholder="关键词，可留空"
+              />
+              <button className="wv-btn" disabled={busy} onClick={() => void search()}>
+                检索
+              </button>
+            </div>
+            {results && (
+              <div className="wv-results wv-scrollable" data-memory-results={results.length}>
+                {results.length === 0 ? (
+                  <div className="wv-note">没有匹配的记忆</div>
+                ) : (
+                  results.map((m) => (
+                    <div key={m.id} className="wv-result">
+                      <strong>{m.title}</strong>: {m.content}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
-      <div className="pane-title">
-        提案 ({visibleProposals.length} 条，待审 {overview.pending_proposal_total} 条)
+      <div className="wv-sec">
+        <h3>记忆提案</h3>
+        <span className="wv-count">{visibleProposals.length}</span>
+        {overview.pending_proposal_total > 0 && (
+          <span className="wv-count" data-tone="warn">
+            待审 {overview.pending_proposal_total}
+          </span>
+        )}
       </div>
+      {visibleProposals.length === 0 && <div className="wv-empty">还没有记忆提案</div>}
       {visibleProposals.map(({ p, textKey, expired }) => {
         const erased = expired || (p.linked_memory_id !== null && gone.has(p.linked_memory_id));
         const content = erased
@@ -342,21 +386,42 @@ export function MemoryPanel({
           : p.content_truncated
             ? fullText[textKey]?.content
             : p.content;
+        const status = PROPOSAL_STATUS[p.status] ?? { text: p.status, tone: "idle" };
+        const body = content ?? `${p.content}…`;
         return (
-          <div key={p.id} className="sub-card" data-proposal={p.id}>
-            <div className="kv-row">
-              <strong>{expired ? "(已过期)" : (!erased && p.title) || "(已清除)"}</strong>
-              <span className={`badge status-${p.status}`}>{p.status}</span>
+          <div key={p.id} className="wv-card wv-stack" data-proposal={p.id}>
+            <div className="wv-card-head">
+              <div className="wv-title">
+                {expired ? "(已过期)" : (!erased && p.title) || "(已清除)"}
+              </div>
+              <span className="wv-pill" data-tone={status.tone} title={p.status}>
+                {status.text}
+              </span>
             </div>
-            <div className="card-body">{content ?? `${p.content}…`}</div>
-            <div className="meta">
-              域: {p.scope.kind} · 来源: {p.source} · 提出者: {p.proposed_by} · v{p.version} · 摘要{" "}
-              {p.content_digest.slice(0, 16) || "无"}
+            {body && <p className="wv-text">{body}</p>}
+            <div className="wv-tags">
+              <span className="wv-tag wv-role" title={p.scope.kind}>
+                {SCOPE_NAME[p.scope.kind] ?? p.scope.kind}
+              </span>
+              <span className="wv-tag">
+                <i>来源</i>
+                {p.source}
+              </span>
+              <span className="wv-tag">
+                <i>提出者</i>
+                {p.proposed_by}
+              </span>
+              <span className="wv-tag">v{p.version}</span>
+              <span className="wv-tag wv-code">
+                <i>摘要</i>
+                {p.content_digest.slice(0, 16) || "无"}
+              </span>
             </div>
             {p.status === "pending" && (
-              <div className="bubble-actions">
+              <div className="bubble-actions wv-actions">
                 {content === undefined && (
                   <button
+                    className="wv-btn"
                     disabled={busy}
                     onClick={() =>
                       void run("读取提案", async () => {
@@ -413,7 +478,7 @@ export function MemoryPanel({
                   批准入库
                 </button>
                 <button
-                  className="danger"
+                  className="wv-btn wv-danger"
                   disabled={busy}
                   onClick={() =>
                     void run("拒绝提案", async () => {
@@ -431,19 +496,25 @@ export function MemoryPanel({
         );
       })}
 
-      <div className="pane-title">
-        记忆 ({memories.length}
-        {older.done ? "" : "+"})
+      <div className="wv-sec">
+        <h3>已入库记忆</h3>
+        <span className="wv-count">
+          {memories.length}
+          {older.done ? "" : "+"}
+        </span>
       </div>
+      {memories.length === 0 && <div className="wv-empty">还没有记忆</div>}
       {memories.map((m) => {
         const deleted = m.deleted || m.logical_deleted || gone.has(m.id);
         return (
-          <div key={m.id} className="sub-card" data-memory={m.id}>
-            <div className="kv-row">
-              <strong>{deleted ? "(已删除的记忆)" : m.title || "(无标题)"}</strong>
+          <div key={m.id} className="wv-card wv-stack" data-memory={m.id}>
+            <div className="wv-card-head">
+              <div className="wv-title">
+                {deleted ? "(已删除的记忆)" : m.title || "(无标题)"}
+              </div>
               {!deleted && (
                 <button
-                  className="danger"
+                  className="wv-btn wv-sm wv-danger"
                   data-action="delete-memory"
                   disabled={busy}
                   onClick={() =>
@@ -462,9 +533,12 @@ export function MemoryPanel({
                 </button>
               )}
             </div>
-            <div className="meta">
-              域: {m.scope.kind} · v{m.version}
-              {!deleted && ` · ${m.content}`}
+            {!deleted && <p className="wv-text">{m.content}</p>}
+            <div className="wv-tags">
+              <span className="wv-tag wv-role" title={m.scope.kind}>
+                {SCOPE_NAME[m.scope.kind] ?? m.scope.kind}
+              </span>
+              <span className="wv-tag">v{m.version}</span>
             </div>
             {deleted && (
               <DeletionState memory={gone.has(m.id) ? { ...m, logical_deleted: true } : m} />
@@ -475,6 +549,7 @@ export function MemoryPanel({
 
       {!older.done && (
         <button
+          className="wv-btn wv-wide"
           data-action="more-memories"
           disabled={older.loading}
           onClick={() => older.loadMore(new Set(memories.map((m) => m.id)))}
@@ -483,12 +558,31 @@ export function MemoryPanel({
         </button>
       )}
 
-      <div className="pane-title">安全审计日志</div>
-      {overview.audit_log.slice(0, 40).map((a) => (
-        <div key={a.id} className="meta audit-line">
-          [{a.allowed ? "ALLOW" : "DENY"}] {a.actor} → {a.action} ({a.target}): {a.reason}
+      <div className="wv-sec">
+        <h3>安全审计日志</h3>
+      </div>
+      {overview.audit_log.length === 0 ? (
+        <div className="wv-empty">暂无审计记录</div>
+      ) : (
+        <div className="wv-card wv-flush">
+          {overview.audit_log.slice(0, 40).map((a) => (
+            <div key={a.id} className="wv-audit">
+              <span className="wv-pill" data-tone={a.allowed ? "ok" : "err"}>
+                {a.allowed ? "ALLOW" : "DENY"}
+              </span>
+              <div>
+                <div className="wv-mono">
+                  {a.actor} → {a.action} ({a.target})
+                </div>
+                <div className="wv-note">{a.reason}</div>
+              </div>
+              <time className="wv-note" title={new Date(a.at_ms).toLocaleString()}>
+                {new Date(a.at_ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}
+              </time>
+            </div>
+          ))}
         </div>
-      ))}
+      )}
     </div>
   );
 }
@@ -496,7 +590,7 @@ export function MemoryPanel({
 /** Unreadable and physically gone are different promises, so they are shown separately. */
 function DeletionState({ memory }: { memory: MemoryEntry }) {
   return (
-    <div className="perm-row">
+    <div className="wv-tags">
       <span className={`host-chip ${memory.logical_deleted ? "host-ok" : "host-error"}`}>
         {memory.logical_deleted ? "逻辑已删" : "逻辑删除未确认"}
       </span>

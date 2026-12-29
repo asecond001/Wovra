@@ -10,10 +10,13 @@ import type {
   M2SessionAccess,
 } from "../shared/types";
 import { errorText } from "./errors";
+import "./panels.css";
 import { encodeQr } from "./qr";
 
 const POLL_MS = 2_000;
 const INVITE_TTL_SECS = 120;
+/** From here on a countdown is shown as a warning. */
+const URGENT_MS = 30_000;
 
 const ROLE_OPTIONS: readonly { role: M2DeviceRole; label: string }[] = [
   { role: "read", label: "只读 (read)" },
@@ -40,15 +43,17 @@ interface DeviceAccessDraft {
 function formatCountdown(expiresAtMs: number | null, nowMs: number): {
   text: string;
   expired: boolean;
+  urgent: boolean;
 } {
-  if (expiresAtMs === null) return { text: "无期限", expired: false };
+  if (expiresAtMs === null) return { text: "无期限", expired: false, urgent: false };
   const rem = Math.ceil((expiresAtMs - nowMs) / 1000);
-  if (rem <= 0) return { text: "已过期", expired: true };
+  if (rem <= 0) return { text: "已过期", expired: true, urgent: false };
   const mins = Math.floor(rem / 60);
   const secs = rem % 60;
   return {
     text: mins > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${secs}s`,
     expired: false,
+    urgent: rem * 1000 <= URGENT_MS,
   };
 }
 
@@ -100,6 +105,31 @@ function describeApprovalError(err: unknown): string {
     return `审批已过期，无法执行：${raw}`;
   }
   return `审批操作失败：${raw}`;
+}
+
+function countdownChip(cd: { expired: boolean; urgent: boolean }, calm: string): string {
+  return `host-chip ${cd.expired ? "host-error" : cd.urgent ? "host-warn" : calm}`;
+}
+
+function SectionHead({ title, count }: { title: string; count?: number }) {
+  return (
+    <div className="wv-sec">
+      <h3>{title}</h3>
+      {count !== undefined && <span className="wv-count">{count}</span>}
+    </div>
+  );
+}
+
+function RolePills({ roles }: { roles: M2DeviceRole[] }) {
+  return (
+    <div className="wv-tags">
+      {roles.map((r) => (
+        <span key={r} className="wv-tag wv-role">
+          {r}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 export function DevicesPairingPanel({
@@ -396,18 +426,21 @@ export function DevicesPairingPanel({
     (isLoopbackAddr(home.pairing_addr) || isLoopbackAddr(home.sync_addr));
 
   return (
-    <div className="scroll-pane" data-panel="devices-pairing">
-      <div className="pane-title">M2 本机 Home 服务（mTLS 1.3 + 配对）</div>
+    <div className="wv wv-scroll" data-panel="devices-pairing">
+      <SectionHead title="本机 Home 服务" />
       {loadError && (
-        <div className="host-alert host-warn m2-inline-alert" data-m2="status-error" role="alert">
+        <div className="host-alert host-warn" data-m2="status-error" role="alert">
           <strong>M2 Home 状态不可用</strong>
           <span>{loadError}</span>
         </div>
       )}
 
-      <div className="sub-card" data-m2="home-card">
-        <div className="kv-row">
-          <span>服务状态</span>
+      <div className="wv-card wv-stack" data-m2="home-card">
+        <div className="wv-card-head">
+          <div className="wv-title">
+            <span className="wv-dot" data-tone={home?.running ? "ok" : "warn"} />
+            服务状态
+          </div>
           <span
             className={`host-chip ${home?.running ? "host-ok" : "host-warn"}`}
             data-m2="home-running"
@@ -415,26 +448,31 @@ export function DevicesPairingPanel({
             {home?.running ? "运行中" : "已停止"}
           </span>
         </div>
-        <div className="meta">
-          Home: <span data-m2="home-id">{home?.home_id || "—"}</span> · epoch{" "}
-          {home?.home_epoch ?? 0}
-        </div>
-        <div className="meta">
-          策略代次 policy_generation:{" "}
-          <strong data-m2="policy-generation">{home?.policy_generation ?? 0}</strong>
-        </div>
-        <div className="meta">
-          配对地址: <span data-m2="pairing-addr">{home?.pairing_addr ?? "未监听"}</span>
-        </div>
-        <div className="meta">
-          同步地址: <span data-m2="sync-addr">{home?.sync_addr ?? "未监听"}</span>
-        </div>
-        <div className="meta">
-          证书指纹: <span data-m2="home-cert-fp">{home?.home_cert_fp ?? "—"}</span>
-        </div>
+        <dl className="wv-kv">
+          <dt>Home</dt>
+          <dd className="wv-mono">
+            <span data-m2="home-id">{home?.home_id || "—"}</span> · epoch {home?.home_epoch ?? 0}
+          </dd>
+          <dt>配对地址</dt>
+          <dd className="wv-mono" data-m2="pairing-addr">
+            {home?.pairing_addr ?? "未监听"}
+          </dd>
+          <dt>同步地址</dt>
+          <dd className="wv-mono" data-m2="sync-addr">
+            {home?.sync_addr ?? "未监听"}
+          </dd>
+          <dt title="policy_generation">策略代次</dt>
+          <dd className="wv-mono" data-m2="policy-generation">
+            {home?.policy_generation ?? 0}
+          </dd>
+          <dt>证书指纹</dt>
+          <dd className="wv-mono" data-m2="home-cert-fp">
+            {home?.home_cert_fp ?? "—"}
+          </dd>
+        </dl>
 
         {loopbackOnly && (
-          <div className="host-alert host-warn m2-inline-alert" data-m2="loopback-warn" role="alert">
+          <div className="host-alert host-warn" data-m2="loopback-warn" role="alert">
             <span>
               当前仅监听回环地址；若需同一 Wi-Fi 手机扫码连接，请停止后配置本机 LAN 地址（如
               0.0.0.0 或局域网 IP）与固定端口。
@@ -443,40 +481,52 @@ export function DevicesPairingPanel({
         )}
 
         {!home?.running && (
-          <details className="m2-advanced" open>
-            <summary>局域网 (LAN) 绑定与端口配置（可选）</summary>
-            <div className="form-row">
-              <input
-                data-m2-input="bind-host"
-                aria-label="LAN 绑定主机"
-                value={bindHost}
-                onChange={(e) => setBindHost(e.target.value)}
-                placeholder="留空自动探测 LAN IP，或填 0.0.0.0 / 192.168.x.x"
-              />
-            </div>
-            <div className="form-row">
-              <input
-                data-m2-input="pairing-port"
-                aria-label="配对端口"
-                value={pairingPort}
-                onChange={(e) => setPairingPort(e.target.value)}
-                placeholder="配对端口（固定端口）"
-              />
-              <input
-                data-m2-input="sync-port"
-                aria-label="同步端口"
-                value={syncPort}
-                onChange={(e) => setSyncPort(e.target.value)}
-                placeholder="同步端口（固定端口）"
-              />
+          <details>
+            <summary>局域网绑定与端口（可选）</summary>
+            <div className="wv-stack">
+              <label className="wv-field">
+                <span>绑定主机</span>
+                <input
+                  className="wv-input wv-code"
+                  data-m2-input="bind-host"
+                  aria-label="LAN 绑定主机"
+                  value={bindHost}
+                  onChange={(e) => setBindHost(e.target.value)}
+                  placeholder="留空自动探测，或 0.0.0.0"
+                />
+              </label>
+              <div className="wv-grid wv-2">
+                <label className="wv-field">
+                  <span>配对端口</span>
+                  <input
+                    className="wv-input wv-code"
+                    data-m2-input="pairing-port"
+                    aria-label="配对端口"
+                    value={pairingPort}
+                    onChange={(e) => setPairingPort(e.target.value)}
+                    placeholder="留空自动分配"
+                  />
+                </label>
+                <label className="wv-field">
+                  <span>同步端口</span>
+                  <input
+                    className="wv-input wv-code"
+                    data-m2-input="sync-port"
+                    aria-label="同步端口"
+                    value={syncPort}
+                    onChange={(e) => setSyncPort(e.target.value)}
+                    placeholder="留空自动分配"
+                  />
+                </label>
+              </div>
             </div>
           </details>
         )}
 
-        <div className="bubble-actions">
+        <div className="wv-actions">
           {!home?.running ? (
             <button
-              className="primary"
+              className="wv-btn wv-primary"
               data-action="m2-home-start"
               disabled={busy}
               onClick={() => void startHome()}
@@ -485,7 +535,7 @@ export function DevicesPairingPanel({
             </button>
           ) : (
             <button
-              className="danger"
+              className="wv-btn wv-danger"
               data-action="m2-home-stop"
               disabled={busy}
               onClick={() => void stopHome()}
@@ -494,6 +544,7 @@ export function DevicesPairingPanel({
             </button>
           )}
           <button
+            className="wv-btn"
             data-action="m2-home-refresh"
             disabled={busy}
             onClick={() => void fetchStatus().catch(() => undefined)}
@@ -503,46 +554,27 @@ export function DevicesPairingPanel({
         </div>
       </div>
 
-      <div className="pane-title">单次配对邀请（最长 120 秒）</div>
-      <div className="sub-card" data-m2="invite-card">
-        <div className="bubble-actions">
-          <button
-            className="primary"
-            data-action="m2-create-invite"
-            disabled={busy || !home?.running}
-            onClick={() => void createInvite()}
-          >
-            生成 2 分钟配对邀请
-          </button>
-          {invite && (
-            <button
-              data-action="m2-copy-qr"
-              onClick={() => void copyText("配对 QR 载荷", invite.qr_payload)}
-            >
-              复制 QR 载荷
-            </button>
-          )}
-        </div>
-        {!home?.running && <div className="meta">请先启动本机 Home 服务再生成配对邀请。</div>}
+      <SectionHead title="配对新设备" />
+      <div className="wv-card wv-stack" data-m2="invite-card">
         {invite && (
-          <div className="m2-invite-box" data-m2="invite-active">
-            <div className="kv-row">
-              <span className="meta">邀请 ID: {invite.invite_id}</span>
+          <div className="wv-stack" data-m2="invite-active">
+            <div className="wv-card-head">
+              <div className="wv-title">用手机扫码配对</div>
               <span
-                className={`host-chip ${inviteCountdown?.expired ? "host-error" : "host-ok"}`}
+                className={countdownChip(inviteCountdown!, "host-ok")}
                 data-m2="invite-countdown"
               >
                 {inviteCountdown?.text}
               </span>
             </div>
             {qr ? (
-              <div className="m2-qr-frame">
+              <div className="wv-qr">
                 <svg
                   data-m2="qr-svg"
                   data-qr-version={qr.version}
                   viewBox={`0 0 ${qr.viewBoxSize} ${qr.viewBoxSize}`}
-                  width={168}
-                  height={168}
+                  width={184}
+                  height={184}
                   shapeRendering="crispEdges"
                   role="img"
                   aria-label={`配对二维码 ${invite.invite_id}`}
@@ -552,29 +584,56 @@ export function DevicesPairingPanel({
                 </svg>
               </div>
             ) : (
-              <div className="host-alert host-warn m2-inline-alert" role="alert">
+              <div className="host-alert host-warn" role="alert">
                 {inviteCountdown?.expired
                   ? "此配对邀请已过期，请重新生成。"
                   : "载荷超出二维码容量，请直接复制下方 JSON 载荷。"}
               </div>
             )}
-            <div className="meta">指纹: {invite.home_cert_fp ?? home?.home_cert_fp ?? "—"}</div>
-            <div className="meta">
-              配对: {invite.pairing_addr ?? home?.pairing_addr ?? "—"} · 同步:{" "}
-              {invite.sync_addr ?? home?.sync_addr ?? "—"}
-            </div>
-            <pre className="mini-pre m2-qr-json" data-m2="qr-payload">
+            <dl className="wv-kv">
+              <dt>邀请 ID</dt>
+              <dd className="wv-mono">{invite.invite_id}</dd>
+              <dt>配对地址</dt>
+              <dd className="wv-mono">{invite.pairing_addr ?? home?.pairing_addr ?? "—"}</dd>
+              <dt>同步地址</dt>
+              <dd className="wv-mono">{invite.sync_addr ?? home?.sync_addr ?? "—"}</dd>
+              <dt>证书指纹</dt>
+              <dd className="wv-mono">{invite.home_cert_fp ?? home?.home_cert_fp ?? "—"}</dd>
+            </dl>
+            <pre className="wv-pre wv-payload wv-scrollable" data-m2="qr-payload">
               {invite.qr_payload}
             </pre>
           </div>
         )}
+        <div className="wv-actions">
+          <button
+            className="wv-btn wv-primary"
+            data-action="m2-create-invite"
+            disabled={busy || !home?.running}
+            onClick={() => void createInvite()}
+          >
+            生成 2 分钟配对邀请
+          </button>
+          {invite && (
+            <button
+              className="wv-btn"
+              data-action="m2-copy-qr"
+              onClick={() => void copyText("配对 QR 载荷", invite.qr_payload)}
+            >
+              复制 QR 载荷
+            </button>
+          )}
+        </div>
+        <div className="wv-note">
+          {home?.running
+            ? "每个邀请只能使用一次，最长 120 秒有效。"
+            : "请先启动本机 Home 服务再生成配对邀请。"}
+        </div>
       </div>
 
-      <div className="pane-title">
-        待核验配对 ({home?.pending_pairings.length ?? 0})
-      </div>
+      <SectionHead title="待核验配对" count={home?.pending_pairings.length ?? 0} />
       {(home?.pending_pairings.length ?? 0) === 0 ? (
-        <div className="meta empty-hint">暂无待核验的新设备配对请求</div>
+        <div className="wv-empty">暂无待核验的新设备配对请求</div>
       ) : (
         home!.pending_pairings.map((p) => {
           const d = draftForPairing(p);
@@ -582,98 +641,111 @@ export function DevicesPairingPanel({
           const parsedSessions = parseSessionList(d.sessionsText);
           const needsAllConfirm = d.accessMode === "all" && !d.confirmAllSessions;
           return (
-            <div key={p.pairing_id} className="sub-card" data-m2-pairing={p.pairing_id}>
-              <div className="kv-row">
-                <strong>{p.device_name}</strong>
-                <span className={`host-chip ${cd.expired ? "host-error" : "host-pending"}`}>
-                  {cd.text}
-                </span>
+            <div key={p.pairing_id} className="wv-card wv-stack" data-m2-pairing={p.pairing_id}>
+              <div className="wv-card-head">
+                <div className="wv-title">{p.device_name}</div>
+                <span className={countdownChip(cd, "host-pending")}>{cd.text}</span>
               </div>
-              <div className="meta">配对 ID: {p.pairing_id}</div>
-              {p.device_cert_fp && <div className="meta">设备指纹: {p.device_cert_fp}</div>}
+              <dl className="wv-kv">
+                <dt>配对 ID</dt>
+                <dd className="wv-mono">{p.pairing_id}</dd>
+                {p.device_cert_fp && (
+                  <>
+                    <dt>设备指纹</dt>
+                    <dd className="wv-mono">{p.device_cert_fp}</dd>
+                  </>
+                )}
+              </dl>
 
-              <div className="host-alert host-pending m2-inline-alert" data-m2="short-code-box">
-                <span>请核对手机端显示的 6 位短码：</span>
+              <div className="host-alert host-pending host-code-box" data-m2="short-code-box">
+                <span>请核对手机端显示的 6 位短码</span>
                 <strong className="host-short-code" data-m2="short-code">
                   {p.short_code}
                 </strong>
               </div>
 
-              <div className="form-row">
+              <label className="wv-field">
+                <span>输入手机显示的短码</span>
                 <input
+                  className="wv-input wv-code"
                   data-m2-input="short-code"
                   aria-label="输入 6 位核对短码"
                   value={d.shortCode}
                   maxLength={32}
                   onChange={(e) => updatePairingDraft(p, { shortCode: e.target.value })}
-                  placeholder="输入手机显示的 6 位短码"
+                  placeholder="6 位短码"
                 />
-              </div>
+              </label>
 
-              <div className="m2-role-grid">
-                {ROLE_OPTIONS.map((opt) => (
-                  <label key={opt.role} className="m2-role-check">
-                    <input
-                      type="checkbox"
-                      data-m2-role={opt.role}
-                      checked={d.roles.includes(opt.role)}
-                      onChange={() => togglePairingRole(p, opt.role)}
-                    />
-                    <span>{opt.label}</span>
-                  </label>
-                ))}
-              </div>
-
-              <div className="m2-scope-box">
-                <label className="m2-role-check">
-                  <input
-                    type="checkbox"
-                    data-m2-access-mode="all"
-                    checked={d.accessMode === "all"}
-                    onChange={(e) =>
-                      updatePairingDraft(p, {
-                        accessMode: e.target.checked ? "all" : "only",
-                        confirmAllSessions: false,
-                      })
-                    }
-                  />
-                  <span>开放全部会话 (mode: all)</span>
-                </label>
-                {d.accessMode === "all" ? (
-                  <div className="host-alert host-warn m2-inline-alert" role="alert">
-                    <label className="host-confirm">
+              <div className="wv-field">
+                <span>授予角色</span>
+                <div className="wv-roles">
+                  {ROLE_OPTIONS.map((opt) => (
+                    <label key={opt.role} className="wv-check">
                       <input
                         type="checkbox"
-                        data-m2-confirm-all-sessions
-                        checked={d.confirmAllSessions}
-                        onChange={(e) =>
-                          updatePairingDraft(p, { confirmAllSessions: e.target.checked })
-                        }
+                        data-m2-role={opt.role}
+                        checked={d.roles.includes(opt.role)}
+                        onChange={() => togglePairingRole(p, opt.role)}
                       />
-                      <span>我确认授权该设备访问本工作区全部会话（含未来新建会话）</span>
+                      <span>{opt.label}</span>
                     </label>
-                  </div>
-                ) : (
-                  <>
-                    <div className="form-row">
+                  ))}
+                </div>
+              </div>
+
+              <div className="wv-field">
+                <span>会话范围</span>
+                <div className="wv-box">
+                  <label className="wv-check">
+                    <input
+                      type="checkbox"
+                      data-m2-access-mode="all"
+                      checked={d.accessMode === "all"}
+                      onChange={(e) =>
+                        updatePairingDraft(p, {
+                          accessMode: e.target.checked ? "all" : "only",
+                          confirmAllSessions: false,
+                        })
+                      }
+                    />
+                    <span>开放全部会话 (mode: all)</span>
+                  </label>
+                  {d.accessMode === "all" ? (
+                    <div className="host-alert host-warn" role="alert">
+                      <label className="host-confirm">
+                        <input
+                          type="checkbox"
+                          data-m2-confirm-all-sessions
+                          checked={d.confirmAllSessions}
+                          onChange={(e) =>
+                            updatePairingDraft(p, { confirmAllSessions: e.target.checked })
+                          }
+                        />
+                        <span>我确认授权该设备访问本工作区全部会话（含未来新建会话）</span>
+                      </label>
+                    </div>
+                  ) : (
+                    <>
                       <input
+                        className="wv-input wv-code"
                         data-m2-input="allowed-sessions"
                         aria-label="仅限授权会话列表"
                         value={d.sessionsText}
                         onChange={(e) => updatePairingDraft(p, { sessionsText: e.target.value })}
-                        placeholder="指定会话（逗号分隔，如 main；留空表示无会话权限）"
+                        placeholder="会话名，逗号分隔；留空为无权限"
                       />
-                    </div>
-                    {parsedSessions.length === 0 && (
-                      <div className="meta" data-m2="empty-sessions-note">
-                        当前范围：无会话权限（空列表不会开放全部会话）
-                      </div>
-                    )}
-                  </>
-                )}
+                      {parsedSessions.length === 0 && (
+                        <div className="wv-note" data-m2="empty-sessions-note">
+                          当前范围：无会话权限（空列表不会开放全部会话）
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
 
-              <div className="bubble-actions">
+              <div className="wv-actions">
                 <button
                   className="host-approve"
                   data-action="m2-approve-pairing"
@@ -689,7 +761,7 @@ export function DevicesPairingPanel({
                   核对短码并签发
                 </button>
                 <button
-                  className="danger"
+                  className="wv-btn wv-danger"
                   data-action="m2-reject-pairing"
                   disabled={busy}
                   onClick={() => void rejectPairing(p.pairing_id)}
@@ -704,28 +776,24 @@ export function DevicesPairingPanel({
 
       {localOperators.length > 0 && (
         <>
-          <div className="pane-title">本机主控 ({localOperators.length})</div>
+          <SectionHead title="本机主控" count={localOperators.length} />
           {localOperators.map((dev) => (
             <div
               key={dev.device_id}
-              className="sub-card"
+              className="wv-card wv-stack"
               data-m2-local-operator={dev.device_id}
             >
-              <div className="kv-row">
-                <strong>{dev.name}</strong>
+              <div className="wv-card-head">
+                <div className="wv-title">{dev.name}</div>
                 <span className="host-chip host-ok" data-m2="local-operator-badge">
                   本机主控（受保护）
                 </span>
               </div>
-              <div className="meta">ID: {dev.device_id} · 管理恢复路径不可在此撤销</div>
-              <div className="perm-row">
-                {dev.roles.map((r) => (
-                  <span key={r} className="perm-pill">
-                    {r}
-                  </span>
-                ))}
+              <div className="wv-note">
+                <span className="wv-mono">{dev.device_id}</span> · 管理恢复路径不可在此撤销
               </div>
-              <div className="meta" data-m2="device-scope">
+              <RolePills roles={dev.roles} />
+              <div className="wv-note" data-m2="device-scope">
                 会话范围: {describeSessionAccess(dev.session_access)}
               </div>
             </div>
@@ -733,9 +801,9 @@ export function DevicesPairingPanel({
         </>
       )}
 
-      <div className="pane-title">已配对远端设备 ({remoteDevices.length})</div>
+      <SectionHead title="已配对远端设备" count={remoteDevices.length} />
       {remoteDevices.length === 0 ? (
-        <div className="meta empty-hint">尚无已配对远端设备</div>
+        <div className="wv-empty">尚无已配对远端设备</div>
       ) : (
         remoteDevices.map((dev) => {
           const d = draftForDevice(dev);
@@ -744,9 +812,9 @@ export function DevicesPairingPanel({
           const parsedSessions = parseSessionList(d.sessionsText);
           const needsAllConfirm = d.accessMode === "all" && !d.confirmAllSessions;
           return (
-            <div key={dev.device_id} className="sub-card" data-m2-device={dev.device_id}>
-              <div className="kv-row">
-                <strong>{dev.name}</strong>
+            <div key={dev.device_id} className="wv-card wv-stack" data-m2-device={dev.device_id}>
+              <div className="wv-card-head">
+                <div className="wv-title">{dev.name}</div>
                 <span
                   className={`host-chip ${
                     dev.revoked ? "host-error" : dev.connected ? "host-ok" : "host-warn"
@@ -756,23 +824,25 @@ export function DevicesPairingPanel({
                   {dev.revoked ? "已撤销" : dev.connected ? "在线" : "离线"}
                 </span>
               </div>
-              <div className="meta">ID: {dev.device_id}</div>
-              {dev.cert_fp && <div className="meta">指纹: {dev.cert_fp}</div>}
-              <div className="perm-row">
-                {dev.roles.map((r) => (
-                  <span key={r} className="perm-pill">
-                    {r}
-                  </span>
-                ))}
-              </div>
-              <div className="meta" data-m2="device-scope">
+              <dl className="wv-kv">
+                <dt>设备 ID</dt>
+                <dd className="wv-mono">{dev.device_id}</dd>
+                {dev.cert_fp && (
+                  <>
+                    <dt>指纹</dt>
+                    <dd className="wv-mono">{dev.cert_fp}</dd>
+                  </>
+                )}
+              </dl>
+              <RolePills roles={dev.roles} />
+              <div className="wv-note" data-m2="device-scope">
                 会话范围: {describeSessionAccess(dev.session_access)}
               </div>
 
               {!dev.revoked && (
                 <>
-                  <div className="m2-scope-box">
-                    <label className="m2-role-check">
+                  <div className="wv-box">
+                    <label className="wv-check">
                       <input
                         type="checkbox"
                         data-m2-device-access-mode="all"
@@ -787,7 +857,7 @@ export function DevicesPairingPanel({
                       <span>全部会话 (all)</span>
                     </label>
                     {d.accessMode === "all" ? (
-                      <div className="host-alert host-warn m2-inline-alert" role="alert">
+                      <div className="host-alert host-warn" role="alert">
                         <label className="host-confirm">
                           <input
                             type="checkbox"
@@ -802,48 +872,32 @@ export function DevicesPairingPanel({
                       </div>
                     ) : (
                       <>
-                        <div className="form-row">
-                          <input
-                            data-m2-input="device-sessions"
-                            aria-label={`设备 ${dev.device_id} 会话权限`}
-                            value={d.sessionsText}
-                            onChange={(e) =>
-                              updateDeviceDraft(dev, { sessionsText: e.target.value })
-                            }
-                            placeholder="指定会话（留空表示无会话权限）"
-                          />
-                        </div>
+                        <input
+                          className="wv-input wv-code"
+                          data-m2-input="device-sessions"
+                          aria-label={`设备 ${dev.device_id} 会话权限`}
+                          value={d.sessionsText}
+                          onChange={(e) => updateDeviceDraft(dev, { sessionsText: e.target.value })}
+                          placeholder="会话名，逗号分隔；留空为无权限"
+                        />
                         {parsedSessions.length === 0 && (
-                          <div className="meta" data-m2="empty-sessions-note">
+                          <div className="wv-note" data-m2="empty-sessions-note">
                             保存后将为「无会话权限」（不会开放全部会话）
                           </div>
                         )}
                       </>
                     )}
-                    <div className="bubble-actions">
-                      <button
-                        data-action="m2-save-sessions"
-                        disabled={busy || !dirty || needsAllConfirm}
-                        onClick={() => void saveDeviceSessions(dev)}
-                      >
-                        保存会话权限
-                      </button>
-                    </div>
                   </div>
 
-                  {confirming ? (
-                    <div
-                      className="host-alert host-error m2-inline-alert"
-                      data-host="m2-revoke-confirm"
-                      role="alert"
-                    >
+                  {confirming && (
+                    <div className="host-alert host-error" data-host="m2-revoke-confirm" role="alert">
                       <strong>确认撤销设备 {dev.name}？</strong>
                       <span>
                         撤销将立即递增 policy_generation 并断开该设备的活跃 mTLS 连接，且不可恢复。
                       </span>
                       <div className="host-actions">
                         <button
-                          className="danger"
+                          className="host-deny"
                           data-action="m2-confirm-revoke"
                           disabled={busy}
                           onClick={() => void revokeDevice(dev.device_id)}
@@ -858,18 +912,27 @@ export function DevicesPairingPanel({
                         </button>
                       </div>
                     </div>
-                  ) : (
-                    <div className="bubble-actions">
+                  )}
+                  <div className="wv-actions">
+                    <button
+                      className="wv-btn wv-sm"
+                      data-action="m2-save-sessions"
+                      disabled={busy || !dirty || needsAllConfirm}
+                      onClick={() => void saveDeviceSessions(dev)}
+                    >
+                      保存会话权限
+                    </button>
+                    {!confirming && (
                       <button
-                        className="danger"
+                        className="wv-btn wv-sm wv-danger wv-push"
                         data-action="m2-revoke-device"
                         disabled={busy}
                         onClick={() => setConfirmRevokeId(dev.device_id)}
                       >
                         撤销设备
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </>
               )}
             </div>
@@ -877,11 +940,13 @@ export function DevicesPairingPanel({
         })
       )}
 
-      <div className="pane-title">
-        待处理在线审批 ({home?.pending_approvals.length ?? 0})
-      </div>
-      <div className="bubble-actions" style={{ marginBottom: 8 }}>
+      <div className="wv-sec">
+        <h3>待处理在线审批</h3>
+        <span className="wv-count" data-tone={home?.pending_approvals.length ? "warn" : undefined}>
+          {home?.pending_approvals.length ?? 0}
+        </span>
         <button
+          className="wv-btn wv-sm"
           data-action="m2-create-test-approval"
           disabled={busy || !home?.running}
           onClick={() => void createTestApproval()}
@@ -891,11 +956,7 @@ export function DevicesPairingPanel({
       </div>
 
       {approvalError && (
-        <div
-          className="host-alert host-error m2-inline-alert"
-          data-m2="approval-error"
-          role="alert"
-        >
+        <div className="host-alert host-error" data-m2="approval-error" role="alert">
           <strong>在线审批冲突或失败</strong>
           <span>{approvalError}</span>
           <button className="host-secondary" onClick={() => setApprovalError(null)}>
@@ -905,24 +966,23 @@ export function DevicesPairingPanel({
       )}
 
       {(home?.pending_approvals.length ?? 0) === 0 ? (
-        <div className="meta empty-hint">暂无待处理的在线审批动作</div>
+        <div className="wv-empty">暂无待处理的在线审批动作</div>
       ) : (
         home!.pending_approvals.map((a) => {
           const cd = formatCountdown(a.expires_at_ms, nowMs);
           return (
             <div
               key={a.approval_id}
-              className="host-alert host-pending m2-approval-card"
+              className="host-alert host-pending"
               data-m2-approval={a.approval_id}
               role="alert"
             >
               <div className="host-approval-head">
                 <strong>{a.title}</strong>
-                <span className={`host-chip ${cd.expired ? "host-error" : "host-pending"}`}>
-                  {cd.text}
-                </span>
+                <span className={countdownChip(cd, "host-pending")}>{cd.text}</span>
               </div>
-              <dl className="host-binding m2-binding">
+              {a.summary && <div>{a.summary}</div>}
+              <dl className="host-binding">
                 <dt>审批 ID</dt>
                 <dd>{a.approval_id}</dd>
                 <dt>动作</dt>
@@ -932,7 +992,6 @@ export function DevicesPairingPanel({
                 <dt>参数摘要</dt>
                 <dd>{a.params_digest_hex || "无"}</dd>
               </dl>
-              {a.summary && <div className="m2-approval-summary">{a.summary}</div>}
               {a.diff_preview && <pre className="host-pre">{a.diff_preview}</pre>}
               <div className="host-actions">
                 <button
@@ -944,7 +1003,7 @@ export function DevicesPairingPanel({
                   在线批准
                 </button>
                 <button
-                  className="danger"
+                  className="host-deny"
                   data-action="m2-approval-deny"
                   disabled={busy || cd.expired || !a.params_digest_hex}
                   onClick={() => void decideApproval(a, "deny")}
@@ -959,26 +1018,27 @@ export function DevicesPairingPanel({
 
       {(home?.decided_approvals.length ?? 0) > 0 && (
         <>
-          <div className="pane-title">已处理审批 ({home!.decided_approvals.length})</div>
+          <SectionHead title="已处理审批" count={home!.decided_approvals.length} />
           {home!.decided_approvals.map((a) => {
             const st = describeApprovalStatus(a.status);
             return (
               <div
                 key={a.approval_id}
-                className="sub-card"
+                className="wv-card"
                 data-m2-decided-approval={a.approval_id}
                 data-m2-approval-status={a.status}
               >
-                <div className="kv-row">
-                  <strong>{a.title}</strong>
+                <div className="wv-card-head">
+                  <div className="wv-title">{a.title}</div>
                   <span className={`host-chip ${st.chipClass}`} data-m2="decided-status">
                     {st.label}
                   </span>
                 </div>
-                <div className="meta">
-                  ID: {a.approval_id} · 动作: {a.action_id}
+                <div className="wv-note">
+                  <span className="wv-mono">{a.approval_id}</span> · 动作{" "}
+                  <span className="wv-mono">{a.action_id}</span>
                 </div>
-                <div className="meta" data-m2="decided-by">
+                <div className="wv-note" data-m2="decided-by">
                   裁决者: {a.decided_by ?? "未记录"} · 终态: {a.status}
                 </div>
               </div>

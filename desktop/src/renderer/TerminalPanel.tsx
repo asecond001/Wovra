@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { errorText } from "./errors";
 import { useIme } from "./ime";
+import "./panels.css";
 
 const MAX_LINES = 200;
 
@@ -46,6 +47,16 @@ export function useTerminal(onDenied: () => void): TerminalState {
   };
 }
 
+/** What an entry is, by the prefix `useTerminal` gave it. */
+function lineKind(line: string): string | undefined {
+  if (line.startsWith("$ ")) return "cmd";
+  if (line.startsWith("[DENIED]")) return "denied";
+  if (line.startsWith("[stderr]")) return "stderr";
+  const exit = /^\[exit (-?\d+)\]$/.exec(line);
+  if (exit) return exit[1] === "0" ? "exit-ok" : "exit-bad";
+  return line.startsWith("Wovra 工作区终端") ? "info" : undefined;
+}
+
 export function TerminalPanel({
   terminal,
   workspaceDir,
@@ -55,6 +66,13 @@ export function TerminalPanel({
 }) {
   const [input, setInput] = useState("");
   const ime = useIme();
+  const outRef = useRef<HTMLDivElement | null>(null);
+
+  // New output is what the user is waiting for.
+  useLayoutEffect(() => {
+    const el = outRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [terminal.lines]);
 
   const submit = () => {
     if (terminal.running || !input.trim()) return;
@@ -63,41 +81,55 @@ export function TerminalPanel({
   };
 
   return (
-    <div className="terminal-pane">
+    <div className="wv terminal-pane">
       <div className="terminal-bar">
-        <span>工作区终端 ({workspaceDir})</span>
-        <div className="actions">
-          <button disabled={terminal.running} onClick={() => void terminal.run("git status")}>
+        <div className="wv-term-title">
+          工作区终端
+          <span className="wv-tag wv-code" title={workspaceDir}>
+            {workspaceDir}
+          </span>
+        </div>
+        <div className="wv-actions">
+          <button
+            className="wv-btn wv-sm"
+            disabled={terminal.running}
+            onClick={() => void terminal.run("git status")}
+          >
             git status
           </button>
           <button
-            className="danger"
+            className="wv-btn wv-sm wv-danger"
             disabled={terminal.running}
             onClick={() => void terminal.run("cat /etc/passwd")}
           >
             测越权拒绝
           </button>
-          <button onClick={terminal.clear}>清空</button>
+          <button className="wv-btn wv-sm" onClick={terminal.clear}>
+            清空
+          </button>
         </div>
       </div>
-      <div className="terminal-out">
+      <div className="terminal-out wv-scrollable" ref={outRef}>
         {terminal.lines.map((line, i) => (
-          <div key={i}>{line}</div>
+          <div key={i} data-kind={lineKind(line)}>
+            {line}
+          </div>
         ))}
       </div>
       <div className="terminal-input-row">
-        <span className="meta">$</span>
+        <span className="wv-prompt">$</span>
         <input
           data-input="terminal"
+          aria-label="终端命令"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           {...ime.handlers}
           onKeyDown={(e) => {
             if (ime.isSubmit(e)) submit();
           }}
-          placeholder="输入工作区内命令（如 git status / ls）..."
+          placeholder="输入工作区内命令，如 git status / ls"
         />
-        <button disabled={terminal.running} onClick={submit}>
+        <button className="wv-btn wv-sm" disabled={terminal.running} onClick={submit}>
           {terminal.running ? "执行中…" : "执行"}
         </button>
       </div>
