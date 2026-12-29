@@ -832,26 +832,78 @@ async function checkTerminal(page: Page): Promise<void> {
 }
 
 async function checkDiff(page: Page): Promise<void> {
-  // Verify opening the Diff drawer automatically loads real workspace `git diff` in CM6.
-  const libFile = path.join(process.env.WOVRA_WORKSPACE_DIR!, "lib.py");
+  // P1 #1 & P1 #2: Verify opening Diff drawer auto-loads real workspace git diff in CM6
+  // with staged + unstaged segmentation, >200 untracked truncation warning + expand toggle,
+  // and ZERO blocked `git rev-parse HEAD` sandbox denials!
+  const wsDir = process.env.WOVRA_WORKSPACE_DIR!;
+  const libFile = path.join(wsDir, "lib.py");
   const origLib = fs.readFileSync(libFile, "utf8");
+  const manyDir = path.join(wsDir, "__e2e_many_untracked__");
   try {
-    fs.writeFileSync(libFile, `${origLib}\n# phase3 workspace diff auto-load check\n`);
+    // 1. Stage one change AND leave an unstaged change on the SAME file `lib.py` + 205 untracked files
+    fs.writeFileSync(libFile, `${origLib}\n# phase3 staged change\n`);
+    execFileSync("/usr/bin/git", ["add", "lib.py"], { cwd: wsDir });
+    fs.writeFileSync(libFile, `${origLib}\n# phase3 staged change\n# phase3 workspace diff auto-load check\n`);
+    fs.mkdirSync(manyDir, { recursive: true });
+    for (let i = 0; i < 205; i++) {
+      fs.writeFileSync(path.join(manyDir, `u_${String(i).padStart(3, "0")}.txt`), "x");
+    }
+
     await openDrawer(page, "diff");
     await page.until(
       `document.querySelector(".diff-shell")?.innerText.includes("phase3 workspace diff auto-load check")`,
       "auto-loaded real workspace git diff"
     );
+    const wsDiffState = await page.js<{
+      text: string;
+      sections: string[];
+      state: string;
+      warning: string;
+      hasExpandBtn: boolean;
+    }>(`({
+      text: document.querySelector(".diff-shell")?.innerText ?? "",
+      sections: [...document.querySelectorAll(".diff-files .chip")].map((e) => e.dataset.diffSection || ""),
+      state: document.querySelector(".diff-shell")?.dataset.diffState ?? "",
+      warning: document.querySelector('[data-diff-warning="true"]')?.innerText ?? "",
+      hasExpandBtn: !!document.querySelector('[data-action="toggle-untracked-all"]')
+    })`);
     check(
       "diff: opening Diff drawer auto-loads real workspace git diff in CodeMirror 6",
-      (await page.text(".diff-shell")).includes("diff --git a/lib.py b/lib.py") &&
+      wsDiffState.text.includes("diff --git a/lib.py b/lib.py") &&
         (await page.count(".diff-line.diff-add")) > 0
     );
+    check(
+      "diff: same file staged + unstaged are segmented separately with provenance",
+      wsDiffState.sections.includes("unstaged") && wsDiffState.sections.includes("staged"),
+      wsDiffState.sections
+    );
+    check(
+      "diff: >200 untracked files mark incomplete, show remaining count, and offer expand toggle",
+      wsDiffState.state === "incomplete" &&
+        wsDiffState.warning.includes("205") &&
+        wsDiffState.hasExpandBtn,
+      { state: wsDiffState.state, warning: wsDiffState.warning, hasExpandBtn: wsDiffState.hasExpandBtn }
+    );
+    await page.click('[data-action="toggle-untracked-all"]');
+    await page.until(
+      `document.querySelectorAll(".diff-untracked-chips code").length === 200`,
+      "untracked list expanded to all 200 returned entries"
+    );
+    check("diff: expand toggle reveals all returned untracked entries cleanly", true);
   } finally {
+    fs.rmSync(manyDir, { recursive: true, force: true });
     fs.writeFileSync(libFile, origLib);
+    try {
+      execFileSync("/usr/bin/git", ["reset", "-q", "HEAD", "--", "lib.py"], { cwd: wsDir });
+    } catch {
+      // ignore
+    }
   }
   await page.click('[data-action="load-sample-diff"]');
-  await page.until(`document.querySelectorAll(".diff-files .chip").length > 1`, "sample diff");
+  await page.until(
+    `Number(document.querySelector(".diff-shell")?.dataset.lines ?? 0) >= 4000 && document.querySelectorAll(".diff-files .chip").length > 1`,
+    "sample diff"
+  );
   const sample = await page.js<{ lines: number; bytes: number; diff: string }>(
     `window.wovra.m1SampleLargeDiff(4000)`
   );
@@ -970,7 +1022,15 @@ async function checkDiff(page: Page): Promise<void> {
         const wallMs = performance.now() - t0;
         const sr = scroller.getBoundingClientRect();
         const hr = hit ? hit.getBoundingClientRect() : null;
-        const inView = !!hr && hr.height > 0 && hr.bottom > sr.top && hr.top < sr.bottom;
+        // P2 #8: Verify BOTH vertical and horizontal visibility inside .diff-scroller.
+        const inView =
+          !!hr &&
+          hr.height > 0 &&
+          hr.width > 0 &&
+          hr.bottom > sr.top &&
+          hr.top < sr.bottom &&
+          hr.right > sr.left &&
+          hr.left < sr.right;
         return {
           wallMs: Number(wallMs.toFixed(2)),
           indexMs: Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999),
@@ -980,12 +1040,37 @@ async function checkDiff(page: Page): Promise<void> {
         };
       })()`);
 
-    // 1. Cold 10 MiB Unicode search (`𐐨` -> highlights astral `𐐀` right after `İ`)
+    // 1. Cold 10 MiB Unicode search (`𐐨` -> highlights astral `𐐀` right after `İ`) strictly <= 100ms!
     const coldUnicode = await measureSearchToPaint("𐐨", "𐐀");
     check(
-      "diff: 10 MiB Unicode cold search highlights astral 𐐀 in view",
-      coldUnicode.count >= 1 && coldUnicode.hitText === "𐐀" && coldUnicode.inView && coldUnicode.wallMs <= 250,
+      "diff: 10 MiB Unicode cold search highlights astral 𐐀 in view (<= 100ms)",
+      coldUnicode.count >= 1 && coldUnicode.hitText === "𐐀" && coldUnicode.inView && coldUnicode.wallMs <= 100,
       coldUnicode
+    );
+
+    // 1b. Zero-hit query cleanly clears highlight and reports 0 matches
+    const zeroHit = await page.js<{ wallMs: number; count: number; hasCurrent: boolean }>(`(async () => {
+      const shell = document.querySelector(".diff-shell");
+      const inp = document.querySelector('[data-input="diff-search"]');
+      const prevSeq = Number(shell.dataset.matchSeq || 0);
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      const t0 = performance.now();
+      setter.call(inp, "wovra_zero_match_xyz_999");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      while (Number(shell.dataset.matchSeq || 0) <= prevSeq) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      await new Promise((r) => requestAnimationFrame(r));
+      return {
+        wallMs: Number((performance.now() - t0).toFixed(2)),
+        count: Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? -1),
+        hasCurrent: !!document.querySelector(".cm-search-current"),
+      };
+    })()`);
+    check(
+      "diff: 10 MiB zero-hit query reports 0 matches with no stale highlight (<= 100ms)",
+      zeroHit.count === 0 && !zeroHit.hasCurrent && zeroHit.wallMs <= 100,
+      zeroHit
     );
 
     // 2. End-to-end input-to-paint wall-clock p95 <= 100ms across diverse queries & high-frequency hits
@@ -4746,11 +4831,18 @@ async function checkWorkbenchSessions(): Promise<void> {
   page.win.setSize(900, 560);
   await page.until(`window.innerWidth <= 920`, "narrow window resize");
   await openDrawer(page, "diff");
-  const narrow = await page.js<{ centerW: number; sendHit: boolean; closeHit: boolean; loadOlderH: number }>(`(() => {
+  const narrow = await page.js<{
+    centerW: number;
+    sendHit: boolean;
+    closeHit: boolean;
+    loadOlderH: number;
+    titleTruncated: boolean;
+  }>(`(() => {
     const c = document.querySelector(".cindy-canvas")?.getBoundingClientRect();
     const s = document.querySelector('[data-action="send"]');
     const x = document.querySelector('[data-action="close-right-drawer"]');
     const lo = document.querySelector('[data-action="load-older"]')?.getBoundingClientRect();
+    const titleEl = document.querySelector('[data-active-session]');
     const hit = (el) => {
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -4758,11 +4850,22 @@ async function checkWorkbenchSessions(): Promise<void> {
       const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
       return !!top && (el === top || el.contains(top));
     };
-    return { centerW: Math.round(c?.width ?? 0), sendHit: hit(s), closeHit: hit(x), loadOlderH: Math.round(lo?.height ?? 0) };
+    return {
+      centerW: Math.round(c?.width ?? 0),
+      sendHit: hit(s),
+      closeHit: hit(x),
+      loadOlderH: Math.round(lo?.height ?? 0),
+      titleTruncated: !!titleEl && titleEl.scrollWidth > titleEl.clientWidth + 1,
+    };
   })()`);
   check(
-    "layout: 900x560 narrow window keeps center >= 380px, send/close clickable, load-older single-line",
-    narrow.centerW >= 380 && narrow.sendHit && narrow.closeHit && narrow.loadOlderH > 0 && narrow.loadOlderH <= 36,
+    "layout: 900x560 narrow window keeps center >= 380px, send/close clickable, load-older single-line, short title intact",
+    narrow.centerW >= 380 &&
+      narrow.sendHit &&
+      narrow.closeHit &&
+      narrow.loadOlderH > 0 &&
+      narrow.loadOlderH <= 36 &&
+      !narrow.titleTruncated,
     narrow
   );
   await page.click('[data-action="close-right-drawer"]');
@@ -4839,6 +4942,76 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   check("sidebar: adding a project opens its own session", sid !== "main", sid);
   equal("sessions: the new one shows no message of main", await page.count(".timeline [data-bubble]"), 0);
+
+  // P1 #4: Dual worktrees inside the SAME project (different branch, files, `@file`, and workspace Diff)
+  const sideWt = path.join(path.dirname(second), "second-side-wt");
+  git("worktree", "add", "-q", "-b", "feat/side-wt", sideWt);
+  fs.writeFileSync(path.join(sideWt, "side_only.py"), "def side(): return 42\n");
+  fs.writeFileSync(path.join(sideWt, "where.txt"), "edited inside side worktree\n");
+  const { session: sideSess } = await page.js<{ session: { session_id: string } }>(
+    `window.wovra.v2CreateSession({ project_id: ${JSON.stringify(projectId)}, title: "侧分支会话" })`
+  );
+  const sideSid = sideSess.session_id;
+  await page.js(
+    `window.wovra.v2UpdateSession({ session_id: ${JSON.stringify(sideSid)}, worktree_path: ${JSON.stringify(sideWt)} })`
+  );
+  // Host rejects cross-project session_id spoofing on both git_status and execTerminal!
+  const mismatchMsg = (call: string) =>
+    page.js<string>(`window.wovra.${call}.then(() => "RESOLVED", (e) => String(e && e.message || e))`);
+  check(
+    "worktree: git_status refuses session_id belonging to another project",
+    (await mismatchMsg(`v2ProjectGitStatus("proj-default", ${JSON.stringify(sideSid)})`)).includes(
+      "ERR_SESSION_PROJECT_MISMATCH"
+    )
+  );
+  check(
+    "worktree: execTerminal refuses session_id belonging to another project",
+    (await mismatchMsg(`m1ExecTerminal("ls", "proj-default", ${JSON.stringify(sideSid)})`)).includes(
+      "ERR_SESSION_PROJECT_MISMATCH"
+    )
+  );
+  // Switch to `sideSid` inside the SAME project -> branch, @file, and Diff all follow `sideWt`!
+  await page.until(`document.querySelector('${item(sideSid)}')`, "side worktree session visible");
+  await open(sideSid);
+  await page.until(
+    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "feat/side-wt"`,
+    "topbar branch switched to feat/side-wt"
+  );
+  await page.click(COMPOSER);
+  await page.type("@side_only");
+  await page.until(
+    `document.querySelector('[data-mention-popover="true"]')?.innerText.includes("side_only.py")`,
+    "@file lists side_only.py in side worktree"
+  );
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await openDrawer(page, "diff");
+  await page.until(
+    `document.querySelector(".diff-shell")?.innerText.includes("edited inside side worktree")`,
+    "diff drawer shows side worktree's own diff"
+  );
+  check("worktree: same-project dual worktrees isolate branch, @file, and workspace Diff", true);
+  // Switch back to main worktree session `sid` -> branch returns to `main` and side-wt diff is gone!
+  await open(sid);
+  await page.until(
+    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
+    "topbar branch returned to main worktree"
+  );
+  await page.until(
+    `!(document.querySelector(".diff-shell")?.innerText ?? "").includes("edited inside side worktree")`,
+    "side worktree diff cleared on returning to main worktree"
+  );
+  await page.click('[data-action="close-right-drawer"]');
+  await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "closed drawer after worktree check");
+  await page.js(`window.wovra.v2DeleteSession(${JSON.stringify(sideSid)})`);
+  await page.until(`!document.querySelector('${item(sideSid)}')`, "removed temporary side worktree session");
+  git("worktree", "remove", "--force", sideWt);
 
   // ---- drafts per session, also while switching quickly and after a restart
   const DRAFT_2 = "第二个项目里还没发出的草稿";

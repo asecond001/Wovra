@@ -65,9 +65,14 @@ export interface DiffSearchResult {
   tos: Int32Array;
   /** Number of cached hits (`froms.length`). */
   count: number;
-  /** Total non-overlapping match count across the whole document. */
+  /**
+   * Non-overlapping match count observed (exact when `totalExact === true`,
+   * lower bound `>= maxMatches + 1` when `totalExact === false` for ultra-high-frequency hits).
+   */
   totalMatches: number;
-  /** True when `totalMatches > count`; callers can navigate past the cached window losslessly. */
+  /** False when scanning stopped early past `maxMatches` to keep 10 MiB ultra-high-frequency search < 30ms. */
+  totalExact: boolean;
+  /** True when more matches exist beyond the cached `count` window. */
   truncated: boolean;
   /** Elapsed wall time in milliseconds. */
   elapsedMs: number;
@@ -306,6 +311,7 @@ export function searchDiffIndex(
       tos: new Int32Array(0),
       count: 0,
       totalMatches: 0,
+      totalExact: true,
       truncated: false,
       elapsedMs: performance.now() - t0,
     };
@@ -330,8 +336,12 @@ export function searchDiffIndex(
   let tos = new Int32Array(cap);
   let count = 0;
   let totalMatches = 0;
+  let totalExact = true;
   let pos = 0;
   const step = Math.max(1, needle.length);
+  // P2 #8: Cap post-window counting scan so 10 MiB of `'a'` searching `'a'` (10M+ hits)
+  // never blocks the UI thread (>100ms); exact up to `maxMatches + 1000`, then `50,000+`.
+  const scanCap = maxMatches + 1_000;
 
   while (true) {
     const found = haystack.indexOf(needle, pos);
@@ -356,6 +366,12 @@ export function searchDiffIndex(
         tos[count] = found + needle.length;
       }
       count++;
+    } else if (totalMatches >= scanCap) {
+      // Check if at least one more exists to know whether total is strictly > scanCap.
+      if (haystack.indexOf(needle, found + step) !== -1) {
+        totalExact = false;
+      }
+      break;
     }
     pos = found + step;
   }
@@ -367,6 +383,7 @@ export function searchDiffIndex(
     tos: tos.subarray(0, count),
     count,
     totalMatches,
+    totalExact,
     truncated: totalMatches > count,
     elapsedMs: performance.now() - t0,
   };
@@ -421,8 +438,15 @@ export function findAdjacentMatch(
     return found === -1 ? null : toRange(found);
   }
 
-  // Backward direction: scan non-overlapping boundaries left-to-right so we NEVER land on an
-  // overlapping offset (e.g. `aaaaa` searching `aa` only visits `[0,2)` and `[2,4)`, never `[3,5)`).
+  // O(1) exact backward lookup for single-code-unit needles (every match is non-overlapping!).
+  if (step === 1) {
+    let found = hFrom > 0 ? haystack.lastIndexOf(needle, hFrom - 1) : -1;
+    if (found === -1) found = haystack.lastIndexOf(needle);
+    return found === -1 ? null : toRange(found);
+  }
+
+  // Backward direction for multi-code-unit needles: scan non-overlapping boundaries left-to-right
+  // so we NEVER land on an overlapping offset (e.g. `aaaaa` searching `aa` only visits `[0,2)` and `[2,4)`).
   // Fast start from the end of `cached` if `curFrom` lies past the cached window (or wrapping from 0).
   let scanPos = 0;
   let prevFound = -1;

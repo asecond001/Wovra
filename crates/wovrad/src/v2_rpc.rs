@@ -202,8 +202,32 @@ impl V2Manager {
         }
     }
 
-    fn project_dir(&self, project_id: &str) -> Result<PathBuf, M1Error> {
-        Ok(PathBuf::from(self.open_project(project_id)?.repo_path))
+    fn project_dir(&self, project_id: &str, session_id: Option<&str>) -> Result<PathBuf, M1Error> {
+        let project = self.open_project(project_id)?;
+        self.resolve_session_work_dir(&project, session_id)
+    }
+
+    /// Resolves the authoritative working directory for `(project, session_id?)`:
+    /// validates that `session_id` belongs to `project` before honoring its `worktree_path`.
+    fn resolve_session_work_dir(
+        &self,
+        project: &ProjectRecord,
+        session_id: Option<&str>,
+    ) -> Result<PathBuf, M1Error> {
+        let Some(sid) = session_id else {
+            return Ok(PathBuf::from(&project.repo_path));
+        };
+        let session = self.store.get_session(sid)?;
+        if session.project_id != project.project_id {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "ERR_SESSION_PROJECT_MISMATCH: session {sid:?} does not belong to project {:?}",
+                    project.project_id
+                ),
+            ));
+        }
+        Ok(session.work_dir(project))
     }
 
     fn open_project(&self, project_id: &str) -> Result<ProjectRecord, M1Error> {
@@ -606,10 +630,15 @@ impl V2Manager {
                 Ok(json!({ "project_id": a.project_id, "removed": removed }))
             }
             "v2.project.git_status" => {
-                let a: ProjectIdArgs = parse_args(params)?;
+                let a: ProjectGitStatusArgs = parse_args(params)?;
                 let project = self.store.get_project(&a.project_id)?;
-                let snap = inspect_git_snapshot(std::path::Path::new(&project.repo_path));
-                Ok(json!({ "project_id": project.project_id, "git": snap }))
+                let work_dir = self.resolve_session_work_dir(&project, a.session_id.as_deref())?;
+                let snap = inspect_git_snapshot(&work_dir);
+                Ok(json!({
+                    "project_id": project.project_id,
+                    "work_dir": work_dir.display().to_string(),
+                    "git": snap,
+                }))
             }
             // The scope under which notes about a project are stored.
             "v2.project.memory_scope" => {
@@ -796,7 +825,8 @@ impl V2Manager {
             "v2.terminal.exec" => {
                 let a: TerminalExecArgs = parse_args(params)?;
                 let engine = self.engine(method)?;
-                let out = engine.run_project_terminal(&self.project_dir(&a.project_id)?, &a.command)?;
+                let dir = self.project_dir(&a.project_id, a.session_id.as_deref())?;
+                let out = engine.run_project_terminal(&dir, &a.command)?;
                 Ok(serde_json::to_value(out)?)
             }
             "v2.worker.create" => {
@@ -948,7 +978,7 @@ impl V2Manager {
                 self.role_mode.check_local_home(method)?;
                 let a: PtySpawnArgs = parse_args(params)?;
                 let cwd = if let Some(ref pid) = a.project_id {
-                    self.project_dir(pid)?
+                    self.project_dir(pid, None)?
                 } else if let Some(ref ws) = self.workspace_dir {
                     ws.clone()
                 } else {
@@ -1074,6 +1104,14 @@ struct ProjectIdArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProjectGitStatusArgs {
+    project_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListSessionsArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -1187,6 +1225,8 @@ struct TurnIdArgs {
 struct TerminalExecArgs {
     project_id: String,
     command: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Deserialize)]

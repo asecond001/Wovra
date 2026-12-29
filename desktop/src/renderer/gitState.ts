@@ -4,15 +4,21 @@ export const WORKSPACE_FILE_INDEX_LIMIT = 500;
 export const WORKSPACE_FILE_INDEX_DEPTH = 4;
 
 /**
- * Unified `(projectId, worktreeDir, generation)` state machine for Git status, branch,
- * changed files, untracked files, and controlled `@file` completion index (P1 #6).
+ * Atomic `(projectId, worktreeDir, seq)` state machine for Git status, branch,
+ * changed files, untracked files, and controlled `@file` completion index (P1 #4 & P1 #5).
+ *
+ * Every refresh (whether triggered by `refreshProjectGit` or `loadWorkspaceDiff`) receives
+ * its own strictly increasing monotonic `seq` AND refreshes both Git status and workspace files
+ * atomically, so a slower earlier request can NEVER overwrite a newer branch or resurrect
+ * a deleted file path.
  */
 export interface ProjectGitState {
   projectId: string | null;
   worktreeDir: string | null;
-  generation: number;
+  /** Highest applied monotonic sequence number for the active `(projectId, worktreeDir)` scope. */
+  seq: number;
   git: V2GitSnapshot | null;
-  /** Controlled workspace file index (replaced wholesale on every refresh; never merges deleted paths). */
+  /** Controlled workspace file index (replaced wholesale on every applied snapshot). */
   files: string[];
   /** True when workspace `find` hit `WORKSPACE_FILE_INDEX_LIMIT` or stdout truncation. */
   filesTruncated: boolean;
@@ -24,7 +30,7 @@ export function initialProjectGitState(): ProjectGitState {
   return {
     projectId: null,
     worktreeDir: null,
-    generation: 0,
+    seq: 0,
     git: null,
     files: [],
     filesTruncated: false,
@@ -33,21 +39,21 @@ export function initialProjectGitState(): ProjectGitState {
 }
 
 /**
- * Starts a refresh for `(projectId, worktreeDir)`.
- * Immediately invalidates stale state whenever either `projectId` OR `worktreeDir` changes
+ * Immediately clears stale state whenever switching to a different `(projectId, worktreeDir)`
  * (including switching between two worktrees of the same project).
+ * Within the same scope, preserves currently displayed data while awaiting the newer `seq`.
  */
 export function beginProjectGitRefresh(
   prev: ProjectGitState,
   projectId: string | null,
   worktreeDir: string | null,
-  generation: number
+  seq: number
 ): ProjectGitState {
   if (!projectId) {
     return {
       projectId: null,
       worktreeDir: null,
-      generation,
+      seq,
       git: null,
       files: [],
       filesTruncated: false,
@@ -56,12 +62,12 @@ export function beginProjectGitRefresh(
   }
   const sameScope = prev.projectId === projectId && prev.worktreeDir === worktreeDir;
   if (sameScope) {
-    return { ...prev, generation };
+    return prev;
   }
   return {
     projectId,
     worktreeDir,
-    generation,
+    seq,
     git: null,
     files: [],
     filesTruncated: false,
@@ -70,25 +76,27 @@ export function beginProjectGitRefresh(
 }
 
 /**
- * Resolves a Git + file-index snapshot ONLY if `(projectId, worktreeDir, generation)` still matches.
- * Replaces `files` cleanly from the fresh snapshot so deleted files never linger.
+ * Applies an atomic `(git, findStdout)` snapshot ONLY if `(projectId, worktreeDir)` matches
+ * and `seq > prev.seq` (or `seq === prev.seq` when initializing an empty scope).
+ *
+ * Strictly rejects out-of-order earlier requests (even across `refreshProjectGit` and
+ * `loadWorkspaceDiff`), guaranteeing newer `branch` and deleted-file removals are never reverted.
  */
 export function resolveProjectGitRefresh(
   prev: ProjectGitState,
   params: {
     projectId: string;
     worktreeDir: string | null;
-    generation: number;
+    seq: number;
     git: V2GitSnapshot | null;
     findStdout: string | null;
     statusError?: string | null;
   }
 ): ProjectGitState {
-  if (
-    prev.generation !== params.generation ||
-    prev.projectId !== params.projectId ||
-    prev.worktreeDir !== params.worktreeDir
-  ) {
+  if (prev.projectId !== params.projectId || prev.worktreeDir !== params.worktreeDir) {
+    return prev;
+  }
+  if (params.seq < prev.seq || (params.seq === prev.seq && prev.git !== null)) {
     return prev;
   }
 
@@ -109,49 +117,22 @@ export function resolveProjectGitRefresh(
     fromFind = clean.slice(0, WORKSPACE_FILE_INDEX_LIMIT);
   }
 
-  const fromGit = params.git
-    ? [
-        ...params.git.changed_files,
-        ...params.git.status_short.map((line) => line.slice(3).trim()).filter(Boolean),
-      ]
-    : [];
+  const fromGit =
+    params.git && params.git.status_ok !== false
+      ? [
+          ...params.git.changed_files,
+          ...(params.git.untracked_files ?? []),
+          ...params.git.status_short.map((line) => line.slice(3).trim()).filter(Boolean),
+        ]
+      : [];
 
   return {
     projectId: params.projectId,
     worktreeDir: params.worktreeDir,
-    generation: params.generation,
+    seq: params.seq,
     git: params.git,
-    files: [...new Set([...fromGit, ...fromFind])],
+    files: [...new Set([...fromFind, ...fromGit])],
     filesTruncated,
-    statusError: params.statusError ?? null,
-  };
-}
-
-/**
- * Updates only the `git` snapshot from a workspace diff refresh if `(projectId, worktreeDir)`
- * still matches AND the generation is not older than the current state.
- * Never merges stale `prev.files` blindly: refreshes tracked git paths alongside existing `find` paths.
- */
-export function mergeGitStatusSnapshot(
-  prev: ProjectGitState,
-  params: {
-    projectId: string;
-    worktreeDir: string | null;
-    generation: number;
-    git: V2GitSnapshot | null;
-    statusError?: string | null;
-  }
-): ProjectGitState {
-  if (
-    prev.projectId !== params.projectId ||
-    prev.worktreeDir !== params.worktreeDir ||
-    params.generation < prev.generation
-  ) {
-    return prev;
-  }
-  return {
-    ...prev,
-    git: params.git,
-    statusError: params.statusError ?? null,
+    statusError: params.statusError ?? params.git?.status_error ?? null,
   };
 }

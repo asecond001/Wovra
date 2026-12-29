@@ -257,12 +257,23 @@ export class PtyStore {
       const missing = from > entry.end;
       if (got.end_offset > entry.end) {
         if (missing) {
+          // Scrollback ring overtook `entry.end`: rebuild cleanly from snapshot with bumped resetGen
+          // so xterm never mixes fragmented pre-gap/post-gap lines (P2 #6).
           entry.decoder = new TextDecoder();
-          this.append(entry, "\n[更早的输出已不可用]\n");
+          const rebuilt = `[更早的输出已不可用]\n${entry.decoder.decode(scrollback, { stream: true })}`.slice(
+            -MAX_CHARS
+          );
+          entry.end = got.end_offset;
+          this.show(entry, {
+            text: rebuilt,
+            totalChars: rebuilt.length,
+            resetGen: entry.view.resetGen + 1,
+          });
+        } else {
+          const fresh = scrollback.subarray(Math.max(0, entry.end - from));
+          entry.end = got.end_offset;
+          this.append(entry, entry.decoder.decode(fresh, { stream: true }));
         }
-        const fresh = scrollback.subarray(Math.max(0, entry.end - from));
-        entry.end = got.end_offset;
-        this.append(entry, entry.decoder.decode(fresh, { stream: true }));
       }
       if (!got.pty.alive) this.ended.add(got.pty.pty_id);
       entry.gapDirty = missing;
@@ -275,14 +286,15 @@ export class PtyStore {
       entry.gapDirty = true;
       entry.decoder = new TextDecoder();
       if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
-        this.show(entry, { gapBanner: "终端滚动缓冲同步失败，可能存在输出缺口" });
+        this.show(entry, { gapBanner: "终端滚动缓冲同步失败，存在未补齐的输出缺口" });
       }
     }
     entry.waiting = null;
     for (const w of waiting) {
       if (w.offset > entry.end) {
-        // An unresolved byte hole remains: preserve explicit gap banner and do NOT pretend contiguous
-        // unless attach failed and we still show the live tail while keeping `gapDirty = true`.
+        // P2 #6: NEVER render an out-of-order chunk past `entry.end` (which would cause `acbc`
+        // duplication when `sync()` later backfills `bc`). Keep `entry.end` at the last contiguous
+        // offset and retain an explicit gap banner until resync backfills cleanly.
         entry.gapDirty = true;
         entry.decoder = new TextDecoder();
         if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
@@ -292,13 +304,7 @@ export class PtyStore {
               : "终端滚动缓冲同步失败，存在未补齐的输出缺口",
           });
         }
-        // Only display tail output after recording the unresolved gap; keep `entry.end` at last
-        // contiguous byte when attach failed so a subsequent `sync()` can backfill from `entry.end`!
-        if (!attachSucceeded) {
-          this.append(entry, entry.decoder.decode(w.bytes, { stream: false }));
-          continue;
-        }
-        entry.end = w.offset;
+        continue;
       }
       this.output(projectId, entry, w.offset, w.bytes);
     }

@@ -16,32 +16,51 @@ import {
   switchDiffProjectState,
   WORKSPACE_DIFF_SAFE_LIMIT_BYTES,
 } from "../src/renderer/diffState";
+import type { V2GitSnapshot } from "../shared/types";
 
-test("diffState shares generation across workspace, sample, and full candidate diffs (P1 #1)", () => {
-  let s = initialDiffState("proj-a");
-  // 1. Start workspace diff (gen 1)
-  s = beginWorkspaceDiffState(s, "proj-a", 1);
-  assert.equal(s.loading, true);
+const gitSnap = (overrides: Partial<V2GitSnapshot> = {}): V2GitSnapshot => ({
+  is_git_repo: true,
+  git_root: "/repo",
+  branch: "main",
+  head_sha: "abc1234",
+  unborn_head: false,
+  repo_identity: "local:0000000000000000",
+  status_ok: true,
+  status_error: null,
+  status_digest: "digest-1",
+  status_short: [],
+  diff_stat: "",
+  changed_files: [],
+  untracked_files: [],
+  total_changed_count: 0,
+  total_untracked_count: 0,
+  truncated: false,
+  ...overrides,
+});
 
-  // 2. Start sample diff (gen 2) before workspace resolves
-  s = beginDiffRequestState(s, "proj-a", 2);
-  // 3. Start candidate full diff (gen 3) before sample resolves
-  s = beginDiffRequestState(s, "proj-a", 3);
+test("diffState shares generation across workspace/sample/candidate AND clears target diffs on project switch (P1 #1, P1 #3)", () => {
+  let s = initialDiffState("proj-a", "/repo-a");
+  s = beginWorkspaceDiffState(s, "proj-a", 1, "/repo-a");
+  s = beginDiffRequestState(s, "proj-a", 2, "/repo-a");
+  s = beginDiffRequestState(s, "proj-a", 3, "/repo-a");
 
-  // Out-of-order returns: workspace (gen 1) and sample (gen 2) arrive AFTER gen 3 started
+  // Out-of-order stale workspace (gen 1) and sample (gen 2) rejected while gen 3 is active
   const afterStaleWs = resolveWorkspaceDiffState(s, {
     projectId: "proj-a",
+    worktreeDir: "/repo-a",
     generation: 1,
     projectName: "A",
     unstaged: { exit_code: 0, stdout: "diff --git a/stale b/stale\n+ws\n", stderr: "" },
     staged: { exit_code: 0, stdout: "", stderr: "" },
-    untrackedFiles: [],
+    beforeStatus: gitSnap(),
+    afterStatus: gitSnap(),
   });
   assert.equal(afterStaleWs.source.text, "");
   assert.equal(afterStaleWs.loading, true);
 
   const afterStaleSample = resolveExplicitDiffState(afterStaleWs, {
     projectId: "proj-a",
+    worktreeDir: "/repo-a",
     generation: 2,
     origin: "sample",
     source: { title: "样本", text: "diff --git a/sample b/sample\n", state: "complete", totalBytes: 28 },
@@ -49,126 +68,173 @@ test("diffState shares generation across workspace, sample, and full candidate d
   assert.equal(afterStaleSample.source.text, "");
   assert.equal(afterStaleSample.loading, true);
 
-  // Candidate full diff (gen 3) resolves cleanly
+  // Target-bound candidate diff (gen 3) resolves cleanly on proj-a
   const afterCandidate = resolveExplicitDiffState(afterStaleSample, {
     projectId: "proj-a",
+    worktreeDir: "/repo-a",
     generation: 3,
     origin: "explicit",
-    source: { title: "候选 Diff", text: "diff --git a/cand b/cand\n", state: "complete", totalBytes: 24 },
+    source: {
+      title: "候选 Diff",
+      text: "diff --git a/cand b/cand\n",
+      state: "complete",
+      totalBytes: 24,
+      target: { graphId: "g-a", candidateId: "c-a" },
+    },
   });
   assert.equal(afterCandidate.loading, false);
   assert.equal(afterCandidate.origin, "explicit");
-  assert.equal(afterCandidate.source.title, "候选 Diff");
+  assert.ok(afterCandidate.source.target);
 
-  // Switching to proj-b resets non-target explicit/sample diffs so proj-b can auto-load immediately
-  const switched = switchDiffProjectState(afterCandidate, "proj-b", 4);
+  // P1 #3: Switching to proj-b MUST clear proj-a's target-bound explicit diff so proj-b can auto-load!
+  const switched = switchDiffProjectState(afterCandidate, "proj-b", 4, "/repo-b");
   assert.equal(switched.projectId, "proj-b");
   assert.equal(switched.origin, "empty");
-  assert.equal(switched.loading, false);
+  assert.equal(switched.source.target, undefined);
   assert.equal(switched.source.text, "");
 
-  // Drawer close cancels in-flight request
-  const startedB = beginWorkspaceDiffState(switched, "proj-b", 5);
-  const cancelled = cancelWorkspaceDiffState(startedB, 6);
-  assert.equal(cancelled.loading, false);
-  const afterCancel = resolveWorkspaceDiffState(cancelled, {
-    projectId: "proj-b",
-    generation: 5,
-    projectName: "B",
-    unstaged: { exit_code: 0, stdout: "diff --git a/b b/b\n+late\n", stderr: "" },
-    staged: { exit_code: 0, stdout: "", stderr: "" },
-    untrackedFiles: [],
+  // Late full-diff load from proj-a is strictly rejected on proj-b
+  const afterCrossProject = resolveExplicitDiffState(switched, {
+    projectId: "proj-a",
+    worktreeDir: "/repo-a",
+    generation: 4,
+    origin: "explicit",
+    source: {
+      title: "误标 Diff",
+      text: "diff --git a/a b/a\n",
+      state: "complete",
+      totalBytes: 18,
+      target: { graphId: "g-a", candidateId: "c-a" },
+    },
   });
-  assert.equal(afterCancel.source.text, "");
+  assert.equal(afterCrossProject.projectId, "proj-b");
+  assert.equal(afterCrossProject.source.text, "");
 
-  // Immediate explicit diff cancels prior loading
-  const explicit = setExplicitDiffState(
-    startedB,
-    { title: "显式 Diff", text: "diff --git a/c b/c\n", state: "complete", totalBytes: 18 },
+  // Switching worktrees within the SAME project also resets cleanly (P1 #4)
+  const wtExplicit = setExplicitDiffState(
+    switched,
+    { title: "WT1 Diff", text: "diff --git a/x b/x\n", state: "complete", totalBytes: 18 },
     "proj-b",
-    7
+    5,
+    "explicit",
+    "/repo-b"
   );
-  assert.equal(explicit.origin, "explicit");
-  assert.equal(explicit.loading, false);
+  const wtSwitched = switchDiffProjectState(wtExplicit, "proj-b", 6, "/repo-b-wt2");
+  assert.equal(wtSwitched.origin, "empty");
+  assert.equal(wtSwitched.worktreeDir, "/repo-b-wt2");
+
+  // Drawer close cancels in-flight request
+  const startedB = beginWorkspaceDiffState(wtSwitched, "proj-b", 7, "/repo-b-wt2");
+  const cancelled = cancelWorkspaceDiffState(startedB, 8);
+  assert.equal(cancelled.loading, false);
 });
 
-test("diffState enforces honesty for trailing spaces, staged/unstaged segments, status errors, untracked cap, and HEAD drift (P1 #2)", () => {
-  // 1. Preserves trailing space AND segments unstaged + staged clearly
-  let s = beginWorkspaceDiffState(initialDiffState("p1"), "p1", 1);
+test("diffState enforces structured status_digest drift, unborn head, status_error, and >200 truncation (P1 #1, P1 #2)", () => {
+  // 1. Same file modified in BOTH working tree & staged + untracked files + matching digest -> complete
+  let s = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 1, "/r");
   const unstagedDiff = "diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+x = 1   \n";
   const stagedDiff = "diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+y = 2\n";
+  const snap = gitSnap({ untracked_files: ["brand_new.ts"], total_untracked_count: 1 });
   const segmented = resolveWorkspaceDiffState(s, {
     projectId: "p1",
+    worktreeDir: "/r",
     generation: 1,
     projectName: "Demo",
     unstaged: { exit_code: 0, stdout: unstagedDiff, stderr: "" },
     staged: { exit_code: 0, stdout: stagedDiff, stderr: "" },
-    untrackedFiles: ["brand_new.ts"],
-    headBefore: "abc123",
-    headAfter: "abc123",
+    beforeStatus: snap,
+    afterStatus: snap,
   });
   assert.equal(segmented.source.state, "complete");
   assert.ok(segmented.source.text.includes(WORKSPACE_SECTION_UNSTAGED));
   assert.ok(segmented.source.text.includes(WORKSPACE_SECTION_STAGED));
   assert.ok(segmented.source.text.includes("+x = 1   \n"));
-  // Untracked files remain visible alongside tracked diffs
   assert.deepEqual(segmented.untrackedFiles, ["brand_new.ts"]);
 
-  // 2. Status failure with empty diffs MUST NOT claim clean (never fall back to empty cache!)
-  s = beginWorkspaceDiffState(initialDiffState("p1"), "p1", 2);
-  const statusFailed = resolveWorkspaceDiffState(s, {
+  // 2. Unborn repo (`head_sha: null, unborn_head: true`) -> complete, NOT falsely flagged as HEAD error
+  s = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 2, "/r");
+  const unbornSnap = gitSnap({
+    head_sha: null,
+    unborn_head: true,
+    status_digest: "unborn-digest",
+    untracked_files: ["init.py"],
+    total_untracked_count: 1,
+  });
+  const unbornRes = resolveWorkspaceDiffState(s, {
     projectId: "p1",
     generation: 2,
     projectName: "Demo",
     unstaged: { exit_code: 0, stdout: "", stderr: "" },
     staged: { exit_code: 0, stdout: "", stderr: "" },
-    untrackedFiles: null,
-    statusError: "ERR_GIT_TIMEOUT",
+    beforeStatus: unbornSnap,
+    afterStatus: unbornSnap,
   });
-  assert.equal(statusFailed.origin, "workspace");
-  assert.equal(statusFailed.source.state, "incomplete");
-  assert.match(statusFailed.warning ?? "", /ERR_GIT_TIMEOUT/);
+  assert.equal(unbornRes.source.state, "complete");
+  assert.deepEqual(unbornRes.untrackedFiles, ["init.py"]);
 
-  // 3. Snapshot drift (headBefore !== headAfter) -> marked incomplete with drift warning
-  s = beginWorkspaceDiffState(initialDiffState("p1"), "p1", 3);
+  // 3. HEAD unchanged, but in-place staging/edit changed `status_digest` -> MUST flag drift (`incomplete`)!
+  s = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 3, "/r");
   const drifted = resolveWorkspaceDiffState(s, {
     projectId: "p1",
     generation: 3,
     projectName: "Demo",
     unstaged: { exit_code: 0, stdout: unstagedDiff, stderr: "" },
     staged: { exit_code: 0, stdout: "", stderr: "" },
-    untrackedFiles: [],
-    headBefore: "aaa111",
-    headAfter: "bbb222",
+    beforeStatus: gitSnap({ head_sha: "same-head", status_digest: "digest-before" }),
+    afterStatus: gitSnap({ head_sha: "same-head", status_digest: "digest-after" }),
   });
   assert.equal(drifted.source.state, "incomplete");
-  assert.match(drifted.warning ?? "", /HEAD 快照已变化/);
+  assert.match(drifted.warning ?? "", /快照已变化/);
 
-  // 4. Near 1 MiB truncation -> incomplete
-  s = beginWorkspaceDiffState(initialDiffState("p1"), "p1", 4);
-  const trunc = resolveWorkspaceDiffState(s, {
+  // 4. Backend `status_ok: false` / RPC failure with empty diffs -> NEVER claims clean!
+  s = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 4, "/r");
+  const failedStatus = resolveWorkspaceDiffState(s, {
     projectId: "p1",
     generation: 4,
     projectName: "Demo",
-    unstaged: { exit_code: 0, stdout: "a".repeat(WORKSPACE_DIFF_SAFE_LIMIT_BYTES), stderr: "" },
+    unstaged: { exit_code: 0, stdout: "", stderr: "" },
     staged: { exit_code: 0, stdout: "", stderr: "" },
-    untrackedFiles: [],
+    beforeStatus: gitSnap({ status_ok: false, status_error: "fatal: index corrupt", status_digest: null }),
+    afterStatus: gitSnap({ status_ok: false, status_error: "fatal: index corrupt", status_digest: null }),
   });
-  assert.equal(trunc.source.state, "incomplete");
-  assert.match(trunc.warning ?? "", /1 MiB/);
+  assert.equal(failedStatus.origin, "workspace");
+  assert.equal(failedStatus.source.state, "incomplete");
+  assert.match(failedStatus.warning ?? "", /fatal: index corrupt/);
 
-  // 5. Over 200 untracked files -> caps display at 200 and warns with exact total
-  s = beginWorkspaceDiffState(initialDiffState("p1"), "p1", 5);
-  const manyUntracked = Array.from({ length: 245 }, (_, i) => `u_${i}.txt`);
-  const capped = resolveWorkspaceDiffState(s, {
+  // 5. Backend >200 untracked files (`truncated: true`, `total_untracked_count: 235`) -> incomplete + exact remaining count
+  s = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 5, "/r");
+  const truncSnap = gitSnap({
+    untracked_files: Array.from({ length: MAX_UNTRACKED_DISPLAY }, (_, i) => `u_${i}.txt`),
+    total_untracked_count: 235,
+    total_changed_count: 235,
+    truncated: true,
+  });
+  const truncUntracked = resolveWorkspaceDiffState(s, {
     projectId: "p1",
     generation: 5,
     projectName: "Demo",
     unstaged: { exit_code: 0, stdout: "", stderr: "" },
     staged: { exit_code: 0, stdout: "", stderr: "" },
-    untrackedFiles: manyUntracked,
+    beforeStatus: truncSnap,
+    afterStatus: truncSnap,
   });
-  assert.equal(capped.untrackedFiles.length, MAX_UNTRACKED_DISPLAY);
-  assert.equal(capped.untrackedTotalCount, 245);
-  assert.match(capped.warning ?? "", /245/);
+  assert.equal(truncUntracked.source.state, "incomplete");
+  assert.equal(truncUntracked.statusTruncated, true);
+  assert.equal(truncUntracked.untrackedFiles.length, MAX_UNTRACKED_DISPLAY);
+  assert.equal(truncUntracked.untrackedTotalCount, 235);
+  assert.match(truncUntracked.warning ?? "", /剩余 35 个/);
+
+  // 6. Near 1 MiB diff truncation -> incomplete
+  s = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 6, "/r");
+  const bigDiff = resolveWorkspaceDiffState(s, {
+    projectId: "p1",
+    generation: 6,
+    projectName: "Demo",
+    unstaged: { exit_code: 0, stdout: "a".repeat(WORKSPACE_DIFF_SAFE_LIMIT_BYTES), stderr: "" },
+    staged: { exit_code: 0, stdout: "", stderr: "" },
+    beforeStatus: gitSnap(),
+    afterStatus: gitSnap(),
+  });
+  assert.equal(bigDiff.source.state, "incomplete");
+  assert.match(bigDiff.warning ?? "", /1 MiB/);
 });

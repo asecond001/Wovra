@@ -210,11 +210,14 @@ export function CodeMirrorDiffViewer({
   const [filterMode, setFilterMode] = useState<"all" | "file">("all");
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
 
-  // Reset file filter when a brand-new diff arrives.
+  // Reset file filter, expanded untracked list, and scroll jumpLock whenever a brand-new diff arrives (P2 #9).
+  const [untrackedExpanded, setUntrackedExpanded] = useState(false);
   useEffect(() => {
     setFilterMode("all");
     setSelectedFileIdx(0);
-  }, [effectiveText]);
+    setUntrackedExpanded(false);
+    jumpLockRef.current = null;
+  }, [effectiveText, title]);
 
   const activeIndex = useMemo(() => {
     if (filterMode === "file" && fullIndex.files[selectedFileIdx]) {
@@ -310,6 +313,8 @@ export function CodeMirrorDiffViewer({
   // Mount / rebuild CodeMirror 6 view ONLY when `cmDocText` actually changes
   // (clicking a file chip in "all" mode scrolls in place without tearing down the editor!).
   useEffect(() => {
+    // P2 #9: Always clear any previous document's jumpLock before mounting a new document.
+    jumpLockRef.current = null;
     const host = hostRef.current;
     if (!host) return;
     if (!cmDocText) {
@@ -341,6 +346,11 @@ export function CodeMirrorDiffViewer({
     const view = new EditorView({ state: editorState, parent: host });
     view.scrollDOM.classList.add("diff-scroller", "wv-scrollable");
     viewRef.current = view;
+    setCurrentFileLine(
+      filterMode === "file"
+        ? fullIndex.files[selectedFileIdx]?.lineIndex
+        : fullIndex.files[0]?.lineIndex
+    );
     updateCurrentFileFromScrollRef.current(view);
 
     return () => {
@@ -394,15 +404,16 @@ export function CodeMirrorDiffViewer({
       if (!searchResult || searchResult.totalMatches === 0) return;
       const view = viewRef.current;
       const delta = direction === "next" ? 1 : -1;
-      const wrapped =
+      const useAdjacent = !searchResult.totalExact || searchResult.truncated;
+      let wrapped =
         ((activeMatchIdx + delta) % searchResult.totalMatches + searchResult.totalMatches) %
         searchResult.totalMatches;
 
       let nextRange: DiffMatchRange | null = null;
-      if (wrapped < searchResult.count) {
+      if (!useAdjacent || (direction === "next" && wrapped < searchResult.count && activeMatchIdx + 1 < searchResult.count) || (direction === "prev" && activeMatchIdx > 0 && activeMatchIdx <= searchResult.count)) {
         nextRange = { from: searchResult.froms[wrapped], to: searchResult.tos[wrapped] };
       } else {
-        // High-frequency non-overlapping continuation beyond the 50k cached array (P2 #11).
+        // High-frequency non-overlapping continuation beyond the 50k cached array (P2 #8, P2 #11).
         nextRange = findAdjacentMatch(
           activeIndex,
           searchResult.query,
@@ -411,6 +422,17 @@ export function CodeMirrorDiffViewer({
           searchResult.caseSensitive,
           { froms: searchResult.froms, tos: searchResult.tos }
         );
+        if (!searchResult.totalExact && nextRange) {
+          if (direction === "next" && activeRange && nextRange.from <= activeRange.from) {
+            wrapped = 0;
+          } else if (direction === "next") {
+            wrapped = activeMatchIdx + 1;
+          } else if (direction === "prev" && activeMatchIdx > 0) {
+            wrapped = activeMatchIdx - 1;
+          } else {
+            wrapped = searchResult.totalMatches - 1;
+          }
+        }
       }
 
       setActiveMatchIdx(wrapped);
@@ -591,10 +613,15 @@ export function CodeMirrorDiffViewer({
                 className="diff-search-meta"
                 data-diff-search-count={searchResult.totalMatches}
                 data-diff-search-truncated={String(searchResult.truncated)}
+                data-diff-search-exact={String(searchResult.totalExact)}
               >
                 {searchResult.totalMatches === 0
                   ? "0 / 0"
-                  : `${activeMatchIdx + 1} / ${searchResult.totalMatches.toLocaleString()}`}
+                  : `${activeMatchIdx + 1} / ${
+                      searchResult.totalExact
+                        ? searchResult.totalMatches.toLocaleString()
+                        : `${searchResult.count.toLocaleString()}+`
+                    }`}
               </span>
               <span
                 className="diff-search-ms"
@@ -677,18 +704,33 @@ export function CodeMirrorDiffViewer({
 
       {!outdated && activeIndex.lineCount > 0 && untrackedFiles.length > 0 && (
         <div className="diff-untracked-inline" data-diff-untracked="true">
-          <strong>
-            另有 {untrackedTotalCount} 个未跟踪新文件
-            {untrackedTotalCount > untrackedFiles.length
-              ? `（仅展示前 ${untrackedFiles.length} 个）`
-              : ""}
-          </strong>
+          <div className="diff-untracked-inline-head">
+            <strong>
+              另有 {untrackedTotalCount} 个未跟踪新文件
+              {untrackedTotalCount > untrackedFiles.length
+                ? `（后端已截断，仅返回前 ${untrackedFiles.length} 个，剩余 ${untrackedTotalCount - untrackedFiles.length} 个）`
+                : ""}
+            </strong>
+            {untrackedFiles.length > 12 && (
+              <button
+                type="button"
+                className="wv-btn wv-sm"
+                data-action="toggle-untracked-all"
+                aria-expanded={untrackedExpanded}
+                onClick={() => setUntrackedExpanded((v) => !v)}
+              >
+                {untrackedExpanded ? "收起" : `展开全部 (${untrackedFiles.length})`}
+              </button>
+            )}
+          </div>
           <div className="diff-untracked-chips">
-            {untrackedFiles.slice(0, 12).map((f) => (
+            {(untrackedExpanded ? untrackedFiles : untrackedFiles.slice(0, 12)).map((f) => (
               <code key={f}>{f}</code>
             ))}
-            {untrackedFiles.length > 12 && (
-              <span className="wv-muted">…等共 {untrackedTotalCount} 项</span>
+            {!untrackedExpanded && untrackedFiles.length > 12 && (
+              <span className="wv-muted">
+                …还有 {untrackedTotalCount - 12} 项未展开
+              </span>
             )}
           </div>
         </div>

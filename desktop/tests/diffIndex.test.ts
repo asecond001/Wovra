@@ -144,6 +144,28 @@ test("10 MiB Unicode diff starting with İ and astral 𐐀 completes cold case-i
   const warmHit = searchDiffIndex(idx, "FILE-MARKER", { caseSensitive: false });
   assert.equal(warmHit.totalMatches, 100);
   assert.ok(warmHit.elapsedMs <= 100, `expected warm CI search <= 100ms, got ${warmHit.elapsedMs.toFixed(2)}ms`);
+
+  // P2 #8: Ultra-high-frequency 10 MiB (`İ𐐀` + 10M × 'a') searching 'a' MUST stay well under 100ms!
+  const tenMillionA = buildDiffIndex(`İ𐐀${"a".repeat(10 * 1024 * 1024)}`);
+  const hfStart = performance.now();
+  const hfHit = searchDiffIndex(tenMillionA, "a", { caseSensitive: false });
+  const hfMs = performance.now() - hfStart;
+  console.log(`  • 10 MiB ultra-high-frequency (İ𐐀 + 10M 'a') cold CI search: ${hfMs.toFixed(2)}ms (budget <=100ms)`);
+  assert.equal(hfHit.count, 50_000);
+  assert.equal(hfHit.truncated, true);
+  assert.equal(hfHit.totalExact, false);
+  assert.ok(hfMs <= 100, `expected 10 MiB ultra-high-frequency cold CI search <= 100ms, got ${hfMs.toFixed(2)}ms`);
+
+  // O(1) wrap-around prev from match #0 lands cleanly on the very last `'a'`
+  const lastA = findAdjacentMatch(
+    tenMillionA,
+    "a",
+    { from: hfHit.froms[0], to: hfHit.tos[0] },
+    "prev",
+    false,
+    { froms: hfHit.froms, tos: hfHit.tos }
+  );
+  assert.ok(lastA && lastA.from === tenMillionA.text.length - 1 && lastA.to === tenMillionA.text.length);
 });
 
 test("diffIndex supports high-frequency non-overlapping bidirectional navigation & segmented sections (P2 #11, P1 #2)", () => {

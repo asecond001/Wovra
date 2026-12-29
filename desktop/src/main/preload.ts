@@ -71,8 +71,8 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   m1IntegrateGraph: (graphId, approveMerge, approvalBinding) =>
     ipcRenderer.invoke("wovra:m1:integrateGraph", graphId, approveMerge, approvalBinding),
   m1SampleLargeDiff: (lines) => ipcRenderer.invoke("wovra:m1:sampleLargeDiff", lines),
-  m1ExecTerminal: (command, projectId) =>
-    ipcRenderer.invoke("wovra:m1:execTerminal", command, projectId),
+  m1ExecTerminal: (command, projectId, sessionId) =>
+    ipcRenderer.invoke("wovra:m1:execTerminal", command, projectId, sessionId),
 
   m2HomeStatus: () => ipcRenderer.invoke("wovra:m2:homeStatus"),
   m2HomeStart: (input) => ipcRenderer.invoke("wovra:m2:homeStart", input),
@@ -109,7 +109,8 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2AddProject: (input) => ipcRenderer.invoke("wovra:v2:addProject", input),
   v2UpdateProject: (input) => ipcRenderer.invoke("wovra:v2:updateProject", input),
   v2RemoveProject: (projectId) => ipcRenderer.invoke("wovra:v2:removeProject", projectId),
-  v2ProjectGitStatus: (projectId) => ipcRenderer.invoke("wovra:v2:projectGitStatus", projectId),
+  v2ProjectGitStatus: (projectId, sessionId) =>
+    ipcRenderer.invoke("wovra:v2:projectGitStatus", projectId, sessionId),
 
   v2ListSessions: (projectId, includeArchived) =>
     ipcRenderer.invoke("wovra:v2:listSessions", projectId, includeArchived),

@@ -121,3 +121,18 @@ test("IME composition guard blocks all 3 composition signals consistently (P1 #8
   assert.equal(isImeComposing({ nativeEvent: { isComposing: false, keyCode: 13 } as KeyboardEvent }, true), true);
   assert.equal(isImeComposing({ nativeEvent: { isComposing: false, keyCode: 13 } as KeyboardEvent }, false), false);
 });
+
+test("mention popover keeps keyboard selection isolated from mouse hover (P2 #7)", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const src = fs.readFileSync(
+    path.resolve(process.cwd(), "src/renderer/SessionPanel.tsx"),
+    "utf8"
+  );
+  const start = src.indexOf('data-mention-popover="true"');
+  const end = src.indexOf("pendingRetryPrompt", start);
+  assert.ok(start > 0 && end > start);
+  const popoverBlock = src.slice(start, end);
+  // Mouse hover must NEVER mutate keyboard `mentionIdx` or `explicitSelection`
+  assert.equal(popoverBlock.includes("onMouseEnter"), false);
+});

@@ -333,15 +333,19 @@ export function registerIpcHandlers(): void {
     )) as { lines: number; bytes: number; diff: string };
     return testHooks.sampleDiff ? testHooks.sampleDiff(res) : res;
   });
-  handle("wovra:m1:execTerminal", 2, (command, projectId) => {
-    const params = { command: v.terminalCommand(command) };
-    if (projectId === undefined) {
+  handle("wovra:m1:execTerminal", 3, (command, projectId, sessionId) => {
+    const params: Record<string, unknown> = { command: v.terminalCommand(command) };
+    if (projectId === undefined || projectId === null) {
+      if (sessionId !== undefined && sessionId !== null) {
+        throw new v.InvalidArgError("sessionId requires projectId");
+      }
       return withDaemon((s) => s.exec.m1Call("m1.terminal.exec", params, 2 * MINUTE));
     }
-    const project_id = v.id(projectId, "projectId");
-    return withDaemon((s) =>
-      s.exec.m1Call("v2.terminal.exec", { ...params, project_id }, 2 * MINUTE)
-    );
+    params.project_id = v.id(projectId, "projectId");
+    if (sessionId !== undefined && sessionId !== null) {
+      params.session_id = v.id(sessionId, "sessionId");
+    }
+    return withDaemon((s) => s.exec.m1Call("v2.terminal.exec", params, 2 * MINUTE));
   });
 
   // -------------------------------------------------------------- M2 mobile follow-up
@@ -495,9 +499,13 @@ export function registerIpcHandlers(): void {
   handle("wovra:v2:removeProject", 1, (projectId) =>
     callV2("v2.project.remove", { project_id: v.id(projectId, "projectId") })
   );
-  handle("wovra:v2:projectGitStatus", 1, (projectId) =>
-    callV2("v2.project.git_status", { project_id: v.id(projectId, "projectId") })
-  );
+  handle("wovra:v2:projectGitStatus", 2, (projectId, sessionId) => {
+    const params: Record<string, unknown> = { project_id: v.id(projectId, "projectId") };
+    if (sessionId !== undefined && sessionId !== null) {
+      params.session_id = v.id(sessionId, "sessionId");
+    }
+    return callV2("v2.project.git_status", params);
+  });
 
   handle("wovra:v2:listSessions", 2, (projectId, includeArchived) => {
     const params: Record<string, unknown> = {};

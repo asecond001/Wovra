@@ -264,25 +264,65 @@ test("gap banner stays until resync succeeds and clampPtySize matches IPC bounds
   await settle();
   assert.ok(store2.view("beta")?.gapBanner);
 
-  // Emit an out-of-order byte hole while attach fails -> keeps gap & last contiguous offset (10)
-  scrollbackB = "0123456789MISSING_TAIL";
-  store2.handle(
-    event("pty.output", {
-      pty_id: "p2",
-      project_id: "beta",
-      offset: 18,
-      data_b64: b64("TAIL"),
-    })
-  );
-  await settle();
-  await settle();
-  assert.ok(store2.view("beta")?.gapBanner);
+  // Emit an out-of-order byte hole while attach fails -> MUST NOT render `c` prematurely (`acbc` bug, P2 #6)!
+  // Receive `a` (0..1), miss `b` (1..2), receive `c` (2..3) while attach fails, then resync `abc` -> exact `"abc"`.
+  const ptyC = { pty_id: "p3", project_id: "gamma", alive: true, shell: "sh", cwd: "/gamma" } as unknown as V2PtyInfo;
+  let scrollbackC = "a";
+  let failC = false;
+  const store3 = new PtyStore({
+    list: async () => ({ ptys: [ptyC] }),
+    attach: async () => {
+      if (failC) throw new Error("ERR_TEMP_ATTACH_C");
+      return { pty: ptyC, scrollback_b64: b64(scrollbackC), end_offset: scrollbackC.length };
+    },
+  });
+  await store3.opened("gamma", ptyC);
+  store3.clear("gamma");
+  assert.equal(store3.view("gamma")?.text, "");
 
-  // Next sync succeeds -> backfills the missing bytes from offset 10 and clears gap banner!
-  rejectNextAttach = false;
-  await store2.sync();
-  assert.equal(store2.view("beta")?.gapBanner, null);
-  assert.ok(store2.view("beta")?.text.includes("MISSING_TAIL"));
+  // Now miss `b` (offset 1) and deliver `c` (offset 2) while attach fails
+  failC = true;
+  scrollbackC = "abc";
+  store3.handle(event("pty.output", { pty_id: "p3", project_id: "gamma", offset: 2, data_b64: b64("c") }));
+  await settle();
+  await settle();
+  // Out-of-order `c` was NOT prematurely appended and gapBanner stays set
+  assert.equal(store3.view("gamma")?.text, "");
+  assert.ok(store3.view("gamma")?.gapBanner);
+
+  // Subsequent sync succeeds -> backfills `bc` cleanly with ZERO `acbc` duplication!
+  failC = false;
+  await store3.sync();
+  assert.equal(store3.view("gamma")?.gapBanner, null);
+  assert.equal(store3.view("gamma")?.text, "bc");
+
+  // Also test full `a` -> miss `b` -> `c` (attach fail) -> sync `abc` === exact `"abc"`!
+  const ptyD = { pty_id: "p4", project_id: "delta", alive: true, shell: "sh", cwd: "/delta" } as unknown as V2PtyInfo;
+  let scrollbackD = "";
+  let failD = false;
+  const store4 = new PtyStore({
+    list: async () => ({ ptys: [ptyD] }),
+    attach: async () => {
+      if (failD) throw new Error("ERR_TEMP_ATTACH_D");
+      return { pty: ptyD, scrollback_b64: b64(scrollbackD), end_offset: scrollbackD.length };
+    },
+  });
+  await store4.opened("delta", ptyD);
+  store4.clear("delta");
+  scrollbackD = "a";
+  store4.handle(event("pty.output", { pty_id: "p4", project_id: "delta", offset: 0, data_b64: b64("a") }));
+  assert.equal(store4.view("delta")?.text, "a");
+  failD = true;
+  scrollbackD = "abc";
+  store4.handle(event("pty.output", { pty_id: "p4", project_id: "delta", offset: 2, data_b64: b64("c") }));
+  await settle();
+  await settle();
+  assert.equal(store4.view("delta")?.text, "a");
+  assert.ok(store4.view("delta")?.gapBanner);
+  failD = false;
+  await store4.sync();
+  assert.equal(store4.view("delta")?.gapBanner, null);
+  assert.equal(store4.view("delta")?.text, "abc");
 
   assert.deepEqual(clampPtySize(5, 1), { cols: 20, rows: 5 });
   assert.deepEqual(clampPtySize(999, 500), { cols: 400, rows: 200 });

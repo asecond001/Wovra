@@ -553,17 +553,30 @@ export function SessionPanel({
     <div className="session-col">
       <div className="session-toolbar">
         <div className="session-heading">
-          <strong data-active-session={timeline.sessionId}>
+          <strong
+            data-active-session={timeline.sessionId}
+            title={sessionMeta?.title || timeline.sessionId}
+          >
             {sessionMeta?.title || timeline.sessionId}
           </strong>
           {sessionMeta && (
-            <span className="v2-runtime-pill" title="当前会话引擎与模型">
-              {sessionMeta.harness}
-              {sessionMeta.model ? ` · ${sessionMeta.model}` : ""}
-              {sessionMeta.effort ? ` (${sessionMeta.effort})` : ""}
+            <span
+              className="v2-runtime-pill"
+              title={`${sessionMeta.harness}${sessionMeta.model ? ` · ${sessionMeta.model}` : ""}${sessionMeta.effort ? ` (${sessionMeta.effort})` : ""}`}
+            >
+              <span className="v2-runtime-main">
+                {sessionMeta.harness}
+                {sessionMeta.model ? ` · ${sessionMeta.model}` : ""}
+              </span>
+              {sessionMeta.effort && (
+                <span className="v2-runtime-effort"> ({sessionMeta.effort})</span>
+              )}
             </span>
           )}
-          <span className="session-count">
+          <span
+            className="session-count"
+            title={`已加载 ${timeline.blocks.length} / ${timeline.stats?.presentBlocks ?? 0} 块`}
+          >
             {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} 块
           </span>
         </div>
@@ -1291,11 +1304,9 @@ function Composer({
                 aria-selected={idx === safeMentionIdx}
                 className={`mention-item ${idx === safeMentionIdx ? "active" : ""}`}
                 data-mention-kind={cand.kind}
-                // P1 #5: Mouse hover updates visual index ONLY — never counts as explicit selection
-                // for Enter hijacking on `/model`.
-                onMouseEnter={() => {
-                  setMentionIdx(idx);
-                }}
+                // P2 #7: Mouse hover uses CSS `:hover` visual highlight only and NEVER mutates
+                // keyboard-selected `mentionIdx`, so ArrowDown -> hover other -> Enter executes
+                // the keyboard-selected item deterministically.
                 onMouseDown={(e) => {
                   e.preventDefault();
                   void acceptMention(cand);

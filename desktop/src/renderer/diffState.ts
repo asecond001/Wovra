@@ -1,4 +1,4 @@
-import type { TerminalOutput } from "../shared/types";
+import type { TerminalOutput, V2GitSnapshot } from "../shared/types";
 import { WORKSPACE_SECTION_STAGED, WORKSPACE_SECTION_UNSTAGED } from "./diffIndex";
 import type { DiffSource } from "./plugins";
 
@@ -12,13 +12,16 @@ export type DiffOrigin = "empty" | "workspace" | "sample" | "explicit";
 
 export interface DiffDrawerState {
   projectId: string | null;
+  worktreeDir: string | null;
   origin: DiffOrigin;
   generation: number;
   loading: boolean;
   source: DiffSource;
   untrackedFiles: string[];
-  /** Total untracked files reported before capping display at `MAX_UNTRACKED_DISPLAY`. */
+  /** Total untracked files reported before response/display truncation. */
   untrackedTotalCount: number;
+  /** True when git status itself hit the 200-entry truncation cap. */
+  statusTruncated: boolean;
   warning: string | null;
 }
 
@@ -29,15 +32,20 @@ export const EMPTY_DIFF: DiffSource = {
   totalBytes: 0,
 };
 
-export function initialDiffState(projectId: string | null = null): DiffDrawerState {
+export function initialDiffState(
+  projectId: string | null = null,
+  worktreeDir: string | null = null
+): DiffDrawerState {
   return {
     projectId,
+    worktreeDir,
     origin: "empty",
     generation: 0,
     loading: false,
     source: EMPTY_DIFF,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    statusTruncated: false,
     warning: null,
   };
 }
@@ -51,62 +59,64 @@ export function setExplicitDiffState(
   source: DiffSource,
   projectId: string | null,
   explicitGeneration?: number,
-  origin: "explicit" | "sample" = "explicit"
+  origin: "explicit" | "sample" = "explicit",
+  worktreeDir: string | null = prev.worktreeDir
 ): DiffDrawerState {
   return {
     projectId,
+    worktreeDir,
     origin,
     generation: explicitGeneration ?? prev.generation + 1,
     loading: false,
     source,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    statusTruncated: false,
     warning: null,
   };
 }
 
 /**
- * Atomically resets project-bound diff state when switching projects (cancelling all in-flight loads).
- * Always resets workspace and sample diffs so the new project can immediately auto-load its own diff.
+ * Atomically resets Diff state whenever switching projects OR switching worktrees within the same
+ * project (P1 #3 & P1 #4). Always clears previous explicit/target diffs so Project A's candidate
+ * target can never linger or block Project B from auto-loading its workspace diff.
  */
 export function switchDiffProjectState(
   prev: DiffDrawerState,
   nextProjectId: string | null,
-  explicitGeneration?: number
+  explicitGeneration?: number,
+  nextWorktreeDir: string | null = null
 ): DiffDrawerState {
-  if (prev.projectId === nextProjectId) return prev;
-  // Preserve explicit task-graph target diffs (e.g. inspecting a graph candidate), drop everything else.
-  if (prev.origin === "explicit" && prev.source.target) {
-    return {
-      ...prev,
-      generation: explicitGeneration ?? prev.generation + 1,
-      loading: false,
-    };
-  }
+  if (prev.projectId === nextProjectId && prev.worktreeDir === nextWorktreeDir) return prev;
   return {
     projectId: nextProjectId,
+    worktreeDir: nextWorktreeDir,
     origin: "empty",
     generation: explicitGeneration ?? prev.generation + 1,
     loading: false,
     source: EMPTY_DIFF,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    statusTruncated: false,
     warning: null,
   };
 }
 
 /**
  * Unified request start transition for ALL diff loaders (workspace, sample, and full candidate diff).
- * Allocates/records a shared `(projectId, generation)` token so out-of-order responses are rejected.
+ * Allocates/records a shared `(projectId, worktreeDir, generation)` token so out-of-order responses
+ * or cross-project responses are strictly rejected.
  */
 export function beginDiffRequestState(
   prev: DiffDrawerState,
   projectId: string | null,
-  explicitGeneration?: number
+  explicitGeneration?: number,
+  worktreeDir: string | null = prev.worktreeDir
 ): DiffDrawerState {
   return {
     ...prev,
     projectId,
+    worktreeDir,
     generation: explicitGeneration ?? prev.generation + 1,
     loading: true,
     warning: null,
@@ -117,9 +127,10 @@ export function beginDiffRequestState(
 export function beginWorkspaceDiffState(
   prev: DiffDrawerState,
   projectId: string,
-  explicitGeneration?: number
+  explicitGeneration?: number,
+  worktreeDir: string | null = prev.worktreeDir
 ): DiffDrawerState {
-  return beginDiffRequestState(prev, projectId, explicitGeneration);
+  return beginDiffRequestState(prev, projectId, explicitGeneration, worktreeDir);
 }
 
 /** Resolves an async explicit or sample diff request ONLY if `(generation, projectId)` still matches. */
@@ -127,6 +138,7 @@ export function resolveExplicitDiffState(
   prev: DiffDrawerState,
   params: {
     projectId: string | null;
+    worktreeDir?: string | null;
     generation: number;
     origin: "explicit" | "sample";
     source: DiffSource;
@@ -135,14 +147,19 @@ export function resolveExplicitDiffState(
   if (prev.generation !== params.generation || prev.projectId !== params.projectId) {
     return prev;
   }
+  if (params.worktreeDir !== undefined && prev.worktreeDir !== params.worktreeDir) {
+    return prev;
+  }
   return {
     projectId: params.projectId,
+    worktreeDir: prev.worktreeDir,
     origin: params.origin,
     generation: prev.generation,
     loading: false,
     source: params.source,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    statusTruncated: false,
     warning: null,
   };
 }
@@ -160,33 +177,55 @@ export function cancelWorkspaceDiffState(
   };
 }
 
+function extractUntracked(snap: V2GitSnapshot): { files: string[]; total: number } {
+  const fromField = Array.isArray(snap.untracked_files) ? snap.untracked_files : null;
+  if (fromField !== null) {
+    return {
+      files: fromField.slice(0, MAX_UNTRACKED_DISPLAY),
+      total: Math.max(fromField.length, snap.total_untracked_count ?? fromField.length),
+    };
+  }
+  const parsed = snap.status_short
+    .filter((line) => line.startsWith("?? "))
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean);
+  return {
+    files: parsed.slice(0, MAX_UNTRACKED_DISPLAY),
+    total: Math.max(parsed.length, snap.total_untracked_count ?? parsed.length),
+  };
+}
+
 /**
- * Evaluates raw `git diff` + `git diff --staged` + git status outputs honestly:
- * - Never falls back to stale untracked cache when status fails (`untrackedFiles === null`).
- * - Never claims "workspace clean" when either diff or status failed/unknown.
+ * Evaluates raw `git diff` + `git diff --staged` + structured before/after `v2.project.git_status`
+ * snapshots honestly (P1 #1 & P1 #2):
+ * - Uses structured `head_sha`, `unborn_head`, `status_ok`, `status_error`, `status_digest`,
+ *   `total_untracked_count`, and `truncated` (never relies on blocked `git rev-parse HEAD`).
+ * - Detects BOTH HEAD movement AND in-place staging/working-tree drift between before/after snapshots.
+ * - Never falls back to stale cache or claims "workspace clean" when status failed, drifted, or truncated.
  * - Preserves real trailing spaces on unified diff lines (never calls `.trimEnd()`).
- * - Segments unstaged (Working Tree) vs staged (Staged) hunks with explicit headers so the same
- *   file modified in both stages keeps clear provenance.
- * - Keeps untracked file list visible even alongside tracked diffs (capped at 200 with count).
- * - Detects snapshot drift when `headBefore !== headAfter`.
+ * - Segments unstaged (Working Tree) vs staged (Staged) hunks with explicit headers.
  */
 export function resolveWorkspaceDiffState(
   prev: DiffDrawerState,
   params: {
     projectId: string;
+    worktreeDir?: string | null;
     generation: number;
     projectName: string;
     unstaged: TerminalOutput | { error: string };
     staged: TerminalOutput | { error: string };
-    /** `null` indicates git status check failed and untracked files are unknown. */
-    untrackedFiles: string[] | null;
-    statusError?: string | null;
-    headBefore?: string | null;
-    headAfter?: string | null;
+    /** Structured `v2.project.git_status` taken BEFORE reading the two diffs (null if RPC failed). */
+    beforeStatus?: V2GitSnapshot | null;
+    beforeStatusError?: string | null;
+    /** Structured `v2.project.git_status` taken AFTER reading the two diffs (null if RPC failed). */
+    afterStatus?: V2GitSnapshot | null;
+    afterStatusError?: string | null;
   }
 ): DiffDrawerState {
-  // Reject stale responses from superseded generations or another project.
   if (prev.generation !== params.generation || prev.projectId !== params.projectId) {
+    return prev;
+  }
+  if (params.worktreeDir !== undefined && prev.worktreeDir !== params.worktreeDir) {
     return prev;
   }
 
@@ -215,25 +254,44 @@ export function resolveWorkspaceDiffState(
 
   const u = checkOut("未暂存 Diff", params.unstaged);
   const s = checkOut("已暂存 Diff", params.staged);
-  const truncated = u.truncated || s.truncated;
+  const diffTruncated = u.truncated || s.truncated;
 
-  const statusFailed = params.untrackedFiles === null || Boolean(params.statusError);
-  if (statusFailed) {
-    errors.push(
-      params.statusError
-        ? `工作区状态检查失败（${params.statusError}），无法确认未跟踪文件`
-        : "工作区状态检查失败，无法确认是否存在未跟踪文件"
-    );
+  const before = params.beforeStatus ?? null;
+  const after = params.afterStatus ?? null;
+
+  const beforeOk = Boolean(before && before.status_ok !== false && !before.status_error);
+  const afterOk = Boolean(after && after.status_ok !== false && !after.status_error);
+
+  if (!beforeOk) {
+    const why = params.beforeStatusError ?? before?.status_error ?? "读取前置 Git 状态失败";
+    errors.push(`前置状态校验失败：${why}`);
+  }
+  if (!afterOk) {
+    const why = params.afterStatusError ?? after?.status_error ?? "读取后置 Git 状态失败";
+    errors.push(`后置状态校验失败：${why}`);
   }
 
-  const snapshotDrifted =
-    Boolean(params.headBefore) &&
-    Boolean(params.headAfter) &&
-    params.headBefore !== params.headAfter;
+  let snapshotDrifted = false;
+  if (before && after && beforeOk && afterOk) {
+    const headMoved =
+      before.head_sha !== after.head_sha || Boolean(before.unborn_head) !== Boolean(after.unborn_head);
+    const digestMoved =
+      before.status_digest !== undefined &&
+      after.status_digest !== undefined &&
+      before.status_digest !== after.status_digest;
+    const digestMissing =
+      after.is_git_repo && (before.status_digest == null || after.status_digest == null);
+    if (headMoved || digestMoved) {
+      snapshotDrifted = true;
+    } else if (digestMissing) {
+      errors.push("缺少工作区状态指纹，无法确认 Diff 快照一致性");
+    }
+  }
 
-  const rawUntracked = params.untrackedFiles ?? [];
-  const untrackedTotalCount = rawUntracked.length;
-  const untrackedFiles = rawUntracked.slice(0, MAX_UNTRACKED_DISPLAY);
+  const untrackedInfo = after && afterOk ? extractUntracked(after) : { files: [], total: 0 };
+  const untrackedFiles = untrackedInfo.files;
+  const untrackedTotalCount = untrackedInfo.total;
+  const statusTruncated = Boolean(after?.truncated || untrackedTotalCount > untrackedFiles.length);
 
   // Join without `.trimEnd()` so real trailing spaces on unified diff lines are never destroyed.
   const ensureTrailingLf = (t: string) => (t && !t.endsWith("\n") ? `${t}\n` : t);
@@ -262,28 +320,34 @@ export function resolveWorkspaceDiffState(
           : "";
 
   const warnings: string[] = [...errors];
-  if (truncated) {
+  if (diffTruncated) {
     warnings.push("工作区 Diff 接近或超过只读终端 1 MiB 输出上限，内容可能不完整，请谨慎审阅。");
   }
   if (snapshotDrifted) {
-    warnings.push("读取期间工作区 HEAD 快照已变化，请刷新获取一致的工作区 Diff。");
+    warnings.push("读取期间工作区 HEAD 或暂存/改动快照已变化，请刷新获取一致的工作区 Diff。");
   }
-  if (untrackedTotalCount > MAX_UNTRACKED_DISPLAY) {
+  if (statusTruncated) {
+    const totalChanged = after?.total_changed_count ?? untrackedTotalCount;
+    const shownCount = Math.max(after?.status_short.length ?? 0, untrackedFiles.length);
+    const remaining = Math.max(0, totalChanged - shownCount);
     warnings.push(
-      `未跟踪文件共 ${untrackedTotalCount} 个，清单仅展示前 ${MAX_UNTRACKED_DISPLAY} 个。`
+      untrackedTotalCount > untrackedFiles.length
+        ? `工作区变更清单已截断：未跟踪文件共 ${untrackedTotalCount} 个，仅返回前 ${untrackedFiles.length} 个（剩余 ${untrackedTotalCount - untrackedFiles.length} 个未展示）。`
+        : `工作区变更清单已截断：共 ${totalChanged} 项变更，仅返回前 ${shownCount} 项${remaining > 0 ? `（剩余 ${remaining} 项未展示）` : ""}。`
     );
   }
 
-  const incomplete = truncated || errors.length > 0 || snapshotDrifted;
+  const incomplete = diffTruncated || errors.length > 0 || snapshotDrifted || statusTruncated;
 
-  // Both diff streams empty, but an error or status failure occurred: NEVER claim clean!
-  if ((errors.length > 0 || snapshotDrifted) && !combined) {
+  // Both diff streams empty, but an error, drift, or status truncation occurred: NEVER claim clean!
+  if ((errors.length > 0 || snapshotDrifted || statusTruncated) && !combined && untrackedFiles.length === 0) {
     return {
       ...prev,
       origin: "workspace",
       loading: false,
       untrackedFiles,
       untrackedTotalCount,
+      statusTruncated,
       warning: warnings.join("；"),
       source: {
         title: `工作区变更 · ${params.projectName}（读取不完整）`,
@@ -301,6 +365,7 @@ export function resolveWorkspaceDiffState(
       loading: false,
       untrackedFiles,
       untrackedTotalCount,
+      statusTruncated,
       warning: warnings.length > 0 ? warnings.join("；") : null,
       source: {
         title: `工作区变更 · ${params.projectName}${scopeLabel ? ` (${scopeLabel})` : ""}`,
@@ -319,6 +384,7 @@ export function resolveWorkspaceDiffState(
       loading: false,
       untrackedFiles,
       untrackedTotalCount,
+      statusTruncated,
       warning: warnings.length > 0 ? warnings.join("；") : null,
       source: {
         title: `工作区变更 · ${params.projectName}（仅未跟踪文件）`,
@@ -335,6 +401,7 @@ export function resolveWorkspaceDiffState(
     loading: false,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    statusTruncated: false,
     warning: warnings.length > 0 ? warnings.join("；") : null,
     source: EMPTY_DIFF,
   };

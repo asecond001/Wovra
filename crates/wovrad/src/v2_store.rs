@@ -528,10 +528,34 @@ pub struct GitWorkspaceSnapshot {
     pub git_root: Option<String>,
     pub branch: Option<String>,
     pub head_sha: Option<String>,
+    /// True when the repo is initialized with no commits yet (distinguishes from HEAD read failure).
+    #[serde(default)]
+    pub unborn_head: bool,
     pub repo_identity: Option<String>,
+    /// True iff Git status inspection succeeded cleanly.
+    #[serde(default)]
+    pub status_ok: bool,
+    /// Explicit error detail when `status_ok == false` (never silently dropped to empty arrays).
+    #[serde(default)]
+    pub status_error: Option<String>,
+    /// Cryptographic fingerprint of HEAD + index + working-tree status/diff for snapshot drift checks.
+    #[serde(default)]
+    pub status_digest: Option<String>,
     pub status_short: Vec<String>,
     pub diff_stat: String,
     pub changed_files: Vec<String>,
+    /// Untracked file paths (up to 200 entries; full count reported in `total_untracked_count`).
+    #[serde(default)]
+    pub untracked_files: Vec<String>,
+    /// Total entries reported by `git status --porcelain=v1 -uall` before response truncation.
+    #[serde(default)]
+    pub total_changed_count: usize,
+    /// Total untracked files reported before response truncation.
+    #[serde(default)]
+    pub total_untracked_count: usize,
+    /// True when `status_short` or `untracked_files` was capped at 200 entries.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2531,57 +2555,186 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Inspects live Git workspace state without spawning a shell.
+///
+/// Explicitly separates unborn repos from read errors, preserves `status_ok`/`status_error`
+/// instead of silently collapsing failures into empty arrays, reports exact pre-truncation counts
+/// (`total_changed_count`, `total_untracked_count`, `truncated`), and computes a `status_digest`
+/// over HEAD + status + staged/unstaged diffs so callers can detect snapshot drift.
 pub fn inspect_git_snapshot(dir: &Path) -> GitWorkspaceSnapshot {
-    let run_git = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git").args(args).current_dir(dir).output().ok()?;
+    const STATUS_LIMIT: usize = 200;
+
+    let run_git = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map_err(|e| format!("git spawn failed: {e}"))?;
         if !out.status.success() {
-            return None;
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                format!("git {} exited with {}", args.join(" "), out.status)
+            } else {
+                err
+            });
         }
-        Some(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+        Ok(out.stdout)
     };
-    let Some(git_root) = run_git(&["rev-parse", "--show-toplevel"]).filter(|s| !s.is_empty()) else {
-        return GitWorkspaceSnapshot {
-            is_git_repo: false,
-            git_root: None,
-            branch: None,
-            head_sha: None,
-            repo_identity: None,
-            status_short: Vec::new(),
-            diff_stat: String::new(),
-            changed_files: Vec::new(),
-        };
+    let run_git_str = |args: &[&str]| -> Result<String, String> {
+        run_git(args).map(|b| String::from_utf8_lossy(&b).trim_end().to_owned())
     };
-    let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|s| !s.is_empty());
-    let head_sha = run_git(&["rev-parse", "HEAD"]).filter(|s| !s.is_empty());
-    let remote = run_git(&["config", "--get", "remote.origin.url"]).filter(|s| !s.is_empty());
+
+    let git_root = match run_git_str(&["rev-parse", "--show-toplevel"]) {
+        Ok(root) if !root.is_empty() => root,
+        Ok(_) => {
+            return GitWorkspaceSnapshot {
+                is_git_repo: false,
+                git_root: None,
+                branch: None,
+                head_sha: None,
+                unborn_head: false,
+                repo_identity: None,
+                status_ok: true,
+                status_error: None,
+                status_digest: None,
+                status_short: Vec::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                untracked_files: Vec::new(),
+                total_changed_count: 0,
+                total_untracked_count: 0,
+                truncated: false,
+            };
+        }
+        Err(err) => {
+            let not_repo = err.to_ascii_lowercase().contains("not a git repository");
+            return GitWorkspaceSnapshot {
+                is_git_repo: false,
+                git_root: None,
+                branch: None,
+                head_sha: None,
+                unborn_head: false,
+                repo_identity: None,
+                status_ok: not_repo,
+                status_error: if not_repo { None } else { Some(err) },
+                status_digest: None,
+                status_short: Vec::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                untracked_files: Vec::new(),
+                total_changed_count: 0,
+                total_untracked_count: 0,
+                truncated: false,
+            };
+        }
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    let (head_sha, unborn_head, branch) = match run_git_str(&["rev-parse", "--verify", "HEAD"]) {
+        Ok(sha) if !sha.is_empty() => {
+            let b = run_git_str(&["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|s| !s.is_empty());
+            (Some(sha), false, b)
+        }
+        Ok(_) => {
+            (None, true, run_git_str(&["symbolic-ref", "--short", "HEAD"]).ok().filter(|s| !s.is_empty()))
+        }
+        Err(head_err) => match run_git_str(&["symbolic-ref", "--short", "HEAD"]) {
+            Ok(sym) if !sym.is_empty() => (None, true, Some(sym)),
+            _ => {
+                errors.push(format!("HEAD: {head_err}"));
+                (None, false, None)
+            }
+        },
+    };
+
+    let remote = run_git_str(&["config", "--get", "remote.origin.url"]).ok().filter(|s| !s.is_empty());
     let repo_identity = Some(
         remote
             .map(|r| format!("git:{}", &sha256_hex(r.as_bytes())[..16]))
             .unwrap_or_else(|| format!("local:{}", &sha256_hex(git_root.as_bytes())[..16])),
     );
-    let status_raw = run_git(&["status", "--short"]).unwrap_or_default();
-    let status_short: Vec<String> = status_raw
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.is_empty())
-        .take(200)
-        .map(str::to_owned)
-        .collect();
-    let changed_files: Vec<String> = status_short
-        .iter()
-        .filter_map(|l| l.get(3..).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned))
-        .collect();
-    let diff_stat = run_git(&["diff", "--stat"]).unwrap_or_default();
+
+    let (
+        status_raw_opt,
+        status_short,
+        changed_files,
+        untracked_files,
+        total_changed_count,
+        total_untracked_count,
+        truncated,
+    ) = match run_git_str(&["status", "--porcelain=v1", "-uall"]) {
+        Ok(raw) => {
+            let all_lines: Vec<String> =
+                raw.lines().map(str::trim_end).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+            let total_changed = all_lines.len();
+            let all_untracked: Vec<String> = all_lines
+                .iter()
+                .filter(|l| l.starts_with("?? "))
+                .filter_map(|l| l.get(3..).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned))
+                .collect();
+            let total_untracked = all_untracked.len();
+            let is_truncated = total_changed > STATUS_LIMIT || total_untracked > STATUS_LIMIT;
+            let short: Vec<String> = all_lines.into_iter().take(STATUS_LIMIT).collect();
+            let changed: Vec<String> = short
+                .iter()
+                .filter_map(|l| l.get(3..).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned))
+                .collect();
+            let untracked: Vec<String> = all_untracked.into_iter().take(STATUS_LIMIT).collect();
+            (Some(raw), short, changed, untracked, total_changed, total_untracked, is_truncated)
+        }
+        Err(err) => {
+            errors.push(format!("git status: {err}"));
+            (None, Vec::new(), Vec::new(), Vec::new(), 0, 0, false)
+        }
+    };
+
+    let diff_stat = run_git_str(&["diff", "--stat"]).unwrap_or_default();
+
+    let status_digest = if errors.is_empty() {
+        let mut fingerprint = Vec::new();
+        fingerprint.extend_from_slice(
+            head_sha.as_deref().unwrap_or(if unborn_head { "UNBORN" } else { "NONE" }).as_bytes(),
+        );
+        fingerprint.push(0);
+        if let Some(raw) = &status_raw_opt {
+            fingerprint.extend_from_slice(raw.as_bytes());
+        }
+        fingerprint.push(0);
+        if let Ok(unstaged_bytes) = run_git(&["diff", "--no-ext-diff"]) {
+            fingerprint.extend_from_slice(sha256_hex(&unstaged_bytes).as_bytes());
+        } else {
+            errors.push("git diff fingerprint failed".into());
+        }
+        fingerprint.push(0);
+        if let Ok(staged_bytes) = run_git(&["diff", "--staged", "--no-ext-diff"]) {
+            fingerprint.extend_from_slice(sha256_hex(&staged_bytes).as_bytes());
+        } else {
+            errors.push("git diff --staged fingerprint failed".into());
+        }
+        if errors.is_empty() { Some(sha256_hex(&fingerprint)) } else { None }
+    } else {
+        None
+    };
+
+    let status_ok = errors.is_empty();
+    let status_error = if status_ok { None } else { Some(errors.join("; ")) };
 
     GitWorkspaceSnapshot {
         is_git_repo: true,
         git_root: Some(git_root),
         branch,
         head_sha,
+        unborn_head,
         repo_identity,
+        status_ok,
+        status_error,
+        status_digest,
         status_short,
         diff_stat,
         changed_files,
+        untracked_files,
+        total_changed_count,
+        total_untracked_count,
+        truncated,
     }
 }
 
@@ -3628,5 +3781,50 @@ mod tests {
         let l = launch(&s, "main");
         assert_eq!((l.turn.harness.as_deref(), l.turn.runtime_version), (Some("codex"), Some(1)));
         assert_eq!(l.handoff.unwrap().handoff_id, "hf-1");
+    }
+
+    #[test]
+    fn git_snapshot_reports_unborn_truncation_drift_and_errors_honestly() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Missing directory -> status_ok=false with explicit status_error (never clean!)
+        let missing = inspect_git_snapshot(&tmp.path().join("does-not-exist"));
+        assert!(!missing.status_ok);
+        assert!(missing.status_error.is_some());
+
+        // 2. Unborn repo (git init, zero commits) -> is_git_repo=true, unborn_head=true, status_ok=true
+        let unborn_dir = tmp.path().join("unborn");
+        fs::create_dir_all(&unborn_dir).unwrap();
+        git(&unborn_dir, &["init", "-q", "-b", "main"]);
+        let unborn = inspect_git_snapshot(&unborn_dir);
+        assert!(unborn.is_git_repo);
+        assert!(unborn.unborn_head);
+        assert_eq!(unborn.head_sha, None);
+        assert!(unborn.status_ok);
+        assert!(unborn.status_digest.is_some());
+
+        // 3. Committed repo: status_digest changes when staging/editing without moving HEAD
+        let dir = repo(&tmp.path().join("tracked"));
+        let base = inspect_git_snapshot(&dir);
+        assert!(base.status_ok && !base.unborn_head && base.head_sha.is_some());
+        fs::write(dir.join("README.md"), "edited-1\n").unwrap();
+        let after_edit = inspect_git_snapshot(&dir);
+        assert_eq!(after_edit.head_sha, base.head_sha);
+        assert_ne!(after_edit.status_digest, base.status_digest);
+        git(&dir, &["add", "README.md"]);
+        let after_stage = inspect_git_snapshot(&dir);
+        assert_eq!(after_stage.head_sha, base.head_sha);
+        assert_ne!(after_stage.status_digest, after_edit.status_digest);
+
+        // 4. >200 untracked files -> truncated=true with exact total_untracked_count=215
+        for i in 0..215 {
+            fs::write(dir.join(format!("u_{i:03}.txt")), "x").unwrap();
+        }
+        let many = inspect_git_snapshot(&dir);
+        assert!(many.status_ok);
+        assert!(many.truncated);
+        assert_eq!(many.total_untracked_count, 215);
+        assert_eq!(many.untracked_files.len(), 200);
+        assert!(many.total_changed_count >= 215);
     }
 }

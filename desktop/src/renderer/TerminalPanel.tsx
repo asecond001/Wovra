@@ -55,7 +55,11 @@ export interface TerminalState {
  * Read-only commands of the project on screen. Each project has its own output, kept above
  * the layout tree so hiding the terminal does not lose it.
  */
-export function useTerminal(projectId: string | null, onDenied: () => void): TerminalState {
+export function useTerminal(
+  projectId: string | null,
+  sessionId: string | null,
+  onDenied: () => void
+): TerminalState {
   const [running, setRunning] = useState(false);
   const [byProject, setByProject] = useState<Record<string, string[]>>({});
   const shown = projectId ?? NO_PROJECT;
@@ -75,7 +79,11 @@ export function useTerminal(projectId: string | null, onDenied: () => void): Ter
       setRunning(true);
       append([`$ ${cmd}`]);
       try {
-        const out = await window.wovra.m1ExecTerminal(cmd, projectId ?? undefined);
+        const out = await window.wovra.m1ExecTerminal(
+          cmd,
+          projectId ?? undefined,
+          projectId && sessionId ? sessionId : undefined
+        );
         append([
           ...(out.stdout ? [out.stdout.trimEnd()] : []),
           ...(out.stderr ? [`[stderr] ${out.stderr.trimEnd()}`] : []),
@@ -208,6 +216,7 @@ export function TerminalPanel({
     let replaying = false;
     let resizeTimer = 0;
     let retryTimer = 0;
+    let resizeGen = 0;
     let rafId = 0;
 
     const term = new Terminal({
@@ -230,20 +239,24 @@ export function TerminalPanel({
     });
     xtermRef.current = term;
 
-    const sendResize = (cols: number, rows: number, attempt = 0) => {
+    const sendResize = (cols: number, rows: number, attempt = 0, gen?: number) => {
+      const myGen = gen ?? ++resizeGen;
       if (attempt === 0) {
-        // Cancel any pending stale retry whenever a newer size arrives (P2 #12).
+        // Cancel any pending stale retry whenever a newer size arrives (P2 #6).
         window.clearTimeout(retryTimer);
         retryTimer = 0;
       }
-      if (disposed || !aliveRef.current || !boundProjectId || !boundPtyId) return;
+      if (disposed || !aliveRef.current || !boundProjectId || !boundPtyId || myGen !== resizeGen) {
+        return;
+      }
       const clamped = clampPtySize(cols, rows);
       void window.wovra
         .v2PtyResize(boundPtyId, boundProjectId, clamped.cols, clamped.rows)
         .catch(() => {
-          if (!disposed && aliveRef.current && attempt < 1) {
+          // Drop late failures belonging to a superseded resize generation!
+          if (!disposed && aliveRef.current && attempt < 1 && myGen === resizeGen) {
             window.clearTimeout(retryTimer);
-            retryTimer = window.setTimeout(() => sendResize(cols, rows, attempt + 1), 180);
+            retryTimer = window.setTimeout(() => sendResize(cols, rows, attempt + 1, myGen), 180);
           }
         });
     };

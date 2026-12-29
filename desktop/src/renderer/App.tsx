@@ -50,7 +50,6 @@ import { FleetPanel } from "./FleetPanel";
 import {
   beginProjectGitRefresh,
   initialProjectGitState,
-  mergeGitStatusSnapshot,
   resolveProjectGitRefresh,
   type ProjectGitState,
 } from "./gitState";
@@ -289,11 +288,24 @@ export function App() {
   );
   const activeProjectId = activeProjectMeta?.project_id ?? null;
   const activeWorktreeDir = activeSessionMeta?.worktree_path ?? activeProjectMeta?.repo_path ?? null;
-  const activeGitScopeRef = useRef<{ projectId: string | null; worktreeDir: string | null }>({
+  const activeSessionIdForProject =
+    activeSessionMeta && activeProjectId && activeSessionMeta.project_id === activeProjectId
+      ? activeSessionMeta.session_id
+      : undefined;
+  const activeGitScopeRef = useRef<{
+    projectId: string | null;
+    worktreeDir: string | null;
+    sessionId: string | undefined;
+  }>({
     projectId: activeProjectId,
     worktreeDir: activeWorktreeDir,
+    sessionId: activeSessionIdForProject,
   });
-  activeGitScopeRef.current = { projectId: activeProjectId, worktreeDir: activeWorktreeDir };
+  activeGitScopeRef.current = {
+    projectId: activeProjectId,
+    worktreeDir: activeWorktreeDir,
+    sessionId: activeSessionIdForProject,
+  };
 
   // Responsive width tracking (P1 #11: keep center canvas >= MIN_CANVAS_PX even at 900x560).
   useEffect(() => {
@@ -302,29 +314,35 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Fetch `(projectId, worktreeDir, generation)` Git snapshot + controlled `@file` index (P1 #6).
+  // Fetch atomic `(projectId, worktreeDir, seq)` Git snapshot + controlled `@file` index (P1 #4 & P1 #5).
+  // Passes `sessionId` so the host validates ownership and runs inside the session's `worktree_path`.
   const refreshProjectGit = useCallback(
-    async (projectId: string | null, worktreeDir: string | null = null) => {
-      const gen = ++gitGenRef.current;
+    async (
+      projectId: string | null,
+      worktreeDir: string | null = null,
+      sessionId?: string
+    ) => {
+      const seq = ++gitGenRef.current;
       if (!projectId || pairedRef.current) {
-        setGitState((prev) => beginProjectGitRefresh(prev, null, null, gen));
+        setGitState((prev) => beginProjectGitRefresh(prev, null, null, seq));
         return;
       }
-      setGitState((prev) => beginProjectGitRefresh(prev, projectId, worktreeDir, gen));
+      setGitState((prev) => beginProjectGitRefresh(prev, projectId, worktreeDir, seq));
       let statusError: string | null = null;
       const [gitRes, findRes] = await Promise.all([
-        window.wovra.v2ProjectGitStatus(projectId).catch((err: unknown) => {
+        window.wovra.v2ProjectGitStatus(projectId, sessionId).catch((err: unknown) => {
           statusError = errorText(err);
           return null;
         }),
-        window.wovra.m1ExecTerminal("find . -type f -maxdepth 4", projectId).catch(() => null),
+        window.wovra
+          .m1ExecTerminal("find . -type f -maxdepth 4", projectId, sessionId)
+          .catch(() => null),
       ]);
-      if (gen !== gitGenRef.current) return;
       setGitState((prev) =>
         resolveProjectGitRefresh(prev, {
           projectId,
           worktreeDir,
-          generation: gen,
+          seq,
           git: gitRes?.git ?? null,
           findStdout: findRes && findRes.exit_code === 0 ? findRes.stdout : null,
           statusError,
@@ -336,12 +354,12 @@ export function App() {
 
   useEffect(() => {
     if (!ping || ping.daemonRoleMode === "paired-remote") {
-      const gen = ++gitGenRef.current;
-      setGitState((prev) => beginProjectGitRefresh(prev, null, null, gen));
+      const seq = ++gitGenRef.current;
+      setGitState((prev) => beginProjectGitRefresh(prev, null, null, seq));
       return;
     }
-    void refreshProjectGit(activeProjectId, activeWorktreeDir);
-  }, [activeProjectId, activeWorktreeDir, ping, refreshProjectGit]);
+    void refreshProjectGit(activeProjectId, activeWorktreeDir, activeSessionIdForProject);
+  }, [activeProjectId, activeWorktreeDir, activeSessionIdForProject, ping, refreshProjectGit]);
 
   const gitScopeMatches =
     gitState.projectId === activeProjectId && gitState.worktreeDir === activeWorktreeDir;
@@ -758,7 +776,8 @@ export function App() {
     void pollOverview().catch(() => undefined);
     void refreshProjectGit(
       activeGitScopeRef.current.projectId,
-      activeGitScopeRef.current.worktreeDir
+      activeGitScopeRef.current.worktreeDir,
+      activeGitScopeRef.current.sessionId
     );
   }, [
     loadV2Workspace,
@@ -808,7 +827,8 @@ export function App() {
             void refreshTail().catch(() => undefined);
             void refreshProjectGit(
               activeGitScopeRef.current.projectId,
-              activeGitScopeRef.current.worktreeDir
+              activeGitScopeRef.current.worktreeDir,
+              activeGitScopeRef.current.sessionId
             );
           }
           break;
@@ -1372,7 +1392,14 @@ export function App() {
   const openDiff = (source: DiffSource, origin: "explicit" | "sample" = "explicit") => {
     const generation = ++diffGenRef.current;
     setDiffState((prev) => {
-      const next = setExplicitDiffState(prev, source, activeProjectId, generation, origin);
+      const next = setExplicitDiffState(
+        prev,
+        source,
+        activeProjectId,
+        generation,
+        origin,
+        activeWorktreeDir
+      );
       diffStateRef.current = next;
       return next;
     });
@@ -1381,9 +1408,10 @@ export function App() {
 
   const loadSampleDiff = useCallback(async () => {
     const projId = activeProjectId;
+    const worktreeDir = activeWorktreeDir;
     const generation = ++diffGenRef.current;
     setDiffState((prev) => {
-      const next = beginDiffRequestState(prev, projId, generation);
+      const next = beginDiffRequestState(prev, projId, generation, worktreeDir);
       diffStateRef.current = next;
       return next;
     });
@@ -1394,6 +1422,7 @@ export function App() {
       setDiffState((prev) =>
         resolveExplicitDiffState(prev, {
           projectId: projId,
+          worktreeDir,
           generation,
           origin: "sample",
           source: {
@@ -1410,7 +1439,7 @@ export function App() {
       setStatus(`加载样本失败: ${errorText(err)}`);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeProjectId]);
+  }, [activeProjectId, activeWorktreeDir]);
 
   const loadWorkspaceDiff = useCallback(
     async (force = false) => {
@@ -1420,94 +1449,104 @@ export function App() {
 
       const projId = activeProjectId;
       const worktreeDir = activeGitScopeRef.current.worktreeDir;
+      const sessId = activeGitScopeRef.current.sessionId;
       const projName = activeProjectMeta?.name ?? "当前项目";
       const generation = ++diffGenRef.current;
-      // Read (do NOT increment) `gitGenRef` so `loadWorkspaceDiff` never cancels an in-flight
-      // `refreshProjectGit` that is populating the `@file` index via `find` (P1 #6).
-      const gitSnapGen = gitGenRef.current;
+      // P1 #5: Independent monotonic sequence number for atomic `(git, files)` update so a slower
+      // earlier `refreshProjectGit` can never revert newer branch or resurrect deleted files.
+      const gitSeq = ++gitGenRef.current;
 
       setDiffState((prev) => {
-        const next = beginWorkspaceDiffState(prev, projId, generation);
+        const next = beginWorkspaceDiffState(prev, projId, generation, worktreeDir);
         diffStateRef.current = next;
         return next;
       });
 
-      const readHead = async (): Promise<string | null> => {
-        const res = await window.wovra
-          .m1ExecTerminal("git rev-parse HEAD", projId)
-          .catch(() => null);
-        if (!res || res.exit_code !== 0) return null;
-        return res.stdout.trim() || null;
-      };
-
-      const headBefore = await readHead();
+      // P1 #1: Structured before-snapshot via `v2.project.git_status` (zero blocked `git rev-parse HEAD`!).
+      let beforeStatusError: string | null = null;
+      const beforeRes = await window.wovra
+        .v2ProjectGitStatus(projId, sessId)
+        .catch((err: unknown) => {
+          beforeStatusError = errorText(err);
+          return null;
+        });
       if (generation !== diffGenRef.current) return;
 
-      let statusError: string | null = null;
-      const [unstaged, staged, freshGit] = await Promise.all([
+      const [unstaged, staged, findRes] = await Promise.all([
         window.wovra
-          .m1ExecTerminal("git diff", projId)
+          .m1ExecTerminal("git diff", projId, sessId)
           .catch((err: unknown) => ({ error: errorText(err) })),
         window.wovra
-          .m1ExecTerminal("git diff --staged", projId)
+          .m1ExecTerminal("git diff --staged", projId, sessId)
           .catch((err: unknown) => ({ error: errorText(err) })),
-        window.wovra.v2ProjectGitStatus(projId).catch((err: unknown) => {
-          statusError = errorText(err);
-          return null;
-        }),
+        window.wovra
+          .m1ExecTerminal("find . -type f -maxdepth 4", projId, sessId)
+          .catch(() => null),
       ]);
       if (generation !== diffGenRef.current) return;
 
-      const headAfter = await readHead();
+      // P1 #1: Structured after-snapshot verifies both HEAD & `status_digest` (in-place staging/edits).
+      let afterStatusError: string | null = null;
+      const afterRes = await window.wovra
+        .v2ProjectGitStatus(projId, sessId)
+        .catch((err: unknown) => {
+          afterStatusError = errorText(err);
+          return null;
+        });
       if (generation !== diffGenRef.current) return;
 
-      // P1 #2: NEVER fall back to stale cache when `v2ProjectGitStatus` failed (`null` signals unknown).
-      const freshUntracked: string[] | null = freshGit
-        ? freshGit.git.status_short
-            .filter((line) => line.startsWith("?? "))
-            .map((line) => line.slice(3).trim())
-            .filter(Boolean)
-        : null;
-
       setGitState((prev) =>
-        mergeGitStatusSnapshot(prev, {
+        resolveProjectGitRefresh(prev, {
           projectId: projId,
           worktreeDir,
-          generation: gitSnapGen,
-          git: freshGit?.git ?? null,
-          statusError,
+          seq: gitSeq,
+          git: afterRes?.git ?? null,
+          findStdout: findRes && findRes.exit_code === 0 ? findRes.stdout : null,
+          statusError: afterStatusError,
         })
       );
 
       setDiffState((prev) =>
         resolveWorkspaceDiffState(prev, {
           projectId: projId,
+          worktreeDir,
           generation,
           projectName: projName,
           unstaged,
           staged,
-          untrackedFiles: freshUntracked,
-          statusError,
-          headBefore,
-          headAfter,
+          beforeStatus: beforeRes?.git ?? null,
+          beforeStatusError,
+          afterStatus: afterRes?.git ?? null,
+          afterStatusError,
         })
       );
     },
     [activeProjectId, activeProjectMeta?.name]
   );
 
-  // P1 #1: Single coordinated project-switch & drawer lifecycle effect so switching projects
-  // ALWAYS resets stale workspace/sample diff BEFORE deciding whether to auto-load the new project!
-  const prevDiffProjectRef = useRef<string | null>(activeProjectId);
+  // P1 #1 / #3 / #4: Single coordinated project & worktree switch + drawer lifecycle effect.
+  // Switching project OR worktree ALWAYS clears old Diff (including target explicit diffs) BEFORE auto-loading!
+  const prevDiffScopeRef = useRef<{ projectId: string | null; worktreeDir: string | null }>({
+    projectId: activeProjectId,
+    worktreeDir: activeWorktreeDir,
+  });
   useEffect(() => {
-    const projectChanged = prevDiffProjectRef.current !== activeProjectId;
-    prevDiffProjectRef.current = activeProjectId;
+    const scopeChanged =
+      prevDiffScopeRef.current.projectId !== activeProjectId ||
+      prevDiffScopeRef.current.worktreeDir !== activeWorktreeDir;
+    prevDiffScopeRef.current = { projectId: activeProjectId, worktreeDir: activeWorktreeDir };
 
-    if (projectChanged) {
+    if (scopeChanged) {
       const nextGen = ++diffGenRef.current;
-      const reset = switchDiffProjectState(diffStateRef.current, activeProjectId, nextGen);
+      const reset = switchDiffProjectState(
+        diffStateRef.current,
+        activeProjectId,
+        nextGen,
+        activeWorktreeDir
+      );
       diffStateRef.current = reset;
       setDiffState(reset);
+      setFullDiff(null);
     }
 
     if (!drawerOpen || drawerTab !== "diff" || pairedRemote) {
@@ -1522,16 +1561,18 @@ export function App() {
       return;
     }
     void loadWorkspaceDiff(false);
-  }, [drawerOpen, drawerTab, activeProjectId, pairedRemote, loadWorkspaceDiff]);
+  }, [drawerOpen, drawerTab, activeProjectId, activeWorktreeDir, pairedRemote, loadWorkspaceDiff]);
 
   const loadFullDiff = async (source: DiffSource) => {
     const { target } = source;
     if (!target) return;
-    const projId = activeProjectId;
+    // P1 #3: Bind full candidate load strictly to the originating `(projectId, worktreeDir)`.
+    const originProjectId = diffStateRef.current.projectId ?? activeProjectId;
+    const originWorktreeDir = diffStateRef.current.worktreeDir ?? activeWorktreeDir;
     const generation = ++diffGenRef.current;
     const superseded = () => generation !== diffGenRef.current;
     setDiffState((prev) => {
-      const next = beginDiffRequestState(prev, projId, generation);
+      const next = beginDiffRequestState(prev, originProjectId, generation, originWorktreeDir);
       diffStateRef.current = next;
       return next;
     });
@@ -1541,7 +1582,8 @@ export function App() {
       if (!whole) {
         setDiffState((prev) =>
           resolveExplicitDiffState(prev, {
-            projectId: projId,
+            projectId: originProjectId,
+            worktreeDir: originWorktreeDir,
             generation,
             origin: "explicit",
             source: { ...source, text: "", totalBytes: 0, state: "not_ready" },
@@ -1552,7 +1594,8 @@ export function App() {
       const { text, totalBytes, complete } = whole;
       setDiffState((prev) =>
         resolveExplicitDiffState(prev, {
-          projectId: projId,
+          projectId: originProjectId,
+          worktreeDir: originWorktreeDir,
           generation,
           origin: "explicit",
           source: { ...source, text, totalBytes, state: complete ? "complete" : "incomplete" },
@@ -1577,7 +1620,11 @@ export function App() {
         : "preview";
   const diffOutdated = outdatedReason(diff, detail);
 
-  const terminal = useTerminal(activeProjectId, () => void refresh().catch(() => undefined));
+  const terminal = useTerminal(
+    activeProjectId,
+    activeSessionIdForProject ?? null,
+    () => void refresh().catch(() => undefined)
+  );
 
   const scrubWal = async () => {
     try {
@@ -1909,7 +1956,10 @@ export function App() {
     }
   };
 
-  const gitBranch = activeSessionMeta?.branch_name ?? projectGit?.branch ?? activeProjectMeta?.default_branch ?? null;
+  // Prefer the live branch from `projectGit` (resolved for the active session's worktree_path)
+  // over the static `branch_name` stored at session creation (P1 #4).
+  const gitBranch =
+    projectGit?.branch ?? activeSessionMeta?.branch_name ?? activeProjectMeta?.default_branch ?? null;
   const activeWorkerCount = (overview?.pending_graph_total ?? 0) + (anyActive ? 1 : 0);
 
   return (
