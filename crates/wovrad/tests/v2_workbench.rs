@@ -1497,3 +1497,84 @@ async fn an_imported_conversation_goes_on_with_any_engine() {
         assert!(!raw.windows(4).any(|x| x == b"LEAK"), "{}", f.display());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_is_told_only_of_the_imported_history_that_was_approved() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.set_level(SENSITIVE).await;
+    let source = w.dir().join("old-claude");
+    let log = source.join("projects/-alpha/old-1.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    // A conversation in a directory below the sensitive one, up to the word `until`.
+    let words = ["GRANITE", "BASALT", "OBSIDIAN", "MARBLE"];
+    fs::create_dir(w.alpha.join("src")).unwrap();
+    let write = |until: usize| {
+        let rows = words[..until].iter().enumerate().map(|(n, word)| {
+            json!({
+                "type": if n % 2 == 0 { "user" } else { "assistant" }, "uuid": format!("r{n}"),
+                "parentUuid": n.checked_sub(1).map(|p| format!("r{p}")), "cwd": w.alpha.join("src"),
+                "message": { "content": word },
+            })
+            .to_string()
+        });
+        fs::write(&log, rows.collect::<Vec<_>>().join("\n")).unwrap();
+    };
+    let all = json!({ "selections": [{ "source": "claude_code", "path": source, "all": true }] });
+    write(1);
+    let out = d.ok("v2.import.execute", all.clone()).await;
+    assert_eq!(out["sessions"][0]["project_id"], "proj-default", "{out}");
+    let id = out["sessions"][0]["session_id"].as_str().unwrap().to_owned();
+    d.switch(&id, "antigravity", AGY).await;
+    d.send(&id, "cmd-1", "go on").await;
+    d.reaches(&id, "cmd-1", "awaiting_approval").await;
+    let old = d.pending_approvals().await.remove(0);
+
+    // More of the same turn is imported while the user is being asked.
+    write(2);
+    assert_eq!(d.ok("v2.import.execute", all.clone()).await["extended_turns"], 1);
+    assert!(d.decide(&old, true).await.unwrap_err().contains("ERR_APPROVAL_OUTDATED"));
+    d.reaches(&id, "cmd-1", "awaiting_approval").await;
+    let ask = d.pending_approvals().await.remove(0);
+    assert_ne!(ask["approval_id"], old["approval_id"]);
+    d.stop().await;
+
+    // They approve, and another turn is imported while the engine is being prepared.
+    sql(
+        &w,
+        "workbench_v2.db",
+        "UPDATE v2_approvals SET state = 'approved' WHERE state = 'pending';
+         UPDATE v2_session_turns SET status = 'queued' WHERE turn_id = 'cmd-1';",
+    );
+    fs::write(w.dir().join("agy.slow"), "").unwrap();
+    let probed = w.dir().join("agy.probed");
+    let _ = fs::remove_file(&probed);
+    let mut d = w.start().await;
+    let before = d.graphs();
+    for _ in 0..400 {
+        if probed.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let t = d.reaches(&id, "cmd-1", "running").await;
+    assert_eq!(t["graph_id"], Value::Null, "{t}");
+    write(3);
+    assert_eq!(d.ok("v2.import.execute", all.clone()).await["appended_turns"], 1);
+    d.reaches(&id, "cmd-1", "awaiting_approval").await;
+    assert_eq!(d.graphs(), before, "no engine was started");
+    let again = d.pending_approvals().await.remove(0);
+    assert_ne!(again["approval_id"], ask["approval_id"]);
+
+    d.decide(&again, true).await.unwrap();
+    let t = d.reaches(&id, "cmd-1", "completed").await;
+    let heard = d.heard(&t).await;
+    for word in &words[..3] {
+        assert!(heard.contains(word), "{word}: {heard}");
+    }
+    // What comes later is not for this one.
+    write(4);
+    d.ok("v2.import.execute", all).await;
+    assert!(!d.heard(&t).await.contains("MARBLE"));
+    d.stop().await;
+}

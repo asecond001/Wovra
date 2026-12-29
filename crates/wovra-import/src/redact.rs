@@ -97,11 +97,26 @@ pub fn scrub(text: &str) -> (String, u64) {
     (out, found)
 }
 
-/// The same for the path of a file, which stays what it is otherwise.
+/// The same for a path, by all the same rules. Only the home directory it begins with stays, so
+/// that it still says where something is.
 pub fn scrub_path(path: &str) -> (String, u64) {
-    let out = apply(&SHAPES, path);
-    let found = marks(&out).saturating_sub(marks(path)) as u64;
-    (out, found)
+    let homes = ["HOME", "USERPROFILE"].iter().filter_map(|v| std::env::var(v).ok());
+    let home = homes.filter(|h| h.len() > 1).find(|h| {
+        path.strip_prefix(h.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+    });
+    let (home, rest) = path.split_at(home.map_or(0, |h| h.len()));
+    let (rest, found) = scrub(rest);
+    (format!("{home}{rest}"), found)
+}
+
+/// Every string in something that is about to be shown, names of fields aside.
+pub fn scrub_shown(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = scrub_path(s).0,
+        Value::Array(a) => a.iter_mut().for_each(scrub_shown),
+        Value::Object(o) => o.values_mut().for_each(scrub_shown),
+        _ => {}
+    }
 }
 
 /// Replaces values in `v` that are credentials by their name alone.
@@ -171,7 +186,23 @@ mod tests {
         ] {
             assert_eq!(scrub(text), (text.to_owned(), 0));
         }
-        assert_eq!(scrub_path("/srv/secret=project"), ("/srv/secret=project".into(), 0));
+        assert_eq!(scrub_path("/srv/my secret project/tokens"), ("/srv/my secret project/tokens".into(), 0));
+    }
+
+    #[test]
+    fn paths_go_through_the_same_rules_and_keep_their_home() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/nowhere".into());
+        for path in
+            ["/srv/password=SECRETpw1/app", "/srv/Bearer SECRETSECRET1/x", "/srv/sk-ant-SECRETSECRETSECRET"]
+        {
+            for path in [path.to_owned(), format!("{home}{path}")] {
+                let (out, n) = scrub_path(&path);
+                assert!(!out.contains("SECRET") && n > 0, "{out}");
+                assert_eq!(out.starts_with(&home), path.starts_with(&home));
+                assert_eq!(scrub_path(&out), (out.clone(), 0));
+            }
+        }
+        assert_eq!(scrub_path(&home).0, home);
     }
 
     #[test]

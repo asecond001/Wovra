@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use wovra_import::{
-    HostEnv, ImportedBlock, ImportedSession, Selection, SourceApp, SourceReport, SourceRequest,
+    HostEnv, ImportedBlock, ImportedSession, Limits, Selection, SourceApp, SourceReport, SourceRequest,
     idempotency_key, read, scan,
 };
 
@@ -723,4 +723,354 @@ fn only_what_was_chosen_is_read_and_usual_places_are_found() {
     assert!(ids(SourceApp::ClaudeCode, Selection::default()).is_empty());
     let none = scan(&SourceRequest { app: SourceApp::Codex, path: None }, &env, &mut |_| {});
     assert!(!none.detected && none.projects.is_empty());
+}
+
+#[test]
+fn a_codex_log_of_mixed_versions_loses_nothing_and_repeats_nothing() {
+    let event = |kind: &str, text: &str| codex_row("event_msg", json!({ "type": kind, "message": text }));
+    let item = |i: Value| codex_row("event_msg", json!({ "type": "item_completed", "item": i }));
+    let model = |role: &str, text: &str| {
+        codex_row(
+            "response_item",
+            json!({ "type": "message", "role": role, "content": [{ "type": "text", "text": text }] }),
+        )
+    };
+    let call = |id: &str, command: &str| {
+        codex_row(
+            "response_item",
+            json!({ "type": "function_call", "call_id": id, "name": "shell", "arguments": json!({ "command": [command] }).to_string() }),
+        )
+    };
+    let output = |id: &str, text: &str| {
+        codex_row("response_item", json!({ "type": "function_call_output", "call_id": id, "output": text }))
+    };
+    let mut meta = codex_meta();
+    meta["payload"]["model"] = json!("gpt-6.3-astra");
+    let rows = [
+        meta,
+        // Everything twice, and one call only the model has.
+        model("user", "go on"),
+        event("user_message", "go on"),
+        codex_row(
+            "response_item",
+            json!({ "type": "reasoning", "summary": [{ "text": "First" }, { "text": "Second" }] }),
+        ),
+        codex_row("event_msg", json!({ "type": "agent_reasoning", "text": "First" })),
+        codex_row("event_msg", json!({ "type": "agent_reasoning", "text": "Second" })),
+        call("c1", "ls"),
+        codex_row("event_msg", json!({ "type": "exec_command_begin", "call_id": "c1", "command": ["ls"] })),
+        codex_row(
+            "event_msg",
+            json!({ "type": "exec_command_end", "call_id": "c1", "aggregated_output": "a.rs", "exit_code": 0 }),
+        ),
+        output("c1", "a.rs"),
+        call("c2", "pwd"),
+        output("c2", "/work"),
+        event("agent_message", "Done."),
+        model("assistant", "Done."),
+        // The same words again, by a version that writes them down for the model only.
+        model("user", "go on"),
+        model("assistant", "Done."),
+        // By the newest version, which names its turns.
+        codex_row("event_msg", json!({ "type": "task_started", "turn_id": "T3" })),
+        codex_row("turn_context", json!({ "turn_id": "T3", "cwd": "/work/api", "model": "gpt-7" })),
+        model("user", "PUT IN by the program"),
+        model("user", "and now?"),
+        item(
+            json!({ "type": "UserMessage", "id": "i1", "content": [{ "type": "text", "text": "and now?" }] }),
+        ),
+        item(
+            json!({ "type": "AgentMessage", "id": "i2", "content": [{ "type": "Text", "text": "Twice." }] }),
+        ),
+        model("assistant", "Twice."),
+        item(
+            json!({ "type": "AgentMessage", "id": "i3", "content": [{ "type": "Text", "text": "Twice." }] }),
+        ),
+        model("assistant", "Twice."),
+        codex_row("event_msg", json!({ "type": "task_complete", "turn_id": "T3" })),
+        // And by the old one again.
+        model("user", "bye"),
+        model("assistant", "Bye."),
+    ];
+    let (_tmp, root) = dir();
+    put(&root.join(ROLLOUT), &jsonl(&rows));
+    let (all, report) = all_of(SourceApp::Codex, &root);
+    let s = &all[0];
+    assert_eq!(s.turns.len(), 4, "{:?}", s.turns);
+    assert_eq!(
+        shown(s, 0),
+        [
+            "user: go on",
+            "thinking: First\nSecond",
+            "shell(ls) = a.rs Some(false)",
+            "shell(pwd) = /work None",
+            "assistant: Done."
+        ]
+    );
+    assert_eq!(shown(s, 1), ["user: go on", "assistant: Done."]);
+    assert_eq!(shown(s, 2), ["user: and now?", "assistant: Twice.", "assistant: Twice."]);
+    assert_eq!(shown(s, 3), ["user: bye", "assistant: Bye."]);
+    let models: Vec<_> = s.turns.iter().map(|t| t.model.as_deref().unwrap()).collect();
+    assert_eq!(models, ["gpt-6.3-astra", "gpt-6.3-astra", "gpt-7", "gpt-7"]);
+    assert_eq!(report.field_mapping.ignored["message: user, put in by the program"], 1);
+}
+
+#[test]
+fn a_patch_that_was_refused_changed_nothing() {
+    let patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+new\n*** End Patch\n";
+    let (_tmp, root) = dir();
+    let rows = [
+        codex_meta(),
+        codex_row("event_msg", json!({ "type": "user_message", "message": "change it" })),
+        codex_row(
+            "response_item",
+            json!({ "type": "custom_tool_call", "call_id": "c1", "name": "shell", "input": { "command": ["apply_patch", patch] } }),
+        ),
+        codex_row("event_msg", json!({ "type": "patch_apply_end", "call_id": "c1", "success": false })),
+    ];
+    put(&root.join(ROLLOUT), &jsonl(&rows));
+    assert_eq!(shown(&all_of(SourceApp::Codex, &root).0[0], 0), ["user: change it"]);
+}
+
+#[test]
+fn every_condition_of_a_selection_counts() {
+    let (_tmp, root) = dir();
+    for (project, id) in [("-work-a", "s1"), ("-work-a", "s2"), ("-work-b", "s3")] {
+        let mut row = claude_row("u1", None, "user", json!("q"));
+        row["cwd"] = json!(project.replace('-', "/"));
+        put(&root.join(format!("projects/{project}/{id}.jsonl")), &jsonl(&[row]));
+    }
+    let key = |id: &str| idempotency_key(SourceApp::ClaudeCode, id);
+    let ids = |external: &[&str], projects: &[&str], keys: &[&str]| -> Vec<String> {
+        let set = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect();
+        let wanted = Selection {
+            all: false,
+            external_ids: set(external),
+            project_paths: set(projects),
+            idempotency_keys: keys.iter().map(|k| key(k)).collect(),
+        };
+        read_at(SourceApp::ClaudeCode, &root, &wanted).0.into_iter().map(|s| s.external_id).collect()
+    };
+    assert_eq!(ids(&["s1"], &["/work/a"], &[]), ["s1"]);
+    assert!(ids(&["s1"], &["/work/b"], &[]).is_empty());
+    assert_eq!(ids(&[], &["/work/a"], &[]), ["s1", "s2"]);
+    assert_eq!(ids(&[], &["/work/a"], &["s2", "s3"]), ["s2"]);
+    assert_eq!(ids(&[], &[], &["s3"]), ["s3"]);
+    // What contradicts itself chooses nothing.
+    let both = Selection { all: true, external_ids: ["s1".into()].into(), ..Selection::default() };
+    assert!(both.check().is_err() && Selection::default().check().is_err());
+    assert!(read_at(SourceApp::ClaudeCode, &root, &both).0.is_empty());
+}
+
+#[test]
+fn messages_beside_their_sessions_are_found_whatever_those_are_called() {
+    for (table, link) in [
+        ("sessions", "session_id"),
+        ("acp_sessions", "acp_session_id"),
+        ("conversations", "conversationId"),
+        ("threads", "thread_id"),
+        ("chats", "chat_id"),
+    ] {
+        let (_tmp, root) = dir();
+        let export = root.join("export.json");
+        let message = |id: &str, role: &str, text: &str| json!({ "id": format!("{id}-{role}"), link: id, "role": role, "content": text });
+        let v = json!({
+            table: [{ "id": "x1", "title": "One" }, { "id": "x2", "title": "Two" }],
+            "messages": [message("x1", "user", "q1"), message("x2", "user", "q2"), message("x1", "assistant", "a1"), { "role": "user", "content": "whose?" }],
+        });
+        put(&export, &v.to_string());
+        let (all, report) = all_of(SourceApp::Cindy, &export);
+        assert_eq!(all.len(), 2, "{table}: {:?}", report.warnings);
+        assert_eq!(shown(&all[0], 0), ["user: q1", "assistant: a1"], "{table}");
+        assert_eq!(shown(&all[1], 0), ["user: q2"], "{table}");
+        assert_eq!(report.field_mapping.ignored["message: without a session"], 1);
+    }
+}
+
+/// A repository of Lody with these documents and later changes of them.
+fn lody_repository(root: &Path, docs: &[(&str, &[u8])], updates: &[(&str, &[u8])]) -> PathBuf {
+    let db = root.join("loro-repo/ws1/repo.sqlite3");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE docs (doc_id TEXT, snapshot BLOB, updated_at INTEGER);
+         CREATE TABLE doc_updates (id INTEGER PRIMARY KEY, doc_id TEXT, update_data BLOB);",
+    )
+    .unwrap();
+    for (id, doc) in docs {
+        conn.execute("INSERT INTO docs VALUES (?1, ?2, 1)", rusqlite::params![id, doc]).unwrap();
+    }
+    for (id, doc) in updates {
+        conn.execute(
+            "INSERT INTO doc_updates (doc_id, update_data) VALUES (?1, ?2)",
+            rusqlite::params![id, doc],
+        )
+        .unwrap();
+    }
+    db
+}
+
+#[test]
+fn a_lody_document_is_read_whole_or_not_at_all() {
+    let (_tmp, root) = dir();
+    let (snapshot, update) = lody_document();
+    let mut damaged = update.clone();
+    let at = damaged.len() / 2;
+    damaged[at] ^= 0xff;
+    let docs: [(&str, &[u8]); 3] =
+        [("session-a", &snapshot), ("session-half", &snapshot), ("session-z", &snapshot)];
+    // One has a damaged change, and one only changes of something that is not there.
+    let updates: [(&str, &[u8]); 2] = [("session-half", &damaged), ("session-late", &update)];
+    let db = lody_repository(&root, &docs, &updates);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("INSERT INTO docs VALUES (CAST('session-' || x'ff' AS TEXT), x'00', 1), ('session-text', 'no blob', 1);")
+        .unwrap();
+    let (all, report) = all_of(SourceApp::Lody, &root);
+    assert_eq!(all.iter().map(|s| s.external_id.as_str()).collect::<Vec<_>>(), ["a", "z"]);
+    let warned = report.warnings.join("\n");
+    for what in
+        ["session half: its document is damaged", "session late: some changes", "session text", "no valid ID"]
+    {
+        assert!(warned.contains(what), "{what}: {warned}");
+    }
+
+    // Nothing larger than allowed is unpacked, and the others are still read.
+    let with = |limits: Limits| {
+        let mut ids = vec![];
+        let env = HostEnv { limits, ..HostEnv::default() };
+        let request = SourceRequest { app: SourceApp::Lody, path: Some(root.clone()) };
+        let report = read(&request, &env, &Selection::everything(), &mut |s| ids.push(s.external_id));
+        (ids, report.warnings.join("\n"))
+    };
+    Connection::open(&db)
+        .unwrap()
+        .execute("INSERT INTO doc_updates (doc_id, update_data) VALUES ('session-z', ?1)", [&update])
+        .unwrap();
+    let (ids, warned) = with(Limits { document_bytes: snapshot.len() as u64, ..Limits::default() });
+    assert_eq!(ids, ["a"]);
+    assert!(warned.contains("session z: its document is too large"), "{warned}");
+    assert_eq!(with(Limits { document_updates: 1, ..Limits::default() }).0, ["a"]);
+    for limits in [
+        Limits { document_ops: 1, ..Limits::default() },
+        Limits { document_values: 5, ..Limits::default() },
+        Limits { document_text: 5, ..Limits::default() },
+    ] {
+        assert!(with(limits.clone()).0.is_empty(), "{limits:?}");
+    }
+}
+
+#[test]
+fn the_id_of_a_lody_session_cannot_lead_anywhere_else() {
+    let (_tmp, root) = dir();
+    let (snapshot, _) = lody_document();
+    let ids = [
+        "session-../../../outside",
+        "session-..",
+        "session-a/b",
+        "session-a\\b",
+        "session-/etc",
+        "session-ok",
+    ];
+    let docs: Vec<(&str, &[u8])> = ids.iter().map(|id| (*id, snapshot.as_slice())).collect();
+    lody_repository(&root, &docs, &[]);
+    for dir in ["repos/r1/worktrees/ok", "repos/r1/outside", "outside"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let (all, report) = all_of(SourceApp::Lody, &root);
+    assert_eq!(all.len(), 1, "{:?}", report.warnings);
+    assert_eq!(all[0].project_path, Some(root.join("repos/r1/worktrees/ok").display().to_string()));
+    // One name in two repositories says nothing, and a link is not followed.
+    fs::create_dir_all(root.join("repos/r2/worktrees/ok")).unwrap();
+    assert_eq!(all_of(SourceApp::Lody, &root).0[0].project_path, None);
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(root.join("repos/r2")).unwrap();
+        fs::rename(root.join("repos/r1/worktrees"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("repos/r1/worktrees")).unwrap();
+        assert_eq!(all_of(SourceApp::Lody, &root).0[0].project_path, None);
+    }
+}
+
+#[test]
+fn lody_says_what_it_lacks_and_what_a_version_writes_down_is_used() {
+    let (_tmp, root) = dir();
+    let (snapshot, _) = lody_document();
+    let doc = LoroDoc::new();
+    doc.import(&snapshot).unwrap();
+    doc.get_map("workspace").insert("worktreePath", "/work/notes").unwrap();
+    doc.get_map("workspace").insert("gitBranch", "topic/a").unwrap();
+    let readable = doc.export(loro::ExportMode::Snapshot).unwrap();
+    lody_repository(&root, &[("session-new", &readable), ("session-old", &snapshot)], &[]);
+    let (all, report) = all_of(SourceApp::Lody, &root);
+    assert_eq!(
+        (all[0].project_path.as_deref(), all[0].branch.as_deref()),
+        (Some("/work/notes"), Some("topic/a"))
+    );
+    assert!(all[0].warnings.is_empty(), "{:?}", all[0].warnings);
+    assert_eq!((&all[1].project_path, &all[1].branch), (&None, &None));
+    let warned = all[1].warnings.join("\n");
+    assert!(warned.contains("choose a project directory") && warned.contains("branch"), "{warned}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("1 sessions") && w.contains("choose a project directory"))
+    );
+    for field in ["sessions: branch", "sessions: project_path"] {
+        assert!(report.field_mapping.missing.contains(field), "{:?}", report.field_mapping.missing);
+    }
+    // An export with the same in words.
+    let export = root.join("export.json");
+    let v = json!({ "sessions": [{ "id": "e", "workspacePath": "/work/web", "gitBranch": "css", "messages": [{ "role": "user", "content": "q" }] }] });
+    put(&export, &v.to_string());
+    let s = all_of(SourceApp::Lody, &export).0.remove(0);
+    assert_eq!((s.project_path.as_deref(), s.branch.as_deref()), (Some("/work/web"), Some("css")));
+}
+
+#[test]
+fn a_conversation_that_is_too_large_is_skipped_and_the_next_one_read() {
+    let (_tmp, root) = dir();
+    let conn = cindy(&root.join("cindy-me.db"));
+    conn.execute("UPDATE messages SET content = ?1 WHERE id = 'm7'", ["x".repeat(20_000)]).unwrap();
+    let mut log = claude_log();
+    put(&root.join("projects/-work-my-app/s1.jsonl"), &jsonl(&log));
+    log[1]["message"]["content"] = json!("y".repeat(20_000));
+    put(&root.join("projects/-work-my-app/s0.jsonl"), &jsonl(&log));
+    let limits = Limits { rows_bytes: 10_000, log_bytes: 10_000, ..Limits::default() };
+    let env = HostEnv { limits, ..HostEnv::default() };
+    for (app, kept, skipped) in
+        [(SourceApp::Cindy, "c3", "session c1"), (SourceApp::ClaudeCode, "s1", "s0.jsonl")]
+    {
+        let mut ids = vec![];
+        let request = SourceRequest { app, path: Some(root.clone()) };
+        let report = read(&request, &env, &Selection::everything(), &mut |s| ids.push(s.external_id));
+        assert_eq!(ids, [kept]);
+        let warned = &report.warnings[0];
+        assert!(warned.contains(skipped) && warned.contains("too large"), "{warned}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_in_a_source_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    let (_tmp, root) = dir();
+    put(&root.join("away/claude/-work-my-app/s1.jsonl"), &jsonl(&claude_log()));
+    let talk = [codex_meta(), codex_row("event_msg", json!({ "type": "user_message", "message": "q" }))];
+    put(&root.join("away/codex/rollout-x.jsonl"), &jsonl(&talk));
+    put(&root.join("away/index.jsonl"), &jsonl(&[json!({ "id": "x", "thread_name": "AWAY" })]));
+    for name in ["claude", "codex"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    symlink(root.join("away/claude"), root.join("claude/projects")).unwrap();
+    symlink(root.join("away/codex"), root.join("codex/sessions")).unwrap();
+    symlink(root.join("away/index.jsonl"), root.join("codex/session_index.jsonl")).unwrap();
+    for (app, name) in [(SourceApp::ClaudeCode, "claude"), (SourceApp::Codex, "codex")] {
+        let (all, report) = all_of(app, &root.join(name));
+        assert!(all.is_empty() && report.warnings[0].contains("link"), "{app}: {:?}", report.warnings);
+    }
+    // The place itself may be one.
+    symlink(root.join("away"), root.join("place")).unwrap();
+    assert_eq!(all_of(SourceApp::ClaudeCode, &root.join("place/claude")).0.len(), 1);
 }

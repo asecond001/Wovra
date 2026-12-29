@@ -998,7 +998,24 @@ impl V2Manager {
 
             // ---------------------------------------------------------- Import
             m if m.starts_with("v2.import.") => {
-                import_rpc::call(&self.store, &self.events, &HostEnv::from_process(), m, params)
+                let mut grown = vec![];
+                let done = import_rpc::call(
+                    &self.store,
+                    &self.events,
+                    &HostEnv::from_process(),
+                    m,
+                    params,
+                    &mut grown,
+                );
+                // Also after a failure: what was written before it counts.
+                for id in &grown {
+                    // A question about the conversation as it was is asked again.
+                    self.events.emit("approval.changed", json!({ "session_id": id }));
+                    if let Some(t) = &self.turns {
+                        t.pump(id);
+                    }
+                }
+                done
             }
 
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),

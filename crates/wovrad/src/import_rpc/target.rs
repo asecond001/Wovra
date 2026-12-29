@@ -1,0 +1,370 @@
+//! Which project a session goes to. A preview shows, and an import does, what is decided here.
+//!
+//! A directory belongs to the project of its repository, wherever in that repository or in which
+//! of its worktrees it is. A new project gets the standard level, so none is ever made of
+//! something that is part of a stricter one: either that one is meant, or the user has to say.
+
+use super::invalid;
+use crate::v2_store::{GitWorkspaceSnapshot, ProjectRecord, V2Store, dir_name, inspect_git_snapshot};
+use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    rc::Rc,
+};
+use wovra_import::{HostEnv, ImportedSession, redact::scrub_path};
+use wovra_m1::{ErrorCode, M1Error, util::sha256_hex};
+use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
+
+/// Where the user wants sessions to go, if they said so.
+#[derive(Debug, Default)]
+pub struct Wish {
+    pub dir: Option<PathBuf>,
+    pub project_id: Option<String>,
+    /// A session that is here already stays in its project, although another one is named.
+    pub keep_project: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Owner {
+    Existing(Box<ProjectRecord>),
+    New(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub owner: Owner,
+    /// The worktree of that project the session worked in, if it was one.
+    pub worktree: Option<PathBuf>,
+    /// The session itself, if it was imported before.
+    pub session_id: Option<String>,
+    /// Said to the user: it is not where the source says.
+    pub note: Option<String>,
+    /// The strict projects there were when this was decided.
+    pub strict: Rc<BTreeSet<String>>,
+}
+
+pub fn new_project_id(dir: &Path) -> String {
+    format!("proj-{}", &sha256_hex(dir.display().to_string().as_bytes())[..12])
+}
+
+impl Target {
+    pub fn project_id(&self) -> String {
+        match &self.owner {
+            Owner::Existing(p) => p.project_id.clone(),
+            Owner::New(dir) => new_project_id(dir),
+        }
+    }
+
+    pub fn shown(&self) -> Value {
+        let mut v = match &self.owner {
+            Owner::Existing(p) => json!({
+                "action": "existing",
+                "project_name": p.name,
+                "project_path": p.repo_path,
+                "sensitivity": p.sensitivity,
+                "subscription_mode": p.subscription_mode,
+                "policy_version": p.policy_version,
+            }),
+            Owner::New(dir) => json!({
+                "action": "new",
+                "project_name": dir_name(dir, "Project"),
+                "project_path": dir.display().to_string(),
+                "sensitivity": WorkspaceSensitivity::Standard,
+                "subscription_mode": SubscriptionMode::SmoothAttended,
+                "policy_version": 1,
+            }),
+        };
+        v["project_id"] = json!(self.project_id());
+        v["worktree_path"] = json!(self.worktree.as_ref().map(|w| w.display().to_string()));
+        v["note"] = json!(self.note);
+        v
+    }
+}
+
+/// Why a session goes nowhere until the user has said more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// `needs_project`, `project_conflict` or `unsafe_path`.
+    pub code: &'static str,
+    pub reason: String,
+}
+
+fn refuse<T>(code: &'static str, reason: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal { code, reason: reason.into() })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Repository {
+    /// Of this worktree.
+    top: PathBuf,
+    /// What all its worktrees share.
+    common: PathBuf,
+}
+
+impl Repository {
+    /// The worktree it began with.
+    fn main(&self) -> &Path {
+        let main = self.common.parent().filter(|p| self.common.ends_with(".git") && p.is_dir());
+        main.unwrap_or(&self.top)
+    }
+}
+
+fn repository_of(dir: &Path) -> Option<Repository> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let out = String::from_utf8(out.stdout).ok()?;
+    let mut lines = out.lines().map(|l| fs::canonicalize(l).ok());
+    Some(Repository { top: lines.next()??, common: lines.next()?? })
+}
+
+pub struct Targets<'a> {
+    store: &'a V2Store,
+    home: Option<PathBuf>,
+    projects: Vec<ProjectRecord>,
+    strict: Rc<BTreeSet<String>>,
+    /// Git is asked once for each directory, and never while the database is locked.
+    repositories: HashMap<PathBuf, Option<Repository>>,
+    snapshots: HashMap<PathBuf, GitWorkspaceSnapshot>,
+}
+
+impl<'a> Targets<'a> {
+    pub fn new(store: &'a V2Store, env: &HostEnv) -> Result<Self, M1Error> {
+        let mut new = Self {
+            store,
+            home: env.home.as_ref().and_then(|h| fs::canonicalize(h).ok()),
+            projects: vec![],
+            strict: Rc::default(),
+            repositories: HashMap::new(),
+            snapshots: HashMap::new(),
+        };
+        new.reload()?;
+        Ok(new)
+    }
+
+    /// Looks at the projects again, after some were made.
+    pub fn reload(&mut self) -> Result<(), M1Error> {
+        self.projects = self.store.list_projects(true)?;
+        self.strict =
+            Rc::new(self.projects.iter().filter(|p| p.is_strict()).map(|p| p.project_id.clone()).collect());
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self, dir: &Path) -> GitWorkspaceSnapshot {
+        let make = || {
+            let mut git = inspect_git_snapshot(dir);
+            git.branch = git.branch.filter(|b| scrub_path(b).1 == 0);
+            git
+        };
+        self.snapshots.entry(dir.to_owned()).or_insert_with(make).clone()
+    }
+
+    fn repository(&mut self, dir: &Path) -> Option<Repository> {
+        let home = self.home.clone();
+        let find = || {
+            // Some keep all of their home directory in one. That says nothing about what is in it.
+            repository_of(dir).filter(|r| home.as_ref() != Some(&r.top) || dir == r.top)
+        };
+        self.repositories.entry(dir.to_owned()).or_insert_with(find).clone()
+    }
+
+    /// Checks what the user wished for, before anything is read.
+    pub fn check(&self, wish: &Wish) -> Result<(), M1Error> {
+        if wish.dir.is_some() && wish.project_id.is_some() {
+            return Err(invalid("project_dir and project_id cannot both be given"));
+        }
+        if let Some(d) = &wish.dir {
+            if !d.is_dir() {
+                return Err(invalid(format!("{} is not a directory", d.display())));
+            }
+            if scrub_path(&d.display().to_string()).1 > 0 {
+                return Err(invalid("the name of this directory looks like it has a credential in it"));
+            }
+        }
+        match &wish.project_id {
+            Some(id) if !self.projects.iter().any(|p| p.project_id == *id) => {
+                Err(M1Error::new(ErrorCode::NotFound, format!("project {id:?} not found")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn of(&mut self, s: &ImportedSession, wish: &Wish) -> Result<Result<Target, Refusal>, M1Error> {
+        let here: Option<(String, String)> = self
+            .store
+            .db()
+            .query_row(
+                "SELECT session_id, project_id FROM v2_sessions WHERE import_idempotency_key = ?1",
+                [&s.idempotency_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let wished = self.wished(s, wish);
+        let Some((session_id, project_id)) = here else { return Ok(wished) };
+        let Some(project) = self.projects.iter().find(|p| p.project_id == project_id).cloned() else {
+            // Made since the projects were looked at.
+            return Err(M1Error::new(ErrorCode::VersionConflict, "the projects were changed; try again"));
+        };
+        // It stays where it is, whatever the source says about its directory now. That must not
+        // go against what the user said, nor put into an open project what is now of a strict one.
+        let named = wish.dir.is_some() || wish.project_id.is_some();
+        if !wish.keep_project {
+            match &wished {
+                Err(e) if named => return Ok(Err(e.clone())),
+                Ok(t) if t.project_id() != project_id => {
+                    let strict = matches!(&t.owner, Owner::Existing(p) if p.is_strict());
+                    if named || strict && !project.is_strict() {
+                        return Ok(refuse(
+                            "project_conflict",
+                            format!(
+                                "it was imported to project {:?} ({project_id}) before, and this would be another one; \
+                                 confirm with keep_project that it stays there",
+                                project.name
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Ok(Target {
+            owner: Owner::Existing(Box::new(project)),
+            worktree: None,
+            session_id: Some(session_id),
+            note: None,
+            strict: Rc::clone(&self.strict),
+        }))
+    }
+
+    /// Where a session goes that is not here yet.
+    fn wished(&mut self, s: &ImportedSession, wish: &Wish) -> Result<Target, Refusal> {
+        if let Some(dir) = &wish.dir {
+            return self.owner(dir, None);
+        }
+        let named = self.named(s);
+        let Some(id) = &wish.project_id else { return named.and_then(|(dir, note)| self.owner(&dir, note)) };
+        let Some(project) = self.projects.iter().find(|p| p.project_id == *id).cloned() else {
+            return refuse("needs_project", "this project does not exist any more");
+        };
+        // One of its worktrees is still known as such.
+        let worked_in = named.ok().and_then(|(dir, _)| self.repository(&dir));
+        let own = self.repository(Path::new(&project.repo_path));
+        let worktree = match (worked_in, own) {
+            (Some(w), Some(o)) if w.common == o.common && w.top != o.top => Some(w.top),
+            _ => None,
+        };
+        Ok(self.existing(project, worktree, None))
+    }
+
+    fn existing(&self, p: ProjectRecord, worktree: Option<PathBuf>, note: Option<String>) -> Target {
+        let strict = Rc::clone(&self.strict);
+        Target { owner: Owner::Existing(Box::new(p)), worktree, session_id: None, note, strict }
+    }
+
+    /// The directory the source names, or the repository around it if that is all that is left.
+    fn named(&self, s: &ImportedSession) -> Result<(PathBuf, Option<String>), Refusal> {
+        const CHOOSE: &str = "choose a project directory for it";
+        let (Some(path), Some(shown)) = (s.local_path.as_ref().map(|p| p.as_path()), &s.project_path) else {
+            return refuse("needs_project", format!("the source does not say where it worked; {CHOOSE}"));
+        };
+        if scrub_path(&path.display().to_string()).1 > 0 {
+            let why = format!("the name of its directory looks like it has a credential in it; {CHOOSE}");
+            return refuse("unsafe_path", why);
+        }
+        if !path.is_absolute() {
+            return refuse("needs_project", format!("{shown:?} is no directory on this computer; {CHOOSE}"));
+        }
+        if path.is_dir()
+            && let Ok(dir) = fs::canonicalize(path)
+        {
+            return self.safe(dir).map(|dir| (dir, None));
+        }
+        // A worktree that is gone, or a directory below: the repository around it may still exist.
+        let repository = path.ancestors().skip(1).find(|a| a.join(".git").exists());
+        match repository.and_then(|r| fs::canonicalize(r).ok()).filter(|r| self.home.as_ref() != Some(r)) {
+            Some(r) => {
+                let r = self.safe(r)?;
+                let note = format!("{shown} does not exist any more; imported to {}", r.display());
+                Ok((r, Some(note)))
+            }
+            None => refuse("needs_project", format!("{shown} does not exist on this computer; {CHOOSE}")),
+        }
+    }
+
+    /// Links may have led to a name that must not be stored.
+    fn safe(&self, dir: PathBuf) -> Result<PathBuf, Refusal> {
+        if scrub_path(&dir.display().to_string()).1 > 0 {
+            return refuse("unsafe_path", "the name of its directory looks like it has a credential in it");
+        }
+        Ok(dir)
+    }
+
+    /// The project `dir` belongs to, or the one to be made for it.
+    fn owner(&mut self, dir: &Path, note: Option<String>) -> Result<Target, Refusal> {
+        if let Some(p) = self.projects.iter().find(|p| Path::new(&p.repo_path) == dir) {
+            return Ok(self.existing(p.clone(), None, note));
+        }
+        let repository = self.repository(dir);
+        let projects = self.projects.clone();
+        // Those of the same repository, and those around the directory, the nearest first.
+        let mut same = vec![];
+        let mut around = vec![];
+        for p in &projects {
+            let place = Path::new(&p.repo_path);
+            let contains = dir.starts_with(place);
+            // Git is not asked about each project for a directory outside of any repository.
+            let of = if repository.is_some() { self.repository(place) } else { None };
+            if let (Some(a), Some(b)) = (&repository, &of)
+                && a.common == b.common
+            {
+                // The same part of the repository in another worktree is the same part of it.
+                let part = place.strip_prefix(&b.top).unwrap_or(Path::new(""));
+                let covers = dir.strip_prefix(&a.top).is_ok_and(|d| d.starts_with(part));
+                let order = (Reverse(part.components().count()), !contains, place != a.main());
+                same.push((p, covers, b.top.clone(), order));
+            } else if contains {
+                around.push(p);
+            }
+        }
+        same.sort_by_key(|(.., order)| *order);
+        around.sort_by_key(|p| Reverse(p.repo_path.len()));
+
+        if let Some(r) = &repository
+            && let Some((p, _, top, _)) = same.iter().find(|(_, covers, ..)| *covers)
+        {
+            let worktree = (*top != r.top).then(|| r.top.clone());
+            return Ok(self.existing((*p).clone(), worktree, note));
+        }
+        let shown = scrub_path(&dir.display().to_string()).0;
+        let strict = same.iter().map(|(p, ..)| *p).chain(around.iter().copied()).find(|p| p.is_strict());
+        if let Some(p) = strict {
+            if repository.is_none() && dir.starts_with(&p.repo_path) {
+                return Ok(self.existing(p.clone(), None, note));
+            }
+            return refuse(
+                "project_conflict",
+                format!(
+                    "{shown} shares files with project {:?} ({}), which has a stricter security level; \
+                     say with project_id which project it belongs to",
+                    p.name, p.project_id
+                ),
+            );
+        }
+        let (dir, worktree) = match &repository {
+            Some(r) => (r.main().to_owned(), (r.main() != r.top).then(|| r.top.clone())),
+            None => (dir.to_owned(), None),
+        };
+        let dir = self.safe(dir)?;
+        let worktree = worktree.map(|w| self.safe(w)).transpose()?;
+        let strict = Rc::clone(&self.strict);
+        Ok(Target { owner: Owner::New(dir), worktree, session_id: None, note, strict })
+    }
+}

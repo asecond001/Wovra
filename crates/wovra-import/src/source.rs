@@ -3,15 +3,54 @@
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
-    fs::{self, File},
+    env,
+    fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// A longer line is no message any more.
-const MAX_LINE: u64 = 64 * 1024 * 1024;
-const MAX_JSON: u64 = 256 * 1024 * 1024;
+/// What is read of one source at most. Whatever is larger is skipped as a whole and named in a
+/// warning: half a conversation must not pass for all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// One line of a log. A longer one is no message any more.
+    pub line_bytes: u64,
+    /// One log, which is one conversation.
+    pub log_bytes: u64,
+    /// One exported file.
+    pub export_bytes: u64,
+    /// The copy of a database that is in use, with its write-ahead log.
+    pub copy_bytes: u64,
+    /// The rows of one conversation in a database, and those of any list of them.
+    pub rows_bytes: u64,
+    /// The snapshot and all updates of one document together.
+    pub document_bytes: u64,
+    pub document_updates: u64,
+    /// Operations in the history of a document. A small file can stand for very many.
+    pub document_ops: u64,
+    /// Values in a document once it is unpacked, and the size of their text.
+    pub document_values: u64,
+    pub document_text: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        const MB: u64 = 1024 * 1024;
+        Self {
+            line_bytes: 64 * MB,
+            log_bytes: 256 * MB,
+            export_bytes: 256 * MB,
+            copy_bytes: 4096 * MB,
+            rows_bytes: 256 * MB,
+            document_bytes: 128 * MB,
+            document_updates: 50_000,
+            document_ops: 20_000_000,
+            document_values: 4_000_000,
+            document_text: 256 * MB,
+        }
+    }
+}
 
 /// Whether a file is likely to hold credentials. Those are not opened, whoever asks.
 pub fn is_private_file(path: &Path) -> bool {
@@ -29,59 +68,302 @@ pub fn is_private_file(path: &Path) -> bool {
         || [".pem", ".key", ".p12", ".pfx", ".keychain-db"].iter().any(|e| name.ends_with(e))
 }
 
-fn open(path: &Path) -> io::Result<File> {
-    if is_private_file(path) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it may hold credentials"));
-    }
-    File::open(path)
+/// Whether an ID of a source can be the name of one file or directory, and nothing else.
+pub fn is_plain_name(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains(|c: char| matches!(c, '/' | '\\' | ':') || c.is_control())
 }
 
-/// Calls `each` with the number and the text of every line. `None` for one that is too long.
-pub fn lines(path: &Path, mut each: impl FnMut(usize, Option<&str>)) -> io::Result<()> {
-    let mut reader = BufReader::with_capacity(256 * 1024, open(path)?);
-    let mut buf = Vec::new();
-    for number in 1.. {
-        buf.clear();
-        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut buf)? == 0 {
-            break;
+/// The kinds of files that are read. Nothing else is ever opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Log,
+    Json,
+    Database,
+    /// The write-ahead log beside a database.
+    Wal,
+}
+
+impl Kind {
+    fn fits(self, name: &str) -> bool {
+        match self {
+            Self::Log => name.ends_with(".jsonl"),
+            Self::Json => name.ends_with(".json"),
+            Self::Database => is_database(name),
+            Self::Wal => name.strip_suffix("-wal").is_some_and(is_database),
         }
-        if buf.len() as u64 == MAX_LINE && buf.last() != Some(&b'\n') {
-            // The rest of it, in pieces.
-            loop {
-                buf.clear();
-                let n = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut buf)?;
-                if n == 0 || buf.last() == Some(&b'\n') {
-                    break;
+    }
+}
+
+fn refused(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
+/// The directory of a source. Every file of it is found and opened through here: inside that
+/// directory, without following a link, a regular file, and of a kind that is read.
+#[derive(Debug, Clone)]
+pub struct Root {
+    dir: PathBuf,
+    pub limits: Limits,
+}
+
+impl Root {
+    /// `path` is the directory, or the one file that was chosen. It has no links in it itself.
+    pub fn new(path: &Path, limits: &Limits) -> Self {
+        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        Self { dir: dir.to_owned(), limits: limits.clone() }
+    }
+
+    /// The same limits for another directory.
+    pub fn at(&self, dir: &Path) -> Self {
+        Self { dir: dir.to_owned(), limits: self.limits.clone() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Looks at `path` step by step. `NotFound` if it does not exist.
+    fn look(&self, path: &Path) -> io::Result<fs::Metadata> {
+        let inside = path.strip_prefix(&self.dir).map_err(|_| refused("it is outside of the source"))?;
+        let mut at = self.dir.clone();
+        let mut found = fs::symlink_metadata(&at)?;
+        for part in inside.components() {
+            let Component::Normal(name) = part else {
+                return Err(refused("it is outside of the source"));
+            };
+            at.push(name);
+            found = fs::symlink_metadata(&at)?;
+            if found.file_type().is_symlink() {
+                return Err(refused("it is a link, and links are not followed"));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether there is something at `path`, even if it is refused later.
+    pub fn has(&self, path: &Path) -> bool {
+        !matches!(self.look(path), Err(e) if e.kind() == io::ErrorKind::NotFound
+            || e.kind() == io::ErrorKind::NotADirectory)
+    }
+
+    pub fn is_dir(&self, path: &Path) -> bool {
+        self.look(path).is_ok_and(|m| m.is_dir())
+    }
+
+    /// Checks a file without opening it.
+    fn check(&self, path: &Path, kind: Kind) -> io::Result<fs::Metadata> {
+        if is_private_file(path) {
+            return Err(refused("it may hold credentials"));
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !kind.fits(&name) {
+            return Err(refused("it is no kind of file that is read"));
+        }
+        let found = self.look(path)?;
+        if !found.is_file() {
+            return Err(refused("it is no regular file"));
+        }
+        Ok(found)
+    }
+
+    fn open(&self, path: &Path, kind: Kind) -> io::Result<File> {
+        let before = self.check(path, kind)?;
+        let file = File::open(path)?;
+        // What was opened has to be what was looked at, and still be there.
+        let (opened, after) = (file.metadata()?, self.check(path, kind)?);
+        if !same_file(&before, &opened) || !same_file(&opened, &after) {
+            return Err(refused("it was replaced while it was opened"));
+        }
+        Ok(file)
+    }
+
+    /// Calls `each` with the number and the text of every line. `None` for one that is too long.
+    /// A log that is too large as a whole is an error.
+    pub fn lines(&self, path: &Path, mut each: impl FnMut(usize, Option<&str>)) -> io::Result<()> {
+        let too_large = || io::Error::other("it is too large and is skipped");
+        let file = self.open(path, Kind::Log)?;
+        if file.metadata()?.len() > self.limits.log_bytes {
+            return Err(too_large());
+        }
+        let max = self.limits.line_bytes;
+        // It may grow while it is read.
+        let mut reader = BufReader::with_capacity(256 * 1024, file.take(self.limits.log_bytes + 1));
+        let (mut buf, mut total) = (Vec::new(), 0);
+        for number in 1.. {
+            buf.clear();
+            let n = (&mut reader).take(max).read_until(b'\n', &mut buf)?;
+            total += n as u64;
+            if n == 0 {
+                break;
+            }
+            if buf.len() as u64 == max && buf.last() != Some(&b'\n') {
+                // The rest of it, in pieces.
+                loop {
+                    buf.clear();
+                    let n = (&mut reader).take(max).read_until(b'\n', &mut buf)?;
+                    total += n as u64;
+                    if n == 0 || buf.last() == Some(&b'\n') {
+                        break;
+                    }
+                }
+                each(number, None);
+            } else {
+                let text = String::from_utf8_lossy(&buf);
+                if !text.trim().is_empty() {
+                    each(number, Some(text.trim()));
                 }
             }
-            each(number, None);
-            continue;
+            if total > self.limits.log_bytes {
+                return Err(too_large());
+            }
         }
-        let text = String::from_utf8_lossy(&buf);
-        if !text.trim().is_empty() {
-            each(number, Some(text.trim()));
-        }
+        Ok(())
     }
-    Ok(())
+
+    pub fn json(&self, path: &Path) -> io::Result<Value> {
+        let mut raw = Vec::new();
+        let max = self.limits.export_bytes;
+        self.open(path, Kind::Json)?.take(max + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > max {
+            return Err(io::Error::other("it is too large"));
+        }
+        serde_json::from_slice(&raw).map_err(|e| {
+            // Never says what is in the file.
+            io::Error::other(format!("no valid JSON at line {}", e.line()))
+        })
+    }
+
+    /// Files under `dir` that `wanted` accepts, in order of their names. Links are not followed.
+    pub fn files(&self, dir: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if self.is_dir(dir) {
+            collect(dir, depth, wanted, &mut out);
+        }
+        out
+    }
+
+    /// Directories directly in `dir`, in order of their names.
+    pub fn dirs(&self, dir: &Path) -> Vec<PathBuf> {
+        if !self.is_dir(dir) {
+            return vec![];
+        }
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut out: Vec<_> =
+            entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
+        out.sort();
+        out
+    }
+
+    /// When a file was changed, in milliseconds.
+    pub fn modified_ms(&self, path: &Path) -> u64 {
+        let time = self.look(path).and_then(|m| m.modified()).ok();
+        time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+    }
+
+    /// Opens a database without touching its directory. SQLite creates `-shm` and `-wal` files
+    /// even for a reader, unless it is told that the file cannot change. That is only true
+    /// without a write-ahead log; with one, both are copied and the copy is read.
+    pub fn database(&self, path: &Path) -> Result<Database, String> {
+        self.database_with(path, &env::temp_dir())
+    }
+
+    fn database_with(&self, path: &Path, copies: &Path) -> Result<Database, String> {
+        let text = |e: io::Error| e.to_string();
+        let mut head = [0; 16];
+        let mut file = self.open(path, Kind::Database).map_err(text)?;
+        if file.read_exact(&mut head).is_err() || &head != b"SQLite format 3\0" {
+            return Err("it is no SQLite database".into());
+        }
+        drop(file);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let sql = |e: rusqlite::Error| e.to_string();
+        // The files beside it may be missing, but not be something else.
+        let len = |suffix: &str| match self.look(&beside(path, suffix)) {
+            Ok(m) if m.is_file() => Ok(m.len()),
+            Ok(_) => Err(format!("its {suffix} file is no regular file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(format!("its {suffix} file: {e}")),
+        };
+        if len("-journal")? > 0 {
+            return Err("a change to it is not finished; close the program and try again".into());
+        }
+        if len("-wal")? == 0 {
+            let conn = Connection::open_with_flags(immutable_uri(path)?, flags).map_err(sql)?;
+            return Ok(Database { conn, limits: self.limits.clone(), _copy: None });
+        }
+        for _ in 0..4 {
+            let before = self.stamp(path);
+            let (dir, copy) = self.private_copy(path, copies).map_err(text)?;
+            if self.stamp(path) == before {
+                let conn = Connection::open_with_flags(&copy, flags).map_err(sql)?;
+                return Ok(Database { conn, limits: self.limits.clone(), _copy: Some(dir) });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("it keeps changing; close the program and try again".into())
+    }
+
+    fn stamp(&self, path: &Path) -> Stamp {
+        [path.to_owned(), beside(path, "-wal")].map(|p| {
+            let m = self.look(&p).ok()?;
+            Some((m.len(), m.modified().ok()?))
+        })
+    }
+
+    /// Copies a database and its log to a new directory in `copies` that only this user can look
+    /// into. It goes with what is returned, or at once if something fails.
+    fn private_copy(&self, path: &Path, copies: &Path) -> io::Result<(tempfile::TempDir, PathBuf)> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("wovra-import");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        // SQLite refuses a name with links in it here.
+        let dir = builder.tempdir_in(fs::canonicalize(copies)?)?;
+        let copy = dir.path().join("copy.db");
+        let mut left = self.limits.copy_bytes;
+        for (from, to, kind) in [
+            (path.to_owned(), copy.clone(), Kind::Database),
+            (beside(path, "-wal"), beside(&copy, "-wal"), Kind::Wal),
+        ] {
+            let from = match self.open(&from, kind) {
+                Err(e) if kind == Kind::Wal && e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut to = options.open(to)?;
+            let n = io::copy(&mut from.take(left + 1), &mut to)?;
+            if n > left {
+                return Err(io::Error::other(
+                    "it is too large to be copied; close the program and try again",
+                ));
+            }
+            left -= n;
+        }
+        Ok((dir, copy))
+    }
 }
 
-pub fn json(path: &Path) -> io::Result<Value> {
-    let mut raw = Vec::new();
-    open(path)?.take(MAX_JSON + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_JSON {
-        return Err(io::Error::other("it is too large"));
-    }
-    serde_json::from_slice(&raw).map_err(|e| {
-        // Never says what is in the file.
-        io::Error::other(format!("no valid JSON at line {}", e.line()))
-    })
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
-/// Files under `dir` that `wanted` accepts, in order of their names. Links are not followed.
-pub fn files(dir: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    collect(dir, depth, wanted, &mut out);
-    out
+#[cfg(not(unix))]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.file_type() == b.file_type() && a.created().ok() == b.created().ok()
 }
 
 fn collect(dir: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
@@ -98,15 +380,6 @@ fn collect(dir: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool, out: &mut Ve
     }
 }
 
-/// Directories directly in `dir`, in order of their names.
-pub fn dirs(dir: &Path) -> Vec<PathBuf> {
-    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-    let mut out: Vec<_> =
-        entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
-    out.sort();
-    out
-}
-
 pub fn is_database(name: &str) -> bool {
     [".db", ".sqlite", ".sqlite3"].iter().any(|e| name.ends_with(e))
 }
@@ -114,6 +387,7 @@ pub fn is_database(name: &str) -> bool {
 /// A database of another program, opened read-only.
 pub struct Database {
     pub conn: Connection,
+    pub limits: Limits,
     /// The copy that is read, if there is one. Removed with it.
     _copy: Option<tempfile::TempDir>,
 }
@@ -126,61 +400,19 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 type Stamp = [Option<(u64, SystemTime)>; 2];
 
-fn stamp(path: &Path) -> Stamp {
-    [path.to_owned(), beside(path, "-wal")].map(|p| {
-        let m = fs::metadata(p).ok()?;
-        Some((m.len(), m.modified().ok()?))
-    })
-}
-
-/// Opens a database without touching its directory. SQLite creates `-shm` and `-wal` files even
-/// for a reader, unless it is told that the file cannot change. That is only true without a
-/// write-ahead log; with one, both are copied and the copy is read.
-pub fn database(path: &Path) -> Result<Database, String> {
-    if is_private_file(path) {
-        return Err("it may hold credentials".into());
+fn immutable_uri(path: &Path) -> Result<String, String> {
+    let mut uri = String::from("file:");
+    let text = path.to_str().ok_or("its name is not valid Unicode")?.replace('\\', "/");
+    if cfg!(windows) {
+        uri.push('/');
     }
-    let flags =
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let sql = |e: rusqlite::Error| e.to_string();
-    let len = |suffix: &str| fs::metadata(beside(path, suffix)).map_or(0, |m| m.len());
-    if len("-journal") > 0 {
-        return Err("a change to it is not finished; close the program and try again".into());
+    for b in text.trim_start_matches("//?/").bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b':' => uri.push(b as char),
+            _ => uri.push_str(&format!("%{b:02X}")),
+        }
     }
-    if len("-wal") == 0 {
-        let mut uri = String::from("file:");
-        let text = path.to_str().ok_or("its name is not valid Unicode")?.replace('\\', "/");
-        if cfg!(windows) {
-            uri.push('/');
-        }
-        for b in text.trim_start_matches("//?/").bytes() {
-            match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b':' => {
-                    uri.push(b as char)
-                }
-                _ => uri.push_str(&format!("%{b:02X}")),
-            }
-        }
-        let conn = Connection::open_with_flags(format!("{uri}?immutable=1"), flags).map_err(sql)?;
-        return Ok(Database { conn, _copy: None });
-    }
-    for _ in 0..4 {
-        let before = stamp(path);
-        // Only this user can look into it.
-        let dir = tempfile::Builder::new().prefix("wovra-import").tempdir().map_err(|e| e.to_string())?;
-        let copy = dir.path().join("copy.db");
-        fs::copy(path, &copy).map_err(|e| e.to_string())?;
-        match fs::copy(beside(path, "-wal"), beside(&copy, "-wal")) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-            _ => {}
-        }
-        if stamp(path) == before {
-            let conn = Connection::open_with_flags(&copy, flags).map_err(sql)?;
-            return Ok(Database { conn, _copy: Some(dir) });
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Err("it keeps changing; close the program and try again".into())
+    Ok(uri + "?immutable=1")
 }
 
 /// When something was, in milliseconds: from seconds, milliseconds, microseconds or ISO 8601.
@@ -238,11 +470,6 @@ fn iso_ms(s: &str) -> Option<u64> {
     u64::try_from((((days * 24 + h) * 60 + min - offset) * 60 + sec) * 1000 + ms).ok()
 }
 
-pub fn modified_ms(path: &Path) -> u64 {
-    let time = fs::metadata(path).and_then(|m| m.modified()).ok();
-    time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,10 +511,121 @@ mod tests {
             "token.json",
         ] {
             assert!(is_private_file(Path::new(name)), "{name}");
-            assert!(lines(Path::new(name), |_, _| {}).unwrap_err().to_string().contains("credentials"));
+            let root = Root::new(Path::new("."), &Limits::default());
+            assert!(root.json(Path::new(name)).unwrap_err().to_string().contains("credentials"));
         }
         for name in ["history.jsonl", "cindy-local.db", "repo.sqlite3", "authors.jsonl", "export.json"] {
             assert!(!is_private_file(Path::new(name)), "{name}");
         }
+    }
+
+    fn world() -> (tempfile::TempDir, Root) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap().join("source");
+        fs::create_dir(&dir).unwrap();
+        (tmp, Root::new(&dir, &Limits::default()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_inside_the_source_are_opened() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let (_tmp, root) = world();
+        let dir = root.dir().to_owned();
+        let outside = dir.parent().unwrap().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("a.jsonl"), "{}\n").unwrap();
+        fs::write(outside.join("a.json"), "{}").unwrap();
+        drop(Connection::open(outside.join("a.db")).unwrap().execute_batch("CREATE TABLE t (x)"));
+        symlink(&outside, dir.join("dir")).unwrap();
+        for name in ["a.jsonl", "a.json", "a.db"] {
+            symlink(outside.join(name), dir.join(name)).unwrap();
+        }
+        fs::create_dir(dir.join("d.json")).unwrap();
+        let _socket = UnixListener::bind(dir.join("s.json")).unwrap();
+        fs::write(dir.join("notes.txt"), "{}").unwrap();
+        fs::write(dir.join("ok.json"), "{}").unwrap();
+
+        assert!(root.json(&dir.join("ok.json")).is_ok());
+        for name in ["a.json", "dir/a.json", "../outside/a.json", "d.json", "s.json", "notes.txt"] {
+            let e = root.json(&dir.join(name)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{name}: {e}");
+        }
+        assert!(root.json(&outside.join("a.json")).is_err());
+        for name in ["a.jsonl", "dir/a.jsonl"] {
+            assert!(root.lines(&dir.join(name), |_, _| panic!("read")).is_err());
+        }
+        assert!(root.database(&dir.join("a.db")).is_err() && root.database(&dir.join("dir/a.db")).is_err());
+        assert!(
+            root.files(&dir.join("dir"), 3, &|_| true).is_empty() && root.dirs(&dir.join("dir")).is_empty()
+        );
+        assert_eq!(root.files(&dir, 3, &|n| n.ends_with(".json")), [dir.join("ok.json")]);
+
+        // The files beside a database are part of it.
+        for suffix in ["-wal", "-journal"] {
+            fs::copy(outside.join("a.db"), dir.join("b.db")).unwrap();
+            assert!(root.database(&dir.join("b.db")).is_ok());
+            fs::write(outside.join("log"), "x").unwrap();
+            symlink(outside.join("log"), dir.join(format!("b.db{suffix}"))).unwrap();
+            let e = root.database(&dir.join("b.db")).err().unwrap();
+            assert!(e.contains("link"), "{e}");
+            fs::remove_file(dir.join(format!("b.db{suffix}"))).unwrap();
+        }
+        fs::write(dir.join("c.db"), "no database at all").unwrap();
+        assert!(root.database(&dir.join("c.db")).err().unwrap().contains("no SQLite"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_of_a_database_is_private_and_goes_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, mut root) = world();
+        let db = root.dir().join("x.db");
+        let running = Connection::open(&db).unwrap();
+        running
+            .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (7);")
+            .unwrap();
+        // Everybody may read the original.
+        for suffix in ["", "-wal", "-shm"] {
+            fs::set_permissions(beside(&db, suffix), fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        let copies = root.dir().parent().unwrap().join("copies");
+        fs::create_dir(&copies).unwrap();
+        let entries = || fs::read_dir(&copies).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let open = root.database_with(&db, &copies).unwrap();
+        assert_eq!(open.conn.query_row("SELECT x FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+        let [dir] = entries().try_into().unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let files: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(files.len() >= 2, "{files:?}");
+        for f in files {
+            assert_eq!(mode(&f), 0o600, "{}", f.display());
+        }
+        drop(open);
+        assert!(entries().is_empty());
+
+        // Too large: also what was copied until then is gone.
+        root.limits.copy_bytes = fs::metadata(&db).unwrap().len() + 1;
+        assert!(root.database_with(&db, &copies).err().unwrap().contains("too large"));
+        assert!(entries().is_empty());
+        root.limits = Limits::default();
+        fs::write(beside(&db, "-wal"), "damaged").unwrap();
+        drop(root.database_with(&db, &copies));
+        assert!(entries().is_empty());
+    }
+
+    #[test]
+    fn a_log_that_is_too_large_is_an_error_and_a_long_line_is_not() {
+        let (_tmp, mut root) = world();
+        let file = root.dir().join("a.jsonl");
+        fs::write(&file, format!("one\n{}\ntwo\n", "x".repeat(50))).unwrap();
+        root.limits.line_bytes = 16;
+        let mut seen = vec![];
+        root.lines(&file, |n, l| seen.push((n, l.map(str::to_owned)))).unwrap();
+        assert_eq!(seen, [(1, Some("one".into())), (2, None), (3, Some("two".into()))]);
+        root.limits.log_bytes = 40;
+        assert!(root.lines(&file, |_, _| {}).unwrap_err().to_string().contains("too large"));
     }
 }

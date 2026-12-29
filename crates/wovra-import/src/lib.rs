@@ -27,6 +27,7 @@ use std::{
 };
 
 pub use build::clip;
+pub use source::Limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,8 +96,11 @@ pub struct ImportedSession {
     pub source_app: SourceApp,
     pub external_id: String,
     pub idempotency_key: String,
-    /// Where it worked. `None` if the source does not say.
+    /// Where it worked, for showing it and choosing by it. `None` if the source does not say.
     pub project_path: Option<String>,
+    /// The same as it is on this computer. Never shown, stored or sent.
+    #[serde(skip)]
+    pub local_path: Option<LocalPath>,
     pub project_name: String,
     pub title: String,
     pub created_at_ms: u64,
@@ -109,6 +113,22 @@ pub struct ImportedSession {
     /// How many credentials were taken out.
     pub redacted_secrets: u64,
     pub warnings: Vec<String>,
+}
+
+/// A path as a source has it. It may have anything in it, so it cannot be printed by accident.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalPath(String);
+
+impl LocalPath {
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl fmt::Debug for LocalPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", redact::scrub_path(&self.0).0)
+    }
 }
 
 /// `sha256(source_app || "\0" || external_id)`
@@ -185,6 +205,7 @@ pub struct HostEnv {
     pub codex_home: Option<PathBuf>,
     /// Where applications keep their data: `Application Support`, `%APPDATA%` or `~/.config`.
     pub app_data: Option<PathBuf>,
+    pub limits: Limits,
 }
 
 impl HostEnv {
@@ -198,7 +219,13 @@ impl HostEnv {
         } else {
             dir("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")))
         };
-        Self { claude_config_dir: dir("CLAUDE_CONFIG_DIR"), codex_home: dir("CODEX_HOME"), app_data, home }
+        Self {
+            claude_config_dir: dir("CLAUDE_CONFIG_DIR"),
+            codex_home: dir("CODEX_HOME"),
+            app_data,
+            home,
+            limits: Limits::default(),
+        }
     }
 
     fn roots(&self, app: SourceApp) -> Vec<PathBuf> {
@@ -235,12 +262,15 @@ pub struct SourceRequest {
     pub path: Option<PathBuf>,
 }
 
-/// What of a source is wanted. Sessions are chosen by their own ID or by their project.
+/// What of a source is wanted: everything, or the sessions every given condition is true for.
+/// Whoever shows sessions and whoever imports them ask the same one.
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
     pub all: bool,
     pub external_ids: HashSet<String>,
     pub project_paths: HashSet<String>,
+    /// The very sessions somebody has seen and agreed to.
+    pub idempotency_keys: HashSet<String>,
 }
 
 impl Selection {
@@ -248,15 +278,33 @@ impl Selection {
         Self { all: true, ..Self::default() }
     }
 
-    /// Whether a session is not wanted whatever it says.
-    fn excludes(&self, external_id: &str) -> bool {
-        !self.all && self.project_paths.is_empty() && !self.external_ids.contains(external_id)
+    fn has_conditions(&self) -> bool {
+        !(self.external_ids.is_empty() && self.project_paths.is_empty() && self.idempotency_keys.is_empty())
     }
 
-    fn wants(&self, s: &ImportedSession) -> bool {
-        self.all
-            || self.external_ids.contains(&s.external_id)
-            || s.project_path.as_ref().is_some_and(|p| self.project_paths.contains(p))
+    /// Refuses what could be understood in two ways, or chooses nothing.
+    pub fn check(&self) -> Result<(), &'static str> {
+        match (self.all, self.has_conditions()) {
+            (true, true) => {
+                Err("`all` cannot be combined with external_ids, project_paths or idempotency_keys")
+            }
+            (false, false) => Err("a selection needs external_ids, project_paths, idempotency_keys or all"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a session is not wanted whatever it says.
+    fn excludes(&self, app: SourceApp, external_id: &str) -> bool {
+        let open = |set: &HashSet<String>, v: &str| set.is_empty() || set.contains(v);
+        self.check().is_err()
+            || !open(&self.external_ids, external_id)
+            || !open(&self.idempotency_keys, &idempotency_key(app, external_id))
+    }
+
+    pub fn wants(&self, s: &ImportedSession) -> bool {
+        !self.excludes(s.source_app, &s.external_id)
+            && (self.project_paths.is_empty()
+                || s.project_path.as_ref().is_some_and(|p| self.project_paths.contains(p)))
     }
 }
 
@@ -275,7 +323,7 @@ const MAX_FIELDS: usize = 300;
 impl SourceReport {
     fn warn(&mut self, what: impl AsRef<str>) {
         if self.warnings.len() < MAX_WARNINGS {
-            self.warnings.push(redact::scrub(what.as_ref()).0);
+            self.warnings.push(clip(&redact::scrub(&clip(what.as_ref(), 4_000)).0, 400));
         } else {
             self.more_warnings += 1;
         }
@@ -323,18 +371,20 @@ pub fn read(
         }
         report.roots.push(redact::scrub_path(&root.display().to_string()).0);
         let mut pass = |s: ImportedSession| {
-            if !s.turns.is_empty() && wanted.wants(&s) && seen.insert(s.external_id.clone()) {
+            // Which of several copies counts does not depend on what is wanted.
+            if !s.turns.is_empty() && seen.insert(s.external_id.clone()) && wanted.wants(&s) {
                 each(s);
             }
         };
-        let read: fn(&Path, &Selection, &mut SourceReport, &mut dyn FnMut(ImportedSession)) =
+        let source = source::Root::new(&root, &env.limits);
+        let read: fn(&source::Root, &Path, &Selection, &mut SourceReport, &mut dyn FnMut(ImportedSession)) =
             match request.app {
                 SourceApp::ClaudeCode => claude::read,
                 SourceApp::Codex => codex::read,
                 SourceApp::Lody => lody::read,
                 SourceApp::Cindy => cindy::read,
             };
-        read(&root, wanted, &mut report, &mut pass);
+        read(&source, &root, wanted, &mut report, &mut pass);
     }
     if report.more_warnings > 0 {
         report.warnings.push(format!("{} more warnings are not listed", report.more_warnings));

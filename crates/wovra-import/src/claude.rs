@@ -5,7 +5,7 @@
 use crate::{
     ImportedSession, Selection, SourceApp, SourceReport,
     build::{Builder, Meta, is_model, text_of},
-    source::{dirs, files, json, lines, modified_ms, time_ms},
+    source::{Root, time_ms},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -63,6 +63,7 @@ struct Known {
 }
 
 pub fn read(
+    source: &Root,
     root: &Path,
     wanted: &Selection,
     report: &mut SourceReport,
@@ -81,34 +82,38 @@ pub fn read(
         ("message.content[tool_use + tool_result]", "tool_call_summary / diff_summary"),
     ]);
     report.field_mapping.schemas.insert("claude-code-jsonl".into());
-    let prompts = prompt_history(root, report);
     if root.is_file() {
-        let known = root.parent().map(|d| index(d, report)).unwrap_or_default();
-        return session(root, &known, &prompts, wanted, report, each);
+        let known = index(source, source.dir(), report);
+        return session(source, root, &known, &HashMap::new(), wanted, report, each);
     }
-    let projects = if root.join("projects").is_dir() { root.join("projects") } else { root.to_owned() };
+    let prompts = prompt_history(source, report);
+    let projects = root.join("projects");
+    if source.has(&projects) && !source.is_dir(&projects) {
+        return report.warn("projects: it is no directory of this source; links are not followed");
+    }
+    let projects = if source.is_dir(&projects) { projects } else { root.to_owned() };
     let is_log = |n: &str| n.ends_with(".jsonl") && !n.starts_with("agent-") && n != "history.jsonl";
-    let mut places = dirs(&projects);
+    let mut places = source.dirs(&projects);
     // The directory of one project may be chosen, too.
-    if !files(&projects, 0, &is_log).is_empty() {
+    if !source.files(&projects, 0, &is_log).is_empty() {
         places = vec![projects];
     }
     for dir in places {
-        let known = index(&dir, report);
-        for file in files(&dir, 0, &is_log) {
-            session(&file, &known, &prompts, wanted, report, each);
+        let known = index(source, &dir, report);
+        for file in source.files(&dir, 0, &is_log) {
+            session(source, &file, &known, &prompts, wanted, report, each);
         }
     }
 }
 
 /// The first prompt and the directory of sessions, from the list of everything typed.
-fn prompt_history(root: &Path, report: &mut SourceReport) -> HashMap<String, Known> {
+fn prompt_history(source: &Root, report: &mut SourceReport) -> HashMap<String, Known> {
     let mut out: HashMap<String, Known> = HashMap::new();
-    let file = root.join("history.jsonl");
-    if !file.is_file() {
+    let file = source.dir().join("history.jsonl");
+    if !source.has(&file) {
         return out;
     }
-    let read = lines(&file, |n, line| {
+    let read = source.lines(&file, |n, line| {
         let Some(v) = line.and_then(|l| serde_json::from_str::<Value>(l).ok()) else {
             return report.warn(format!("history.jsonl: line {n} cannot be read and is skipped"));
         };
@@ -127,12 +132,12 @@ fn prompt_history(root: &Path, report: &mut SourceReport) -> HashMap<String, Kno
     out
 }
 
-fn index(dir: &Path, report: &mut SourceReport) -> HashMap<String, Known> {
+fn index(source: &Root, dir: &Path, report: &mut SourceReport) -> HashMap<String, Known> {
     let file = dir.join("sessions-index.json");
-    if !file.is_file() {
+    if !source.has(&file) {
         return HashMap::new();
     }
-    let index = match json(&file) {
+    let index = match source.json(&file) {
         Ok(v) => v,
         Err(e) => {
             report.warn(format!("{}: {e}", file.display()));
@@ -156,6 +161,7 @@ fn index(dir: &Path, report: &mut SourceReport) -> HashMap<String, Known> {
 }
 
 fn session(
+    source: &Root,
     file: &Path,
     index: &HashMap<String, Known>,
     prompts: &HashMap<String, Known>,
@@ -166,13 +172,13 @@ fn session(
     let id = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let nothing = Known::default();
     let known = index.get(&id).unwrap_or(&nothing);
-    if known.sidechain || wanted.excludes(&crate::build::safe_id(&id)) {
+    if known.sidechain || wanted.excludes(SourceApp::ClaudeCode, &crate::build::safe_id(&id)) {
         return;
     }
     let mut records: Vec<Record> = vec![];
     let mut titles: [Option<String>; 3] = Default::default();
     let mut damaged = vec![];
-    let read = lines(file, |n, line| {
+    let read = source.lines(file, |n, line| {
         let Some(r) = line.and_then(|l| serde_json::from_str::<Record>(l).ok()) else {
             damaged.push(n);
             return;
@@ -268,7 +274,7 @@ fn session(
             external_id: id,
             project_path: path,
             title: custom.or(ai).or_else(|| known.title.clone()).or(summary),
-            updated_at_ms: Some(modified_ms(file)),
+            updated_at_ms: Some(source.modified_ms(file)),
             agent: "claude".into(),
             model,
             branch: branch.or_else(|| known.branch.clone()),
@@ -282,6 +288,19 @@ fn session(
 fn main_chain(records: &[Record], warnings: &mut Vec<String>) -> Vec<usize> {
     let by_id: HashMap<&str, usize> =
         records.iter().enumerate().filter_map(|(i, r)| Some((r.uuid.as_deref()?, i))).collect();
+    // Both are looked up instead of searched for: a log may miss very many of its messages.
+    let mut first_follower: HashMap<&str, usize> = HashMap::new();
+    let mut main_before: Vec<Option<usize>> = Vec::with_capacity(records.len());
+    let mut latest = None;
+    for (i, r) in records.iter().enumerate() {
+        for parent in [&r.parent_uuid, &r.logical_parent_uuid].into_iter().flatten() {
+            first_follower.entry(parent).or_insert(i);
+        }
+        main_before.push(latest);
+        if !r.is_sidechain {
+            latest = Some(i);
+        }
+    }
     let is_message = |r: &Record| matches!(r.kind.as_str(), "user" | "assistant") && !r.is_sidechain;
     let Some(leaf) = records.iter().rposition(is_message) else { return vec![] };
     let mut chain = vec![];
@@ -298,11 +317,8 @@ fn main_chain(records: &[Record], warnings: &mut Vec<String>) -> Vec<usize> {
                 // Its line is damaged, or it was condensed away. It came before everything that
                 // follows it, so the one before the first of those is the best that is left.
                 mended += usize::from(r.parent_uuid.is_some());
-                let follows = |r: &Record| {
-                    [&r.parent_uuid, &r.logical_parent_uuid].iter().any(|u| u.as_deref() == Some(p))
-                };
-                let first = records[..i].iter().position(follows).unwrap_or(i);
-                records[..first].iter().rposition(|r| !r.is_sidechain)
+                let first = first_follower.get(p).map_or(i, |first| *first.min(&i));
+                main_before[first]
             }),
         };
     }
@@ -425,5 +441,23 @@ mod tests {
         assert_eq!(decode(&encode(&path)), Some(path));
         assert_eq!(decode("-nowhere-at-all").as_deref(), Some("/nowhere/at/all"));
         assert_eq!(decode("nothing"), None);
+    }
+
+    #[test]
+    fn a_log_that_misses_every_second_message_is_mended_in_no_time() {
+        let n = 200_000;
+        let records: Vec<Record> = (0..n)
+            .map(|i| Record {
+                kind: "user".into(),
+                uuid: Some(format!("u{i}")),
+                parent_uuid: Some(format!("gone{i}")),
+                ..Record::default()
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut warnings = vec![];
+        assert_eq!(main_chain(&records, &mut warnings), (0..n).collect::<Vec<_>>());
+        assert!(warnings[0].contains(&format!("mended in {n}")), "{warnings:?}");
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

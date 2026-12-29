@@ -2,7 +2,7 @@
 //! redacted on the way.
 
 use crate::{
-    ImportedBlock, ImportedSession, ImportedTurn, SourceApp, hex, idempotency_key,
+    ImportedBlock, ImportedSession, ImportedTurn, LocalPath, SourceApp, hex, idempotency_key,
     redact::{scrub, scrub_named, scrub_path},
 };
 use serde_json::Value;
@@ -14,6 +14,7 @@ const MAX_THINKING: usize = 8_000;
 const MAX_INPUT: usize = 600;
 const MAX_OUTPUT: usize = 1_000;
 const MAX_EXCERPT: usize = 3_000;
+const MAX_PATH: usize = 4_096;
 /// Tool calls and changes kept of one turn.
 const MAX_STEPS: usize = 300;
 
@@ -250,12 +251,17 @@ impl Builder {
     }
 
     pub fn finish(mut self, app: SourceApp, m: Meta) -> ImportedSession {
-        let project_path = m.project_path.as_deref().filter(|p| !p.trim().is_empty()).map(|p| {
+        let mut warnings = m.warnings;
+        let mut local = m.project_path.filter(|p| !p.trim().is_empty());
+        if local.as_ref().is_some_and(|p| p.len() > MAX_PATH) {
+            local = None;
+            warnings.push("the directory it names is no path; choose a project directory for it".into());
+        }
+        let project_path = local.as_deref().map(|p| {
             let (path, found) = scrub_path(p);
             self.redacted += found;
             path
         });
-        let mut warnings = m.warnings;
         let first = self.turns.iter().flat_map(|t| &t.blocks).find_map(|b| match b {
             ImportedBlock::User { text } => Some(text.clone()),
             _ => None,
@@ -297,6 +303,7 @@ impl Builder {
             idempotency_key: idempotency_key(app, &external_id),
             external_id,
             project_path,
+            local_path: local.map(LocalPath),
             project_name,
             title: if title.is_empty() { "Untitled".into() } else { clip(&title, 78) },
             created_at_ms: m.created_at_ms.or(self.first_ms).unwrap_or(updated),
@@ -306,7 +313,7 @@ impl Builder {
             branch,
             turns,
             redacted_secrets: self.redacted,
-            warnings: warnings.iter().map(|w| scrub(w).0).collect(),
+            warnings: warnings.iter().take(20).map(|w| clip(&scrub(&clip(w, 4_000)).0, 400)).collect(),
         }
     }
 }
