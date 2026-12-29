@@ -190,10 +190,11 @@ type TicketSnapshot = (Vec<String>, Vec<IssuedTicketRecord>);
 
 async fn sync_if_changed(
     runtime: &HomeRuntime,
+    relay_url: &str,
     relay: &mut RelayHomeClient,
     previous: &mut Option<TicketSnapshot>,
 ) -> Result<()> {
-    let (sequence, snapshot) = {
+    let (sequence, generation, snapshot) = {
         let mut db = runtime.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
         if db.state().ws().mode != HomeMode::Active {
             return Err(NetError::PermissionDenied("only an active Home can register its relay".into()));
@@ -211,7 +212,9 @@ async fn sync_if_changed(
         if previous.as_ref() == Some(&snapshot) {
             return Ok(());
         }
-        (db.next_relay_sync_seq()?, snapshot)
+        // Before it is sent: whatever becomes of the answer, this relay may know these tickets.
+        db.offer_tickets_to_relay(relay_url)?;
+        (db.next_relay_sync_seq()?, db.state().ws().policy_generation, snapshot)
     };
     let (revoked, active) = &snapshot;
     if !relay
@@ -221,6 +224,11 @@ async fn sync_if_changed(
     {
         return Err(NetError::Network("relay has not activated the Home route".into()));
     }
+    runtime
+        .db
+        .lock()
+        .map_err(|_| NetError::Storage("home db poisoned".into()))?
+        .relay_confirmed_revoked(relay_url, revoked, generation)?;
     *previous = Some(snapshot);
     Ok(())
 }
@@ -347,7 +355,7 @@ impl HomeServer {
                 let ended = loop {
                     let synchronized = tokio::select! {
                         _ = stop.changed() => return,
-                        result = sync_if_changed(&incoming.runtime, &mut relay, &mut snapshot) => result,
+                        result = sync_if_changed(&incoming.runtime, &route.relay_url, &mut relay, &mut snapshot) => result,
                     };
                     if let Err(error) = synchronized {
                         break error;
@@ -368,7 +376,8 @@ impl HomeServer {
                             None => break lost("closed by the relay"),
                         },
                         Some(reply) = controller.sync.recv() => {
-                            let result = sync_if_changed(&incoming.runtime, &mut relay, &mut snapshot).await;
+                            let result =
+                                sync_if_changed(&incoming.runtime, &route.relay_url, &mut relay, &mut snapshot).await;
                             let failed = result.as_ref().err().map(ToString::to_string);
                             let _ = reply.send(result);
                             if let Some(why) = failed {

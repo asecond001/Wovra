@@ -10,6 +10,8 @@
 //!   account and that version. New tokens are written beside the old ones and count from the
 //!   moment the state names their version. So a service never gets tokens of another one, and
 //!   whoever comes back late with an earlier version changes nothing.
+//! - Signing out counts from the moment the state says so, in one transaction. Only then are the
+//!   tokens removed, again and again until the secure storage confirms that they are gone.
 //! - One sign-in runs at a time. Its answer is accepted once, only for the `state` and with the
 //!   PKCE verifier of that run, and only if nobody has reset or restarted it meanwhile.
 //! - Everything here belongs to one `(account, workspace)` binding, like the rest of its store.
@@ -24,7 +26,7 @@ use crate::{
     EventBus,
     home_relay::{
         CloudHomeConnector, HomeMode, HomeModeRequest, HomeRelayManager, RelaySettings, RemoteCheck,
-        RemoteHomeTarget, UnconfiguredCloudHome,
+        RemoteHomeTarget, Routes, UnconfiguredCloudHome,
     },
     provider_auth::ProviderAuthManager,
     v2_store::V2Store,
@@ -71,9 +73,10 @@ CREATE TABLE IF NOT EXISTS v2_account_devices (
     body TEXT NOT NULL,
     PRIMARY KEY (account, device_id)
 );
--- What is left to do of revocations that not everybody has confirmed.
-CREATE TABLE IF NOT EXISTS v2_revocations (
-    device_id TEXT PRIMARY KEY,
+-- What is left to do of revocations that not everybody has confirmed. `id` is a digest of the
+-- account, the Home and the device, so that those of another account are never replaced.
+CREATE TABLE IF NOT EXISTS v2_open_revocations (
+    id TEXT PRIMARY KEY,
     body TEXT NOT NULL
 );
 ";
@@ -119,6 +122,11 @@ impl AccountRecord {
     fn key(&self) -> Result<String, M1Error> {
         Ok(sha256_hex(serde_json::to_string(&(&self.service, &self.account_id))?.as_bytes()))
     }
+
+    /// Whether both came from one sign-in, however often it was renewed.
+    fn same_login(&self, other: &Self) -> bool {
+        (&self.service, &self.account_id, &self.login) == (&other.service, &other.account_id, &other.login)
+    }
 }
 
 /// Everything decided so far. No secrets.
@@ -127,6 +135,8 @@ impl AccountRecord {
 pub struct OnboardingState {
     /// Grows with every change.
     pub revision: u64,
+    /// Grows when the first steps are started over. What was asked for before that is void.
+    pub setup: u64,
     pub completed: bool,
     pub current_step: u8,
     pub auth_mode: AuthMode,
@@ -137,6 +147,8 @@ pub struct OnboardingState {
     pub relay_enabled: bool,
     pub remote: Option<RemoteHomeTarget>,
     pub remote_check: Option<RemoteCheck>,
+    /// No Home elsewhere may be contacted until the user chooses one again.
+    pub remote_closed: bool,
     /// Whether the Home listens for other computers of the local network.
     pub lan_access: bool,
     /// The Home was started to be reached through a relay and comes back with the daemon.
@@ -166,6 +178,7 @@ impl OnboardingState {
     pub(crate) fn take_home_from(&mut self, new: &Self) {
         let new = new.clone();
         (self.home_mode, self.remote, self.remote_check) = (new.home_mode, new.remote, new.remote_check);
+        self.remote_closed = new.remote_closed;
         (self.relay, self.relay_enabled) = (new.relay, new.relay_enabled);
         (self.lan_access, self.home_autostart) = (new.lan_access, new.home_autostart);
         (self.completed, self.current_step) = (new.completed, new.current_step);
@@ -186,6 +199,7 @@ impl Default for OnboardingState {
     fn default() -> Self {
         Self {
             revision: 0,
+            setup: 0,
             completed: false,
             current_step: 1,
             auth_mode: AuthMode::Uninitialized,
@@ -195,6 +209,7 @@ impl Default for OnboardingState {
             relay_enabled: false,
             remote: None,
             remote_check: None,
+            remote_closed: false,
             lan_access: false,
             home_autostart: false,
             device_id: String::new(),
@@ -231,10 +246,18 @@ pub(crate) fn update_state<T>(
     store: &V2Store,
     f: impl FnOnce(&mut OnboardingState) -> Result<T, M1Error>,
 ) -> Result<T, M1Error> {
+    update_state_and(store, |_, s| f(s))
+}
+
+/// The same, with other changes in the same transaction.
+fn update_state_and<T>(
+    store: &V2Store,
+    f: impl FnOnce(&Connection, &mut OnboardingState) -> Result<T, M1Error>,
+) -> Result<T, M1Error> {
     store.write(|tx| {
         let old = read_state(tx)?;
         let mut state = old.clone().unwrap_or_default();
-        let out = f(&mut state)?;
+        let out = f(tx, &mut state)?;
         if old.as_ref() == Some(&state) {
             return Ok(out);
         }
@@ -403,11 +426,8 @@ impl OnboardingManager {
             "v2.onboarding.skip_local" => self.skip_local(parse_args(params)?).await,
             "v2.onboarding.set_home_mode" => {
                 let a: HomeModeRequest = parse_args(params)?;
-                let state = self.state()?;
-                if state.auth_mode == AuthMode::Uninitialized {
-                    return Err(step_error("sign in or continue offline first"));
-                }
-                self.p.home.set_mode(a).await?;
+                let setup = self.state()?.setup;
+                self.p.home.set_mode(a, setup).await?;
                 self.changed()?;
                 self.status(false).await
             }
@@ -460,6 +480,8 @@ impl OnboardingManager {
             .filter(|a| Instant::now() < a.deadline)
             .map(|a| json!({ "attempt_id": a.id, "method": a.method, "expires_at_ms": a.expires_at_ms }));
         let service = self.service_for(&s, None).ok();
+        let current = s.account.as_ref().map(|a| self.session_key(a)).transpose()?;
+        let left_over = s.session_keys.iter().any(|k| Some(k) != current.as_ref());
         let mut out = json!({
             "completed": s.completed,
             "current_step": s.current_step,
@@ -482,6 +504,8 @@ impl OnboardingManager {
                 "service": service,
                 "methods": service.as_ref().map(AccountServiceConfig::methods).unwrap_or_default(),
             },
+            // Tokens of earlier sessions that the secure storage has not removed yet.
+            "session_cleanup_pending": left_over,
             "sign_in": sign_in,
             "home_mode": s.home_mode,
             "home_activation": self.p.home.activation(&s),
@@ -754,10 +778,12 @@ impl OnboardingManager {
             )),
             _ => Ok(()),
         };
+        let held = self.p.home.hold().await;
         check(&self.state()?)?;
         if !a.continue_setup {
-            // Said first and done first: nobody is told to be offline while a relay is connected.
-            self.p.home.go_offline().await?;
+            // Said first and done first: nobody is told to be offline while a relay or a Home
+            // elsewhere is connected.
+            self.p.home.go_offline(&held).await?;
         }
         let state = self.state()?;
         // A Home elsewhere cannot be guessed, and without one there is no workbench to open.
@@ -772,6 +798,7 @@ impl OnboardingManager {
             }
             Ok(())
         })?;
+        drop(held);
         self.end_attempt();
         self.changed()?;
         self.status(false).await
@@ -784,6 +811,10 @@ impl OnboardingManager {
     }
 
     /// Signs out and starts over. Paired devices and the relay stay as they are.
+    ///
+    /// First the state, in one transaction: from then on there is no session, whatever happens.
+    /// Its tokens stay on the list in `session_keys` until they are gone. If one cannot be
+    /// removed that is an error, and both this call and `clean_up` try it again.
     async fn reset(&self) -> Result<Value, M1Error> {
         self.end_attempt();
         {
@@ -793,24 +824,26 @@ impl OnboardingManager {
                 Some(a) => self.stored_session(a).await.ok().flatten(),
                 None => None,
             };
-            // First the tokens. If one cannot be removed, nothing claims that it was, and the
-            // same call can be made again.
-            self.forget_sessions(None).await?;
-            let _settings = self.p.home.hold().await;
-            update_state(&self.p.store, |s| {
-                (s.completed, s.current_step) = (false, 1);
-                (s.auth_mode, s.account, s.home_mode) = (AuthMode::Uninitialized, None, None);
-                Ok(())
-            })?;
-            if let Some(a) = &account {
-                self.p.store.db().execute("DELETE FROM v2_account_devices WHERE account = ?1", [a.key()?])?;
+            {
+                let held = self.p.home.hold().await;
+                update_state_and(&self.p.store, |tx, s| {
+                    if let Some(a) = &s.account {
+                        tx.execute("DELETE FROM v2_account_devices WHERE account = ?1", [a.key()?])?;
+                    }
+                    s.setup += 1;
+                    (s.completed, s.current_step) = (false, 1);
+                    (s.auth_mode, s.account) = (AuthMode::Uninitialized, None);
+                    (s.home_mode, s.remote_closed) = (None, true);
+                    Ok(())
+                })?;
+                self.p.home.forget_choice(&held).await;
             }
+            self.changed()?;
             if let Some((a, session)) = account.zip(session) {
                 tokio::spawn(async move { a.service.sign_out(&session.access_token).await });
             }
+            self.forget_sessions(None).await?;
         }
-        self.p.home.forget_choice().await;
-        self.changed()?;
         self.status(false).await
     }
 
@@ -924,11 +957,17 @@ impl OnboardingManager {
         }
     }
 
-    /// The account with a token that is valid for a while, renewed if necessary.
-    async fn session(&self) -> Result<Option<(AccountRecord, String)>, M1Error> {
+    /// The account as it is now, if it is still the sign-in `of`.
+    fn still(&self, of: &AccountRecord) -> Result<AccountRecord, M1Error> {
+        self.state()?.account.filter(|a| a.same_login(of)).ok_or_else(account_changed)
+    }
+
+    /// The sign-in `of` with a token that is valid for a while, renewed if necessary. Never one of
+    /// another sign-in.
+    async fn session(&self, of: &AccountRecord) -> Result<(AccountRecord, String), M1Error> {
         let renewing = Arc::clone(&self.renewing());
         let _one = renewing.lock().await;
-        let Some(account) = self.state()?.account else { return Ok(None) };
+        let account = self.still(of)?;
         if account.session_expired {
             return Err(expired());
         }
@@ -937,7 +976,7 @@ impl OnboardingManager {
         };
         let refresh = match (stored.expires_at_ms, stored.refresh_token) {
             (Some(end), refresh) if end <= now_wall_ms() + RENEW_BEFORE_MS => refresh,
-            _ => return Ok(Some((account, stored.access_token))),
+            _ => return Ok((account, stored.access_token)),
         };
         let Some(refresh) = refresh else { return Err(self.session_expired(&account)) };
         let mut new = match account.service.refresh(&refresh).await {
@@ -958,33 +997,34 @@ impl OnboardingManager {
             tokio::spawn(async move { account.service.sign_out(&new.access_token).await });
             return Err(account_changed());
         }
-        Ok(Some((record, new.access_token)))
+        Ok((record, new.access_token))
     }
 
-    /// Runs `f` with a valid session and returns whose it was. `None` if nobody is signed in. What
-    /// `f` learns is thrown away if another sign-in has taken place meanwhile.
+    /// Runs `f` with a valid session of the sign-in `of`. If another one has taken its place,
+    /// nothing is sent, and what `f` learned until then is thrown away.
     async fn with_account<T, F>(
         &self,
+        of: &AccountRecord,
         f: impl Fn(AccountServiceConfig, String) -> F,
-    ) -> Result<Option<(AccountRecord, T)>, M1Error>
+    ) -> Result<T, M1Error>
     where
         F: Future<Output = Result<T, ServiceError>>,
     {
         let mut again = true;
         loop {
-            let Some((used, token)) = self.session().await? else { return Ok(None) };
+            let (used, token) = self.session(of).await?;
+            self.still(of)?;
             let result = f(used.service.clone(), token).await;
-            let current = self.state()?.account.filter(|a| a.login == used.login);
-            return match (result, current) {
-                (_, None) => Err(account_changed()),
-                (Ok(v), Some(_)) => Ok(Some((used, v))),
+            let current = self.still(of)?;
+            return match result {
+                Ok(v) => Ok(v),
                 // Renewed by somebody else while this one was on its way.
-                (Err(ServiceError::Unauthorized), Some(a)) if a.session != used.session && again => {
+                Err(ServiceError::Unauthorized) if current.session != used.session && again => {
                     again = false;
                     continue;
                 }
-                (Err(ServiceError::Unauthorized), Some(_)) => Err(self.session_expired(&used)),
-                (Err(e), Some(_)) => Err(e.into()),
+                Err(ServiceError::Unauthorized) => Err(self.session_expired(&used)),
+                Err(e) => Err(e.into()),
             };
         }
     }
@@ -994,26 +1034,33 @@ impl OnboardingManager {
     /// Tells the account service that this device is here and where it listens.
     async fn announce_device(&self) -> Result<(), M1Error> {
         let state = self.state()?;
-        if state.account.is_none() {
-            return Ok(());
-        }
+        let Some(account) = &state.account else { return Ok(()) };
         let entry = self.p.home.own_entry(&state).await?;
-        self.with_account(|service, token| {
+        self.with_account(account, |service, token| {
             let entry = entry.clone();
             async move { service.register(&token, &entry).await }
         })
-        .await?;
-        Ok(())
+        .await
     }
 
-    /// The devices of the account, and why the service could not be asked. Then they are those it
-    /// listed last.
-    async fn listed(&self) -> Result<(Vec<DeviceEntry>, Option<M1Error>), M1Error> {
-        match self.with_account(|service, token| async move { service.devices(&token).await }).await {
-            Ok(None) => Ok((vec![], None)),
-            Ok(Some((account, devices))) => {
-                let key = account.key()?;
+    /// The devices of the sign-in `of`, and why its service could not be asked. Then they are
+    /// those it listed last.
+    async fn listed(
+        &self,
+        of: Option<&AccountRecord>,
+    ) -> Result<(Vec<DeviceEntry>, Option<M1Error>), M1Error> {
+        let Some(of) = of else { return Ok((vec![], None)) };
+        let key = of.key()?;
+        let asked = self.with_account(of, |service, token| async move { service.devices(&token).await });
+        let kept = match asked.await {
+            Err(e) => Err(e),
+            Ok(devices) => {
                 self.p.store.write(|tx| {
+                    // Signed out meanwhile, it was forgotten and is not remembered again.
+                    let now = read_state(tx)?.and_then(|s| s.account);
+                    if !now.is_some_and(|a| a.same_login(of)) {
+                        return Ok(Err(account_changed()));
+                    }
                     tx.execute("DELETE FROM v2_account_devices WHERE account = ?1", [&key])?;
                     for d in &devices {
                         tx.execute(
@@ -1021,16 +1068,17 @@ impl OnboardingManager {
                             params![key, d.device_id, serde_json::to_string(d)?],
                         )?;
                     }
-                    Ok(())
-                })?;
-                Ok((devices, None))
+                    Ok(Ok(devices))
+                })?
             }
+        };
+        match kept {
+            Ok(devices) => Ok((devices, None)),
             Err(e) => {
-                let Some(account) = self.state()?.account else { return Ok((vec![], Some(e))) };
                 let db = self.p.store.db();
                 let mut q =
                     db.prepare("SELECT body FROM v2_account_devices WHERE account = ?1 ORDER BY device_id")?;
-                let rows = q.query_map([account.key()?], |r| r.get::<_, String>(0))?;
+                let rows = q.query_map([key], |r| r.get::<_, String>(0))?;
                 let known: Result<Vec<DeviceEntry>, M1Error> =
                     rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect();
                 let offline = known?.into_iter().map(|d| DeviceEntry { online: false, ..d });
@@ -1043,7 +1091,7 @@ impl OnboardingManager {
     /// `next_offset` leads to the rest.
     async fn devices(&self, offset: usize) -> Result<Value, M1Error> {
         let state = self.state()?;
-        let (listed, error) = self.listed().await?;
+        let (listed, error) = self.listed(state.account.as_ref()).await?;
         let own = self.p.home.own_entry(&state).await?;
         let paired = self.p.home.paired_devices().await?;
         let all = merge_devices(own, paired, listed);
@@ -1083,8 +1131,9 @@ impl OnboardingManager {
     /// written down and tried again.
     async fn revoke_device(&self, device_id: &str) -> Result<Value, M1Error> {
         let _one = self.revoking.lock().await;
+        // Everything below is about the account of this moment, whoever signs in meanwhile.
         let state = self.state()?;
-        let (listed, error) = self.listed().await?;
+        let (listed, error) = self.listed(state.account.as_ref()).await?;
         let paired = self.p.home.paired_devices().await?;
         // A device has one name at the Home and another at the account, but one key.
         let at_home = same_device(device_id, &listed, &paired);
@@ -1105,18 +1154,29 @@ impl OnboardingManager {
             device_id: device_id.to_owned(),
             home,
             relay: Step::NotUsed,
+            home_id: self.p.home.home_id().to_owned(),
+            routes: self.p.home.routes_of(&at_home).await?,
             account: if account.is_some() { Step::Pending } else { Step::NotSignedIn },
             id_at_home: at_home,
             id_at_account: at_account,
             account_key: account.unwrap_or_default(),
             key: entry.and_then(|d| d.ed25519_pubkey.clone()),
             policy_generation: None,
-            relay_ticket_id: None,
         };
+        r.relay = r.relay_step();
+        // Asked for again, it goes on where it was. What is confirmed stays confirmed.
+        if let Some(before) = self.open_revocation(&r.id()?)? {
+            r.policy_generation = before.policy_generation;
+            if before.account == Step::Revoked {
+                r.account = before.account;
+            }
+        }
         // Written down first, so that it is finished also if the daemon stops in the middle.
-        self.save_revocation(&r)?;
-        let errors = self.advance(&mut r).await;
-        self.save_revocation(&r)?;
+        self.save_revocation(&mut r, None)?;
+        let (mut errors, by) = self.advance(&mut r).await;
+        if !self.save_revocation(&mut r, by.as_ref())? {
+            errors.insert("account_error".into(), code_of(&account_changed()).into());
+        }
         if ![r.home, r.account].iter().any(|s| matches!(s, Step::Revoked | Step::Pending)) {
             return Err(M1Error::new(ErrorCode::NotFound, "ERR_DEVICE_NOT_FOUND: no such device"));
         }
@@ -1125,96 +1185,110 @@ impl OnboardingManager {
         Ok(out)
     }
 
-    /// Keeps it for as long as something is pending.
-    fn save_revocation(&self, r: &Revocation) -> Result<(), M1Error> {
-        let db = self.p.store.db();
-        if r.pending().is_empty() {
-            db.execute("DELETE FROM v2_revocations WHERE device_id = ?1", [&r.device_id])?;
-        } else {
-            db.execute(
-                "INSERT OR REPLACE INTO v2_revocations (device_id, body) VALUES (?1, ?2)",
-                params![r.device_id, serde_json::to_string(r)?],
-            )?;
-        }
-        Ok(())
+    fn open_revocation(&self, id: &str) -> Result<Option<Revocation>, M1Error> {
+        let sql = "SELECT body FROM v2_open_revocations WHERE id = ?1";
+        let body: Option<String> = self.p.store.db().query_row(sql, [id], |r| r.get(0)).optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
     }
 
-    /// Tries everything that is pending and returns why something still is.
-    async fn advance(&self, r: &mut Revocation) -> serde_json::Map<String, Value> {
+    /// Keeps it for as long as something is pending. What the account answered to the sign-in `by`
+    /// counts only while that one is current. Otherwise it stays pending, and this returns `false`.
+    fn save_revocation(&self, r: &mut Revocation, by: Option<&AccountRecord>) -> Result<bool, M1Error> {
+        let id = r.id()?;
+        self.p.store.write(|tx| {
+            let mut counts = true;
+            if let Some(by) = by {
+                counts = read_state(tx)?.and_then(|s| s.account).is_some_and(|a| a.same_login(by));
+                if !counts {
+                    r.account = Step::Pending;
+                }
+            }
+            if r.pending().is_empty() {
+                tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&id])?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                    params![id, serde_json::to_string(r)?],
+                )?;
+            }
+            Ok(counts)
+        })
+    }
+
+    /// Tries everything that is pending. Returns why something still is, and the sign-in the
+    /// account answered to.
+    async fn advance(&self, r: &mut Revocation) -> (serde_json::Map<String, Value>, Option<AccountRecord>) {
         let mut errors = serde_json::Map::new();
         let mut failed = |field: &str, code: String| _ = errors.insert(field.to_owned(), code.into());
-        if r.relay == Step::Pending {
-            match self.p.home.sync_relay().await {
-                None => r.relay = Step::NotUsed,
-                Some(Ok(())) => r.relay = Step::Revoked,
-                Some(Err(_)) => failed("relay_error", "ERR_RELAY_UNAVAILABLE".into()),
-            }
-        }
         if r.home == Step::Pending {
             match self.p.home.revoke_paired(&r.id_at_home).await {
                 Ok(None) => r.home = Step::NotPaired,
                 Ok(Some(done)) => {
                     r.home = Step::Revoked;
-                    r.relay = match done.relay_route_revoked {
-                        // Without a relay there is no route to cut.
-                        None => Step::NotUsed,
-                        Some(true) => Step::Revoked,
-                        Some(false) => Step::Pending,
-                    };
-                    (r.policy_generation, r.relay_ticket_id) =
-                        (Some(done.policy_generation), done.relay_ticket_id);
-                    if let Some(code) = done.relay_error {
-                        failed("relay_error", code);
-                    }
+                    r.policy_generation.get_or_insert(done.policy_generation);
+                    r.routes = done.routes;
                 }
                 Err(e) => failed("home_error", code_of(&e)),
             }
+        } else if r.relay == Step::Pending {
+            match self.p.home.routes_of(&r.id_at_home).await {
+                Ok(routes) => r.routes = routes,
+                Err(e) => failed("relay_error", code_of(&e)),
+            }
         }
+        r.relay = r.relay_step();
+        if let Some(open) = r.routes.relays.iter().find(|t| t.confirmed_generation.is_none()) {
+            failed("relay_error", self.p.home.relay_error(&open.relay_url).await.into());
+        }
+        let mut by = None;
         if r.account == Step::Pending {
             match self.revoke_at_account(r).await {
-                Ok(true) => r.account = Step::Revoked,
-                Ok(false) => r.account = Step::NotListed,
+                Ok((account, found)) => {
+                    r.account = if found { Step::Revoked } else { Step::NotListed };
+                    by = Some(account);
+                }
                 Err(e) => failed("account_error", code_of(&e)),
             }
         }
-        errors
+        (errors, by)
     }
 
-    /// Whether the account had the device.
-    async fn revoke_at_account(&self, r: &Revocation) -> Result<bool, M1Error> {
-        let key = self.state()?.account.map(|a| a.key()).transpose()?;
-        if key.as_ref() != Some(&r.account_key) {
+    /// Whether the account had the device, and the one sign-in that was used to ask and to revoke.
+    async fn revoke_at_account(&self, r: &Revocation) -> Result<(AccountRecord, bool), M1Error> {
+        let account = self.state()?.account.ok_or_else(account_changed)?;
+        if account.key()? != r.account_key {
             return Err(account_changed());
         }
-        let (listed, error) = self.listed().await?;
+        let (listed, error) = self.listed(Some(&account)).await?;
         if let Some(e) = error {
             return Err(e);
         }
         let same =
             |d: &&DeviceEntry| d.device_id == r.id_at_account || r.key.is_some() && d.ed25519_pubkey == r.key;
-        let Some(id) = listed.iter().find(same).map(|d| d.device_id.clone()) else { return Ok(false) };
+        let Some(id) = listed.iter().find(same).map(|d| d.device_id.clone()) else {
+            return Ok((account, false));
+        };
         let found = self
-            .with_account(|service, token| {
+            .with_account(&account, |service, token| {
                 let id = id.clone();
                 async move { service.revoke(&token, &id).await }
             })
             .await?;
-        Ok(found.is_some_and(|(_, found)| found))
+        Ok((account, found))
     }
 
     async fn retry_revocations(&self) -> Result<(), M1Error> {
         let _one = self.revoking.lock().await;
         let open: Vec<String> = {
             let db = self.p.store.db();
-            let mut q = db.prepare("SELECT body FROM v2_revocations")?;
+            let mut q = db.prepare("SELECT body FROM v2_open_revocations")?;
             q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
         for body in open {
             let old: Revocation = serde_json::from_str(&body)?;
             let mut r = old.clone();
-            let errors = self.advance(&mut r).await;
-            if r != old {
-                self.save_revocation(&r)?;
+            let (errors, by) = self.advance(&mut r).await;
+            if r != old && (self.save_revocation(&mut r, by.as_ref())? || r != old) {
                 self.p.events.emit("home.devices_changed", r.report(&errors));
             }
         }
@@ -1234,7 +1308,7 @@ enum Step {
     NotPaired,
     /// This computer does not decide about the devices of its Home.
     DecidedElsewhere,
-    /// There is no relay.
+    /// No relay was ever told to let it through.
     NotUsed,
     /// The account has no such device.
     NotListed,
@@ -1244,6 +1318,7 @@ enum Step {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Revocation {
     device_id: String,
+    home_id: String,
     home: Step,
     relay: Step,
     account: Step,
@@ -1252,11 +1327,29 @@ struct Revocation {
     /// Another account is not asked.
     account_key: String,
     key: Option<String>,
+    /// With which the Home revoked it.
     policy_generation: Option<u64>,
-    relay_ticket_id: Option<String>,
+    /// As the Home has them on record. A relay counts as told only if it confirmed it itself,
+    /// also if another one or none is used now.
+    routes: Routes,
 }
 
 impl Revocation {
+    /// Whose revocation of what this is. The relays follow from it, each with its ticket.
+    fn id(&self) -> Result<String, M1Error> {
+        let what = serde_json::to_string(&(&self.account_key, &self.home_id, &self.id_at_home))?;
+        Ok(sha256_hex(what.as_bytes()))
+    }
+
+    fn relay_step(&self) -> Step {
+        let relays = &self.routes.relays;
+        match relays.iter().all(|t| t.confirmed_generation.is_some()) {
+            _ if relays.is_empty() => Step::NotUsed,
+            true => Step::Revoked,
+            false => Step::Pending,
+        }
+    }
+
     fn pending(&self) -> Vec<&'static str> {
         let steps = [("home", self.home), ("relay", self.relay), ("account", self.account)];
         steps.into_iter().filter(|(_, s)| *s == Step::Pending).map(|(name, _)| name).collect()
@@ -1285,7 +1378,8 @@ impl Revocation {
             "relay_error": errors.get("relay_error"),
             "account_error": errors.get("account_error"),
             "policy_generation": self.policy_generation,
-            "relay_ticket_id": self.relay_ticket_id,
+            "relay_ticket_id": self.routes.ticket_id,
+            "relays": self.routes.relays,
         })
     }
 }
@@ -1468,7 +1562,7 @@ fn invalid(why: &str) -> M1Error {
     M1Error::new(ErrorCode::InvalidArgument, why)
 }
 
-fn step_error(why: &str) -> M1Error {
+pub(crate) fn step_error(why: &str) -> M1Error {
     M1Error::new(ErrorCode::InvalidArgument, format!("ERR_ONBOARDING_STEP: {why}"))
 }
 
@@ -1601,6 +1695,41 @@ mod tests {
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[tokio::test]
+    async fn a_choice_belongs_to_the_run_of_the_first_steps_it_was_made_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        let mut config = crate::DaemonConfig::new(path("a.db"), "w1", path("a.sock"));
+        config.state_dir = Some(path("state"));
+        config.onboarding = Some(OnboardingHost {
+            account_service: None,
+            secrets: Arc::new(OsSecretStore::default()),
+            user_home: None,
+            cloud: Arc::new(UnconfiguredCloudHome),
+        });
+        let daemon = crate::DaemonState::open(config).unwrap();
+        let me = daemon.v2.onboarding();
+        let skip = || SkipArgs { continue_setup: true };
+        let choice = || -> HomeModeRequest {
+            let remote = json!({
+                "device_id": "home", "lan_addr": "10.0.0.1:1", "home_cert_fp": "ab".repeat(32),
+            });
+            let choice = json!({ "home_mode": "remote_self_hosted_home", "remote": remote });
+            serde_json::from_value(choice).unwrap()
+        };
+        me.skip_local(skip()).await.unwrap();
+        let before = me.state().unwrap().setup;
+        me.reset().await.unwrap();
+        me.skip_local(skip()).await.unwrap();
+        // The request was on its way all the time, and choosing a Home is allowed again.
+        let e = me.p.home.set_mode(choice(), before).await.unwrap_err();
+        assert_eq!(code_of(&e), "ERR_ONBOARDING_STEP");
+        let now = me.state().unwrap();
+        assert_eq!((now.home_mode, &now.remote), (None, &None));
+        me.p.home.set_mode(choice(), now.setup).await.unwrap();
+        assert_eq!(me.state().unwrap().home_mode, Some(HomeMode::RemoteSelfHosted));
     }
 
     #[test]

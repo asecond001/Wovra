@@ -816,6 +816,7 @@ impl DaemonState {
     }
 
     pub async fn stop_m2_home(&self) {
+        let _lifecycle = self.m2.lifecycle().await;
         self.m2.stop_if_running().await;
     }
 

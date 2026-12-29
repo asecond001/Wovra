@@ -782,10 +782,14 @@ impl HomeRuntime {
             device_route_ticket.or(configured_ticket.as_ref().map(|(ticket, _)| ticket));
         let configured_record =
             configured_ticket.as_ref().map(|(_, record)| serde_json::to_string(record)).transpose()?;
-        let relay_record = configured_ticket
-            .as_ref()
-            .zip(configured_record.as_deref())
-            .map(|((_, record), body)| (record.ticket_id.as_str(), body));
+        let relay_record = match (&configured_ticket, &configured_record, &self.configured_relay) {
+            (Some((_, record)), Some(body), Some(relay)) => Some(wovra_store::RelayTicketRecord {
+                ticket_id: &record.ticket_id,
+                body,
+                relay_url: &relay.route.relay_url,
+            }),
+            _ => None,
+        };
         let client_cert_pem = self.pki.issue_client_cert_from_csr(&csr_pem_preview, &device_id)?;
         let home_cert_pem = self.pki.home_cert_pem().to_owned();
         let sync_addr = self.sync_addr.clone();

@@ -17,7 +17,9 @@
 use crate::{
     DaemonRoleMode, EventBus,
     m2_rpc::{HomeLaunch, M2HomeManager, map_net_err},
-    onboarding::{OnboardingState, clean_name, code_of, load_state, parse_args, update_state},
+    onboarding::{
+        AuthMode, OnboardingState, clean_name, code_of, load_state, parse_args, step_error, update_state,
+    },
     role::load_remote_identity,
     task_gate::TaskGate,
     v2_store::V2Store,
@@ -48,7 +50,7 @@ use wovra_net::{
     PairedIdentity, PairingOffer, QrPayloadV2, RelayLinkState, RouteSelector, SyncClient, SyncClientOptions,
     SyncOutcome, TicketPurpose, is_host_port, pki::ed25519_pubkey_from_pem, relay_ca_roots, security_code,
 };
-use wovra_store::{HomeDeviceRecord, home_device_records};
+use wovra_store::{HomeDeviceRecord, TicketRelay, home_device_records};
 
 const MAX_CA_BYTES: usize = 64 * 1024;
 /// How long configuring a relay waits to tell whether it works.
@@ -218,11 +220,12 @@ impl RemoteHome {
     }
 
     /// The identity to connect with now. If the user never chose anything, the daemon was only
-    /// launched with an identity, and that says it all. After a reset nothing is chosen.
+    /// launched with an identity, and that says it all. After a reset, or when the user wants to
+    /// work offline, there is none until a Home is chosen again.
     pub fn identity(&self) -> Result<PairedIdentity, M1Error> {
         let state = load_state(&self.store)?;
         match (state.home_mode, &state.remote) {
-            (None, None) => self.paired(),
+            (None, None) if !state.remote_closed => self.paired(),
             _ => self.chosen(&state),
         }
     }
@@ -360,10 +363,19 @@ impl RemoteLink {
 
 pub(crate) struct RevokedAtHome {
     pub policy_generation: u64,
-    pub relay_ticket_id: Option<String>,
-    pub relay_route_revoked: Option<bool>,
-    pub relay_error: Option<String>,
+    pub routes: Routes,
 }
+
+/// The ways to this Home that a device was given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Routes {
+    pub ticket_id: Option<String>,
+    /// Every relay that was told to let the ticket through, and whether it confirmed the end.
+    pub relays: Vec<TicketRelay>,
+}
+
+/// Proof that nothing else starts, stops or configures the Home.
+pub(crate) type Held<'a> = tokio::sync::MutexGuard<'a, ()>;
 
 pub(crate) struct Parts {
     pub store: Arc<V2Store>,
@@ -380,8 +392,6 @@ pub(crate) struct Parts {
 pub struct HomeRelayManager {
     p: Parts,
     role: DaemonRoleMode,
-    /// Held while the Home is configured, started or restarted.
-    change: tokio::sync::Mutex<()>,
     link_stop: Mutex<Option<watch::Sender<bool>>>,
     /// Held while one connection takes the place of another.
     link_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -404,7 +414,6 @@ impl HomeRelayManager {
         Ok(Self {
             role: p.m2.mode(),
             p,
-            change: tokio::sync::Mutex::default(),
             link_stop: Mutex::default(),
             link_task: tokio::sync::Mutex::default(),
             link: Arc::new(Mutex::new(RemoteLink::new("inactive"))),
@@ -413,15 +422,16 @@ impl HomeRelayManager {
         })
     }
 
-    /// After a reset no Home is chosen, here or elsewhere.
-    pub async fn forget_choice(&self) {
+    /// After a reset no Home is chosen, here or elsewhere. Returns when a connection to one has
+    /// ended.
+    pub async fn forget_choice(&self, held: &Held<'_>) {
         self.p.m2.set_elsewhere(false).await;
-        self.apply_link().await;
+        self.apply_link(held).await;
     }
 
-    /// While this is held, no setting of the Home changes.
-    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.change.lock().await
+    /// While this is held, no setting of the Home changes, and nobody starts or stops it.
+    pub async fn hold(&self) -> Held<'_> {
+        self.p.m2.lifecycle().await
     }
 
     pub fn is_closing(&self) -> bool {
@@ -436,8 +446,8 @@ impl HomeRelayManager {
 
     /// Brings back what was running before the daemon was started again.
     pub async fn resume(&self) {
-        self.apply_link().await;
-        let _one = self.change.lock().await;
+        let held = self.hold().await;
+        self.apply_link(&held).await;
         let Ok(state) = load_state(&self.p.store) else { return };
         if state.comes_back()
             && self.role.may_run_home()
@@ -576,12 +586,19 @@ impl HomeRelayManager {
         }
     }
 
-    pub async fn set_mode(&self, a: HomeModeRequest) -> Result<(), M1Error> {
+    /// `setup` is the run of the first steps the request was made in. If they were started over
+    /// while it waited, it is void: nothing is saved and nobody is connected to.
+    pub async fn set_mode(&self, a: HomeModeRequest, setup: u64) -> Result<(), M1Error> {
         {
-            let _one = self.change.lock().await;
+            let held = self.hold().await;
+            let state = load_state(&self.p.store)?;
+            if state.setup != setup || state.auth_mode == AuthMode::Uninitialized {
+                return Err(step_error("sign in or continue offline first"));
+            }
             self.set_mode_locked(a).await?;
+            // Still under the lock, so a reset comes either before all of this or after it.
+            self.apply_link(&held).await;
         }
-        self.apply_link().await;
         self.wait_for_remote().await;
         Ok(())
     }
@@ -616,6 +633,7 @@ impl HomeRelayManager {
                     .or_else(|| old.remote.clone())
                     .ok_or_else(|| invalid("ERR_REMOTE_HOME_NOT_CHOSEN: name the Home to use"))?;
                 new.remote = Some(target.checked()?);
+                new.remote_closed = false;
                 // Asked for again, a refusal is checked again.
                 new.remote_check = old.remote_check.clone().filter(|c| c.accepted);
                 if self.role.may_run_home() {
@@ -667,6 +685,9 @@ impl HomeRelayManager {
     /// Writes down what concerns the Home and leaves the account alone.
     fn save(&self, new: &OnboardingState) -> Result<(), M1Error> {
         update_state(&self.p.store, |s| {
+            if s.setup != new.setup {
+                return Err(step_error("the first steps were started over"));
+            }
             s.take_home_from(new);
             Ok(())
         })
@@ -674,7 +695,7 @@ impl HomeRelayManager {
 
     /// Replaces the settings of the local Home, which starts again if they concern it. While it is
     /// busy nothing changes, and if it does not start it comes back as it was. `params` of `None`
-    /// are those it runs with.
+    /// are those it runs with. Needs `hold`, so that what is looked at here is what is stopped.
     async fn reconfigure(
         &self,
         old: &OnboardingState,
@@ -682,15 +703,21 @@ impl HomeRelayManager {
         params: Option<String>,
         start: bool,
     ) -> Result<(), M1Error> {
+        if self.is_closing() {
+            return Err(M1Error::new(
+                ErrorCode::UpstreamUnavailable,
+                "ERR_DAEMON_STOPPING: Wovra is closing",
+            ));
+        }
         let m2 = &self.p.m2;
+        let running = m2.launched().await;
         let is_changed = |running: &HomeLaunch| {
             running.relay != new.relay_in_use() || params.as_ref().is_some_and(|p| *p != running.params)
         };
-        let gate = match m2.launched().await {
-            Some(running) if is_changed(&running) => Some(self.p.gate.close_if_idle().await?),
+        let gate = match &running {
+            Some(running) if is_changed(running) => Some(self.p.gate.close_if_idle().await?),
             _ => None,
         };
-        let running = m2.launched().await;
         let done = async {
             // Written down first: a Home must never use a relay nobody can see in the settings.
             self.save(new)?;
@@ -729,15 +756,19 @@ impl HomeRelayManager {
         })
     }
 
-    /// Ends every way by which others reach this computer and forbids to open them again. The
-    /// relay stays in the settings.
-    pub async fn go_offline(&self) -> Result<(), M1Error> {
-        if !self.role.may_run_home() {
-            return Ok(());
-        }
-        let _one = self.change.lock().await;
+    /// Ends every way by which others reach this computer, or by which it reaches its Home, and
+    /// forbids to open them again. Relay and remote Home stay in the settings.
+    pub async fn go_offline(&self, held: &Held<'_>) -> Result<(), M1Error> {
         let old = load_state(&self.p.store)?;
         let mut new = old.clone();
+        if !self.role.may_run_home() {
+            // Without the Home elsewhere there is none, so the first steps are not finished either.
+            (new.home_mode, new.remote_check, new.remote_closed) = (None, None, true);
+            (new.completed, new.current_step) = (false, 2);
+            self.save(&new)?;
+            self.apply_link(held).await;
+            return Ok(());
+        }
         new.home_mode = Some(HomeMode::LocalEmbedded);
         (new.relay_enabled, new.home_autostart, new.lan_access) = (false, false, false);
         let open = self.p.m2.running_runtime().await.is_some_and(|rt| is_reachable(rt.sync_addr()));
@@ -764,12 +795,13 @@ impl HomeRelayManager {
     }
 
     async fn configure_relay(&self, a: ConfigureRelayArgs) -> Result<(), M1Error> {
-        let _one = self.change.lock().await;
+        let held = self.hold().await;
         let old = load_state(&self.p.store)?;
         self.runs_home(&old)?;
         let new = a.applied_to(&old)?;
         let start = new.home_autostart && new.relay_in_use().is_some();
         self.reconfigure(&old, &new, None, start).await?;
+        drop(held);
         if start {
             self.wait_for_relay(CONFIGURE_WAIT).await;
         }
@@ -891,7 +923,7 @@ impl HomeRelayManager {
     /// six digits at this Home, so it is an answer to its caller and never an event.
     async fn pairing_payload(&self, a: PairingPayloadArgs) -> Result<Value, M1Error> {
         let state = {
-            let _one = self.change.lock().await;
+            let _held = self.hold().await;
             let state = load_state(&self.p.store)?;
             self.runs_home(&state)?;
             if a.start_home && self.p.m2.running_runtime().await.is_none() {
@@ -1062,7 +1094,7 @@ impl HomeRelayManager {
         if !self.role.may_run_home() {
             return Ok(None);
         }
-        let _one = self.change.lock().await;
+        let _held = self.hold().await;
         if let Some(rt) = self.p.m2.running_runtime().await {
             return self.revoke_at(&rt, device_id).await;
         }
@@ -1089,16 +1121,39 @@ impl HomeRelayManager {
         out
     }
 
-    /// Tells the relay again which devices were revoked. `None` if there is none any more, and
-    /// with it no route.
-    pub async fn sync_relay(&self) -> Option<Result<(), M1Error>> {
-        let used = load_state(&self.p.store).ok()?.relay.is_some();
-        let rt = self.p.m2.running_runtime().await.filter(|rt| rt.relay_link().is_some());
-        let unavailable = "ERR_RELAY_UNAVAILABLE: the relay is not connected";
-        match rt {
-            Some(rt) => Some(rt.sync_relay().await.map_err(map_net_err)),
-            None => used.then(|| Err(M1Error::new(ErrorCode::UpstreamUnavailable, unavailable))),
+    /// The Home this daemon keeps, by the name others know it by.
+    pub fn home_id(&self) -> &str {
+        self.p.m2.home_id()
+    }
+
+    /// Lets the relay that is connected now confirm what is revoked, and returns the routes of the
+    /// device as the Home has them on record. Contacts no relay that is not in use.
+    pub async fn routes_of(&self, device_id: &str) -> Result<Routes, M1Error> {
+        if !self.role.may_run_home() {
+            return Ok(Routes::default());
         }
+        let records = match self.p.m2.running_runtime().await {
+            Some(rt) => {
+                if rt.relay_link().is_some() {
+                    // Whether it worked is on record.
+                    let _ = rt.sync_relay().await;
+                }
+                rt.device_records().map_err(map_net_err)?
+            }
+            None => self.records_on_disk()?,
+        };
+        Ok(records.into_iter().find(|r| r.device_id == device_id).map(routes_in).unwrap_or_default())
+    }
+
+    /// Why `relay_url` has not confirmed something yet.
+    pub async fn relay_error(&self, relay_url: &str) -> &'static str {
+        let link = self.p.m2.running_runtime().await.and_then(|rt| rt.relay_link());
+        let in_use = match link {
+            Some((route, _)) => route.relay_url == relay_url,
+            None => load_state(&self.p.store)
+                .is_ok_and(|s| s.relay_in_use().is_some_and(|(url, _)| url == relay_url)),
+        };
+        if in_use { "ERR_RELAY_UNAVAILABLE" } else { "ERR_RELAY_NOT_IN_USE" }
     }
 
     async fn revoke_at(&self, rt: &HomeRuntime, device_id: &str) -> Result<Option<RevokedAtHome>, M1Error> {
@@ -1110,21 +1165,15 @@ impl HomeRelayManager {
             rt.revoke_device(device_id).map_err(map_net_err)?;
         }
         self.refresh_devices(Some(rt))?;
+        let policy_generation = rt.status(true).map_err(map_net_err)?.policy_generation;
         // The Home refuses the device from here on. The relay hears about it right away as well,
         // or else as soon as it is back.
-        let (cut, error) = match rt.relay_link() {
-            None => (None, None),
-            Some(_) => match rt.sync_relay().await {
-                Ok(()) => (Some(true), None),
-                Err(_) => (Some(false), Some("ERR_RELAY_UNAVAILABLE".to_owned())),
-            },
-        };
-        Ok(Some(RevokedAtHome {
-            policy_generation: rt.status(true).map_err(map_net_err)?.policy_generation,
-            relay_ticket_id: device.relay_ticket_id,
-            relay_route_revoked: cut,
-            relay_error: error,
-        }))
+        if rt.relay_link().is_some() {
+            let _ = rt.sync_relay().await;
+        }
+        let records = rt.device_records().map_err(map_net_err)?;
+        let routes = records.into_iter().find(|r| r.device_id == device_id).map(routes_in);
+        Ok(Some(RevokedAtHome { policy_generation, routes: routes.unwrap_or_default() }))
     }
 
     // ----------------------------------------------------------------- Link to a remote Home
@@ -1136,8 +1185,9 @@ impl HomeRelayManager {
     }
 
     /// Connects to the chosen Home elsewhere, or ends that connection if there is none any more.
-    /// The connection before it has ended when the next one begins.
-    pub async fn apply_link(&self) {
+    /// The connection before it has ended when the next one begins. What is chosen cannot change
+    /// in between.
+    pub async fn apply_link(&self, _held: &Held<'_>) {
         let mut running = self.link_task.lock().await;
         self.stop_link();
         // From here on the old connection can no longer put itself or its state in place.
@@ -1326,6 +1376,10 @@ impl LinkTask {
 }
 
 // ------------------------------------------------------------------------------------ Helpers
+
+fn routes_in(r: HomeDeviceRecord) -> Routes {
+    Routes { ticket_id: r.relay_ticket_id, relays: r.relays }
+}
 
 fn start_params(state: &OnboardingState) -> String {
     if state.lan_access { json!({ "bind_host": "0.0.0.0" }).to_string() } else { "{}".into() }

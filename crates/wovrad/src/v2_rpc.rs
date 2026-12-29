@@ -144,6 +144,11 @@ impl V2Manager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn onboarding(&self) -> &Arc<OnboardingManager> {
+        &self.onboarding
+    }
+
     /// Goes on with messages from before a restart, once the engine has done the same.
     pub fn resume_turns(&self) -> Result<(), M1Error> {
         self.onboarding.start();

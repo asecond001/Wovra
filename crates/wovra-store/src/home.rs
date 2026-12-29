@@ -40,6 +40,15 @@ CREATE TABLE IF NOT EXISTS home_relay_ticket (
     body TEXT NOT NULL,
     PRIMARY KEY (home_id, ticket_id)
 ) WITHOUT ROWID;
+-- Every relay that was ever told to let a ticket through, and the policy generation with which it
+-- confirmed that the ticket is revoked. Only that relay can confirm it, whichever is used now.
+CREATE TABLE IF NOT EXISTS home_ticket_relay (
+    home_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    relay_url TEXT NOT NULL,
+    confirmed_generation INTEGER,
+    PRIMARY KEY (home_id, ticket_id, relay_url)
+) WITHOUT ROWID;
 -- What a device said about itself when it was paired. Pairing sessions are deleted soon after.
 CREATE TABLE IF NOT EXISTS home_device_detail (
     device_id TEXT PRIMARY KEY,
@@ -469,6 +478,16 @@ pub struct HomeDeviceRecord {
     /// Base64url without padding.
     pub ed25519_pubkey: Option<String>,
     pub relay_ticket_id: Option<String>,
+    /// The relays that let its ticket through, unless they confirmed that it is revoked.
+    pub relays: Vec<TicketRelay>,
+}
+
+/// A relay that was told about the ticket of a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRelay {
+    pub relay_url: String,
+    /// Policy generation of the snapshot with which it confirmed the revocation.
+    pub confirmed_generation: Option<u64>,
 }
 
 fn read_device_records(conn: &Connection) -> Result<Vec<HomeDeviceRecord>> {
@@ -489,6 +508,7 @@ fn read_device_records(conn: &Connection) -> Result<Vec<HomeDeviceRecord>> {
             name: None,
             ed25519_pubkey: None,
             relay_ticket_id: None,
+            relays: vec![],
         });
     }
     if has("home_device_detail")? {
@@ -508,7 +528,28 @@ fn read_device_records(conn: &Connection) -> Result<Vec<HomeDeviceRecord>> {
             d.relay_ticket_id = q.query_row([&d.device_id], |r| r.get(0)).optional()?;
         }
     }
+    if has("home_ticket_relay")? {
+        let mut q = conn.prepare(
+            "SELECT relay_url, confirmed_generation FROM home_ticket_relay WHERE ticket_id = ?1 ORDER BY relay_url",
+        )?;
+        for d in &mut out {
+            let rows = q.query_map([&d.relay_ticket_id], |r| {
+                let confirmed: Option<i64> = r.get(1)?;
+                Ok(TicketRelay { relay_url: r.get(0)?, confirmed_generation: confirmed.map(|g| g as u64) })
+            })?;
+            d.relays = rows.collect::<rusqlite::Result<_>>()?;
+        }
+    }
     Ok(out)
+}
+
+/// The route ticket handed to a device when it is paired.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayTicketRecord<'a> {
+    pub ticket_id: &'a str,
+    pub body: &'a str,
+    /// The relay it was issued for.
+    pub relay_url: &'a str,
 }
 
 /// The devices of the Home in `dir` while it is stopped. Changes nothing there, and in particular
@@ -2139,7 +2180,7 @@ impl HomeDb {
         &mut self,
         pairing_id: &str,
         now: Now,
-        relay_record: Option<(&str, &str)>,
+        relay_record: Option<RelayTicketRecord<'_>>,
         detail: Option<(&str, &str)>,
         plan: impl FnOnce(
             &str,
@@ -2190,10 +2231,15 @@ impl HomeDb {
                 params![device.id, name, ed25519_pubkey],
             )?;
         }
-        if let Some((ticket, body)) = relay_record {
+        if let Some(r) = relay_record {
+            let home = &self.state.ws().home_id;
             tx.execute(
                 "INSERT INTO home_relay_ticket VALUES (?1, ?2, ?3, ?4)",
-                params![self.state.ws().home_id, ticket, device.id, body],
+                params![home, r.ticket_id, device.id, r.body],
+            )?;
+            tx.execute(
+                "INSERT INTO home_ticket_relay VALUES (?1, ?2, ?3, NULL)",
+                params![home, r.ticket_id, r.relay_url],
             )?;
         }
         tx.commit()?;
@@ -2238,6 +2284,50 @@ impl HomeDb {
             "INSERT INTO home_relay_ticket VALUES (?1, ?2, NULL, ?3)",
             params![self.state.ws().home_id, ticket, body],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes down that `relay_url` is about to be told of all tickets that are not revoked.
+    pub fn offer_tickets_to_relay(&mut self, relay_url: &str) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let home = &self.state.ws().home_id;
+        let tickets: Vec<(String, String)> = tx
+            .prepare_cached(
+                "SELECT ticket_id, device_id FROM home_relay_ticket WHERE home_id = ?1 AND device_id IS NOT NULL",
+            )?
+            .query_map([home], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (ticket, device) in tickets {
+            if self.state.devices.get(&device).is_some_and(|d| !d.revoked) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO home_ticket_relay VALUES (?1, ?2, ?3, NULL)",
+                    params![home, ticket, relay_url],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes down that `relay_url` applied the snapshot of `generation`, in which `revoked` were
+    /// revoked. Says nothing about any other relay.
+    pub fn relay_confirmed_revoked(
+        &mut self,
+        relay_url: &str,
+        revoked: &[String],
+        generation: u64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        for ticket in revoked {
+            tx.execute(
+                "UPDATE home_ticket_relay SET confirmed_generation = ?4
+                 WHERE home_id = ?1 AND ticket_id = ?2 AND relay_url = ?3 AND confirmed_generation IS NULL",
+                params![self.state.ws().home_id, ticket, relay_url, generation as i64],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

@@ -13,7 +13,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, MutexGuard, watch};
 use wovra_client::WovraClient;
 use wovra_m1::{AuthenticatedSession, ErrorCode, M1Error};
 use wovra_net::{
@@ -99,6 +99,9 @@ pub struct M2HomeManager {
     workspace_dir: Option<PathBuf>,
     draining_for_update: Arc<AtomicBool>,
     mode: DaemonRoleMode,
+    /// Held by whoever starts or stops the Home, from looking at its settings and what runs on it
+    /// until it runs as it should again. Taken before every other lock.
+    lifecycle: Mutex<()>,
     running: Mutex<Option<RunningHome>>,
     /// Test-only fault counter simulating transient initial attach failures (P1-3).
     injected_attach_failures: Arc<AtomicU32>,
@@ -131,6 +134,7 @@ impl M2HomeManager {
             workspace_dir,
             draining_for_update,
             mode,
+            lifecycle: Mutex::new(()),
             running: Mutex::new(None),
             injected_attach_failures: Arc::new(AtomicU32::new(0)),
             local_sync_overrides: std::sync::Mutex::new(None),
@@ -148,13 +152,19 @@ impl M2HomeManager {
         &self.remote_sync
     }
 
+    /// While this is held, nobody else starts or stops the Home or changes its settings.
+    pub(crate) async fn lifecycle(&self) -> MutexGuard<'_, ()> {
+        self.lifecycle.lock().await
+    }
+
+    /// Needs `lifecycle`.
     pub(crate) async fn start_home(&self, launch: &HomeLaunch) -> Result<(), M1Error> {
         self.mode.check_local_home("m2.home.start")?;
         self.set_relay(launch.relay.clone());
         self.run("m2.home.start", &launch.params).await.map(|_| ())
     }
 
-    /// How the running Home was started.
+    /// How the running Home was started. Stays true for as long as `lifecycle` is held.
     pub(crate) async fn launched(&self) -> Option<HomeLaunch> {
         self.running.lock().await.as_ref().map(|r| r.launch.clone())
     }
@@ -211,6 +221,10 @@ impl M2HomeManager {
         self.mode
     }
 
+    pub(crate) fn home_id(&self) -> &str {
+        &self.home_id
+    }
+
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
     }
@@ -259,7 +273,8 @@ impl M2HomeManager {
         r.server.stop().await;
     }
 
-    pub async fn stop_if_running(&self) {
+    /// Needs `lifecycle`.
+    pub(crate) async fn stop_if_running(&self) {
         let running = self.running.lock().await.take();
         if let Some(r) = running {
             Self::stop_running_home(r).await;
@@ -315,6 +330,10 @@ impl M2HomeManager {
         if method != "m2.home.status" {
             self.mode.check_local_home(method)?;
         }
+        let _lifecycle = match method {
+            "m2.home.start" | "m2.home.stop" => Some(self.lifecycle().await),
+            _ => None,
+        };
         self.run(method, params).await
     }
 
