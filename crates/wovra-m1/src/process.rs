@@ -854,13 +854,17 @@ mod tests {
         let tag = "attempt-0000000000000000000000000000001a";
         let mut c = group("perl -MPOSIX -e 'setsid(); sleep 60' & sleep 60; :", tag);
         let r = identify_bounded(c.id(), None).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
-        let before = table().unwrap();
-        let tree = with_descendants(&before, [c.id()].into());
-        assert!(
-            tree.len() >= 3 && before.iter().any(|e| tree.contains(&e.pid) && e.pgid != c.id()),
-            "{tree:?}"
-        );
+        // Wait until the child has really left the group; a busy machine can take a while.
+        let waited = Instant::now();
+        let tree = loop {
+            let before = table().unwrap();
+            let tree = with_descendants(&before, [c.id()].into());
+            if tree.len() >= 3 && before.iter().any(|e| tree.contains(&e.pid) && e.pgid != c.id()) {
+                break tree;
+            }
+            assert!(waited.elapsed() < Duration::from_secs(20), "{tree:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
         assert_eq!(stop_leftover(tag, &[r]), Leftover::Gone);
         assert!(tree.iter().all(|p| !alive(*p)));
         c.wait().unwrap();
