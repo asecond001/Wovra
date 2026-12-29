@@ -8,7 +8,7 @@
 //! Every change reads what it depends on inside its own `IMMEDIATE` transaction. Projects and
 //! sessions carry versions; a decision made on an older version is refused as a conflict.
 
-use crate::role::RoleBinding;
+use crate::{redaction::scrub, role::RoleBinding};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -26,12 +26,14 @@ use wovra_m1::{
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 const FILE_NAME: &str = "workbench_v2.db";
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const TEAM_WORKTREES_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS v2_team_worktrees (
     worktree_path TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES v2_projects(project_id) ON DELETE CASCADE,
+    team_id TEXT NOT NULL DEFAULT '',
+    worker_id TEXT NOT NULL DEFAULT '',
     created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_project ON v2_team_worktrees(project_id);
@@ -779,6 +781,16 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
     }
     if version < SCHEMA_VERSION {
         tx.execute_batch(TEAM_WORKTREES_TABLE)?;
+        for (column, ty) in
+            [("team_id", "TEXT NOT NULL DEFAULT ''"), ("worker_id", "TEXT NOT NULL DEFAULT ''")]
+        {
+            if !has_column(&tx, "v2_team_worktrees", column)? {
+                tx.execute_batch(&format!("ALTER TABLE v2_team_worktrees ADD COLUMN {column} {ty}"))?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_owner ON v2_team_worktrees(project_id, team_id, worker_id);",
+        )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     tx.commit()?;
@@ -1143,31 +1155,98 @@ impl V2Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Registers an isolated git worktree owned by a multi-agent team worker under `project_id`,
-    /// so `EgressManager` and `M1Engine` enforce the exact policy of that project on it.
-    pub fn register_team_worktree(&self, project_id: &str, worktree_path: &Path) -> Result<(), M1Error> {
+    /// Registers an isolated git worktree strictly owned by `(project_id, team_id, worker_id)`.
+    /// Refuses ownership conflicts instead of blindly overwriting via `INSERT OR REPLACE` (#13).
+    pub fn register_team_worktree(
+        &self,
+        project_id: &str,
+        team_id: &str,
+        worker_id: &str,
+        worktree_path: &Path,
+    ) -> Result<(), M1Error> {
         let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let path_str = canon.display().to_string();
         let now = now_wall_ms() as i64;
         self.write(|tx| {
             let _ = project_in(tx, project_id)?;
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT project_id, team_id, worker_id FROM v2_team_worktrees WHERE worktree_path = ?1",
+                    [&path_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((ep, et, ew)) = existing {
+                if ep == project_id && et == team_id && ew == worker_id {
+                    return Ok(());
+                }
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "ERR_WORKTREE_OWNERSHIP_CONFLICT: worktree {} is owned by ({ep}, {et}, {ew}), not ({project_id}, {team_id}, {worker_id})",
+                        canon.display()
+                    ),
+                ));
+            }
             tx.execute(
-                "INSERT OR REPLACE INTO v2_team_worktrees (worktree_path, project_id, created_at_ms)
-                 VALUES (?1, ?2, ?3)",
-                params![canon.display().to_string(), project_id, now],
+                "INSERT INTO v2_team_worktrees (worktree_path, project_id, team_id, worker_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![path_str, project_id, team_id, worker_id, now],
             )?;
             Ok(())
         })
     }
 
-    /// Unregisters an isolated team worktree after discard, cancellation, or cleanup.
-    pub fn unregister_team_worktree(&self, worktree_path: &Path) -> Result<(), M1Error> {
+    /// Returns true iff `worktree_path` is registered under the exact `(project_id, team_id, worker_id)`.
+    pub fn verify_team_worktree_owner(
+        &self,
+        project_id: &str,
+        team_id: &str,
+        worker_id: &str,
+        worktree_path: &Path,
+    ) -> Result<bool, M1Error> {
+        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let exists: bool = self.db().query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM v2_team_worktrees
+                WHERE (worktree_path = ?1 OR worktree_path = ?2)
+                  AND project_id = ?3 AND team_id = ?4 AND worker_id = ?5
+            )",
+            params![
+                worktree_path.display().to_string(),
+                canon.display().to_string(),
+                project_id,
+                team_id,
+                worker_id,
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// Unregisters an isolated team worktree ONLY if it belongs to `(project_id, team_id, worker_id)`.
+    pub fn unregister_team_worktree(
+        &self,
+        project_id: &str,
+        team_id: &str,
+        worker_id: &str,
+        worktree_path: &Path,
+    ) -> Result<bool, M1Error> {
         let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
         self.write(|tx| {
-            tx.execute(
-                "DELETE FROM v2_team_worktrees WHERE worktree_path = ?1 OR worktree_path = ?2",
-                params![worktree_path.display().to_string(), canon.display().to_string()],
+            let n = tx.execute(
+                "DELETE FROM v2_team_worktrees
+                 WHERE (worktree_path = ?1 OR worktree_path = ?2)
+                   AND project_id = ?3 AND team_id = ?4 AND worker_id = ?5",
+                params![
+                    worktree_path.display().to_string(),
+                    canon.display().to_string(),
+                    project_id,
+                    team_id,
+                    worker_id,
+                ],
             )?;
-            Ok(())
+            Ok(n > 0)
         })
     }
 
@@ -1277,7 +1356,7 @@ impl V2Store {
         };
         let title = input
             .title
-            .map(|s| s.trim().to_owned())
+            .map(|s| scrub(s.trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "新对话".to_owned());
         self.write(|tx| {
@@ -1902,6 +1981,19 @@ impl V2Store {
             params![graph_id, now_wall_ms() as i64],
         )?;
         Ok(n > 0)
+    }
+
+    /// Lists all currently pending or approved graph-backed approvals (not tied to a chat turn)
+    /// so team startup reconciliation can clean up orphan approvals after cross-DB crashes (#2).
+    pub fn list_open_graph_approvals(&self) -> Result<Vec<ApprovalRecord>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(&format!(
+            "SELECT {APPROVAL_COLUMNS} FROM v2_approvals
+             WHERE graph_id IS NOT NULL AND turn_id IS NULL AND state IN ('pending', 'approved')
+             ORDER BY created_at_ms ASC"
+        ))?;
+        let rows = st.query_map([], map_approval_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Stores what the user decided, if everything they saw is still so. A message that was
@@ -3669,5 +3761,27 @@ mod tests {
         let l = launch(&s, "main");
         assert_eq!((l.turn.harness.as_deref(), l.turn.runtime_version), (Some("codex"), Some(1)));
         assert_eq!(l.handoff.unwrap().handoff_id, "hf-1");
+    }
+
+    #[test]
+    fn team_worktree_registration_forbids_ownership_overwrite_and_scoped_unregister() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = repo(&tmp.path().join("p"));
+        let wt = tmp.path().join("wt-1");
+        fs::create_dir_all(&wt).unwrap();
+        let s = V2Store::open(tmp.path(), Some(&dir)).unwrap();
+        s.register_team_worktree("proj-default", "team-1", "wrk-1", &wt).unwrap();
+        // Idempotent re-register by same owner succeeds:
+        s.register_team_worktree("proj-default", "team-1", "wrk-1", &wt).unwrap();
+        assert!(s.verify_team_worktree_owner("proj-default", "team-1", "wrk-1", &wt).unwrap());
+        // Different worker or team MUST be rejected instead of `INSERT OR REPLACE` overwriting (#13)!
+        let conflict = s.register_team_worktree("proj-default", "team-1", "wrk-2", &wt).unwrap_err();
+        assert!(conflict.message().contains("ERR_WORKTREE_OWNERSHIP_CONFLICT"), "{conflict}");
+        // Scoped unregister by wrong owner MUST NOT delete the row!
+        assert!(!s.unregister_team_worktree("proj-default", "team-1", "wrk-2", &wt).unwrap());
+        assert!(s.verify_team_worktree_owner("proj-default", "team-1", "wrk-1", &wt).unwrap());
+        // Scoped unregister by real owner deletes cleanly:
+        assert!(s.unregister_team_worktree("proj-default", "team-1", "wrk-1", &wt).unwrap());
+        assert!(!s.verify_team_worktree_owner("proj-default", "team-1", "wrk-1", &wt).unwrap());
     }
 }

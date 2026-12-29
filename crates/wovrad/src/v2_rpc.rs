@@ -855,11 +855,20 @@ impl V2Manager {
                 self.engine(method)?;
                 let turns =
                     self.turns.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no engine"))?;
-                let approval = turns.decide(&d)?;
-                if let Some(teams) = &self.teams {
-                    teams.on_approval_decided(&approval, d.approve);
+                match turns.decide(&d) {
+                    Ok(approval) => {
+                        if let Some(teams) = &self.teams {
+                            teams.on_approval_decided(&approval, d.approve);
+                        }
+                        Ok(json!({ "approval": approval }))
+                    }
+                    Err(e) => {
+                        if let Some(teams) = &self.teams {
+                            teams.on_approval_start_failed(&d.approval_id, &e.to_string());
+                        }
+                        Err(e)
+                    }
                 }
-                Ok(json!({ "approval": approval }))
             }
 
             // ---------------------------------------------------------- Work in a project
@@ -1137,6 +1146,16 @@ impl V2Manager {
                     orch.user_decision(&a.team_id, a.decision, a.feature_id.as_deref(), a.note.as_deref())?;
                 Ok(json!({ "team": team }))
             }
+            "v2.team.integration.diff" => {
+                let a: TeamIntegrationDiffArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.get_integration_diff(
+                    &a.team_id,
+                    &a.candidate_sha,
+                    a.offset.unwrap_or(0),
+                    a.limit.unwrap_or(64 * 1024),
+                )
+            }
             "v2.team.approve_integration" => {
                 let a: TeamApproveIntegrationArgs = parse_args(params)?;
                 let orch = self.team_orchestrator(method)?;
@@ -1155,9 +1174,9 @@ impl V2Manager {
                 Ok(json!({ "team": team }))
             }
             "v2.team.resume" => {
-                let a: TeamIdArgs = parse_args(params)?;
+                let a: TeamResumeArgs = parse_args(params)?;
                 let orch = self.team_orchestrator(method)?;
-                orch.resume_team(&a.team_id)
+                orch.resume_team(&a.team_id, a.role_bindings)
             }
 
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
@@ -1600,13 +1619,31 @@ struct TeamUserDecisionArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TeamIntegrationDiffArgs {
+    team_id: String,
+    candidate_sha: String,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TeamApproveIntegrationArgs {
     team_id: String,
     candidate_sha: String,
     expected_target_sha: String,
     test_digest: String,
+    policy_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamResumeArgs {
+    team_id: String,
     #[serde(default)]
-    policy_version: Option<u64>,
+    role_bindings: Option<std::collections::BTreeMap<String, RoleBindingInput>>,
 }
 
 #[derive(Deserialize)]

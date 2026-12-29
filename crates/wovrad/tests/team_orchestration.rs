@@ -18,7 +18,9 @@
 
 #![cfg(unix)]
 
+use base64::Engine as _;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -46,6 +48,7 @@ use wovrad::{
 /// `<bin_dir>/last_reviewer_prompt.txt` so tests can verify exact call counts and redaction!
 const TEAM_AGENT: &str = r###"#!/bin/sh
 set -e
+MIDRUN_AUTH_FAIL=0
 me=$(basename "$0")
 bindir=$(dirname "$0")
 case "$me $1 ${2:-}" in
@@ -81,8 +84,8 @@ feature=$(extract_tag "WOVRA_TEAM_FEATURE")
 round=$(extract_tag "WOVRA_TEAM_ROUND")
 action=$(extract_tag "WOVRA_TEAM_ACTION")
 
-# Record invocation for strict call-count assertions (outside sandbox via $bindir only if writable, else ignore)
-printf '%s:%s:%s:%s\n' "$me" "$role" "$feature" "$round" >>"$bindir/invocations.log" 2>/dev/null || true
+# Emit structured invocation marker to stderr (captured in m1 node logs inside Seatbelt)
+printf '[INVOCATION:%s:%s:%s:%s]\n' "$me" "$role" "$feature" "$round" >&2
 
 reply() {
   msg="$1"
@@ -106,12 +109,39 @@ if [ "$role" = "lead" ]; then
       reply "Sorry, I am plain prose with no JSON tool call."
       exit 0
       ;;
+    *SCENARIO_LEAD_EARLY_PROPOSE*)
+      reply '[{"tool":"create_team_plan","features":[{"feature_id":"f-early","title":"Early","description":"Early","role":"implementer"}],"role_bindings":{}},{"tool":"propose_integration","target_branch":"main"}]'
+      exit 0
+      ;;
+    *SCENARIO_LEAD_SPAWN_LEAD_SLOT*)
+      reply '[{"tool":"create_team_plan","features":[{"feature_id":"f-slot","title":"Slot","description":"Slot","role":"implementer"}],"role_bindings":{}},{"tool":"spawn_worker","name":"Bad Lead Slot","role":"lead","feature_id":"f-slot","harness":"antigravity","model":"gemini-4-neon-high","effort":"high","workspace_mode":"read_only_snapshot","brief":"should fail"}]'
+      exit 0
+      ;;
+    *SCENARIO_LEAD_MULTI_TURN*)
+      if [ "$round" = "1" ]; then
+        reply '{"tool_calls":[{"tool":"create_team_plan","features":[{"feature_id":"mt-f1","title":"MultiTurn Feature","description":"Build via multi-turn Lead","role":"implementer"}],"role_bindings":{}},{"tool":"spawn_worker","name":"MT Neon Worker","role":"implementer","feature_id":"mt-f1","harness":"antigravity","model":"gemini-4-neon-high","effort":"high","workspace_mode":"write_subset","brief":"PHASE1_BRIEF"}],"await_tool_results":true}'
+      else
+        # Extract the REAL generated worker_id from [Previous Tool Call Results] fed back into Turn 2 prompt!
+        spawned_wid=$(printf '%s\n' "$prompt" | sed -n 's/.*"worker_id": "\([^"]*\)".*/\1/p' | head -n 1)
+        if [ -z "$spawned_wid" ]; then
+          reply 'ERROR: missing worker_id in Previous Tool Call Results'
+        else
+          reply "{\"tool\":\"send_to_worker\",\"worker_id\":\"$spawned_wid\",\"message\":\"MULTI_TURN_LEAD_DIRECTIVE_FOR_$spawned_wid\"}"
+        fi
+      fi
+      exit 0
+      ;;
     *SCENARIO_LEAD_ASSIGN_REVIEWER*)
       reply '{"tool":"create_team_plan","features":[{"feature_id":"bad-role","title":"Bad","description":"Bad","role":"reviewer"}],"role_bindings":{},"loop_policy":"per_feature_review"}'
       exit 0
       ;;
     *SCENARIO_LEAD_SPAWN_CUSTOM_BRIEF*)
       reply '[{"tool":"create_team_plan","features":[{"feature_id":"feature-1","title":"Auth Module","description":"Implement auth","role":"implementer"},{"feature_id":"feature-2","title":"Billing Module","description":"Implement billing","role":"implementer"}],"role_bindings":{},"loop_policy":"per_feature_review"},{"tool":"spawn_worker","name":"Neon Custom Auth","role":"implementer","feature_id":"feature-1","harness":"antigravity","model":"gemini-4-neon-high","effort":"high","workspace_mode":"write_subset","brief":"CUSTOM_LEAD_BRIEF_TAG WRITE_BINARY_BLOB INCLUDE_SECRET_IN_FILE"}]'
+      exit 0
+      ;;
+    *SCENARIO_COMPETE_OMIT_POLICY*)
+      # Intentionally OMIT `loop_policy` to verify inheritance of confirmed `compete_and_select` (#10)!
+      reply '{"tool":"create_team_plan","features":[{"feature_id":"candidate-a","title":"Option A","description":"Candidate A","role":"candidate_a"},{"feature_id":"candidate-b","title":"Option B","description":"Candidate B","role":"candidate_b"}],"role_bindings":{}}'
       exit 0
       ;;
     *SCENARIO_COMPETE*)
@@ -134,21 +164,33 @@ if [ "$role" = "lead" ]; then
       # Extract feature_id from Initial features JSON or default to feature-1
       fid=$(printf '%s\n' "$prompt" | sed -n 's/.*"feature_id": "\([^"]*\)".*/\1/p' | head -n 1)
       [ -z "$fid" ] && fid="feature-1"
-      reply "{\"tool\":\"create_team_plan\",\"features\":[{\"feature_id\":\"$fid\",\"title\":\"$fid\",\"description\":\"$fid\",\"role\":\"implementer\"}],\"role_bindings\":{},\"loop_policy\":\"per_feature_review\"}"
+      reply "{\"tool\":\"create_team_plan\",\"features\":[{\"feature_id\":\"$fid\",\"title\":\"$fid\",\"description\":\"$fid\",\"role\":\"implementer\"}],\"role_bindings\":{}}"
       exit 0
       ;;
   esac
 fi
 
 if [ "$role" = "implementer" ]; then
+  case "$prompt" in
+    *SCENARIO_IMPL_HARD_FAIL*)
+      echo "fatal: deterministic build failure" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$feature" = "recover-2" ] && [ "${MIDRUN_AUTH_FAIL:-0}" = "1" ]; then
+    echo "ERR_AUTH_EXPIRED: token expired during mid-run execution" >&2
+    exit 1
+  fi
   fname="${feature:-feature-1}.txt"
   steer_tag="NO_STEER"
   case "$prompt" in
     *STEER_MARKER_ALPHA*) steer_tag="GOT_STEER_ALPHA" ;;
+    *STEER_CAS_RACE_TAG*) steer_tag="GOT_STEER_CAS_RACE" ;;
   esac
   brief_tag="NO_BRIEF"
   case "$prompt" in
     *CUSTOM_LEAD_BRIEF_TAG*) brief_tag="GOT_CUSTOM_BRIEF" ;;
+    *MULTI_TURN_LEAD_DIRECTIVE_FOR_*) brief_tag="GOT_MULTI_TURN_DIRECTIVE" ;;
   esac
   case "$prompt" in
     *WRITE_BINARY_BLOB*)
@@ -200,6 +242,16 @@ if [ "$role" = "reviewer" ]; then
         echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}'
       else
         reply 'CHANGES_REQUESTED ```json {"verdict":"PASS","summary":"ok","findings":[]} ```'
+      fi
+      exit 0
+      ;;
+    *SCENARIO_ZH_OUTER_CONTRADICTION*)
+      printf '不能通过，存在严重安全缺陷！\n```json\n{"verdict":"PASS","summary":"ok","findings":[]}\n```\n' >"$last" 2>/dev/null || true
+      if [ "$me" = "codex" ]; then
+        echo '{"type":"turn.started"}'
+        echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}'
+      else
+        reply '不能通过 ```json {"verdict":"PASS","summary":"ok","findings":[]} ```'
       fi
       exit 0
       ;;
@@ -339,6 +391,12 @@ impl World {
 
     async fn start(&self) -> Running {
         self.start_as("local", "w1", "d.sock", "replica.db", true).await
+    }
+
+    /// Starts with REAL `EgressManager` (`offline = false`) so HighSensitivity projects open
+    /// `BrokeredStrict` proxies and genuinely consume `v2_approvals` (`state = 'used'`, `attempt_id`)!
+    async fn start_real_egress(&self) -> Running {
+        self.start_as("local", "w1", "d.sock", "replica.db", false).await
     }
 
     async fn start_as(
@@ -587,8 +645,42 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
     let candidate_sha = prop["candidate_sha"].as_str().unwrap().to_owned();
     let expected_target_sha = prop["expected_target_sha"].as_str().unwrap().to_owned();
     let test_digest = prop["test_digest"].as_str().unwrap().to_owned();
+    let diff_sha256 = prop["diff_object_sha256"].as_str().unwrap().to_owned();
+    let policy_version = team["policy_version"].as_u64().unwrap();
+    assert!(!diff_sha256.is_empty());
 
-    // Wrong test_digest MUST be refused (#12)!
+    // #11: Verify paginated `v2.team.integration.diff` streams complete fixed-SHA diff bytes!
+    let mut reassembled = Vec::new();
+    let mut off = 0u64;
+    let mut pages = 0usize;
+    loop {
+        let page = d
+            .ok(
+                "v2.team.integration.diff",
+                json!({
+                    "team_id": team_id,
+                    "candidate_sha": candidate_sha,
+                    "offset": off,
+                    "limit": 128
+                }),
+            )
+            .await;
+        pages += 1;
+        let bytes =
+            base64::engine::general_purpose::STANDARD.decode(page["chunk_b64"].as_str().unwrap()).unwrap();
+        reassembled.extend_from_slice(&bytes);
+        if !page["has_more"].as_bool().unwrap() {
+            assert_eq!(reassembled.len() as u64, page["total_bytes"].as_u64().unwrap());
+            break;
+        }
+        off = page["next_offset"].as_u64().unwrap();
+    }
+    assert!(pages >= 2, "expected multiple diff pages, got {pages}");
+    let reassembled_sha = wovra_protocol::hex(&Sha256::digest(&reassembled));
+    assert_eq!(reassembled_sha, diff_sha256, "reassembled paginated diff MUST match diff_object_sha256");
+
+    // #11: Missing `policy_version` MUST be rejected, wrong `policy_version` MUST be rejected,
+    //      and wrong `test_digest` MUST be rejected!
     assert!(
         d.call(
             "v2.team.approve_integration",
@@ -596,7 +688,37 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
                 "team_id": team_id,
                 "candidate_sha": candidate_sha,
                 "expected_target_sha": expected_target_sha,
-                "test_digest": "bad-digest"
+                "test_digest": test_digest
+            })
+        )
+        .await
+        .is_err(),
+        "missing policy_version MUST fail"
+    );
+    assert!(
+        d.call(
+            "v2.team.approve_integration",
+            json!({
+                "team_id": team_id,
+                "candidate_sha": candidate_sha,
+                "expected_target_sha": expected_target_sha,
+                "test_digest": test_digest,
+                "policy_version": policy_version + 99
+            })
+        )
+        .await
+        .unwrap_err()
+        .contains("ERR_POLICY_CHANGED")
+    );
+    assert!(
+        d.call(
+            "v2.team.approve_integration",
+            json!({
+                "team_id": team_id,
+                "candidate_sha": candidate_sha,
+                "expected_target_sha": expected_target_sha,
+                "test_digest": "bad-digest",
+                "policy_version": policy_version
             })
         )
         .await
@@ -604,7 +726,8 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
         .contains("ERR_APPROVAL_BINDING_MISMATCH")
     );
 
-    // Valid 4-tuple CAS approval merges cleanly, preserving custom brief + binary blob bytes (#14)!
+    // Valid CAS approval executes single `git update-ref --stdin` creating independent `publish_ref`
+    // AND advancing `target_branch` atomically (#12, #14)!
     let merged = d
         .ok(
             "v2.team.approve_integration",
@@ -613,11 +736,14 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
                 "candidate_sha": candidate_sha,
                 "expected_target_sha": expected_target_sha,
                 "test_digest": test_digest,
-                "policy_version": team["policy_version"]
+                "policy_version": policy_version
             }),
         )
         .await;
     assert_eq!(merged["team"]["status"], "completed");
+    let pub_ref = merged["publish_ref"].as_str().unwrap().to_owned();
+    assert!(pub_ref.starts_with("refs/heads/wovra/"), "{merged}");
+    assert_eq!(git(&w.alpha, &["rev-parse", &pub_ref]), candidate_sha);
     assert_eq!(git(&w.alpha, &["rev-parse", "refs/heads/main"]), candidate_sha);
     let f1 = fs::read_to_string(w.alpha.join("feature-1.txt")).unwrap();
     assert!(f1.contains("FIXED_V2") && f1.contains("GOT_CUSTOM_BRIEF"), "{f1}");
@@ -627,7 +753,7 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
     // Raw Git file retains its original bytes untouched (#17)!
     assert!(fs::read_to_string(w.alpha.join("secret_sample.txt")).unwrap().contains("leakcheck9876543210"));
 
-    // #13: Test REAL post-validation drift right before atomic `git update-ref` via stage hook!
+    // #12: Test REAL post-validation drift right before atomic `git update-ref --stdin` via stage hook!
     let created2 = d
         .ok(
             "v2.team.create",
@@ -648,7 +774,7 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
     let drifted_c = Arc::clone(&drifted);
     d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
         if stage == "before_git_cas" && !drifted_c.swap(true, Ordering::SeqCst) {
-            // Concurrent external ref move right before `git update-ref`!
+            // Concurrent external ref move right before `git update-ref --stdin`!
             fs::write(alpha_for_hook.join("race_drift.txt"), "race\n").unwrap();
             git(&alpha_for_hook, &["add", "race_drift.txt"]);
             git(&alpha_for_hook, &["commit", "-q", "-m", "concurrent drift"]);
@@ -661,7 +787,8 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
                 "team_id": tid2,
                 "candidate_sha": p2["candidate_sha"],
                 "expected_target_sha": p2["expected_target_sha"],
-                "test_digest": p2["test_digest"]
+                "test_digest": p2["test_digest"],
+                "policy_version": det2["team"]["policy_version"]
             }),
         )
         .await
@@ -669,7 +796,9 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
     assert!(drift_err.contains("ERR_TARGET_BRANCH_DRIFT"), "{drift_err}");
     d.state.set_team_stage_hook_for_test(None);
 
-    // #13: Test crash AFTER `git update-ref` succeeded, BEFORE SQLite writeback -> restart reconciles!
+    // #12: Test crash AFTER atomic `git update-ref --stdin` succeeded, BEFORE SQLite writeback,
+    //      AND THEN `target_branch` moves FURTHER forward (`目标再前移`) -> restart checks `publish_ref`
+    //      + ancestry + clean tree and converges cleanly to `completed`!
     let created3 = d
         .ok(
             "v2.team.create",
@@ -687,36 +816,109 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
     let cand3 = p3["candidate_sha"].as_str().unwrap().to_owned();
     let exp3 = p3["expected_target_sha"].as_str().unwrap().to_owned();
     let dig3 = p3["test_digest"].as_str().unwrap().to_owned();
-    // Simulate a crash right after Git CAS updated main while SQLite still holds `pending_merge_json`:
+    let diff3 = p3["diff_object_sha256"].as_str().unwrap().to_owned();
+    let pub_ref3 = format!("refs/heads/wovra/{tid3}-g1");
+    git(&w.alpha, &["update-ref", &pub_ref3, &cand3]);
     git(&w.alpha, &["update-ref", "refs/heads/main", &cand3, &exp3]);
     git(&w.alpha, &["read-tree", "-u", "-m", &exp3, &cand3]);
+    // Advance `main` FURTHER forward after our publish (`目标再前移`)!
+    fs::write(w.alpha.join("later_commit.txt"), "later\n").unwrap();
+    git(&w.alpha, &["add", "later_commit.txt"]);
+    git(&w.alpha, &["commit", "-q", "-m", "post-publish forward commit"]);
+
     let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
     {
         let conn = rusqlite::Connection::open(&teams_db).unwrap();
         let intent = json!({
+            "publish_auth_id": "pub-crash-reconcile-1",
+            "publisher_id": "local-daemon",
+            "send_gen": 1,
             "target_branch": "main",
             "target_ref": "refs/heads/main",
+            "publish_ref": pub_ref3,
             "expected_target_sha": exp3,
             "candidate_sha": cand3,
             "test_digest": dig3,
+            "diff_object_sha256": diff3,
             "policy_version": det3["team"]["policy_version"],
             "recorded_at_ms": now_wall_ms(),
         })
         .to_string();
         conn.execute(
-            "UPDATE team_runs SET pending_merge_json = ?2 WHERE team_id = ?1",
+            "UPDATE team_runs SET pending_merge_json = ?2, publish_send_gen = 1 WHERE team_id = ?1",
             rusqlite::params![tid3, intent],
         )
         .unwrap();
     }
     d.stop().await;
 
-    // Restart daemon -> `resume()` reconciles `pending_merge_json` and marks team `completed`!
+    // Restart daemon -> `resume()` proves publish via `publish_ref` + ancestry and converges to `completed`!
     let mut d = w.start().await;
     let reconciled = d.ok("v2.team.get", json!({ "team_id": tid3 })).await;
     assert_eq!(reconciled["team"]["status"], "completed", "{reconciled}");
     assert_eq!(reconciled["team"]["integration_proposal"]["merged_sha"], cand3);
+    assert_eq!(reconciled["team"]["integration_proposal"]["publish_ref"], pub_ref3);
     assert!(reconciled["team"]["pending_merge"].is_null());
+
+    // #12: Crash after publish with DIRTY index/worktree MUST freeze into `awaiting_user`
+    //      (`ERR_MERGE_RECONCILE_AMBIGUOUS`) and NEVER falsely mark `completed`!
+    let created4 = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 merge-dirty，用 astra 审查",
+                "features": [{ "feature_id": "merge-dirty", "title": "Merge Dirty" }],
+                "combo_test_cmd": "test -f merge-dirty.txt"
+            }),
+        )
+        .await;
+    let tid4 = created4["team"]["team_id"].as_str().unwrap().to_owned();
+    let det4 = d.wait_team_status(&tid4, &["awaiting_integration"]).await;
+    let p4 = &det4["team"]["integration_proposal"];
+    let cand4 = p4["candidate_sha"].as_str().unwrap().to_owned();
+    let exp4 = p4["expected_target_sha"].as_str().unwrap().to_owned();
+    let dig4 = p4["test_digest"].as_str().unwrap().to_owned();
+    let diff4 = p4["diff_object_sha256"].as_str().unwrap().to_owned();
+    let pub_ref4 = format!("refs/heads/wovra/{tid4}-g1");
+    git(&w.alpha, &["update-ref", &pub_ref4, &cand4]);
+    git(&w.alpha, &["update-ref", "refs/heads/main", &cand4, &exp4]);
+    git(&w.alpha, &["read-tree", "-u", "-m", &exp4, &cand4]);
+    // Introduce dirty staged change in index before restart!
+    fs::write(w.alpha.join("dirty_index.txt"), "staged dirt\n").unwrap();
+    git(&w.alpha, &["add", "dirty_index.txt"]);
+    {
+        let conn = rusqlite::Connection::open(&teams_db).unwrap();
+        let intent = json!({
+            "publish_auth_id": "pub-crash-dirty-1",
+            "publisher_id": "local-daemon",
+            "send_gen": 1,
+            "target_branch": "main",
+            "target_ref": "refs/heads/main",
+            "publish_ref": pub_ref4,
+            "expected_target_sha": exp4,
+            "candidate_sha": cand4,
+            "test_digest": dig4,
+            "diff_object_sha256": diff4,
+            "policy_version": det4["team"]["policy_version"],
+            "recorded_at_ms": now_wall_ms(),
+        })
+        .to_string();
+        conn.execute(
+            "UPDATE team_runs SET pending_merge_json = ?2, publish_send_gen = 1 WHERE team_id = ?1",
+            rusqlite::params![tid4, intent],
+        )
+        .unwrap();
+    }
+    d.stop().await;
+
+    let mut d = w.start().await;
+    let ambig = d.ok("v2.team.get", json!({ "team_id": tid4 })).await;
+    assert_eq!(ambig["team"]["status"], "awaiting_user", "{ambig}");
+    assert!(
+        ambig["team"]["error"].as_str().unwrap_or("").contains("ERR_MERGE_RECONCILE_AMBIGUOUS"),
+        "{ambig}"
+    );
 
     d.stop().await;
 }
@@ -728,9 +930,9 @@ async fn high_sensitivity_approval_single_execution_steer_reapproval_and_policy_
     fs::create_dir_all(w.dir().join("logins/api-keys")).unwrap();
     fs::write(w.dir().join("logins/api-keys/OPENAI_API_KEY"), "sk-proj-0123456789abcdefghij").unwrap();
 
-    // Use offline=true so fake codex doesn't dial real api.openai.com, while still running real
-    // HighSensitivity per-task approval gates!
-    let mut d = w.start().await;
+    // Run with REAL `EgressManager` (`offline = false`) so HighSensitivity enforces real
+    // `BrokeredStrict` egress channels and consumes `v2_approvals` (`state = 'used'`, `attempt_id`) (#14)!
+    let mut d = w.start_real_egress().await;
     d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
         .await;
 
@@ -798,7 +1000,7 @@ async fn high_sensitivity_approval_single_execution_steer_reapproval_and_policy_
     let rev_app_id = rev_wait["team"]["approval_id"].as_str().unwrap().to_owned();
     d.stop().await;
 
-    let mut d = w.start().await;
+    let mut d = w.start_real_egress().await;
     let after_restart = d.ok("v2.team.get", json!({ "team_id": tid })).await;
     assert_eq!(after_restart["team"]["status"], "awaiting_approval");
     assert_eq!(after_restart["team"]["approval_id"], rev_app_id);
@@ -815,7 +1017,166 @@ async fn high_sensitivity_approval_single_execution_steer_reapproval_and_policy_
     assert_eq!(ready["team"]["features"][0]["current_round"], 1);
     assert_eq!(ready["team"]["features"][0]["latest_review"]["verdict"], "PASS");
 
-    // 4. Test cancel while awaiting_approval revokes pending approval (#3)!
+    // #14: Directly inspect `m1.db` (`m1_attempt` + real `[INVOCATION:...]` logs) AND `workbench_v2.db`
+    //      (`v2_approvals`) to assert exact per-role execution counts & single-use approval consumption!
+    {
+        let m1_db = find_db(&w.dir().join("state"), "m1.db");
+        let v2_db = find_db(&w.dir().join("state"), "workbench_v2.db");
+        let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let used_apps: Vec<(String, Option<String>)> = {
+            let mut st = v2c
+                .prepare(
+                    "SELECT approval_id, attempt_id FROM v2_approvals
+                     WHERE state = 'used' ORDER BY created_at_ms ASC",
+                )
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(used_apps.len(), 3, "expected exactly 3 used approvals (lead+impl+rev): {used_apps:?}");
+        for (aid, attempt_id) in &used_apps {
+            assert!(
+                attempt_id.as_deref().is_some_and(|s| !s.is_empty()),
+                "used approval {aid} must record non-empty attempt_id"
+            );
+        }
+        let inv_count: i64 = v2c
+            .query_row("SELECT COUNT(*) FROM v2_approvals WHERE state = 'invalidated'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(inv_count, 1, "steered stale approval must be invalidated");
+
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let exec_graphs: Vec<(String, String)> = {
+            let mut st = tc
+                .prepare(
+                    "SELECT phase, graph_id FROM team_executions WHERE team_id = ?1 AND status = 'settled'",
+                )
+                .unwrap();
+            st.query_map([&tid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(exec_graphs.len(), 3, "exactly 3 settled executions: {exec_graphs:?}");
+        for (phase, gid) in &exec_graphs {
+            let attempts: i64 = m1c
+                .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [gid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(attempts, 1, "phase {phase} graph {gid} must execute exactly 1 OS attempt");
+        }
+    }
+
+    // 4. #3: Pause a NON-LEAD (Implementer) worker while team is in `awaiting_approval` ->
+    //    approval MUST be dropped and team transitions to `paused` (never stranded in awaiting_approval),
+    //    then resuming the worker finishes cleanly!
+    let c_pause = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 strict-f1，用 astra 审查 SCENARIO_STRICT_SINGLE"
+            }),
+        )
+        .await;
+    let tid_p = c_pause["team"]["team_id"].as_str().unwrap().to_owned();
+    d.wait_team_status(&tid_p, &["awaiting_approval"]).await;
+    let a_lead = d.pending_approvals().await;
+    d.decide_approval(&a_lead[0], true).await;
+    let wait_impl = d.wait_team_status(&tid_p, &["awaiting_approval"]).await;
+    let p_impl_wid = wait_impl["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["role"] == "implementer")
+        .unwrap()["worker_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    d.ok("v2.team.worker.pause", json!({ "worker_id": p_impl_wid })).await;
+    let paused_non_lead = d.wait_team_status(&tid_p, &["paused"]).await;
+    assert_eq!(paused_non_lead["team"]["status"], "paused");
+    assert!(
+        d.pending_approvals().await.is_empty(),
+        "pausing non-lead during awaiting_approval must drop approval"
+    );
+    // Resume non-lead worker -> team re-enters awaiting_approval for a fresh approval!
+    d.ok("v2.team.worker.pause", json!({ "worker_id": p_impl_wid, "resume": true })).await;
+    d.wait_team_status(&tid_p, &["awaiting_approval"]).await;
+    assert_eq!(d.pending_approvals().await.len(), 1);
+    d.ok("v2.team.cancel", json!({ "team_id": tid_p })).await;
+    assert!(d.pending_approvals().await.is_empty());
+
+    // 5. #2: Cross-DB crash recovery for `intent` execution (approval created in V2Store before TeamStore bind)
+    //    + approval start-failure callback (`on_approval_start_failed` leaves `awaiting_approval` cleanly)!
+    let c_intent = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 strict-f1，用 astra 审查 SCENARIO_STRICT_SINGLE"
+            }),
+        )
+        .await;
+    let tid_int = c_intent["team"]["team_id"].as_str().unwrap().to_owned();
+    let wait_int = d.wait_team_status(&tid_int, &["awaiting_approval"]).await;
+    let app_int_id = wait_int["team"]["approval_id"].as_str().unwrap().to_owned();
+    d.stop().await;
+
+    // Rewind `team_executions` back to `intent` and `team_runs` back to `planning` (simulating crash
+    // right between `v2_store.request_approval` and `team_store.finalize_execution_intent`)!
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.execute(
+            "UPDATE team_executions SET status = 'intent', approval_id = NULL WHERE team_id = ?1",
+            [&tid_int],
+        )
+        .unwrap();
+        tc.execute(
+            "UPDATE team_runs SET status = 'planning', approval_id = NULL, needs_resume = 1 WHERE team_id = ?1",
+            [&tid_int],
+        )
+        .unwrap();
+    }
+    let mut d = w.start_real_egress().await;
+    // Startup `resume()` MUST reconcile the `intent` row to the existing V2Store approval without creating a duplicate!
+    let reconciled_int = d.wait_team_status(&tid_int, &["awaiting_approval"]).await;
+    assert_eq!(reconciled_int["team"]["approval_id"], app_int_id);
+    assert_eq!(d.pending_approvals().await.len(), 1);
+
+    // Now test approval start-failure callback (#2): corrupt the graph_id on approval's graph so `start_graph`
+    // fails inside `v2.approval.decide`, and assert the team IMMEDIATELY exits `awaiting_approval`!
+    let app_fail = d.pending_approvals().await.remove(0);
+    {
+        let v2_db = find_db(&w.dir().join("state"), "workbench_v2.db");
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        v2c.execute(
+            "UPDATE v2_approvals SET graph_id = 'graph-nonexistent-999' WHERE approval_id = ?1",
+            [app_fail["approval_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let start_err = d
+        .call(
+            "v2.approval.decide",
+            json!({
+                "approval_id": app_fail["approval_id"],
+                "approve": true,
+                "policy_version": app_fail["policy_version"],
+                "model": app_fail["model"],
+                "budget_usd": app_fail["budget_usd"],
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!start_err.is_empty());
+    let after_start_fail = d.ok("v2.team.get", json!({ "team_id": tid_int })).await;
+    assert_ne!(
+        after_start_fail["team"]["status"], "awaiting_approval",
+        "team MUST NOT strand in awaiting_approval after start_graph fails: {after_start_fail}"
+    );
+    d.ok("v2.team.cancel", json!({ "team_id": tid_int })).await;
+
+    // 6. Test cancel while awaiting_approval revokes pending approval (#3)!
     let c2 = d
         .ok(
             "v2.team.create",
@@ -831,7 +1192,7 @@ async fn high_sensitivity_approval_single_execution_steer_reapproval_and_policy_
     d.ok("v2.team.cancel", json!({ "team_id": tid2 })).await;
     assert!(d.pending_approvals().await.is_empty(), "cancelling team MUST revoke pending approval");
 
-    // 5. Test flipping high_sensitivity -> standard while awaiting_approval revokes approval & pauses
+    // 7. Test flipping high_sensitivity -> standard while awaiting_approval revokes approval & pauses
     //    (NEVER auto-converts to subscription!) (#3).
     let c3 = d
         .ok(
@@ -1003,6 +1364,43 @@ async fn crash_after_bundle_and_missing_graph_reconciling_no_double_billing() {
         graphs_after_reconcile, graphs_before_reconcile,
         "missing graph MUST NOT create a replacement graph"
     );
+
+    // 3. #1: Model hard failure settles execution + feature + team atomically; restart NEVER recreates graph!
+    let c3 = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 f-hardfail，用 astra 审查 SCENARIO_IMPL_HARD_FAIL",
+                "features": [{ "feature_id": "f-hardfail", "title": "Hard Fail" }]
+            }),
+        )
+        .await;
+    let tid3 = c3["team"]["team_id"].as_str().unwrap().to_owned();
+    let failed3 = d.wait_team_status(&tid3, &["failed"]).await;
+    assert_eq!(failed3["team"]["features"][0]["status"], "failed");
+    let graphs_before_fail_restart: i64 = {
+        let conn = rusqlite::Connection::open(&m1_db).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM m1_graph", [], |r| r.get(0)).unwrap()
+    };
+    {
+        let conn = rusqlite::Connection::open(&teams_db).unwrap();
+        let failed_exec_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM team_executions WHERE team_id = ?1 AND status = 'failed'",
+                [&tid3],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed_exec_count, 1, "failed execution must be atomically recorded as failed");
+    }
+    d.stop().await;
+    let d = w.start().await;
+    let graphs_after_fail_restart: i64 = {
+        let conn = rusqlite::Connection::open(&m1_db).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM m1_graph", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(graphs_after_fail_restart, graphs_before_fail_restart);
     d.stop().await;
 }
 
@@ -1027,11 +1425,13 @@ async fn strict_review_json_invalid_lead_tool_and_readonly_role_guard() {
     assert_eq!(det1["team"]["features"][0]["current_round"], 2);
     assert_eq!(det1["team"]["features"][0]["latest_review"]["findings"][0]["severity"], "P2");
 
-    // 2. Missing `findings`, multi-JSON, and outer contradiction ALL fail with ERR_INVALID_REVIEW_REPORT (#10)!
+    // 2. Missing `findings`, multi-JSON, English outer contradiction, AND Chinese outer contradiction (#9, #10)
+    //    ALL fail with ERR_INVALID_REVIEW_REPORT!
     for (fid, scenario) in [
         ("f-nofind", "SCENARIO_MISSING_FINDINGS"),
         ("f-multi", "SCENARIO_MULTI_JSON"),
         ("f-outer", "SCENARIO_OUTER_CONTRADICTION"),
+        ("f-zh-outer", "SCENARIO_ZH_OUTER_CONTRADICTION"),
     ] {
         let c = d
             .ok(
@@ -1051,7 +1451,71 @@ async fn strict_review_json_invalid_lead_tool_and_readonly_role_guard() {
         );
     }
 
-    // 3. Non-JSON Lead output pauses in `awaiting_user` with `ERR_INVALID_LEAD_TOOL_CALL` (#6)!
+    // 3. #5: Real multi-turn Lead tool result feedback: Turn 1 spawns worker (`await_tool_results: true`),
+    //    Turn 2 receives the REAL generated `wrk-...` ID in `[Previous Tool Call Results]` and calls
+    //    `send_to_worker` with that exact `wrk-...` ID, and Implementer receives the directive!
+    let c_mt = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 mt-f1，用 astra 审查 SCENARIO_LEAD_MULTI_TURN",
+                "combo_test_cmd": "grep -q GOT_MULTI_TURN_DIRECTIVE mt-f1.txt"
+            }),
+        )
+        .await;
+    let tid_mt = c_mt["team"]["team_id"].as_str().unwrap().to_owned();
+    let det_mt = d.wait_team_status(&tid_mt, &["awaiting_integration"]).await;
+    assert_eq!(det_mt["team"]["integration_proposal"]["tests_passed"], true, "{det_mt}");
+    let mt_impl = det_mt["workers"].as_array().unwrap().iter().find(|w| w["role"] == "implementer").unwrap();
+    let mt_wid = mt_impl["worker_id"].as_str().unwrap();
+    let lead_sent_to_spawned = det_mt["tool_calls"].as_array().unwrap().iter().any(|tc| {
+        tc["tool_name"] == "send_to_worker"
+            && tc["args_json"]["worker_id"] == mt_wid
+            && tc["args_json"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(&format!("MULTI_TURN_LEAD_DIRECTIVE_FOR_{mt_wid}")))
+    });
+    assert!(
+        lead_sent_to_spawned,
+        "Turn 2 Lead MUST have read real spawned worker_id {mt_wid} from tool feedback and sent directive: {det_mt}"
+    );
+
+    // 4. #5: Lead calling `propose_integration` during planning MUST be rejected (`ERR_INTEGRATION_PRECONDITION`)!
+    let c_early = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 f-early，用 astra 审查 SCENARIO_LEAD_EARLY_PROPOSE"
+            }),
+        )
+        .await;
+    let tid_early = c_early["team"]["team_id"].as_str().unwrap().to_owned();
+    let early_paused = d.wait_team_status(&tid_early, &["awaiting_user"]).await;
+    assert!(
+        early_paused["team"]["error"].as_str().unwrap_or("").contains("ERR_INTEGRATION_PRECONDITION"),
+        "{early_paused}"
+    );
+
+    // 5. #6: Lead calling `spawn_worker(role="lead", feature_id=Some(...))` MUST be rejected (`ERR_ROLE_READONLY`)!
+    let c_slot = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 f-slot，用 astra 审查 SCENARIO_LEAD_SPAWN_LEAD_SLOT"
+            }),
+        )
+        .await;
+    let tid_slot = c_slot["team"]["team_id"].as_str().unwrap().to_owned();
+    let slot_paused = d.wait_team_status(&tid_slot, &["awaiting_user"]).await;
+    assert!(
+        slot_paused["team"]["error"].as_str().unwrap_or("").contains("ERR_ROLE_READONLY"),
+        "{slot_paused}"
+    );
+
+    // 6. Non-JSON Lead output pauses in `awaiting_user` with `ERR_INVALID_LEAD_TOOL_CALL` (#6)!
     let bad_lead = d
         .ok(
             "v2.team.create",
@@ -1150,13 +1614,17 @@ async fn max_rounds_loop_policies_compete_parallel_and_combo_test_denial() {
                 "team_id": tid1,
                 "candidate_sha": unverified["team"]["integration_proposal"]["candidate_sha"],
                 "expected_target_sha": unverified["team"]["integration_proposal"]["expected_target_sha"],
-                "test_digest": "none"
+                "test_digest": "none",
+                "policy_version": unverified["team"]["policy_version"]
             })
         )
         .await
         .unwrap_err()
         .contains("ERR_COMBO_TEST_REQUIRED")
     );
+
+    // #10: `select_candidate` on a `per_feature_review` team MUST be rejected (`ERR_INVALID_DECISION_FOR_POLICY`)!
+    // (Use c_fail below which is in `awaiting_user` with `per_feature_review`!)
 
     // 3. Failing `combo_test_cmd` blocks integration (`ERR_COMBO_TEST_FAILED`) (#12)!
     let c_fail = d
@@ -1174,15 +1642,25 @@ async fn max_rounds_loop_policies_compete_parallel_and_combo_test_denial() {
     let combo_failed = d.wait_team_status(&tid_fail, &["awaiting_user"]).await;
     assert_eq!(combo_failed["team"]["integration_proposal"]["tests_passed"], false);
     assert!(combo_failed["team"]["error"].as_str().unwrap_or("").contains("ERR_COMBO_TEST_FAILED"));
+    assert!(
+        d.call(
+            "v2.team.user_decision",
+            json!({ "team_id": tid_fail, "decision": "select_candidate", "feature_id": "f-combofail" })
+        )
+        .await
+        .unwrap_err()
+        .contains("ERR_INVALID_DECISION_FOR_POLICY"),
+        "select_candidate MUST be refused on non-compete_and_select teams"
+    );
 
-    // 4. `compete_and_select`: BOTH candidates run & pass review -> pauses for winner selection ->
-    //    user selects `candidate-b` -> ONLY `candidate-b.txt` lands in main (`candidate-a.txt` does NOT!) (#11)!
+    // 4. #10: `compete_and_select` where Lead OMITS `loop_policy` MUST inherit `compete_and_select`
+    //    (NOT silently overwrite to `per_feature_review`!), pause for selection, and merge ONLY winner!
     let c_comp = d
         .ok(
             "v2.team.create",
             json!({
                 "project_id": "proj-default",
-                "goal": "Dual compete SCENARIO_COMPETE",
+                "goal": "Dual compete SCENARIO_COMPETE_OMIT_POLICY",
                 "loop_policy": "compete_and_select",
                 "role_bindings": {
                     "lead": { "alias": "neon" },
@@ -1196,6 +1674,7 @@ async fn max_rounds_loop_policies_compete_parallel_and_combo_test_denial() {
         .await;
     let tid_comp = c_comp["team"]["team_id"].as_str().unwrap().to_owned();
     let wait_sel = d.wait_team_status(&tid_comp, &["awaiting_user"]).await;
+    assert_eq!(wait_sel["team"]["loop_policy"], "compete_and_select");
     assert!(
         wait_sel["team"]["error"].as_str().unwrap_or("").contains("ERR_COMPETE_SELECTION_REQUIRED"),
         "{wait_sel}"
@@ -1214,7 +1693,8 @@ async fn max_rounds_loop_policies_compete_parallel_and_combo_test_denial() {
             "team_id": tid_comp,
             "candidate_sha": cp["candidate_sha"],
             "expected_target_sha": cp["expected_target_sha"],
-            "test_digest": cp["test_digest"]
+            "test_digest": cp["test_digest"],
+            "policy_version": comp_ready["team"]["policy_version"]
         }),
     )
     .await;
@@ -1250,7 +1730,8 @@ async fn max_rounds_loop_policies_compete_parallel_and_combo_test_denial() {
             "team_id": tid_par,
             "candidate_sha": pp["candidate_sha"],
             "expected_target_sha": pp["expected_target_sha"],
-            "test_digest": pp["test_digest"]
+            "test_digest": pp["test_digest"],
+            "policy_version": par_ready["team"]["policy_version"]
         }),
     )
     .await;
@@ -1279,18 +1760,20 @@ async fn nl_explicit_harness_unresolved_slot_zero_quota_and_team_resume() {
     assert_eq!(parsed_exp["role_bindings"]["implementer"]["harness"], "antigravity");
     assert_eq!(parsed_exp["role_bindings"]["reviewer"]["harness"], "codex");
 
-    // 2. Unresolved reviewer model in NL MUST NOT silently skip review (#8)!
+    // 2. #7: Unresolved reviewer model in NL MUST stay blocked EVEN IF `v2.team.resume` is called
+    //    without supplying a reviewer — NEVER silently skip review to `Passed`!
     let unresolved = d
         .ok(
             "v2.team.create",
             json!({
                 "project_id": "proj-default",
-                "goal": "用 neon 实现 feature，每完成一个用 mystery_reviewer 审查"
+                "goal": "用 neon 实现 feature-revcheck，每完成一个用 mystery_reviewer 审查"
             }),
         )
         .await;
     assert_eq!(unresolved["preflight_ok"], false);
     assert_eq!(unresolved["team"]["status"], "awaiting_auth");
+    let unres_tid = unresolved["team"]["team_id"].as_str().unwrap().to_owned();
     assert!(
         unresolved["team"]["missing_providers"]
             .as_array()
@@ -1298,6 +1781,43 @@ async fn nl_explicit_harness_unresolved_slot_zero_quota_and_team_resume() {
             .iter()
             .any(|m| m["role"] == "reviewer" && m["reason"].as_str().unwrap_or("").contains("ERR_UNRESOLVED")),
         "{unresolved}"
+    );
+    // Calling `v2.team.resume` WITHOUT binding reviewer MUST STILL return `preflight_ok: false`!
+    let still_blocked = d.ok("v2.team.resume", json!({ "team_id": unres_tid })).await;
+    assert_eq!(
+        still_blocked["preflight_ok"], false,
+        "resume MUST NOT silently skip unresolved reviewer: {still_blocked}"
+    );
+    assert_eq!(still_blocked["team"]["status"], "awaiting_auth");
+    // Now explicitly supply reviewer binding -> resumes, actually runs Reviewer, and passes!
+    let fixed_resume = d
+        .ok(
+            "v2.team.resume",
+            json!({
+                "team_id": unres_tid,
+                "role_bindings": { "reviewer": { "alias": "astra" } }
+            }),
+        )
+        .await;
+    assert_eq!(fixed_resume["preflight_ok"], true, "{fixed_resume}");
+    let rev_done = d.wait_team_status(&unres_tid, &["awaiting_integration"]).await;
+    assert_eq!(rev_done["team"]["features"][0]["latest_review"]["verdict"], "PASS");
+
+    // #7: Ambiguous NL reviewer (two distinct models) MUST be blocked with ERR_AMBIGUOUS_ROLE_BINDING!
+    let amb = d
+        .ok(
+            "v2.team.plan.parse",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 f-amb，用 astra 和 opus 审查"
+            }),
+        )
+        .await;
+    assert_eq!(amb["preflight_ok"], false, "{amb}");
+    assert!(
+        amb["missing_providers"].as_array().unwrap().iter().any(|m| m["role"] == "reviewer"
+            && m["reason"].as_str().unwrap_or("").contains("ERR_AMBIGUOUS_ROLE_BINDING")),
+        "{amb}"
     );
 
     // 3. Known 0% quota MUST block in `awaiting_auth` (`ERR_QUOTA_EXHAUSTED`), then `v2.team.resume`
@@ -1334,44 +1854,39 @@ async fn nl_explicit_harness_unresolved_slot_zero_quota_and_team_resume() {
     let q_done = d.wait_team_status(&q_tid, &["awaiting_integration"]).await;
     assert_eq!(q_done["team"]["features"][0]["status"], "passed");
 
-    // 4. Mid-run auth revocation suspends to `awaiting_auth` (NOT `failed`!) preserving completed
-    //    Feature 1, then `v2.team.resume` finishes Feature 2 without re-running Feature 1 (#9)!
+    // 4. #8: Deterministic mid-run auth failure (`ERR_AUTH_EXPIRED` during recover-2 execution) MUST
+    //    suspend the team to `awaiting_auth` (NEVER `failed`!), preserving Feature 1 `passed`, and then
+    //    `v2.team.resume` finishes Feature 2 cleanly without re-running Feature 1!
+    let agy_bin = w.dir().join("agy");
+    let agy_tmp = w.dir().join("agy.tmp");
+    fs::write(&agy_tmp, TEAM_AGENT.replace("MIDRUN_AUTH_FAIL=0", "MIDRUN_AUTH_FAIL=1")).unwrap();
+    fs::set_permissions(&agy_tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&agy_tmp, &agy_bin).unwrap();
+
     let c_mid = d
         .ok(
             "v2.team.create",
             json!({
                 "project_id": "proj-default",
-                "goal": "用 neon 实现 2 个 feature，用 astra 审查 SCENARIO_TWO_RECOVER SLOW_WORKER",
+                "goal": "用 neon 实现 2 个 feature，用 astra 审查 SCENARIO_TWO_RECOVER",
             }),
         )
         .await;
     let mid_tid = c_mid["team"]["team_id"].as_str().unwrap().to_owned();
-    // Wait for recover-1 to finish & pass, then immediately log out `agy` before recover-2 launches!
-    let f1_sha = {
-        let mut sha = None;
-        for _ in 0..400 {
-            let g = d.ok("v2.team.get", json!({ "team_id": mid_tid })).await;
-            if g["team"]["features"][0]["status"] == "passed" {
-                sha = g["team"]["features"][0]["commit_sha"].as_str().map(str::to_owned);
-                fs::write(w.dir().join("agy.out"), "1").unwrap();
-                let _ = d.ok("v2.provider.status_all", json!({ "refresh": true })).await;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        sha.expect("recover-1 passed")
-    };
-    let mid_state = d.wait_team_status(&mid_tid, &["awaiting_auth", "awaiting_integration"]).await;
-    if mid_state["team"]["status"] == "awaiting_auth" {
-        fs::remove_file(w.dir().join("agy.out")).unwrap();
-        let r2 = d.ok("v2.team.resume", json!({ "team_id": mid_tid })).await;
-        assert_eq!(r2["preflight_ok"], true, "{r2}");
-        let fin = d.wait_team_status(&mid_tid, &["awaiting_integration"]).await;
-        assert_eq!(fin["team"]["features"][0]["commit_sha"].as_str(), Some(f1_sha.as_str()));
-        assert_eq!(fin["team"]["features"][1]["status"], "passed");
-    } else {
-        fs::remove_file(w.dir().join("agy.out")).ok();
-    }
+    let mid_state = d.wait_team_status(&mid_tid, &["awaiting_auth"]).await;
+    assert_eq!(mid_state["team"]["status"], "awaiting_auth", "{mid_state}");
+    assert_eq!(mid_state["team"]["features"][0]["status"], "passed");
+    let f1_sha = mid_state["team"]["features"][0]["commit_sha"].as_str().unwrap().to_owned();
+
+    // Restore `agy` auth -> `v2.team.resume` finishes Feature 2 without re-running Feature 1!
+    fs::write(&agy_tmp, TEAM_AGENT).unwrap();
+    fs::set_permissions(&agy_tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&agy_tmp, &agy_bin).unwrap();
+    let r2 = d.ok("v2.team.resume", json!({ "team_id": mid_tid })).await;
+    assert_eq!(r2["preflight_ok"], true, "{r2}");
+    let fin = d.wait_team_status(&mid_tid, &["awaiting_integration"]).await;
+    assert_eq!(fin["team"]["features"][0]["commit_sha"].as_str(), Some(f1_sha.as_str()));
+    assert_eq!(fin["team"]["features"][1]["status"], "passed");
 
     d.stop().await;
 }
@@ -1403,13 +1918,32 @@ async fn lead_pause_discard_invalidates_proposal_readonly_and_multi_binding() {
     d1.ok("v2.team.worker.pause", json!({ "worker_id": lead_wid, "resume": true })).await;
     let ready_lp = d1.wait_team_status(&tid_lp, &["awaiting_integration"]).await;
 
-    // 2. Discard an already-passed implementer worker -> invalidates `integration_proposal` (#4),
-    //    cleans up worktree, and terminal worker rejects `steer` (#5)!
+    // 2. #4: `steer_worker` on finished Lead (or any worker when team is in `awaiting_integration`)
+    //    MUST be rejected with `ERR_WORKER_NO_NEXT_TURN` instead of silently queued!
+    assert!(
+        d1.call("v2.team.worker.steer", json!({ "worker_id": lead_wid, "message": "late lead steer" }))
+            .await
+            .unwrap_err()
+            .contains("ERR_WORKER_NO_NEXT_TURN")
+    );
+
+    // 3. #13: Dirty worktree MUST refuse `discard_worker` (`ERR_WORKTREE_DIRTY`) and preserve directory!
     let impl_w = ready_lp["workers"].as_array().unwrap().iter().find(|w| w["role"] == "implementer").unwrap();
     let impl_wid = impl_w["worker_id"].as_str().unwrap().to_owned();
     let wt_path = PathBuf::from(impl_w["worktree_path"].as_str().unwrap());
     assert!(wt_path.is_dir());
+    let dirty_file = wt_path.join("uncommitted_user_edit.txt");
+    fs::write(&dirty_file, "preserve me\n").unwrap();
+    let dirty_err = d1
+        .call("v2.team.worker.discard", json!({ "worker_id": impl_wid, "reason": "drop dirty" }))
+        .await
+        .unwrap_err();
+    assert!(dirty_err.contains("ERR_WORKTREE_DIRTY"), "{dirty_err}");
+    assert!(dirty_file.exists(), "dirty worktree MUST be preserved on disk!");
+    fs::remove_file(&dirty_file).unwrap();
 
+    // Now clean worktree discard succeeds, invalidates `integration_proposal` (#4), cleans up worktree,
+    // and terminal worker rejects `steer` (#5)!
     let disc = d1.ok("v2.team.worker.discard", json!({ "worker_id": impl_wid, "reason": "drop" })).await;
     assert_eq!(disc["proposal_invalidated"], true, "{disc}");
     assert_eq!(disc["worktree_removed"], true);
@@ -1423,7 +1957,111 @@ async fn lead_pause_discard_invalidates_proposal_readonly_and_multi_binding() {
             .contains("ERR_WORKER_TERMINAL")
     );
 
-    // 3. Reviewer ReadOnlySnapshot attack rejected + main repo & worktree untouched!
+    // 4. #15: Session title scrub-before-truncate + `combo_test_cmd` display redaction across
+    //    `plan.parse`, `team.get`, `team.list`, and `integration_proposal` while sandbox runs real command!
+    let beta_added = d1.ok("v2.project.add", json!({ "repo_path": w.beta, "name": "Beta Redact" })).await;
+    let beta_pid = beta_added["project"]["project_id"].as_str().unwrap().to_owned();
+    let goal_with_secret = "用 neon 实现 f-sec，用 astra 审查 key=sk-ant-api03-titlesecret7777777777";
+    let combo_with_secret = "test -n \"sk-ant-api03-combosecret8888888888\" && test -f f-sec.txt";
+    let parsed_sec = d1
+        .ok(
+            "v2.team.plan.parse",
+            json!({
+                "project_id": beta_pid,
+                "goal": goal_with_secret,
+                "features": [{ "feature_id": "f-sec", "title": "Sec" }],
+                "combo_test_cmd": combo_with_secret
+            }),
+        )
+        .await;
+    assert!(!parsed_sec.to_string().contains("titlesecret7777777777"), "{parsed_sec}");
+    assert!(!parsed_sec.to_string().contains("combosecret8888888888"), "{parsed_sec}");
+
+    let c_sec = d1
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": beta_pid,
+                "goal": goal_with_secret,
+                "features": [{ "feature_id": "f-sec", "title": "Sec" }],
+                "combo_test_cmd": combo_with_secret
+            }),
+        )
+        .await;
+    let sec_tid = c_sec["team"]["team_id"].as_str().unwrap().to_owned();
+    let sec_sid = c_sec["team"]["session_id"].as_str().unwrap().to_owned();
+    let sec_sessions = d1.ok("v2.session.list", json!({ "project_id": beta_pid })).await;
+    let sec_sess = sec_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == sec_sid)
+        .expect("auto-created session must exist");
+    assert!(
+        !sec_sess.to_string().contains("titlesecret7777777777"),
+        "session title leaked secret: {sec_sess}"
+    );
+
+    let sec_ready = d1.wait_team_status(&sec_tid, &["awaiting_integration"]).await;
+    assert_eq!(sec_ready["team"]["integration_proposal"]["tests_passed"], true, "{sec_ready}");
+    assert!(
+        !sec_ready.to_string().contains("combosecret8888888888"),
+        "team.get leaked combo secret: {sec_ready}"
+    );
+    let sec_list = d1.ok("v2.team.list", json!({ "project_id": beta_pid })).await;
+    assert!(
+        !sec_list.to_string().contains("combosecret8888888888"),
+        "team.list leaked combo secret: {sec_list}"
+    );
+
+    // 5. #4: Steer sequence CAS race via `before_steer_bind` hook — steer arriving AFTER prompt snapshot
+    //    and BEFORE execution bind triggers rebuild so the actual engine receives `STEER_CAS_RACE_TAG`!
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let injected = Arc::new(AtomicBool::new(false));
+    let injected_c = Arc::clone(&injected);
+    let teams_db_c = teams_db.clone();
+    d1.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "before_steer_bind" && !injected_c.load(Ordering::SeqCst) {
+            let conn = rusqlite::Connection::open(&teams_db_c).unwrap();
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT worker_id, team_id FROM team_workers WHERE role = 'implementer' AND feature_id = 'f-cas-steer' ORDER BY created_at_ms DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((wid, tid)) = row
+                && !injected_c.swap(true, Ordering::SeqCst)
+            {
+                let _ = conn.execute(
+                    "INSERT INTO team_worker_messages (worker_id, team_id, direction, sender, content, consumed, created_at_ms)
+                     VALUES (?1, ?2, 'user_steer', 'user', 'STEER_CAS_RACE_TAG', 0, ?3)",
+                    rusqlite::params![wid, tid, now_wall_ms() as i64],
+                );
+            }
+        }
+    })));
+    let c_cas = d1
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 f-cas-steer，用 astra 审查",
+                "features": [{ "feature_id": "f-cas-steer", "title": "Steer CAS Race" }],
+                "combo_test_cmd": "grep -q GOT_STEER_CAS_RACE f-cas-steer.txt"
+            }),
+        )
+        .await;
+    let cas_tid = c_cas["team"]["team_id"].as_str().unwrap().to_owned();
+    let cas_ready = d1.wait_team_status(&cas_tid, &["awaiting_integration"]).await;
+    d1.state.set_team_stage_hook_for_test(None);
+    assert!(injected.load(Ordering::SeqCst), "before_steer_bind hook must have fired");
+    assert_eq!(
+        cas_ready["team"]["integration_proposal"]["tests_passed"], true,
+        "engine MUST have received STEER_CAS_RACE_TAG after CAS retry: {cas_ready}"
+    );
+
+    // 6. Reviewer ReadOnlySnapshot attack rejected + main repo & worktree untouched!
     let c_ro = d1
         .ok(
             "v2.team.create",
