@@ -642,11 +642,13 @@ export function FleetPanel({
                 data-m3-runner={r.device_id}
                 data-m3-runner-state={h.state}
               >
-                <div className="wv-card-head">
-                  <div className="wv-title">{r.device_id}</div>
-                  <span className={`host-chip ${h.chipClass}`} data-m3="runner-state">
-                    {h.label}
-                  </span>
+                <div className="host-identity-box">
+                  <div className="host-identity-head">
+                    <strong data-m3="runner-id">{r.device_id}</strong>
+                    <span className={`host-chip ${h.chipClass}`} data-m3="runner-state">
+                      {h.label}
+                    </span>
+                  </div>
                 </div>
                 <div className="wv-tags">
                   <span className="wv-tag">
@@ -853,6 +855,13 @@ export function FleetPanel({
             <span className="host-chip host-pending">纯 Home 协调模式：仅派发至远端 Runner</span>
           </div>
         )}
+        {/* The closed menus cut long IDs short; this is where the target is checked. */}
+        <dl className="host-identity-box host-fields" data-m3="dispatch-target">
+          <dt>执行机</dt>
+          <dd data-m3="target-runner">{pinnedRunner || "自动路由（未指名）"}</dd>
+          <dt>独立验证机</dt>
+          <dd data-m3="target-verifier">{verifierRunner || "未指定"}</dd>
+        </dl>
         <div className="wv-actions">
           <label className="wv-check">
             <input
@@ -873,7 +882,7 @@ export function FleetPanel({
           </button>
         </div>
         {lastSubmitMsg && (
-          <div className="wv-note" data-m3="last-submit">
+          <div className="host-note" data-m3="last-submit">
             {lastSubmitMsg}
           </div>
         )}
@@ -914,19 +923,21 @@ export function FleetPanel({
                   );
                 })}
               </ol>
-              <dl className="wv-kv">
-                <dt>会话</dt>
-                <dd>{t.session}</dd>
+              <dl className="host-identity-box host-fields">
                 <dt>执行机</dt>
-                <dd>{t.assigned_runner ?? "待分配"}</dd>
+                <dd data-m3="assigned-runner">{t.assigned_runner ?? "待分配"}</dd>
                 {t.verifier_runner && (
                   <>
                     <dt>验证机</dt>
-                    <dd>{t.verifier_runner}</dd>
+                    <dd data-m3="task-verifier">{t.verifier_runner}</dd>
                   </>
                 )}
                 <dt>路由理由</dt>
                 <dd data-m3="routing-reason">{t.routing_reason || "—"}</dd>
+              </dl>
+              <dl className="wv-kv">
+                <dt>会话</dt>
+                <dd>{t.session}</dd>
                 {t.verification_status && (
                   <>
                     <dt>验证状态</dt>

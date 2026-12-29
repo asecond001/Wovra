@@ -1616,6 +1616,12 @@
   user-select: text;
 }
 
+/* Inherited otherwise, and the panel's scrollbars follow the theme. */
+.wv .host-pre,
+.wv .host-input {
+  scrollbar-color: #7d9ab8 #0d1a2b;
+}
+
 .wv .host-code-box {
   flex-direction: column;
   align-items: center;
