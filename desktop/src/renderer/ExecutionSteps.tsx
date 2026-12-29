@@ -7,9 +7,31 @@ export interface ExecutionStepItem {
   tone?: "ok" | "info" | "warn" | "danger";
 }
 
-/** Builds structured execution step metadata from a V2Turn without inventing synthetic facts. */
-export function buildTurnSteps(turn: V2Turn): ExecutionStepItem[] {
-  const steps: ExecutionStepItem[] = [];
+const PHASE_LABELS: Record<V2Turn["status"], string> = {
+  queued: "已入队等待执行",
+  awaiting_approval: "等待 Host 安全审批",
+  running: "本机引擎执行中",
+  completed: "轮次已完成",
+  failed: "轮次执行失败",
+  cancelled: "轮次已取消",
+};
+
+/** Builds structured execution step metadata from a V2Turn without inventing synthetic tool logs. */
+export function buildTurnSteps(turn: V2Turn, changedFiles: string[] = []): ExecutionStepItem[] {
+  const steps: ExecutionStepItem[] = [
+    {
+      label: "轮次阶段",
+      detail: PHASE_LABELS[turn.status],
+      tone:
+        turn.status === "completed"
+          ? "ok"
+          : turn.status === "failed"
+            ? "danger"
+            : turn.status === "awaiting_approval"
+              ? "warn"
+              : "info",
+    },
+  ];
   if (turn.harness || turn.model) {
     steps.push({
       label: "运行引擎",
@@ -33,9 +55,18 @@ export function buildTurnSteps(turn: V2Turn): ExecutionStepItem[] {
   }
   if (turn.graph_id) {
     steps.push({
-      label: "执行任务图",
+      label: "关联任务图",
       detail: turn.graph_id,
       tone: turn.status === "completed" ? "ok" : turn.status === "failed" ? "danger" : "info",
+    });
+  }
+  if (changedFiles.length > 0) {
+    const shown = changedFiles.slice(0, 3).join("、");
+    const more = changedFiles.length > 3 ? ` 等 ${changedFiles.length} 项` : "";
+    steps.push({
+      label: "当前工作区改动",
+      detail: `${shown}${more}`,
+      tone: "info",
     });
   }
   if (turn.finished_at_ms !== null && turn.created_at_ms > 0) {
@@ -51,24 +82,29 @@ export function buildTurnSteps(turn: V2Turn): ExecutionStepItem[] {
 
 /**
  * Collapsible execution process group capsule (collapsed by default, GPU-only disclosure motion).
+ * Honestly labels its data source (local turn ledger / Git snapshot) without fabricating tool logs.
  */
 export function ExecutionSteps({
   turn,
+  changedFiles = [],
   onOpenHandoff,
   onOpenGraph,
+  onOpenDiff,
 }: {
   turn: V2Turn;
+  changedFiles?: string[];
   onOpenHandoff?: (handoffId: string) => void;
   onOpenGraph?: (graphId: string) => void;
+  onOpenDiff?: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const steps = buildTurnSteps(turn);
+  const steps = buildTurnSteps(turn, changedFiles);
   if (steps.length === 0) return null;
 
   const isRunning = turn.status === "running" || turn.status === "queued";
   const summaryLabel = isRunning
     ? `正在执行 · ${turn.harness ?? "引擎"}${turn.model ? ` · ${turn.model}` : ""}`
-    : `执行过程 · ${steps.length} 项记录`;
+    : `执行过程 · ${PHASE_LABELS[turn.status]} · ${steps.length} 项记录`;
 
   return (
     <div className="exec-steps" data-exec-steps={turn.turn_id}>
@@ -99,6 +135,9 @@ export function ExecutionSteps({
               <span className="exec-step-detail">{s.detail}</span>
             </div>
           ))}
+          <div className="exec-step-source">
+            数据来源：wovrad 轮次记录{changedFiles.length > 0 ? " + 当前项目 Git 快照" : ""}（非细粒度工具流）
+          </div>
           <div className="exec-steps-actions">
             {turn.handoff_id && onOpenHandoff && (
               <button
@@ -116,6 +155,15 @@ export function ExecutionSteps({
                 onClick={() => onOpenGraph(turn.graph_id!)}
               >
                 查看 Worker 变更
+              </button>
+            )}
+            {changedFiles.length > 0 && onOpenDiff && (
+              <button
+                type="button"
+                className="ghost v2-xs-btn"
+                onClick={onOpenDiff}
+              >
+                查看工作区 Diff
               </button>
             )}
           </div>

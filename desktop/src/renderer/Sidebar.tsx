@@ -24,6 +24,8 @@ function relativeTime(ms: number | null | undefined): string {
 
 export function Sidebar({
   collapsed,
+  closing = false,
+  widthPx = 264,
   projects,
   sessions,
   activeSessionId,
@@ -43,6 +45,8 @@ export function Sidebar({
   onOpenSettings,
 }: {
   collapsed: boolean;
+  closing?: boolean;
+  widthPx?: number;
   projects: V2Project[];
   sessions: V2Session[];
   activeSessionId: string;
@@ -98,6 +102,8 @@ export function Sidebar({
       className="cindy-sidebar workbench-sidebar-wrap"
       data-sidebar="true"
       data-collapsed={collapsed ? "true" : "false"}
+      data-closing={closing ? "true" : "false"}
+      style={{ width: `${widthPx}px` }}
       aria-label="项目与对话导航"
     >
       <div className="sidebar-actions">

@@ -37,20 +37,44 @@
 /* 2. Sidebar & right drawer GPU glide */
 .workbench-sidebar-wrap {
   will-change: transform, opacity;
-  transition:
-    transform var(--dur-layout) var(--ease-out-expo),
-    opacity var(--dur-ui) var(--ease-out-expo);
+  animation: wv-sidebar-in var(--dur-layout) var(--ease-out-expo) both;
 }
 
-.workbench-sidebar-wrap[data-collapsed="true"] {
-  opacity: 0;
-  transform: translate3d(-12px, 0, 0);
+.workbench-sidebar-wrap[data-closing="true"] {
+  animation: wv-sidebar-out var(--dur-exit) var(--ease-exit) both;
   pointer-events: none;
+}
+
+@keyframes wv-sidebar-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes wv-sidebar-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
+  }
 }
 
 .workbench-drawer-wrap {
   will-change: transform, opacity;
   animation: wv-drawer-in var(--dur-layout) var(--ease-out-expo) both;
+}
+
+.workbench-drawer-wrap[data-closing="true"] {
+  animation: wv-drawer-out var(--dur-exit) var(--ease-exit) both;
+  pointer-events: none;
 }
 
 @keyframes wv-drawer-in {
@@ -61,6 +85,17 @@
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes wv-drawer-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(18px, 0, 0);
   }
 }
 
@@ -204,26 +239,18 @@
   }
 }
 
-[data-reduce-motion="true"] .status-pulse,
-[data-reduce-motion="true"] .motion-dialog,
-[data-reduce-motion="true"] .motion-backdrop,
-[data-reduce-motion="true"] .motion-popover,
-[data-reduce-motion="true"] .motion-disclosure-panel,
-[data-reduce-motion="true"] .workbench-drawer-wrap {
-  animation: none !important;
-  transition: none !important;
+[data-reduce-motion="true"] *,
+[data-reduce-motion="true"] *::before,
+[data-reduce-motion="true"] *::after {
+  animation-duration: 0ms !important;
+  transition-duration: 0ms !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .status-pulse,
-  .tl-enter,
-  .motion-dialog,
-  .motion-backdrop,
-  .motion-popover,
-  .motion-disclosure-panel,
-  .workbench-drawer-wrap,
-  .motion-indicator {
-    animation: none !important;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
     transition-duration: 0ms !important;
   }
 }

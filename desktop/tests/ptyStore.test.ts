@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { plainText, PtyStore } from "../src/renderer/ptyStore";
+import { clampPtySize } from "../src/renderer/TerminalPanel";
 import type { V2PtyInfo, V2PushEvent } from "../src/shared/types";
 
 const settle = () => new Promise((r) => setImmediate(r));
@@ -212,4 +213,35 @@ test("control sequences are not shown as text", () => {
   assert.equal(plainText("10%\r50%\r100%\r\ndone\r\n"), "100%\ndone\n");
   assert.equal(plainText("lx\bs"), "ls");
   assert.equal(plainText("cut off \u001b[3"), "cut off ");
+});
+
+test("gap banner stays until resync succeeds and clampPtySize matches IPC bounds (P2 #14)", async () => {
+  let failAttach = false;
+  const pty = { pty_id: "p1", project_id: "alpha", alive: true, shell: "sh", cwd: "/a", cols: 80, rows: 24 } as V2PtyInfo;
+  const store = new PtyStore({
+    list: async () => ({ ptys: [pty] }),
+    attach: async () => {
+      if (failAttach) throw new Error("transient attach failure");
+      return { pty, scrollback_b64: b64("ok\n"), end_offset: 3 };
+    },
+  });
+  await store.opened("alpha", pty);
+  store.handle(event("stream.interrupted", {}));
+  assert.ok(store.view("alpha")?.gapBanner);
+
+  // stream.ready with failing attach MUST keep an explicit gap banner
+  failAttach = true;
+  store.handle(event("stream.ready", {}));
+  await settle();
+  await settle();
+  assert.ok(store.view("alpha")?.gapBanner);
+
+  // Once sync/attach succeeds cleanly, gap banner clears
+  failAttach = false;
+  await store.sync();
+  assert.equal(store.view("alpha")?.gapBanner, null);
+
+  assert.deepEqual(clampPtySize(5, 1), { cols: 20, rows: 5 });
+  assert.deepEqual(clampPtySize(999, 500), { cols: 400, rows: 200 });
+  assert.deepEqual(clampPtySize(120, 32), { cols: 120, rows: 32 });
 });

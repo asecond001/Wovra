@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   app,
   BrowserWindow,
@@ -21,6 +21,11 @@ export const ENTRY_URL = `${WOVRA_SCHEME}://${WOVRA_HOST}/index.html`;
 
 const STRICT_CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'";
+
+/** Builds the strict CSP header/meta with a per-response 128-bit style nonce (no unsafe-inline). */
+function strictCspWithStyleNonce(nonce: string): string {
+  return STRICT_CSP.replace("style-src 'self'", `style-src 'self' 'nonce-${nonce}'`);
+}
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -117,6 +122,25 @@ export function registerWovraProtocol(): void {
     }
     const ext = path.extname(realTarget).toLowerCase();
     const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+    if (ext === ".html") {
+      // Mint a fresh per-response cryptographic nonce so bundled CM6 / xterm style elements
+      // work under strict CSP without ever enabling 'unsafe-inline'.
+      const nonce = randomBytes(16).toString("base64");
+      const csp = strictCspWithStyleNonce(nonce);
+      const html = fs
+        .readFileSync(realTarget, "utf8")
+        .replace(/style-src 'self'/g, `style-src 'self' 'nonce-${nonce}'`)
+        .replace("</head>", `  <meta name="wovra-style-nonce" content="${nonce}" />\n  </head>`);
+      return new Response(request.method === "HEAD" ? null : html, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          "Content-Security-Policy": csp,
+          "Content-Type": contentType,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
     const body = request.method === "HEAD" ? null : fs.readFileSync(realTarget);
     return new Response(body, {
       status: 200,

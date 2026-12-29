@@ -156,8 +156,9 @@ export class PtyStore {
         this.append(e, "\n[输出流已中断，正在重新连接…]\n");
       }
     } else if (ev.kind === "stream.ready") {
-      for (const e of this.alive()) {
-        if (e.view.gapBanner) this.show(e, { gapBanner: null });
+      // Only clear gap banners after resyncing scrollback succeeds cleanly.
+      if (this.alive().some((e) => e.view.gapBanner !== null)) {
+        void this.sync().catch(() => undefined);
       }
     } else if (ev.kind === "stream.gap") {
       const why =
@@ -256,9 +257,16 @@ export class PtyStore {
         this.append(entry, entry.decoder.decode(fresh, { stream: true }));
       }
       if (!got.pty.alive) this.ended.add(got.pty.pty_id);
-      this.show(entry, { pty: this.current(got.pty) });
+      this.show(entry, {
+        pty: this.current(got.pty),
+        gapBanner: missing ? "更早的终端输出已不可用，以下为最新缓冲" : null,
+      });
     } catch {
-      // It ended meanwhile, which its exit event or the next sync says.
+      // Preserve explicit gap state and reset decoder so partial UTF-8 sequences cannot corrupt later output.
+      entry.decoder = new TextDecoder();
+      if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
+        this.show(entry, { gapBanner: "终端滚动缓冲同步失败，可能存在输出缺口" });
+      }
     }
     entry.waiting = null;
     for (const w of waiting) {

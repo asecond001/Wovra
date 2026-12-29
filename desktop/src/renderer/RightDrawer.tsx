@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useSlidingIndicator } from "./motion";
 
 export type DrawerTab = "diff" | "workers" | "terminal" | "plugin";
@@ -14,6 +14,9 @@ export function RightDrawer({
   open,
   activeTab,
   widthPx,
+  maxWidthPx,
+  overlay = false,
+  reduceMotion = false,
   diffCount,
   workerCount,
   onSelectTab,
@@ -24,6 +27,9 @@ export function RightDrawer({
   open: boolean;
   activeTab: DrawerTab;
   widthPx: number;
+  maxWidthPx: number;
+  overlay?: boolean;
+  reduceMotion?: boolean;
   diffCount: number;
   workerCount: number;
   onSelectTab: (tab: DrawerTab) => void;
@@ -32,13 +38,38 @@ export function RightDrawer({
   renderBody: (tab: DrawerTab) => ReactNode;
 }) {
   const tabsRef = useRef<HTMLDivElement | null>(null);
-  const indicator = useSlidingIndicator(tabsRef, `${open}:${activeTab}`);
+  const indicator = useSlidingIndicator(tabsRef, `${open}:${activeTab}:${widthPx}`);
   const draggingRef = useRef(false);
+
+  // P2 #15: Mounted exit animation lifecycle (instant unmount when reduceMotion is true).
+  const [rendered, setRendered] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+    if (!rendered) return;
+    if (reduceMotion) {
+      setRendered(false);
+      setClosing(false);
+      return;
+    }
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setClosing(false);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [open, reduceMotion, rendered]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       if (!draggingRef.current) return;
-      const next = Math.max(340, Math.min(760, window.innerWidth - e.clientX));
+      const clampedMax = Math.max(300, Math.min(760, maxWidthPx));
+      const next = Math.max(300, Math.min(clampedMax, window.innerWidth - e.clientX));
       onResizeWidth(Math.round(next));
     };
     const onUp = () => {
@@ -54,16 +85,20 @@ export function RightDrawer({
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [onResizeWidth]);
+  }, [onResizeWidth, maxWidthPx]);
 
-  if (!open) return null;
+  if (!rendered) return null;
+
+  const clampedWidth = Math.max(300, Math.min(widthPx, Math.max(300, maxWidthPx)));
 
   return (
     <aside
       className="right-drawer workbench-drawer-wrap"
       data-right-drawer="true"
       data-drawer-tab={activeTab}
-      style={{ width: `${widthPx}px` }}
+      data-overlay={overlay ? "true" : "false"}
+      data-closing={closing ? "true" : "false"}
+      style={{ width: `${clampedWidth}px` }}
       aria-label="右侧上下文抽屉"
     >
       <div

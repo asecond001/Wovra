@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type {
   LayoutConfig,
   M1Overview,
@@ -91,14 +91,18 @@ export function SettingsModal({
 }) {
   const [m2PendingCount, setM2PendingCount] = useState(0);
   const [closing, setClosing] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeTimerRef = useRef(0);
 
   const requestClose = () => {
+    window.clearTimeout(closeTimerRef.current);
     if (reduceMotion) {
       onClose();
       return;
     }
     setClosing(true);
-    window.setTimeout(() => {
+    closeTimerRef.current = window.setTimeout(() => {
       setClosing(false);
       onClose();
     }, 150);
@@ -106,17 +110,41 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) {
+      window.clearTimeout(closeTimerRef.current);
       setClosing(false);
       return;
     }
+    requestAnimationFrame(() => {
+      const activeTabEl = dialogRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      (activeTabEl ?? closeBtnRef.current)?.focus();
+    });
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         requestClose();
+      } else if (e.key === "Tab" && dialogRef.current) {
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(closeTimerRef.current);
+      window.removeEventListener("keydown", onKey);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, reduceMotion]);
 
@@ -299,6 +327,7 @@ export function SettingsModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="settings-modal motion-dialog"
         role="dialog"
         aria-modal="true"
@@ -342,6 +371,7 @@ export function SettingsModal({
           <div className="settings-content-head">
             <strong>{SETTINGS_NAV.find((n) => n.id === activeTab)?.label}</strong>
             <button
+              ref={closeBtnRef}
               type="button"
               className="ghost"
               data-action="close-settings"

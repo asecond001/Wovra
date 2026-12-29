@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import { withScopedStyleNonce } from "./cspNonce";
 import { errorText } from "./errors";
 import { useIme } from "./ime";
 import { useSlidingIndicator } from "./motion";
@@ -11,6 +12,37 @@ import "./panels.css";
 const MAX_LINES = 200;
 const WELCOME = "Wovra 工作区终端：只执行固定的只读 / 工作区安全命令，不经过 shell。";
 const NO_PROJECT = "";
+
+/** Must match `desktop/src/main/ipc.ts` v2PtyResize bounds (`20..400` cols, `5..200` rows). */
+export const PTY_MIN_COLS = 20;
+export const PTY_MAX_COLS = 400;
+export const PTY_MIN_ROWS = 5;
+export const PTY_MAX_ROWS = 200;
+
+export function clampPtySize(cols: number, rows: number): { cols: number; rows: number } {
+  return {
+    cols: Math.min(PTY_MAX_COLS, Math.max(PTY_MIN_COLS, Math.round(cols))),
+    rows: Math.min(PTY_MAX_ROWS, Math.max(PTY_MIN_ROWS, Math.round(rows))),
+  };
+}
+
+/** Reads visible + scrollback text directly from xterm.js's active buffer. */
+function readXtermBufferText(term: Terminal): string {
+  const buf = term.buffer.active;
+  const lines: string[] = [];
+  for (let i = 0; i < buf.length; i++) {
+    const line = buf.getLine(i);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && lines.length > 0) {
+      lines[lines.length - 1] += text;
+    } else {
+      lines.push(text);
+    }
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines.join("\n");
+}
 
 export interface TerminalState {
   lines: string[];
@@ -124,35 +156,29 @@ export function TerminalPanel({
   const outRef = useRef<HTMLDivElement | null>(null);
   const xtermHostRef = useRef<HTMLDivElement | null>(null);
   const xtermRef = useRef<Terminal | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const tabIndicator = useSlidingIndicator(tabsRef, mode);
 
   // Always the terminal of the project on screen. There is no way to reach another one's.
   const view = useSyncExternalStore(ptys.subscribe, () => ptys.view(projectId));
-  const pty = view?.pty ?? null;
-  const raw = view?.text ?? "";
+  const pty = view && view.pty.project_id === projectId ? view.pty : null;
+  const activePtyId = pty?.pty_id ?? null;
+  const activeResetGen = pty ? (view?.resetGen ?? 0) : 0;
+  const raw = pty ? (view?.text ?? "") : "";
+  const totalChars = pty ? (view?.totalChars ?? 0) : 0;
+  const ptyAlive = Boolean(pty?.alive);
   const ptyOutput = useMemo(() => plainText(raw), [raw]);
 
-  // Ref snapshot so xterm event callbacks always verify live project isolation.
-  const activeCtxRef = useRef<{ projectId: string | null; ptyId: string | null; alive: boolean }>({
-    projectId: null,
-    ptyId: null,
-    alive: false,
-  });
-  activeCtxRef.current = {
-    projectId,
-    ptyId: pty && pty.project_id === projectId ? pty.pty_id : null,
-    alive: Boolean(pty?.alive && pty.project_id === projectId),
-  };
+  // Ref for live alive status ONLY (never swaps projectId/ptyId across instances!).
+  const aliveRef = useRef(ptyAlive);
+  aliveRef.current = ptyAlive;
 
-  // Tracks what has already been written into the mounted xterm instance.
-  const writtenRef = useRef<{
-    projectId: string | null;
-    ptyId: string | null;
-    resetGen: number;
-    totalChars: number;
-  }>({ projectId: null, ptyId: null, resetGen: -1, totalChars: 0 });
+  // Snapshot of initial buffer at the moment a new `(projectId, activePtyId, activeResetGen)` mounts.
+  const initialRawRef = useRef({ raw, totalChars });
+  initialRawRef.current = { raw, totalChars };
+
+  // Tracks what has already been written into the currently mounted xterm instance.
+  const writtenCharsRef = useRef(0);
 
   // Half a command typed for one project must not be sent to another.
   useEffect(() => {
@@ -168,11 +194,21 @@ export function TerminalPanel({
     }
   }, [mode, terminal.lines]);
 
-  // Mount & manage the real xterm.js canvas when in PTY mode.
+  // Strict `(projectId, activePtyId, activeResetGen)` xterm lifecycle:
+  // switching projects, spawning a new PTY, or clearing ALWAYS disposes the old Terminal
+  // and creates a fresh isolated instance with immutable `(boundProjectId, boundPtyId)`.
   useEffect(() => {
     if (mode !== "pty") return;
     const host = xtermHostRef.current;
     if (!host) return;
+
+    const boundProjectId = projectId;
+    const boundPtyId = activePtyId;
+    let disposed = false;
+    let replaying = false;
+    let resizeTimer = 0;
+    let retryTimer = 0;
+    let rafId = 0;
 
     const term = new Terminal({
       convertEol: true,
@@ -188,107 +224,97 @@ export function TerminalPanel({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    term.open(host);
-
+    // Attach document's per-response CSP nonce ONLY while xterm creates its style tags.
+    withScopedStyleNonce(() => {
+      term.open(host);
+    });
     xtermRef.current = term;
-    fitRef.current = fit;
-    writtenRef.current = { projectId: null, ptyId: null, resetGen: -1, totalChars: 0 };
+
+    const sendResize = (cols: number, rows: number, attempt = 0) => {
+      if (disposed || !aliveRef.current || !boundProjectId || !boundPtyId) return;
+      const clamped = clampPtySize(cols, rows);
+      void window.wovra
+        .v2PtyResize(boundPtyId, boundProjectId, clamped.cols, clamped.rows)
+        .catch(() => {
+          if (!disposed && aliveRef.current && attempt < 1) {
+            retryTimer = window.setTimeout(() => sendResize(cols, rows, attempt + 1), 180);
+          }
+        });
+    };
 
     const safeFitAndResize = () => {
+      if (disposed) return;
       try {
-        fit.fit();
+        withScopedStyleNonce(() => fit.fit());
       } catch {
         return;
       }
-      const ctx = activeCtxRef.current;
-      if (ctx.alive && ctx.projectId && ctx.ptyId && term.cols > 1 && term.rows > 1) {
-        void window.wovra
-          .v2PtyResize(ctx.ptyId, ctx.projectId, term.cols, term.rows)
-          .catch(() => undefined);
-      }
+      sendResize(term.cols, term.rows);
     };
 
+    // Replay initial scrollback for THIS `(boundProjectId, boundPtyId)` while suppressing onData echo.
+    const snap = initialRawRef.current;
+    writtenCharsRef.current = snap.totalChars;
+    if (snap.raw) {
+      replaying = true;
+      term.write(snap.raw, () => {
+        replaying = false;
+      });
+    } else {
+      const hint =
+        boundProjectId === null
+          ? "\x1b[2m先在左侧选择一个项目。\x1b[0m"
+          : "\x1b[2m点击「启动 Shell」在这个项目的目录里打开交互式终端。切到别的项目时它会继续运行。\x1b[0m";
+      term.write(hint);
+    }
+
+    // Input closure is immutably bound to `(boundProjectId, boundPtyId)` and suppressed during replay.
     const dataSub = term.onData((data) => {
-      const ctx = activeCtxRef.current;
-      if (!ctx.alive || !ctx.projectId || !ctx.ptyId) return;
+      if (disposed || replaying || !aliveRef.current || !boundProjectId || !boundPtyId) return;
       void window.wovra
-        .v2PtyWrite(ctx.ptyId, ctx.projectId, encodeBase64(data))
-        .catch((err) => setPtyError(`没有写入：${errorText(err)}`));
+        .v2PtyWrite(boundPtyId, boundProjectId, encodeBase64(data))
+        .catch((err) => {
+          if (!disposed) setPtyError(`没有写入：${errorText(err)}`);
+        });
     });
 
-    let resizeTimer = 0;
     const ro = new ResizeObserver(() => {
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(safeFitAndResize, 60);
     });
     ro.observe(host);
-    requestAnimationFrame(safeFitAndResize);
+    rafId = window.requestAnimationFrame(safeFitAndResize);
 
     return () => {
+      disposed = true;
       window.clearTimeout(resizeTimer);
+      window.clearTimeout(retryTimer);
+      window.cancelAnimationFrame(rafId);
       ro.disconnect();
       dataSub.dispose();
       term.dispose();
-      xtermRef.current = null;
-      fitRef.current = null;
+      if (xtermRef.current === term) xtermRef.current = null;
+      host.replaceChildren();
     };
-  }, [mode]);
+  }, [mode, projectId, activePtyId, activeResetGen]);
 
-  // Incrementally stream raw ANSI output from PtyStore into xterm.js, strictly per project.
+  // Append only incremental deltas into the currently mounted `(projectId, activePtyId, activeResetGen)` instance.
   useEffect(() => {
-    if (mode !== "pty") return;
+    if (mode !== "pty" || !activePtyId) return;
     const term = xtermRef.current;
     if (!term) return;
-
-    const ptyId = pty && pty.project_id === projectId ? pty.pty_id : null;
-    const resetGen = view?.resetGen ?? 0;
-    const totalChars = view?.totalChars ?? 0;
-    const prev = writtenRef.current;
-
-    if (
-      prev.projectId !== projectId ||
-      prev.ptyId !== ptyId ||
-      prev.resetGen !== resetGen ||
-      totalChars < prev.totalChars
-    ) {
-      term.reset();
-      if (raw) {
-        term.write(raw);
-      } else {
-        const hint =
-          projectId === null
-            ? "\x1b[2m先在左侧选择一个项目。\x1b[0m"
-            : "\x1b[2m点击「启动 Shell」在这个项目的目录里打开交互式终端。切到别的项目时它会继续运行。\x1b[0m";
-        term.write(hint);
-      }
-      writtenRef.current = { projectId, ptyId, resetGen, totalChars };
-      // Fit and sync PTY size once a newly opened PTY binds to xterm.
-      if (pty?.alive && projectId && ptyId) {
-        try {
-          fitRef.current?.fit();
-          if (term.cols > 1 && term.rows > 1) {
-            void window.wovra
-              .v2PtyResize(ptyId, projectId, term.cols, term.rows)
-              .catch(() => undefined);
-          }
-        } catch {
-          // ignore fit while hidden
-        }
-      }
-      return;
+    const prevChars = writtenCharsRef.current;
+    if (totalChars <= prevChars) return;
+    const delta = totalChars - prevChars;
+    writtenCharsRef.current = totalChars;
+    if (delta <= raw.length) {
+      term.write(raw.slice(raw.length - delta));
+    } else {
+      // Burst exceeded store ring buffer: rewrite latest ring contents cleanly.
+      term.clear();
+      term.write(raw);
     }
-
-    if (totalChars > prev.totalChars) {
-      const delta = totalChars - prev.totalChars;
-      if (delta <= raw.length) {
-        term.write(raw.slice(raw.length - delta));
-      } else {
-        term.reset();
-        term.write(raw);
-      }
-      writtenRef.current = { projectId, ptyId, resetGen, totalChars };
-    }
-  }, [mode, projectId, pty, raw, view?.resetGen, view?.totalChars]);
+  }, [mode, activePtyId, raw, totalChars]);
 
   const submit = () => {
     if (terminal.running || !input.trim()) return;
@@ -301,11 +327,14 @@ export function TerminalPanel({
     setPtyBusy(true);
     setPtyError(null);
     try {
-      const cols = Math.max(40, xtermRef.current?.cols ?? 120);
-      const rows = Math.max(10, xtermRef.current?.rows ?? 32);
-      const res = await window.wovra.v2PtySpawn({ project_id: projectId, cols, rows });
+      const sized = clampPtySize(xtermRef.current?.cols ?? 120, xtermRef.current?.rows ?? 32);
+      const res = await window.wovra.v2PtySpawn({
+        project_id: projectId,
+        cols: sized.cols,
+        rows: sized.rows,
+      });
       await ptys.opened(projectId, res.pty);
-      xtermRef.current?.focus();
+      requestAnimationFrame(() => xtermRef.current?.focus());
     } catch (err) {
       setPtyError(`终端没有启动：${errorText(err)}`);
     } finally {
@@ -338,20 +367,33 @@ export function TerminalPanel({
 
   const copyAllPty = () => {
     const term = xtermRef.current;
-    let text = ptyOutput;
-    if (term) {
-      term.selectAll();
-      const selected = term.getSelection();
-      if (selected) text = selected;
-      term.clearSelection();
+    const text = term ? readXtermBufferText(term) : ptyOutput;
+    const markCopied = () => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    };
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "true");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        if (ok) markCopied();
+      } catch {
+        // Ignore clipboard failure when OS denies access.
+      }
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(markCopied, fallbackCopy);
+    } else {
+      fallbackCopy();
     }
-    void navigator.clipboard?.writeText(text).then(
-      () => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1400);
-      },
-      () => undefined
-    );
   };
 
   return (
@@ -497,26 +539,18 @@ export function TerminalPanel({
             className="xterm-stage"
             data-pty-engine="xterm"
             data-pty-project={pty?.project_id ?? ""}
-            data-pty-alive={String(Boolean(pty?.alive))}
+            data-pty-id={activePtyId ?? ""}
+            data-pty-alive={String(ptyAlive)}
             onClick={() => xtermRef.current?.focus()}
           >
             <div className="xterm-host" ref={xtermHostRef} />
-            {/* Screen-reader & plain-text mirror synced strictly to the active project's PTY */}
-            <pre
-              className="sr-only v2-pty-pre"
-              aria-live="off"
-              data-pty-project={pty?.project_id ?? ""}
-              data-pty-alive={String(Boolean(pty?.alive))}
-            >
-              {ptyOutput}
-            </pre>
           </div>
           <div className="terminal-input-row">
             <span className="wv-prompt">&gt;</span>
             <input
               data-input="pty-terminal"
               aria-label="PTY 输入"
-              disabled={!pty?.alive}
+              disabled={!ptyAlive}
               value={ptyInput}
               onChange={(e) => setPtyInput(e.target.value)}
               {...ptyIme.handlers}
@@ -524,7 +558,7 @@ export function TerminalPanel({
                 if (ptyIme.isSubmit(e)) void sendPtyLine();
               }}
               placeholder={
-                pty?.alive
+                ptyAlive
                   ? "可直接点击上方终端键入，或在此输入命令行回车发送…"
                   : "请先启动 Shell"
               }
@@ -533,7 +567,7 @@ export function TerminalPanel({
               type="button"
               className="wv-btn wv-sm"
               data-action="pty-send"
-              disabled={!pty?.alive}
+              disabled={!ptyAlive}
               onClick={() => void sendPtyLine()}
             >
               发送

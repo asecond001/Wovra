@@ -343,7 +343,7 @@
   font: 500 12px/1.4 var(--wv-ui);
   box-shadow: none;
   cursor: pointer;
-  transition: background-color 0.12s, border-color 0.12s;
+  transition: opacity var(--dur-micro, 120ms) ease;
 }
 
 .wv .wv-btn:hover:not(:disabled) {
@@ -456,7 +456,7 @@
   color: var(--wv-fg);
   font: 400 12.5px/1.5 var(--wv-ui);
   text-overflow: ellipsis;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: opacity var(--dur-micro, 120ms) ease;
 }
 
 .wv textarea.wv-input {
@@ -583,7 +583,7 @@
   border: solid var(--wv-muted);
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(-45deg);
-  transition: transform 0.12s;
+  transition: transform var(--dur-micro, 120ms) var(--ease-out-expo, ease);
 }
 
 .wv details[open] > summary::before {
@@ -640,7 +640,7 @@
   font: 400 12px/1.45 var(--wv-ui);
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.12s, border-color 0.12s;
+  transition: opacity var(--dur-micro, 120ms) ease;
 }
 
 .wv .wv-row:hover {

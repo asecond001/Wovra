@@ -5,7 +5,9 @@ import {
   buildMentionCandidates,
   detectMentionTrigger,
   parseSlashModelCommand,
+  stripSlashModelLine,
 } from "../src/renderer/composerMentions";
+import { isImeComposing } from "../src/renderer/ime";
 import type { V2ModelAlias, V2RuntimeCatalog } from "../src/shared/types";
 
 const ALIASES: V2ModelAlias[] = [
@@ -84,4 +86,21 @@ test("parses /model trigger and resolves alias or model_id", () => {
   assert.equal(byModel?.matchedModel?.effort, "high");
 
   assert.equal(parseSlashModelCommand("普通消息", catalog), null);
+
+  // Line-1 `/model` with trailing unsent draft preserves subsequent lines (P1 #7)
+  const multi = parseSlashModelCommand("/model neon\n帮我重构 App.tsx", catalog);
+  assert.equal(multi?.matchedAlias?.alias, "neon");
+  assert.equal(multi?.restText, "帮我重构 App.tsx");
+  assert.equal(stripSlashModelLine("/model neon\n帮我重构 App.tsx"), "帮我重构 App.tsx");
+
+  // `/model` on line 2 is NOT treated as a slash command
+  assert.equal(parseSlashModelCommand("普通正文\n/model neon", catalog), null);
+  assert.equal(detectMentionTrigger("普通正文\n/model ne", 14), null);
+});
+
+test("IME composition guard blocks all 3 composition signals consistently (P1 #8)", () => {
+  assert.equal(isImeComposing({ nativeEvent: { isComposing: true, keyCode: 13 } as KeyboardEvent }, false), true);
+  assert.equal(isImeComposing({ nativeEvent: { isComposing: false, keyCode: 229 } as KeyboardEvent }, false), true);
+  assert.equal(isImeComposing({ nativeEvent: { isComposing: false, keyCode: 13 } as KeyboardEvent }, true), true);
+  assert.equal(isImeComposing({ nativeEvent: { isComposing: false, keyCode: 13 } as KeyboardEvent }, false), false);
 });

@@ -21,20 +21,22 @@ export interface MentionCandidate {
 
 /**
  * Detects whether the cursor is currently inside an `@alias`/`@file` mention
- * or a `/model <query>` slash command at the start of the composer.
+ * or a line-1 `/model <query>` slash command (never triggers on later lines).
  */
 export function detectMentionTrigger(text: string, cursor: number): MentionTrigger | null {
   const before = text.slice(0, cursor);
 
-  // `/model` or `/model <query>` when it's the sole command being typed
-  const slashMatch = /^\/model(?:\s+([^\n]*))?$/i.exec(before);
-  if (slashMatch) {
-    return {
-      kind: "slash-model",
-      start: 0,
-      end: cursor,
-      query: (slashMatch[1] ?? "").trim(),
-    };
+  // Only recognize `/model` when it is at the very start of line 1 (no newline before cursor).
+  if (!before.includes("\n")) {
+    const slashMatch = /^\/model(?:\s+([^\n]*))?$/i.exec(before);
+    if (slashMatch) {
+      return {
+        kind: "slash-model",
+        start: 0,
+        end: cursor,
+        query: (slashMatch[1] ?? "").trim(),
+      };
+    }
   }
 
   // `@query` preceded by start-of-string or whitespace
@@ -87,12 +89,13 @@ export function buildMentionCandidates(
     }
   }
 
-  // Exact prefix matches float to the top
   if (q) {
     out.sort((a, b) => {
-      const aPrefix = a.label.toLowerCase().replace(/^@/, "").startsWith(q) ? 0 : 1;
-      const bPrefix = b.label.toLowerCase().replace(/^@/, "").startsWith(q) ? 0 : 1;
-      if (aPrefix !== bPrefix) return aPrefix - bPrefix;
+      const aNorm = a.label.toLowerCase().replace(/^@/, "");
+      const bNorm = b.label.toLowerCase().replace(/^@/, "");
+      const aExact = aNorm === q ? 0 : aNorm.startsWith(q) ? 1 : 2;
+      const bExact = bNorm === q ? 0 : bNorm.startsWith(q) ? 1 : 2;
+      if (aExact !== bExact) return aExact - bExact;
       return a.kind === b.kind ? a.label.localeCompare(b.label) : a.kind === "alias" ? -1 : 1;
     });
   }
@@ -112,28 +115,47 @@ export function applyMention(
   return { text: next, cursor: head.length + insertText.length };
 }
 
+/**
+ * Strips ONLY the leading `/model ...` command line and preserves any subsequent unsent body lines.
+ */
+export function stripSlashModelLine(text: string): string {
+  const nl = text.indexOf("\n");
+  if (nl === -1) return "";
+  return text.slice(nl + 1);
+}
+
 export interface SlashModelCommand {
   query: string;
+  /** Remaining draft lines after the `/model ...` command line (preserved on switch). */
+  restText: string;
   matchedAlias?: V2ModelAlias;
   matchedModel?: { harness: V2HarnessId; model_id: string; effort?: V2EffortLevel };
 }
 
-/** Parses `/model <target>` submitted in the composer. Returns null for regular messages. */
+/**
+ * Parses a standalone line-1 `/model [target]` command.
+ * Multi-line drafts preserve lines 2+ in `restText` so switching models never wipes unsent text.
+ */
 export function parseSlashModelCommand(
   text: string,
   catalog: V2RuntimeCatalog | null | undefined
 ): SlashModelCommand | null {
-  const trimmed = text.trim();
-  const match = /^\/model(?:\s+(.+))?$/i.exec(trimmed);
+  if (!text) return null;
+  const nl = text.indexOf("\n");
+  const firstLine = (nl === -1 ? text : text.slice(0, nl)).trim();
+  const restText = nl === -1 ? "" : text.slice(nl + 1);
+
+  const match = /^\/model(?:\s+(.+))?$/i.exec(firstLine);
   if (!match) return null;
   const query = (match[1] ?? "").trim().replace(/^@/, "");
-  if (!query) return { query: "" };
+  if (!query) return { query: "", restText };
 
   const qLower = query.toLowerCase();
   const alias = catalog?.aliases.find((a) => a.alias.toLowerCase() === qLower);
   if (alias) {
     return {
       query,
+      restText,
       matchedAlias: alias,
       matchedModel: {
         harness: alias.harness,
@@ -152,6 +174,7 @@ export function parseSlashModelCommand(
   if (model) {
     return {
       query,
+      restText,
       matchedModel: {
         harness: model.harness,
         model_id: model.model_id,
@@ -160,5 +183,5 @@ export function parseSlashModelCommand(
     };
   }
 
-  return { query };
+  return { query, restText };
 }

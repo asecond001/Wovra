@@ -1,56 +1,84 @@
 /**
  * Flat-String Index for Large Diffs (ADR-002 G2: 10 MiB / 100k lines, search p95 <= 100ms).
  *
- * Avoids scanning CodeMirror's B-tree Rope via `SearchCursor` (which takes 290-710ms on 10 MiB).
- * Instead keeps the flat string + precomputed `Int32Array` line start offsets, performs native
- * V8 `String.prototype.indexOf` search, and maps hits to CM6 document offsets & line numbers
- * via binary search in O(log N).
+ * - Normalizes `\r\n` and `\r` to `\n` identically to CodeMirror 6's `Text.of`, while keeping
+ *   the original UTF-8 `byteLength` for exact byte accounting.
+ * - Supports Unicode-safe case-insensitive search (including length-changing characters like `İ`
+ *   → `i\u0307`) via a lazy `lowerToOrig` offset map, while preserving the zero-overhead ASCII
+ *   fast path (~3 ms on 10 MiB).
+ * - Supports high-frequency (> 50,000 hits) match pagination & on-demand continuation so no
+ *   matches are ever lost.
  */
 
 export interface DiffFileAnchor {
   name: string;
-  /** 0-based line index. */
+  /** 0-based line index in normalized text. */
   lineIndex: number;
-  /** Character offset in the flat diff string (matches CM6 doc offset). */
+  /** Character start offset in normalized `index.text` (exact CM6 doc offset). */
   fromOffset: number;
+  /** Exclusive character end offset in normalized `index.text` (start of next file or end). */
+  toOffset: number;
   added: number;
   removed: number;
 }
 
-export interface DiffIndex {
+export interface LowerMap {
   text: string;
-  /** Lazily populated lowercase copy for case-insensitive search. */
-  textLower: string | null;
-  /** UTF-8 byte length. */
+  /** Null when `text` has 1:1 code-unit mapping (pure ASCII / length-preserving). */
+  toOrig: Int32Array | null;
+}
+
+export interface DiffIndex {
+  /** Line-ending normalized text (`\n` only), exact 1:1 match with CM6 doc offsets. */
+  text: string;
+  /** Lazily populated lowercase representation with exact original-offset mapping. */
+  lower: LowerMap | null;
+  /** Original raw UTF-8 byte length (before line-ending normalization). */
   byteLength: number;
-  /** Number of logical lines (trailing LF ends the last line, does not add an empty one). */
+  /** Number of logical lines (a single trailing LF ends the last line). */
   lineCount: number;
-  /** Character start offset of each line (`length === lineCount`). */
+  /** Character start offset of each line in `text` (`length === lineCount`). */
   lineStarts: Int32Array;
   files: DiffFileAnchor[];
   added: number;
   removed: number;
 }
 
+export interface DiffMatchRange {
+  from: number;
+  to: number;
+}
+
 export interface DiffSearchResult {
   query: string;
   caseSensitive: boolean;
-  /** Character offsets of matches in `index.text`. */
-  offsets: number[];
-  /** Total match count (may exceed `offsets.length` only if `maxMatches` cap was hit). */
+  /** Parallel typed arrays of exact `[from, to)` offsets in `index.text`. */
+  froms: Int32Array;
+  tos: Int32Array;
+  /** Number of cached hits (`froms.length`). */
+  count: number;
+  /** Total match count across the whole document (may exceed `count` if `truncated`). */
   totalMatches: number;
+  /** True when `totalMatches > count`; callers can use `findAdjacentMatch` past the cached window. */
+  truncated: boolean;
   /** Elapsed wall time in milliseconds. */
   elapsedMs: number;
 }
 
 const UTF8_ENCODER = new TextEncoder();
 
+/** Normalizes `\r\n` and bare `\r` to `\n`, matching CodeMirror 6's internal document model. */
+export function normalizeDiffLineEndings(rawText: string): string {
+  if (!rawText || !rawText.includes("\r")) return rawText;
+  return rawText.replace(/\r\n?/g, "\n");
+}
+
 /** Builds a flat-string + Int32Array line index and file anchor table in one linear pass. */
 export function buildDiffIndex(rawText: string): DiffIndex {
   if (!rawText) {
     return {
       text: "",
-      textLower: null,
+      lower: null,
       byteLength: 0,
       lineCount: 0,
       lineStarts: new Int32Array(0),
@@ -61,10 +89,10 @@ export function buildDiffIndex(rawText: string): DiffIndex {
   }
 
   const byteLength = UTF8_ENCODER.encode(rawText).length;
-  const effectiveEnd = rawText.endsWith("\n") ? rawText.length - 1 : rawText.length;
+  const text = normalizeDiffLineEndings(rawText);
+  const effectiveEnd = text.endsWith("\n") ? text.length - 1 : text.length;
 
-  // Estimate capacity to avoid frequent TypedArray reallocations on 100k-line diffs.
-  let capacity = Math.max(64, Math.min(250_000, Math.ceil(rawText.length / 48)));
+  let capacity = Math.max(64, Math.min(250_000, Math.ceil(text.length / 48)));
   let starts = new Int32Array(capacity);
   let lineCount = 0;
 
@@ -83,23 +111,26 @@ export function buildDiffIndex(rawText: string): DiffIndex {
     }
     starts[lineCount] = pos;
 
-    const nl = rawText.indexOf("\n", pos);
+    const nl = text.indexOf("\n", pos);
     const lineEnd = nl === -1 || nl > effectiveEnd ? effectiveEnd : nl;
-    const first = rawText.charCodeAt(pos);
+    const first = text.charCodeAt(pos);
 
-    // Fast first-char dispatch avoids substring allocation on >99% of lines.
-    if (first === 100 /* 'd' */ && rawText.startsWith("diff --git ", pos)) {
+    if (first === 100 /* 'd' */ && text.startsWith("diff --git ", pos)) {
       inHunk = false;
-      const line = rawText.slice(pos, lineEnd);
+      if (files.length > 0) {
+        files[files.length - 1].toOffset = pos;
+      }
+      const line = text.slice(pos, lineEnd);
       const bIdx = line.indexOf(" b/");
       files.push({
         name: bIdx !== -1 ? line.slice(bIdx + 3) : line,
         lineIndex: lineCount,
         fromOffset: pos,
+        toOffset: effectiveEnd,
         added: 0,
         removed: 0,
       });
-    } else if (first === 64 /* '@' */ && rawText.charCodeAt(pos + 1) === 64) {
+    } else if (first === 64 /* '@' */ && text.charCodeAt(pos + 1) === 64) {
       inHunk = true;
     } else if (inHunk && first === 43 /* '+' */) {
       added++;
@@ -115,8 +146,8 @@ export function buildDiffIndex(rawText: string): DiffIndex {
   }
 
   return {
-    text: rawText,
-    textLower: null,
+    text,
+    lower: null,
     byteLength,
     lineCount,
     lineStarts: starts.subarray(0, lineCount),
@@ -126,9 +157,56 @@ export function buildDiffIndex(rawText: string): DiffIndex {
   };
 }
 
+/** Lazily constructs a lowercase string + exact original-index map (fast path when lengths match). */
+function getLowerMap(index: DiffIndex): LowerMap {
+  if (index.lower) return index.lower;
+  const orig = index.text;
+  const lowerAll = orig.toLowerCase();
+  // Fast path: 1:1 code-unit mapping (true for ASCII and almost all CJK/Latin text).
+  if (lowerAll.length === orig.length) {
+    // Verify no length-changing expansion cancelled out a length-shrinking char (extremely rare).
+    let needsMap = false;
+    for (let i = 0; i < orig.length; i++) {
+      const c = orig.charCodeAt(i);
+      if (c > 127 && orig[i].toLowerCase().length !== 1) {
+        needsMap = true;
+        break;
+      }
+    }
+    if (!needsMap) {
+      index.lower = { text: lowerAll, toOrig: null };
+      return index.lower;
+    }
+  }
+
+  // Unicode-safe mapping for characters whose `.toLowerCase()` changes UTF-16 code unit length (e.g. `İ` -> `i\u0307`).
+  const chunks: string[] = [];
+  const map = new Int32Array(lowerAll.length + 1);
+  let outPos = 0;
+  for (let i = 0; i < orig.length; i++) {
+    const ch = orig[i];
+    const lo = ch.toLowerCase();
+    chunks.push(lo);
+    for (let k = 0; k < lo.length; k++) {
+      map[outPos++] = i;
+    }
+  }
+  map[outPos] = orig.length;
+  index.lower = { text: chunks.join(""), toOrig: map.subarray(0, outPos + 1) };
+  return index.lower;
+}
+
+function mapRangeToOrig(lower: LowerMap, loFrom: number, loTo: number): DiffMatchRange {
+  if (!lower.toOrig) return { from: loFrom, to: loTo };
+  const from = lower.toOrig[loFrom];
+  // Advance past all code units belonging to the last matched original code unit.
+  const lastOrig = lower.toOrig[Math.max(loFrom, loTo - 1)];
+  return { from, to: lastOrig + 1 };
+}
+
 /**
  * Searches `index` using V8's SIMD-accelerated `String.prototype.indexOf` over the flat string.
- * Returns match offsets ready for direct CodeMirror 6 `scrollIntoView` and viewport decoration.
+ * Returns exact `[from, to)` offsets in normalized `index.text` (matching CM6 doc positions).
  */
 export function searchDiffIndex(
   index: DiffIndex,
@@ -140,23 +218,36 @@ export function searchDiffIndex(
   const maxMatches = options?.maxMatches ?? 50_000;
 
   if (!query || index.text.length === 0) {
-    return { query, caseSensitive, offsets: [], totalMatches: 0, elapsedMs: performance.now() - t0 };
+    return {
+      query,
+      caseSensitive,
+      froms: new Int32Array(0),
+      tos: new Int32Array(0),
+      count: 0,
+      totalMatches: 0,
+      truncated: false,
+      elapsedMs: performance.now() - t0,
+    };
   }
 
+  const normalizedQuery = normalizeDiffLineEndings(query);
   let haystack: string;
   let needle: string;
+  let lowerMap: LowerMap | null = null;
+
   if (caseSensitive) {
     haystack = index.text;
-    needle = query;
+    needle = normalizedQuery;
   } else {
-    if (index.textLower === null) {
-      index.textLower = index.text.toLowerCase();
-    }
-    haystack = index.textLower;
-    needle = query.toLowerCase();
+    lowerMap = getLowerMap(index);
+    haystack = lowerMap.text;
+    needle = normalizedQuery.toLowerCase();
   }
 
-  const offsets: number[] = [];
+  let cap = 256;
+  let froms = new Int32Array(cap);
+  let tos = new Int32Array(cap);
+  let count = 0;
   let totalMatches = 0;
   let pos = 0;
   const step = Math.max(1, needle.length);
@@ -165,8 +256,25 @@ export function searchDiffIndex(
     const found = haystack.indexOf(needle, pos);
     if (found === -1) break;
     totalMatches++;
-    if (offsets.length < maxMatches) {
-      offsets.push(found);
+    if (count < maxMatches) {
+      if (count === cap) {
+        cap = Math.min(maxMatches, cap * 2);
+        const nf = new Int32Array(cap);
+        const nt = new Int32Array(cap);
+        nf.set(froms);
+        nt.set(tos);
+        froms = nf;
+        tos = nt;
+      }
+      if (lowerMap) {
+        const mapped = mapRangeToOrig(lowerMap, found, found + needle.length);
+        froms[count] = mapped.from;
+        tos[count] = mapped.to;
+      } else {
+        froms[count] = found;
+        tos[count] = found + needle.length;
+      }
+      count++;
     }
     pos = found + step;
   }
@@ -174,10 +282,75 @@ export function searchDiffIndex(
   return {
     query,
     caseSensitive,
-    offsets,
+    froms: froms.subarray(0, count),
+    tos: tos.subarray(0, count),
+    count,
     totalMatches,
+    truncated: totalMatches > count,
     elapsedMs: performance.now() - t0,
   };
+}
+
+/**
+ * Finds the next or previous match relative to `origOffset` across the ENTIRE document,
+ * enabling lossless navigation even when total matches exceed `maxMatches` (>50,000 hits).
+ */
+export function findAdjacentMatch(
+  index: DiffIndex,
+  query: string,
+  origOffset: number,
+  direction: "next" | "prev",
+  caseSensitive = false
+): DiffMatchRange | null {
+  if (!query || !index.text) return null;
+  const normalizedQuery = normalizeDiffLineEndings(query);
+  let haystack: string;
+  let needle: string;
+  let lowerMap: LowerMap | null = null;
+
+  if (caseSensitive) {
+    haystack = index.text;
+    needle = normalizedQuery;
+  } else {
+    lowerMap = getLowerMap(index);
+    haystack = lowerMap.text;
+    needle = normalizedQuery.toLowerCase();
+  }
+
+  // Map original offset into haystack space when non-1:1 Unicode mapping is active.
+  let hOffset = Math.max(0, Math.min(haystack.length, origOffset));
+  if (lowerMap?.toOrig) {
+    // Binary search in monotonic `toOrig`
+    const map = lowerMap.toOrig;
+    let lo = 0;
+    let hi = map.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (map[mid] < origOffset) lo = mid + 1;
+      else hi = mid;
+    }
+    hOffset = lo;
+  }
+
+  let found = -1;
+  if (direction === "next") {
+    found = haystack.indexOf(needle, hOffset + 1);
+    if (found === -1) found = haystack.indexOf(needle, 0); // wrap around
+  } else {
+    found = hOffset > 0 ? haystack.lastIndexOf(needle, hOffset - 1) : -1;
+    if (found === -1) found = haystack.lastIndexOf(needle); // wrap around
+  }
+  if (found === -1) return null;
+  return lowerMap
+    ? mapRangeToOrig(lowerMap, found, found + needle.length)
+    : { from: found, to: found + needle.length };
+}
+
+/** Extracts the exact unified diff slice for a single file anchor (P2 #18 file filter). */
+export function sliceFileDiff(index: DiffIndex, fileIndex: number): string {
+  const file = index.files[fileIndex];
+  if (!file) return index.text;
+  return index.text.slice(file.fromOffset, file.toOffset);
 }
 
 /** Maps a character offset in `index.text` to a 0-based line index via binary search in O(log N). */
@@ -197,8 +370,8 @@ export function lineIndexAtOffset(index: DiffIndex, offset: number): number {
   return Math.max(0, hi);
 }
 
-/** Returns the 0-based index of the first offset `>= from` in a sorted offsets array. */
-export function lowerBoundOffset(offsets: number[], from: number): number {
+/** Returns the 0-based index of the first offset `>= from` in a sorted Int32Array. */
+export function lowerBoundOffset(offsets: Int32Array | number[], from: number): number {
   let lo = 0;
   let hi = offsets.length;
   while (lo < hi) {

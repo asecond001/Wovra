@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { V2ModelAlias, V2Project, V2Session } from "../shared/types";
+import { useIme } from "./ime";
 import type { DrawerTab } from "./RightDrawer";
 import type { SettingsTab } from "./SettingsModal";
 
@@ -44,14 +45,19 @@ export function CommandPalette({
   const [activeIdx, setActiveIdx] = useState(0);
   const [closing, setClosing] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeTimerRef = useRef(0);
+  const ime = useIme();
 
   const finishClose = () => {
+    window.clearTimeout(closeTimerRef.current);
     if (reduceMotion) {
       onClose();
       return;
     }
     setClosing(true);
-    window.setTimeout(() => {
+    closeTimerRef.current = window.setTimeout(() => {
       setClosing(false);
       onClose();
     }, 150);
@@ -59,6 +65,7 @@ export function CommandPalette({
 
   useEffect(() => {
     if (!open) {
+      window.clearTimeout(closeTimerRef.current);
       setQuery("");
       setActiveIdx(0);
       setClosing(false);
@@ -66,13 +73,34 @@ export function CommandPalette({
     }
     requestAnimationFrame(() => inputRef.current?.focus());
     const onKey = (e: KeyboardEvent) => {
+      // P1 #8: Never close palette while IME composition is active!
+      if (ime.composing.current || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         finishClose();
+      } else if (e.key === "Tab" && dialogRef.current) {
+        // P1 #9: Keep Tab focus trapped inside the active modal dialog.
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(closeTimerRef.current);
+      window.removeEventListener("keydown", onKey);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, reduceMotion]);
 
@@ -203,9 +231,18 @@ export function CommandPalette({
     onToggleSidebar,
   ]);
 
+  // P2 #17: Clamp active index when items shrink and scroll highlighted option into view.
+  const safeIdx = items.length === 0 ? 0 : Math.min(activeIdx, items.length - 1);
+
   useEffect(() => {
     setActiveIdx(0);
   }, [query]);
+
+  useEffect(() => {
+    if (!open || items.length === 0) return;
+    const activeEl = listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    activeEl?.scrollIntoView({ block: "nearest", behavior: "auto" });
+  }, [open, safeIdx, items.length]);
 
   if (!open) return null;
 
@@ -225,6 +262,7 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
         className="palette-dialog motion-dialog"
         role="dialog"
         aria-modal="true"
@@ -243,7 +281,10 @@ export function CommandPalette({
             aria-label="搜索项目、对话、模型或命令"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            {...ime.handlers}
             onKeyDown={(e) => {
+              // P1 #8: Unified IME guard before all palette navigation/execution keys.
+              if (ime.isComposing(e)) return;
               if (e.key === "Escape") {
                 e.preventDefault();
                 finishClose();
@@ -255,7 +296,7 @@ export function CommandPalette({
                 setActiveIdx((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                execute(items[activeIdx]);
+                execute(items[safeIdx]);
               }
             }}
             placeholder="搜索项目、对话、@模型别名 或 命令…"
@@ -263,7 +304,7 @@ export function CommandPalette({
           <kbd>ESC</kbd>
         </div>
 
-        <div className="palette-list wv-scrollable" role="listbox" aria-label="搜索结果">
+        <div ref={listRef} className="palette-list wv-scrollable" role="listbox" aria-label="搜索结果">
           {items.length === 0 ? (
             <div className="palette-empty">没有匹配的项目、对话或命令</div>
           ) : (
@@ -272,8 +313,8 @@ export function CommandPalette({
                 type="button"
                 key={item.id}
                 role="option"
-                aria-selected={idx === activeIdx}
-                className={`palette-item ${idx === activeIdx ? "active" : ""}`}
+                aria-selected={idx === safeIdx}
+                className={`palette-item ${idx === safeIdx ? "active" : ""}`}
                 data-palette-item={item.id}
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => execute(item)}

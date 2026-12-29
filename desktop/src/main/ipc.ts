@@ -46,6 +46,11 @@ export const testHooks: {
   afterList?: () => Promise<void>;
   diffChunk?: (c: DiffChunk) => DiffChunk;
   logChunk?: (c: TextChunk) => TextChunk;
+  sampleDiff?: (s: { lines: number; bytes: number; diff: string }) => {
+    lines: number;
+    bytes: number;
+    diff: string;
+  };
   /** Optional override for M2 RPC calls after IPC validation, for simulating phone-side pairing in E2E. */
   m2Call?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
   /** Optional override for M3 RPC calls after IPC validation, for E2E verification. */
@@ -321,9 +326,12 @@ export function registerIpcHandlers(): void {
     return outcome;
   });
 
-  handle("wovra:m1:sampleLargeDiff", 1, (lines) => {
+  handle("wovra:m1:sampleLargeDiff", 1, async (lines) => {
     const params = lines === undefined ? {} : { lines: v.int(lines, "lines", 1, 20_000) };
-    return withDaemon((s) => s.m1.m1Call("m1.diff.sample_large", params));
+    const res = (await withDaemon((s) =>
+      s.m1.m1Call("m1.diff.sample_large", params)
+    )) as { lines: number; bytes: number; diff: string };
+    return testHooks.sampleDiff ? testHooks.sampleDiff(res) : res;
   });
   handle("wovra:m1:execTerminal", 2, (command, projectId) => {
     const params = { command: v.terminalCommand(command) };

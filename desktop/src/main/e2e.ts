@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { app, dialog, powerMonitor, type BrowserWindow } from "electron";
+import { app, clipboard, dialog, powerMonitor, type BrowserWindow } from "electron";
 import protobuf from "protobufjs";
 import type { DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
@@ -87,15 +87,31 @@ async function codeOf(p: Promise<unknown>): Promise<string> {
 }
 
 class Page {
+  readonly cspViolations: string[] = [];
   private constructor(readonly win: BrowserWindow) {}
 
   static async open(role?: DaemonRoleMode): Promise<Page> {
     const win = createWindow(false);
     win.webContents.setBackgroundThrottling(false);
     const page = new Page(win);
+    win.webContents.on("console-message", (ev) => {
+      const message = typeof ev?.message === "string" ? ev.message : "";
+      if (/Content Security Policy|Refused to apply inline style|Refused to execute/i.test(message)) {
+        page.cspViolations.push(message);
+      }
+    });
     await new Promise<void>((r) => win.webContents.once("did-finish-load", () => r()));
     win.webContents.debugger.attach("1.3");
     await page.cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await page.js(`(() => {
+      window.__cspViolations = window.__cspViolations || [];
+      if (!window.__cspBound) {
+        window.__cspBound = true;
+        window.addEventListener("securitypolicyviolation", (e) => {
+          window.__cspViolations.push(String(e.violatedDirective) + ":" + String(e.effectiveDirective));
+        });
+      }
+    })()`);
     try {
       const ready = role
         ? `[data-daemon-role="${role}"]`
@@ -115,6 +131,11 @@ class Page {
 
   js<T>(code: string): Promise<T> {
     return this.win.webContents.executeJavaScript(code) as Promise<T>;
+  }
+
+  async getCspViolations(): Promise<string[]> {
+    const domViolations = await this.js<string[]>(`window.__cspViolations ? [...window.__cspViolations] : []`);
+    return [...this.cspViolations, ...domViolations];
   }
 
   /** Error code of a bridge call, "RESOLVED" when it succeeded. */
@@ -280,13 +301,15 @@ async function checkSecurity(page: Page): Promise<void> {
     noProcess: typeof window.process === "undefined",
     noRawSync: ["connected", "receive", "outgoing", "setViewport", "m1InstallPlugin"]
       .every((k) => !(k in window.wovra)),
-    frozen: Object.isFrozen(window.wovra)
+    frozen: Object.isFrozen(window.wovra),
+    nonceMetaStripped: document.querySelector('meta[name="wovra-style-nonce"]') === null
   })`);
   equal("renderer surface", surface, {
     noRequire: true,
     noProcess: true,
     noRawSync: true,
     frozen: true,
+    nonceMetaStripped: true,
   });
 
   const foreign = await openUnregisteredWindow();
@@ -876,6 +899,83 @@ async function checkDiff(page: Page): Promise<void> {
     return row ? row.innerText : "";
   })()`);
   check("diff: file chip jumps to its header", /diff --git .*App\.tsx/.test(anchor), anchor);
+
+  // P2 #18: Per-file filter toggle shows only the selected file and restores all files cleanly.
+  await page.click('[data-action="diff-filter-file"]');
+  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file diff filter");
+  const filteredLines = await page.js<number>(`Number(document.querySelector(".diff-shell")?.dataset.visibleLines ?? 0)`);
+  check("diff: per-file filter narrows view to selected file", filteredLines > 0 && filteredLines < sample.lines, {
+    filteredLines,
+    total: sample.lines,
+  });
+  await page.click('[data-action="diff-filter-file"]');
+  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files diff filter restored");
+
+  // P2 #13: Real 10 MiB / 100k-line CM6 input-to-highlight search p95 & file switching E2E.
+  const build10MiBDiff = () => {
+    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+-=*/0123456789abcdefghijklmnopqrstuvwxyz";
+    const chunkA: string[] = ["diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts", "@@ -1,50000 +1,50000 @@"];
+    for (let i = 0; i < 50_000; i++) {
+      chunkA.push(`+const alpha_${i} = "${pad}_${i}";`);
+    }
+    const chunkB: string[] = ["diff --git a/src/engine_beta.ts b/src/engine_beta.ts", "@@ -1,50000 +1,50000 @@"];
+    for (let i = 0; i < 50_000; i++) {
+      if (i === 35_000) {
+        chunkB.push(`+const wovra_G2_Needle_10MiB = "${pad}_TARGET";`);
+      } else {
+        chunkB.push(`+const beta_${i} = "${pad}_${i}";`);
+      }
+    }
+    const diff = [...chunkA, ...chunkB].join("\n");
+    return { lines: chunkA.length + chunkB.length, bytes: Buffer.byteLength(diff, "utf8"), diff };
+  };
+  const huge = build10MiBDiff();
+  testHooks.sampleDiff = () => huge;
+  try {
+    await page.click('[data-action="load-sample-diff"]');
+    await page.until(
+      `Number(document.querySelector(".diff-shell")?.dataset.bytes ?? 0) >= 10485760`,
+      "10 MiB diff loaded in CM6",
+      30_000
+    );
+    const timings: number[] = [];
+    for (const q of ["wovra_g2_needle_10mib", "ALPHA_49999", "engine_beta.ts", "wovra_G2_Needle", "beta_42000"]) {
+      await page.js(`(() => {
+        const inp = document.querySelector('[data-input="diff-search"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(inp, ${JSON.stringify(q)});
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await page.until(
+        `Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0) > 0 &&
+         !!document.querySelector(".cm-search-current")`,
+        `10 MiB CM6 highlight for ${q}`,
+        15_000
+      );
+      const ms = await page.js<number>(`Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999)`);
+      timings.push(ms);
+    }
+    timings.sort((a, b) => a - b);
+    const p95 = timings[Math.min(timings.length - 1, Math.floor(timings.length * 0.95))];
+    check("diff: 10 MiB / 100k-line real CM6 search-to-highlight p95 <= 100ms", p95 <= 100, {
+      bytes: huge.bytes,
+      lines: huge.lines,
+      p95,
+      timings,
+    });
+    await page.click(".diff-files .chip:last-child");
+    const hugeAnchor = await page.js<string>(`(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const s = document.querySelector(".diff-scroller"), top = s.getBoundingClientRect().top;
+      const row = [...document.querySelectorAll(".diff-line")]
+        .find((e) => e.getBoundingClientRect().bottom > top + 1);
+      return row ? row.innerText : "";
+    })()`);
+    check("diff: 10 MiB file chip switches cleanly to second file", /engine_beta\.ts/.test(hugeAnchor), hugeAnchor);
+  } finally {
+    testHooks.sampleDiff = undefined;
+  }
+  equal("security: zero CSP violations after CM6 10 MiB diff", await page.getCspViolations(), []);
 }
 
 async function checkThemeAndLayout(page: Page): Promise<void> {
@@ -4494,18 +4594,120 @@ async function checkWorkbenchSessions(): Promise<void> {
     await page.js<string>(`document.querySelector(".workbench")?.dataset.workbenchMode`),
     "cindy-3pane"
   );
-  // Sidebar collapse & ⌘K Command Palette smoke checks
+  // Sidebar collapse, Modal Stack + inert + HostBar reachability + CommandPalette IME guard (P1 #8, #9)
   await page.click('[data-action="toggle-sidebar"]');
   await page.until(`!document.querySelector('[data-sidebar="true"]')`, "sidebar collapsed");
   await page.click('[data-action="toggle-sidebar"]');
   await page.until(`document.querySelector('[data-sidebar="true"]')`, "sidebar restored");
-  await page.click('[data-action="open-command-palette"]');
-  await page.until(`document.querySelector('[data-modal="command-palette"]')`, "command palette open");
+
+  // Single top-level modal stack: opening Settings sets inert on workspace background while keeping .host-stack outside inert.
+  await openSettings(page, "appearance");
+  const modalInert = await page.js<{ bgInert: boolean; hostInert: boolean; onlySettings: boolean }>(`({
+    bgInert: !!document.querySelector(".workbench-stage-bg")?.inert,
+    hostInert: !!document.querySelector(".host-stack")?.closest("[inert]"),
+    onlySettings: !!document.querySelector('[data-modal="settings"]') && !document.querySelector('[data-modal="command-palette"]')
+  })`);
+  equal("modal: settings applies inert to background while keeping HostBar interactive", modalInert, {
+    bgInert: true,
+    hostInert: false,
+    onlySettings: true,
+  });
+  // Opening Command Palette via shortcut replaces Settings (never stacked simultaneously).
+  await page.cdp("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "k",
+    code: "KeyK",
+    windowsVirtualKeyCode: 75,
+    modifiers: process.platform === "darwin" ? 4 : 2,
+  });
+  await page.cdp("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "k",
+    code: "KeyK",
+    windowsVirtualKeyCode: 75,
+    modifiers: process.platform === "darwin" ? 4 : 2,
+  });
+  await page.until(
+    `!!document.querySelector('[data-modal="command-palette"]') && !document.querySelector('[data-modal="settings"]')`,
+    "command palette replaced settings modal"
+  );
+  // P1 #8: IME Enter inside Command Palette must NOT execute or close the palette.
+  await page.cdp("Input.imeSetComposition", { text: "diff", selectionStart: 4, selectionEnd: 4 });
+  await page.enter(229);
+  await page.enter(13);
+  await sleep(150);
+  equal(
+    "ime: Enter during composition in CommandPalette does not execute or close it",
+    await page.count('[data-modal="command-palette"]'),
+    1
+  );
   await page.type("diff");
   await page.until(`document.querySelector('[data-palette-item="cmd:drawer-diff"]')`, "palette filters commands");
   await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await page.until(`!document.querySelector('[data-modal="command-palette"]')`, "command palette closed");
+  equal("modal: closing modal clears background inert", await page.js(`!!document.querySelector(".workbench-stage-bg")?.inert`), false);
+
+  // P1 #6: Honest work mode selector — unimplemented modes are disabled, auto_code mode active.
+  const workModes = await page.js<Record<string, { disabled: boolean; pressed: string | null }>>(`Object.fromEntries(
+    ["chat", "auto_code", "team"].map((m) => {
+      const el = document.querySelector('[data-work-mode="' + m + '"]');
+      return [m, { disabled: !!el?.disabled, pressed: el?.getAttribute("aria-pressed") ?? null }];
+    })
+  )`);
+  equal("phase3: work mode exposes honest semantics (only active auto_code mode enabled)", workModes, {
+    chat: { disabled: true, pressed: "false" },
+    auto_code: { disabled: false, pressed: "true" },
+    team: { disabled: true, pressed: "false" },
+  });
+
+  // P1 #12: @file completion works even on a clean workspace via controlled file index.
+  await page.click(COMPOSER);
+  await page.type("@lib");
+  await page.until(
+    `document.querySelector('[data-mention-popover="true"]')?.innerText.includes("lib.py")`,
+    "@file autocomplete lists lib.py on clean workspace"
+  );
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  check("phase3: @file autocomplete resolves clean workspace files", true);
+
+  // P1 #11: Narrow window (900x560) keeps center canvas >= 380px and Send + Close Drawer clickable.
+  page.win.setSize(900, 560);
+  await page.until(`window.innerWidth <= 920`, "narrow window resize");
+  await openDrawer(page, "diff");
+  const narrow = await page.js<{ centerW: number; sendHit: boolean; closeHit: boolean }>(`(() => {
+    const c = document.querySelector(".cindy-canvas")?.getBoundingClientRect();
+    const s = document.querySelector('[data-action="send"]');
+    const x = document.querySelector('[data-action="close-right-drawer"]');
+    const hit = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 16 || r.height < 16 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1) return false;
+      const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return !!top && (el === top || el.contains(top));
+    };
+    return { centerW: Math.round(c?.width ?? 0), sendHit: hit(s), closeHit: hit(x) };
+  })()`);
+  check(
+    "layout: 900x560 narrow window keeps center >= 380px and send/close buttons clickable",
+    narrow.centerW >= 380 && narrow.sendHit && narrow.closeHit,
+    narrow
+  );
+  await page.click('[data-action="close-right-drawer"]');
+  await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "right drawer closed at 900x560");
+  page.win.setSize(1360, 860);
+  await page.until(`window.innerWidth >= 1300`, "window restored to 1360x860");
+  if ((await page.count('[data-sidebar="true"]')) === 0) {
+    await page.click('[data-action="toggle-sidebar"]');
+    await page.until(`document.querySelector('[data-sidebar="true"]')`, "sidebar restored after narrow test");
+  }
   check("phase3: sidebar collapse and command palette work cleanly", true);
 
   const item = (sid: string) => `[data-session-id="${sid}"]`;
@@ -4630,8 +4832,12 @@ async function checkWorkbenchSessions(): Promise<void> {
     await page.js(`[...document.querySelectorAll("[data-turn], [data-switch-kind]")].map((e) => e.dataset.switchKind ?? "turn")`),
     ["turn", "harness_handoff", "turn"]
   );
-  const chosenModel = `document.querySelector('[data-select="model"]').selectedOptions[0].innerText`;
-  equal("engines: a list that may be of another account proves nothing", await page.js(chosenModel), "GPT Listed（未核实）");
+  const chosenModel = `[document.querySelector('[data-select="model"]')?.selectedOptions[0]?.innerText ?? "", document.querySelector("[data-verification-badge]")?.innerText ?? ""]`;
+  equal(
+    "engines: a list that may be of another account proves nothing (and badge is not duplicated in select)",
+    await page.js(chosenModel),
+    ["GPT Listed", "未核实"]
+  );
 
   // ---- signing in: cancel, open the page, finish
   const claude = '[data-provider="claude"]';
@@ -4705,7 +4911,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   await shot(page, "aliases");
 
   await open(sid);
-  await page.until(`${chosenModel} === "GPT Listed（缓存）"`, "the list of this account");
+  await page.until(`JSON.stringify(${chosenModel}) === JSON.stringify(["GPT Listed", "缓存"])`, "the list of this account");
   check("engines: a list written since then is marked as saved", true);
   await page.until(`!document.querySelector('[data-select="harness"] option[value="claude"]').disabled`, "claude available");
   equal(
@@ -4931,9 +5137,11 @@ async function checkWorkbenchSessions(): Promise<void> {
   await project("标准", "proj-default");
   await open(sid);
 
-  // ---- a terminal per project (xterm.js interactive PTY)
+  // ---- a terminal per project (real xterm.js interactive PTY, strict CSP & per-project isolation)
   await openDrawer(page, "terminal");
-  const PTY = ".v2-pty-pre";
+  const PTY_STAGE = '[data-pty-engine="xterm"]';
+  const readXtermText = () =>
+    page.js<string>(`document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? ""`);
   const line = async (text: string) => {
     await page.click('[data-input="pty-terminal"]');
     await page.type(text);
@@ -4941,6 +5149,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   };
   await page.click('[data-action="terminal-pty-tab"]');
   await page.until(`document.querySelector('[data-pty-engine="xterm"] .xterm')`, "xterm.js canvas mounted");
+  equal("pty: hidden mirror pre is removed; only real xterm DOM exists", await page.count(".v2-pty-pre"), 0);
   check("pty: powered by real xterm.js canvas", true);
   equal(
     "terminal: which mode is on is marked",
@@ -4949,16 +5158,51 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   await page.click('[data-action="pty-spawn"]');
   // The typed line does not contain the text it prints, so an echo cannot pass for output.
-  await line(`printf '%s%s\\n' WOVRA_ E2E_OK; pwd | sed 's/^/AT=/'`);
-  await page.until(`document.querySelector("${PTY}").innerText.includes("WOVRA_E2E_OK")`, "output of the shell");
-  await page.until(`document.querySelector("${PTY}").innerText.match(/AT=\\/.*second project/)`, "directory of the shell");
+  await line(`printf '%s%s\\n' WOVRA_ E2E_OK; printf '\\033[32m%s%s\\033[0m\\n' WOVRA_ XTERM_LIVE; pwd | sed 's/^/AT=/'`);
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("WOVRA_E2E_OK")`,
+    "output of the shell in real xterm buffer"
+  );
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("WOVRA_XTERM_LIVE")`,
+    "ANSI colored output in real xterm buffer"
+  );
+  await page.until(
+    `/(AT=\\/.*second project)/.test(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "")`,
+    "directory of the shell in real xterm buffer"
+  );
   check("pty: runs commands in the directory of its project", true);
+
+  // P1 #2: Real ANSI green escape sequence must render green under strict nonced CSP!
+  const ansiColor = await page.js<string | null>(`(() => {
+    const spans = [...document.querySelectorAll('[data-pty-engine="xterm"] .xterm-rows span')];
+    const hit = spans.find((s) => (s.textContent || "").includes("WOVRA_XTERM_LIVE"));
+    return hit ? getComputedStyle(hit).color : null;
+  })()`);
+  equal("pty: ANSI green escape renders real green color under strict CSP", ansiColor, "rgb(52, 211, 153)");
+
+  // P1 #1: Copy reads directly from xterm.js active buffer.
+  await clipboard.writeText("");
+  await page.click('[data-action="pty-copy"]');
+  await eventually(
+    "clipboard populated from xterm buffer",
+    async () => (await clipboard.readText()).includes("WOVRA_XTERM_LIVE")
+  );
+  const copiedText = await clipboard.readText();
+  check("pty: copy button exports real xterm buffer text", copiedText.includes("WOVRA_E2E_OK"), copiedText);
+
   await shot(page, "terminal");
   const ptyId = await page.js<string>(`window.wovra.v2PtyList().then((r) => r.ptys[0].pty_id)`);
 
   await open("main");
   await shown("只属于 main 的草稿");
-  equal("pty: another project does not show it", (await page.text(PTY)).includes("WOVRA_E2E_OK"), false);
+  const mainPtyText = await readXtermText();
+  const mainPtyProject = await page.js<string>(`document.querySelector('${PTY_STAGE}')?.dataset.ptyProject ?? ""`);
+  equal("pty: another project gets a fresh xterm instance with zero bleed", [
+    mainPtyText.includes("WOVRA_E2E_OK"),
+    mainPtyText.includes("WOVRA_XTERM_LIVE"),
+    mainPtyProject,
+  ], [false, false, ""]);
   await openDrawer(page, "workers");
   equal("workers: the form follows the project", await page.text("[data-task-dir]"), workspace);
   await openDrawer(page, "terminal");
@@ -4974,23 +5218,31 @@ async function checkWorkbenchSessions(): Promise<void> {
 
   // ---- an interrupted event stream
   await open(sid);
-  check("pty: it is still there on coming back", (await page.text(PTY)).includes("WOVRA_E2E_OK"));
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("WOVRA_E2E_OK")`,
+    "xterm replayed scrollback on returning to project"
+  );
+  check("pty: it is still there on coming back", true);
   await page.js(`window.__events.length = 0`);
   await line(`sleep 0.4; printf '%s%s\\n' AFTER_ THE_CUT`);
   dropEventConnection();
   await withDaemon((s) => s.m1.m1Call("v2.session.update", { session_id: sid, title: "断线期间改名" }));
   await page.until(`window.__events.some((e) => e.kind === "stream.ready")`, "event stream back");
-  await page.until(`document.querySelector("${PTY}").innerText.includes("AFTER_THE_CUT")`, "output after the cut");
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("AFTER_THE_CUT")`,
+    "output after the cut"
+  );
   await page.until(`document.querySelector('${item(sid)}').innerText.includes("断线期间改名")`, "missed change");
   equal("events: a cut is announced once and the stream continues", await page.js(
     `window.__events.filter((e) => e.kind.startsWith("stream.")).map((e) => e.kind)`), ["stream.interrupted", "stream.ready"]);
-  const text = await page.text(PTY);
+  const text = await readXtermText();
   check("events: the terminal says so and shows the output once",
     text.includes("输出流已中断") && text.split("AFTER_THE_CUT").length === 2, text);
 
   await line("exit");
-  await page.until(`document.querySelector("${PTY}").dataset.ptyAlive === "false"`, "shell ended");
+  await page.until(`document.querySelector('${PTY_STAGE}')?.dataset.ptyAlive === "false"`, "shell ended");
   equal("pty: a shell that ended gives its slot back", await page.js(`window.wovra.v2PtyList().then((r) => r.ptys.length)`), 0);
+  equal("security: zero CSP violations across full workbench, CM6 diff & xterm.js PTY", await page.getCspViolations(), []);
 
   // ---- presence
   const present = () => page.js<{ active: boolean; locked: boolean; online: boolean }>(
