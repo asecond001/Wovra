@@ -50,8 +50,8 @@ final class DiffViewerViewController: UIViewController {
         }
         static let secondaryText = UIColor { trait in
             trait.userInterfaceStyle == .dark
-                ? UIColor(red: 0.580, green: 0.608, blue: 0.659, alpha: 1.0)
-                : UIColor(red: 0.392, green: 0.455, blue: 0.545, alpha: 1.0)
+                ? UIColor(red: 0.620, green: 0.647, blue: 0.698, alpha: 1.0)
+                : UIColor(red: 0.278, green: 0.333, blue: 0.412, alpha: 1.0)
         }
         static let fileHeaderBg = UIColor { trait in
             trait.userInterfaceStyle == .dark
@@ -96,17 +96,17 @@ final class DiffViewerViewController: UIViewController {
         static let accentBlue = UIColor { trait in
             trait.userInterfaceStyle == .dark
                 ? UIColor(red: 0.376, green: 0.647, blue: 0.980, alpha: 1.0)
-                : UIColor(red: 0.145, green: 0.388, blue: 0.922, alpha: 1.0)
+                : UIColor(red: 0.114, green: 0.306, blue: 0.847, alpha: 1.0)
         }
         static let accentAmber = UIColor { trait in
             trait.userInterfaceStyle == .dark
-                ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 1.0)
-                : UIColor(red: 0.851, green: 0.467, blue: 0.024, alpha: 1.0)
+                ? UIColor(red: 0.984, green: 0.749, blue: 0.141, alpha: 1.0)
+                : UIColor(red: 0.573, green: 0.251, blue: 0.055, alpha: 1.0)
         }
         static let accentRed = UIColor { trait in
             trait.userInterfaceStyle == .dark
                 ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1.0)
-                : UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1.0)
+                : UIColor(red: 0.725, green: 0.110, blue: 0.110, alpha: 1.0)
         }
         static let pillBg = UIColor { trait in
             trait.userInterfaceStyle == .dark
@@ -141,6 +141,8 @@ final class DiffViewerViewController: UIViewController {
     private var selectedAnchorIndex: Int = 0
 
     private let diffTextView = UITextView()
+    private let emptyScrollView = UIScrollView()
+    private let emptyCenteringContainer = UIView()
     private let emptyStateView = UIView()
     private let emptyIconCircle = UIView()
     private let emptyIconView = UIImageView()
@@ -260,7 +262,15 @@ final class DiffViewerViewController: UIViewController {
         diffTextView.translatesAutoresizingMaskIntoConstraints = false
         diffTextView.accessibilityIdentifier = "diff-text-view"
 
-        // Offline / Error Empty State Card
+        // Offline / Error Empty State Card inside scroll-safe safe-area container
+        emptyScrollView.alwaysBounceVertical = true
+        emptyScrollView.showsVerticalScrollIndicator = true
+        emptyScrollView.isHidden = true
+        emptyScrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        emptyCenteringContainer.translatesAutoresizingMaskIntoConstraints = false
+        emptyScrollView.addSubview(emptyCenteringContainer)
+
         emptyStateView.backgroundColor = Palette.card
         emptyStateView.layer.cornerRadius = 20
         emptyStateView.layer.borderWidth = 1.0
@@ -270,6 +280,7 @@ final class DiffViewerViewController: UIViewController {
         emptyStateView.isHidden = true
         emptyStateView.translatesAutoresizingMaskIntoConstraints = false
         emptyStateView.accessibilityIdentifier = "diff-offline-banner"
+        emptyCenteringContainer.addSubview(emptyStateView)
 
         emptyIconCircle.layer.cornerRadius = 30
         emptyIconCircle.layer.borderWidth = 1.0
@@ -332,9 +343,13 @@ final class DiffViewerViewController: UIViewController {
         retryButton.addTarget(self, action: #selector(tappedRetry), for: .touchUpInside)
         retryButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
-        let iconWrapper = UIStackView(arrangedSubviews: [emptyIconCircle])
-        iconWrapper.axis = .vertical
-        iconWrapper.alignment = .center
+        let iconWrapper = UIView()
+        iconWrapper.addSubview(emptyIconCircle)
+        NSLayoutConstraint.activate([
+            emptyIconCircle.topAnchor.constraint(equalTo: iconWrapper.topAnchor),
+            emptyIconCircle.bottomAnchor.constraint(equalTo: iconWrapper.bottomAnchor),
+            emptyIconCircle.centerXAnchor.constraint(equalTo: iconWrapper.centerXAnchor),
+        ])
 
         let emptyStack = UIStackView(arrangedSubviews: [
             iconWrapper,
@@ -356,11 +371,16 @@ final class DiffViewerViewController: UIViewController {
         view.addSubview(headerBar)
         view.addSubview(headerDivider)
         view.addSubview(diffTextView)
-        view.addSubview(emptyStateView)
+        view.addSubview(emptyScrollView)
         view.addSubview(loadingIndicator)
 
         let heightConstraint = headerBar.heightAnchor.constraint(equalToConstant: 0)
         headerBarHeightConstraint = heightConstraint
+
+        let emptyCenterY = emptyStateView.centerYAnchor.constraint(equalTo: emptyCenteringContainer.centerYAnchor)
+        emptyCenterY.priority = .defaultHigh
+        let emptyPreferredWidth = emptyStateView.widthAnchor.constraint(equalTo: emptyCenteringContainer.widthAnchor, constant: -48)
+        emptyPreferredWidth.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
             headerBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
@@ -373,20 +393,37 @@ final class DiffViewerViewController: UIViewController {
             headerDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             headerDivider.heightAnchor.constraint(equalToConstant: 0.5),
 
-            headerStack.topAnchor.constraint(equalTo: headerBar.contentLayoutGuide.topAnchor, constant: 8),
-            headerStack.bottomAnchor.constraint(equalTo: headerBar.contentLayoutGuide.bottomAnchor, constant: -8),
+            headerStack.topAnchor.constraint(equalTo: headerBar.contentLayoutGuide.topAnchor, constant: 6),
+            headerStack.bottomAnchor.constraint(equalTo: headerBar.contentLayoutGuide.bottomAnchor, constant: -6),
             headerStack.leadingAnchor.constraint(equalTo: headerBar.contentLayoutGuide.leadingAnchor, constant: 12),
             headerStack.trailingAnchor.constraint(equalTo: headerBar.contentLayoutGuide.trailingAnchor, constant: -12),
-            headerStack.heightAnchor.constraint(equalToConstant: 34),
+            headerStack.heightAnchor.constraint(equalToConstant: 44),
 
             diffTextView.topAnchor.constraint(equalTo: headerDivider.bottomAnchor),
             diffTextView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             diffTextView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             diffTextView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            emptyStateView.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
-            emptyStateView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            emptyStateView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+            emptyScrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            emptyScrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            emptyScrollView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            emptyScrollView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+
+            emptyCenteringContainer.topAnchor.constraint(equalTo: emptyScrollView.contentLayoutGuide.topAnchor),
+            emptyCenteringContainer.bottomAnchor.constraint(equalTo: emptyScrollView.contentLayoutGuide.bottomAnchor),
+            emptyCenteringContainer.leadingAnchor.constraint(equalTo: emptyScrollView.contentLayoutGuide.leadingAnchor),
+            emptyCenteringContainer.trailingAnchor.constraint(equalTo: emptyScrollView.contentLayoutGuide.trailingAnchor),
+            emptyCenteringContainer.widthAnchor.constraint(equalTo: emptyScrollView.frameLayoutGuide.widthAnchor),
+            emptyCenteringContainer.heightAnchor.constraint(greaterThanOrEqualTo: emptyScrollView.frameLayoutGuide.heightAnchor),
+
+            emptyStateView.centerXAnchor.constraint(equalTo: emptyCenteringContainer.centerXAnchor),
+            emptyCenterY,
+            emptyStateView.topAnchor.constraint(greaterThanOrEqualTo: emptyCenteringContainer.topAnchor, constant: 20),
+            emptyStateView.bottomAnchor.constraint(lessThanOrEqualTo: emptyCenteringContainer.bottomAnchor, constant: -20),
+            emptyStateView.leadingAnchor.constraint(greaterThanOrEqualTo: emptyCenteringContainer.leadingAnchor, constant: 24),
+            emptyStateView.trailingAnchor.constraint(lessThanOrEqualTo: emptyCenteringContainer.trailingAnchor, constant: -24),
+            emptyPreferredWidth,
+            emptyStateView.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
 
             emptyStack.topAnchor.constraint(equalTo: emptyStateView.topAnchor, constant: 24),
             emptyStack.bottomAnchor.constraint(equalTo: emptyStateView.bottomAnchor, constant: -22),
@@ -432,6 +469,7 @@ final class DiffViewerViewController: UIViewController {
                 return .failed(message: "Diff 视图未加载或已关闭")
             }
 
+            self.emptyScrollView.isHidden = true
             self.emptyStateView.isHidden = true
             self.diffTextView.isHidden = false
             self.loadingIndicator.startAnimating()
@@ -462,6 +500,7 @@ final class DiffViewerViewController: UIViewController {
                 self.fileAnchorButtons = []
                 self.setHeaderBarVisible(false)
                 self.diffTextView.isHidden = true
+                self.emptyScrollView.isHidden = false
                 self.emptyStateView.isHidden = false
                 let iconCfg = UIImage.SymbolConfiguration(pointSize: 25, weight: .semibold)
                 self.emptyIconView.image = UIImage(systemName: "wifi.slash", withConfiguration: iconCfg)
@@ -480,6 +519,7 @@ final class DiffViewerViewController: UIViewController {
                 self.fileAnchorButtons = []
                 self.setHeaderBarVisible(false)
                 self.diffTextView.isHidden = true
+                self.emptyScrollView.isHidden = false
                 self.emptyStateView.isHidden = false
                 let iconCfg = UIImage.SymbolConfiguration(pointSize: 25, weight: .semibold)
                 self.emptyIconView.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: iconCfg)
@@ -499,7 +539,7 @@ final class DiffViewerViewController: UIViewController {
     private func setHeaderBarVisible(_ visible: Bool) {
         headerBar.isHidden = !visible
         headerDivider.isHidden = !visible
-        headerBarHeightConstraint?.constant = visible ? 50 : 0
+        headerBarHeightConstraint?.constant = visible ? 56 : 0
     }
 
     private func setEmptyDetailText(_ text: String) {
@@ -522,6 +562,7 @@ final class DiffViewerViewController: UIViewController {
         selectedAnchorIndex = 0
         diffTextView.attributedText = attributed
         diffTextView.isHidden = false
+        emptyScrollView.isHidden = true
         emptyStateView.isHidden = true
 
         headerStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -533,6 +574,7 @@ final class DiffViewerViewController: UIViewController {
             for (idx, anchor) in anchors.enumerated() {
                 let btn = UIButton(type: .system)
                 btn.tag = idx
+                btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
                 btn.addTarget(self, action: #selector(tappedFileAnchor(_:)), for: .touchUpInside)
                 let stat = idx < stats.count ? stats[idx] : FileDiffStats(added: 0, removed: 0)
                 applyFilePillConfiguration(btn, anchor: anchor, stats: stat, selected: idx == selectedAnchorIndex)
@@ -556,8 +598,8 @@ final class DiffViewerViewController: UIViewController {
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
         )
         cfg.imagePadding = 5
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
-        cfg.background.cornerRadius = 16
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        cfg.background.cornerRadius = 18
         cfg.background.strokeWidth = 1.0
         cfg.baseBackgroundColor = selected ? Palette.pillSelectedBg : Palette.pillBg
         cfg.baseForegroundColor = selected ? Palette.accentBlue : Palette.primaryText

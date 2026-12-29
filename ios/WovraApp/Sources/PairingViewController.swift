@@ -41,23 +41,23 @@ final class PairingViewController: UIViewController {
         }
         static let secondaryText = UIColor { trait in
             trait.userInterfaceStyle == .dark
-                ? UIColor(red: 0.580, green: 0.608, blue: 0.659, alpha: 1.0)
-                : UIColor(red: 0.392, green: 0.455, blue: 0.545, alpha: 1.0)
+                ? UIColor(red: 0.620, green: 0.647, blue: 0.698, alpha: 1.0)
+                : UIColor(red: 0.278, green: 0.333, blue: 0.412, alpha: 1.0)
         }
         static let accentBlue = UIColor { trait in
             trait.userInterfaceStyle == .dark
                 ? UIColor(red: 0.376, green: 0.647, blue: 0.980, alpha: 1.0)
-                : UIColor(red: 0.145, green: 0.388, blue: 0.922, alpha: 1.0)
+                : UIColor(red: 0.114, green: 0.306, blue: 0.847, alpha: 1.0)
         }
         static let accentBlueFill = UIColor { trait in
             trait.userInterfaceStyle == .dark
                 ? UIColor(red: 0.231, green: 0.510, blue: 0.965, alpha: 1.0)
-                : UIColor(red: 0.145, green: 0.388, blue: 0.922, alpha: 1.0)
+                : UIColor(red: 0.114, green: 0.306, blue: 0.847, alpha: 1.0)
         }
         static let accentGreen = UIColor { trait in
             trait.userInterfaceStyle == .dark
                 ? UIColor(red: 0.133, green: 0.773, blue: 0.369, alpha: 1.0)
-                : UIColor(red: 0.086, green: 0.639, blue: 0.290, alpha: 1.0)
+                : UIColor(red: 0.082, green: 0.502, blue: 0.239, alpha: 1.0)
         }
         static let confirmFill = UIColor { trait in
             trait.userInterfaceStyle == .dark
@@ -66,13 +66,13 @@ final class PairingViewController: UIViewController {
         }
         static let accentAmber = UIColor { trait in
             trait.userInterfaceStyle == .dark
-                ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 1.0)
-                : UIColor(red: 0.851, green: 0.467, blue: 0.024, alpha: 1.0)
+                ? UIColor(red: 0.984, green: 0.749, blue: 0.141, alpha: 1.0)
+                : UIColor(red: 0.573, green: 0.251, blue: 0.055, alpha: 1.0)
         }
         static let accentRed = UIColor { trait in
             trait.userInterfaceStyle == .dark
                 ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1.0)
-                : UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1.0)
+                : UIColor(red: 0.725, green: 0.110, blue: 0.110, alpha: 1.0)
         }
     }
 
@@ -353,7 +353,7 @@ final class PairingViewController: UIViewController {
         }
         startScanButton.configuration = scanBtnCfg
         startScanButton.addTarget(self, action: #selector(tappedStartScan), for: .touchUpInside)
-        startScanButton.heightAnchor.constraint(equalToConstant: 42).isActive = true
+        startScanButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
         let scanStack = UIStackView(arrangedSubviews: [scanHeaderRow, scannerPreviewContainer, startScanButton])
         scanStack.axis = .vertical
@@ -887,10 +887,14 @@ final class PairingViewController: UIViewController {
                 .kern: 4.5,
             ]
         )
-        addrLabel.text = "配对 \(session.pairingAddr)  ·  同步 \(session.syncAddr)"
+        addrLabel.text = "配对地址：\(session.pairingAddr)\n同步地址：\(session.syncAddr)"
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
         let rem = session.expiresAtMs > nowMs ? (session.expiresAtMs - nowMs) / 1000 : 0
-        expiryLabel.text = "邀请短码剩余有效期：约 \(rem) 秒"
+        let expiryDate = Date(timeIntervalSince1970: Double(session.expiresAtMs) / 1000.0)
+        let clockFormatter = DateFormatter()
+        clockFormatter.dateFormat = "HH:mm:ss"
+        let clockStr = clockFormatter.string(from: expiryDate)
+        expiryLabel.text = "邀请短码剩余约 \(rem) 秒（截止 \(clockStr)）"
         refreshDynamicLayerColors()
     }
 
