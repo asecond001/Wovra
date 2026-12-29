@@ -192,7 +192,7 @@ export function HostApprovalBar({
           <strong>
             {binding ? "待批准" : "不可批准"}：{summary.title || summary.id}
           </strong>
-          <span>批准只对下面列出的仓库、引用和候选有效</span>
+          <span className="host-dim">批准只对下面列出的仓库、引用和候选有效</span>
         </div>
         <dl className="host-binding">
           <dt>仓库</dt>
@@ -228,7 +228,11 @@ export function HostApprovalBar({
           </label>
         )}
         <div className="host-actions">
-          {blocked && <span data-host="approval-block">{blocked}</span>}
+          {blocked && (
+            <span className="host-block-reason" data-host="approval-block">
+              {blocked}
+            </span>
+          )}
           <button
             className="host-secondary"
             data-host="inspect-candidate"
@@ -301,7 +305,7 @@ export function HostUpdateBar({
         ? "host-ok"
         : state.phase === "available" || state.phase === "downloading"
           ? "host-pending"
-          : "host-warn";
+          : "host-idle";
 
   return (
     <>
@@ -358,7 +362,7 @@ export function HostUpdateBar({
           <strong>存在 {state.activeTasks.length} 个活跃任务，已阻止自动重启安装</strong>
           <span className="host-mono" data-host="update-active-task-list">
             {state.activeTasks.map((t) => (
-              <span key={`${t.kind}:${t.id}`} data-active-task={t.id} style={{ marginRight: 8 }}>
+              <span key={`${t.kind}:${t.id}`} className="host-task" data-active-task={t.id}>
                 [{t.kind}] {t.id} ({t.state})
               </span>
             ))}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { activatePanel, layoutProblem, presetToLayout, SAFE_LAYOUT } from "../shared/layout";
 import type {
   ApprovalBinding,
@@ -416,7 +416,7 @@ export function App() {
   const theme = overview?.theme;
   const themeError = useMemo(() => (theme ? themeProblem(theme) : null), [theme]);
   const style = useMemo(
-    () => (theme && !themeError ? themeStyle(theme) : undefined),
+    () => themeStyle(theme && !themeError ? theme : null),
     [theme, themeError]
   );
   const switchTheme = async (next: ThemeConfig) => {
@@ -554,12 +554,12 @@ export function App() {
   const waitingElsewhere = pending.filter((g) => g.id !== summary?.id);
   const waitingTotal =
     (overview?.pending_graph_total ?? 0) - (pending.length - waitingElsewhere.length);
+  const identity =
+    `wovrad PID ${ping?.pid ?? "—"} · 账户 ${ping?.accountId ?? "未核验"}` +
+    ` · 工作区 ${ping?.workspace ?? "未核验"}${pairedRemote ? " · paired-remote" : ""}`;
   const toApprove = waitingElsewhere.filter((g) => pendingBinding(g)).length;
 
-  const tabLabel = (tab: PanelRef) =>
-    tab.panel_type === "memory" && pendingProposals > 0
-      ? `${tab.title} (${pendingProposals})`
-      : tab.title;
+  const tabBadge = (tab: PanelRef) => (tab.panel_type === "memory" ? pendingProposals : 0);
 
   const renderPanel = (type: PanelType, pluginId: string | null) => {
     if (type === "session") {
@@ -581,7 +581,7 @@ export function App() {
         <FleetPanel fleet={fleet} fleetError={fleetError} onRefreshFleet={pollFleet} onStatus={setStatus} />
       );
     }
-    if (!overview) return <div className="empty-hint">等待连接 wovrad…</div>;
+    if (!overview) return <div className="empty-state">等待连接 wovrad…</div>;
     switch (type) {
       case "buddies":
         return (
@@ -705,55 +705,82 @@ export function App() {
     <div className="workbench" style={style}>
       <header className="topbar">
         <div className="topbar-left">
-          <strong>{pairedRemote ? "Wovra 远端 Home 副本" : "Wovra M1 工作台"}</strong>
-          <span className="host-trust-badge" data-daemon-role={ping?.daemonRoleMode ?? undefined}>
-            wovrad PID {ping?.pid ?? "—"} · 账户 {ping?.accountId ?? "未核验"} · 工作区{" "}
-            {ping?.workspace ?? "未核验"}
-            {pairedRemote ? " · paired-remote" : overview && (
-              ` · Codex ${overview.codex.available ? (overview.codex.version ?? "ready") : "offline"}`
-            )}
+          <BrandMark />
+          <strong className="brand-name">Wovra</strong>
+          {pairedRemote && <span className="brand-mode">远端 Home 副本</span>}
+          <span
+            className="host-trust-badge host-identity"
+            data-daemon-role={ping?.daemonRoleMode ?? undefined}
+            title={identity}
+          >
+            <span
+              className={`host-dot ${
+                connectionError ? "host-dot-error" : connected ? "host-dot-ok" : "host-dot-wait"
+              }`}
+            />
+            <span className="host-identity-main">工作区 {ping?.workspace ?? "未核验"}</span>
+            <span className="host-identity-part">账户 {ping?.accountId ?? "未核验"}</span>
+            <span className="host-identity-part">wovrad PID {ping?.pid ?? "—"}</span>
+            {pairedRemote && <span className="host-identity-part">paired-remote</span>}
           </span>
+          {!pairedRemote && overview && (
+            <span className={`state-pill engine-pill ${overview.codex.available ? "ok" : "danger"}`}>
+              Codex {overview.codex.available ? (overview.codex.version ?? "ready") : "offline"}
+            </span>
+          )}
         </div>
         {overview && (
           <div className="topbar-controls">
-            <div className="btn-group">
-              {overview.layout_presets.map((p) => (
-                <button
-                  key={p.preset_id}
-                  data-preset={p.preset_id}
-                  className={!layoutError && layout.preset_id === p.preset_id ? "active" : ""}
-                  onClick={() => chooseLayout(p)}
-                >
-                  {p.name}
-                </button>
-              ))}
+            <div className="btn-group" role="group" aria-label="布局">
+              {overview.layout_presets.map((p) => {
+                const active = !layoutError && layout.preset_id === p.preset_id;
+                return (
+                  <button
+                    key={p.preset_id}
+                    data-preset={p.preset_id}
+                    aria-pressed={active}
+                    className={active ? "active" : ""}
+                    onClick={() => chooseLayout(p)}
+                  >
+                    {p.name}
+                  </button>
+                );
+              })}
             </div>
-            <select
-              aria-label="主题选择"
-              value={theme?.id ?? ""}
-              onChange={(e) => {
-                const next = overview.theme_presets.find((t) => t.id === e.target.value);
-                if (next) void switchTheme(next);
-              }}
-            >
-              {overview.theme_presets.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
+            <div className="select-wrap">
+              <select
+                aria-label="主题选择"
+                value={theme?.id ?? ""}
+                onChange={(e) => {
+                  const next = overview.theme_presets.find((t) => t.id === e.target.value);
+                  if (next) void switchTheme(next);
+                }}
+              >
+                {overview.theme_presets.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4.5 6.5 8 10l3.5-3.5" />
+              </svg>
+            </div>
             <button
+              className={`icon-button ${layout.show_terminal ? "active" : ""}`}
+              aria-label={layout.show_terminal ? "隐藏终端" : "显示终端"}
+              aria-pressed={layout.show_terminal}
+              title={layout.show_terminal ? "隐藏终端" : "显示终端"}
               onClick={() => adjustLayout({ ...layout, show_terminal: !layout.show_terminal })}
             >
-              {layout.show_terminal ? "隐藏终端" : "显示终端"}
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25" />
+                <path d="m4.75 6 2 2-2 2M8.5 10.25h2.75" />
+              </svg>
             </button>
           </div>
         )}
       </header>
-
-      <div className="status-strip" role="status">
-        {status}
-      </div>
 
       <HostUpdateBar
         state={updaterState}
@@ -868,10 +895,23 @@ export function App() {
       <LayoutTree
         layout={pairedRemote ? PAIRED_LAYOUT : layout}
         renderPanel={renderPanel}
-        tabLabel={tabLabel}
+        tabBadge={tabBadge}
         onActivate={(tab) => showPanel(tab.panel_type, tab.id)}
       />
+
+      <div className="status-strip" role="status">
+        {status}
+      </div>
     </div>
+  );
+}
+
+function BrandMark() {
+  return (
+    <svg className="brand-mark" viewBox="0 0 22 22" aria-hidden="true">
+      <rect width="22" height="22" rx="6.5" />
+      <path d="M5.5 7.5 8.25 14.5 11 8.75l2.75 5.75 2.75-7" />
+    </svg>
   );
 }
 
@@ -1006,7 +1046,7 @@ function BuddiesPanel({
 
   return (
     <div className="left-sidebar">
-      <div className="tabbar" role="tablist" aria-label="左侧栏切换">
+      <div className="side-nav" role="tablist" aria-label="左侧栏切换">
         <button
           role="tab"
           aria-selected={leftTab === "buddies"}
@@ -1014,25 +1054,29 @@ function BuddiesPanel({
           className={leftTab === "buddies" ? "active" : ""}
           onClick={() => onLeftTab("buddies")}
         >
-          伙伴
+          <span className="tab-label">伙伴</span>
         </button>
         <button
           role="tab"
           aria-selected={leftTab === "devices"}
           data-left-tab="devices"
           className={leftTab === "devices" ? "active" : ""}
+          title="设备与审批"
           onClick={() => onLeftTab("devices")}
         >
-          {m2PendingCount > 0 ? `设备与审批 (${m2PendingCount})` : "设备与审批"}
+          <span className="tab-label">设备与审批</span>
+          {m2PendingCount > 0 && <span className="count-badge">{m2PendingCount}</span>}
         </button>
         <button
           role="tab"
           aria-selected={leftTab === "fleet"}
           data-left-tab="fleet"
           className={leftTab === "fleet" ? "active" : ""}
+          title={m3ModeAlert ? "多机与备份（Home 当前不能派发任务）" : "多机与备份"}
           onClick={() => onLeftTab("fleet")}
         >
-          {m3ModeAlert ? "多机与备份 (!)" : "多机与备份"}
+          <span className="tab-label">多机与备份</span>
+          {m3ModeAlert && <span className="count-badge warn">!</span>}
         </button>
       </div>
       {leftTab === "devices" ? (
@@ -1054,48 +1098,71 @@ function BuddiesPanel({
                 key={b.id}
                 className={`buddy-item ${buddyId === b.id ? "selected" : ""}`}
                 aria-pressed={buddyId === b.id}
+                title={b.title}
                 onClick={() => onSelect(b.id)}
               >
-                <span className="buddy-name">
-                  <span className="dot" style={{ background: b.accent_hex }} />
-                  {b.name}
+                <span
+                  className="buddy-avatar"
+                  aria-hidden="true"
+                  style={{ "--buddy": b.accent_hex } as CSSProperties}
+                >
+                  {[...b.name.trim()][0] ?? "·"}
                 </span>
-                <span className="meta">
-                  {persona
-                    ? `${persona.name} v${persona.version} · ${persona.model_preference}`
-                    : b.title}
+                <span className="buddy-text">
+                  <span className="buddy-name">{b.name}</span>
+                  <span className="buddy-sub">
+                    {persona
+                      ? `${persona.name} v${persona.version} · ${persona.model_preference}`
+                      : b.title}
+                  </span>
                 </span>
               </button>
             );
           })}
 
           <div className="pane-title">引擎适配器</div>
-          <div className="sub-card">
+          <div className="sub-card info-card">
             <div className="kv-row">
-              <span>引擎</span>
               <strong>{codex.engine}</strong>
+              <span className={`state-pill ${codex.available ? "ok" : "danger"}`}>
+                {codex.available ? "已就绪" : "未找到"}
+              </span>
             </div>
+            {codex.available && codex.version && (
+              <div className="kv-row">
+                <span>版本</span>
+                <span className="kv-value">{codex.version}</span>
+              </div>
+            )}
             <div className="kv-row">
               <span>沙箱模式</span>
-              <span className="meta">{codex.sandbox_mode}</span>
-            </div>
-            <div className="kv-row">
-              <span>状态</span>
-              <span className="meta">
-                {codex.available ? (codex.version ?? "已就绪") : "未找到"}
-              </span>
+              <span className="kv-value">{codex.sandbox_mode}</span>
             </div>
           </div>
 
           <div className="pane-title">副本与扩展</div>
-          <div className="sub-card">
-            <div className="meta">
-              本地块: {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} (缺页{" "}
-              {timeline.stats?.gapCount ?? 0})
+          <div className="sub-card info-card">
+            <div className="kv-row">
+              <span>本地块</span>
+              <span className="kv-value">
+                {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0}
+              </span>
             </div>
-            <div className="meta">待审记忆提案: {pendingProposals}</div>
-            <div className="meta">声明式扩展: {overview.plugins.length}</div>
-            <button onClick={() => void scrub()}>清理副本 WAL</button>
+            <div className="kv-row">
+              <span>缺页</span>
+              <span className="kv-value">{timeline.stats?.gapCount ?? 0}</span>
+            </div>
+            <div className="kv-row">
+              <span>待审记忆提案</span>
+              <span className="kv-value">{pendingProposals}</span>
+            </div>
+            <div className="kv-row">
+              <span>声明式扩展</span>
+              <span className="kv-value">{overview.plugins.length}</span>
+            </div>
+            <button className="block" onClick={() => void scrub()}>
+              清理副本 WAL
+            </button>
           </div>
         </div>
       )}
