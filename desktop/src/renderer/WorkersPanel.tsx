@@ -54,6 +54,8 @@ const STATUS: Record<string, { text: string; tone: Tone }> = {
   conflict: { text: "冲突", tone: "err" },
   failed: { text: "失败", tone: "err" },
   paused: { text: "已暂停", tone: "warn" },
+  /** Not a wovrad state: it reports "running" for a graph nobody has started yet. */
+  not_started: { text: "未启动", tone: "idle" },
   pending: { text: "未开始", tone: "idle" },
   queued: { text: "排队中", tone: "idle" },
   completed: { text: "已完成", tone: "ok" },
@@ -129,6 +131,7 @@ export function WorkersPanel({
   onInspectDiff: (diff: DiffSource) => void;
 }) {
   const shown = summary && detail?.id === summary.id ? detail : null;
+  const notStarted = !!shown && !shown.started && summary?.status === "running";
   return (
     <div className="wv wv-scroll">
       <TaskSubmit
@@ -234,7 +237,7 @@ export function WorkersPanel({
           <div className="wv-card wv-stack" data-active-graph={summary.id}>
             <div className="wv-card-head">
               <div className="wv-title">{summary.title || summary.id}</div>
-              <StatusPill status={summary.status} />
+              <StatusPill status={notStarted ? "not_started" : summary.status} />
             </div>
             <dl className="wv-kv">
               <dt>目标引用</dt>
@@ -280,7 +283,7 @@ export function WorkersPanel({
             ))}
 
             <div className="wv-actions">
-              {shown && !shown.started && summary.workspace_bound && summary.status === "running" && (
+              {notStarted && summary.workspace_bound && (
                 <button
                   className="wv-btn wv-primary"
                   disabled={busy}

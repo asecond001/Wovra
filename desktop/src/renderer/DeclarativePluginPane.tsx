@@ -46,13 +46,15 @@ export function DeclarativePluginPane({
                 </div>
               </div>
               <p className="wv-sub">{plugin.description}</p>
-              <div className="wv-tags">
+              <div className="host-identity-box host-perm-row" aria-label="扩展权限" role="group">
                 {plugin.permissions.map((perm) => (
-                  <span key={perm} className="wv-tag wv-role">
+                  <span key={perm} className="host-perm-pill">
                     已授权:{perm}
                   </span>
                 ))}
-                {plugin.permissions.length === 0 && <span className="wv-tag">未授予任何权限</span>}
+                {plugin.permissions.length === 0 && (
+                  <span className="host-perm-pill">未授予任何权限</span>
+                )}
               </div>
             </div>
             {blocked ? (

@@ -120,11 +120,12 @@ function SectionHead({ title, count }: { title: string; count?: number }) {
   );
 }
 
-function RolePills({ roles }: { roles: M2DeviceRole[] }) {
+/** What the device may do. Host-owned like the rest of a device's identity (ADR §4.2). */
+function GrantedRoles({ roles }: { roles: M2DeviceRole[] }) {
   return (
-    <div className="wv-tags">
+    <div className="host-perm-row">
       {roles.map((r) => (
-        <span key={r} className="wv-tag wv-role">
+        <span key={r} className="host-perm-pill">
           {r}
         </span>
       ))}
@@ -448,25 +449,25 @@ export function DevicesPairingPanel({
             {home?.running ? "运行中" : "已停止"}
           </span>
         </div>
-        <dl className="wv-kv">
+        <dl className="host-identity-box host-fields">
           <dt>Home</dt>
-          <dd className="wv-mono">
+          <dd>
             <span data-m2="home-id">{home?.home_id || "—"}</span> · epoch {home?.home_epoch ?? 0}
           </dd>
           <dt>配对地址</dt>
-          <dd className="wv-mono" data-m2="pairing-addr">
+          <dd data-m2="pairing-addr">
             {home?.pairing_addr ?? "未监听"}
           </dd>
           <dt>同步地址</dt>
-          <dd className="wv-mono" data-m2="sync-addr">
+          <dd data-m2="sync-addr">
             {home?.sync_addr ?? "未监听"}
           </dd>
           <dt title="policy_generation">策略代次</dt>
-          <dd className="wv-mono" data-m2="policy-generation">
+          <dd data-m2="policy-generation">
             {home?.policy_generation ?? 0}
           </dd>
           <dt>证书指纹</dt>
-          <dd className="wv-mono" data-m2="home-cert-fp">
+          <dd data-m2="home-cert-fp">
             {home?.home_cert_fp ?? "—"}
           </dd>
         </dl>
@@ -590,19 +591,21 @@ export function DevicesPairingPanel({
                   : "载荷超出二维码容量，请直接复制下方 JSON 载荷。"}
               </div>
             )}
-            <dl className="wv-kv">
-              <dt>邀请 ID</dt>
-              <dd className="wv-mono">{invite.invite_id}</dd>
-              <dt>配对地址</dt>
-              <dd className="wv-mono">{invite.pairing_addr ?? home?.pairing_addr ?? "—"}</dd>
-              <dt>同步地址</dt>
-              <dd className="wv-mono">{invite.sync_addr ?? home?.sync_addr ?? "—"}</dd>
-              <dt>证书指纹</dt>
-              <dd className="wv-mono">{invite.home_cert_fp ?? home?.home_cert_fp ?? "—"}</dd>
-            </dl>
-            <pre className="wv-pre wv-payload wv-scrollable" data-m2="qr-payload">
-              {invite.qr_payload}
-            </pre>
+            <div className="host-identity-box">
+              <dl className="host-fields">
+                <dt>邀请 ID</dt>
+                <dd>{invite.invite_id}</dd>
+                <dt>配对地址</dt>
+                <dd>{invite.pairing_addr ?? home?.pairing_addr ?? "—"}</dd>
+                <dt>同步地址</dt>
+                <dd>{invite.sync_addr ?? home?.sync_addr ?? "—"}</dd>
+                <dt>证书指纹</dt>
+                <dd>{invite.home_cert_fp ?? home?.home_cert_fp ?? "—"}</dd>
+              </dl>
+              <pre className="host-pre host-payload" data-m2="qr-payload">
+                {invite.qr_payload}
+              </pre>
+            </div>
           </div>
         )}
         <div className="wv-actions">
@@ -642,20 +645,22 @@ export function DevicesPairingPanel({
           const needsAllConfirm = d.accessMode === "all" && !d.confirmAllSessions;
           return (
             <div key={p.pairing_id} className="wv-card wv-stack" data-m2-pairing={p.pairing_id}>
-              <div className="wv-card-head">
-                <div className="wv-title">{p.device_name}</div>
-                <span className={countdownChip(cd, "host-pending")}>{cd.text}</span>
+              <div className="host-identity-box">
+                <div className="host-identity-head">
+                  <strong>{p.device_name}</strong>
+                  <span className={countdownChip(cd, "host-pending")}>{cd.text}</span>
+                </div>
+                <dl className="host-fields">
+                  <dt>配对 ID</dt>
+                  <dd>{p.pairing_id}</dd>
+                  {p.device_cert_fp && (
+                    <>
+                      <dt>设备指纹</dt>
+                      <dd>{p.device_cert_fp}</dd>
+                    </>
+                  )}
+                </dl>
               </div>
-              <dl className="wv-kv">
-                <dt>配对 ID</dt>
-                <dd className="wv-mono">{p.pairing_id}</dd>
-                {p.device_cert_fp && (
-                  <>
-                    <dt>设备指纹</dt>
-                    <dd className="wv-mono">{p.device_cert_fp}</dd>
-                  </>
-                )}
-              </dl>
 
               <div className="host-alert host-pending host-code-box" data-m2="short-code-box">
                 <span>请核对手机端显示的 6 位短码</span>
@@ -780,20 +785,22 @@ export function DevicesPairingPanel({
           {localOperators.map((dev) => (
             <div
               key={dev.device_id}
-              className="wv-card wv-stack"
+              className="host-identity-box"
               data-m2-local-operator={dev.device_id}
             >
-              <div className="wv-card-head">
-                <div className="wv-title">{dev.name}</div>
+              <div className="host-identity-head">
+                <strong>{dev.name}</strong>
                 <span className="host-chip host-ok" data-m2="local-operator-badge">
                   本机主控（受保护）
                 </span>
               </div>
-              <div className="wv-note">
-                <span className="wv-mono">{dev.device_id}</span> · 管理恢复路径不可在此撤销
-              </div>
-              <RolePills roles={dev.roles} />
-              <div className="wv-note" data-m2="device-scope">
+              <dl className="host-fields">
+                <dt>设备 ID</dt>
+                <dd>{dev.device_id}</dd>
+              </dl>
+              <div className="host-scope">管理恢复路径不可在此撤销</div>
+              <GrantedRoles roles={dev.roles} />
+              <div className="host-scope" data-m2="device-scope">
                 会话范围: {describeSessionAccess(dev.session_access)}
               </div>
             </div>
@@ -813,30 +820,32 @@ export function DevicesPairingPanel({
           const needsAllConfirm = d.accessMode === "all" && !d.confirmAllSessions;
           return (
             <div key={dev.device_id} className="wv-card wv-stack" data-m2-device={dev.device_id}>
-              <div className="wv-card-head">
-                <div className="wv-title">{dev.name}</div>
-                <span
-                  className={`host-chip ${
-                    dev.revoked ? "host-error" : dev.connected ? "host-ok" : "host-warn"
-                  }`}
-                  data-m2="device-state"
-                >
-                  {dev.revoked ? "已撤销" : dev.connected ? "在线" : "离线"}
-                </span>
-              </div>
-              <dl className="wv-kv">
-                <dt>设备 ID</dt>
-                <dd className="wv-mono">{dev.device_id}</dd>
-                {dev.cert_fp && (
-                  <>
-                    <dt>指纹</dt>
-                    <dd className="wv-mono">{dev.cert_fp}</dd>
-                  </>
-                )}
-              </dl>
-              <RolePills roles={dev.roles} />
-              <div className="wv-note" data-m2="device-scope">
-                会话范围: {describeSessionAccess(dev.session_access)}
+              <div className="host-identity-box">
+                <div className="host-identity-head">
+                  <strong>{dev.name}</strong>
+                  <span
+                    className={`host-chip ${
+                      dev.revoked ? "host-error" : dev.connected ? "host-ok" : "host-warn"
+                    }`}
+                    data-m2="device-state"
+                  >
+                    {dev.revoked ? "已撤销" : dev.connected ? "在线" : "离线"}
+                  </span>
+                </div>
+                <dl className="host-fields">
+                  <dt>设备 ID</dt>
+                  <dd>{dev.device_id}</dd>
+                  {dev.cert_fp && (
+                    <>
+                      <dt>指纹</dt>
+                      <dd>{dev.cert_fp}</dd>
+                    </>
+                  )}
+                </dl>
+                <GrantedRoles roles={dev.roles} />
+                <div className="host-scope" data-m2="device-scope">
+                  会话范围: {describeSessionAccess(dev.session_access)}
+                </div>
               </div>
 
               {!dev.revoked && (

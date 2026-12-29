@@ -460,7 +460,7 @@ export function MemoryPanel({
                       })
                     }
                   >
-                    显示全文后批准
+                    查看全文
                   </button>
                 )}
                 <button
