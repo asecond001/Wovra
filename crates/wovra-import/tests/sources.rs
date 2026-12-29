@@ -1,0 +1,726 @@
+//! The four sources in the formats their programs write.
+
+use loro::{LoroDoc, LoroMap, ToJson};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+use wovra_import::{
+    HostEnv, ImportedBlock, ImportedSession, Selection, SourceApp, SourceReport, SourceRequest,
+    idempotency_key, read, scan,
+};
+
+const SECRET: &str = "sk-ant-api03-LEAKLEAKLEAKLEAKLEAK";
+
+fn dir() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(tmp.path()).unwrap();
+    (tmp, path)
+}
+
+fn put(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn jsonl(rows: &[Value]) -> String {
+    rows.iter().map(|r| format!("{r}\n")).collect()
+}
+
+fn read_at(app: SourceApp, path: &Path, wanted: &Selection) -> (Vec<ImportedSession>, SourceReport) {
+    let mut all = vec![];
+    let request = SourceRequest { app, path: Some(path.to_owned()) };
+    let report = read(&request, &HostEnv::default(), wanted, &mut |s| all.push(s));
+    (all, report)
+}
+
+fn all_of(app: SourceApp, path: &Path) -> (Vec<ImportedSession>, SourceReport) {
+    read_at(app, path, &Selection::everything())
+}
+
+/// The blocks of a turn, one line each.
+fn shown(s: &ImportedSession, turn: usize) -> Vec<String> {
+    s.turns[turn]
+        .blocks
+        .iter()
+        .map(|b| match b {
+            ImportedBlock::User { text } => format!("user: {text}"),
+            ImportedBlock::Assistant { text } => format!("assistant: {text}"),
+            ImportedBlock::Thinking { text } => format!("thinking: {text}"),
+            ImportedBlock::ToolCallSummary { tool, input, output, is_error } => {
+                format!("{tool}({input}) = {} {is_error:?}", output.as_deref().unwrap_or("?"))
+            }
+            ImportedBlock::DiffSummary { path, added, removed, .. } => format!("{path} +{added} -{removed}"),
+        })
+        .collect()
+}
+
+/// Everything in a directory with its size, content and time of change.
+fn state(dir: &Path) -> Vec<(PathBuf, SystemTime, Vec<u8>)> {
+    let mut out = vec![];
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        let (p, m) = (e.path(), e.metadata().unwrap());
+        if m.is_dir() {
+            out.extend(state(&p));
+            out.push((p, m.modified().unwrap(), vec![]));
+        } else {
+            out.push((p.clone(), m.modified().unwrap(), fs::read(&p).unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn claude_row(id: &str, parent: Option<&str>, kind: &str, content: Value) -> Value {
+    json!({
+        "type": kind, "uuid": id, "parentUuid": parent, "isSidechain": false, "sessionId": "s1",
+        "cwd": "/work/my-app", "gitBranch": "feature/x", "timestamp": "2026-12-30T05:09:01.250Z",
+        "message": { "role": kind, "content": content, "model": if kind == "assistant" { json!("claude-opus-5-6") } else { Value::Null } },
+    })
+}
+
+fn claude_log() -> Vec<Value> {
+    vec![
+        json!({ "type": "mode", "sessionId": "s1" }),
+        claude_row(
+            "u1",
+            None,
+            "user",
+            json!("Fix the login page <system-reminder>not typed</system-reminder>"),
+        ),
+        claude_row(
+            "a1",
+            Some("u1"),
+            "assistant",
+            json!([
+                { "type": "thinking", "thinking": "Look first", "signature": "x" },
+                { "type": "text", "text": "Reading." },
+                { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls src" } },
+            ]),
+        ),
+        // Two tools at once: the result of the first is on a branch of its own.
+        claude_row(
+            "a2",
+            Some("a1"),
+            "assistant",
+            json!([
+                { "type": "tool_use", "id": "t2", "name": "Edit", "input": { "file_path": "src/a.rs", "old_string": "a", "new_string": "b\nc" } },
+            ]),
+        ),
+        claude_row(
+            "r1",
+            Some("a1"),
+            "user",
+            json!([{ "type": "tool_result", "tool_use_id": "t1", "content": "a.rs", "is_error": false }]),
+        ),
+        claude_row(
+            "r2",
+            Some("a2"),
+            "user",
+            json!([{ "type": "tool_result", "tool_use_id": "t2", "content": "ok" }]),
+        ),
+        claude_row("a3", Some("r2"), "assistant", json!([{ "type": "text", "text": "Done." }])),
+        // The user went back on this one …
+        claude_row("u2", Some("a3"), "user", json!("ABANDONED question")),
+        claude_row("a4", Some("u2"), "assistant", json!([{ "type": "text", "text": "ABANDONED answer" }])),
+        // … and asked something else instead.
+        claude_row("u3", Some("a3"), "user", json!([{ "type": "text", "text": "Now add a test" }])),
+        claude_row("a5", Some("u3"), "assistant", json!([{ "type": "text", "text": "Added." }])),
+        json!({ "type": "ai-title", "aiTitle": "Login page", "sessionId": "s1" }),
+    ]
+}
+
+#[test]
+fn claude_code_follows_the_branch_the_user_stayed_on() {
+    let (_tmp, root) = dir();
+    let project = root.join("projects/-work-my-app");
+    put(&project.join("s1.jsonl"), &jsonl(&claude_log()));
+    put(&project.join("agent-1.jsonl"), &jsonl(&claude_log()));
+    let (all, report) = all_of(SourceApp::ClaudeCode, &root);
+    assert_eq!(all.len(), 1);
+    let s = &all[0];
+    assert_eq!((s.external_id.as_str(), s.title.as_str()), ("s1", "Login page"));
+    assert_eq!(s.idempotency_key, idempotency_key(SourceApp::ClaudeCode, "s1"));
+    assert_eq!(s.project_path.as_deref(), Some("/work/my-app"));
+    assert_eq!((s.origin_harness.as_str(), s.origin_model.as_deref()), ("claude", Some("claude-opus-5-6")));
+    assert_eq!((s.branch.as_deref(), s.created_at_ms), (Some("feature/x"), 1_798_607_341_250));
+    assert_eq!(s.turns.len(), 2);
+    assert_eq!(
+        shown(s, 0),
+        [
+            "user: Fix the login page",
+            "thinking: Look first",
+            "assistant: Reading.",
+            "Bash(ls src) = a.rs Some(false)",
+            "src/a.rs +2 -1",
+            "assistant: Done.",
+        ]
+    );
+    assert_eq!(shown(s, 1), ["user: Now add a test", "assistant: Added."]);
+    assert_eq!(s.turns[1].external_id.as_deref(), Some("u3"));
+    assert!(s.warnings.iter().any(|w| w.contains("1 messages on branches")), "{:?}", s.warnings);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(report.field_mapping.ignored["record: mode"], 1);
+    // The folder of one project and a single file can be chosen as well.
+    assert_eq!(all_of(SourceApp::ClaudeCode, &project).0, all);
+    assert_eq!(all_of(SourceApp::ClaudeCode, &project.join("s1.jsonl")).0, all);
+}
+
+#[test]
+fn a_damaged_line_costs_that_line_only() {
+    let (_tmp, root) = dir();
+    let mut lines: Vec<String> = claude_log().iter().map(Value::to_string).collect();
+    lines[6] = lines[6][..40].to_owned(); // a3, which u3 follows
+    lines.insert(1, "\u{0}\u{1} not json".into());
+    put(&root.join("projects/-work-my-app/s1.jsonl"), &lines.join("\n"));
+    put(&root.join("projects/-work-my-app/s2.jsonl"), "{{{\n");
+    put(&root.join("projects/-work-my-app/s3.jsonl"), &jsonl(&claude_log()));
+    let (all, report) = all_of(SourceApp::ClaudeCode, &root);
+    assert_eq!(all.iter().map(|s| s.external_id.as_str()).collect::<Vec<_>>(), ["s1", "s3"]);
+    let s = &all[0];
+    assert_eq!(shown(s, 0)[0], "user: Fix the login page");
+    assert_eq!(shown(s, 1)[0], "user: Now add a test");
+    assert_eq!(s.turns.len(), 2, "the branch the user left stays out");
+    assert!(s.warnings.iter().any(|w| w.starts_with("2 damaged lines")), "{:?}", s.warnings);
+    assert!(s.warnings.iter().any(|w| w.contains("mended in 1")), "{:?}", s.warnings);
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+}
+
+#[test]
+fn claude_code_falls_back_to_its_index_for_what_the_log_does_not_say() {
+    let (_tmp, root) = dir();
+    let row = |id: &str| json!({ "type": "user", "uuid": id, "message": { "content": "hello" } });
+    let project = root.join("projects/-srv-some-app");
+    for id in ["s1", "s2", "s3"] {
+        put(&project.join(format!("{id}.jsonl")), &jsonl(&[row("u1")]));
+    }
+    let entries = json!([
+        { "sessionId": "s1", "projectPath": "/srv/some-app", "summary": "From the index", "gitBranch": "dev" },
+        { "sessionId": "s3", "isSidechain": true },
+    ]);
+    put(&project.join("sessions-index.json"), &json!({ "version": 1, "entries": entries }).to_string());
+    put(
+        &root.join("history.jsonl"),
+        &jsonl(&[json!({ "display": "x", "project": "/srv/some.app", "sessionId": "s2" })]),
+    );
+    let (all, _) = all_of(SourceApp::ClaudeCode, &root);
+    let got: Vec<_> = all.iter().map(|s| (s.title.as_str(), s.project_path.as_deref().unwrap())).collect();
+    assert_eq!(got, [("From the index", "/srv/some-app"), ("hello", "/srv/some.app")]);
+}
+
+fn codex_row(kind: &str, payload: Value) -> Value {
+    json!({ "timestamp": "2026-12-30T05:09:01Z", "type": kind, "payload": payload })
+}
+
+fn codex_meta() -> Value {
+    codex_row(
+        "session_meta",
+        json!({
+            "id": "01a2bd85-49cd-7db0-aedd-6c0b72b77267", "timestamp": "2026-12-29T00:00:00Z", "cwd": "/work/api",
+            "source": "cli", "git": { "branch": "main", "commit_hash": "abc" },
+        }),
+    )
+}
+
+const ROLLOUT: &str =
+    "sessions/2026/12/29/rollout-2026-12-29T00-39-18-01a2bd85-49cd-7db0-aedd-6c0b72b77267.jsonl";
+
+#[test]
+fn codex_logs_of_all_versions_say_the_same() {
+    let user = "Add an endpoint";
+    let patch = "*** Begin Patch\n*** Update File: src/api.rs\n@@\n-old\n+new\n+more\n*** End Patch\n";
+    let common = [
+        codex_meta(),
+        codex_row("turn_context", json!({ "cwd": "/work/api", "model": "gpt-6.3-astra", "effort": "high" })),
+        codex_row(
+            "response_item",
+            json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "rules" }] }),
+        ),
+        codex_row(
+            "response_item",
+            json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "<environment_context>x</environment_context>" }] }),
+        ),
+        codex_row(
+            "response_item",
+            json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": user }] }),
+        ),
+    ];
+    let thinking = codex_row(
+        "response_item",
+        json!({ "type": "reasoning", "summary": [{ "type": "summary_text", "text": "Plan it" }], "encrypted_content": "zzz" }),
+    );
+    let answer = codex_row(
+        "response_item",
+        json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Done." }] }),
+    );
+    let item = |i: Value| codex_row("event_msg", json!({ "type": "item_completed", "item": i }));
+    let newest = [
+        item(json!({ "type": "UserMessage", "id": "i1", "content": [{ "type": "text", "text": user }] })),
+        thinking.clone(),
+        codex_row(
+            "response_item",
+            json!({ "type": "custom_tool_call", "call_id": "c0", "name": "exec", "input": "code" }),
+        ),
+        item(
+            json!({ "type": "CommandExecution", "id": "c1", "command": ["cargo", "test"], "aggregated_output": "ok", "exit_code": 0 }),
+        ),
+        item(
+            json!({ "type": "FileChange", "id": "c2", "status": "completed", "changes": { "src/api.rs": { "type": "update", "unified_diff": "@@\n-old\n+new\n+more\n" } } }),
+        ),
+        item(json!({ "type": "AgentMessage", "id": "i2", "content": [{ "type": "Text", "text": "Done." }] })),
+        answer.clone(),
+    ];
+    let older = [
+        codex_row("event_msg", json!({ "type": "user_message", "message": user })),
+        codex_row("event_msg", json!({ "type": "agent_reasoning", "text": "Plan it" })),
+        thinking.clone(),
+        codex_row(
+            "event_msg",
+            json!({ "type": "exec_command_begin", "call_id": "c1", "command": ["cargo", "test"] }),
+        ),
+        codex_row(
+            "event_msg",
+            json!({ "type": "exec_command_end", "call_id": "c1", "aggregated_output": "ok", "exit_code": 0 }),
+        ),
+        codex_row(
+            "event_msg",
+            json!({ "type": "patch_apply_end", "call_id": "c2", "success": true, "changes": { "src/api.rs": { "type": "update", "unified_diff": "@@\n-old\n+new\n+more\n" } } }),
+        ),
+        codex_row("event_msg", json!({ "type": "agent_message", "message": "Done." })),
+        answer.clone(),
+    ];
+    let responses_only = [
+        thinking,
+        codex_row(
+            "response_item",
+            json!({ "type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{\"command\":[\"cargo\",\"test\"]}" }),
+        ),
+        codex_row(
+            "response_item",
+            json!({ "type": "function_call_output", "call_id": "c1", "output": "{\"output\":\"ok\",\"metadata\":{\"exit_code\":0}}" }),
+        ),
+        codex_row(
+            "response_item",
+            json!({ "type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": patch }),
+        ),
+        answer,
+    ];
+    for tail in [newest.to_vec(), older.to_vec(), responses_only.to_vec()] {
+        let (_tmp, root) = dir();
+        put(&root.join(ROLLOUT), &(jsonl(&common) + "{broken\n" + &jsonl(&tail)));
+        put(
+            &root.join("session_index.jsonl"),
+            &jsonl(&[json!({ "id": "01a2bd85-49cd-7db0-aedd-6c0b72b77267", "thread_name": "Endpoint" })]),
+        );
+        let (all, report) = all_of(SourceApp::Codex, &root);
+        assert_eq!(all.len(), 1);
+        let s = &all[0];
+        assert_eq!(
+            shown(s, 0),
+            [
+                "user: Add an endpoint",
+                "thinking: Plan it",
+                "shell(cargo test) = ok Some(false)",
+                "src/api.rs +2 -1",
+                "assistant: Done."
+            ]
+        );
+        assert_eq!((s.turns.len(), s.title.as_str()), (1, "Endpoint"));
+        assert_eq!((s.project_path.as_deref(), s.branch.as_deref()), (Some("/work/api"), Some("main")));
+        assert_eq!((s.origin_harness.as_str(), s.origin_model.as_deref()), ("codex", Some("gpt-6.3-astra")));
+        assert_eq!(s.turns[0].model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    }
+}
+
+#[test]
+fn codex_uses_what_was_typed_as_title_and_leaves_out_helpers() {
+    let (_tmp, root) = dir();
+    let talk = codex_row("event_msg", json!({ "type": "user_message", "message": "a long question" }));
+    put(&root.join(ROLLOUT), &jsonl(&[codex_meta(), talk.clone()]));
+    let mut helper = codex_meta();
+    helper["payload"]["id"] = json!("other");
+    helper["payload"]["source"] = json!({ "subagent": { "thread_spawn": {} } });
+    put(&root.join("archived_sessions/rollout-x.jsonl"), &jsonl(&[helper, talk]));
+    put(
+        &root.join("history.jsonl"),
+        &jsonl(&[
+            json!({ "session_id": "01a2bd85-49cd-7db0-aedd-6c0b72b77267", "ts": 1, "text": "typed first" }),
+            json!({ "session_id": "01a2bd85-49cd-7db0-aedd-6c0b72b77267", "ts": 2, "text": "typed later" }),
+        ]),
+    );
+    let (all, report) = all_of(SourceApp::Codex, &root);
+    assert_eq!(all.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["typed first"]);
+    assert_eq!(report.field_mapping.ignored["session: subagent"], 1);
+}
+
+/// A document the way Lody builds it, as a snapshot and one later change.
+fn lody_document() -> (Vec<u8>, Vec<u8>) {
+    let doc = LoroDoc::new();
+    let add = |entry: Value| {
+        let map = doc.get_list("history").push_container(LoroMap::new()).unwrap();
+        for (k, v) in entry.as_object().unwrap() {
+            map.insert(k, loro::LoroValue::from_json(&v.to_string())).unwrap();
+        }
+        doc.commit();
+    };
+    let author = json!({ "agentType": "claude", "model": { "id": "sonnet", "name": "Sonnet" } });
+    add(
+        json!({ "id": "h1", "role": "user", "timestamp": "2026-12-23T00:35:00Z", "author": author, "items": [
+        { "type": "text", "text": "Review this" }, { "type": "file", "fileName": "a.md" },
+    ] }),
+    );
+    add(
+        json!({ "id": "h2", "role": "assistant", "timestamp": "2026-12-23T00:35:05Z", "author": author, "items": [
+        { "type": "thought", "text": "Hm" },
+        { "type": "tool_call", "toolCallId": "t1", "toolName": "Bash", "title": "Run ls", "status": "completed", "startedAtMs": 1_798_607_341_250_u64, "content": [
+            { "type": "terminal_command", "command": "ls", "args": ["-l"] },
+            { "type": "terminal_output", "output": "a.md", "exitStatus": {} },
+        ] },
+        { "type": "tool_call", "toolCallId": "t2", "kind": "edit", "title": "Edit", "status": "completed", "content": [
+            { "type": "diff", "path": "a.md", "oldText": "x", "newText": "y" },
+        ] },
+        { "type": "text", "text": "Looks good." },
+    ] }),
+    );
+    let shown = json!({ "conversationTitle": "A review", "projectName": "notes" });
+    let shown = loro::LoroValue::from_json(&json!(shown).to_string());
+    doc.get_map("notification").insert("presentation", shown).unwrap();
+    doc.commit();
+    let snapshot = doc.export(loro::ExportMode::Snapshot).unwrap();
+    let version = doc.oplog_vv();
+    add(
+        json!({ "id": "h3", "role": "user", "timestamp": "2026-12-23T01:00:00Z", "items": [{ "type": "text", "text": "Thanks" }] }),
+    );
+    assert!(doc.get_deep_value().to_json().contains("Thanks"));
+    (snapshot, doc.export(loro::ExportMode::updates(&version)).unwrap())
+}
+
+#[test]
+fn lody_documents_are_read_with_their_later_changes() {
+    let (_tmp, root) = dir();
+    let db = root.join("loro-repo/ws1/repo.sqlite3");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let (snapshot, update) = lody_document();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE docs (doc_id TEXT PRIMARY KEY, snapshot BLOB NOT NULL, updated_at INTEGER NOT NULL, snapshot_digest TEXT);
+         CREATE TABLE doc_updates (id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL, update_data BLOB NOT NULL, created_at INTEGER NOT NULL);",
+    )
+    .unwrap();
+    for (id, doc) in
+        [("session-abc", snapshot.as_slice()), ("session-bad", b"loro no document"), ("other-1", b"x")]
+    {
+        conn.execute("INSERT INTO docs VALUES (?1, ?2, 1, NULL)", rusqlite::params![id, doc]).unwrap();
+    }
+    conn.execute("INSERT INTO doc_updates VALUES (1, 'session-abc', ?1, 1)", [update]).unwrap();
+    drop(conn);
+    let (all, report) = all_of(SourceApp::Lody, &root);
+    assert_eq!(all.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("session bad"), "{:?}", report.warnings);
+    let s = &all[0];
+    assert_eq!(
+        (s.external_id.as_str(), s.title.as_str(), s.project_name.as_str()),
+        ("abc", "A review", "notes")
+    );
+    assert_eq!((s.origin_harness.as_str(), s.origin_model.as_deref()), ("claude", Some("sonnet")));
+    assert_eq!(s.project_path, None);
+    assert_eq!(
+        shown(s, 0),
+        [
+            "user: Review this\n[file: a.md]",
+            "thinking: Hm",
+            "Bash(ls -l) = a.md Some(false)",
+            "a.md +1 -1",
+            "assistant: Looks good."
+        ]
+    );
+    assert_eq!(shown(s, 1), ["user: Thanks"]);
+    // Its worktree says where it worked, while there is one.
+    let worktree = root.join("repos/github---me---notes/worktrees/abc");
+    fs::create_dir_all(&worktree).unwrap();
+    assert_eq!(all_of(SourceApp::Lody, &root).0[0].project_path, Some(worktree.display().to_string()));
+}
+
+#[test]
+fn lody_tables_are_found_by_their_names() {
+    let (_tmp, root) = dir();
+    let conn = Connection::open(root.join("lody.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE workspaces (id TEXT, name TEXT, root_path TEXT);
+         INSERT INTO workspaces VALUES ('w1', 'Web', '/work/web');
+         CREATE TABLE acp_sessions (id TEXT, workspace_id TEXT, title TEXT, agent_type TEXT, model_id TEXT, git_branch TEXT, created_at TEXT);
+         INSERT INTO acp_sessions VALUES ('a1', 'w1', 'Styles', 'codex', 'gpt-6', 'css', '2026-12-30T05:09:01Z');
+         CREATE TABLE session_messages (id TEXT, session_id TEXT, role TEXT, blocks TEXT, created_at INTEGER);
+         INSERT INTO session_messages VALUES ('m1', 'a1', 'user', '[{\"type\":\"text\",\"text\":\"Make it blue\"}]', 1);
+         INSERT INTO session_messages VALUES ('m2', 'a1', 'assistant', '[{\"type\":\"text\",\"text\":\"It is blue\"}]', 2);",
+    )
+    .unwrap();
+    drop(conn);
+    let (all, report) = all_of(SourceApp::Lody, &root);
+    let s = &all[0];
+    assert_eq!((s.project_path.as_deref(), s.project_name.as_str()), (Some("/work/web"), "Web"));
+    assert_eq!((s.origin_harness.as_str(), s.branch.as_deref()), ("codex", Some("css")));
+    assert_eq!(shown(s, 0), ["user: Make it blue", "assistant: It is blue"]);
+    assert_eq!(report.field_mapping.mapped["acp_sessions.model_id"], "model");
+}
+
+fn cindy(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, working_dir TEXT, project_dir TEXT, worktree_path TEXT,
+            model TEXT, agent_kind TEXT, status TEXT, remote_host_id TEXT, future_field TEXT, created_at INTEGER, updated_at INTEGER);
+         INSERT INTO sessions VALUES ('c1', 'Team work', '/work/app/.wt/x', '/work/app', '/work/app/.wt/x', 'claude-opus-5-6', 'cc', 'active', NULL, 'x', 1798607341250, 1798607341250);
+         INSERT INTO sessions VALUES ('c2', 'Deleted', '/work/app', NULL, NULL, 'm', 'cc', 'deleted', NULL, NULL, 1, 1);
+         INSERT INTO sessions VALUES ('c3', 'Far away', '/work/app', NULL, NULL, 'gemini-4-neon', 'acp', 'active', 'host', NULL, 1, 1);
+         CREATE TABLE custom_providers (id TEXT, auth TEXT);
+         INSERT INTO custom_providers VALUES ('p', 'PROVIDERLOGIN');
+         CREATE TABLE messages (id TEXT PRIMARY KEY, client_id TEXT, session_id TEXT, role TEXT, content TEXT,
+            tool_use_id TEXT, created_at INTEGER, agent_meta TEXT, rewind_at INTEGER, agent_kind TEXT);",
+    )
+    .unwrap();
+    for (n, session, role, content, tool, meta, rewound) in [
+        (1, "c1", "user", r#"{"content":"Split the work","orcaSource":"lead"}"#, None, None, None),
+        (2, "c1", "thinking", r#"{"text":"Two parts","kind":"thinking","durationMs":1}"#, None, None, None),
+        (
+            3,
+            "c1",
+            "tool_use",
+            r#"{"toolName":"Bash","toolUseId":"t1","input":{"command":"git status"}}"#,
+            Some("t1"),
+            None,
+            None,
+        ),
+        (4, "c1", "tool_result", "clean", Some("t1"), Some(r#"{"toolResultIsError":false}"#), None),
+        (
+            5,
+            "c1",
+            "tool_use",
+            r#"{"toolName":"Edit","toolUseId":"t2","input":{"changes":[{"path":"a.rs","kind":"update","diff":"-a\n+b\n"}]}}"#,
+            Some("t2"),
+            None,
+            None,
+        ),
+        (
+            6,
+            "c1",
+            "tool_result",
+            r#"{"type":"compacted","compactedAt":1.5,"originalBytes":9}"#,
+            Some("t2"),
+            None,
+            None,
+        ),
+        (7, "c1", "assistant", "All **done** [1]", None, Some(r#"{"model":"claude-sonnet-5-6"}"#), None),
+        (8, "c1", "user", "TAKEN BACK", None, None, Some(5)),
+        (9, "c3", "user", "hi", None, None, None),
+    ] {
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'cc')",
+            rusqlite::params![
+                format!("m{n}"),
+                session,
+                role,
+                content,
+                tool,
+                1_798_607_341_250_i64 + n,
+                meta,
+                rewound
+            ],
+        )
+        .unwrap();
+    }
+    conn
+}
+
+#[test]
+fn cindy_is_read_while_it_runs_and_leaves_no_trace() {
+    let (_tmp, root) = dir();
+    // Still open, with everything in the write-ahead log.
+    let running = cindy(&root.join("cindy-me.db"));
+    put(&root.join("auth.json"), "{}");
+    put(&root.join("cindy-token.db"), "not opened");
+    assert!(fs::metadata(root.join("cindy-me.db-wal")).unwrap().len() > 0);
+    let shm = root.join("cindy-me.db-shm");
+    let kept = fs::read(&shm).unwrap();
+    let before = state(&root);
+    std::thread::sleep(Duration::from_millis(20));
+    let (all, report) = all_of(SourceApp::Cindy, &root);
+    assert_eq!(state(&root), before);
+    assert_eq!(fs::read(&shm).unwrap(), kept);
+    drop(running);
+
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(all.iter().map(|s| s.external_id.as_str()).collect::<Vec<_>>(), ["c1", "c3"]);
+    let s = &all[0];
+    assert_eq!(s.project_path.as_deref(), Some("/work/app"));
+    assert_eq!((s.origin_harness.as_str(), s.origin_model.as_deref()), ("claude", Some("claude-sonnet-5-6")));
+    assert_eq!(s.turns.len(), 1);
+    assert_eq!(
+        shown(s, 0),
+        [
+            "user: Split the work",
+            "thinking: Two parts",
+            "Bash(git status) = clean Some(false)",
+            "a.rs +1 -1",
+            "assistant: All **done** [1]"
+        ]
+    );
+    assert_eq!((all[1].project_path.as_deref(), all[1].origin_harness.as_str()), (None, "antigravity"));
+    assert!(report.field_mapping.ignored.contains_key("sessions.future_field"));
+    assert!(!format!("{all:?}{report:?}").contains("PROVIDERLOGIN"));
+}
+
+#[test]
+fn an_exported_file_is_read_and_a_file_of_logins_is_not() {
+    let (_tmp, root) = dir();
+    let export = root.join("export.json");
+    put(&export, &json!({
+        "version": 9,
+        "projects": [{ "id": "p1", "name": "App", "path": "/work/app" }],
+        "sessions": [
+            { "id": "e1", "projectId": "p1", "title": "One", "agentKind": "codex", "unheardOf": 1, "messages": [
+                { "id": "m1", "role": "user", "content": "q" }, 7, { "id": "m2", "role": "assistant", "content": "a" },
+            ] },
+            { "title": "no ID", "messages": [] },
+        ],
+    }).to_string());
+    let (all, report) = all_of(SourceApp::Cindy, &export);
+    assert_eq!(all.len(), 1);
+    assert_eq!(shown(&all[0], 0), ["user: q", "assistant: a"]);
+    assert_eq!((all[0].project_path.as_deref(), all[0].project_name.as_str()), (Some("/work/app"), "App"));
+    assert_eq!(all[0].warnings, ["1 damaged messages are skipped"]);
+    assert!(
+        report.warnings[0].contains("no ID")
+            && report.field_mapping.ignored.contains_key("sessions.unheardOf")
+    );
+
+    for name in ["auth.json", "credentials.json"] {
+        put(&root.join(name), &fs::read_to_string(&export).unwrap());
+        let (all, report) = all_of(SourceApp::Cindy, &root.join(name));
+        assert!(all.is_empty() && report.warnings[0].contains("credentials"), "{:?}", report.warnings);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_source_that_cannot_be_written_to_is_read_and_stays_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, root) = dir();
+    put(&root.join("claude/projects/-work-my-app/s1.jsonl"), &jsonl(&claude_log()));
+    put(
+        &root.join("codex").join(ROLLOUT),
+        &jsonl(&[codex_meta(), codex_row("event_msg", json!({ "type": "user_message", "message": "q" }))]),
+    );
+    fs::create_dir(root.join("cindy")).unwrap();
+    drop(cindy(&root.join("cindy/cindy-me.db"))); // closed: no write-ahead log is left
+    let set = |mode_dir: u32, mode_file: u32| {
+        for (p, ..) in state(&root) {
+            let mode = if p.is_dir() { mode_dir } else { mode_file };
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    set(0o500, 0o400);
+    let before = state(&root);
+    for (app, name, n) in
+        [(SourceApp::ClaudeCode, "claude", 1), (SourceApp::Codex, "codex", 1), (SourceApp::Cindy, "cindy", 2)]
+    {
+        let (all, report) = all_of(app, &root.join(name));
+        assert_eq!((all.len(), report.warnings.len()), (n, 0), "{app}: {:?}", report.warnings);
+    }
+    assert_eq!(state(&root), before);
+    set(0o700, 0o600);
+}
+
+#[test]
+fn no_credential_gets_out_of_any_part_of_a_session() {
+    let (_tmp, root) = dir();
+    let refresh = r#"{"refresh_token":"LEAKrefresh1"}"#;
+    let pem = "-----BEGIN PRIVATE KEY-----\nLEAKLEAKLEAK\n-----END PRIVATE KEY-----";
+    let mut log = vec![
+        claude_row("u1", None, "user", json!(format!("my key is {SECRET}"))),
+        claude_row(
+            "a1",
+            Some("u1"),
+            "assistant",
+            json!([
+                { "type": "thinking", "thinking": format!("Authorization: Bearer LEAKbearer123 {refresh}") },
+                { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": format!("curl -H 'x-api-key: {SECRET}'") } },
+                { "type": "tool_use", "id": "t2", "name": "mcp", "input": { "clientSecret": "LEAK", "n": 1 } },
+                { "type": "tool_use", "id": "t3", "name": "Write", "input": { "file_path": format!("/x/{SECRET}"), "content": pem } },
+                { "type": "text", "text": pem },
+            ]),
+        ),
+        claude_row(
+            "r1",
+            Some("a1"),
+            "user",
+            json!([{ "type": "tool_result", "tool_use_id": "t1", "content": format!("{refresh}\n{pem}") }]),
+        ),
+        json!({ "type": "ai-title", "aiTitle": format!("Use {SECRET}") }),
+    ];
+    for r in &mut log[..3] {
+        r["cwd"] = json!(format!("/work/{SECRET}"));
+        r["gitBranch"] = json!(format!("fix/{SECRET}"));
+        r["message"]["model"] = json!(SECRET);
+    }
+    put(&root.join(format!("projects/-x/{SECRET}.jsonl")), &(jsonl(&log) + "{bad"));
+    let (all, report) = all_of(SourceApp::ClaudeCode, &root);
+    let summary = scan(
+        &SourceRequest { app: SourceApp::ClaudeCode, path: Some(root) },
+        &HostEnv::default(),
+        &mut |_| {},
+    );
+    let out = json!([all, report.warnings, report.roots, summary]).to_string();
+    assert!(!out.contains("LEAK"), "{out}");
+    assert_eq!((all.len(), summary.redacted_secrets), (1, all[0].redacted_secrets));
+    assert!(all[0].redacted_secrets >= 12, "{}", all[0].redacted_secrets);
+}
+
+#[test]
+fn a_conversation_that_went_on_keeps_what_its_turns_are_known_by() {
+    let (_tmp, root) = dir();
+    let file = root.join("projects/-work-my-app/s1.jsonl");
+    let log = claude_log();
+    put(&file, &jsonl(&log[..7]));
+    let before = all_of(SourceApp::ClaudeCode, &root).0.remove(0);
+    put(&file, &jsonl(&log));
+    let after = all_of(SourceApp::ClaudeCode, &root).0.remove(0);
+    assert_eq!((before.turns.len(), after.turns.len()), (1, 2));
+    assert_eq!(before.idempotency_key, after.idempotency_key);
+    assert_eq!(before.turns[0], after.turns[0]);
+    assert_eq!(after.turns[1].key(), "u3");
+    // The same name in another program is another session.
+    assert_ne!(idempotency_key(SourceApp::Codex, "s1"), after.idempotency_key);
+}
+
+#[test]
+fn only_what_was_chosen_is_read_and_usual_places_are_found() {
+    let (_tmp, home) = dir();
+    for (project, id) in [("-work-a", "s1"), ("-work-b", "s2")] {
+        let mut row = claude_row("u1", None, "user", json!("q"));
+        row["cwd"] = json!(project.replace('-', "/"));
+        put(&home.join(format!(".claude/projects/{project}/{id}.jsonl")), &jsonl(&[row]));
+    }
+    let app_data = home.join("data");
+    fs::create_dir_all(app_data.join("CindyGlobal")).unwrap();
+    drop(cindy(&app_data.join("CindyGlobal/cindy-me.db")));
+    let env = HostEnv { home: Some(home.clone()), app_data: Some(app_data), ..HostEnv::default() };
+    let ids = |app, wanted: Selection| {
+        let mut out = vec![];
+        read(&SourceRequest { app, path: None }, &env, &wanted, &mut |s| out.push(s.external_id));
+        out
+    };
+    assert_eq!(ids(SourceApp::ClaudeCode, Selection::everything()), ["s1", "s2"]);
+    assert_eq!(ids(SourceApp::Cindy, Selection::everything()), ["c1", "c3"]);
+    let by_id = Selection { external_ids: ["s2".into()].into(), ..Selection::default() };
+    assert_eq!(ids(SourceApp::ClaudeCode, by_id), ["s2"]);
+    let by_project = Selection { project_paths: ["/work/a".into()].into(), ..Selection::default() };
+    assert_eq!(ids(SourceApp::ClaudeCode, by_project), ["s1"]);
+    assert!(ids(SourceApp::ClaudeCode, Selection::default()).is_empty());
+    let none = scan(&SourceRequest { app: SourceApp::Codex, path: None }, &env, &mut |_| {});
+    assert!(!none.detected && none.projects.is_empty());
+}

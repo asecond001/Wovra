@@ -307,6 +307,11 @@ fn read_conversation(
         failed("local turns", &e);
         vec![]
     });
+    // From before the session was imported. What was said here comes after that.
+    let imported = s.store.imported_messages(session).unwrap_or_else(|e| {
+        failed("imported conversation", &e);
+        vec![]
+    });
     let bubbles = s.client.bubbles(session).unwrap_or_else(|e| {
         failed("unsent messages", &e);
         vec![]
@@ -338,7 +343,7 @@ fn read_conversation(
         }
     }
 
-    let confirmed = stored.blocks + messages.len() as u64;
+    let confirmed = imported.len() as u64 + stored.blocks + messages.len() as u64;
     let split = messages.len().saturating_sub(RECENT);
     let mut summary = stored.summary.clone();
     // Keep what leaves the verbatim part for good, so the next packet starts from there.
@@ -360,6 +365,15 @@ fn read_conversation(
         if let Err(e) = s.store.save_history(session, &grown) {
             incomplete.push(format!("condensed history: {e}"));
         }
+    }
+    // Imported messages are stored for good and condensed anew each time. While little was said
+    // here, the latest of them are still passed on word for word.
+    let room = if stored.blocks == 0 { RECENT - (messages.len() - split) } else { 0 };
+    let (older, latest) = imported.split_at(imported.len().saturating_sub(room));
+    if !older.is_empty() {
+        let mut before = String::new();
+        condense(&mut before, older);
+        summary.insert_str(0, &before);
     }
     condense(&mut summary, &messages[durable..split]);
 
@@ -390,8 +404,9 @@ fn read_conversation(
     // Old failures say nothing any more.
     unconfirmed.drain(..unconfirmed.len().saturating_sub(RECENT));
 
-    let recent = messages[split..]
+    let recent = latest
         .iter()
+        .chain(&messages[split..])
         .map(|m| HandoffTurn { text: clip(&m.text, MAX_TURN_CHARS), ..m.clone() })
         .collect();
     Conversation { summary, confirmed, recent, unconfirmed }

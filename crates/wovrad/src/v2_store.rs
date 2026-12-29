@@ -667,7 +667,7 @@ fn adopt_legacy(
     Ok(())
 }
 
-fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M1Error> {
+pub(crate) fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M1Error> {
     let n: i64 = tx.query_row(
         "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
         params![table, column],
@@ -769,6 +769,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
         )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
+    crate::import_rpc::ensure_schema(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -815,12 +816,15 @@ impl V2Store {
         Ok(store)
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs `f` in one `IMMEDIATE` transaction: what it reads cannot change before it writes.
-    fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T, M1Error>) -> Result<T, M1Error> {
+    pub(crate) fn write<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, M1Error>,
+    ) -> Result<T, M1Error> {
         let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let out = f(&tx)?;
@@ -2336,7 +2340,7 @@ fn invalid(why: impl Into<String>) -> M1Error {
     M1Error::new(ErrorCode::InvalidArgument, why.into())
 }
 
-fn project_in(conn: &Connection, project_id: &str) -> Result<ProjectRecord, M1Error> {
+pub(crate) fn project_in(conn: &Connection, project_id: &str) -> Result<ProjectRecord, M1Error> {
     conn.query_row(
         &format!("SELECT {PROJECT_COLUMNS} FROM v2_projects WHERE project_id = ?1"),
         [project_id],
@@ -2375,36 +2379,36 @@ fn session_id_used(tx: &Transaction<'_>, id: &str) -> Result<bool, M1Error> {
 }
 
 /// Takes a session name for good. Deleting the session does not give it back.
-fn claim_session_id(tx: &Transaction<'_>, id: &str) -> Result<(), M1Error> {
+pub(crate) fn claim_session_id(tx: &Transaction<'_>, id: &str) -> Result<(), M1Error> {
     if tx.execute("INSERT OR IGNORE INTO v2_used_session_ids (session_id) VALUES (?1)", [id])? == 1 {
         return Ok(());
     }
     Err(invalid(format!("ERR_SESSION_ID_USED: session ID {id:?} is or was already in use")))
 }
 
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     let random = wovra_net::pki::random_bytes(8)
         .unwrap_or_else(|_| format!("{:?}", std::time::Instant::now()).into_bytes());
     format!("sess-{}-{}", now_wall_ms(), &sha256_hex(&random)[..16])
 }
 
-fn dir_name(dir: &Path, fallback: &str) -> String {
+pub(crate) fn dir_name(dir: &Path, fallback: &str) -> String {
     dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).unwrap_or(fallback).to_owned()
 }
 
-struct ProjectSeed {
-    project_id: String,
-    name: String,
-    repo_path: String,
-    sensitivity: WorkspaceSensitivity,
-    subscription_mode: SubscriptionMode,
-    harness: String,
-    model: Option<String>,
-    effort: Option<String>,
+pub(crate) struct ProjectSeed {
+    pub project_id: String,
+    pub name: String,
+    pub repo_path: String,
+    pub sensitivity: WorkspaceSensitivity,
+    pub subscription_mode: SubscriptionMode,
+    pub harness: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// A project never exists without a conversation, so both are written here.
-fn insert_project(
+pub(crate) fn insert_project(
     tx: &Transaction<'_>,
     p: &ProjectSeed,
     git: &GitWorkspaceSnapshot,
@@ -2520,7 +2524,7 @@ pub fn default_model_for_harness(harness: &str) -> Option<String> {
 }
 
 /// The directory all worktrees of a repository share, if `dir` is in one.
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(dir)
@@ -3615,6 +3619,9 @@ mod tests {
                  ALTER TABLE v2_handoff_packets DROP COLUMN runtime_version;
                  ALTER TABLE v2_handoff_packets DROP COLUMN work_dir;
                  ALTER TABLE v2_handoff_packets DROP COLUMN memory_revision;
+                 DROP INDEX idx_v2_sessions_import;
+                 ALTER TABLE v2_sessions DROP COLUMN import_idempotency_key;
+                 DROP TABLE v2_imported_turns;
                  DROP TABLE v2_approvals;
                  DROP TABLE v2_model_list_owner;
                  UPDATE v2_session_turns SET harness = NULL, model = NULL, effort = NULL, runtime_version = NULL;
@@ -3628,5 +3635,6 @@ mod tests {
         let l = launch(&s, "main");
         assert_eq!((l.turn.harness.as_deref(), l.turn.runtime_version), (Some("codex"), Some(1)));
         assert_eq!(l.handoff.unwrap().handoff_id, "hf-1");
+        assert_eq!(s.imported_messages("main").unwrap(), []);
     }
 }

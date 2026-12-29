@@ -1343,3 +1343,157 @@ async fn messages_already_waiting_are_answered_by_the_engine_they_were_sent_to()
     assert_eq!((&page["has_more"], &page["turns"][0]["turn_id"]), (&json!(false), &json!("cmd-1")));
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_conversation_goes_on_with_any_engine() {
+    let w = World::new();
+    let mut d = w.start().await;
+    let source = w.dir().join("old-claude");
+    let log = source.join("projects/-beta/old-1.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let row = |n: usize, kind: &str, content: Value| {
+        json!({
+            "type": kind, "uuid": format!("r{n}"), "parentUuid": n.checked_sub(1).map(|p| format!("r{p}")),
+            "cwd": w.beta, "gitBranch": "main", "timestamp": "2026-12-30T05:09:01Z",
+            "message": { "role": kind, "content": content, "model": "claude-opus-5-6" },
+        })
+        .to_string()
+    };
+    let secret = "sk-ant-api03-LEAKLEAKLEAKLEAKLEAK";
+    let mut lines = vec![];
+    for n in 0..8 {
+        lines.push(row(2 * n, "user", json!(format!("OLDQUESTION{n} {secret}"))));
+        lines.push(row(2 * n + 1, "assistant", json!([
+            { "type": "thinking", "thinking": "PRIVATETHOUGHT" },
+            { "type": "tool_use", "id": format!("t{n}"), "name": "Write", "input": { "file_path": "made.rs", "content": "x" } },
+            { "type": "text", "text": format!("OLDANSWER{n} refresh_token=LEAKrefresh{n}") },
+        ])));
+    }
+    lines.push("{ damaged".into());
+    fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let before = fs::read(&log).unwrap();
+
+    let mut sub = UnixStream::connect(w.dir().join("d.sock")).await.unwrap();
+    let all = SubscribeEventsRequest { since_seq: 0, instance_id: String::new() };
+    let request =
+        LocalRequest { request_id: 1, auth_token: String::new(), body: Some(ReqBody::SubscribeEvents(all)) };
+    write_frame(&mut sub, &request).await.unwrap();
+
+    let from = json!({ "source": "claude_code", "path": source });
+    let scan = d.ok("v2.import.scan", json!({ "sources": [from] })).await;
+    let found = &scan["sources"][0];
+    assert_eq!((&found["detected"], &found["session_count"]), (&json!(true), &json!(1)), "{scan}");
+    assert_eq!(found["projects"][0]["project_path"], json!(w.beta));
+    let session = &found["projects"][0]["sessions"][0];
+    assert_eq!((&session["turn_count"], &session["import_state"]["status"]), (&json!(8), &json!("new")));
+    assert!(session["redacted_secrets"].as_u64().unwrap() >= 16, "{session}");
+    assert!(found["warnings"][0].as_str().unwrap().contains("damaged"), "{found}");
+
+    let one = json!({ "source": "claude_code", "path": source, "external_id": "old-1" });
+    let preview = d.ok("v2.import.preview", one.clone()).await;
+    let shown = &preview["sessions"][0];
+    assert_eq!(shown["sample_turns"].as_array().unwrap().len(), 3);
+    assert_eq!(shown["sample_turns"][0]["blocks"][0]["kind"], "user");
+    assert_eq!(preview["field_mapping"]["mapped"]["cwd"], "project_path");
+    assert!(![&scan, &preview].iter().any(|v| v.to_string().contains("LEAK")), "{preview}");
+    // Until now nothing was written.
+    assert_eq!(d.ok("v2.project.list", json!({})).await["projects"].as_array().unwrap().len(), 1);
+
+    let chosen =
+        json!({ "selections": [{ "source": "claude_code", "path": source, "external_ids": ["old-1"] }] });
+    let counts = |v: &Value| {
+        [
+            "created_projects",
+            "reused_projects",
+            "created_sessions",
+            "updated_sessions",
+            "appended_turns",
+            "skipped_turns",
+        ]
+        .map(|k| v[k].as_u64().unwrap())
+    };
+    let first = d.ok("v2.import.execute", chosen.clone()).await;
+    assert_eq!(counts(&first), [1, 0, 1, 0, 8, 0], "{first}");
+    let mut heard = String::new();
+    while !heard.contains("imported") {
+        let e: LocalResponse = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut sub))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        heard.push_str(&format!("{e:?}"));
+    }
+    assert!(heard.contains("project.changed") && heard.contains("session.changed"), "{heard}");
+    assert_eq!(counts(&d.ok("v2.import.execute", chosen.clone()).await), [0, 1, 0, 0, 0, 8]);
+    // The conversation went on in the source.
+    let mut more = String::from_utf8(before.clone()).unwrap();
+    more += &(row(16, "user", json!("OLDQUESTION8")) + "\n");
+    more += &(row(17, "assistant", json!([{ "type": "text", "text": "OLDANSWER8" }])) + "\n");
+    fs::write(&log, &more).unwrap();
+    assert_eq!(d.ok("v2.import.preview", one).await["sessions"][0]["import_state"]["status"], "has_updates");
+    assert_eq!(counts(&d.ok("v2.import.execute", chosen.clone()).await), [0, 1, 0, 1, 1, 8]);
+    assert_eq!(fs::read_to_string(&log).unwrap(), more, "the source stays as it is");
+
+    let id = first["sessions"][0]["session_id"].as_str().unwrap().to_owned();
+    let project = first["sessions"][0]["project_id"].clone();
+    let sessions = d.ok("v2.session.list", json!({ "project_id": project })).await;
+    let sessions = sessions["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(
+        (&sessions[0]["imported_from"], &sessions[0]["external_session_id"]),
+        (&json!("claude_code"), &json!("old-1"))
+    );
+    assert_eq!(
+        (&sessions[0]["harness"], &sessions[0]["model"]),
+        (&json!("claude"), &json!("claude-opus-5-6"))
+    );
+    let turns = d.ok("v2.import.turns", json!({ "session_id": id })).await;
+    assert_eq!((turns["turns"].as_array().unwrap().len(), &turns["has_more"]), (9, &json!(false)));
+
+    // Another engine takes over and gets all of it, but no credential and no thoughts.
+    let switched = d.switch(&id, "codex", "gpt-6.3-astra").await;
+    let packet =
+        d.ok("v2.handoff.get", json!({ "handoff_id": switched["handoff_id"] })).await["handoff"].clone();
+    assert_eq!(packet["confirmed_messages"], 18, "{packet}");
+    let prompt = packet["rendered_prompt"].as_str().unwrap();
+    for n in 0..9 {
+        assert!(
+            prompt.contains(&format!("OLDQUESTION{n}")) && prompt.contains(&format!("OLDANSWER{n}")),
+            "{prompt}"
+        );
+    }
+    assert!(prompt.contains("files changed: made.rs"), "{prompt}");
+    assert_eq!(packet["recent_turns"].as_array().unwrap().len(), 8);
+    assert!(!packet.to_string().contains("LEAK") && !prompt.contains("PRIVATETHOUGHT"), "{packet}");
+    d.send(&id, "cmd-1", "go on please").await;
+    let turn = d.settled(&id, "cmd-1").await;
+    assert_eq!(turn["status"], "completed", "{turn}");
+    let heard = d.heard(&turn).await;
+    assert!(
+        heard.contains("OLDQUESTION0") && heard.contains("OLDANSWER8") && !heard.contains("LEAK"),
+        "{heard}"
+    );
+    // What is said here comes after what was imported.
+    let switched = d.switch(&id, "antigravity", "gemini-4-neon-high").await;
+    let packet =
+        d.ok("v2.handoff.get", json!({ "handoff_id": switched["handoff_id"] })).await["handoff"].clone();
+    let recent = packet["recent_turns"].as_array().unwrap();
+    assert_eq!((packet["confirmed_messages"].as_u64(), recent.len()), (Some(20), 8), "{packet}");
+    assert!(recent[5]["text"].as_str().unwrap().contains("OLDANSWER8"), "{packet}");
+    assert_eq!(recent[6]["text"], "go on please");
+
+    // Nothing of it is anywhere in what the daemon stores.
+    d.stop().await;
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            if e.path().is_dir() { files(&e.path(), out) } else { out.push(e.path()) }
+        }
+    }
+    let mut stored = vec![];
+    files(&w.dir().join("state"), &mut stored);
+    assert!(stored.iter().any(|f| f.ends_with("workbench_v2.db")));
+    for f in stored {
+        let raw = fs::read(&f).unwrap_or_default();
+        assert!(!raw.windows(4).any(|x| x == b"LEAK"), "{}", f.display());
+    }
+}

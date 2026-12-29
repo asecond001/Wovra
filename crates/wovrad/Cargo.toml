@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 wovra-client.workspace = true
 wovra-core.workspace = true
+wovra-import.workspace = true
 wovra-m1.workspace = true
 wovra-net.workspace = true
 wovra-protocol.workspace = true
