@@ -57,6 +57,109 @@ final class LiveLocalAuthenticator: LocalAuthenticator {
 /// - Handles `PermissionDenied` cleanly without wiping Keychain/data (P0-3)
 /// - Handles concurrent cross-device approval `VersionConflict` without duplicate submission
 final class ApprovalSheetViewController: UIViewController {
+    private enum Palette {
+        static let canvas = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.039, green: 0.043, blue: 0.055, alpha: 1.0)
+                : UIColor(red: 0.961, green: 0.965, blue: 0.973, alpha: 1.0)
+        }
+        static let card = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.075, green: 0.082, blue: 0.106, alpha: 1.0)
+                : UIColor.white
+        }
+        static let codeSurface = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.051, green: 0.059, blue: 0.078, alpha: 1.0)
+                : UIColor(red: 0.953, green: 0.961, blue: 0.973, alpha: 1.0)
+        }
+        static let barSurface = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1.0)
+                : UIColor.white
+        }
+        static let border = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.09)
+                : UIColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.09)
+        }
+        static let subtleBorder = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.06)
+                : UIColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.07)
+        }
+        static let primaryText = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1.0)
+                : UIColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 1.0)
+        }
+        static let secondaryText = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.620, green: 0.647, blue: 0.698, alpha: 1.0)
+                : UIColor(red: 0.278, green: 0.333, blue: 0.412, alpha: 1.0)
+        }
+        static let accentBlue = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.376, green: 0.647, blue: 0.980, alpha: 1.0)
+                : UIColor(red: 0.114, green: 0.306, blue: 0.847, alpha: 1.0)
+        }
+        static let accentGreen = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.133, green: 0.773, blue: 0.369, alpha: 1.0)
+                : UIColor(red: 0.082, green: 0.502, blue: 0.239, alpha: 1.0)
+        }
+        static let approveFill = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.098, green: 0.588, blue: 0.286, alpha: 1.0)
+                : UIColor(red: 0.086, green: 0.639, blue: 0.290, alpha: 1.0)
+        }
+        static let accentAmber = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 1.0)
+                : UIColor(red: 0.706, green: 0.325, blue: 0.035, alpha: 1.0)
+        }
+        static let accentAmberText = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.984, green: 0.749, blue: 0.141, alpha: 1.0)
+                : UIColor(red: 0.573, green: 0.251, blue: 0.055, alpha: 1.0)
+        }
+        static let accentRed = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1.0)
+                : UIColor(red: 0.725, green: 0.110, blue: 0.110, alpha: 1.0)
+        }
+        static let denyFill = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.937, green: 0.267, blue: 0.267, alpha: 0.16)
+                : UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 0.10)
+        }
+        static let denyBorder = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 0.35)
+                : UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 0.28)
+        }
+        static let amberBannerBg = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 0.12)
+                : UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 0.10)
+        }
+        static let amberBannerBorder = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 0.32)
+                : UIColor(red: 0.851, green: 0.467, blue: 0.024, alpha: 0.28)
+        }
+        static let redBannerBg = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.937, green: 0.267, blue: 0.267, alpha: 0.12)
+                : UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 0.08)
+        }
+        static let redBannerBorder = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 0.34)
+                : UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 0.26)
+        }
+    }
+
     private let syncCoordinator: SyncCoordinator
     private let authenticator: LocalAuthenticator
 
@@ -70,25 +173,39 @@ final class ApprovalSheetViewController: UIViewController {
     private let conflictBanner = UIView()
     private let conflictLabel = UILabel()
 
+    private let selectorContainer = UIView()
     private let selectorControl = UISegmentedControl()
     private let detailCard = UIView()
-    private let titleLabel = UILabel()
+    private let statusPill = UIView()
+    private let statusDot = UIView()
     private let statusBadge = UILabel()
-    private let metaLabel = UILabel()
+    private let expiryPill = UIView()
+    private let expiryIcon = UIImageView()
     private let expiryLabel = UILabel()
+    private let titleLabel = UILabel()
     private let summaryLabel = UILabel()
+    private let metaContainer = UIView()
+    private let toggleMetadataButton = UIButton(type: .system)
+    private let metaLabel = UILabel()
+    private let diffPreviewContainer = UIView()
+    private let diffPreviewHeaderLabel = UILabel()
+    private let diffPreviewDivider = UIView()
     private let diffPreviewTextView = UITextView()
     private let inspectionBar = UIStackView()
     private let openFullDiffButton = UIButton(type: .system)
     private let openTestLogButton = UIButton(type: .system)
 
+    private let actionBarContainer = UIView()
+    private let actionBarDivider = UIView()
     private let actionBar = UIStackView()
     private let denyButton = UIButton(type: .system)
     private let approveButton = UIButton(type: .system)
+    private let emptyContainer = UIView()
     private let emptyLabel = UILabel()
 
     private var approvals: [ApprovalItem]
     private var selectedIndex: Int = 0
+    private var isMetadataExpanded: Bool = false
     private var countdownTimer: Timer?
     private var isSubmitting = false
     /// Inspection credit strictly bound to `(approvalId, policyGeneration, diffObjectSha256, testLogObject, expiresAtMs)`
@@ -135,7 +252,8 @@ final class ApprovalSheetViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "在线审批"
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = Palette.canvas
+        configureNavigationAppearance()
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "关闭",
@@ -144,7 +262,8 @@ final class ApprovalSheetViewController: UIViewController {
             action: #selector(tappedClose)
         )
         navigationItem.rightBarButtonItem = UIBarButtonItem(
-            barButtonSystemItem: .refresh,
+            image: UIImage(systemName: "arrow.clockwise"),
+            style: .plain,
             target: self,
             action: #selector(tappedRefresh)
         )
@@ -154,14 +273,49 @@ final class ApprovalSheetViewController: UIViewController {
         startCountdownTimer()
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        refreshDynamicLayerColors()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            refreshDynamicLayerColors()
+            renderCurrentState()
+        }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updateExpiryCountdown()
+        startCountdownTimer()
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         countdownTimer?.invalidate()
         countdownTimer = nil
     }
 
+    private func configureNavigationAppearance() {
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = Palette.canvas
+        appearance.shadowColor = Palette.border
+        appearance.titleTextAttributes = [
+            .foregroundColor: Palette.primaryText,
+            .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
+        ]
+        navigationItem.standardAppearance = appearance
+        navigationItem.scrollEdgeAppearance = appearance
+        navigationItem.compactAppearance = appearance
+    }
+
     private func setupUI() {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.alwaysBounceVertical = true
+        scrollView.showsVerticalScrollIndicator = false
         view.addSubview(scrollView)
 
         contentStack.axis = .vertical
@@ -169,161 +323,489 @@ final class ApprovalSheetViewController: UIViewController {
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(contentStack)
 
-        offlineBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.16)
-        offlineBanner.layer.cornerRadius = 10
-        offlineBanner.layer.borderWidth = 1
-        offlineBanner.layer.borderColor = UIColor.systemOrange.withAlphaComponent(0.6).cgColor
-        offlineBanner.accessibilityIdentifier = "approval-offline-banner"
+        // 1. Segmented queue switcher (top, when multiple approvals exist)
+        selectorControl.addTarget(self, action: #selector(selectorChanged), for: .valueChanged)
+        selectorControl.translatesAutoresizingMaskIntoConstraints = false
+        selectorContainer.backgroundColor = .clear
+        selectorContainer.addSubview(selectorControl)
+        NSLayoutConstraint.activate([
+            selectorControl.topAnchor.constraint(equalTo: selectorContainer.topAnchor),
+            selectorControl.bottomAnchor.constraint(equalTo: selectorContainer.bottomAnchor),
+            selectorControl.leadingAnchor.constraint(equalTo: selectorContainer.leadingAnchor),
+            selectorControl.trailingAnchor.constraint(equalTo: selectorContainer.trailingAnchor),
+            selectorControl.heightAnchor.constraint(equalToConstant: 36),
+        ])
+        contentStack.addArrangedSubview(selectorContainer)
 
+        // 2. Modern Native Banner Cards (Offline / U4 Self-Verified / Conflict)
+        configureBanner(
+            offlineBanner,
+            stripeColor: Palette.accentAmber,
+            headingColor: Palette.accentAmberText,
+            backgroundColor: Palette.amberBannerBg,
+            iconName: "wifi.slash",
+            title: "离线只读模式",
+            label: offlineLabel,
+            textColor: Palette.accentAmberText,
+            accessibilityId: "approval-offline-banner"
+        )
         offlineLabel.text = "审批仅支持在线处理 · 当前离线或未连接工作区主机，批准与拒绝已禁用。"
-        offlineLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        offlineLabel.textColor = .systemOrange
-        offlineLabel.numberOfLines = 0
-        embed(offlineLabel, in: offlineBanner, inset: 12)
         contentStack.addArrangedSubview(offlineBanner)
 
-        selfVerifiedWarningBanner.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.18)
-        selfVerifiedWarningBanner.layer.cornerRadius = 10
-        selfVerifiedWarningBanner.layer.borderWidth = 1.2
-        selfVerifiedWarningBanner.layer.borderColor = UIColor.systemOrange.cgColor
+        configureBanner(
+            selfVerifiedWarningBanner,
+            stripeColor: Palette.accentAmber,
+            headingColor: Palette.accentAmberText,
+            backgroundColor: Palette.amberBannerBg,
+            iconName: "exclamationmark.shield.fill",
+            title: "单机自验降级 · SelfVerifiedSingleHost",
+            label: selfVerifiedWarningLabel,
+            textColor: Palette.primaryText,
+            accessibilityId: "approval-u4-self-verified-banner"
+        )
+        selfVerifiedWarningLabel.text = "严禁无人值守合并/发布。批准前必须人工查看完整 Diff 与测试日志。"
         selfVerifiedWarningBanner.isHidden = true
-        selfVerifiedWarningBanner.accessibilityIdentifier = "approval-u4-self-verified-banner"
-
-        selfVerifiedWarningLabel.text = "⚠️ 单机自验降级（SelfVerifiedSingleHost）· 严禁无人值守合并/发布。批准前必须人工查看完整 Diff 与测试日志。"
-        selfVerifiedWarningLabel.font = .systemFont(ofSize: 13, weight: .bold)
-        selfVerifiedWarningLabel.textColor = .systemOrange
-        selfVerifiedWarningLabel.numberOfLines = 0
-        embed(selfVerifiedWarningLabel, in: selfVerifiedWarningBanner, inset: 12)
         contentStack.addArrangedSubview(selfVerifiedWarningBanner)
 
-        conflictBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.12)
-        conflictBanner.layer.cornerRadius = 10
-        conflictBanner.layer.borderWidth = 1
-        conflictBanner.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.5).cgColor
+        configureBanner(
+            conflictBanner,
+            stripeColor: Palette.accentRed,
+            headingColor: Palette.accentRed,
+            backgroundColor: Palette.redBannerBg,
+            iconName: "exclamationmark.triangle.fill",
+            title: "安全校验提示",
+            label: conflictLabel,
+            textColor: Palette.accentRed,
+            accessibilityId: "approval-conflict-banner"
+        )
         conflictBanner.isHidden = true
-        conflictBanner.accessibilityIdentifier = "approval-conflict-banner"
-
-        conflictLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        conflictLabel.textColor = .systemRed
-        conflictLabel.numberOfLines = 0
-        embed(conflictLabel, in: conflictBanner, inset: 12)
         contentStack.addArrangedSubview(conflictBanner)
 
-        selectorControl.addTarget(self, action: #selector(selectorChanged), for: .valueChanged)
-        contentStack.addArrangedSubview(selectorControl)
+        // 3. Structured Review Card (`detailCard`)
+        detailCard.backgroundColor = Palette.card
+        detailCard.layer.cornerRadius = 16
+        detailCard.layer.borderWidth = 1.0
+        detailCard.layer.shadowColor = UIColor.black.cgColor
+        detailCard.layer.shadowOffset = CGSize(width: 0, height: 2)
+        detailCard.layer.shadowRadius = 8
 
-        detailCard.backgroundColor = .secondarySystemGroupedBackground
-        detailCard.layer.cornerRadius = 12
-        detailCard.layer.borderWidth = 0.5
-        detailCard.layer.borderColor = UIColor.separator.cgColor
+        // Top badge row: Status Pill (left) + Monospace Countdown Pill (right)
+        statusPill.layer.cornerRadius = 12
+        statusPill.layer.borderWidth = 1.0
+        statusDot.layer.cornerRadius = 3.5
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            statusDot.widthAnchor.constraint(equalToConstant: 7),
+            statusDot.heightAnchor.constraint(equalToConstant: 7),
+        ])
+        statusBadge.font = .systemFont(ofSize: 12, weight: .semibold)
+        statusBadge.accessibilityIdentifier = "approval-status-label"
 
-        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
+        let statusRow = UIStackView(arrangedSubviews: [statusDot, statusBadge])
+        statusRow.axis = .horizontal
+        statusRow.spacing = 6
+        statusRow.alignment = .center
+        statusRow.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.addSubview(statusRow)
+        NSLayoutConstraint.activate([
+            statusRow.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 5),
+            statusRow.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -5),
+            statusRow.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 10),
+            statusRow.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -10),
+        ])
+
+        expiryPill.layer.cornerRadius = 12
+        expiryPill.layer.borderWidth = 1.0
+        let clockCfg = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        expiryIcon.image = UIImage(systemName: "timer", withConfiguration: clockCfg)
+        expiryIcon.contentMode = .scaleAspectFit
+        expiryLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        expiryLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let expiryRow = UIStackView(arrangedSubviews: [expiryIcon, expiryLabel])
+        expiryRow.axis = .horizontal
+        expiryRow.spacing = 5
+        expiryRow.alignment = .center
+        expiryRow.translatesAutoresizingMaskIntoConstraints = false
+        expiryPill.addSubview(expiryRow)
+        NSLayoutConstraint.activate([
+            expiryRow.topAnchor.constraint(equalTo: expiryPill.topAnchor, constant: 5),
+            expiryRow.bottomAnchor.constraint(equalTo: expiryPill.bottomAnchor, constant: -5),
+            expiryRow.leadingAnchor.constraint(equalTo: expiryPill.leadingAnchor, constant: 10),
+            expiryRow.trailingAnchor.constraint(equalTo: expiryPill.trailingAnchor, constant: -10),
+        ])
+
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let headerRow = UIStackView(arrangedSubviews: [statusPill, spacer, expiryPill])
+        headerRow.axis = .horizontal
+        headerRow.spacing = 8
+        headerRow.alignment = .center
+
+        // Title & Summary
+        titleLabel.font = .systemFont(ofSize: 19, weight: .bold)
+        titleLabel.textColor = Palette.primaryText
         titleLabel.numberOfLines = 0
         titleLabel.accessibilityIdentifier = "approval-title-label"
 
-        statusBadge.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
-        statusBadge.textColor = .systemBlue
-        statusBadge.accessibilityIdentifier = "approval-status-label"
-
-        metaLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        metaLabel.textColor = .secondaryLabel
-        metaLabel.numberOfLines = 0
-
-        expiryLabel.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
-        expiryLabel.textColor = .systemOrange
-
-        summaryLabel.font = .preferredFont(forTextStyle: .callout)
+        summaryLabel.font = .systemFont(ofSize: 14, weight: .regular)
+        summaryLabel.textColor = Palette.secondaryText
         summaryLabel.numberOfLines = 0
 
-        diffPreviewTextView.isEditable = false
-        diffPreviewTextView.backgroundColor = .systemBackground
-        diffPreviewTextView.layer.cornerRadius = 8
-        diffPreviewTextView.layer.borderWidth = 0.5
-        diffPreviewTextView.layer.borderColor = UIColor.separator.cgColor
-        diffPreviewTextView.heightAnchor.constraint(equalToConstant: 180).isActive = true
+        // Bound Security Metadata Code Box
+        metaContainer.backgroundColor = Palette.codeSurface
+        metaContainer.layer.cornerRadius = 12
+        metaContainer.layer.borderWidth = 1.0
 
-        var fullDiffCfg = UIButton.Configuration.tinted()
-        fullDiffCfg.title = "全屏查看差异 Diff"
-        fullDiffCfg.buttonSize = .small
-        openFullDiffButton.configuration = fullDiffCfg
+        let metaHeaderIcon = UIImageView(
+            image: UIImage(
+                systemName: "lock.doc",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+            )
+        )
+        metaHeaderIcon.tintColor = Palette.secondaryText
+        let metaHeaderLabel = UILabel()
+        metaHeaderLabel.text = "安全绑定元数据"
+        metaHeaderLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        metaHeaderLabel.textColor = Palette.secondaryText
+
+        toggleMetadataButton.addTarget(self, action: #selector(toggleMetadataExpansion), for: .touchUpInside)
+        toggleMetadataButton.accessibilityIdentifier = "approval-toggle-metadata-button"
+        toggleMetadataButton.setContentHuggingPriority(.required, for: .horizontal)
+        toggleMetadataButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateMetadataToggleButtonAppearance()
+
+        let metaHeaderRow = UIStackView(arrangedSubviews: [metaHeaderIcon, metaHeaderLabel, UIView(), toggleMetadataButton])
+        metaHeaderRow.axis = .horizontal
+        metaHeaderRow.spacing = 5
+        metaHeaderRow.alignment = .center
+
+        metaLabel.font = .monospacedSystemFont(ofSize: 11.0, weight: .regular)
+        metaLabel.textColor = Palette.secondaryText
+        metaLabel.numberOfLines = 0
+        metaLabel.lineBreakMode = .byCharWrapping
+
+        let metaStack = UIStackView(arrangedSubviews: [metaHeaderRow, metaLabel])
+        metaStack.axis = .vertical
+        metaStack.spacing = 6
+        embed(metaStack, in: metaContainer, inset: 12)
+
+        // Embedded Diff / Payload Preview Box
+        diffPreviewContainer.backgroundColor = Palette.codeSurface
+        diffPreviewContainer.layer.cornerRadius = 12
+        diffPreviewContainer.layer.borderWidth = 1.0
+        diffPreviewContainer.clipsToBounds = true
+
+        let diffIcon = UIImageView(
+            image: UIImage(
+                systemName: "chevron.left.forwardslash.chevron.right",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            )
+        )
+        diffIcon.tintColor = Palette.secondaryText
+        diffPreviewHeaderLabel.text = "变更预览 · UNIFIED DIFF"
+        diffPreviewHeaderLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        diffPreviewHeaderLabel.textColor = Palette.secondaryText
+
+        let diffHeaderRow = UIStackView(arrangedSubviews: [diffIcon, diffPreviewHeaderLabel, UIView()])
+        diffHeaderRow.axis = .horizontal
+        diffHeaderRow.spacing = 6
+        diffHeaderRow.alignment = .center
+        diffHeaderRow.isLayoutMarginsRelativeArrangement = true
+        diffHeaderRow.layoutMargins = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+
+        diffPreviewDivider.backgroundColor = Palette.subtleBorder
+        diffPreviewDivider.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+
+        diffPreviewTextView.isEditable = false
+        diffPreviewTextView.backgroundColor = .clear
+        diffPreviewTextView.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+        diffPreviewTextView.showsHorizontalScrollIndicator = false
+        diffPreviewTextView.heightAnchor.constraint(equalToConstant: 132).isActive = true
+
+        let diffBoxStack = UIStackView(arrangedSubviews: [diffHeaderRow, diffPreviewDivider, diffPreviewTextView])
+        diffBoxStack.axis = .vertical
+        diffBoxStack.spacing = 0
+        diffBoxStack.translatesAutoresizingMaskIntoConstraints = false
+        diffPreviewContainer.addSubview(diffBoxStack)
+        NSLayoutConstraint.activate([
+            diffBoxStack.topAnchor.constraint(equalTo: diffPreviewContainer.topAnchor),
+            diffBoxStack.bottomAnchor.constraint(equalTo: diffPreviewContainer.bottomAnchor),
+            diffBoxStack.leadingAnchor.constraint(equalTo: diffPreviewContainer.leadingAnchor),
+            diffBoxStack.trailingAnchor.constraint(equalTo: diffPreviewContainer.trailingAnchor),
+        ])
+
+        // Inspection Pill Buttons (44pt hit target)
         openFullDiffButton.addTarget(self, action: #selector(tappedOpenFullDiff), for: .touchUpInside)
         openFullDiffButton.accessibilityIdentifier = "approval-open-diff-button"
+        openFullDiffButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
-        var testLogCfg = UIButton.Configuration.tinted()
-        testLogCfg.title = "查看测试日志"
-        testLogCfg.buttonSize = .small
-        openTestLogButton.configuration = testLogCfg
         openTestLogButton.addTarget(self, action: #selector(tappedOpenTestLog), for: .touchUpInside)
         openTestLogButton.accessibilityIdentifier = "approval-open-test-log-button"
+        openTestLogButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
         openTestLogButton.isHidden = true
 
         inspectionBar.axis = .horizontal
         inspectionBar.distribution = .fillEqually
-        inspectionBar.spacing = 8
+        inspectionBar.spacing = 10
         inspectionBar.addArrangedSubview(openFullDiffButton)
         inspectionBar.addArrangedSubview(openTestLogButton)
 
         let cardStack = UIStackView(arrangedSubviews: [
+            headerRow,
             titleLabel,
-            statusBadge,
-            metaLabel,
-            expiryLabel,
             summaryLabel,
-            diffPreviewTextView,
+            metaContainer,
+            diffPreviewContainer,
             inspectionBar,
         ])
         cardStack.axis = .vertical
-        cardStack.spacing = 8
+        cardStack.spacing = 10
+        cardStack.setCustomSpacing(5, after: titleLabel)
         embed(cardStack, in: detailCard, inset: 14)
         contentStack.addArrangedSubview(detailCard)
 
+        // 4. Empty State Card
+        emptyContainer.backgroundColor = Palette.card
+        emptyContainer.layer.cornerRadius = 16
+        emptyContainer.layer.borderWidth = 1.0
+        emptyContainer.isHidden = true
+
+        let emptyIcon = UIImageView(
+            image: UIImage(
+                systemName: "checkmark.seal",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 30, weight: .medium)
+            )
+        )
+        emptyIcon.tintColor = Palette.secondaryText
         emptyLabel.text = "当前暂无待处理审批。"
-        emptyLabel.font = .systemFont(ofSize: 15)
-        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        emptyLabel.textColor = Palette.secondaryText
         emptyLabel.textAlignment = .center
-        emptyLabel.isHidden = true
-        contentStack.addArrangedSubview(emptyLabel)
+
+        let emptyStack = UIStackView(arrangedSubviews: [emptyIcon, emptyLabel])
+        emptyStack.axis = .vertical
+        emptyStack.spacing = 10
+        emptyStack.alignment = .center
+        embed(emptyStack, in: emptyContainer, inset: 28)
+        contentStack.addArrangedSubview(emptyContainer)
+
+        // 5. Fixed Bottom Action Bar
+        actionBarContainer.backgroundColor = Palette.barSurface
+        actionBarContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(actionBarContainer)
+
+        actionBarDivider.backgroundColor = Palette.border
+        actionBarDivider.translatesAutoresizingMaskIntoConstraints = false
+        actionBarContainer.addSubview(actionBarDivider)
 
         var denyCfg = UIButton.Configuration.filled()
         denyCfg.title = "拒绝"
-        denyCfg.baseBackgroundColor = .systemRed
-        denyCfg.cornerStyle = .large
+        denyCfg.image = UIImage(
+            systemName: "xmark.circle",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        )
+        denyCfg.imagePadding = 6
+        denyCfg.baseBackgroundColor = Palette.denyFill
+        denyCfg.baseForegroundColor = Palette.accentRed
+        denyCfg.background.cornerRadius = 14
+        denyCfg.background.strokeWidth = 1.0
+        denyCfg.background.strokeColor = Palette.denyBorder
+        denyCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 15.5, weight: .semibold)
+            return out
+        }
         denyButton.configuration = denyCfg
+        denyButton.configurationUpdateHandler = { button in
+            var cfg = button.configuration ?? UIButton.Configuration.filled()
+            if button.isEnabled {
+                cfg.baseBackgroundColor = Palette.denyFill
+                cfg.baseForegroundColor = Palette.accentRed
+                cfg.background.strokeColor = Palette.denyBorder
+            } else {
+                cfg.baseBackgroundColor = Palette.denyFill.withAlphaComponent(0.06)
+                cfg.baseForegroundColor = Palette.accentRed.withAlphaComponent(0.45)
+                cfg.background.strokeColor = Palette.denyBorder.withAlphaComponent(0.25)
+            }
+            button.configuration = cfg
+        }
         denyButton.addTarget(self, action: #selector(tappedDeny), for: .touchUpInside)
         denyButton.accessibilityIdentifier = "approval-deny-button"
 
         var approveCfg = UIButton.Configuration.filled()
         approveCfg.title = "鉴权并批准"
-        approveCfg.baseBackgroundColor = .systemGreen
-        approveCfg.cornerStyle = .large
+        approveCfg.image = UIImage(
+            systemName: "faceid",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+        )
+        approveCfg.imagePadding = 7
+        approveCfg.baseBackgroundColor = Palette.approveFill
+        approveCfg.baseForegroundColor = .white
+        approveCfg.background.cornerRadius = 14
+        approveCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 15.5, weight: .semibold)
+            return out
+        }
         approveButton.configuration = approveCfg
+        approveButton.configurationUpdateHandler = { button in
+            var cfg = button.configuration ?? UIButton.Configuration.filled()
+            if button.isEnabled {
+                cfg.baseBackgroundColor = Palette.approveFill
+                cfg.baseForegroundColor = .white
+                cfg.background.strokeWidth = 0
+            } else {
+                cfg.baseBackgroundColor = Palette.approveFill.withAlphaComponent(0.22)
+                cfg.baseForegroundColor = Palette.accentGreen.withAlphaComponent(0.85)
+                cfg.background.strokeWidth = 1.0
+                cfg.background.strokeColor = Palette.accentGreen.withAlphaComponent(0.30)
+            }
+            button.configuration = cfg
+        }
         approveButton.addTarget(self, action: #selector(tappedApprove), for: .touchUpInside)
         approveButton.accessibilityIdentifier = "approval-approve-button"
 
         actionBar.axis = .horizontal
-        actionBar.distribution = .fillEqually
+        actionBar.distribution = .fill
         actionBar.spacing = 12
         actionBar.addArrangedSubview(denyButton)
         actionBar.addArrangedSubview(approveButton)
         actionBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(actionBar)
+        actionBarContainer.addSubview(actionBar)
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: actionBar.topAnchor, constant: -10),
+            scrollView.bottomAnchor.constraint(equalTo: actionBarContainer.topAnchor),
 
-            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
-            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -16),
+            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 14),
+            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -20),
             contentStack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 16),
             contentStack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -16),
 
-            actionBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            actionBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            actionBarContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            actionBarContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            actionBarContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            actionBarDivider.topAnchor.constraint(equalTo: actionBarContainer.topAnchor),
+            actionBarDivider.leadingAnchor.constraint(equalTo: actionBarContainer.leadingAnchor),
+            actionBarDivider.trailingAnchor.constraint(equalTo: actionBarContainer.trailingAnchor),
+            actionBarDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            actionBar.topAnchor.constraint(equalTo: actionBarContainer.topAnchor, constant: 12),
+            actionBar.leadingAnchor.constraint(equalTo: actionBarContainer.leadingAnchor, constant: 16),
+            actionBar.trailingAnchor.constraint(equalTo: actionBarContainer.trailingAnchor, constant: -16),
             actionBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
-            actionBar.heightAnchor.constraint(equalToConstant: 48),
+            actionBar.heightAnchor.constraint(equalToConstant: 50),
+
+            denyButton.widthAnchor.constraint(equalTo: actionBar.widthAnchor, multiplier: 0.34),
         ])
+
+        refreshDynamicLayerColors()
+    }
+
+    private func configureBanner(
+        _ container: UIView,
+        stripeColor: UIColor,
+        headingColor: UIColor,
+        backgroundColor: UIColor,
+        iconName: String,
+        title: String,
+        label: UILabel,
+        textColor: UIColor,
+        accessibilityId: String
+    ) {
+        container.backgroundColor = backgroundColor
+        container.layer.cornerRadius = 14
+        container.layer.borderWidth = 1.0
+        container.clipsToBounds = true
+        container.accessibilityIdentifier = accessibilityId
+
+        let accentStripe = UIView()
+        accentStripe.backgroundColor = stripeColor
+        accentStripe.layer.cornerRadius = 1.5
+        accentStripe.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(accentStripe)
+
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let iconView = UIImageView(image: UIImage(systemName: iconName, withConfiguration: iconCfg))
+        iconView.tintColor = headingColor
+        iconView.contentMode = .scaleAspectFit
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let heading = UILabel()
+        heading.text = title
+        heading.font = .systemFont(ofSize: 12.5, weight: .bold)
+        heading.textColor = headingColor
+        heading.numberOfLines = 1
+
+        let headingRow = UIStackView(arrangedSubviews: [iconView, heading, UIView()])
+        headingRow.axis = .horizontal
+        headingRow.spacing = 6
+        headingRow.alignment = .center
+
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = textColor
+        label.numberOfLines = 0
+
+        let textStack = UIStackView(arrangedSubviews: [headingRow, label])
+        textStack.axis = .vertical
+        textStack.spacing = 4
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(textStack)
+
+        NSLayoutConstraint.activate([
+            accentStripe.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            accentStripe.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
+            accentStripe.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            accentStripe.widthAnchor.constraint(equalToConstant: 3),
+
+            textStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 11),
+            textStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -11),
+            textStack.leadingAnchor.constraint(equalTo: accentStripe.trailingAnchor, constant: 10),
+            textStack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+        ])
+    }
+
+    private func refreshDynamicLayerColors() {
+        let tc = traitCollection
+        detailCard.layer.borderColor = Palette.border.resolvedColor(with: tc).cgColor
+        detailCard.layer.shadowOpacity = tc.userInterfaceStyle == .dark ? 0.0 : 0.04
+        metaContainer.layer.borderColor = Palette.subtleBorder.resolvedColor(with: tc).cgColor
+        diffPreviewContainer.layer.borderColor = Palette.subtleBorder.resolvedColor(with: tc).cgColor
+        emptyContainer.layer.borderColor = Palette.border.resolvedColor(with: tc).cgColor
+        offlineBanner.layer.borderColor = Palette.amberBannerBorder.resolvedColor(with: tc).cgColor
+        selfVerifiedWarningBanner.layer.borderColor = Palette.amberBannerBorder.resolvedColor(with: tc).cgColor
+        conflictBanner.layer.borderColor = Palette.redBannerBorder.resolvedColor(with: tc).cgColor
+    }
+
+    private func configureInspectionButton(
+        _ button: UIButton,
+        title: String,
+        iconName: String,
+        inspected: Bool
+    ) {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.title = title
+        cfg.image = UIImage(
+            systemName: inspected ? "checkmark.circle.fill" : iconName,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        )
+        cfg.imagePadding = 6
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .small
+        let tint = inspected ? Palette.accentGreen : Palette.accentBlue
+        cfg.baseForegroundColor = tint
+        cfg.baseBackgroundColor = tint.withAlphaComponent(inspected ? 0.16 : 0.14)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
+            return out
+        }
+        button.configuration = cfg
     }
 
     private func invalidateInspection(forApprovalId approvalId: String) {
@@ -363,82 +845,157 @@ final class ApprovalSheetViewController: UIViewController {
 
         selectorControl.removeAllSegments()
         if approvals.count > 1 {
-            selectorControl.isHidden = false
+            selectorContainer.isHidden = false
             for (idx, item) in approvals.enumerated() {
                 selectorControl.insertSegment(withTitle: "#\(idx + 1) \(item.parsedStatus.displayLabel)", at: idx, animated: false)
             }
             selectorControl.selectedSegmentIndex = min(selectedIndex, approvals.count - 1)
         } else {
-            selectorControl.isHidden = true
+            selectorContainer.isHidden = true
         }
 
         guard let item = currentApproval else {
             detailCard.isHidden = true
             selfVerifiedWarningBanner.isHidden = true
-            emptyLabel.isHidden = false
+            emptyContainer.isHidden = false
             approveButton.isEnabled = false
             denyButton.isEnabled = false
             return
         }
 
         detailCard.isHidden = false
-        emptyLabel.isHidden = true
+        emptyContainer.isHidden = true
         selfVerifiedWarningBanner.isHidden = !item.requiresSelfVerifiedInspectionGate
         if item.requiresSelfVerifiedInspectionGate {
             let diffTag = hasInspectedFullDiff(for: item) ? "✓ 完整 Diff 已复核" : "○ 待加载完整 Diff"
             let logTag: String
             if let logSha = item.testLogObject, !logSha.isEmpty {
-                logTag = hasInspectedFullTestLog(for: item) ? " · ✓ 完整测试日志已复核" : " · ○ 待加载完整测试日志"
+                logTag = hasInspectedFullTestLog(for: item) ? "✓ 完整测试日志已复核" : "○ 待加载完整测试日志"
             } else {
-                logTag = " · ✗ 缺失测试日志对象（禁止批准）"
+                logTag = "✗ 缺失测试日志对象（禁止批准）"
             }
-            selfVerifiedWarningLabel.text = "⚠️ 单机自验降级（SelfVerifiedSingleHost）· 禁止无人值守发布，批准前须人工复核完整对象（\(diffTag)\(logTag)）。"
+            selfVerifiedWarningLabel.text = "禁止无人值守合并/发布，批准前须人工复核完整对象：\n\(diffTag)  ·  \(logTag)"
         }
 
         titleLabel.text = item.title
-        let deciderSuffix = item.decidedBy.map { " · 处理方: \($0)" } ?? ""
-        statusBadge.text = "状态：\(item.parsedStatus.displayLabel)\(deciderSuffix)"
-        statusBadge.textColor = {
+        let deciderSuffix = item.decidedBy.map { " · \($0)" } ?? ""
+        statusBadge.text = "\(item.parsedStatus.displayLabel)\(deciderSuffix)"
+        let statusTint: UIColor = {
             switch item.parsedStatus {
-            case .pending: return .systemBlue
-            case .approved: return .systemGreen
-            case .denied: return .systemRed
-            case .expired, .unknown: return .secondaryLabel
+            case .pending: return Palette.accentBlue
+            case .approved: return Palette.accentGreen
+            case .denied: return Palette.accentRed
+            case .expired, .unknown: return Palette.secondaryText
             }
         }()
+        statusBadge.textColor = statusTint
+        statusDot.backgroundColor = statusTint
+        statusPill.backgroundColor = statusTint.withAlphaComponent(0.12)
+        statusPill.layer.borderColor = statusTint.withAlphaComponent(0.28).resolvedColor(with: traitCollection).cgColor
 
-        let diffObjDisplay = item.diffObjectSha256 ?? "（缺失独立 Diff 对象）"
-        let testLogDisplay = item.testLogObject ?? "（无）"
         let sendGenDisplay = item.sendGen.map(String.init) ?? "-"
         let sessionDisplay = item.boundSessionId ?? "（缺失绑定会话）"
-        let binding = """
-        approval_id: \(item.approvalId)
-        session_id: \(sessionDisplay) | action_id: \(item.actionId) | task_id: \(item.taskId)
-        effect_kind: \(item.effectKind.rawValue) | params_digest: \(item.paramsDigestHex)
-        policy_generation: \(item.policyGeneration) | send_gen: \(sendGenDisplay)
-        """
-        let publishEvidence = """
-        verification_trust: \(item.parsedVerificationTrust.displayLabel)
-        diff_object_sha256: \(diffObjDisplay) (complete=\(item.diffComplete))
-        test_log_object: \(testLogDisplay)
-        """
         let isExternal = item.effectKind == .externalRemote
-        metaLabel.text = isExternal ? binding : binding + "\n" + publishEvidence
-        summaryLabel.text = item.summary
+        let metadataText: String
+        if isMetadataExpanded {
+            let fullDiffObj = item.diffObjectSha256 ?? "（缺失独立 Diff 对象）"
+            let fullTestLog = item.testLogObject ?? "（无）"
+            let fullBinding = """
+            approval_id: \(item.approvalId)
+            session_id:  \(sessionDisplay)
+            action_id:   \(item.actionId)
+            task_id:     \(item.taskId)
+            effect_kind: \(item.effectKind.rawValue)
+            policy_gen:  \(item.policyGeneration) | send_gen: \(sendGenDisplay)
+            params_digest:
+            \(item.paramsDigestHex)
+            """
+            let fullEvidence = """
+            verification_trust: \(item.parsedVerificationTrust.displayLabel)
+            diff_complete: \(item.diffComplete)
+            diff_object_sha256:
+            \(fullDiffObj)
+            test_log_object:
+            \(fullTestLog)
+            """
+            metadataText = isExternal ? fullBinding : fullBinding + "\n" + fullEvidence
+        } else {
+            let diffObjDisplay = item.diffObjectSha256.map { Self.abbreviateDigest($0) } ?? "（缺失独立 Diff 对象）"
+            let testLogDisplay = item.testLogObject.map { Self.abbreviateDigest($0) } ?? "（无）"
+            let paramsDisplay = Self.abbreviateDigest(item.paramsDigestHex)
+            let binding = """
+            approval:   \(item.approvalId) · task \(item.taskId)
+            session:    \(sessionDisplay) · action \(item.actionId)
+            policy_gen: \(item.policyGeneration) · send_gen \(sendGenDisplay) · \(item.effectKind.rawValue)
+            params_sha: \(paramsDisplay)
+            """
+            let publishEvidence = """
+            diff_sha:   \(diffObjDisplay) (complete=\(item.diffComplete))
+            test_log:   \(testLogDisplay)
+            """
+            metadataText = isExternal ? binding : binding + "\n" + publishEvidence
+        }
+        updateMetadataToggleButtonAppearance()
+        let metaParagraph = NSMutableParagraphStyle()
+        metaParagraph.lineSpacing = isMetadataExpanded ? 3.0 : 2.5
+        metaParagraph.lineBreakMode = .byCharWrapping
+        metaLabel.attributedText = NSAttributedString(
+            string: metadataText,
+            attributes: [
+                .font: UIFont.monospacedSystemFont(ofSize: 11.0, weight: .regular),
+                .foregroundColor: Palette.secondaryText,
+                .paragraphStyle: metaParagraph,
+            ]
+        )
+
+        let summaryParagraph = NSMutableParagraphStyle()
+        summaryParagraph.lineSpacing = 3.0
+        summaryLabel.attributedText = NSAttributedString(
+            string: item.summary,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 14, weight: .regular),
+                .foregroundColor: Palette.secondaryText,
+                .paragraphStyle: summaryParagraph,
+            ]
+        )
 
         if isExternal {
+            diffPreviewHeaderLabel.text = "外部请求参数 · JSON PAYLOAD"
+            let jsonParagraph = NSMutableParagraphStyle()
+            jsonParagraph.lineSpacing = 3.5
             diffPreviewTextView.attributedText = NSAttributedString(
                 string: item.externalRequestJSON ?? "（缺失外部请求参数）",
-                attributes: [.font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular), .foregroundColor: UIColor.label]
+                attributes: [
+                    .font: UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
+                    .foregroundColor: Palette.primaryText,
+                    .paragraphStyle: jsonParagraph,
+                ]
             )
         } else {
+            diffPreviewHeaderLabel.text = "变更预览 · UNIFIED DIFF"
             let (formattedDiff, _) = DiffViewerViewController.formatUnifiedDiff(
                 item.diffPreview.isEmpty ? "（无差异预览）" : item.diffPreview
             )
             diffPreviewTextView.attributedText = formattedDiff
         }
+
         inspectionBar.isHidden = isExternal
         let hasBoundSession = item.boundSessionId != nil
+        let diffInspected = hasInspectedFullDiff(for: item)
+        let logInspected = hasInspectedFullTestLog(for: item)
+        configureInspectionButton(
+            openFullDiffButton,
+            title: diffInspected ? "已复核完整 Diff" : "查看完整 Diff",
+            iconName: "doc.text.magnifyingglass",
+            inspected: diffInspected
+        )
+        configureInspectionButton(
+            openTestLogButton,
+            title: logInspected ? "已复核测试日志" : "查看测试日志",
+            iconName: "terminal",
+            inspected: logInspected
+        )
+
         openFullDiffButton.isEnabled = !isExternal && hasBoundSession && item.diffComplete && (item.diffObjectSha256?.isEmpty == false)
         openTestLogButton.isHidden = isExternal || (item.testLogObject?.isEmpty != false)
         openTestLogButton.isEnabled = hasBoundSession && !openTestLogButton.isHidden
@@ -449,6 +1006,13 @@ final class ApprovalSheetViewController: UIViewController {
         let canApprove = baseCanDecide && hasCompletedSelfVerifiedInspection(for: item)
         approveButton.isEnabled = canApprove
         denyButton.isEnabled = baseCanDecide
+        approveButton.setNeedsUpdateConfiguration()
+        denyButton.setNeedsUpdateConfiguration()
+    }
+
+    private static func abbreviateDigest(_ digest: String) -> String {
+        guard digest.count > 24 else { return digest }
+        return "\(digest.prefix(14))…\(digest.suffix(8))"
     }
 
     private func startCountdownTimer() {
@@ -463,20 +1027,51 @@ final class ApprovalSheetViewController: UIViewController {
     private func updateExpiryCountdown() {
         guard let item = currentApproval else { return }
         let rem = item.remainingSeconds(nowMs: nowMsProvider())
+        let tint: UIColor
         if item.parsedStatus.isTerminal {
-            expiryLabel.text = "审批已终态（\(item.parsedStatus.displayLabel)），不可重复提交"
-            expiryLabel.textColor = .secondaryLabel
+            expiryLabel.text = "已终态 · \(item.parsedStatus.displayLabel)"
+            tint = Palette.secondaryText
         } else if rem <= 0 {
-            expiryLabel.text = "审批已过期（0s），不可再提交"
-            expiryLabel.textColor = .systemRed
+            expiryLabel.text = "已过期 00:00"
+            tint = Palette.accentRed
             approveButton.isEnabled = false
             denyButton.isEnabled = false
+            approveButton.setNeedsUpdateConfiguration()
+            denyButton.setNeedsUpdateConfiguration()
         } else {
             let mins = rem / 60
             let secs = rem % 60
-            expiryLabel.text = String(format: "到期倒计时：%02d:%02d", mins, secs)
-            expiryLabel.textColor = rem < 30 ? .systemRed : .systemOrange
+            expiryLabel.text = String(format: "%02d:%02d", mins, secs)
+            tint = rem < 30 ? Palette.accentRed : Palette.accentAmberText
         }
+        expiryLabel.textColor = tint
+        expiryIcon.tintColor = tint
+        expiryPill.backgroundColor = tint.withAlphaComponent(0.11)
+        expiryPill.layer.borderColor = tint.withAlphaComponent(0.28).resolvedColor(with: traitCollection).cgColor
+    }
+
+    private func updateMetadataToggleButtonAppearance() {
+        var cfg = UIButton.Configuration.plain()
+        cfg.title = isMetadataExpanded ? "收起摘要" : "展开完整摘要"
+        cfg.image = UIImage(
+            systemName: isMetadataExpanded ? "chevron.up" : "chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
+        )
+        cfg.imagePlacement = .trailing
+        cfg.imagePadding = 4
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 2)
+        cfg.baseForegroundColor = Palette.accentBlue
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 11.5, weight: .semibold)
+            return out
+        }
+        toggleMetadataButton.configuration = cfg
+    }
+
+    @objc func toggleMetadataExpansion() {
+        isMetadataExpanded.toggle()
+        renderCurrentState()
     }
 
     // MARK: - Decision Execution
@@ -724,6 +1319,7 @@ final class ApprovalSheetViewController: UIViewController {
 
     @objc private func selectorChanged() {
         selectedIndex = selectorControl.selectedSegmentIndex
+        isMetadataExpanded = false
         conflictBanner.isHidden = true
         renderCurrentState()
     }
