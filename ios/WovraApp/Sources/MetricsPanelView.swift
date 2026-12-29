@@ -11,10 +11,11 @@ final class MetricsPanelView: UIView {
     private let dividerView = UIView()
     private let detailStack = UIStackView()
     private let detailsCard = UIView()
+    private let detailsScrollView = UIScrollView()
     private let detailsLabel = UILabel()
-    private let scrubButton = UIButton(type: .system)
-    private let jumpGapButton = UIButton(type: .system)
-    private let benchButton = UIButton(type: .system)
+    private let scrubButton = AccessibleTouchButton(type: .system)
+    private let jumpGapButton = AccessibleTouchButton(type: .system)
+    private let benchButton = AccessibleTouchButton(type: .system)
 
     private(set) var isExpanded = false
 
@@ -89,7 +90,12 @@ final class MetricsPanelView: UIView {
         detailsCard.layer.cornerRadius = 10
         detailsCard.layer.cornerCurve = .continuous
         detailsCard.layer.borderWidth = 0.5
+        detailsCard.clipsToBounds = true
         detailsCard.translatesAutoresizingMaskIntoConstraints = false
+
+        detailsScrollView.showsVerticalScrollIndicator = true
+        detailsScrollView.alwaysBounceVertical = true
+        detailsScrollView.translatesAutoresizingMaskIntoConstraints = false
 
         detailsLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         detailsLabel.textColor = .secondaryLabel
@@ -97,12 +103,25 @@ final class MetricsPanelView: UIView {
         detailsLabel.accessibilityIdentifier = "metrics-panel-details"
         detailsLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        detailsCard.addSubview(detailsLabel)
+        detailsScrollView.addSubview(detailsLabel)
+        detailsCard.addSubview(detailsScrollView)
+
+        let preferredScrollHeight = detailsScrollView.heightAnchor.constraint(equalTo: detailsScrollView.contentLayoutGuide.heightAnchor)
+        preferredScrollHeight.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
-            detailsLabel.topAnchor.constraint(equalTo: detailsCard.topAnchor, constant: 9),
-            detailsLabel.bottomAnchor.constraint(equalTo: detailsCard.bottomAnchor, constant: -9),
-            detailsLabel.leadingAnchor.constraint(equalTo: detailsCard.leadingAnchor, constant: 10),
-            detailsLabel.trailingAnchor.constraint(equalTo: detailsCard.trailingAnchor, constant: -10),
+            detailsScrollView.topAnchor.constraint(equalTo: detailsCard.topAnchor),
+            detailsScrollView.bottomAnchor.constraint(equalTo: detailsCard.bottomAnchor),
+            detailsScrollView.leadingAnchor.constraint(equalTo: detailsCard.leadingAnchor),
+            detailsScrollView.trailingAnchor.constraint(equalTo: detailsCard.trailingAnchor),
+            detailsScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 152),
+            preferredScrollHeight,
+
+            detailsLabel.topAnchor.constraint(equalTo: detailsScrollView.contentLayoutGuide.topAnchor, constant: 9),
+            detailsLabel.bottomAnchor.constraint(equalTo: detailsScrollView.contentLayoutGuide.bottomAnchor, constant: -9),
+            detailsLabel.leadingAnchor.constraint(equalTo: detailsScrollView.contentLayoutGuide.leadingAnchor, constant: 10),
+            detailsLabel.trailingAnchor.constraint(equalTo: detailsScrollView.contentLayoutGuide.trailingAnchor, constant: -10),
+            detailsLabel.widthAnchor.constraint(equalTo: detailsScrollView.frameLayoutGuide.widthAnchor, constant: -20),
         ])
 
         configureActionPill(scrubButton, title: "Scrub WAL", symbol: "sparkles", tint: WovraTheme.accent)
@@ -190,9 +209,10 @@ final class MetricsPanelView: UIView {
 
     func refresh() {
         let m = MetricsTracker.shared
-        let coldStr = m.coldStartToFirstRowMs > 0 ? String(format: "%.1fms", m.coldStartToFirstRowMs) : "…"
+        let coldStr = m.coldStartToFirstRowMs > 0 ? String(format: "%.1fms", m.coldStartToFirstRowMs) : "—"
         let memStr = String(format: "%.1fMiB", m.residentMemoryMiB)
-        headerSummaryLabel.text = "\(m.syncStateLabel) · 首行 \(coldStr) · 待发 \(m.pendingOutboxCount) · 内存 \(memStr)"
+        // Collapsed telemetry bar intentionally avoids duplicating connection/pending state from syncBanner.
+        headerSummaryLabel.text = "遥测 · 首行 \(coldStr) · 内存 \(memStr)"
 
         let chevronCfg = UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
         chevronIcon.image = UIImage(

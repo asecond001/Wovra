@@ -50,6 +50,39 @@ enum WovraTheme {
             : UIColor(red: 0.020, green: 0.588, blue: 0.412, alpha: 1.0) // #059669
     }
 
+    /// High-contrast diff addition green (>= 4.5:1 on light surface and dark surface).
+    static let diffAdded = UIColor { tc in
+        tc.userInterfaceStyle == .dark
+            ? UIColor(red: 0.290, green: 0.871, blue: 0.502, alpha: 1.0) // #4ADE80
+            : UIColor(red: 0.082, green: 0.502, blue: 0.239, alpha: 1.0) // #15803D
+    }
+
+    /// High-contrast metadata text for `#ord · rN` and subtle captions (>= 5:1 in both themes).
+    static let metaMuted = UIColor { tc in
+        tc.userInterfaceStyle == .dark
+            ? UIColor(red: 0.616, green: 0.651, blue: 0.725, alpha: 1.0) // #9DA6B9
+            : UIColor(red: 0.353, green: 0.380, blue: 0.439, alpha: 1.0) // #5A6170
+    }
+
+    /// High-contrast composer status text (>= 7:1 in Light and Dark).
+    static let statusTextNormal = UIColor { tc in
+        tc.userInterfaceStyle == .dark
+            ? UIColor(red: 0.639, green: 0.678, blue: 0.749, alpha: 1.0) // #A3ADBF
+            : UIColor(red: 0.294, green: 0.333, blue: 0.388, alpha: 1.0) // #4B5563
+    }
+
+    static let statusTextWarning = UIColor { tc in
+        tc.userInterfaceStyle == .dark
+            ? UIColor(red: 0.984, green: 0.749, blue: 0.141, alpha: 1.0) // #FBBF24
+            : UIColor(red: 0.604, green: 0.204, blue: 0.071, alpha: 1.0) // #9A3412
+    }
+
+    static let statusTextError = UIColor { tc in
+        tc.userInterfaceStyle == .dark
+            ? UIColor(red: 0.988, green: 0.647, blue: 0.647, alpha: 1.0) // #FCA5A5
+            : UIColor(red: 0.725, green: 0.110, blue: 0.110, alpha: 1.0) // #B91C1C
+    }
+
     static let amber = UIColor { tc in
         tc.userInterfaceStyle == .dark
             ? UIColor(red: 0.984, green: 0.749, blue: 0.141, alpha: 1.0) // #FBBF24
@@ -66,6 +99,18 @@ enum WovraTheme {
         tc.userInterfaceStyle == .dark
             ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1.0) // #F87171
             : UIColor(red: 0.820, green: 0.149, blue: 0.180, alpha: 1.0) // #D1262E
+    }
+}
+
+/// UIButton subclass that guarantees a minimum 44×44pt accessible tap target even when
+/// rendering a compact visual pill or circular icon inside.
+final class AccessibleTouchButton: UIButton {
+    var minHitTargetSize: CGSize = CGSize(width: 44, height: 44)
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = max(0, (minHitTargetSize.width - bounds.width) / 2)
+        let dy = max(0, (minHitTargetSize.height - bounds.height) / 2)
+        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
     }
 }
 
@@ -202,7 +247,7 @@ final class BlockHeightCache {
                 color = WovraTheme.accent
                 weight = .medium
             } else if line.hasPrefix("+") {
-                color = WovraTheme.online
+                color = WovraTheme.diffAdded
                 weight = .regular
             } else if line.hasPrefix("-") {
                 color = WovraTheme.danger
@@ -251,8 +296,8 @@ final class BlockHeightCache {
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 context: nil
             )
-            // outer(5+5=10) + cardTop(11) + header(22) + gap(8) + text + gap(10) + actions(30) + cardBottom(11) + safety(4) = 106
-            return ceil(rect.height) + 106
+            // outer(5+5=10) + cardTop(11) + header(22) + gap(8) + text + preAction(2) + actions(44) + cardBottom(3) + safety(4) = 104
+            return ceil(rect.height) + 104
         }
     }
 }
@@ -293,8 +338,8 @@ final class BlockCell: UICollectionViewCell {
         roleBadge.font = .systemFont(ofSize: 12, weight: .semibold)
         roleBadge.translatesAutoresizingMaskIntoConstraints = false
 
-        metaLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        metaLabel.textColor = .tertiaryLabel
+        metaLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        metaLabel.textColor = WovraTheme.metaMuted
         metaLabel.lineBreakMode = .byTruncatingMiddle
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -554,8 +599,8 @@ final class BubbleCell: UICollectionViewCell {
     private let taskLabel = UILabel()
     private let statePill = UILabel()
     private let bodyLabel = UILabel()
-    private let followUpButton = UIButton(type: .system)
-    private let cancelButton = UIButton(type: .system)
+    private let followUpButton = AccessibleTouchButton(type: .system)
+    private let cancelButton = AccessibleTouchButton(type: .system)
     private let durabilityCaption = UILabel()
 
     var onFollowUp: (() -> Void)?
@@ -608,9 +653,10 @@ final class BubbleCell: UICollectionViewCell {
         fuCfg.buttonSize = .mini
         fuCfg.baseForegroundColor = WovraTheme.pending
         fuCfg.baseBackgroundColor = WovraTheme.pending
+        fuCfg.background.backgroundInsets = NSDirectionalEdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0)
         fuCfg.image = UIImage(systemName: "arrowshape.turn.up.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
         fuCfg.imagePadding = 4
-        fuCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        fuCfg.contentInsets = NSDirectionalEdgeInsets(top: 13, leading: 11, bottom: 13, trailing: 11)
         fuCfg.attributedTitle = AttributedString(
             "追问",
             attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11.5, weight: .semibold)])
@@ -623,9 +669,10 @@ final class BubbleCell: UICollectionViewCell {
         cancelCfg.buttonSize = .mini
         cancelCfg.baseForegroundColor = WovraTheme.danger
         cancelCfg.baseBackgroundColor = WovraTheme.danger
+        cancelCfg.background.backgroundInsets = NSDirectionalEdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0)
         cancelCfg.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9.5, weight: .bold))
         cancelCfg.imagePadding = 4
-        cancelCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        cancelCfg.contentInsets = NSDirectionalEdgeInsets(top: 13, leading: 11, bottom: 13, trailing: 11)
         cancelCfg.attributedTitle = AttributedString(
             "取消",
             attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11.5, weight: .semibold)])
@@ -633,14 +680,14 @@ final class BubbleCell: UICollectionViewCell {
         cancelButton.configuration = cancelCfg
         cancelButton.addTarget(self, action: #selector(tappedCancel), for: .touchUpInside)
 
-        durabilityCaption.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        durabilityCaption.textColor = .tertiaryLabel
+        durabilityCaption.font = .monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        durabilityCaption.textColor = WovraTheme.metaMuted
         durabilityCaption.text = "Outbox"
 
         let buttons = UIStackView(arrangedSubviews: [followUpButton, cancelButton, UIView(), durabilityCaption])
         buttons.axis = .horizontal
         buttons.alignment = .center
-        buttons.spacing = 8
+        buttons.spacing = 12
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
         card.addSubview(headerRow)
@@ -673,11 +720,16 @@ final class BubbleCell: UICollectionViewCell {
             bodyLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             bodyLabel.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
 
-            buttons.topAnchor.constraint(greaterThanOrEqualTo: bodyLabel.bottomAnchor, constant: 8),
+            followUpButton.heightAnchor.constraint(equalToConstant: 44),
+            followUpButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
+            cancelButton.heightAnchor.constraint(equalToConstant: 44),
+            cancelButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
+
+            buttons.topAnchor.constraint(greaterThanOrEqualTo: bodyLabel.bottomAnchor, constant: 2),
             buttons.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             buttons.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            buttons.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -11),
-            buttons.heightAnchor.constraint(equalToConstant: 30),
+            buttons.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -3),
+            buttons.heightAnchor.constraint(equalToConstant: 44),
         ])
 
         leftStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
