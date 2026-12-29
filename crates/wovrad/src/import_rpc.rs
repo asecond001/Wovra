@@ -28,7 +28,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs, io,
     path::PathBuf,
 };
@@ -40,23 +40,29 @@ use wovra_import::{
 use wovra_m1::{ErrorCode, M1Error, util::sha256_hex};
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
-/// Sessions written in one transaction. Each is there completely or not at all.
+/// Sessions written in one transaction, and bytes after which it is not waited for more of them.
+/// Each is there completely or not at all.
 const BATCH: usize = 16;
+const BATCH_BYTES: u64 = 4 * 1024 * 1024;
 /// Characters shown of a text in a preview.
 const SAMPLE_CHARS: usize = 2_000;
 const SAMPLE_BLOCKS: usize = 40;
 /// Bytes of an answer, with much room left in the frame it is sent in.
 const MAX_ANSWER: usize = 3 * 1024 * 1024;
 const _: () = assert!(MAX_ANSWER + 512 * 1024 < MAX_LOCAL_FRAME);
-/// Bytes of one session in a preview, and of the notes in any answer.
+/// Bytes of a list in a receipt twice over, of what is said about all sources of an answer, and
+/// of the notes in it.
 const MAX_ENTRY: usize = 1024 * 1024;
+const MAX_HEADS: usize = 1024 * 1024;
 const MAX_NOTES: usize = 128 * 1024;
+/// Kept free in an answer for what is around its lists.
+const MARGIN: usize = 16 * 1024;
 /// Sessions an import names one by one.
 const MAX_RECEIPT: usize = 500;
 const MAX_SOURCES: usize = 8;
 /// Read of a history before the database is let go for others.
 const PAGE_BYTES: usize = 1024 * 1024;
-const PAGE_TURNS: i64 = 100;
+const PAGE_BLOCKS: i64 = 2_000;
 
 /// Adds what imports need. Nothing that exists is changed, and everything may be there already,
 /// so this does not count as a version of its own.
@@ -84,10 +90,17 @@ pub fn ensure_schema(tx: &Transaction<'_>) -> Result<(), M1Error> {
              content_hash TEXT NOT NULL,
              model TEXT,
              created_at_ms INTEGER,
-             blocks_json TEXT NOT NULL,
              imported_at_ms INTEGER NOT NULL,
              PRIMARY KEY (session_id, ordinal),
              UNIQUE (session_id, turn_key)
+         );
+         -- Block by block: a turn may be very long, and is read in parts.
+         CREATE TABLE IF NOT EXISTS v2_imported_blocks (
+             session_id TEXT NOT NULL REFERENCES v2_sessions(session_id) ON DELETE CASCADE,
+             turn_ordinal INTEGER NOT NULL,
+             block_ordinal INTEGER NOT NULL,
+             block_json TEXT NOT NULL,
+             PRIMARY KEY (session_id, turn_ordinal, block_ordinal)
          );
          -- The same condensed for handoffs. Made from it at `revision` and void for any other.
          CREATE TABLE IF NOT EXISTS v2_imported_history (
@@ -95,6 +108,43 @@ pub fn ensure_schema(tx: &Transaction<'_>) -> Result<(), M1Error> {
              revision INTEGER NOT NULL,
              history_json TEXT NOT NULL
          );",
+    )?;
+    if has_column(tx, "v2_imported_turns", "blocks_json")? {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO v2_imported_blocks (session_id, turn_ordinal, block_ordinal, block_json)
+             SELECT t.session_id, t.ordinal, b.key, b.value
+             FROM v2_imported_turns t, json_each(CASE WHEN json_valid(t.blocks_json) THEN t.blocks_json ELSE '[]' END) b;
+             ALTER TABLE v2_imported_turns DROP COLUMN blocks_json;",
+        )?;
+    }
+    // Asked by a version that did not know how far the conversation went: nobody could say yes.
+    ask_again(tx, None, now_wall_ms() as i64)
+}
+
+/// Voids approvals of turns that have not started, if the conversation has more in it now than
+/// the user was asked about. They are asked again when it is the turn's turn. One that is
+/// starting looks at the revision itself.
+fn ask_again(tx: &Transaction<'_>, session_id: Option<&str>, now: i64) -> Result<(), M1Error> {
+    tx.execute(
+        "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
+         WHERE (?1 IS NULL OR session_id = ?1) AND state IN ('pending', 'approved')
+           AND turn_id IN (SELECT turn_id FROM v2_session_turns WHERE status IN ('queued', 'awaiting_approval'))
+           AND import_revision <> (SELECT import_revision FROM v2_sessions s
+                                   WHERE s.session_id = v2_approvals.session_id)",
+        params![session_id, now],
+    )?;
+    tx.execute(
+        "UPDATE v2_session_turns SET status = 'queued'
+         WHERE (?1 IS NULL OR session_id = ?1) AND status = 'awaiting_approval' AND NOT EXISTS
+           (SELECT 1 FROM v2_approvals a WHERE a.turn_id = v2_session_turns.turn_id AND a.state = 'pending')",
+        [session_id],
+    )?;
+    tx.execute(
+        "UPDATE v2_sessions SET status = 'idle'
+         WHERE (?1 IS NULL OR session_id = ?1) AND status = 'waiting_approval' AND NOT EXISTS
+           (SELECT 1 FROM v2_session_turns t
+            WHERE t.session_id = v2_sessions.session_id AND t.status = 'awaiting_approval')",
+        [session_id],
     )?;
     Ok(())
 }
@@ -150,6 +200,8 @@ enum Change {
     },
     Extend {
         ordinal: i64,
+        /// The blocks that are new or went on.
+        blocks: Vec<usize>,
     },
 }
 
@@ -195,24 +247,93 @@ fn stored_turns(conn: &Connection, session_id: &str) -> Result<StoredTurns, M1Er
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn blocks_at(conn: &Connection, session_id: &str, ordinal: i64) -> Result<Vec<ImportedBlock>, M1Error> {
-    let raw: String = conn.query_row(
-        "SELECT blocks_json FROM v2_imported_turns WHERE session_id = ?1 AND ordinal = ?2",
-        params![session_id, ordinal],
-        |r| r.get(0),
-    )?;
-    Ok(serde_json::from_str(&raw)?)
+/// A block as it is stored, with the turn it is in and its place there.
+struct RawBlock {
+    turn: i64,
+    block: i64,
+    json: String,
 }
 
-/// Compares the turns of a source with those stored. What is stored is only added to: nothing is
-/// dropped or replaced, also when the user took another branch in the source since, and also when
-/// this was read before what is stored.
-fn compare(
+/// What was read and written, so that tests can tell.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct Traffic {
+    /// Bytes read at once while others wait, for each time.
+    read: Vec<usize>,
+    /// Sessions and bytes of each transaction.
+    written: Vec<(usize, u64)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRAFFIC: std::cell::RefCell<Traffic> = std::cell::RefCell::default();
+}
+
+/// Blocks from `from` on, up to the end of turn `last`: as many as fit `room`, but one at least.
+/// How large a block is is known before it is read.
+fn read_blocks(
     conn: &Connection,
     session_id: &str,
+    from: (i64, i64),
+    last: i64,
+    room: usize,
+) -> Result<Vec<RawBlock>, M1Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT turn_ordinal, block_ordinal, octet_length(block_json), block_json FROM v2_imported_blocks
+         WHERE session_id = ?1 AND (turn_ordinal, block_ordinal) >= (?2, ?3) AND turn_ordinal <= ?4
+         ORDER BY turn_ordinal, block_ordinal LIMIT ?5",
+    )?;
+    let mut rows = stmt.query(params![session_id, from.0, from.1, last, PAGE_BLOCKS])?;
+    let (mut out, mut size) = (vec![], 0_usize);
+    while let Some(r) = rows.next()? {
+        size = size.saturating_add(r.get::<_, i64>(2)?.max(0) as usize);
+        if size > room && !out.is_empty() {
+            break;
+        }
+        out.push(RawBlock { turn: r.get(0)?, block: r.get(1)?, json: r.get(3)? });
+    }
+    #[cfg(test)]
+    TRAFFIC.with_borrow_mut(|t| t.read.push(out.iter().map(|b| b.json.len()).sum()));
+    Ok(out)
+}
+
+/// All blocks of a turn. `read` gets a part of them, from a place on.
+fn whole_turn(
+    ordinal: i64,
+    mut read: impl FnMut((i64, i64)) -> Result<Vec<RawBlock>, M1Error>,
+) -> Result<Vec<ImportedBlock>, M1Error> {
+    let mut out = vec![];
+    loop {
+        let part = read((ordinal, out.len() as i64))?;
+        if part.is_empty() {
+            return Ok(out);
+        }
+        for b in part {
+            out.push(serde_json::from_str(&b.json)?);
+        }
+    }
+}
+
+fn blocks_at(conn: &Connection, session_id: &str, ordinal: i64) -> Result<Vec<ImportedBlock>, M1Error> {
+    whole_turn(ordinal, |from| read_blocks(conn, session_id, from, ordinal, PAGE_BYTES))
+}
+
+/// Compares the turns of a source with those stored, whose blocks `read` gets. What is stored is
+/// only added to: nothing is dropped or replaced, also when the user took another branch in the
+/// source since, and also when this was read before what is stored.
+fn compare(
     stored: &StoredTurns,
     turns: &[ImportedTurn],
+    read: &mut dyn FnMut(i64) -> Result<Vec<ImportedBlock>, M1Error>,
 ) -> Result<Vec<Change>, M1Error> {
+    let known = |old: &[ImportedBlock], t: &ImportedTurn, ordinal: i64| {
+        if grows(old, &t.blocks) {
+            let blocks = (0..t.blocks.len()).filter(|i| old.get(*i) != Some(&t.blocks[*i])).collect();
+            Some(Change::Extend { ordinal, blocks })
+        } else {
+            grows(&t.blocks, old).then_some(Change::Older)
+        }
+    };
     let mut seen = HashSet::new();
     turns
         .iter()
@@ -222,31 +343,38 @@ fn compare(
                 // The source uses a name twice.
                 key = format!("{key}~{}", t.ordinal);
             }
-            let Some(mut old) = stored.get(&key) else { return Ok(Change::Append { key }) };
-            if old.hash == t.content_hash {
+            let Some(first) = stored.get(&key) else { return Ok(Change::Append { key }) };
+            if first.hash == t.content_hash {
                 return Ok(Change::Known);
             }
-            let mut before = blocks_at(conn, session_id, old.ordinal)?;
-            // Without a name of its own a turn is known by its place only. Another message in
-            // that place is another turn, known by its place and how it begins.
-            if t.external_id.is_none() {
-                let (a, b) = (&before[..before.len().min(1)], &t.blocks[..t.blocks.len().min(1)]);
-                if !grows(a, b) && !grows(b, a) {
-                    key = format!("{key}~{}", &sha256_hex(&serde_json::to_vec(b)?)[..16]);
-                    match stored.get(&key) {
-                        None => return Ok(Change::Append { key }),
-                        Some(other) if other.hash == t.content_hash => return Ok(Change::Known),
-                        Some(other) => old = other,
-                    }
-                    before = blocks_at(conn, session_id, old.ordinal)?;
-                }
+            if t.external_id.is_some() {
+                let old = read(first.ordinal)?;
+                return Ok(known(&old, t, first.ordinal).unwrap_or(Change::Conflict));
             }
-            Ok(if grows(&before, &t.blocks) {
-                Change::Extend { ordinal: old.ordinal }
-            } else if grows(&t.blocks, &before) {
-                Change::Older
-            } else {
-                Change::Conflict
+            // Without a name of its own a turn is known by its place only, and there may have
+            // been several in that place, one after the other. It is the one it goes on with, if
+            // there is just one. A branch is numbered, as what it says may still grow.
+            let branch = format!("{key}~");
+            let mut here: Vec<&Stored> =
+                stored.iter().filter(|(k, _)| k.starts_with(&branch)).map(|(_, s)| s).collect();
+            if here.iter().any(|s| s.hash == t.content_hash) {
+                return Ok(Change::Known);
+            }
+            here.push(first);
+            let (mut found, mut begins_the_same) = (vec![], false);
+            for s in &here {
+                let old = read(s.ordinal)?;
+                let (a, b) = (&old[..old.len().min(1)], &t.blocks[..t.blocks.len().min(1)]);
+                begins_the_same |= grows(a, b) || grows(b, a);
+                found.extend(known(&old, t, s.ordinal));
+            }
+            Ok(match (found.len(), begins_the_same) {
+                (1, _) => found.remove(0),
+                (0, false) => {
+                    let free = (1..).map(|n| format!("{branch}{n}")).find(|k| !stored.contains_key(k));
+                    Change::Append { key: free.unwrap_or(branch) }
+                }
+                _ => Change::Conflict,
             })
         })
         .collect()
@@ -262,25 +390,40 @@ pub(crate) fn revision_in(conn: &Connection, session_id: &str) -> Result<u64, M1
     Ok(found.unwrap_or(0).max(0) as u64)
 }
 
-fn find_imported(conn: &Connection, key: &str) -> Result<Option<(String, String)>, M1Error> {
-    Ok(conn
-        .query_row(
-            "SELECT session_id, project_id FROM v2_sessions WHERE import_idempotency_key = ?1",
-            [key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+/// Where a session is that was imported before.
+struct Imported {
+    session_id: String,
+    project_id: String,
+    worktree: Option<String>,
+}
+
+fn find_imported(conn: &Connection, key: &str) -> Result<Option<Imported>, M1Error> {
+    let sql =
+        "SELECT session_id, project_id, worktree_path FROM v2_sessions WHERE import_idempotency_key = ?1";
+    let one = |r: &rusqlite::Row<'_>| {
+        Ok(Imported { session_id: r.get(0)?, project_id: r.get(1)?, worktree: r.get(2)? })
+    };
+    Ok(conn.query_row(sql, [key], one).optional()?)
+}
+
+/// Something is not as it was when it was decided where a session goes.
+fn outdated(why: &str) -> M1Error {
+    let why = format!("ERR_IMPORT_OUTDATED: {why}; look at the preview again");
+    M1Error::new(ErrorCode::VersionConflict, why)
 }
 
 impl V2Store {
     /// How a session of a source relates to what is here already.
     fn import_state(&self, s: &ImportedSession) -> Result<Value, M1Error> {
-        let conn = self.db();
-        let Some((session_id, project_id)) = find_imported(&conn, &s.idempotency_key)? else {
+        // Nobody waits while turns are compared: the database is let go after every part of one.
+        let Some(Imported { session_id, project_id, .. }) = find_imported(&self.db(), &s.idempotency_key)?
+        else {
             return Ok(json!({ "status": "new", "new_turns": s.turns.len() }));
         };
-        let stored = stored_turns(&conn, &session_id)?;
-        let changes = compare(&conn, &session_id, &stored, &s.turns)?;
+        let stored = stored_turns(&self.db(), &session_id)?;
+        let changes = compare(&stored, &s.turns, &mut |ordinal| {
+            whole_turn(ordinal, |from| read_blocks(&self.db(), &session_id, from, ordinal, PAGE_BYTES))
+        })?;
         let count = |is: fn(&Change) -> bool| changes.iter().filter(|c| is(c)).count();
         let appended = count(|c| matches!(c, Change::Append { .. }));
         let extended = count(|c| matches!(c, Change::Extend { .. }));
@@ -297,7 +440,22 @@ impl V2Store {
 
     /// Writes sessions in one transaction and adds to `out` once they are there.
     fn import_batch(&self, batch: &[Placed], out: &mut Outcome) -> Result<(), M1Error> {
+        #[cfg(test)]
+        TRAFFIC.with_borrow_mut(|t| {
+            t.written.push((batch.len(), batch.iter().map(|p| summary_of(&p.session).estimated_bytes).sum()))
+        });
         let done = self.write(|tx| {
+            // The user was shown a project and its security level, and what is part of what
+            // depends on all of them. Nothing of that may be different now, in any direction.
+            let ids = tx
+                .prepare("SELECT project_id FROM v2_projects")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let now = ids.iter().map(|id| project_in(tx, id)).collect::<Result<Vec<_>, _>>()?;
+            let now = target::known(&now);
+            if batch.iter().any(|p| *p.to.projects != now) {
+                return Err(outdated("a project or its security level was changed meanwhile"));
+            }
             batch
                 .iter()
                 .map(|p| import_one(tx, p, now_wall_ms() as i64))
@@ -333,38 +491,34 @@ impl V2Store {
         revision_in(&self.db(), session_id)
     }
 
-    /// Some of what was said in a session before it was imported, turn by turn as question and
-    /// answer. Only so much at once that nobody has to wait long for the database.
-    pub fn imported_page(
+    /// The next part of what was said in a session before it was imported, as question and answer
+    /// of the turns that end in it. `None` after the last. Only so much is read at once that
+    /// nobody has to wait long for the database, however long a turn is.
+    pub fn next_imported(
         &self,
         session_id: &str,
-        after: Option<u64>,
-    ) -> Result<Vec<(u64, Vec<HandoffTurn>)>, M1Error> {
-        let mut raw: Vec<(u64, String)> = vec![];
-        {
-            let conn = self.db();
-            let mut stmt = conn.prepare(
-                "SELECT ordinal, blocks_json FROM v2_imported_turns
-                 WHERE session_id = ?1 AND ordinal > ?2 ORDER BY ordinal LIMIT ?3",
-            )?;
-            let mut rows = stmt.query(params![session_id, position(after), PAGE_TURNS])?;
-            let mut size = 0;
-            while size < PAGE_BYTES
-                && let Some(r) = rows.next()?
-            {
-                let text: String = r.get(1)?;
-                size += text.len();
-                raw.push((r.get::<_, i64>(0)?.max(0) as u64, text));
+        reader: &mut ImportedReader,
+    ) -> Result<Option<Vec<HandoffTurn>>, M1Error> {
+        if reader.is_done {
+            return Ok(None);
+        }
+        let part = read_blocks(&self.db(), session_id, reader.at, i64::MAX, PAGE_BYTES)?;
+        reader.is_done = part.is_empty();
+        let mut out = vec![];
+        for b in part {
+            if reader.open.as_ref().is_none_or(|t| t.ordinal != b.turn) {
+                out.extend(reader.open.take().into_iter().flat_map(Said::finish));
+                reader.open = Some(Said { ordinal: b.turn, ..Said::default() });
+            }
+            reader.at = (b.turn, b.block + 1);
+            if let Some(t) = &mut reader.open {
+                t.add(serde_json::from_str(&b.json)?);
             }
         }
-        raw.into_iter()
-            .map(|(ord, raw)| {
-                let blocks: Vec<ImportedBlock> = serde_json::from_str(&raw)?;
-                let said = [("user", question(&blocks)), ("assistant", answer(&blocks))];
-                let said = said.into_iter().filter(|(_, text)| !text.is_empty());
-                Ok((ord, said.map(|(who, text)| HandoffTurn { author: who.into(), ord, text }).collect()))
-            })
-            .collect()
+        if reader.is_done {
+            out.extend(reader.open.take().into_iter().flat_map(Said::finish));
+        }
+        Ok(Some(out))
     }
 
     /// The condensed history made from an import, if it was made from this one.
@@ -407,61 +561,88 @@ impl V2Store {
 
     /// Imported turns after `after`, the first of them from its block `from` on: as many as fit
     /// `room`, and where to go on. A turn that is too long for one answer is spread over several.
+    /// The database is let go after every part, and what is there has to be `revision` each time.
     fn imported_turns(
         &self,
         session_id: &str,
+        revision: u64,
         after: Option<u64>,
         mut from: usize,
         limit: usize,
         mut room: usize,
     ) -> Result<(Vec<Value>, Option<Value>), M1Error> {
-        let conn = self.db();
-        let mut stmt = conn.prepare(
-            "SELECT ordinal, model, created_at_ms, blocks_json FROM v2_imported_turns
-             WHERE session_id = ?1 AND ordinal > ?2 ORDER BY ordinal LIMIT ?3",
-        )?;
-        let mut rows = stmt.query(params![session_id, position(after), limit as i64 + 1])?;
+        let locked = || {
+            let conn = self.db();
+            if revision_in(&conn, session_id)? != revision {
+                let why = "ERR_HISTORY_CHANGED: more was imported meanwhile; read it from the beginning";
+                return Err(M1Error::new(ErrorCode::VersionConflict, why));
+            }
+            Ok(conn)
+        };
+        let turns = locked()?
+            .prepare(
+                "SELECT ordinal, model, created_at_ms,
+                   (SELECT COALESCE(MAX(block_ordinal) + 1, 0) FROM v2_imported_blocks b
+                    WHERE b.session_id = t.session_id AND b.turn_ordinal = t.ordinal)
+                 FROM v2_imported_turns t WHERE session_id = ?1 AND ordinal > ?2 ORDER BY ordinal LIMIT ?3",
+            )?
+            .query_map(params![session_id, position(after), limit as i64 + 1], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<Vec<(i64, Option<String>, Option<i64>, i64)>, _>>()?;
         let mut out: Vec<Value> = vec![];
         let mut last = after;
-        while let Some(r) = rows.next()? {
-            let on =
-                |last: Option<u64>, block: usize| json!({ "after_ordinal": last, "block_offset": block });
+        let on = |last: Option<u64>, block: usize| {
+            Some(json!({ "after_ordinal": last, "block_offset": block, "import_revision": revision }))
+        };
+        for (ordinal, model, created_at_ms, count) in turns {
             if out.len() == limit {
-                return Ok((out, Some(on(last, 0))));
+                return Ok((out, on(last, 0)));
             }
-            let ordinal = r.get::<_, i64>(0)?.max(0) as u64;
+            let count = count.max(0) as usize;
             let mut turn = json!({
-                "ordinal": ordinal,
-                "model": r.get::<_, Option<String>>(1)?,
-                "created_at_ms": r.get::<_, Option<i64>>(2)?,
-                "block_offset": from,
-                "omitted_blocks": 0,
+                "ordinal": ordinal, "model": model, "created_at_ms": created_at_ms,
+                "block_offset": from, "omitted_blocks": 0,
             });
-            let blocks: Vec<ImportedBlock> = serde_json::from_str(&r.get::<_, String>(3)?)?;
-            room = room.saturating_sub(size_of(&turn) + 64);
-            let mut shown = vec![];
-            for b in blocks.iter().skip(from) {
-                let b = json!(b);
-                let size = size_of(&b);
-                // One block always fits an answer of its own.
-                if size > room && !(out.is_empty() && shown.is_empty()) {
+            scrub_shown(&mut turn);
+            let around = size_of(&turn) + 64;
+            if around > room {
+                return Ok((out, on(last, from)));
+            }
+            room -= around;
+            let (mut shown, mut next, mut is_full) = (vec![], from, false);
+            while next < count && !is_full {
+                let place = (ordinal, i64::try_from(next).unwrap_or(i64::MAX));
+                let part = read_blocks(&*locked()?, session_id, place, ordinal, room.min(PAGE_BYTES))?;
+                if part.is_empty() {
                     break;
                 }
-                room = room.saturating_sub(size);
-                shown.push(b);
+                for b in part {
+                    let mut b: Value = serde_json::from_str(&b.json)?;
+                    scrub_shown(&mut b);
+                    let size = size_of(&b);
+                    if size > room {
+                        is_full = true;
+                        break;
+                    }
+                    room -= size;
+                    shown.push(b);
+                    next += 1;
+                }
             }
-            let next = from.saturating_add(shown.len());
-            let left = blocks.len().saturating_sub(next);
-            if left > 0 && shown.is_empty() {
-                return Ok((out, Some(on(last, from))));
+            if is_full && shown.is_empty() {
+                if out.is_empty() {
+                    return Err(M1Error::new(ErrorCode::Internal, "a block is larger than an answer may be"));
+                }
+                return Ok((out, on(last, from)));
             }
             turn["blocks"] = json!(shown);
-            turn["omitted_blocks"] = json!(left);
+            turn["omitted_blocks"] = json!(count.saturating_sub(next));
             out.push(turn);
-            if left > 0 {
-                return Ok((out, Some(on(last, next))));
+            if is_full {
+                return Ok((out, on(last, next)));
             }
-            last = Some(ordinal);
+            last = Some(ordinal.max(0) as u64);
             from = 0;
         }
         Ok((out, None))
@@ -470,6 +651,15 @@ impl V2Store {
 
 fn position(after: Option<u64>) -> i64 {
     after.map_or(-1, |a| i64::try_from(a).unwrap_or(i64::MAX))
+}
+
+/// How far the history of a session was read.
+#[derive(Default)]
+pub struct ImportedReader {
+    at: (i64, i64),
+    /// A turn of which there may be more.
+    open: Option<Said>,
+    is_done: bool,
 }
 
 struct Done {
@@ -483,23 +673,32 @@ struct Done {
 
 fn import_one(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<Done, M1Error> {
     let s = &p.session;
+    // Whether it is new or has more now: it has to be as it was when this was decided.
     let existing = find_imported(tx, &s.idempotency_key)?;
     let is_new = existing.is_none();
-    let (session_id, project_id, new_project) = match existing {
-        // Somebody else imported it since this was decided, and to another project.
-        Some((_, project)) if p.to.session_id.is_none() && project != p.to.project_id() => {
-            let why = "ERR_IMPORT_OUTDATED: a session was imported to another project meanwhile; look at the preview again";
-            return Err(M1Error::new(ErrorCode::VersionConflict, why));
+    let (session_id, project_id, new_project) = match (existing, &p.to.session_id) {
+        (Some(e), Some(id)) if e.session_id == *id && e.project_id == p.to.project_id() => {
+            (e.session_id, e.project_id, false)
         }
-        // It stays where it is, whatever the source says about its directory now.
-        Some((session, project)) => (session, project, false),
-        None => create(tx, p, now)?,
+        (None, None) => create(tx, p, now)?,
+        (None, Some(_)) => return Err(outdated("a session was deleted meanwhile")),
+        (Some(_), _) => return Err(outdated("a session was imported by somebody else meanwhile")),
     };
     let stored = stored_turns(tx, &session_id)?;
     let mut next = stored.values().map(|s| s.ordinal + 1).max().unwrap_or(0);
+    let changes = compare(&stored, &s.turns, &mut |ordinal| blocks_at(tx, &session_id, ordinal))?;
+    let write = |ordinal: i64, t: &ImportedTurn, blocks: &mut dyn Iterator<Item = usize>| {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO v2_imported_blocks (session_id, turn_ordinal, block_ordinal, block_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for i in blocks {
+            stmt.execute(params![session_id, ordinal, i as i64, serde_json::to_string(&t.blocks[i])?])?;
+        }
+        Ok::<_, M1Error>(())
+    };
     let (mut appended, mut extended, mut skipped, mut older, mut conflicts) = (0, 0, 0, 0, 0);
-    for (t, change) in s.turns.iter().zip(compare(tx, &session_id, &stored, &s.turns)?) {
-        let blocks = serde_json::to_string(&t.blocks)?;
+    for (t, change) in s.turns.iter().zip(changes) {
         let at = t.created_at_ms.map(|v| v as i64);
         match change {
             Change::Known => skipped += 1,
@@ -508,18 +707,20 @@ fn import_one(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<Done, M1Erro
             Change::Append { key } => {
                 tx.execute(
                     "INSERT INTO v2_imported_turns (session_id, ordinal, turn_key, content_hash, model,
-                        created_at_ms, blocks_json, imported_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![session_id, next, key, t.content_hash, t.model, at, blocks, now],
+                        created_at_ms, imported_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![session_id, next, key, t.content_hash, t.model, at, now],
                 )?;
+                write(next, t, &mut (0..t.blocks.len()))?;
                 next += 1;
                 appended += 1;
             }
-            Change::Extend { ordinal } => {
+            Change::Extend { ordinal, blocks } => {
                 tx.execute(
-                    "UPDATE v2_imported_turns SET content_hash = ?3, model = COALESCE(?4, model), blocks_json = ?5,
-                        imported_at_ms = ?6 WHERE session_id = ?1 AND ordinal = ?2",
-                    params![session_id, ordinal, t.content_hash, t.model, blocks, now],
+                    "UPDATE v2_imported_turns SET content_hash = ?3, model = COALESCE(?4, model),
+                        imported_at_ms = ?5 WHERE session_id = ?1 AND ordinal = ?2",
+                    params![session_id, ordinal, t.content_hash, t.model, now],
                 )?;
+                write(ordinal, t, &mut blocks.into_iter())?;
                 extended += 1;
             }
         }
@@ -539,26 +740,7 @@ fn import_one(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<Done, M1Erro
             "UPDATE v2_sessions SET import_revision = import_revision + 1 WHERE session_id = ?1",
             [&session_id],
         )?;
-        // The user was asked about a conversation that ended earlier. A turn that is starting
-        // looks at the revision itself.
-        tx.execute(
-            "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
-             WHERE session_id = ?1 AND state IN ('pending', 'approved') AND turn_id IN
-               (SELECT turn_id FROM v2_session_turns
-                WHERE session_id = ?1 AND status IN ('queued', 'awaiting_approval'))",
-            params![session_id, now],
-        )?;
-        let asked = tx.execute(
-            "UPDATE v2_session_turns SET status = 'queued'
-             WHERE session_id = ?1 AND status = 'awaiting_approval'",
-            [&session_id],
-        )?;
-        if asked > 0 {
-            tx.execute(
-                "UPDATE v2_sessions SET status = 'idle' WHERE session_id = ?1 AND status = 'waiting_approval'",
-                [&session_id],
-            )?;
-        }
+        ask_again(tx, Some(&session_id), now)?;
     }
     let action = match (is_new, changed) {
         (true, _) => "created",
@@ -587,29 +769,13 @@ fn import_one(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<Done, M1Erro
 fn create(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<(String, String, bool), M1Error> {
     let s = &p.session;
     let to = &p.to;
-    let conflict =
-        |why: &str| M1Error::new(ErrorCode::VersionConflict, format!("ERR_IMPORT_OUTDATED: {why}"));
-    if to.session_id.is_some() {
-        return Err(conflict("a session was deleted while it was imported again; import it once more"));
-    }
-    // The user was shown a project and its security level. Both have to be so still.
-    let mut stmt = tx.prepare(
-        "SELECT project_id FROM v2_projects
-         WHERE sensitivity = 'high_sensitivity' OR subscription_mode = 'strict_per_task'",
-    )?;
-    let strict = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-    if strict.iter().any(|id| !to.strict.contains(id)) {
-        return Err(conflict("the security level of a project was changed; look at the preview again"));
-    }
     let harness =
         if VALID_HARNESSES.contains(&s.origin_harness.as_str()) { s.origin_harness.as_str() } else { "acp" };
     let model = s.origin_model.clone().or_else(|| default_model_for_harness(harness));
     let session_id = new_session_id();
     let existing: Option<String> = match &to.owner {
         Owner::Existing(project) => Some(
-            project_in(tx, &project.project_id)
-                .map_err(|_| conflict("the project was removed; look at the preview again"))?
-                .project_id,
+            project_in(tx, &project.project_id).map_err(|_| outdated("the project was removed"))?.project_id,
         ),
         // An earlier session of this import may have made it.
         Owner::New(dir) => tx
@@ -634,7 +800,7 @@ fn create(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<(String, String,
                 model: model.clone(),
                 effort: Some("high".into()),
             };
-            let git = p.git.as_ref().ok_or_else(|| conflict("its directory was not looked at"))?;
+            let git = p.git.as_ref().ok_or_else(|| outdated("its directory was not looked at"))?;
             // The imported session is the first conversation of the new project.
             insert_project(tx, &seed, git, &session_id, &s.title)?;
             id
@@ -681,50 +847,65 @@ fn create(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<(String, String,
 
 // ------------------------------------------------------------------ For a handoff
 
-fn question(blocks: &[ImportedBlock]) -> String {
-    let said = blocks.iter().filter_map(|b| match b {
-        ImportedBlock::User { text } => Some(text.as_str()),
-        _ => None,
-    });
-    said.collect::<Vec<_>>().join("\n")
+/// What a handoff says of a turn, put together block by block.
+#[derive(Default)]
+struct Said {
+    ordinal: i64,
+    question: String,
+    /// The last parts of the answer.
+    answer: VecDeque<String>,
+    files: BTreeSet<String>,
+    tools: BTreeMap<String, usize>,
 }
 
-/// What the engine answered and did. A handoff keeps the beginning of a message, while the end of
-/// a long answer says the most, so only its last parts are passed on.
-fn answer(blocks: &[ImportedBlock]) -> String {
-    const ROOM: usize = 1_500;
-    let mut said: Vec<String> = vec![];
-    let mut size = 0;
-    let texts = blocks.iter().rev().filter_map(|b| match b {
-        ImportedBlock::Assistant { text } => Some(text),
-        _ => None,
-    });
-    for text in texts {
-        let text = clip(text, ROOM);
-        size += text.chars().count();
-        if size > ROOM && !said.is_empty() {
-            break;
+impl Said {
+    /// Characters of a question; a handoff cuts it shorter still.
+    const QUESTION: usize = 4_000;
+    /// The same of an answer. A handoff keeps the beginning of a message, while the end of a long
+    /// answer says the most, so only its last parts are passed on.
+    const ANSWER: usize = 1_500;
+
+    fn add(&mut self, block: ImportedBlock) {
+        match block {
+            ImportedBlock::User { text } => {
+                let room = Self::QUESTION.saturating_sub(self.question.chars().count());
+                if room > 0 {
+                    let between = if self.question.is_empty() { "" } else { "\n" };
+                    self.question = format!("{}{between}{}", self.question, clip(&text, room));
+                }
+            }
+            ImportedBlock::Assistant { text } => {
+                self.answer.push_back(clip(&text, Self::ANSWER));
+                let size = |a: &VecDeque<String>| a.iter().map(|t| t.chars().count()).sum::<usize>();
+                while self.answer.len() > 1 && size(&self.answer) > Self::ANSWER {
+                    self.answer.pop_front();
+                }
+            }
+            ImportedBlock::DiffSummary { path, .. } => _ = self.files.insert(path),
+            ImportedBlock::ToolCallSummary { tool, .. } => *self.tools.entry(tool).or_default() += 1,
+            ImportedBlock::Thinking { .. } => {}
         }
-        said.push(text);
     }
-    said.reverse();
-    let (mut files, mut tools) = (BTreeSet::new(), BTreeMap::<&str, usize>::new());
-    for b in blocks {
-        match b {
-            ImportedBlock::DiffSummary { path, .. } => _ = files.insert(path.as_str()),
-            ImportedBlock::ToolCallSummary { tool, .. } => *tools.entry(tool).or_default() += 1,
-            _ => {}
-        }
+
+    /// What the user asked, and what the engine answered and did.
+    fn finish(self) -> Vec<HandoffTurn> {
+        let mut said = Vec::from(self.answer);
+        let mut note = |what: &str, all: Vec<String>| {
+            if !all.is_empty() {
+                let more =
+                    if all.len() > 12 { format!(" and {} more", all.len() - 12) } else { String::new() };
+                said.push(format!("({what}: {}{more})", all[..all.len().min(12)].join(", ")));
+            }
+        };
+        note("files changed", self.files.into_iter().collect());
+        note("tools used", self.tools.into_iter().map(|(t, n)| format!("{t} ×{n}")).collect());
+        let ord = self.ordinal.max(0) as u64;
+        [("user", self.question), ("assistant", said.join("\n"))]
+            .into_iter()
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(who, text)| HandoffTurn { author: who.into(), ord, text })
+            .collect()
     }
-    let mut note = |what: &str, all: Vec<String>| {
-        if !all.is_empty() {
-            let more = if all.len() > 12 { format!(" and {} more", all.len() - 12) } else { String::new() };
-            said.push(format!("({what}: {}{more})", all[..all.len().min(12)].join(", ")));
-        }
-    };
-    note("files changed", files.into_iter().map(str::to_owned).collect());
-    note("tools used", tools.into_iter().map(|(t, n)| format!("{t} ×{n}")).collect());
-    said.join("\n")
 }
 
 // ------------------------------------------------------------------ Calls
@@ -744,9 +925,12 @@ struct ScanArgs {
     /// All sources at their usual places, if empty.
     #[serde(default)]
     sources: Vec<SourceArgs>,
-    /// Sessions to pass over: `next_offset` of the answer before.
+    /// Sessions to pass over, and the list this counts in: `next_offset` and `snapshot` of the
+    /// answer before.
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    snapshot: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -774,6 +958,9 @@ struct PreviewArgs {
     limit: Option<usize>,
     #[serde(default)]
     offset: usize,
+    /// The list `offset` counts in, from the answer before.
+    #[serde(default)]
+    snapshot: Option<String>,
     /// Turns shown of each session, and how many to pass over.
     #[serde(default)]
     sample_turns: Option<usize>,
@@ -818,11 +1005,13 @@ struct ExecuteArgs {
 #[serde(deny_unknown_fields)]
 struct TurnsArgs {
     session_id: String,
-    /// Both from `next_cursor` of the answer before.
+    /// These three from `next_cursor` of the answer before.
     #[serde(default)]
     after_ordinal: Option<u64>,
     #[serde(default)]
     block_offset: usize,
+    #[serde(default)]
+    import_revision: Option<u64>,
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -876,9 +1065,81 @@ fn size_of(v: &Value) -> usize {
     serde_json::to_writer(&mut n, v).map_or(usize::MAX, |()| n.0)
 }
 
-/// As many notes as fit, and how many do not.
-fn notes(all: impl IntoIterator<Item = String>) -> Vec<String> {
-    let (mut out, mut room, mut more) = (vec![], MAX_NOTES, 0);
+/// `v` as it is shown, and its size then.
+fn shown(mut v: Value) -> (Value, usize) {
+    scrub_shown(&mut v);
+    let size = size_of(&v);
+    (v, size)
+}
+
+/// What is said about a source as a whole, in `max` bytes at most. What is said of fields that
+/// are not taken over goes first, then all of its fields and its warnings.
+fn head(v: Value, max: usize) -> (Value, usize) {
+    let (mut v, mut size) = shown(v);
+    for part in ["/field_mapping/ignored", "/field_mapping", "/warnings", "/roots"] {
+        if size > max
+            && let Some(part) = v.pointer_mut(part)
+        {
+            *part = if part.is_array() { json!([]) } else { json!({}) };
+            v["is_shortened"] = json!(true);
+            size = size_of(&v);
+        }
+    }
+    (v, size)
+}
+
+/// Names a list by what is in it, in that order.
+#[derive(Default)]
+struct Snapshot(String);
+
+impl Snapshot {
+    fn add(&mut self, what: &str) {
+        self.0 = sha256_hex(format!("{}\0{what}", self.0).as_bytes());
+    }
+
+    /// The name, if `offset` counts in this list. In another one something would be left out or
+    /// come twice.
+    fn check(&self, offset: usize, expected: Option<&str>) -> Result<&str, M1Error> {
+        let name = self.0.get(..32).unwrap_or("empty");
+        match expected {
+            None if offset > 0 => Err(invalid("offset needs the snapshot of the answer it is from")),
+            Some(e) if e != name => Err(M1Error::new(
+                ErrorCode::VersionConflict,
+                "ERR_SCAN_OUTDATED: the source has other sessions now, or in another order; read it from the beginning",
+            )),
+            _ => Ok(name),
+        }
+    }
+}
+
+fn no_room() -> M1Error {
+    M1Error::new(ErrorCode::Internal, "one session is larger than an answer may be")
+}
+
+/// The last look at an answer: nothing is sent that is larger than allowed. What was done is
+/// said still, without its details.
+fn bounded(mut answer: Value) -> Result<Value, M1Error> {
+    if size_of(&answer) <= MAX_ANSWER {
+        return Ok(answer);
+    }
+    if answer.get("created_sessions").is_some() {
+        for (list, omitted) in
+            [("sessions", "omitted_sessions"), ("skipped_sessions", "omitted_skipped_sessions")]
+        {
+            let more = answer[list].as_array().map_or(0, Vec::len) as u64;
+            answer[omitted] = json!(answer[omitted].as_u64().unwrap_or(0) + more);
+            answer[list] = json!([]);
+        }
+        answer["projects"] = json!([]);
+        answer["warnings"] = json!(["there was no room for the details"]);
+        return Ok(answer);
+    }
+    Err(M1Error::new(ErrorCode::Internal, "the answer is larger than allowed; ask for less at once"))
+}
+
+/// As many notes as fit `room`, and how many do not.
+fn notes(all: impl IntoIterator<Item = String>, mut room: usize) -> Vec<String> {
+    let (mut out, mut more) = (vec![], 0);
     for note in all {
         let note = clip(&note, 400);
         // As JSON a character takes six bytes at most.
@@ -978,16 +1239,22 @@ pub fn call(
     let mut answer =
         answer.map_err(|e| M1Error::new(e.code(), clip(&scrub_path(&clip(e.message(), 8_000)).0, 2_000)))?;
     scrub_shown(&mut answer);
-    Ok(answer)
+    bounded(answer)
 }
 
 fn turns(store: &V2Store, a: &TurnsArgs) -> Result<Value, M1Error> {
     store.get_session(&a.session_id)?;
     let limit = a.limit.unwrap_or(50).clamp(1, 200);
+    if a.block_offset > 0 && a.import_revision.is_none() {
+        return Err(invalid("block_offset needs the import_revision of the answer it is from"));
+    }
+    let revision = a.import_revision.map_or_else(|| store.import_revision(&a.session_id), Ok)?;
+    let room = MAX_ANSWER - MARGIN;
     let (turns, next) =
-        store.imported_turns(&a.session_id, a.after_ordinal, a.block_offset, limit, MAX_ANSWER)?;
+        store.imported_turns(&a.session_id, revision, a.after_ordinal, a.block_offset, limit, room)?;
     Ok(json!({
-        "session_id": a.session_id, "turns": turns, "has_more": next.is_some(), "next_cursor": next,
+        "session_id": a.session_id, "import_revision": revision, "turns": turns,
+        "has_more": next.is_some(), "next_cursor": next,
     }))
 }
 
@@ -1000,7 +1267,8 @@ fn scan_sources(store: &V2Store, env: &HostEnv, mut a: ScanArgs) -> Result<Value
     }
     let requests: Vec<_> =
         a.sources.iter().map(|s| request(s.source, s.path.as_deref(), env)).collect::<Result<_, _>>()?;
-    let mut found = vec![];
+    let (mut found, mut list) = (vec![], Snapshot::default());
+    let each = MAX_HEADS / requests.len();
     for r in &requests {
         let mut states = HashMap::new();
         let mut failed = None;
@@ -1011,8 +1279,12 @@ fn scan_sources(store: &V2Store, env: &HostEnv, mut a: ScanArgs) -> Result<Value
         if let Some(e) = failed {
             return Err(e);
         }
+        for p in &summary.projects {
+            list.add(&json!([summary.source_app, p.project_path, p.name]).to_string());
+            p.sessions.iter().for_each(|s| list.add(&s.idempotency_key));
+        }
         // What is known about the source itself comes first, so that there is room for it.
-        let head = json!({
+        let about = json!({
             "source_app": summary.source_app,
             "path": r.path.as_ref().map(|p| p.display().to_string()),
             "roots": summary.roots,
@@ -1020,25 +1292,26 @@ fn scan_sources(store: &V2Store, env: &HostEnv, mut a: ScanArgs) -> Result<Value
             "session_count": summary.session_count,
             "redacted_secrets": summary.redacted_secrets,
             "field_mapping": summary.field_mapping,
-            "warnings": notes(summary.warnings),
+            "warnings": notes(summary.warnings, MAX_NOTES.min(each / 2)),
             "projects": [],
         });
-        found.push((head, summary.projects, states));
+        found.push((head(about, each), summary.projects, states));
     }
-    let mut room = MAX_ANSWER.saturating_sub(found.iter().map(|(head, ..)| size_of(head)).sum());
-    let (mut at, mut full, mut out) = (0_usize, false, vec![]);
-    for (mut head, projects, mut states) in found {
+    let snapshot = list.check(a.offset, a.snapshot.as_deref())?;
+    let heads: usize = found.iter().map(|((_, size), ..)| size).sum();
+    let mut room = (MAX_ANSWER - MARGIN).saturating_sub(heads);
+    let (mut at, mut full, mut out, mut count) = (0_usize, false, vec![], 0);
+    for ((mut head, _), projects, mut states) in found {
         let mut listed = vec![];
         for p in projects {
-            let mut project = json!({
+            let (mut project, around) = shown(json!({
                 "project_path": p.project_path,
                 "name": p.name,
                 "session_count": p.session_count,
                 "first_activity_ms": p.first_activity_ms,
                 "last_activity_ms": p.last_activity_ms,
                 "estimated_bytes": p.estimated_bytes,
-            });
-            let around = size_of(&project) + 32;
+            }));
             let mut sessions: Vec<Value> = vec![];
             for s in p.sessions {
                 if full || at < a.offset {
@@ -1048,13 +1321,17 @@ fn scan_sources(store: &V2Store, env: &HostEnv, mut a: ScanArgs) -> Result<Value
                 let state = states.remove(&s.idempotency_key).unwrap_or_default();
                 let mut s = serde_json::to_value(s)?;
                 s["import_state"] = state;
-                let size = size_of(&s) + if sessions.is_empty() { around } else { 0 };
+                let (s, size) = shown(s);
+                let size = size + if sessions.is_empty() { around + 32 } else { 0 };
                 match room.checked_sub(size) {
                     Some(left) => {
                         room = left;
                         at += 1;
+                        count += 1;
                         sessions.push(s);
                     }
+                    // Every answer gets further than the one before.
+                    None if count == 0 => return Err(no_room()),
                     None => full = true,
                 }
             }
@@ -1066,7 +1343,7 @@ fn scan_sources(store: &V2Store, env: &HostEnv, mut a: ScanArgs) -> Result<Value
         head["projects"] = json!(listed);
         out.push(head);
     }
-    Ok(json!({ "sources": out, "has_more": full, "next_offset": full.then_some(at) }))
+    Ok(json!({ "sources": out, "has_more": full, "next_offset": full.then_some(at), "snapshot": snapshot }))
 }
 
 fn preview(store: &V2Store, env: &HostEnv, a: &PreviewArgs) -> Result<Value, M1Error> {
@@ -1077,13 +1354,15 @@ fn preview(store: &V2Store, env: &HostEnv, a: &PreviewArgs) -> Result<Value, M1E
     let wish = wish(a.project_dir.as_deref(), a.project_id.as_ref(), a.keep_project, env, &targets)?;
     let limit = a.limit.unwrap_or(10).clamp(1, 20);
     let turns = a.sample_turns.unwrap_or(3).clamp(1, 10);
-    let mut room = MAX_ANSWER - MAX_ENTRY;
-    let (mut total, mut redacted, mut shown, mut failed) = (0_usize, 0, vec![], None);
+    let mut room = MAX_ANSWER - MAX_HEADS - MARGIN;
+    let mut list = Snapshot::default();
+    let (mut total, mut redacted, mut entries, mut failed) = (0_usize, 0, vec![], None);
     let mut full = false;
     let report = read(&request, env, &wanted, &mut |s| {
         total += 1;
+        list.add(&s.idempotency_key);
         redacted += s.redacted_secrets;
-        if total <= a.offset || shown.len() == limit || full || failed.is_some() {
+        if total <= a.offset || entries.len() == limit || full || failed.is_some() {
             return;
         }
         let entry = store.import_state(&s).and_then(|state| Ok((state, targets.of(&s, &wish)?)));
@@ -1121,11 +1400,13 @@ fn preview(store: &V2Store, env: &HostEnv, a: &PreviewArgs) -> Result<Value, M1E
                 break;
             }
         }
-        match room.checked_sub(size_of(&v)) {
+        let (v, size) = shown(v);
+        match room.checked_sub(size) {
             Some(left) => {
                 room = left;
-                shown.push(v);
+                entries.push(v);
             }
+            None if entries.is_empty() => failed = Some(no_room()),
             None => full = true,
         }
     });
@@ -1135,18 +1416,22 @@ fn preview(store: &V2Store, env: &HostEnv, a: &PreviewArgs) -> Result<Value, M1E
     if total == 0 && !all {
         return Err(M1Error::new(ErrorCode::NotFound, "no session of the source is what was asked for"));
     }
-    let next = a.offset.checked_add(shown.len()).filter(|n| *n < total);
-    Ok(json!({
+    let snapshot = list.check(a.offset, a.snapshot.as_deref())?;
+    let next = a.offset.checked_add(entries.len()).filter(|n| *n < total);
+    let about = json!({
         "source": a.source,
         "roots": report.roots,
         "total_sessions": total,
-        "sessions": shown,
         "has_more": next.is_some(),
         "next_offset": next,
+        "snapshot": snapshot,
         "redacted_secrets": redacted,
         "field_mapping": report.field_mapping,
-        "warnings": notes(report.warnings),
-    }))
+        "warnings": notes(report.warnings, MAX_NOTES),
+    });
+    let (mut answer, _) = head(about, MAX_HEADS);
+    answer["sessions"] = json!(entries);
+    Ok(answer)
 }
 
 fn execute(
@@ -1172,7 +1457,7 @@ fn execute(
     let mut skipped = vec![];
     let mut failed: Option<M1Error> = None;
     for (request, wanted, wish) in &requests {
-        let mut batch: Vec<Placed> = vec![];
+        let (mut batch, mut bytes): (Vec<Placed>, u64) = (vec![], 0);
         let mut found = HashSet::new();
         let report = read(request, env, wanted, &mut |s| {
             if failed.is_some() {
@@ -1180,6 +1465,16 @@ fn execute(
             }
             found.insert(s.external_id.clone());
             found.insert(s.idempotency_key.clone());
+            let size = summary_of(&s).estimated_bytes;
+            // One that is very large does not make the others wait with it. What it goes to is
+            // decided after those are written.
+            if bytes + size > BATCH_BYTES && !batch.is_empty() {
+                bytes = 0;
+                let done = store.import_batch(&std::mem::take(&mut batch), &mut out);
+                if let Err(e) = done.and_then(|()| targets.reload()) {
+                    return failed = Some(e);
+                }
+            }
             match targets.of(&s, wish) {
                 Ok(Ok(to)) => {
                     let title = &s.title;
@@ -1188,6 +1483,7 @@ fn execute(
                         Owner::New(dir) => Some(targets.snapshot(dir)),
                         Owner::Existing(_) => None,
                     };
+                    bytes += size;
                     batch.push(Placed { session: s, to, git });
                 }
                 Ok(Err(e)) => skipped.push(json!({
@@ -1196,7 +1492,8 @@ fn execute(
                 })),
                 Err(e) => failed = Some(e),
             }
-            if batch.len() == BATCH && failed.is_none() {
+            if (batch.len() == BATCH || bytes >= BATCH_BYTES) && failed.is_none() {
+                bytes = 0;
                 let done = store.import_batch(&std::mem::take(&mut batch), &mut out);
                 failed = done.and_then(|()| targets.reload()).err();
             }
@@ -1277,7 +1574,7 @@ fn receipt(store: &V2Store, out: Outcome, skipped: Vec<Value>) -> Result<Value, 
         "omitted_sessions": omitted_sessions,
         "skipped_sessions": skipped,
         "omitted_skipped_sessions": omitted_skipped,
-        "warnings": notes(out.warnings),
+        "warnings": notes(out.warnings, MAX_NOTES),
     }))
 }
 
@@ -1365,13 +1662,11 @@ mod tests {
 
         /// What a handoff can say of an imported conversation.
         fn said(&self, id: &str) -> Vec<HandoffTurn> {
-            let (mut out, mut after) = (vec![], None);
-            loop {
-                let page = self.store.imported_page(id, after).unwrap();
-                let Some((last, _)) = page.last() else { return out };
-                after = Some(*last);
-                out.extend(page.into_iter().flat_map(|(_, m)| m));
+            let (mut out, mut reader) = (vec![], ImportedReader::default());
+            while let Some(part) = self.store.next_imported(id, &mut reader).unwrap() {
+                out.extend(part);
             }
+            out
         }
 
         fn import_all(&self) -> Value {
@@ -1523,16 +1818,14 @@ mod tests {
             (&state(&scan())["status"], &state(&scan())["new_turns"]),
             (&json!("has_updates"), &json!(2))
         );
-        let (mut after, mut seen) = (Value::Null, vec![]);
-        loop {
-            let page = w
-                .call("v2.import.turns", json!({ "session_id": id, "after_ordinal": after, "limit": 3 }))
-                .unwrap();
+        let (mut cursor, mut seen) = (json!({}), vec![]);
+        while !cursor.is_null() {
+            cursor["session_id"] = id.clone();
+            cursor["limit"] = json!(3);
+            let page = w.call("v2.import.turns", cursor).unwrap();
             seen.extend(page["turns"].as_array().unwrap().iter().map(|t| t["ordinal"].as_u64().unwrap()));
-            after = json!(seen.last());
-            if page["has_more"] == false {
-                break;
-            }
+            assert_eq!(page["has_more"], !page["next_cursor"].is_null());
+            cursor = page["next_cursor"].clone();
         }
         assert_eq!(seen, (0..7).collect::<Vec<_>>());
     }
@@ -1982,23 +2275,25 @@ mod tests {
     fn a_long_history_is_condensed_once_until_it_grows() {
         use crate::handoff::imported_history;
         let w = world();
-        let n = 2 * PAGE_TURNS as usize + 30;
+        let n = PAGE_BLOCKS as usize + 30;
         w.talk("s1", &w.path("app"), 0..n);
         let id = w.import_all()["sessions"][0]["session_id"].as_str().unwrap().to_owned();
-        assert_eq!(w.store.imported_page(&id, None).unwrap().len(), PAGE_TURNS as usize);
         let first = imported_history(&w.store, &id).unwrap();
         assert_eq!((first.messages, first.latest.len()), (2 * n as u64, 8));
         assert_eq!(first.latest[7].text, format!("answer {}", n - 1));
         assert!(first.condensed.contains("question 0") && first.condensed.contains("not listed"));
         // What is kept is used: the turns themselves are not looked at again.
         let kept = |sql: &str| w.store.db().execute(sql, []).unwrap();
-        kept("UPDATE v2_imported_turns SET blocks_json = 'unreadable' WHERE ordinal = 0");
+        kept("UPDATE v2_imported_blocks SET block_json = 'unreadable' WHERE turn_ordinal = 0");
         assert_eq!(imported_history(&w.store, &id).unwrap(), first);
         w.talk("s1", &w.path("app"), 0..n + 1);
-        kept("UPDATE v2_imported_turns SET blocks_json = '[]' WHERE ordinal = 0");
+        kept("DELETE FROM v2_imported_blocks WHERE turn_ordinal = 0");
         w.import_all();
         let second = imported_history(&w.store, &id).unwrap();
-        assert_eq!((second.messages, second.latest[7].text.as_str()), (2 * n as u64, "answer 230"));
+        assert_eq!(
+            (second.messages, second.latest[7].text.as_str()),
+            (2 * n as u64, format!("answer {n}").as_str())
+        );
         assert!(!second.condensed.contains("question 0\n"));
         // One made from what was there before is not kept.
         let revision = w.store.import_revision(&id).unwrap();
@@ -2046,12 +2341,17 @@ mod tests {
         let call = |method: &str, params: Value| {
             let v = w.call(method, params).unwrap();
             let size = v.to_string().len();
-            assert!(size < MAX_LOCAL_FRAME - 256 * 1024, "{method}: {size}");
+            assert!(size <= MAX_ANSWER, "{method}: {size}");
             v
         };
         let (mut offset, mut seen, mut pages) = (json!(0), HashSet::new(), 0);
+        let mut snapshot = Value::Null;
         while !offset.is_null() {
-            let v = call("v2.import.scan", json!({ "sources": [source], "offset": offset }));
+            let v = call(
+                "v2.import.scan",
+                json!({ "sources": [source], "offset": offset, "snapshot": snapshot }),
+            );
+            snapshot = v["snapshot"].clone();
             for s in v["sources"][0]["projects"]
                 .as_array()
                 .unwrap()
@@ -2081,12 +2381,13 @@ mod tests {
         let v = call("v2.import.preview", params.clone());
         assert_eq!(v["sessions"][0]["sample_turns"].as_array().unwrap().len(), 2);
         assert_eq!(v["sessions"][0]["next_turn_offset"], Value::Null);
+        params["snapshot"] = v["snapshot"].clone();
         for (offset, turn_offset) in [(u64::MAX, 0), (0, u64::MAX)] {
             params["offset"] = json!(offset);
             params["turn_offset"] = json!(turn_offset);
             call("v2.import.preview", params.clone());
         }
-        call("v2.import.scan", json!({ "sources": [source], "offset": u64::MAX }));
+        call("v2.import.scan", json!({ "sources": [source], "offset": u64::MAX, "snapshot": snapshot }));
 
         let mut all = source.clone();
         all["all"] = json!(true);
@@ -2121,7 +2422,7 @@ mod tests {
         }
         call(
             "v2.import.turns",
-            json!({ "session_id": id, "after_ordinal": u64::MAX, "block_offset": u64::MAX }),
+            json!({ "session_id": id, "after_ordinal": u64::MAX, "block_offset": u64::MAX, "import_revision": 1 }),
         );
     }
 
@@ -2175,7 +2476,7 @@ mod tests {
         let shown = format!("{out:?}{errors:?}");
         assert!(!shown.contains("LEAK"), "{shown}");
         // Nor is it anywhere in what is stored.
-        for table in ["v2_projects", "v2_sessions", "v2_imported_turns"] {
+        for table in ["v2_projects", "v2_sessions", "v2_imported_turns", "v2_imported_blocks"] {
             let db = w.store.db();
             let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
             let n = stmt.column_count();
@@ -2186,5 +2487,468 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_repository_inside_of_a_strict_directory_gets_nothing_out_of_it_later_either() {
+        let w = world();
+        let (vault, app) = (w.path("vault"), w.path("app"));
+        let repo = vault.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::create_dir(vault.join("notes")).unwrap();
+        let id_of = |external: &str| {
+            let all = w.store.list_sessions(None, true).unwrap();
+            all.into_iter().find(|s| s.external_session_id.as_deref() == Some(external)).unwrap().session_id
+        };
+        // Imported while all of it was open.
+        for (id, dir) in [("inner", &repo), ("notes", &vault.join("notes")), ("free", &app)] {
+            w.talk(id, dir, 0..1);
+            w.place(id, json!({})).unwrap();
+        }
+        let outer = w.add(&vault, true);
+        fs::remove_dir(vault.join("notes")).unwrap();
+        for (id, dir) in [("inner", &repo), ("notes", &vault.join("notes")), ("free", &app)] {
+            w.talk(id, dir, 0..2);
+        }
+        for id in ["inner", "notes"] {
+            assert_eq!(w.place(id, json!({})), Err("project_conflict".into()), "{id}");
+            assert_eq!(w.said(&id_of(id)).len(), 2, "{id} has nothing more in it");
+        }
+        w.place("free", json!({})).unwrap();
+        assert_eq!(w.said(&id_of("free")).len(), 4);
+        // Only by a word of the user.
+        w.place("inner", json!({ "keep_project": true })).unwrap();
+        assert_eq!(w.said(&id_of("inner")).len(), 4);
+
+        // One the user has put into the strict project stays there without being asked for again.
+        w.store.delete_session(&id_of("inner")).unwrap();
+        assert_eq!(w.place("inner", json!({ "project_id": outer })).unwrap().0, outer);
+        w.talk("inner", &repo, 0..3);
+        assert_eq!(w.place("inner", json!({})).unwrap().0, outer);
+        assert_eq!(w.said(&id_of("inner")).len(), 6);
+    }
+
+    #[test]
+    fn a_preview_names_the_worktree_a_session_is_in() {
+        let w = world();
+        let app = w.path("app");
+        git(&app, &["init", "-q", "-b", "main"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let tree = w.path("tree");
+        git(&app, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        w.talk("s1", &tree, 0..1);
+        let shown = || {
+            let v = json!({ "source": "claude_code", "path": w.path("source") });
+            w.call("v2.import.preview", v).unwrap()["sessions"][0]["target"]["worktree_path"].clone()
+        };
+        assert_eq!(shown(), json!(tree));
+        w.import_all();
+        assert_eq!(shown(), json!(tree));
+        // It is that of the session, wherever the source has gone since.
+        w.talk("s1", &app, 0..2);
+        assert_eq!(shown(), json!(tree));
+        assert_eq!(w.place("s1", json!({})).unwrap().1, Some(tree.display().to_string()));
+    }
+
+    #[test]
+    fn nothing_is_written_by_a_decision_that_is_outdated() {
+        let set = |w: &World, id: &str, sensitivity| {
+            let input =
+                crate::v2_store::UpdateProjectInput { sensitivity: Some(sensitivity), ..Default::default() };
+            w.store.update_project(id, input).unwrap();
+        };
+        use WorkspaceSensitivity::{HighSensitivity, Standard};
+        // For a session that is new and for one that is here.
+        for is_here in [false, true] {
+            type Drift<'a> = (&'a str, &'a dyn Fn(&World, &str));
+            let drifts: [Drift<'_>; 6] = [
+                ("nothing", &|_, _| {}),
+                ("stricter", &|w, id| set(w, id, HighSensitivity)),
+                ("stricter and back", &|w, id| {
+                    set(w, id, HighSensitivity);
+                    set(w, id, Standard);
+                }),
+                ("a project below it", &|w, _| {
+                    fs::create_dir(w.path("app/sub")).unwrap();
+                    w.add(&w.path("app/sub"), false);
+                }),
+                ("imported elsewhere", &|w, _| {
+                    let here = w.store.list_sessions(None, true).unwrap();
+                    if let Some(s) = here.iter().find(|s| s.imported_from.is_some()) {
+                        w.store.delete_session(&s.session_id).unwrap();
+                    }
+                    w.place("s1", json!({ "project_dir": w.path("home") })).unwrap();
+                }),
+                ("the same project again", &|w, _| {
+                    let here = w.store.list_sessions(None, true).unwrap();
+                    if let Some(s) = here.iter().find(|s| s.imported_from.is_some()) {
+                        w.store.delete_session(&s.session_id).unwrap();
+                    }
+                    w.import_all();
+                }),
+            ];
+            for (what, drift) in drifts {
+                let w = world();
+                let app = w.path("app");
+                let id = w.add(&app, false);
+                w.talk("s1", &app, 0..1);
+                if is_here {
+                    w.import_all();
+                }
+                w.talk("s1", &app, 0..2);
+                let decided = w.scanned();
+                w.talk("s1", &app, 0..1);
+                drift(&w, &id);
+                let stored = || {
+                    let sql = "SELECT COUNT(*) FROM v2_imported_turns";
+                    w.store.db().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+                };
+                let before = stored();
+                match w.store.import_batch(&decided, &mut Outcome::default()) {
+                    Ok(()) => assert_eq!((what, stored()), ("nothing", 2), "{is_here}"),
+                    Err(e) => {
+                        assert!(e.message().contains("ERR_IMPORT_OUTDATED"), "{what}: {e}");
+                        assert!(what != "nothing" && stored() == before, "{what}, {is_here}");
+                    }
+                }
+            }
+            // From strict to standard: the approval that was needed is not any more.
+            let w = world();
+            let id = w.add(&w.path("app"), true);
+            w.talk("s1", &w.path("app"), 0..1);
+            if is_here {
+                w.import_all();
+            }
+            w.talk("s1", &w.path("app"), 0..2);
+            let decided = w.scanned();
+            set(&w, &id, Standard);
+            let e = w.store.import_batch(&decided, &mut Outcome::default()).unwrap_err();
+            assert!(e.message().contains("ERR_IMPORT_OUTDATED"), "{e}");
+        }
+    }
+
+    impl World {
+        /// A log of Codex, in which turns have no names. Imports it.
+        fn codex(&self, rows: &[Value]) -> Value {
+            let meta = json!({ "type": "session_meta", "payload": { "id": "c1", "cwd": self.path("app") } });
+            let log: Vec<_> = std::iter::once(&meta).chain(rows).map(Value::to_string).collect();
+            fs::create_dir_all(self.path("codex")).unwrap();
+            fs::write(self.path("codex/rollout-x.jsonl"), log.join("\n")).unwrap();
+            let all = json!({ "source": "codex", "path": self.path("codex"), "all": true });
+            self.call("v2.import.execute", json!({ "selections": [all] })).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_branch_without_a_name_is_the_same_one_while_it_grows() {
+        let w = world();
+        let import = |texts: &[&str]| {
+            let one = |t: &&str| json!({ "type": "event_msg", "payload": { "type": "agent_message", "message": t } });
+            let out = w.codex(&texts.iter().map(one).collect::<Vec<_>>());
+            let id = out["sessions"][0]["session_id"].as_str().unwrap().to_owned();
+            let n = |k: &str| out[k].as_u64().unwrap();
+            ((n("appended_turns"), n("extended_turns"), n("conflicting_turns"), n("skipped_turns")), id)
+        };
+        // The very first thing in it is an answer that is still being written.
+        let (_, id) = import(&["old"]);
+        assert_eq!(import(&["new"]).0, (1, 0, 0, 0));
+        assert_eq!(import(&["new and"]).0, (0, 1, 0, 0));
+        assert_eq!(import(&["new and more", "end"]).0, (0, 1, 0, 0));
+        assert_eq!(import(&["new and more", "end"]).0, (0, 0, 0, 1));
+        assert_eq!(import(&["new"]).0, (0, 0, 1, 0), "read before");
+        assert_eq!(import(&["old one"]).0, (0, 1, 0, 0), "back on the first");
+        assert_eq!(import(&["third"]).0, (1, 0, 0, 0));
+        assert_eq!(import(&["third!"]).0, (0, 1, 0, 0));
+        assert_eq!(w.texts(&id), ["old one", "new and more\nend", "third!"]);
+        // It could be any of them.
+        w.store
+            .db()
+            .execute(
+                "UPDATE v2_imported_blocks SET block_json = '{\"kind\":\"assistant\",\"text\":\"t\"}'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(import(&["two"]).0, (0, 0, 1, 0));
+    }
+
+    #[test]
+    fn a_handoff_names_no_file_a_failed_patch_would_have_changed() {
+        let w = world();
+        let response = |v: Value| json!({ "type": "response_item", "payload": v });
+        let patch = |id: &str, file: &str| {
+            let patch = format!("*** Begin Patch\n*** Update File: {file}\n@@\n-old\n+new\n*** End Patch\n");
+            let input = json!({ "command": ["apply_patch", patch] }).to_string();
+            response(json!({ "type": "function_call", "call_id": id, "name": "shell", "arguments": input }))
+        };
+        let output = |id: &str, code: i64| {
+            let output = json!({ "output": "x", "metadata": { "exit_code": code } }).to_string();
+            response(json!({ "type": "function_call_output", "call_id": id, "output": output }))
+        };
+        let said = |role: &str, text: &str| {
+            response(
+                json!({ "type": "message", "role": role, "content": [{ "type": "text", "text": text }] }),
+            )
+        };
+        let out = w.codex(&[
+            said("user", "change it"),
+            patch("c1", "refused.rs"),
+            output("c1", 1),
+            patch("c2", "done.rs"),
+            output("c2", 0),
+            said("assistant", "done"),
+        ]);
+        let id = out["sessions"][0]["session_id"].as_str().unwrap();
+        assert_eq!(w.texts(id), ["change it", "done\n(files changed: done.rs)"]);
+        let history = crate::handoff::imported_history(&w.store, id).unwrap();
+        assert!(!json!(history).to_string().contains("refused.rs"));
+    }
+
+    #[test]
+    fn a_very_long_turn_is_read_in_parts_and_nobody_waits_for_it() {
+        let w = world();
+        let text = "x".repeat(60_000);
+        let one = |n: usize| json!({ "type": "event_msg", "payload": { "type": "agent_message", "message": format!("{n} {text}") } });
+        let user = json!({ "type": "event_msg", "payload": { "type": "user_message", "message": "q" } });
+        let rows: Vec<_> = std::iter::once(user).chain((0..150).map(one)).collect();
+        let id = w.codex(&rows)["sessions"][0]["session_id"].as_str().unwrap().to_owned();
+        let all: usize = {
+            let sql = "SELECT SUM(octet_length(block_json)) FROM v2_imported_blocks";
+            w.store.db().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() as usize
+        };
+        assert!(all > 8 * PAGE_BYTES);
+        let traffic = || TRAFFIC.with_borrow_mut(std::mem::take);
+        traffic();
+
+        // Another conversation goes on while this one is read.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (pages, others) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let input = crate::v2_store::UpdateSessionInput {
+                        title: Some(format!("t{n}")),
+                        ..Default::default()
+                    };
+                    w.store.update_session("main", input).unwrap();
+                    assert_eq!(w.store.get_session("main").unwrap().title, format!("t{n}"));
+                    n += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                n
+            });
+            let (mut cursor, mut pages, mut blocks) = (json!({}), 0, 0);
+            while !cursor.is_null() {
+                cursor["session_id"] = json!(id);
+                let v = w.call("v2.import.turns", cursor).unwrap();
+                assert!(v.to_string().len() <= MAX_ANSWER);
+                blocks += v["turns"][0]["blocks"].as_array().unwrap().len();
+                cursor = v["next_cursor"].clone();
+                pages += 1;
+            }
+            assert_eq!(blocks, 151);
+            let t = traffic();
+            assert!(t.read.iter().all(|n| *n <= PAGE_BYTES), "{:?}", t.read);
+            // Hardly anything is read twice, although it takes several answers.
+            let read: usize = t.read.iter().sum();
+            assert!(read >= all && read < all + pages * PAGE_BYTES, "{read} of {all}");
+
+            let history = crate::handoff::imported_history(&w.store, &id).unwrap();
+            assert_eq!(history.messages, 2);
+            assert!(history.latest[1].text.starts_with("149 xxx"));
+            let t = traffic();
+            assert!(t.read.iter().all(|n| *n <= PAGE_BYTES) && t.read.len() > 8, "{:?}", t.read);
+            assert_eq!(t.read.iter().sum::<usize>(), all);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            (pages, other.join().unwrap())
+        });
+        assert!(pages > 2 && others > 0, "{pages}, {others}");
+        // Growing by a word does not write all of it again, nor does looking read it at once.
+        w.codex(&[&rows[..], &[one(150)]].concat());
+        assert!(traffic().read.iter().all(|n| *n <= PAGE_BYTES));
+    }
+
+    #[test]
+    fn large_conversations_are_written_in_smaller_batches() {
+        let w = world();
+        w.answers(&["x".repeat(60_000).as_str(); 40]);
+        let dir = w.path("source/projects/-x");
+        for n in 2..8 {
+            fs::copy(dir.join("s1.jsonl"), dir.join(format!("s{n}.jsonl"))).unwrap();
+        }
+        TRAFFIC.with_borrow_mut(std::mem::take);
+        let out = w.import_all();
+        assert_eq!((&out["created_sessions"], &out["created_projects"]), (&json!(7), &json!(1)));
+        let written = TRAFFIC.with_borrow_mut(std::mem::take).written;
+        assert_eq!(written.iter().map(|(n, _)| n).sum::<usize>(), 7);
+        assert!(written.len() >= 5 && written.iter().all(|(_, bytes)| *bytes <= BATCH_BYTES), "{written:?}");
+    }
+
+    #[test]
+    fn pages_of_different_states_are_not_put_together() {
+        let w = world();
+        for n in 0..12 {
+            w.talk(&format!("s{n}"), &w.path("app"), 0..n + 1);
+        }
+        let outdated = |r: Result<Value, M1Error>, what: &str| {
+            let e = r.unwrap_err();
+            assert!(e.code() == ErrorCode::VersionConflict && e.message().starts_with(what), "{e}");
+        };
+        let source = json!({ "source": "claude_code", "path": w.path("source") });
+        let scan = |offset: usize, snapshot: &Value| {
+            w.call("v2.import.scan", json!({ "sources": [source], "offset": offset, "snapshot": snapshot }))
+        };
+        let preview = |offset: usize, snapshot: &Value| {
+            let mut v = source.clone();
+            v["limit"] = json!(5);
+            v["offset"] = json!(offset);
+            v["snapshot"] = snapshot.clone();
+            w.call("v2.import.preview", v)
+        };
+        let (a, b) = (scan(0, &Value::Null).unwrap(), preview(0, &Value::Null).unwrap());
+        assert_eq!(b["next_offset"], 5);
+        assert_eq!(scan(5, &a["snapshot"]).unwrap()["snapshot"], a["snapshot"]);
+        assert_eq!(preview(5, &b["snapshot"]).unwrap()["next_offset"], 10);
+        for r in [scan(5, &Value::Null), preview(5, &Value::Null)] {
+            assert_eq!(r.unwrap_err().code(), ErrorCode::InvalidArgument);
+        }
+        // One has got older ones behind it, so the others have moved.
+        w.talk("s0", &w.path("app"), 0..20);
+        outdated(scan(5, &a["snapshot"]), "ERR_SCAN_OUTDATED");
+        // The preview goes by the files. They are the same ones still, until there is another.
+        assert!(preview(5, &b["snapshot"]).is_ok());
+        w.talk("a-new-one", &w.path("app"), 0..1);
+        outdated(preview(5, &b["snapshot"]), "ERR_SCAN_OUTDATED");
+
+        w.import_all();
+        let all = w.store.list_sessions(None, true).unwrap();
+        let id = &all.iter().find(|s| s.external_session_id.as_deref() == Some("s11")).unwrap().session_id;
+        let page = |cursor: &Value| {
+            let mut v = cursor.clone();
+            v["session_id"] = json!(id);
+            v["limit"] = json!(4);
+            w.call("v2.import.turns", v)
+        };
+        let first = page(&json!({})).unwrap();
+        assert_eq!(first["next_cursor"]["import_revision"], first["import_revision"]);
+        let second = page(&first["next_cursor"]).unwrap();
+        assert_eq!(second["turns"][0]["ordinal"], 4);
+        w.talk("s11", &w.path("app"), 0..13);
+        w.import_all();
+        outdated(page(&first["next_cursor"]), "ERR_HISTORY_CHANGED");
+        assert_eq!(page(&json!({ "block_offset": 1 })).unwrap_err().code(), ErrorCode::InvalidArgument);
+        assert_eq!(page(&json!({})).unwrap()["import_revision"], 2);
+    }
+
+    #[test]
+    fn what_is_said_about_a_source_leaves_room_for_its_sessions() {
+        let long = |n: usize| (0..n).map(|i| format!("{i}{}", "\u{1}".repeat(400))).collect::<Vec<_>>();
+        let ignored: BTreeMap<_, _> = long(300).into_iter().map(|k| (k, 1)).collect();
+        let about = json!({
+            "roots": long(50), "warnings": long(100), "field_mapping": { "mapped": {}, "ignored": ignored }, "projects": [],
+        });
+        let (v, size) = head(about.clone(), MAX_HEADS);
+        assert!(size <= MAX_HEADS && size == size_of(&v) && v["is_shortened"] == true);
+        assert_eq!(v["field_mapping"]["ignored"], json!({}));
+        let (v, size) = head(about, 2_000);
+        assert!(size <= 2_000 && v["projects"] == json!([]), "{size}");
+        // The last look: an error, or what was done without its details.
+        let huge = json!("x".repeat(MAX_ANSWER));
+        assert_eq!(bounded(json!({ "turns": [huge] })).unwrap_err().code(), ErrorCode::Internal);
+        let done = json!({ "created_sessions": 3, "sessions": [huge], "omitted_sessions": 2, "skipped_sessions": [], "omitted_skipped_sessions": 0 });
+        let v = bounded(done).unwrap();
+        assert!(size_of(&v) < 1_000 && v["omitted_sessions"] == 3 && v["created_sessions"] == 3, "{v}");
+    }
+
+    #[test]
+    fn a_source_with_very_many_places_and_fields_is_paged_to_its_end() {
+        let w = world();
+        let dir = w.path("data");
+        // Every place has a database with fields nobody knows, by names as long as can be.
+        for n in 0..60 {
+            let place = dir.join(format!("Cindy{n:02}{}", "\u{1}".repeat(180)));
+            fs::create_dir_all(&place).unwrap();
+            let conn = Connection::open(place.join("cindy-x.db")).unwrap();
+            let odd: Vec<_> = (0..20).map(|k| format!("\"{n}_{k}{}\" TEXT", "\u{1}".repeat(90))).collect();
+            conn.execute_batch(&format!(
+                "CREATE TABLE sessions (id TEXT, title TEXT, cwd TEXT, {});
+                 CREATE TABLE messages (id TEXT, session_id TEXT, role TEXT, content TEXT);
+                 INSERT INTO sessions (id, title) VALUES ('s{n}', 't');
+                 INSERT INTO messages VALUES ('m', 's{n}', 'user', 'q');",
+                odd.join(", ")
+            ))
+            .unwrap();
+        }
+        let env = HostEnv { app_data: Some(dir), ..HostEnv::default() };
+        let sources = vec![json!({ "source": "cindy" }); 8];
+        let (mut offset, mut snapshot, mut seen) = (json!(0), Value::Null, 0);
+        while !offset.is_null() {
+            let params = json!({ "sources": sources, "offset": offset, "snapshot": snapshot }).to_string();
+            let v = call(&w.store, &w.events, &env, "v2.import.scan", &params, &mut vec![]).unwrap();
+            assert!(v.to_string().len() <= MAX_ANSWER);
+            assert!(v["sources"][0]["roots"].as_array().unwrap().len() <= 21);
+            let all = v["sources"].as_array().unwrap().iter().flat_map(|s| s["projects"].as_array().unwrap());
+            let here: usize = all.map(|p| p["sessions"].as_array().unwrap().len()).sum();
+            assert!(here > 0, "every answer gets further");
+            seen += here;
+            (offset, snapshot) = (v["next_offset"].clone(), v["snapshot"].clone());
+        }
+        assert_eq!(seen, 8 * 60);
+    }
+
+    #[test]
+    fn a_database_of_the_first_import_is_brought_up_to_date() {
+        use crate::v2_store::{ApprovalDecision, NextTurn};
+        let w = world();
+        let app = w.path("app");
+        w.add(&app, true);
+        w.talk("s1", &app, 0..3);
+        let id = w.import_all()["sessions"][0]["session_id"].as_str().unwrap().to_owned();
+        let texts = w.texts(&id);
+        for turn in ["t1", "t2"] {
+            w.store.stage_turn(&id, turn, "go on").unwrap();
+            w.store.activate_turn(turn).unwrap();
+        }
+        let NextTurn::AwaitingApproval(_, old) = w.store.begin_next_turn(&id).unwrap() else { panic!() };
+        // As it was then: turns in one piece, and nothing about how far a conversation went.
+        w.store
+            .db()
+            .execute_batch(
+                "ALTER TABLE v2_imported_turns ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '';
+                 UPDATE v2_imported_turns SET blocks_json =
+                   (SELECT json_group_array(json(block_json)) FROM (SELECT block_json FROM v2_imported_blocks b
+                    WHERE b.session_id = v2_imported_turns.session_id AND b.turn_ordinal = v2_imported_turns.ordinal
+                    ORDER BY block_ordinal));
+                 DROP TABLE v2_imported_blocks;
+                 DROP TABLE v2_imported_history;
+                 ALTER TABLE v2_sessions DROP COLUMN import_revision;
+                 ALTER TABLE v2_approvals DROP COLUMN import_revision;",
+            )
+            .unwrap();
+        let World { tmp, store, events } = w;
+        drop(store);
+        let open = || V2Store::open(&tmp.path().join("db"), Some(&tmp.path().join("home"))).unwrap();
+        let store = open();
+        assert_eq!(store.import_revision(&id).unwrap(), 1);
+        assert_eq!(store.approval_body(&old.approval_id).unwrap().0.state, "invalidated");
+        assert_eq!(store.get_session(&id).unwrap().status, "idle");
+        // The first of them asks again, and can be answered.
+        let NextTurn::AwaitingApproval(t, new) = store.begin_next_turn(&id).unwrap() else { panic!() };
+        assert_eq!((t.turn_id.as_str(), new.import_revision), ("t1", 1));
+        // Opening it once more takes back nothing that is right.
+        drop(store);
+        let w = World { store: open(), tmp, events };
+        let decided = w.store.decide_approval(&ApprovalDecision {
+            approval_id: new.approval_id.clone(),
+            approve: true,
+            policy_version: new.policy_version,
+            model: new.model.clone(),
+            budget_usd: new.budget_usd,
+        });
+        decided.unwrap();
+        assert!(matches!(w.store.begin_next_turn(&id).unwrap(), NextTurn::Launch(_)));
+        assert_eq!(w.texts(&id), texts);
+        let out = w.import_all();
+        assert_eq!((&out["skipped_turns"], &out["conflicting_turns"]), (&json!(3), &json!(0)), "{out}");
     }
 }

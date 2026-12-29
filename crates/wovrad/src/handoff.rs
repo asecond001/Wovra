@@ -11,6 +11,7 @@
 //! - `BuddyPrivate` memory is never read here, for any project.
 
 use crate::{
+    import_rpc::ImportedReader,
     redaction::{scrub, scrub_value},
     v2_store::{
         GitWorkspaceSnapshot, HandoffBasis, HistorySummary, NewHandoff, PendingHandoff, ProjectRecord,
@@ -432,12 +433,9 @@ pub fn imported_history(store: &V2Store, session: &str) -> Result<ImportedHistor
             return Ok(known);
         }
         let mut out = ImportedHistory::default();
-        let mut after = None;
-        loop {
-            let page = store.imported_page(session, after)?;
-            let Some((last, _)) = page.last() else { break };
-            after = Some(*last);
-            for m in page.into_iter().flat_map(|(_, messages)| messages) {
+        let mut reader = ImportedReader::default();
+        while let Some(messages) = store.next_imported(session, &mut reader)? {
+            for m in messages {
                 out.messages += 1;
                 out.latest.push(HandoffTurn { text: clip(&m.text, MAX_TURN_CHARS), ..m });
             }

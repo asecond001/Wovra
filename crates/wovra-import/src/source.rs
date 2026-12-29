@@ -1,5 +1,6 @@
 //! Reading files of other programs without leaving a trace in their directories.
 
+use crate::document::DocumentReader;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
@@ -22,8 +23,11 @@ pub struct Limits {
     pub export_bytes: u64,
     /// The copy of a database that is in use, with its write-ahead log.
     pub copy_bytes: u64,
-    /// The rows of one conversation in a database, and those of any list of them.
+    /// The rows of one conversation in a database.
     pub rows_bytes: u64,
+    /// One entry in a list of conversations or projects, and how many entries there may be.
+    pub row_bytes: u64,
+    pub list_rows: u64,
     /// The snapshot and all updates of one document together.
     pub document_bytes: u64,
     pub document_updates: u64,
@@ -32,6 +36,9 @@ pub struct Limits {
     /// Values in a document once it is unpacked, and the size of their text.
     pub document_values: u64,
     pub document_text: u64,
+    /// What a document may take to be unpacked: memory, and milliseconds.
+    pub document_memory: u64,
+    pub document_ms: u64,
 }
 
 impl Default for Limits {
@@ -43,11 +50,15 @@ impl Default for Limits {
             export_bytes: 256 * MB,
             copy_bytes: 4096 * MB,
             rows_bytes: 256 * MB,
+            row_bytes: MB,
+            list_rows: 100_000,
             document_bytes: 128 * MB,
             document_updates: 50_000,
             document_ops: 20_000_000,
-            document_values: 4_000_000,
-            document_text: 256 * MB,
+            document_values: 2_000_000,
+            document_text: 128 * MB,
+            document_memory: 1024 * MB,
+            document_ms: 60_000,
         }
     }
 }
@@ -107,18 +118,20 @@ fn refused(why: &str) -> io::Error {
 pub struct Root {
     dir: PathBuf,
     pub limits: Limits,
+    /// What unpacks documents.
+    pub reader: Option<DocumentReader>,
 }
 
 impl Root {
     /// `path` is the directory, or the one file that was chosen. It has no links in it itself.
     pub fn new(path: &Path, limits: &Limits) -> Self {
         let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
-        Self { dir: dir.to_owned(), limits: limits.clone() }
+        Self { dir: dir.to_owned(), limits: limits.clone(), reader: None }
     }
 
     /// The same limits for another directory.
     pub fn at(&self, dir: &Path) -> Self {
-        Self { dir: dir.to_owned(), limits: self.limits.clone() }
+        Self { dir: dir.to_owned(), ..self.clone() }
     }
 
     pub fn dir(&self) -> &Path {
@@ -277,7 +290,6 @@ impl Root {
         if file.read_exact(&mut head).is_err() || &head != b"SQLite format 3\0" {
             return Err("it is no SQLite database".into());
         }
-        drop(file);
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -295,6 +307,13 @@ impl Root {
         }
         if len("-wal")? == 0 {
             let conn = Connection::open_with_flags(immutable_uri(path)?, flags).map_err(sql)?;
+            // SQLite opened a name. That has to be the file that was checked, and still is there.
+            let opened = conn.path().map(Path::new).unwrap_or(path);
+            let checked = file.metadata().map_err(text)?;
+            let same = |m: io::Result<fs::Metadata>| m.is_ok_and(|m| same_file(&m, &checked));
+            if !same(fs::symlink_metadata(opened)) || !same(self.check(path, Kind::Database)) {
+                return Err("it was replaced while it was opened".into());
+            }
             return Ok(Database { conn, limits: self.limits.clone(), _copy: None });
         }
         for _ in 0..4 {
@@ -400,13 +419,22 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 type Stamp = [Option<(u64, SystemTime)>; 2];
 
+/// The name of a file for SQLite. A backslash separates directories on Windows only; elsewhere
+/// it is a character like any other, and a name need not even be text.
 fn immutable_uri(path: &Path) -> Result<String, String> {
+    #[cfg(unix)]
+    let name = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let name = {
+        let text = path.to_str().ok_or("its name is not valid Unicode")?.replace('\\', "/");
+        format!("/{}", text.trim_start_matches("//?/")).into_bytes()
+    };
     let mut uri = String::from("file:");
-    let text = path.to_str().ok_or("its name is not valid Unicode")?.replace('\\', "/");
-    if cfg!(windows) {
-        uri.push('/');
+    // Two of them would begin the name of a host.
+    if name.starts_with(b"//") {
+        uri.push_str("//");
     }
-    for b in text.trim_start_matches("//?/").bytes() {
+    for b in name {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b':' => uri.push(b as char),
             _ => uri.push_str(&format!("%{b:02X}")),
@@ -573,6 +601,28 @@ mod tests {
         }
         fs::write(dir.join("c.db"), "no database at all").unwrap();
         assert!(root.database(&dir.join("c.db")).err().unwrap().contains("no SQLite"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_name_is_no_directory() {
+        let (_tmp, root) = world();
+        // Two that are the same if one takes it for a separator.
+        for (n, dir) in ["a\\b", "a/b", "100% ?x=1#\\", "ä \u{1F600}"].iter().enumerate() {
+            let dir = root.dir().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            for (name, journal) in [("x\\y.db", "DELETE"), ("wal\\.db", "WAL")] {
+                let running = Connection::open(dir.join(name)).unwrap();
+                running
+                    .execute_batch(&format!(
+                        "PRAGMA journal_mode = {journal}; CREATE TABLE t (x); INSERT INTO t VALUES ({n});"
+                    ))
+                    .unwrap();
+                let db = root.database(&dir.join(name)).unwrap();
+                let got: isize = db.conn.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+                assert_eq!(got, n as isize, "{}", dir.join(name).display());
+            }
+        }
     }
 
     #[cfg(unix)]

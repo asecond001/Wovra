@@ -6,7 +6,7 @@
 use crate::{
     ImportedSession, Selection, SourceApp, SourceReport,
     build::{Builder, Meta, is_model, safe_id, text_of},
-    source::{Database, time_ms},
+    source::{Database, Limits, time_ms},
 };
 use rusqlite::{Connection, ToSql, types::ValueRef};
 use serde_json::{Map, Value};
@@ -287,12 +287,22 @@ pub fn item(b: &mut Builder, i: &Value, at: Option<u64>) {
             b.thinking(&named(&["thinking"]).map_or_else(|| text_of(i), str::to_owned), at);
         }
         "tool_use" | "tool_call" => {
-            let id = named(&["toolCallId", "tool_call_id", "id", "toolUseId"]);
+            let failed = match i["status"].as_str() {
+                Some("completed") => Some(false),
+                Some("failed" | "cancelled" | "canceled" | "rejected") => Some(true),
+                _ => None,
+            };
+            // Whoever writes a status writes the call and its result in one.
+            let is_whole = i["type"] == "tool_call" && (failed.is_some() || i["status"].is_null());
+            let id = named(&["toolCallId", "tool_call_id", "id", "toolUseId"]).or(is_whole.then_some("?"));
             let name = named(&["toolName", "name", "title", "kind"]).unwrap_or("tool");
             let parts = || i["content"].as_array().into_iter().flatten();
-            let diffs = parts().filter(|c| c["type"] == "diff");
             let mut changed = false;
-            for d in diffs {
+            // One that failed changed nothing, and of one at work nobody knows yet.
+            for d in parts().filter(|c| c["type"] == "diff" && failed != Some(true)) {
+                if !is_whole {
+                    return;
+                }
                 let field = |k: &str| d[k].as_str().unwrap_or_default();
                 let edit = serde_json::json!({
                     "path": field("path"), "old_string": field("oldText"), "new_string": field("newText"),
@@ -316,12 +326,7 @@ pub fn item(b: &mut Builder, i: &Value, at: Option<u64>) {
             b.tool(id, name, &input, at);
             let outputs = parts().filter(|c| c["type"] != "terminal_command").map(text_of);
             let output = outputs.filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
-            let failed = match i["status"].as_str() {
-                Some("completed") => Some(false),
-                Some("failed") => Some(true),
-                _ => None,
-            };
-            if let Some(id) = id.filter(|_| failed.is_some() || !output.is_empty()) {
+            if let Some(id) = id.filter(|_| is_whole || failed.is_some() || !output.is_empty()) {
                 b.result(id, &output, failed, time_ms(&i["endedAtMs"]));
             }
         }
@@ -379,8 +384,83 @@ impl Table {
         self.fields.iter().find(|(f, _)| *f == field).map(|(_, c)| quoted(c))
     }
 
-    /// The rows `condition` is true for. An error if they are larger than `max` bytes together,
-    /// which is found out before any of them is read.
+    /// Size of a row, as an expression.
+    fn size(&self) -> String {
+        let sizes: Vec<_> =
+            self.fields.iter().map(|(_, c)| format!("COALESCE(octet_length({}), 0)", quoted(c))).collect();
+        format!("({ROW_COST} + {})", sizes.join(" + "))
+    }
+
+    /// Takes a row apart. The first field is in column `first`.
+    fn row(&self, r: &rusqlite::Row<'_>, first: usize, damaged: &mut usize) -> Row {
+        let mut row = Row::new();
+        for (i, (field, _)) in self.fields.iter().enumerate() {
+            // What cannot be converted costs that field only.
+            let v = match r.get_ref(first + i) {
+                Ok(ValueRef::Null) => Value::Null,
+                Ok(ValueRef::Integer(n)) => n.into(),
+                Ok(ValueRef::Real(n)) => n.into(),
+                Ok(ValueRef::Text(t)) => String::from_utf8_lossy(t).into_owned().into(),
+                Ok(ValueRef::Blob(b)) if std::str::from_utf8(b).is_ok() => {
+                    String::from_utf8_lossy(b).into_owned().into()
+                }
+                Ok(ValueRef::Blob(_)) | Err(_) => {
+                    *damaged += 1;
+                    Value::Null
+                }
+            };
+            put(&mut row, field, v);
+        }
+        row
+    }
+
+    /// Goes through the table row by row, with the size of each. Nothing of a row is read that is
+    /// larger than allowed: such a one is `Err`, with its ID if that can be read. Returns why it
+    /// ended before the end of the table, if it did.
+    fn each_row(
+        &self,
+        conn: &Connection,
+        limits: &Limits,
+        id: &str,
+        each: &mut dyn FnMut(Result<(Row, u64), Option<String>>),
+    ) -> Result<Option<String>, String> {
+        let text = |e: rusqlite::Error| e.to_string();
+        let id = self.column(id).unwrap_or_else(|| "NULL".into());
+        let columns: Vec<_> = self
+            .fields
+            .iter()
+            .map(|(_, c)| format!("CASE WHEN {} <= ?1 THEN {} END", self.size(), quoted(c)))
+            .collect();
+        let sql = format!(
+            "SELECT {}, CASE WHEN octet_length({id}) <= 200 THEN CAST({id} AS TEXT) END, {} FROM {}",
+            self.size(),
+            columns.join(", "),
+            quoted(&self.name)
+        );
+        let mut stmt = conn.prepare(&sql).map_err(text)?;
+        let mut rows = stmt.query([limits.row_bytes as i64]).map_err(text)?;
+        for _ in 0..limits.list_rows {
+            match rows.next() {
+                Ok(Some(r)) => {
+                    let size = r.get::<_, i64>(0).unwrap_or(i64::MAX) as u64;
+                    each(if size > limits.row_bytes {
+                        Err(r.get(1).unwrap_or(None))
+                    } else {
+                        Ok((self.row(r, 2, &mut 0), size))
+                    });
+                }
+                Ok(None) => return Ok(None),
+                Err(e) => return Ok(Some(format!("some entries cannot be read: {e}"))),
+            }
+        }
+        Ok(match rows.next() {
+            Ok(Some(_)) => Some(format!("only its first {} entries are read", limits.list_rows)),
+            _ => None,
+        })
+    }
+
+    /// All rows `condition` is true for. An error if they take more than `max` bytes together,
+    /// which is found out before any of them is read. A row without anything in it counts, too.
     fn rows(
         &self,
         conn: &Connection,
@@ -388,58 +468,34 @@ impl Table {
         params: &[&dyn ToSql],
         max: u64,
     ) -> Result<Rows, String> {
-        let columns: Vec<String> = self.fields.iter().map(|(_, c)| quoted(c)).collect();
-        let sum: Vec<String> = columns.iter().map(|c| format!("COALESCE(octet_length({c}), 0)")).collect();
-        let from = format!("FROM {} {condition}", quoted(&self.name));
         let text = |e: rusqlite::Error| e.to_string();
+        let from = format!("FROM {} {condition}", quoted(&self.name));
         let size: f64 = conn
-            .query_row(&format!("SELECT TOTAL({}) {from}", sum.join(" + ")), params, |r| r.get(0))
+            .query_row(&format!("SELECT TOTAL({}) {from}", self.size()), params, |r| r.get(0))
             .map_err(text)?;
         if size > max as f64 {
             return Err("it is too large".into());
         }
+        let columns: Vec<String> = self.fields.iter().map(|(_, c)| quoted(c)).collect();
         let mut stmt = conn.prepare(&format!("SELECT {} {from}", columns.join(", "))).map_err(text)?;
         let mut rows = stmt.query(params).map_err(text)?;
         let mut out = Rows::default();
-        loop {
-            let r = match rows.next() {
-                Ok(Some(r)) => r,
-                Ok(None) => return Ok(out),
-                Err(e) => {
-                    out.broken = Some(e.to_string());
-                    return Ok(out);
-                }
-            };
-            let mut row = Row::new();
-            for (i, (field, _)) in self.fields.iter().enumerate() {
-                // What cannot be converted costs that field only.
-                let v = match r.get_ref(i) {
-                    Ok(ValueRef::Null) => Value::Null,
-                    Ok(ValueRef::Integer(n)) => n.into(),
-                    Ok(ValueRef::Real(n)) => n.into(),
-                    Ok(ValueRef::Text(t)) => String::from_utf8_lossy(t).into_owned().into(),
-                    Ok(ValueRef::Blob(b)) if std::str::from_utf8(b).is_ok() => {
-                        String::from_utf8_lossy(b).into_owned().into()
-                    }
-                    Ok(ValueRef::Blob(_)) | Err(_) => {
-                        out.damaged += 1;
-                        Value::Null
-                    }
-                };
-                put(&mut row, field, v);
-            }
+        while let Some(r) = rows.next().map_err(text)? {
+            let row = self.row(r, 0, &mut out.damaged);
             out.rows.push(row);
         }
+        Ok(out)
     }
 }
+
+/// What a row takes besides its values, once it is read.
+const ROW_COST: u64 = 256;
 
 #[derive(Default)]
 struct Rows {
     rows: Vec<Row>,
     /// Fields that cannot be read.
     damaged: usize,
-    /// Why there are no more rows, if that is not their end.
-    broken: Option<String>,
 }
 
 /// Reads the sessions of a database. `Ok(false)` if it has none, whatever else is in it.
@@ -450,7 +506,7 @@ pub fn read_database(
     report: &mut SourceReport,
     each: &mut dyn FnMut(ImportedSession),
 ) -> rusqlite::Result<bool> {
-    let (conn, max) = (&db.conn, db.limits.rows_bytes);
+    let (conn, limits) = (&db.conn, &db.limits);
     let mut found = SourceReport::default();
     let Some(sessions) = Table::find(conn, SESSION_TABLES, SESSION, &["external_id"], &mut found)? else {
         return Ok(false);
@@ -467,51 +523,64 @@ pub fn read_database(
         .insert(format!("{app}-sqlite v{version}: {} + {}", sessions.name, messages.name));
     merge(report, found);
 
-    let mut by_id = HashMap::new();
-    // A list that cannot be read to its end still has what was read of it.
-    let list = |t: &Table, report: &mut SourceReport| match t.rows(conn, "", &[], max) {
-        Ok(found) => {
-            if let Some(why) = found.broken {
-                report.warn(format!("{}: some entries cannot be read: {why}", t.name));
+    // A list that cannot be read to its end still has what was read of it, and an entry that is
+    // too large costs that entry only.
+    let (mut by_id, mut left, mut too_large) = (HashMap::new(), limits.rows_bytes, 0);
+    if let Some(t) = &projects {
+        let ended = t.each_row(conn, limits, "id", &mut |p| match p {
+            Ok((p, size)) if size <= left => {
+                if let Some(id) = text(&p, "id") {
+                    left -= size;
+                    by_id.insert(id, p);
+                }
             }
-            found.rows
+            _ => too_large += 1,
+        });
+        if let Some(why) = ended.unwrap_or_else(Some) {
+            report.warn(format!("{}: {why}", t.name));
         }
-        Err(why) => {
-            report.warn(format!("{}: {why}; it is skipped", t.name));
-            vec![]
-        }
-    };
-    for p in projects.iter().flat_map(|t| list(t, report)) {
-        if let Some(id) = text(&p, "id") {
-            by_id.insert(id, p);
+        if too_large > 0 {
+            report.warn(format!("{}: {too_large} entries are too large and are skipped", t.name));
         }
     }
     let session_column = messages.column("session").unwrap_or_default();
     let order = messages.column("created_at_ms").map_or(String::new(), |c| format!("{c}, "));
-    for s in list(&sessions, report) {
-        let Some(id) = text(&s, "external_id") else { continue };
+    let ended = sessions.each_row(conn, limits, "external_id", &mut |s| {
+        let s = match s {
+            Ok((s, _)) => s,
+            Err(id) => {
+                let id = id.map(|id| safe_id(&id));
+                if id.as_ref().is_none_or(|id| !wanted.excludes(app, id)) {
+                    let id = id.unwrap_or_else(|| "without a usable ID".into());
+                    report.warn(format!("session {id}: what is known about it is too large; it is skipped"));
+                }
+                return;
+            }
+        };
+        let Some(id) = text(&s, "external_id") else { return };
         if is_gone(&s) {
-            report.ignored("session: deleted");
-            continue;
+            return report.ignored("session: deleted");
         }
         if wanted.excludes(app, &safe_id(&id)) {
-            continue;
+            return;
         }
         // One session that cannot be read does not keep the others from it, and is not imported
         // in part.
         let condition = format!("WHERE {session_column} = ?1 ORDER BY {order}rowid");
-        let found = messages.rows(conn, &condition, &[&id], max);
-        match found.and_then(|f| f.broken.map_or(Ok((f.rows, f.damaged)), Err)) {
-            Ok((rows, damaged)) => {
-                if let Some(mut s) = assemble(app, &s, &by_id, rows) {
-                    if damaged > 0 {
-                        s.warnings.push(format!("{damaged} damaged fields are skipped"));
+        match messages.rows(conn, &condition, &[&id], limits.rows_bytes) {
+            Ok(found) => {
+                if let Some(mut s) = assemble(app, &s, &by_id, found.rows) {
+                    if found.damaged > 0 {
+                        s.warnings.push(format!("{} damaged fields are skipped", found.damaged));
                     }
                     each(s);
                 }
             }
             Err(e) => report.warn(format!("session {}: {e}; it is skipped", safe_id(&id))),
         }
+    });
+    if let Some(why) = ended.unwrap_or_else(Some) {
+        report.warn(format!("{}: {why}", sessions.name));
     }
     Ok(true)
 }

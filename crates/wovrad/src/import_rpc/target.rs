@@ -4,13 +4,12 @@
 //! of its worktrees it is. A new project gets the standard level, so none is ever made of
 //! something that is part of a stricter one: either that one is meant, or the user has to say.
 
-use super::invalid;
+use super::{Imported, find_imported, invalid};
 use crate::v2_store::{GitWorkspaceSnapshot, ProjectRecord, V2Store, dir_name, inspect_git_snapshot};
-use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -44,8 +43,29 @@ pub struct Target {
     pub session_id: Option<String>,
     /// Said to the user: it is not where the source says.
     pub note: Option<String>,
-    /// The strict projects there were when this was decided.
-    pub strict: Rc<BTreeSet<String>>,
+    /// The projects there were when this was decided.
+    pub projects: Rc<Projects>,
+}
+
+/// What decides about where a session goes and what that means for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Known {
+    repo_path: String,
+    sensitivity: WorkspaceSensitivity,
+    subscription_mode: SubscriptionMode,
+    policy_version: u64,
+}
+
+pub type Projects = BTreeMap<String, Known>;
+
+pub fn known(projects: &[ProjectRecord]) -> Projects {
+    let known = |p: &ProjectRecord| Known {
+        repo_path: p.repo_path.clone(),
+        sensitivity: p.sensitivity,
+        subscription_mode: p.subscription_mode,
+        policy_version: p.policy_version,
+    };
+    projects.iter().map(|p| (p.project_id.clone(), known(p))).collect()
 }
 
 pub fn new_project_id(dir: &Path) -> String {
@@ -92,10 +112,32 @@ pub struct Refusal {
     /// `needs_project`, `project_conflict` or `unsafe_path`.
     pub code: &'static str,
     pub reason: String,
+    /// The stricter project it would conflict with.
+    project_id: Option<String>,
 }
 
 fn refuse<T>(code: &'static str, reason: impl Into<String>) -> Result<T, Refusal> {
-    Err(Refusal { code, reason: reason.into() })
+    Err(Refusal { code, reason: reason.into(), project_id: None })
+}
+
+fn conflict<T>(shown: &str, p: &ProjectRecord) -> Result<T, Refusal> {
+    Err(Refusal {
+        code: CONFLICT,
+        reason: format!(
+            "{shown} shares files with project {:?} ({}), which has a stricter security level; \
+             say with project_id which project it belongs to",
+            p.name, p.project_id
+        ),
+        project_id: Some(p.project_id.clone()),
+    })
+}
+
+const CONFLICT: &str = "project_conflict";
+
+/// Where `path` is or would be, although its end does not exist.
+fn resolved(path: &Path) -> PathBuf {
+    let there = path.ancestors().find_map(|a| Some((a, fs::canonicalize(a).ok()?)));
+    there.and_then(|(a, real)| Some(real.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +172,7 @@ pub struct Targets<'a> {
     store: &'a V2Store,
     home: Option<PathBuf>,
     projects: Vec<ProjectRecord>,
-    strict: Rc<BTreeSet<String>>,
+    known: Rc<Projects>,
     /// Git is asked once for each directory, and never while the database is locked.
     repositories: HashMap<PathBuf, Option<Repository>>,
     snapshots: HashMap<PathBuf, GitWorkspaceSnapshot>,
@@ -142,7 +184,7 @@ impl<'a> Targets<'a> {
             store,
             home: env.home.as_ref().and_then(|h| fs::canonicalize(h).ok()),
             projects: vec![],
-            strict: Rc::default(),
+            known: Rc::default(),
             repositories: HashMap::new(),
             snapshots: HashMap::new(),
         };
@@ -153,8 +195,7 @@ impl<'a> Targets<'a> {
     /// Looks at the projects again, after some were made.
     pub fn reload(&mut self) -> Result<(), M1Error> {
         self.projects = self.store.list_projects(true)?;
-        self.strict =
-            Rc::new(self.projects.iter().filter(|p| p.is_strict()).map(|p| p.project_id.clone()).collect());
+        self.known = Rc::new(known(&self.projects));
         Ok(())
     }
 
@@ -198,17 +239,9 @@ impl<'a> Targets<'a> {
     }
 
     pub fn of(&mut self, s: &ImportedSession, wish: &Wish) -> Result<Result<Target, Refusal>, M1Error> {
-        let here: Option<(String, String)> = self
-            .store
-            .db()
-            .query_row(
-                "SELECT session_id, project_id FROM v2_sessions WHERE import_idempotency_key = ?1",
-                [&s.idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        let here = find_imported(&self.store.db(), &s.idempotency_key)?;
         let wished = self.wished(s, wish);
-        let Some((session_id, project_id)) = here else { return Ok(wished) };
+        let Some(Imported { session_id, project_id, worktree }) = here else { return Ok(wished) };
         let Some(project) = self.projects.iter().find(|p| p.project_id == project_id).cloned() else {
             // Made since the projects were looked at.
             return Err(M1Error::new(ErrorCode::VersionConflict, "the projects were changed; try again"));
@@ -219,11 +252,20 @@ impl<'a> Targets<'a> {
         if !wish.keep_project {
             match &wished {
                 Err(e) if named => return Ok(Err(e.clone())),
+                // It may be in that very project, because the user has said so before.
+                Err(e) if e.code == CONFLICT && e.project_id.as_ref() != Some(&project_id) => {
+                    let mut e = e.clone();
+                    e.reason = format!(
+                        "{}, or confirm with keep_project that it stays in project {:?} ({project_id})",
+                        e.reason, project.name
+                    );
+                    return Ok(Err(e));
+                }
                 Ok(t) if t.project_id() != project_id => {
                     let strict = matches!(&t.owner, Owner::Existing(p) if p.is_strict());
                     if named || strict && !project.is_strict() {
                         return Ok(refuse(
-                            "project_conflict",
+                            CONFLICT,
                             format!(
                                 "it was imported to project {:?} ({project_id}) before, and this would be another one; \
                                  confirm with keep_project that it stays there",
@@ -237,10 +279,10 @@ impl<'a> Targets<'a> {
         }
         Ok(Ok(Target {
             owner: Owner::Existing(Box::new(project)),
-            worktree: None,
+            worktree: worktree.map(PathBuf::from),
             session_id: Some(session_id),
             note: None,
-            strict: Rc::clone(&self.strict),
+            projects: Rc::clone(&self.known),
         }))
     }
 
@@ -265,8 +307,8 @@ impl<'a> Targets<'a> {
     }
 
     fn existing(&self, p: ProjectRecord, worktree: Option<PathBuf>, note: Option<String>) -> Target {
-        let strict = Rc::clone(&self.strict);
-        Target { owner: Owner::Existing(Box::new(p)), worktree, session_id: None, note, strict }
+        let projects = Rc::clone(&self.known);
+        Target { owner: Owner::Existing(Box::new(p)), worktree, session_id: None, note, projects }
     }
 
     /// The directory the source names, or the repository around it if that is all that is left.
@@ -289,7 +331,17 @@ impl<'a> Targets<'a> {
         }
         // A worktree that is gone, or a directory below: the repository around it may still exist.
         let repository = path.ancestors().skip(1).find(|a| a.join(".git").exists());
-        match repository.and_then(|r| fs::canonicalize(r).ok()).filter(|r| self.home.as_ref() != Some(r)) {
+        let repository =
+            repository.and_then(|r| fs::canonicalize(r).ok()).filter(|r| self.home.as_ref() != Some(r));
+        // It was in a strict project that is nearer than that.
+        let gone = resolved(path);
+        let around = self.projects.iter().filter(|p| p.is_strict() && gone.starts_with(&p.repo_path));
+        if let Some(p) = around.max_by_key(|p| p.repo_path.len())
+            && repository.as_ref().is_none_or(|r| !r.starts_with(&p.repo_path))
+        {
+            return conflict(shown, p);
+        }
+        match repository {
             Some(r) => {
                 let r = self.safe(r)?;
                 let note = format!("{shown} does not exist any more; imported to {}", r.display());
@@ -309,9 +361,6 @@ impl<'a> Targets<'a> {
 
     /// The project `dir` belongs to, or the one to be made for it.
     fn owner(&mut self, dir: &Path, note: Option<String>) -> Result<Target, Refusal> {
-        if let Some(p) = self.projects.iter().find(|p| Path::new(&p.repo_path) == dir) {
-            return Ok(self.existing(p.clone(), None, note));
-        }
         let repository = self.repository(dir);
         let projects = self.projects.clone();
         // Those of the same repository, and those around the directory, the nearest first.
@@ -337,26 +386,29 @@ impl<'a> Targets<'a> {
         same.sort_by_key(|(.., order)| *order);
         around.sort_by_key(|p| Reverse(p.repo_path.len()));
 
-        if let Some(r) = &repository
-            && let Some((p, _, top, _)) = same.iter().find(|(_, covers, ..)| *covers)
-        {
-            let worktree = (*top != r.top).then(|| r.top.clone());
-            return Ok(self.existing((*p).clone(), worktree, note));
-        }
         let shown = scrub_path(&dir.display().to_string()).0;
+        // The one that is just this directory, or else that of its part of the repository.
+        let own = projects.iter().find(|p| Path::new(&p.repo_path) == dir).map(|p| (p, None));
+        let own = own.or_else(|| {
+            let (p, _, top, _) = same.iter().find(|(_, covers, ..)| *covers)?;
+            let r = repository.as_ref()?;
+            Some((*p, (*top != r.top).then(|| r.top.clone())))
+        });
+        if let Some((p, worktree)) = own {
+            // An open project inside of a strict one says nothing about which of both is meant.
+            let within = same.iter().filter(|(_, covers, ..)| *covers).map(|(p, ..)| *p);
+            let strict = within.chain(around.iter().copied()).find(|p| p.is_strict());
+            return match strict.filter(|_| !p.is_strict()) {
+                Some(strict) => conflict(&shown, strict),
+                None => Ok(self.existing(p.clone(), worktree, note)),
+            };
+        }
         let strict = same.iter().map(|(p, ..)| *p).chain(around.iter().copied()).find(|p| p.is_strict());
         if let Some(p) = strict {
             if repository.is_none() && dir.starts_with(&p.repo_path) {
                 return Ok(self.existing(p.clone(), None, note));
             }
-            return refuse(
-                "project_conflict",
-                format!(
-                    "{shown} shares files with project {:?} ({}), which has a stricter security level; \
-                     say with project_id which project it belongs to",
-                    p.name, p.project_id
-                ),
-            );
+            return conflict(&shown, p);
         }
         let (dir, worktree) = match &repository {
             Some(r) => (r.main().to_owned(), (r.main() != r.top).then(|| r.top.clone())),
@@ -364,7 +416,7 @@ impl<'a> Targets<'a> {
         };
         let dir = self.safe(dir)?;
         let worktree = worktree.map(|w| self.safe(w)).transpose()?;
-        let strict = Rc::clone(&self.strict);
-        Ok(Target { owner: Owner::New(dir), worktree, session_id: None, note, strict })
+        let projects = Rc::clone(&self.known);
+        Ok(Target { owner: Owner::New(dir), worktree, session_id: None, note, projects })
     }
 }

@@ -13,6 +13,7 @@ mod build;
 mod cindy;
 mod claude;
 mod codex;
+mod document;
 mod lody;
 pub mod redact;
 mod source;
@@ -27,6 +28,7 @@ use std::{
 };
 
 pub use build::clip;
+pub use document::{DocumentReader, LimitedAllocator, READ_DOCUMENT, serve_document};
 pub use source::Limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -206,6 +208,8 @@ pub struct HostEnv {
     /// Where applications keep their data: `Application Support`, `%APPDATA%` or `~/.config`.
     pub app_data: Option<PathBuf>,
     pub limits: Limits,
+    /// The program that unpacks documents of Lody. Without one they cannot be read.
+    pub document_reader: Option<DocumentReader>,
 }
 
 impl HostEnv {
@@ -225,6 +229,7 @@ impl HostEnv {
             app_data,
             home,
             limits: Limits::default(),
+            document_reader: DocumentReader::of_this_program(),
         }
     }
 
@@ -319,6 +324,9 @@ pub struct SourceReport {
 
 const MAX_WARNINGS: usize = 100;
 const MAX_FIELDS: usize = 300;
+/// Places that are named, and characters of each.
+const MAX_ROOTS: usize = 20;
+const MAX_ROOT_CHARS: usize = 500;
 
 impl SourceReport {
     fn warn(&mut self, what: impl AsRef<str>) {
@@ -369,14 +377,19 @@ pub fn read(
             report.warn(format!("{} may hold credentials and is not read", root.display()));
             continue;
         }
-        report.roots.push(redact::scrub_path(&root.display().to_string()).0);
+        if report.roots.len() < MAX_ROOTS {
+            report.roots.push(clip(&redact::scrub_path(&root.display().to_string()).0, MAX_ROOT_CHARS));
+        } else if report.roots.len() == MAX_ROOTS {
+            report.roots.push("…".into());
+        }
         let mut pass = |s: ImportedSession| {
             // Which of several copies counts does not depend on what is wanted.
             if !s.turns.is_empty() && seen.insert(s.external_id.clone()) && wanted.wants(&s) {
                 each(s);
             }
         };
-        let source = source::Root::new(&root, &env.limits);
+        let mut source = source::Root::new(&root, &env.limits);
+        source.reader.clone_from(&env.document_reader);
         let read: fn(&source::Root, &Path, &Selection, &mut SourceReport, &mut dyn FnMut(ImportedSession)) =
             match request.app {
                 SourceApp::ClaudeCode => claude::read,

@@ -5,7 +5,7 @@
 
 use crate::{
     ImportedSession, Selection, SourceApp, SourceReport,
-    build::{Builder, Change, Meta, changes_of, safe_id, text_of},
+    build::{Builder, Change, Meta, changes_of, clip, safe_id, text_of},
     source::{Root, time_ms},
 };
 use serde_json::Value;
@@ -128,6 +128,8 @@ struct Entry {
     at: Option<u64>,
     /// The turn it belongs to, if the log gives turns names.
     turn: Option<String>,
+    /// Which part of the log it is in. A new one begins with every turn, named or not.
+    section: usize,
     /// Its own name, or that of the call it is about.
     id: Option<String>,
     what: What,
@@ -149,20 +151,23 @@ struct Log<'a> {
     turn: Option<String>,
     /// How many entries there were when it began.
     turn_from: usize,
+    section: usize,
     at: Option<u64>,
-    called: HashSet<String>,
+    /// Calls that have not ended yet, and the turns they were made in.
+    called: HashMap<String, Option<String>>,
     report: &'a mut SourceReport,
 }
 
 impl Log<'_> {
     fn add(&mut self, from: From, id: Option<&str>, what: What) {
         if let (What::Call { .. }, Some(id)) = (&what, id) {
-            self.called.insert(id.to_owned());
+            self.called.insert(id.to_owned(), self.turn.clone());
         }
         self.entries.push(Entry {
             from,
             at: self.at,
             turn: self.turn.clone(),
+            section: self.section,
             id: id.map(str::to_owned),
             what,
         });
@@ -179,7 +184,8 @@ impl Log<'_> {
 /// Texts that were taken over, to recognize them when they come again from another place.
 #[derive(Default)]
 struct Said {
-    ids: HashSet<(Kind, String)>,
+    /// Some versions begin to count anew in every turn.
+    ids: HashSet<(Kind, String, Result<String, usize>)>,
     texts: HashMap<(Kind, String), Vec<Once>>,
 }
 
@@ -220,6 +226,81 @@ impl Said {
     }
 }
 
+/// Whether two turns are different ones for certain.
+fn differ(a: Option<&String>, b: Option<&String>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a != b)
+}
+
+/// A call with everything the log has about it.
+struct Call {
+    turn: Option<String>,
+    section: usize,
+    /// The places that have it, and where in the log the best of them does.
+    from: Vec<From>,
+    at: usize,
+    results: Vec<usize>,
+    text: Option<(From, String)>,
+    failed: Option<bool>,
+}
+
+/// Puts calls together with what came of them, before anything is said about either. An ID
+/// counts within its turn. Returns for every entry which call it is about.
+fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
+    let mut calls: Vec<Call> = vec![];
+    let mut latest: HashMap<&str, usize> = HashMap::new();
+    let mut about = vec![None; entries.len()];
+    for (i, e) in entries.iter().enumerate() {
+        let Some(id) = e.id.as_deref() else { continue };
+        let known = latest.get(id).copied().filter(|&c| !differ(calls[c].turn.as_ref(), e.turn.as_ref()));
+        match &e.what {
+            What::Call { .. } | What::Changes(_) => {
+                // The same call from another place. The same place says a call once.
+                let known = known.filter(|&c| {
+                    let c = &calls[c];
+                    !c.from.contains(&e.from)
+                        && (c.section == e.section
+                            || c.results.is_empty()
+                            || c.turn.is_some() && e.turn.is_some())
+                });
+                let n = known.unwrap_or(calls.len());
+                if let Some(c) = known.map(|c| &mut calls[c]) {
+                    if c.from.iter().all(|f| e.from < *f) {
+                        c.at = i;
+                    }
+                    c.from.push(e.from);
+                } else {
+                    calls.push(Call {
+                        turn: e.turn.clone(),
+                        section: e.section,
+                        from: vec![e.from],
+                        at: i,
+                        results: vec![],
+                        text: None,
+                        failed: None,
+                    });
+                    latest.insert(id, n);
+                }
+                about[i] = Some(n);
+            }
+            What::Result { text, failed } => {
+                let Some(n) = known else { continue };
+                let c = &mut calls[n];
+                c.results.push(i);
+                if !text.trim().is_empty() && c.text.as_ref().is_none_or(|(from, _)| e.from <= *from) {
+                    c.text = Some((e.from, text.clone()));
+                }
+                // One place that says it failed is enough.
+                if *failed == Some(true) || c.failed.is_none() {
+                    c.failed = *failed;
+                }
+                about[i] = Some(n);
+            }
+            _ => {}
+        }
+    }
+    (calls, about)
+}
+
 /// Takes out what is there more than once, in each turn for itself.
 fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
     // Turns that have the user's words as they were typed. In those, whatever else is in the
@@ -230,34 +311,21 @@ fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
             typed.entry(turn.clone()).or_default().extend(parts.iter().map(|t| words(t)));
         }
     }
-    // For every call the best place that has it, and the best one that has its result.
-    let mut calls: HashMap<String, From> = HashMap::new();
-    let mut results: HashMap<String, From> = HashMap::new();
-    for e in &entries {
-        let best = match &e.what {
-            What::Call { .. } | What::Changes(_) => &mut calls,
-            What::Result { text, failed } if !text.trim().is_empty() || failed.is_some() => &mut results,
-            _ => continue,
-        };
-        if let Some(id) = &e.id {
-            let best = best.entry(id.clone()).or_insert(e.from);
-            *best = (*best).min(e.from);
-        }
-    }
+    let (calls, about) = calls_of(&entries);
+    let at: Vec<Option<u64>> = entries.iter().map(|e| e.at).collect();
 
     let mut said = Said::default();
     // Messages of the user with nothing in between, and what follows such a group.
     let (mut group, mut in_group, mut round) = (0, false, 0);
     let mut out: Vec<(usize, Entry)> = vec![];
     let mut own_tools: HashSet<usize> = HashSet::new();
-    for mut e in entries {
-        let best = |of: &HashMap<String, From>| {
-            e.id.as_ref().is_none_or(|id| of.get(id).is_none_or(|b| *b == e.from))
-        };
+    for (i, mut e) in entries.into_iter().enumerate() {
         let keep = match &e.what {
             What::Model(_) => true,
-            What::Call { .. } | What::Changes(_) => best(&calls),
-            What::Result { .. } => best(&results),
+            What::Call { .. } => about[i].is_none_or(|c| calls[c].at == i),
+            What::Changes(_) => about[i].is_none_or(|c| calls[c].at == i && calls[c].failed != Some(true)),
+            // Passed on with its call.
+            What::Result { .. } => false,
             What::Text(kind, parts) => {
                 let kind = *kind;
                 if kind == Kind::User && !in_group {
@@ -271,7 +339,10 @@ fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
                         report.ignored("message: user, put in by the program");
                     }
                     vec![]
-                } else if e.id.as_ref().is_some_and(|id| !said.ids.insert((kind, id.clone()))) {
+                } else if e.id.as_ref().is_some_and(|id| {
+                    let turn = e.turn.clone().ok_or(e.section);
+                    !said.ids.insert((kind, id.clone(), turn))
+                }) {
                     vec![]
                 } else {
                     parts.iter().filter(|t| !said.repeats(kind, t, &e, part)).cloned().collect()
@@ -291,7 +362,18 @@ fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
             if e.is_tool() && e.from != From::Response {
                 own_tools.insert(round);
             }
+            let result = about[i].filter(|c| !calls[*c].results.is_empty()).map(|c| {
+                let id = format!("call-{c}");
+                e.id = Some(id.clone());
+                let (c, text) = (&calls[c], calls[c].text.as_ref().map(|(_, t)| t.clone()));
+                let what = What::Result { text: text.unwrap_or_default(), failed: c.failed };
+                (c.results.iter().map(|r| at[*r]).max().flatten(), id, what)
+            });
+            let (from, turn, section) = (e.from, e.turn.clone(), e.section);
             out.push((round, e));
+            if let Some((at, id, what)) = result {
+                out.push((round, Entry { from, at, turn, section, id: Some(id), what }));
+            }
         }
     }
     // The newest versions have the model write a program that calls the tools. If those are
@@ -324,8 +406,9 @@ fn session(
         entries: vec![],
         turn: None,
         turn_from: 0,
+        section: 0,
         at: None,
-        called: HashSet::new(),
+        called: HashMap::new(),
         report: &mut *report,
     };
     let mut damaged = vec![];
@@ -344,6 +427,7 @@ fn session(
             if log.turn.as_deref() != Some(turn) {
                 log.turn = Some(turn.to_owned());
                 log.turn_from = log.entries.len();
+                log.section += 1;
             }
         } else if ended
             || matches!(mark, "task_started" | "turn_started")
@@ -351,6 +435,7 @@ fn session(
         {
             // Another turn, by a version that gives them no names.
             log.turn = None;
+            log.section += 1;
         }
         match (kind, p.is_object()) {
             // Only the first is its own. A session that began as a copy has those of the others.
@@ -456,6 +541,30 @@ fn parts_of(v: &Value) -> Vec<String> {
     }
 }
 
+/// Whether a call failed, as its output says: in a field, or in words in some versions.
+fn has_failed(output: &Value, text: &str) -> Option<bool> {
+    let code = [&output["metadata"]["exit_code"], &output["exit_code"]].into_iter().find_map(Value::as_i64);
+    if let Some(code) = code {
+        return Some(code != 0);
+    }
+    if let Some(ok) = output["success"].as_bool() {
+        return Some(!ok);
+    }
+    // What the program says itself comes before what the command wrote.
+    let head = || text.lines().take_while(|l| l.trim() != "Output:").take(8);
+    let code = head().find_map(|l| {
+        let code = ["Exit code: ", "Process exited with code "].iter().find_map(|p| l.trim().strip_prefix(p));
+        code?.trim().parse::<i64>().ok()
+    });
+    if let Some(code) = code {
+        return Some(code != 0);
+    }
+    let start = clip(text.trim_start(), 200).to_lowercase();
+    let begins = ["aborted", "error", "failed", "patch rejected", "execution error", "command timed out"];
+    let says = ["verification failed", "aborted by user", "rejected by user", "failed to apply"];
+    (begins.iter().any(|w| start.starts_with(w)) || says.iter().any(|w| start.contains(w))).then_some(true)
+}
+
 fn response(p: &Value, log: &mut Log<'_>) {
     const FROM: From = From::Response;
     let own = p["id"].as_str();
@@ -480,8 +589,9 @@ fn response(p: &Value, log: &mut Log<'_>) {
             // Old versions ran `apply_patch` in a shell.
             let command = input["command"].as_array().cloned().unwrap_or_default();
             let patch = command.iter().find(|c| c.as_str().is_some_and(|c| c.contains("*** Begin Patch")));
-            match patch.map(|p| changes_of("apply_patch", p)).filter(|c| !c.is_empty()) {
-                Some(changes) => log.add(FROM, id, What::Changes(changes)),
+            // Whether it changed anything is up to its result.
+            match patch.filter(|p| !changes_of("apply_patch", p).is_empty()) {
+                Some(patch) => call(log, "apply_patch", patch.clone()),
                 None => call(log, name, input),
             }
         }
@@ -489,9 +599,10 @@ fn response(p: &Value, log: &mut Log<'_>) {
         "web_search_call" => call(log, "web_search", p["action"].clone()),
         "function_call_output" | "custom_tool_call_output" => {
             let output = parsed(&p["output"]);
-            let failed = output["metadata"]["exit_code"].as_i64().map(|c| c != 0);
             if id.is_some() {
-                log.add(FROM, id, What::Result { text: text_of(&output), failed });
+                let text = text_of(&output);
+                let failed = has_failed(&output, &text);
+                log.add(FROM, id, What::Result { text, failed });
             }
         }
         kind => log.report.ignored(&format!("response_item: {kind}")),
@@ -510,9 +621,12 @@ fn event(p: &Value, log: &mut Log<'_>) {
         "exec_command_end" => {
             if let Some(call) = id {
                 // Some versions only write down the end.
-                if !log.called.contains(call) {
+                let known =
+                    log.called.get(call).is_some_and(|turn| !differ(turn.as_ref(), log.turn.as_ref()));
+                if !known {
                     log.add(FROM, id, shell(p));
                 }
+                log.called.remove(call);
                 let failed = p["exit_code"].as_i64().map(|c| c != 0);
                 log.add(FROM, id, What::Result { text: text_of(&p["aggregated_output"]), failed });
             }

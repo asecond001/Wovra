@@ -1368,6 +1368,11 @@ async fn an_imported_conversation_goes_on_with_any_engine() {
             { "type": "tool_use", "id": format!("t{n}"), "name": "Write", "input": { "file_path": "made.rs", "content": "x" } },
             { "type": "text", "text": format!("OLDANSWER{n} refresh_token=LEAKrefresh{n}") },
         ])));
+        let result = json!({
+            "type": "user", "uuid": format!("t{n}"), "parentUuid": format!("r{}", 2 * n + 1),
+            "message": { "content": [{ "type": "tool_result", "tool_use_id": format!("t{n}"), "content": "ok" }] },
+        });
+        lines.push(result.to_string());
     }
     lines.push("{ damaged".into());
     fs::write(&log, lines.join("\n") + "\n").unwrap();
@@ -1576,5 +1581,40 @@ async fn an_engine_is_told_only_of_the_imported_history_that_was_approved() {
     write(4);
     d.ok("v2.import.execute", all).await;
     assert!(!d.heard(&t).await.contains("MARBLE"));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_from_before_an_upgrade_is_asked_again_and_can_be_answered() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.set_level(SENSITIVE).await;
+    let source = w.dir().join("old-claude");
+    let log = source.join("projects/-alpha/old-1.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let row = json!({ "type": "user", "uuid": "r0", "cwd": w.alpha, "message": { "content": "GRANITE" } });
+    fs::write(&log, row.to_string()).unwrap();
+    let all = json!({ "selections": [{ "source": "claude_code", "path": source, "all": true }] });
+    let out = d.ok("v2.import.execute", all).await;
+    let id = out["sessions"][0]["session_id"].as_str().unwrap().to_owned();
+    d.switch(&id, "antigravity", AGY).await;
+    d.send(&id, "cmd-1", "go on").await;
+    d.reaches(&id, "cmd-1", "awaiting_approval").await;
+    let old = d.pending_approvals().await.remove(0);
+    d.stop().await;
+    // The version before did not know how far a conversation went.
+    sql(
+        &w,
+        "workbench_v2.db",
+        "ALTER TABLE v2_sessions DROP COLUMN import_revision;
+         ALTER TABLE v2_approvals DROP COLUMN import_revision;",
+    );
+    let mut d = w.start().await;
+    d.reaches(&id, "cmd-1", "awaiting_approval").await;
+    let new = d.pending_approvals().await.remove(0);
+    assert_ne!(new["approval_id"], old["approval_id"]);
+    d.decide(&new, true).await.unwrap();
+    let t = d.reaches(&id, "cmd-1", "completed").await;
+    assert!(d.heard(&t).await.contains("GRANITE"));
     d.stop().await;
 }

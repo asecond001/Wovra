@@ -96,13 +96,52 @@ pub struct Meta {
     pub warnings: Vec<String>,
 }
 
+/// A place in a turn.
+enum Slot {
+    Block(ImportedBlock),
+    /// What a call would change. Nobody knows yet whether it did.
+    Open(Vec<ImportedBlock>),
+    /// What a call did change; nothing if it failed.
+    Changed(Vec<ImportedBlock>),
+}
+
 #[derive(Default)]
 struct Draft {
     external_id: Option<String>,
     created_at_ms: Option<u64>,
     model: Option<String>,
-    blocks: Vec<ImportedBlock>,
+    slots: Vec<Slot>,
     steps: usize,
+}
+
+impl Draft {
+    fn push(&mut self, block: ImportedBlock) {
+        self.slots.push(Slot::Block(block));
+    }
+
+    /// Everything that is known to have happened, and how many calls are left out because
+    /// nothing says what came of them.
+    fn finish(mut self, is_last: bool) -> (Vec<ImportedBlock>, usize) {
+        let is_open = |s: &Slot| matches!(s, Slot::Open(_));
+        // Tools may still be at work at the end of a conversation. Whatever ran beside one is
+        // taken over together with it, so that a turn only grows at its end.
+        if is_last && let Some(at) = self.slots.iter().position(is_open) {
+            let said = |s: &Slot| {
+                use ImportedBlock::{Assistant, Thinking, User};
+                matches!(s, Slot::Block(User { .. } | Assistant { .. } | Thinking { .. }))
+            };
+            if !self.slots[at..].iter().any(said) {
+                self.slots.truncate(at);
+            }
+        }
+        let open = self.slots.iter().filter(|s| is_open(s)).count();
+        let blocks = self.slots.into_iter().flat_map(|s| match s {
+            Slot::Block(b) => vec![b],
+            Slot::Changed(all) => all,
+            Slot::Open(_) => vec![],
+        });
+        (blocks.collect(), open)
+    }
 }
 
 #[derive(Default)]
@@ -163,7 +202,7 @@ impl Builder {
         self.turns.push(Draft {
             external_id: id.map(safe_id),
             created_at_ms: at,
-            blocks: vec![ImportedBlock::User { text }],
+            slots: vec![Slot::Block(ImportedBlock::User { text })],
             ..Draft::default()
         });
     }
@@ -172,21 +211,21 @@ impl Builder {
     pub fn interjection(&mut self, text: &str, at: Option<u64>) {
         let text = self.clean(text, MAX_TEXT);
         if !text.is_empty() {
-            self.turn(at).blocks.push(ImportedBlock::User { text });
+            self.turn(at).push(ImportedBlock::User { text });
         }
     }
 
     pub fn assistant(&mut self, text: &str, at: Option<u64>) {
         let text = self.clean(text, MAX_TEXT);
         if !text.is_empty() {
-            self.turn(at).blocks.push(ImportedBlock::Assistant { text });
+            self.turn(at).push(ImportedBlock::Assistant { text });
         }
     }
 
     pub fn thinking(&mut self, text: &str, at: Option<u64>) {
         let text = self.clean(text, MAX_THINKING);
         if !text.is_empty() {
-            self.turn(at).blocks.push(ImportedBlock::Thinking { text });
+            self.turn(at).push(ImportedBlock::Thinking { text });
         }
     }
 
@@ -200,33 +239,40 @@ impl Builder {
         }
     }
 
-    fn step(&mut self, block: ImportedBlock, at: Option<u64>) -> Option<(usize, usize)> {
+    /// Room for one more tool call or change.
+    fn step(&mut self, at: Option<u64>) -> bool {
         let t = self.turn(at);
         t.steps += 1;
-        if t.steps > MAX_STEPS {
-            return None;
-        }
-        t.blocks.push(block);
-        let block = t.blocks.len() - 1;
-        Some((self.turns.len() - 1, block))
+        t.steps <= MAX_STEPS
     }
 
-    /// Something the engine did. Changes of files are kept as such.
+    fn slot(&mut self, slot: Slot, at: Option<u64>) -> (usize, usize) {
+        let t = self.turn(at);
+        t.slots.push(slot);
+        let place = t.slots.len() - 1;
+        (self.turns.len() - 1, place)
+    }
+
+    /// Something the engine did. Changes of files are kept as such, once their result is there
+    /// and is no failure. Without an `id` there is none to wait for.
     pub fn tool(&mut self, id: Option<&str>, name: &str, input: &Value, at: Option<u64>) {
         let mut input = input.clone();
         self.redacted += scrub_named(&mut input);
         let changes = changes_of(name, &input);
-        if !changes.is_empty() {
-            for c in changes {
-                self.change(&c, at);
-            }
+        let slot = if changes.is_empty() {
+            let tool = clip(&self.clean(name, 100), 100);
+            let input = self.clean(&input_summary(&input), MAX_INPUT);
+            Slot::Block(ImportedBlock::ToolCallSummary { tool, input, output: None, is_error: None })
+        } else {
+            let blocks = changes.iter().filter(|_| self.step(at)).collect::<Vec<_>>();
+            let blocks: Vec<_> = blocks.into_iter().map(|c| self.diff(c)).collect();
+            if id.is_some() { Slot::Open(blocks) } else { Slot::Changed(blocks) }
+        };
+        if matches!(slot, Slot::Block(_)) && !self.step(at) {
             return;
         }
-        let tool = clip(&self.clean(name, 100), 100);
-        let input = self.clean(&input_summary(&input), MAX_INPUT);
-        let place =
-            self.step(ImportedBlock::ToolCallSummary { tool, input, output: None, is_error: None }, at);
-        if let (Some(id), Some(place)) = (id, place) {
+        let place = self.slot(slot, at);
+        if let Some(id) = id {
             self.calls.insert(id.to_owned(), place);
         }
     }
@@ -234,20 +280,36 @@ impl Builder {
     /// What came of a tool call. Not kept for one that is not known.
     pub fn result(&mut self, id: &str, text: &str, failed: Option<bool>, at: Option<u64>) {
         self.seen(at);
-        let Some(&(turn, block)) = self.calls.get(id) else { return };
+        let Some(&(turn, place)) = self.calls.get(id) else { return };
         let text = self.clean(text, MAX_OUTPUT);
-        if let ImportedBlock::ToolCallSummary { output, is_error, .. } = &mut self.turns[turn].blocks[block] {
-            *output = Some(text).filter(|t| !t.is_empty());
-            *is_error = failed;
+        match &mut self.turns[turn].slots[place] {
+            Slot::Block(ImportedBlock::ToolCallSummary { output, is_error, .. }) => {
+                *output = Some(text).filter(|t| !t.is_empty());
+                *is_error = failed;
+            }
+            slot @ Slot::Open(_) => {
+                let Slot::Open(blocks) = std::mem::replace(slot, Slot::Changed(vec![])) else { return };
+                if failed != Some(true) {
+                    *slot = Slot::Changed(blocks);
+                }
+            }
+            _ => {}
         }
     }
 
-    pub fn change(&mut self, c: &Change, at: Option<u64>) {
+    fn diff(&mut self, c: &Change) -> ImportedBlock {
         let (path, found) = scrub_path(&c.path);
         self.redacted += found;
         let excerpt = self.clean(&c.excerpt, MAX_EXCERPT);
-        let (added, removed) = (c.added, c.removed);
-        self.step(ImportedBlock::DiffSummary { path: clip(&path, 1000), added, removed, excerpt }, at);
+        ImportedBlock::DiffSummary { path: clip(&path, 1000), added: c.added, removed: c.removed, excerpt }
+    }
+
+    /// A change that was made.
+    pub fn change(&mut self, c: &Change, at: Option<u64>) {
+        if self.step(at) {
+            let block = self.diff(c);
+            self.turn(at).push(block);
+        }
     }
 
     pub fn finish(mut self, app: SourceApp, m: Meta) -> ImportedSession {
@@ -262,8 +324,8 @@ impl Builder {
             self.redacted += found;
             path
         });
-        let first = self.turns.iter().flat_map(|t| &t.blocks).find_map(|b| match b {
-            ImportedBlock::User { text } => Some(text.clone()),
+        let first = self.turns.iter().flat_map(|t| &t.slots).find_map(|b| match b {
+            Slot::Block(ImportedBlock::User { text }) => Some(text.clone()),
             _ => None,
         });
         let title = m.title.filter(|t| !t.trim().is_empty()).or(first).unwrap_or_default();
@@ -282,20 +344,29 @@ impl Builder {
         if left_out > 0 {
             warnings.push(format!("{left_out} tool calls of very long turns are left out"));
         }
-        let turns = self
-            .turns
-            .into_iter()
-            .filter(|t| !t.blocks.is_empty())
-            .enumerate()
-            .map(|(ordinal, t)| ImportedTurn {
-                ordinal: ordinal as u64,
-                external_id: t.external_id,
-                created_at_ms: t.created_at_ms,
-                model: t.model,
-                content_hash: hash_of(&t.blocks),
-                blocks: t.blocks,
-            })
-            .collect();
+        let (count, mut unknown) = (self.turns.len(), 0);
+        let mut turns: Vec<ImportedTurn> = vec![];
+        for (n, mut t) in self.turns.into_iter().enumerate() {
+            let (external_id, model) = (t.external_id.take(), t.model.take());
+            let created_at_ms = t.created_at_ms;
+            let (blocks, open) = t.finish(n + 1 == count);
+            unknown += open;
+            if !blocks.is_empty() {
+                turns.push(ImportedTurn {
+                    ordinal: turns.len() as u64,
+                    external_id,
+                    created_at_ms,
+                    model,
+                    content_hash: hash_of(&blocks),
+                    blocks,
+                });
+            }
+        }
+        if unknown > 0 {
+            warnings.push(format!(
+                "nothing says what came of {unknown} calls that would change files; they are left out"
+            ));
+        }
         let external_id = safe_id(&m.external_id);
         let updated = self.last_ms.or(m.updated_at_ms).or(m.created_at_ms).unwrap_or(0);
         ImportedSession {

@@ -8,16 +8,13 @@ use crate::{
     ImportedSession, Selection, SourceApp, SourceReport,
     build::{Builder, Meta, safe_id, text_of},
     cindy::read_file,
+    document::DocumentReader,
     source::{Database, Limits, Root, is_database, is_plain_name, time_ms},
     tables::item,
 };
-use loro::{LoroDoc, LoroValue};
 use rusqlite::{Connection, types::ValueRef};
 use serde_json::Value;
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub fn read(
     source: &Root,
@@ -30,7 +27,7 @@ pub fn read(
     let mut one = |file: &Path, chosen: bool, home: Option<&Path>, report: &mut SourceReport| {
         let mut documents = |report: &mut SourceReport| -> Result<bool, String> {
             let db = source.database(file)?;
-            read_documents(&db, home.map(|h| source.at(h)).as_ref(), wanted, report, each)
+            read_documents(&db, source, home.map(|h| source.at(h)).as_ref(), wanted, report, each)
                 .map_err(|e| e.to_string())
         };
         let documents = !file.extension().is_some_and(|e| e == "json")
@@ -71,9 +68,13 @@ pub fn read(
     }
 }
 
+/// Bytes of the ID of a document.
+const MAX_ID: usize = 256;
+
 /// Reads a repository of documents. `Ok(false)` if the database is something else.
 fn read_documents(
     db: &Database,
+    source: &Root,
     home: Option<&Root>,
     wanted: &Selection,
     report: &mut SourceReport,
@@ -105,11 +106,26 @@ fn read_documents(
         ("workspacePath / worktreePath / repos/*/worktrees/<session>", "project_path"),
         ("branch / gitBranch", "branch"),
     ]);
-    let mut stmt = conn.prepare(
-        "SELECT doc_id FROM docs WHERE doc_id LIKE 'session-%'
-         UNION SELECT doc_id FROM doc_updates WHERE doc_id LIKE 'session-%' ORDER BY 1",
-    )?;
+    // The length of an ID is looked at before the ID is.
+    let ids = |table: &str| {
+        format!(
+            "SELECT doc_id FROM {table}
+             WHERE CASE WHEN octet_length(doc_id) <= {MAX_ID} THEN doc_id LIKE 'session-%' ELSE 0 END"
+        )
+    };
+    for table in ["docs", "doc_updates"] {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE octet_length(doc_id) > {MAX_ID}");
+        let n: i64 = conn.query_row(&sql, [], |r| r.get(0))?;
+        if n > 0 {
+            report.warn(format!("{table}: {n} entries have an ID that is too long; they are skipped"));
+        }
+    }
+    let max = db.limits.list_rows;
+    let sql =
+        format!("{} UNION {} ORDER BY 1 LIMIT {}", ids("docs"), ids("doc_updates"), max.saturating_add(1));
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
+    let mut count = 0;
     let (mut no_project, mut no_branch) = (0, 0);
     loop {
         // One row that cannot be read costs that one only.
@@ -124,6 +140,11 @@ fn read_documents(
                 break;
             }
         };
+        count += 1;
+        if count > max {
+            report.warn(format!("only the first {max} sessions are read"));
+            break;
+        }
         let Some(id) =
             doc_id.as_deref().and_then(|d| d.strip_prefix("session-")).filter(|id| is_plain_name(id))
         else {
@@ -133,7 +154,7 @@ fn read_documents(
         if wanted.excludes(SourceApp::Lody, &safe_id(id)) {
             continue;
         }
-        match document(conn, &format!("session-{id}"), &db.limits) {
+        match document(conn, &format!("session-{id}"), &db.limits, source.reader.as_ref()) {
             Ok(v) => match session(id, &v, home, report) {
                 Some(s) => {
                     no_project += usize::from(s.project_path.is_none());
@@ -160,8 +181,13 @@ fn read_documents(
 
 /// Unpacks a document: all of it, or nothing. One that lacks some of its changes would pass for
 /// a conversation that ended earlier.
-fn document(conn: &Connection, doc_id: &str, limits: &Limits) -> Result<Value, String> {
-    const DAMAGED: &str = "its document is damaged";
+fn document(
+    conn: &Connection,
+    doc_id: &str,
+    limits: &Limits,
+    reader: Option<&DocumentReader>,
+) -> Result<Value, String> {
+    let reader = reader.ok_or("there is no program here to unpack its document")?;
     let text = |e: rusqlite::Error| e.to_string();
     let (updates, size): (i64, f64) = conn
         .query_row(
@@ -175,70 +201,22 @@ fn document(conn: &Connection, doc_id: &str, limits: &Limits) -> Result<Value, S
     if size > limits.document_bytes as f64 || updates as u64 > limits.document_updates {
         return Err("its document is too large".into());
     }
-    let mut all: Vec<Vec<u8>> = vec![];
-    for sql in [
-        "SELECT snapshot FROM docs WHERE doc_id = ?1",
-        "SELECT update_data FROM doc_updates WHERE doc_id = ?1 ORDER BY id",
-    ] {
-        let mut stmt = conn.prepare(sql).map_err(text)?;
-        let rows = stmt.query_map([doc_id], |r| r.get(0)).map_err(text)?;
-        for blob in rows {
-            all.push(blob.map_err(|_| DAMAGED)?);
-        }
-    }
-    // A damaged document must not take the whole import down, whatever it does to its reader.
-    catch_unwind(AssertUnwindSafe(|| {
-        // What they say they contain is known before they are unpacked.
-        let mut ops = 0_u64;
-        for blob in &all {
-            let about = LoroDoc::decode_import_blob_meta(blob, true).map_err(|_| DAMAGED)?;
-            for (peer, end) in about.partial_end_vv.iter() {
-                let start = about.partial_start_vv.get(peer).copied().unwrap_or(0);
-                ops += u64::try_from(i64::from(*end) - i64::from(start)).unwrap_or(0);
-            }
-            if ops > limits.document_ops {
-                return Err("the history of its document is too long".to_owned());
+    reader.read(limits, |parts| {
+        for sql in [
+            "SELECT snapshot FROM docs WHERE doc_id = ?1",
+            "SELECT update_data FROM doc_updates WHERE doc_id = ?1 ORDER BY id",
+        ] {
+            let mut stmt = conn.prepare(sql).map_err(text)?;
+            let mut rows = stmt.query([doc_id]).map_err(text)?;
+            while let Some(r) = rows.next().map_err(text)? {
+                match r.get_ref(0) {
+                    Ok(ValueRef::Blob(b)) => parts.add(b),
+                    _ => return Err("its document is damaged".into()),
+                }
             }
         }
-        let doc = LoroDoc::new();
-        let status = doc.import_batch(&all).map_err(|_| DAMAGED)?;
-        if status.pending.is_some() {
-            return Err("some changes of its document are missing".into());
-        }
-        let v = doc.get_deep_value();
-        let mut left = (limits.document_values, limits.document_text);
-        if !fits(&v, &mut left, 0) {
-            return Err("its document is too large".into());
-        }
-        serde_json::to_value(v).map_err(|_| DAMAGED.to_owned())
-    }))
-    .unwrap_or_else(|_| Err(DAMAGED.into()))
-}
-
-/// Whether a value has no more values and text than are left, and is not nested without end.
-fn fits(v: &LoroValue, left: &mut (u64, u64), depth: usize) -> bool {
-    let mut take = |text: usize| {
-        let after = (left.0.checked_sub(1), left.1.checked_sub(text as u64));
-        let (Some(values), Some(text)) = after else { return false };
-        *left = (values, text);
-        true
-    };
-    if depth > 100 {
-        return false;
-    }
-    match v {
-        LoroValue::String(s) => take(s.len()),
-        LoroValue::Binary(b) => take(b.len()),
-        LoroValue::List(l) => take(0) && l.iter().all(|v| fits(v, left, depth + 1)),
-        LoroValue::Map(m) => {
-            take(0)
-                && m.iter().all(|(k, v)| {
-                    left.1 = left.1.saturating_sub(k.len() as u64);
-                    fits(v, left, depth + 1)
-                })
-        }
-        _ => take(0),
-    }
+        Ok(())
+    })
 }
 
 /// Fields that say where a session worked, in versions that write them down in its document.

@@ -3666,6 +3666,7 @@ mod tests {
                  ALTER TABLE v2_sessions DROP COLUMN import_idempotency_key;
                  ALTER TABLE v2_sessions DROP COLUMN import_revision;
                  DROP TABLE v2_imported_turns;
+                 DROP TABLE v2_imported_blocks;
                  DROP TABLE v2_imported_history;
                  DROP TABLE v2_approvals;
                  DROP TABLE v2_model_list_owner;
@@ -3681,6 +3682,6 @@ mod tests {
         assert_eq!((l.turn.harness.as_deref(), l.turn.runtime_version), (Some("codex"), Some(1)));
         assert_eq!(l.handoff.unwrap().handoff_id, "hf-1");
         assert_eq!(s.import_revision("main").unwrap(), 0);
-        assert!(s.imported_page("main", None).unwrap().is_empty());
+        assert!(crate::handoff::imported_history(&s, "main").unwrap().latest.is_empty());
     }
 }

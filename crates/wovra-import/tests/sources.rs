@@ -9,8 +9,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 use wovra_import::{
-    HostEnv, ImportedBlock, ImportedSession, Limits, Selection, SourceApp, SourceReport, SourceRequest,
-    idempotency_key, read, scan,
+    DocumentReader, HostEnv, ImportedBlock, ImportedSession, Limits, Selection, SourceApp, SourceReport,
+    SourceRequest, idempotency_key, read, scan,
 };
 
 const SECRET: &str = "sk-ant-api03-LEAKLEAKLEAKLEAKLEAK";
@@ -19,6 +19,12 @@ fn dir() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let path = fs::canonicalize(tmp.path()).unwrap();
     (tmp, path)
+}
+
+/// No usual places, and a program that unpacks documents.
+fn host() -> HostEnv {
+    let reader = DocumentReader { program: env!("CARGO_BIN_EXE_wovra-read-document").into(), args: vec![] };
+    HostEnv { document_reader: Some(reader), ..HostEnv::default() }
 }
 
 fn put(path: &Path, text: &str) {
@@ -33,7 +39,7 @@ fn jsonl(rows: &[Value]) -> String {
 fn read_at(app: SourceApp, path: &Path, wanted: &Selection) -> (Vec<ImportedSession>, SourceReport) {
     let mut all = vec![];
     let request = SourceRequest { app, path: Some(path.to_owned()) };
-    let report = read(&request, &HostEnv::default(), wanted, &mut |s| all.push(s));
+    let report = read(&request, &host(), wanted, &mut |s| all.push(s));
     (all, report)
 }
 
@@ -305,6 +311,10 @@ fn codex_logs_of_all_versions_say_the_same() {
         codex_row(
             "response_item",
             json!({ "type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": patch }),
+        ),
+        codex_row(
+            "response_item",
+            json!({ "type": "custom_tool_call_output", "call_id": "c2", "output": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess." }),
         ),
         answer,
     ];
@@ -658,7 +668,7 @@ fn no_credential_gets_out_of_any_part_of_a_session() {
             "r1",
             Some("a1"),
             "user",
-            json!([{ "type": "tool_result", "tool_use_id": "t1", "content": format!("{refresh}\n{pem}") }]),
+            json!([{ "type": "tool_result", "tool_use_id": "t1", "content": format!("{refresh}\n{pem}") }, { "type": "tool_result", "tool_use_id": "t3", "content": "ok" }]),
         ),
         json!({ "type": "ai-title", "aiTitle": format!("Use {SECRET}") }),
     ];
@@ -938,7 +948,7 @@ fn a_lody_document_is_read_whole_or_not_at_all() {
     // Nothing larger than allowed is unpacked, and the others are still read.
     let with = |limits: Limits| {
         let mut ids = vec![];
-        let env = HostEnv { limits, ..HostEnv::default() };
+        let env = HostEnv { limits, ..host() };
         let request = SourceRequest { app: SourceApp::Lody, path: Some(root.clone()) };
         let report = read(&request, &env, &Selection::everything(), &mut |s| ids.push(s.external_id));
         (ids, report.warnings.join("\n"))
@@ -955,6 +965,7 @@ fn a_lody_document_is_read_whole_or_not_at_all() {
         Limits { document_ops: 1, ..Limits::default() },
         Limits { document_values: 5, ..Limits::default() },
         Limits { document_text: 5, ..Limits::default() },
+        Limits { document_memory: 1_000, ..Limits::default() },
     ] {
         assert!(with(limits.clone()).0.is_empty(), "{limits:?}");
     }
@@ -1038,7 +1049,7 @@ fn a_conversation_that_is_too_large_is_skipped_and_the_next_one_read() {
     log[1]["message"]["content"] = json!("y".repeat(20_000));
     put(&root.join("projects/-work-my-app/s0.jsonl"), &jsonl(&log));
     let limits = Limits { rows_bytes: 10_000, log_bytes: 10_000, ..Limits::default() };
-    let env = HostEnv { limits, ..HostEnv::default() };
+    let env = HostEnv { limits, ..host() };
     for (app, kept, skipped) in
         [(SourceApp::Cindy, "c3", "session c1"), (SourceApp::ClaudeCode, "s1", "s0.jsonl")]
     {
@@ -1073,4 +1084,255 @@ fn links_in_a_source_are_not_followed() {
     // The place itself may be one.
     symlink(root.join("away"), root.join("place")).unwrap();
     assert_eq!(all_of(SourceApp::ClaudeCode, &root.join("place/claude")).0.len(), 1);
+}
+
+#[test]
+fn a_document_that_unpacks_to_too_much_is_given_up_and_the_next_one_read() {
+    let (_tmp, root) = dir();
+    let (good, _) = lody_document();
+    let with = |fill: &dyn Fn(&LoroDoc)| {
+        let doc = LoroDoc::new();
+        doc.import(&good).unwrap();
+        fill(&doc);
+        doc.commit();
+        doc.export(loro::ExportMode::Snapshot).unwrap()
+    };
+    const MB: usize = 1024 * 1024;
+    // One operation, and packed as good as nothing.
+    let text = with(&|d| d.get_map("m").insert("x", "a".repeat(80 * MB)).unwrap());
+    assert!(text.len() < MB, "{}", text.len());
+    // Names of fields are text as well, also of those that have none.
+    let keys = with(&|d| {
+        for n in 0..40 {
+            d.get_map("m").insert(&format!("{n}{}", "k".repeat(50_000)), loro::LoroValue::Null).unwrap();
+        }
+    });
+    let deep = with(&|d| {
+        let mut v = loro::LoroValue::Null;
+        for _ in 0..300 {
+            v = loro::LoroValue::List(vec![v].into());
+        }
+        d.get_map("m").insert("x", v).unwrap();
+    });
+    let docs: [(&str, &[u8]); 5] = [
+        ("session-a", &good),
+        ("session-b-text", &text),
+        ("session-c-keys", &keys),
+        ("session-d-deep", &deep),
+        ("session-z", &good),
+    ];
+    lody_repository(&root, &docs, &[]);
+    let request = SourceRequest { app: SourceApp::Lody, path: Some(root) };
+    let with = |limits: Limits| {
+        let mut ids = vec![];
+        let env = HostEnv { limits, ..host() };
+        let report = read(&request, &env, &Selection::everything(), &mut |s| ids.push(s.external_id));
+        (ids, report.warnings.join("\n"))
+    };
+    // Ended while it is being unpacked, long before it is there as a whole.
+    let memory = 40 * MB as u64;
+    let (ids, warned) =
+        with(Limits { document_memory: memory, document_text: MB as u64, ..Limits::default() });
+    assert_eq!(ids, ["a", "z"], "{warned}");
+    assert!(warned.contains("session b-text: its document needs too much memory"), "{warned}");
+    assert!(warned.contains("session c-keys: its document is too large"), "{warned}");
+    // By what is in it, with memory for all of it.
+    let (ids, warned) = with(Limits { document_text: MB as u64, ..Limits::default() });
+    assert_eq!(ids, ["a", "z"], "{warned}");
+    assert!(warned.contains("session b-text: its document is too large"), "{warned}");
+    // By time: the process does not go on for longer.
+    let began = std::time::Instant::now();
+    let (ids, warned) = with(Limits { document_ms: 0, ..Limits::default() });
+    assert!(ids.is_empty() && warned.contains("takes too long"), "{ids:?} {warned}");
+    assert!(began.elapsed() < Duration::from_secs(20));
+    // Without a program for it nothing is unpacked here instead.
+    let mut n = 0;
+    let report = read(&request, &HostEnv::default(), &Selection::everything(), &mut |_| n += 1);
+    assert!(n == 0 && report.warnings[0].contains("no program"), "{:?}", report.warnings);
+}
+
+#[test]
+fn one_entry_that_is_too_large_costs_that_entry_only() {
+    let (_tmp, root) = dir();
+    let conn = cindy(&root.join("cindy-me.db"));
+    let titles = |id: &str, bytes: usize| {
+        conn.execute("UPDATE sessions SET title = ?1 WHERE id = ?2", rusqlite::params!["t".repeat(bytes), id])
+            .unwrap()
+    };
+    assert_eq!(titles("c1", 3 * 1024 * 1024), 1);
+    let request = SourceRequest { app: SourceApp::Cindy, path: Some(root.clone()) };
+    let with = |limits: Limits, wanted: Selection| {
+        let mut ids = vec![];
+        let env = HostEnv { limits, ..host() };
+        let report = read(&request, &env, &wanted, &mut |s| ids.push(s.external_id));
+        (ids, report.warnings.join("\n"))
+    };
+    let (ids, warned) = with(Limits::default(), Selection::everything());
+    assert_eq!(ids, ["c3"]);
+    assert!(warned.contains("session c1") && warned.contains("too large"), "{warned}");
+    // One that was asked for is there, whatever is wrong with the others.
+    let c3 = Selection { external_ids: ["c3".into()].into(), ..Selection::default() };
+    assert_eq!(with(Limits::default(), c3), (vec!["c3".into()], String::new()));
+
+    // Rows without anything in them are not free.
+    titles("c1", 3);
+    let insert = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+                  INSERT INTO messages (id, session_id, role, content, created_at) SELECT 'n' || i, 'c1', '', '', 1 FROM n";
+    conn.execute(insert, []).unwrap();
+    let (ids, warned) = with(Limits { rows_bytes: 1_000_000, ..Limits::default() }, Selection::everything());
+    assert_eq!(ids, ["c3"]);
+    assert!(warned.contains("session c1: it is too large"), "{warned}");
+    let (ids, warned) = with(Limits { list_rows: 1, ..Limits::default() }, Selection::everything());
+    assert!(ids.len() <= 1 && warned.contains("only its first 1 entries"), "{ids:?} {warned}");
+}
+
+#[test]
+fn a_lody_id_that_is_too_long_is_not_even_read() {
+    let (_tmp, root) = dir();
+    let (snapshot, _) = lody_document();
+    let long = format!("session-{}", "x".repeat(2 * 1024 * 1024));
+    lody_repository(&root, &[(&long, &snapshot), ("session-ok", &snapshot)], &[(&long, &snapshot)]);
+    let (all, report) = all_of(SourceApp::Lody, &root);
+    assert_eq!(all.iter().map(|s| s.external_id.as_str()).collect::<Vec<_>>(), ["ok"]);
+    for table in ["docs", "doc_updates"] {
+        let warned = format!("{table}: 1 entries have an ID that is too long");
+        assert!(report.warnings.iter().any(|w| w.contains(&warned)), "{:?}", report.warnings);
+    }
+}
+
+#[test]
+fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
+    let patch =
+        |file: &str| format!("*** Begin Patch\n*** Update File: {file}\n@@\n-old\n+new\n*** End Patch\n");
+    let response = |v: Value| codex_row("response_item", v);
+    let said = |role: &str, text: &str| {
+        response(json!({ "type": "message", "role": role, "content": [{ "type": "text", "text": text }] }))
+    };
+    let shell = |id: &str, file: &str| {
+        let command = json!({ "command": ["apply_patch", patch(file)] }).to_string();
+        response(json!({ "type": "function_call", "call_id": id, "name": "shell", "arguments": command }))
+    };
+    let custom = |id: &str, file: &str| {
+        response(
+            json!({ "type": "custom_tool_call", "call_id": id, "name": "apply_patch", "input": patch(file) }),
+        )
+    };
+    let output = |id: &str, output: Value| {
+        response(json!({ "type": "function_call_output", "call_id": id, "output": output }))
+    };
+    let code = |n: i64| json!(json!({ "output": "x", "metadata": { "exit_code": n } }).to_string());
+    let turn = |id: &str| codex_row("event_msg", json!({ "type": "task_started", "turn_id": id }));
+    let (_tmp, root) = dir();
+    let read = |rows: &[Value]| {
+        put(&root.join(ROLLOUT), &jsonl(&[&[codex_meta()], rows].concat()));
+        all_of(SourceApp::Codex, &root).0.remove(0)
+    };
+
+    // Only what the model got, as old logs have it. All ways to say no.
+    let refusals = [
+        code(1),
+        json!("Exit code: 1\nWall time: 0 seconds\nOutput:\nInvalid patch"),
+        json!("Process exited with code 2\nOutput:\nx"),
+        json!("apply_patch verification failed: Failed to find expected lines"),
+        json!("patch rejected by user"),
+        json!("aborted by user after 3.1s"),
+        json!({ "success": false, "content": "no" }),
+    ];
+    for no in refusals {
+        for call in [shell("c1", "a.rs"), custom("c1", "a.rs")] {
+            let s = read(&[said("user", "q"), call, output("c1", no.clone()), said("assistant", "a")]);
+            assert_eq!(shown(&s, 0), ["user: q", "assistant: a"], "{no}");
+        }
+    }
+    for yes in [code(0), json!("Exit code: 0\nOutput:\nExit code: 1"), json!("Done! error: none")] {
+        let s = read(&[said("user", "q"), shell("c1", "a.rs"), output("c1", yes), said("assistant", "a")]);
+        assert_eq!(shown(&s, 0), ["user: q", "a.rs +1 -1", "assistant: a"]);
+    }
+    // Another place that knows better, whatever is said first.
+    let ended = codex_row(
+        "event_msg",
+        json!({ "type": "patch_apply_end", "call_id": "c1", "success": true, "changes": { "a.rs": { "content": "x" } } }),
+    );
+    let s =
+        read(&[said("user", "q"), shell("c1", "a.rs"), ended, output("c1", code(1)), said("assistant", "a")]);
+    assert_eq!(shown(&s, 0), ["user: q", "assistant: a"]);
+    // Nobody knows, and the engine went on.
+    let s = read(&[said("user", "q"), shell("c1", "a.rs"), said("assistant", "a")]);
+    assert_eq!(shown(&s, 0), ["user: q", "assistant: a"]);
+    assert!(s.warnings[0].contains("nothing says what came of 1 calls"), "{:?}", s.warnings);
+
+    // IDs that begin anew in every turn, with names of the turns and without.
+    for named in [true, false] {
+        let begin = |n: usize| {
+            if named {
+                turn(&format!("T{n}"))
+            } else {
+                codex_row("event_msg", json!({ "type": "task_started" }))
+            }
+        };
+        let answer = |text: &str| {
+            let mut a = said("assistant", text);
+            a["payload"]["id"] = json!("msg_1");
+            a
+        };
+        let s = read(&[
+            begin(1),
+            said("user", "q1"),
+            shell("call_1", "one.rs"),
+            output("call_1", code(1)),
+            answer("first"),
+            begin(2),
+            said("user", "q2"),
+            shell("call_1", "two.rs"),
+            output("call_1", code(0)),
+            answer("second"),
+            begin(3),
+            said("user", "q3"),
+            shell("call_1", "three.rs"),
+            output("call_1", code(9)),
+            answer("third"),
+        ]);
+        assert_eq!(shown(&s, 0), ["user: q1", "assistant: first"], "{named}");
+        assert_eq!(shown(&s, 1), ["user: q2", "two.rs +1 -1", "assistant: second"], "{named}");
+        assert_eq!(shown(&s, 2), ["user: q3", "assistant: third"], "{named}");
+    }
+
+    // Two at once, read while the first is still at work: what is there only grows at its end.
+    let ls = response(
+        json!({ "type": "function_call", "call_id": "c2", "name": "shell", "arguments": "{\"command\":[\"ls\"]}" }),
+    );
+    let mut rows = vec![said("user", "q"), shell("c1", "a.rs"), ls, output("c2", code(0))];
+    assert_eq!(shown(&read(&rows), 0), ["user: q"]);
+    rows.push(output("c1", code(0)));
+    assert_eq!(shown(&read(&rows), 0), ["user: q", "a.rs +1 -1", "shell(ls) = x Some(false)"]);
+}
+
+#[test]
+fn a_failed_edit_changed_nothing_in_any_source() {
+    let (_tmp, root) = dir();
+    let edit = |id: &str, file: &str| json!({ "type": "tool_use", "id": id, "name": "Edit", "input": { "file_path": file, "old_string": "a", "new_string": "b" } });
+    let result = |id: &str, failed: bool| json!({ "type": "tool_result", "tool_use_id": id, "content": "x", "is_error": failed });
+    let log = [
+        claude_row("u", None, "user", json!("q")),
+        claude_row("a", Some("u"), "assistant", json!([edit("t1", "no.rs"), edit("t2", "yes.rs")])),
+        claude_row("r", Some("a"), "user", json!([result("t1", true), result("t2", false)])),
+        claude_row("z", Some("r"), "assistant", json!([{ "type": "text", "text": "a" }])),
+    ];
+    put(&root.join("projects/-x/s.jsonl"), &jsonl(&log));
+    let s = all_of(SourceApp::ClaudeCode, &root).0.remove(0);
+    assert_eq!(shown(&s, 0), ["user: q", "yes.rs +1 -1", "assistant: a"]);
+
+    let diff = |file: &str, status: Value| json!({ "type": "tool_call", "status": status, "content": [{ "type": "diff", "path": file, "oldText": "a", "newText": "b" }] });
+    let items = [
+        diff("no.rs", json!("failed")),
+        diff("yes.rs", json!("completed")),
+        diff("old.rs", json!(null)),
+        diff("later.rs", json!("in_progress")),
+    ];
+    let export = root.join("export.json");
+    let v = json!({ "sessions": [{ "id": "e", "messages": [{ "role": "user", "content": "q" }, { "role": "assistant", "content": items }] }] });
+    put(&export, &v.to_string());
+    let shown = shown(&all_of(SourceApp::Lody, &export).0[0], 0).join("\n");
+    assert!(shown.contains("yes.rs +1 -1") && shown.contains("old.rs +1 -1"), "{shown}");
+    assert!(!shown.contains("no.rs +") && !shown.contains("later.rs"), "{shown}");
 }
