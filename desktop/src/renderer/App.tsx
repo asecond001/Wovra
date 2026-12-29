@@ -554,9 +554,6 @@ export function App() {
   const waitingElsewhere = pending.filter((g) => g.id !== summary?.id);
   const waitingTotal =
     (overview?.pending_graph_total ?? 0) - (pending.length - waitingElsewhere.length);
-  const identity =
-    `wovrad PID ${ping?.pid ?? "—"} · 账户 ${ping?.accountId ?? "未核验"}` +
-    ` · 工作区 ${ping?.workspace ?? "未核验"}${pairedRemote ? " · paired-remote" : ""}`;
   const toApprove = waitingElsewhere.filter((g) => pendingBinding(g)).length;
 
   const tabBadge = (tab: PanelRef) => (tab.panel_type === "memory" ? pendingProposals : 0);
@@ -708,21 +705,10 @@ export function App() {
           <BrandMark />
           <strong className="brand-name">Wovra</strong>
           {pairedRemote && <span className="brand-mode">远端 Home 副本</span>}
-          <span
-            className="host-trust-badge host-identity"
-            data-daemon-role={ping?.daemonRoleMode ?? undefined}
-            title={identity}
-          >
-            <span
-              className={`host-dot ${
-                connectionError ? "host-dot-error" : connected ? "host-dot-ok" : "host-dot-wait"
-              }`}
-            />
-            <span className="host-identity-main">工作区 {ping?.workspace ?? "未核验"}</span>
-            <span className="host-identity-part">账户 {ping?.accountId ?? "未核验"}</span>
-            <span className="host-identity-part">wovrad PID {ping?.pid ?? "—"}</span>
-            {pairedRemote && <span className="host-identity-part">paired-remote</span>}
-          </span>
+          <HostIdentity
+            ping={ping}
+            link={connectionError ? "error" : connected ? "ok" : "wait"}
+          />
           {!pairedRemote && overview && (
             <span className={`state-pill engine-pill ${overview.codex.available ? "ok" : "danger"}`}>
               Codex {overview.codex.available ? (overview.codex.version ?? "ready") : "offline"}
@@ -782,115 +768,117 @@ export function App() {
         )}
       </header>
 
-      <HostUpdateBar
-        state={updaterState}
-        busy={updaterBusy}
-        onCheck={() => void checkForUpdates()}
-        onDownload={() => void downloadUpdate()}
-        onInstall={(force) => void installUpdate(force)}
-        onDefer={() =>
-          setUpdaterState((prev) =>
-            prev ? { ...prev, blockedByActiveTasks: false, activeTasks: [] } : prev
-          )
-        }
-      />
+      <div className="host-stack" data-host="stack">
+        <HostUpdateBar
+          state={updaterState}
+          busy={updaterBusy}
+          onCheck={() => void checkForUpdates()}
+          onDownload={() => void downloadUpdate()}
+          onInstall={(force) => void installUpdate(force)}
+          onDefer={() =>
+            setUpdaterState((prev) =>
+              prev ? { ...prev, blockedByActiveTasks: false, activeTasks: [] } : prev
+            )
+          }
+        />
 
-      {connectionError && (
-        <HostAlert tone="error" name="connection">
-          <strong>与 wovrad 的连接不可用</strong>
-          <span>{connectionError}</span>
-        </HostAlert>
-      )}
-      {fleet && (fleet.home_mode === "restored_read_only" || fleet.home_mode === "sealed") && (
-        <HostAlert
-          tone={fleet.home_mode === "sealed" ? "error" : "warn"}
-          name="m3-global-home-mode"
-        >
-          <strong data-m3-global-mode={fleet.home_mode}>
-            {fleet.home_mode === "sealed"
-              ? "Home 已封存（Sealed）— 全局禁止派发新任务与写入状态"
-              : "Home 处于恢复只读模式（RestoredReadOnly）— 全局禁止派发新任务"}
-          </strong>
-          <span>
-            {fleet.home_mode === "sealed"
-              ? "当前 Home 已永久封存，仅可只读查看历史与备份。"
-              : fleet.old_home_id && fleet.old_home_epoch !== null
-                ? `恢复来源: ${fleet.old_home_id} (epoch ${fleet.old_home_epoch})。请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。`
-                : "请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。"}
-          </span>
-          {!pairedRemote && (
+        {connectionError && (
+          <HostAlert tone="error" name="connection">
+            <strong>与 wovrad 的连接不可用</strong>
+            <span>{connectionError}</span>
+          </HostAlert>
+        )}
+        {fleet && (fleet.home_mode === "restored_read_only" || fleet.home_mode === "sealed") && (
+          <HostAlert
+            tone={fleet.home_mode === "sealed" ? "error" : "warn"}
+            name="m3-global-home-mode"
+          >
+            <strong data-m3-global-mode={fleet.home_mode}>
+              {fleet.home_mode === "sealed"
+                ? "Home 已封存（Sealed）— 全局禁止派发新任务与写入状态"
+                : "Home 处于恢复只读模式（RestoredReadOnly）— 全局禁止派发新任务"}
+            </strong>
+            <span>
+              {fleet.home_mode === "sealed"
+                ? "当前 Home 已永久封存，仅可只读查看历史与备份。"
+                : fleet.old_home_id && fleet.old_home_epoch !== null
+                  ? `恢复来源: ${fleet.old_home_id} (epoch ${fleet.old_home_epoch})。请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。`
+                  : "请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。"}
+            </span>
+            {!pairedRemote && (
+              <button
+                className="host-secondary"
+                data-action="m3-open-fleet"
+                onClick={() => {
+                  setLeftTab("fleet");
+                  showPanel("buddies");
+                }}
+              >
+                前往多机与备份
+              </button>
+            )}
+          </HostAlert>
+        )}
+        {layoutError && (
+          <HostAlert tone="warn" name="safe-mode">
+            <strong>布局配置无效，已进入安全模式</strong>
+            <span>{layoutError}</span>
             <button
               className="host-secondary"
-              data-action="m3-open-fleet"
-              onClick={() => {
-                setLeftTab("fleet");
-                showPanel("buddies");
-              }}
+              onClick={() => chooseLayout(overview?.layout_presets[0] ?? SAFE_LAYOUT)}
             >
-              前往多机与备份
+              用默认布局替换
             </button>
-          )}
-        </HostAlert>
-      )}
-      {layoutError && (
-        <HostAlert tone="warn" name="safe-mode">
-          <strong>布局配置无效，已进入安全模式</strong>
-          <span>{layoutError}</span>
-          <button
-            className="host-secondary"
-            onClick={() => chooseLayout(overview?.layout_presets[0] ?? SAFE_LAYOUT)}
-          >
-            用默认布局替换
-          </button>
-        </HostAlert>
-      )}
-      {themeError && (
-        <HostAlert tone="warn" name="theme">
-          <strong>主题不可用，已使用内置配色</strong>
-          <span>{themeError}</span>
-        </HostAlert>
-      )}
-      {overview && summary && (
-        <HostApprovalBar
-          summary={summary}
-          detail={detail}
-          target={{
-            account: overview.account_id,
-            repoIdentity: overview.repo_identity,
-            repoPath: overview.workspace_dir,
-          }}
-          review={review}
-          busy={graphBusy}
-          onApprove={(binding) => void integrate(summary.id, binding)}
-          onInspect={() => {
-            if (!candidate?.candidate_id) return;
-            const source: DiffSource = {
-              title: `合并候选 ${candidate.candidate_sha?.slice(0, 12) ?? ""}`,
-              text: candidate.diff,
-              state: candidate.diff_truncated ? "preview" : "complete",
-              totalBytes: candidate.diff_total_bytes,
-              target: { graphId: summary.id, candidateId: candidate.candidate_id },
-            };
-            openDiff(source);
-            // Approving needs the whole diff, so do not wait for a second click.
-            if (candidate.diff_truncated) void loadFullDiff(source);
-          }}
-        />
-      )}
-      {waitingElsewhere.length > 0 && (
-        <HostAlert tone="pending" name="waiting">
-          <span>
-            另有 {waitingTotal} 个任务图等待处理
-            {toApprove > 0 && `，其中 ${toApprove} 个等待批准`}
-          </span>
-          <button
-            className="host-secondary"
-            onClick={() => setSelectedGraphId(waitingElsewhere[0].id)}
-          >
-            查看
-          </button>
-        </HostAlert>
-      )}
+          </HostAlert>
+        )}
+        {themeError && (
+          <HostAlert tone="warn" name="theme">
+            <strong>主题不可用，已使用内置配色</strong>
+            <span>{themeError}</span>
+          </HostAlert>
+        )}
+        {overview && summary && (
+          <HostApprovalBar
+            summary={summary}
+            detail={detail}
+            target={{
+              account: overview.account_id,
+              repoIdentity: overview.repo_identity,
+              repoPath: overview.workspace_dir,
+            }}
+            review={review}
+            busy={graphBusy}
+            onApprove={(binding) => void integrate(summary.id, binding)}
+            onInspect={() => {
+              if (!candidate?.candidate_id) return;
+              const source: DiffSource = {
+                title: `合并候选 ${candidate.candidate_sha?.slice(0, 12) ?? ""}`,
+                text: candidate.diff,
+                state: candidate.diff_truncated ? "preview" : "complete",
+                totalBytes: candidate.diff_total_bytes,
+                target: { graphId: summary.id, candidateId: candidate.candidate_id },
+              };
+              openDiff(source);
+              // Approving needs the whole diff, so do not wait for a second click.
+              if (candidate.diff_truncated) void loadFullDiff(source);
+            }}
+          />
+        )}
+        {waitingElsewhere.length > 0 && (
+          <HostAlert tone="pending" name="waiting">
+            <span>
+              另有 {waitingTotal} 个任务图等待处理
+              {toApprove > 0 && `，其中 ${toApprove} 个等待批准`}
+            </span>
+            <button
+              className="host-secondary"
+              onClick={() => setSelectedGraphId(waitingElsewhere[0].id)}
+            >
+              查看
+            </button>
+          </HostAlert>
+        )}
+      </div>
 
       <LayoutTree
         layout={pairedRemote ? PAIRED_LAYOUT : layout}
@@ -912,6 +900,70 @@ function BrandMark() {
       <rect width="22" height="22" rx="6.5" />
       <path d="M5.5 7.5 8.25 14.5 11 8.75l2.75 5.75 2.75-7" />
     </svg>
+  );
+}
+
+/**
+ * What this window is connected to. The pill gives up its details when space is short, so it
+ * opens a card with all of them, by mouse or keyboard.
+ */
+function HostIdentity({ ping, link }: { ping: PingInfo | null; link: "ok" | "wait" | "error" }) {
+  const [open, setOpen] = useState(false);
+  const pill = useRef<HTMLButtonElement>(null);
+  const workspace = ping?.workspace ?? "未核验";
+  const account = ping?.accountId ?? "未核验";
+  const pid = ping?.pid ?? "—";
+  return (
+    <div
+      className="host-identity-anchor"
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !open) return;
+        setOpen(false);
+        pill.current?.focus();
+      }}
+    >
+      <button
+        ref={pill}
+        type="button"
+        className="host-trust-badge host-identity"
+        data-daemon-role={ping?.daemonRoleMode ?? undefined}
+        aria-expanded={open}
+        aria-controls="host-identity-card"
+        title="查看完整连接身份"
+        onClick={() => setOpen((cur) => !cur)}
+      >
+        <span className={`host-dot host-dot-${link}`} />
+        <span className="host-identity-main">工作区 {workspace}</span>
+        <span className="host-identity-part">账户 {account}</span>
+        <span className="host-identity-part">wovrad PID {pid}</span>
+        {ping?.daemonRoleMode === "paired-remote" && (
+          <span className="host-identity-part">paired-remote</span>
+        )}
+      </button>
+      {/* Focusable, so selecting text in it does not close it. */}
+      <div
+        id="host-identity-card"
+        className="host-identity-card"
+        role="group"
+        aria-label="连接身份"
+        tabIndex={-1}
+        hidden={!open}
+      >
+        <dl className="host-binding">
+          <dt>工作区</dt>
+          <dd>{workspace}</dd>
+          <dt>账户</dt>
+          <dd>{account}</dd>
+          <dt>wovrad PID</dt>
+          <dd>{pid}</dd>
+          <dt>运行模式</dt>
+          <dd>{ping?.daemonRoleMode ?? "未报告"}</dd>
+        </dl>
+      </div>
+    </div>
   );
 }
 

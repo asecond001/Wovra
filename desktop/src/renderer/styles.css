@@ -81,7 +81,7 @@ button.primary {
   font-weight: 600;
 }
 
-button.primary:hover:not(:disabled) {
+button.primary:where(:hover:not(:disabled)) {
   background: var(--accent-solid-hover);
   border-color: var(--accent-solid-hover);
 }
@@ -92,7 +92,7 @@ button.danger {
   color: var(--danger-text);
 }
 
-button.danger:hover:not(:disabled) {
+button.danger:where(:hover:not(:disabled)) {
   background: var(--danger-soft);
   border-color: var(--danger-text);
 }
@@ -103,7 +103,7 @@ button.ghost {
   color: var(--fg-muted);
 }
 
-button.ghost:hover:not(:disabled) {
+button.ghost:where(:hover:not(:disabled)) {
   background: var(--surface-hover);
   color: var(--fg-primary);
 }
@@ -375,13 +375,52 @@ textarea,
   font-variant-numeric: tabular-nums;
 }
 
-.host-identity {
-  display: flex;
-  align-items: center;
+.host-identity-anchor {
+  position: relative;
   min-width: 0;
-  max-width: 560px;
+  color: #cfe6fb;
+  font: 500 11px/16px system-ui, -apple-system, sans-serif;
+}
+
+button.host-identity {
+  gap: 0;
+  justify-content: flex-start;
+  min-height: 24px;
+  max-width: min(560px, 100%);
   padding: 3px 11px 3px 9px;
   white-space: nowrap;
+  transition: none;
+}
+
+button.host-identity:hover,
+button.host-identity[aria-expanded="true"] {
+  background: #1b3650;
+  border-color: #58a6ff;
+}
+
+button.host-identity:active {
+  background: #0d1f31;
+}
+
+button.host-identity:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 2px;
+}
+
+.host-identity-card {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 20;
+  width: max-content;
+  max-width: min(420px, 80vw);
+  padding: 12px 16px;
+  background: #0d1b2a;
+  color: #f0f6fc;
+  border: 1px solid #5f7f9f;
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  outline: none;
 }
 
 .host-identity-main {
@@ -444,6 +483,32 @@ textarea,
 
 .host-alert strong {
   font-weight: 600;
+}
+
+/* All strips share one height, so that together they cannot push the workbench away. */
+.host-stack {
+  flex-shrink: 0;
+  max-height: min(38vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #0d1b2a;
+  color: #f0f6fc;
+  font: 12.5px/1.5 system-ui, -apple-system, sans-serif;
+}
+
+.host-stack > .host-alert {
+  max-height: none;
+  overflow: visible;
+}
+
+/* Form controls and scrollbars inside a host surface are drawn dark under every theme. */
+.host-stack,
+.host-alert,
+.host-update-bar,
+.host-note,
+.host-pre,
+.host-identity-card {
+  color-scheme: dark;
 }
 
 .host-ok {
@@ -541,8 +606,14 @@ textarea,
   flex-basis: 100%;
 }
 
+/* Not sticky: approving must not be offered while the binding above it is scrolled away. */
 .host-alert[data-host="approval"] > .host-actions {
   justify-content: flex-end;
+}
+
+/* Output above an open approval stays short, so the approval is on screen with it. */
+.host-stack .host-pre {
+  max-height: 64px;
 }
 
 .host-block-reason {
@@ -565,6 +636,63 @@ textarea,
   margin: 3px 0 0;
 }
 
+/* Any button placed inside a host surface, whatever class it brings along. */
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button {
+  min-height: 30px;
+  padding: 4px 14px;
+  background: #1b2f45;
+  color: #ffffff;
+  border: 1px solid #5f7f9f;
+  border-radius: 8px;
+  font: 500 12.5px/1.4 system-ui, -apple-system, sans-serif;
+  transition: none;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button:hover:not(:disabled) {
+  background: #264260;
+  border-color: #8aa9c8;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button:active:not(:disabled) {
+  background: #14263a;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button.primary {
+  background: #1d5fd0;
+  border-color: #8fbcff;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button.primary:hover:not(:disabled) {
+  background: #1953b8;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button.danger {
+  background: #b3261e;
+  border-color: #ff9d97;
+  font-weight: 600;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button.danger:hover:not(:disabled) {
+  background: #c5332a;
+  border-color: #ffc9c5;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button.danger:active:not(:disabled) {
+  background: #8f1d17;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+:is(.host-stack, .host-alert, .host-update-bar, .host-note) button:disabled {
+  background: #3a4a5b;
+  color: #c9d4df;
+  border-color: #3a4a5b;
+  opacity: 1;
+}
+
 button.host-approve,
 button.host-secondary {
   min-height: 30px;
@@ -573,7 +701,7 @@ button.host-secondary {
   transition: none;
 }
 
-button.host-approve {
+button.host-approve.host-approve {
   background: #ffffff;
   color: #0b2545;
   border: 2px solid #58a6ff;
@@ -588,7 +716,9 @@ button.host-secondary {
 }
 
 /* Hovering must not change what the approval button looks like, only frame it. */
-button.host-approve:hover:not(:disabled) {
+button.host-approve.host-approve:is(:hover, :active):not(:disabled) {
+  background: #ffffff;
+  border-color: #58a6ff;
   box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.35);
 }
 
@@ -597,13 +727,17 @@ button.host-secondary:hover:not(:disabled) {
   border-color: #8aa9c8;
 }
 
+button.host-secondary:active:not(:disabled) {
+  background: #14263a;
+}
+
 button.host-approve:focus-visible,
 button.host-secondary:focus-visible {
   outline: 2px solid #ffffff;
   outline-offset: 2px;
 }
 
-button.host-approve:disabled,
+button.host-approve.host-approve:disabled,
 button.host-secondary:disabled {
   background: #3a4a5b;
   color: #c9d4df;
@@ -664,24 +798,98 @@ button.host-secondary:disabled {
 /* Theme text and inputs placed inside a host surface follow the host colors. */
 .host-alert .meta {
   color: inherit;
+  font-family: ui-monospace, Menlo, monospace;
 }
 
-.host-alert input,
-.host-alert textarea,
-.host-alert select {
+:is(.host-stack, .host-alert) :is(input, textarea, select) {
   background: #0a1522;
   color: #ffffff;
-  border-color: #5f7f9f;
+  border: 1px solid #5f7f9f;
+  border-radius: 8px;
   accent-color: #58a6ff;
+  transition: none;
 }
 
-.host-alert :is(input, textarea, select):focus {
+:is(.host-stack, .host-alert) :is(input, textarea, select):hover {
+  border-color: #8aa9c8;
+}
+
+:is(.host-stack, .host-alert) :is(input[type="checkbox"], input[type="radio"]):focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+:is(.host-stack, .host-alert) :is(input, textarea, select):focus {
   border-color: #58a6ff;
   box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.35);
 }
 
 .host-alert ::placeholder {
   color: #a9bccf;
+}
+
+:is(
+    .host-stack,
+    .host-alert,
+    .host-pre,
+    .host-identity-anchor,
+    .host-stack *,
+    .host-alert *,
+    .host-identity-anchor *
+  )::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+:is(
+    .host-stack,
+    .host-alert,
+    .host-pre,
+    .host-identity-anchor,
+    .host-stack *,
+    .host-alert *,
+    .host-identity-anchor *
+  )::-webkit-scrollbar-track {
+  background: #0a1522;
+}
+
+:is(
+    .host-stack,
+    .host-alert,
+    .host-pre,
+    .host-identity-anchor,
+    .host-stack *,
+    .host-alert *,
+    .host-identity-anchor *
+  )::-webkit-scrollbar-thumb {
+  background: #8aa9c8;
+  background-clip: padding-box;
+  border: 3px solid transparent;
+  border-radius: 999px;
+}
+
+:is(
+    .host-stack,
+    .host-alert,
+    .host-pre,
+    .host-identity-anchor,
+    .host-stack *,
+    .host-alert *,
+    .host-identity-anchor *
+  )::-webkit-scrollbar-thumb:hover {
+  background-color: #c4d8ec;
+}
+
+:is(
+    .host-stack,
+    .host-alert,
+    .host-pre,
+    .host-identity-anchor,
+    .host-stack *,
+    .host-alert *,
+    .host-identity-anchor *
+  )::-webkit-scrollbar-corner {
+  background: #0a1522;
 }
 
 /* Host-owned auto-updater bar (fixed high-contrast colors, immune to theme.json) */
@@ -702,8 +910,7 @@ button.host-secondary:disabled {
   margin-left: auto;
 }
 
-.host-update-bar button.host-approve,
-.host-update-bar button.host-secondary {
+.host-update-bar.host-update-bar button {
   min-height: 26px;
   padding: 2px 12px;
   font-size: 12px;
@@ -1562,13 +1769,39 @@ summary {
     padding-bottom: 8px;
   }
 
-  .composer-dock:not(:has(.follow-up)) {
-    flex-direction: row;
+  .session-toolbar {
+    height: 32px;
+  }
+
+  .composer-dock {
+    flex-flow: row wrap;
     align-items: center;
   }
 
+  /* The target takes a line of its own above the text. */
+  .follow-up {
+    margin: 6px 8px 0;
+  }
+
+  .follow-up + textarea {
+    min-height: 34px;
+    padding-block: 5px;
+  }
+
+  .composer-dock:has(.follow-up)::before {
+    content: "";
+    order: 1;
+    flex-basis: 100%;
+  }
+
+  .composer-dock textarea,
+  .composer-row {
+    order: 2;
+  }
+
   .composer-dock textarea {
-    flex: 1;
+    flex: 1 1 0;
+    width: auto;
     min-height: 40px;
     max-height: 64px;
     padding: 8px 14px;
@@ -1910,6 +2143,86 @@ summary {
 
   .select-wrap select {
     max-width: 130px;
+  }
+}
+
+/*
+ * Short windows: the host strips, the conversation and the terminal all have to keep their
+ * controls in view down to the minimum window size.
+ */
+@media (max-height: 680px) {
+  .topbar {
+    height: 40px;
+  }
+
+  .host-stack {
+    max-height: min(32vh, 175px);
+  }
+
+  .host-stack > .host-alert {
+    gap: 3px 12px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+    line-height: 1.4;
+  }
+
+  .host-stack > .host-update-bar {
+    padding-top: 3px;
+    padding-bottom: 3px;
+  }
+
+  .host-stack .host-binding {
+    row-gap: 1px;
+  }
+
+  .host-stack .host-binding dd {
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .host-stack.host-stack button {
+    min-height: 26px;
+    padding: 2px 12px;
+    font-size: 12px;
+  }
+
+  .tabbar {
+    height: 34px;
+  }
+
+  .tabbar button {
+    height: 33px;
+  }
+
+  .split-vertical > .split-cell {
+    min-height: 88px;
+  }
+
+  .split-vertical > .split-cell:has([data-input="composer"]) {
+    min-height: 200px;
+  }
+
+  .terminal-bar {
+    padding: 2px 12px;
+  }
+
+  .terminal-out {
+    padding: 4px 14px;
+  }
+
+  .terminal-input-row {
+    padding: 3px 8px 3px 14px;
+  }
+
+  .status-strip {
+    max-height: 40px;
+    padding: 2px 12px;
+  }
+}
+
+@media (max-height: 680px) and (min-width: 860px) {
+  .host-alert[data-host="approval"] > .host-binding {
+    grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
   }
 }
 
