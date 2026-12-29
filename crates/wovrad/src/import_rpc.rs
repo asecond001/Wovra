@@ -2759,7 +2759,7 @@ mod tests {
         // What is only said to be done in the next turn is of the turn it was done in.
         let event = json!({ "type": "patch_apply_end", "turn_id": "T1", "call_id": "c1", "success": true, "changes": { "one.rs": { "content": "x" } } });
         let item = json!({ "type": "item_completed", "turn_id": "T1", "item": { "type": "FileChange", "id": "c1", "status": "completed", "changes": [{ "path": "one.rs", "kind": { "type": "add" }, "diff": "x" }] } });
-        for late in [event, item] {
+        for late in [event.clone(), item.clone()] {
             let w = world();
             let out = w.codex(&[
                 turn("T1"),
@@ -2777,6 +2777,23 @@ mod tests {
             assert_eq!(w.texts(id), ["first", "one\n(files changed: one.rs)", "second", "two"]);
             let history = json!(crate::handoff::imported_history(&w.store, id).unwrap()).to_string();
             assert!(history.contains("one.rs") && !history.contains("two.rs"), "{history}");
+        }
+        // The same if only a message has said which turn it was, with the call and without it.
+        for (late, has_call) in [(&event, true), (&event, false), (&item, true), (&item, false)] {
+            let w = world();
+            let mut rows = vec![turn(""), of("T1", said("user", "first"))];
+            rows[0]["payload"]["turn_id"] = Value::Null;
+            rows.extend(has_call.then(|| patch("c1", "one.rs")));
+            rows.extend([
+                said("assistant", "one"),
+                turn("T2"),
+                said("user", "second"),
+                json!({ "type": "event_msg", "payload": late }),
+                said("assistant", "two"),
+            ]);
+            let out = w.codex(&rows);
+            let id = out["sessions"][0]["session_id"].as_str().unwrap();
+            assert_eq!(w.texts(id), ["first", "one\n(files changed: one.rs)", "second", "two"]);
         }
     }
 

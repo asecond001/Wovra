@@ -116,6 +116,8 @@ enum What {
     Result {
         text: String,
         failed: Option<bool>,
+        /// It is in the same line as its call, which is the entry before.
+        is_own: bool,
     },
     /// Of files. None if the change was refused.
     Changes(Vec<Change>),
@@ -130,6 +132,8 @@ struct Entry {
     turn: Option<String>,
     /// Whether it says so itself, and not only by where it is in the log.
     is_sure: bool,
+    /// It names a turn that was never seen to begin. It is only where it was written down.
+    is_lost: bool,
     /// Which part of the log it is in. A new one begins with every turn, named or not.
     section: usize,
     /// Its own name, or that of the call it is about.
@@ -156,8 +160,8 @@ struct Log<'a> {
     section: usize,
     /// The turns there were, and the parts of the log that began with them.
     turns: HashMap<String, usize>,
-    /// The turn that the line which is read names itself.
-    own: Option<(String, usize)>,
+    /// The turn that the line which is read names itself, and its part of the log if it is known.
+    own: Option<(String, Option<usize>)>,
     at: Option<u64>,
     /// Calls that have not ended yet, each with its turn, or with its part of the log without one.
     called: HashMap<String, HashSet<Result<String, usize>>>,
@@ -168,19 +172,39 @@ impl Log<'_> {
     /// The turn and the part of the log of the line that is read.
     fn place(&self) -> (Option<String>, usize) {
         match &self.own {
-            Some((turn, section)) => (Some(turn.clone()), *section),
+            Some((turn, section)) => (Some(turn.clone()), section.unwrap_or(self.section)),
             None => (self.turn.clone(), self.section),
         }
     }
 
-    /// Whether the call that ends now was written down when it began.
+    /// Finds the turn of a line, and whether it is another one than that of the line before.
+    fn begin(&mut self, turn: &str, p: &Value, is_mark: bool) {
+        let starts = starts(p);
+        // Something late of an earlier turn says nothing about where the log is now.
+        let begins = is_mark || !self.turns.contains_key(turn) && starts.is_some();
+        if !begins || self.turn.as_deref() == Some(turn) {
+            return;
+        }
+        // The lines before may have been of this turn without saying so. A message of the user
+        // after what an engine did begins another one.
+        let has_begun = self.entries[self.turn_from..]
+            .iter()
+            .any(|e| !matches!(e.what, What::Model(_)) && !e.is_text(Kind::User));
+        let is_same = !is_mark && self.turn.is_none() && !(starts == Some(Kind::User) && has_begun);
+        if !is_same {
+            self.turn_from = self.entries.len();
+            self.section += 1;
+        }
+        self.turn = Some(turn.to_owned());
+        self.turns.insert(turn.to_owned(), self.section);
+    }
+
+    /// Whether the call that ends now was written down when it began: in the same turn, or beside
+    /// it in the same part of the log.
     fn ends(&mut self, id: &str) -> bool {
         let (turn, section) = self.place();
         let Some(open) = self.called.get_mut(id) else { return false };
-        // One that does not say its turn may end a call of an earlier one.
-        let elsewhere = || open.iter().find(|_| self.own.is_none()).cloned();
-        let key = Some(turn.ok_or(section)).filter(|k| open.contains(k)).or_else(elsewhere);
-        key.is_some_and(|k| open.remove(&k))
+        turn.is_some_and(|t| open.remove(&Ok(t))) || open.remove(&Err(section))
     }
 
     fn add(&mut self, from: From, id: Option<&str>, what: What) {
@@ -195,6 +219,7 @@ impl Log<'_> {
             at: self.at,
             turn,
             is_sure: self.own.is_some(),
+            is_lost: self.own.as_ref().is_some_and(|(_, section)| section.is_none()),
             section,
             id: id.map(str::to_owned),
             what,
@@ -206,6 +231,31 @@ impl Log<'_> {
         if !text.is_empty() {
             self.add(from, id, What::Text(kind, text));
         }
+    }
+}
+
+/// Whether a line is the first there can be of a turn, and as what. The end of something is not:
+/// it may be of any turn before.
+fn starts(p: &Value) -> Option<Kind> {
+    let of_item = |p: &Value| match p["item"]["type"].as_str()? {
+        "UserMessage" => Some(Kind::User),
+        "AgentMessage" => Some(Kind::Assistant),
+        "Reasoning" => Some(Kind::Thinking),
+        _ => None,
+    };
+    match p["type"].as_str()? {
+        "user_message" => Some(Kind::User),
+        "message" => match p["role"].as_str()? {
+            "user" => Some(Kind::User),
+            "assistant" => Some(Kind::Assistant),
+            _ => None,
+        },
+        "agent_message" => Some(Kind::Assistant),
+        "agent_reasoning" | "reasoning" => Some(Kind::Thinking),
+        "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call"
+        | "exec_command_begin" => Some(Kind::Assistant),
+        "item_completed" => of_item(p),
+        _ => None,
     }
 }
 
@@ -327,13 +377,31 @@ fn call_of(e: &Entry, failed: bool, ids: &[usize], calls: &mut [Call]) -> Option
 
 /// Puts calls together with what came of them, before anything is said about either. An ID
 /// counts within its turn, or its part of the log if turns have no names. Returns for every
-/// entry which call it is about, and how many results are about none that is known.
-fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>, usize) {
+/// entry which call it is about, and how many results are about none that is known. Those are
+/// taken out.
+fn calls_of(entries: &mut [Entry]) -> (Vec<Call>, Vec<Option<usize>>, usize) {
     let mut calls: Vec<Call> = vec![];
     let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
-    let (mut about, mut lost) = (vec![None; entries.len()], 0);
+    let (mut about, mut lost, mut unplaced) = (vec![None; entries.len()], 0, vec![]);
+    // If there is only one part, everything is of that.
+    let said = || entries.iter().filter(|e| !matches!(e.what, What::Model(_)));
+    let is_alone = said().all(|e| said().next().is_some_and(|f| f.section == e.section))
+        && said().filter_map(|e| e.turn.as_ref()).collect::<HashSet<_>>().len() < 2;
     for (i, e) in entries.iter().enumerate() {
-        let Some(id) = e.id.as_deref() else { continue };
+        let id = e.id.as_deref();
+        if e.is_lost && !is_alone && e.is_tool() {
+            // It is not of the turn it is in only because that is the latest one.
+            let ids = id.and_then(|id| by_id.get(id)).map_or(&[][..], |ids| &ids[..]);
+            let beside = ids.iter().filter(|&&c| calls[c].turn.is_none() && calls[c].section == e.section);
+            if beside.take(2).count() != 1 {
+                unplaced.push(i);
+                // Its result is the next one, and counts for both.
+                let is_next = |n: &Entry| matches!(n.what, What::Result { is_own: true, .. });
+                lost += usize::from(!entries.get(i + 1).is_some_and(is_next));
+                continue;
+            }
+        }
+        let Some(id) = id else { continue };
         let ids = by_id.entry(id).or_default();
         match &e.what {
             What::Call { .. } | What::Changes(_) => {
@@ -371,8 +439,13 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>, usize) {
                 }
                 about[i] = Some(n);
             }
-            What::Result { text, failed } => {
-                let Some(n) = call_of(e, *failed == Some(true), ids, &mut calls) else {
+            What::Result { text, failed, is_own } => {
+                let call = if *is_own {
+                    i.checked_sub(1).and_then(|i| about[i])
+                } else {
+                    call_of(e, *failed == Some(true), ids, &mut calls)
+                };
+                let Some(n) = call else {
                     lost += 1;
                     continue;
                 };
@@ -392,6 +465,9 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>, usize) {
             _ => {}
         }
     }
+    for i in unplaced {
+        entries[i].what = What::Result { text: String::new(), failed: None, is_own: false };
+    }
     (calls, about, lost)
 }
 
@@ -408,7 +484,7 @@ fn once_each(mut entries: Vec<Entry>, report: &mut SourceReport) -> (Vec<Entry>,
             typed.entry(turn.clone()).or_default().extend(parts.iter().map(|t| words(t)));
         }
     }
-    let (calls, about, lost) = calls_of(&entries);
+    let (calls, about, lost) = calls_of(&mut entries);
     for c in calls.iter().filter(|c| c.best != c.at) {
         // Its place is where it was made, what is said of it is from the one that knows best.
         let what = std::mem::replace(&mut entries[c.best].what, What::Changes(vec![]));
@@ -469,17 +545,18 @@ fn once_each(mut entries: Vec<Entry>, report: &mut SourceReport) -> (Vec<Entry>,
                 let id = format!("call-{c}");
                 e.id = Some(id.clone());
                 let (c, text) = (&calls[c], calls[c].text.as_ref().map(|(_, t)| t.clone()));
-                let what = What::Result { text: text.unwrap_or_default(), failed: c.failed };
+                let what = What::Result { text: text.unwrap_or_default(), failed: c.failed, is_own: true };
                 (c.results.iter().map(|r| at[*r]).max().flatten(), id, what)
             });
             if about[i].is_some_and(|c| calls[c].is_unclear) {
                 // There is no use in waiting for its result.
                 e.id = None;
             }
-            let (from, turn, is_sure, section) = (e.from, e.turn.clone(), e.is_sure, e.section);
+            let (from, turn, is_sure, is_lost, section) =
+                (e.from, e.turn.clone(), e.is_sure, e.is_lost, e.section);
             out.push((round, e));
             if let Some((at, id, what)) = result {
-                out.push((round, Entry { from, at, turn, is_sure, section, id: Some(id), what }));
+                out.push((round, Entry { from, at, turn, is_sure, is_lost, section, id: Some(id), what }));
             }
         }
     }
@@ -532,20 +609,13 @@ fn session(
         let p = &v["payload"];
         let mark = p["type"].as_str().unwrap_or_default();
         let ended = matches!(mark, "task_complete" | "turn_complete" | "turn_aborted");
-        let begins = matches!(mark, "task_started" | "turn_started") || kind == "turn_context";
-        let named = p["turn_id"].as_str();
+        let is_mark = matches!(mark, "task_started" | "turn_started") || kind == "turn_context";
+        // Some lines say it in one place and some in the other.
+        let nested = &p["internal_chat_message_metadata_passthrough"]["turn_id"];
+        let named = [&p["turn_id"], nested].into_iter().find_map(|t| t.as_str().filter(|t| !t.is_empty()));
         log.own = None;
         match named.filter(|_| !ended) {
-            // Something late of an earlier turn says nothing about where the log is now.
-            Some(turn) if begins || !log.turns.contains_key(turn) => {
-                if log.turn.as_deref() != Some(turn) {
-                    log.turn = Some(turn.to_owned());
-                    log.turn_from = log.entries.len();
-                    log.section += 1;
-                    log.turns.insert(turn.to_owned(), log.section);
-                }
-            }
-            Some(_) => {}
+            Some(turn) => log.begin(turn, p, is_mark),
             None => {
                 let is_other = named.is_some() && log.turn.is_some() && log.turn.as_deref() != named;
                 if ended && !is_other
@@ -554,12 +624,12 @@ fn session(
                 {
                     // Another turn, by a version that gives them no names.
                     log.turn = None;
+                    log.turn_from = log.entries.len();
                     log.section += 1;
                 }
             }
         }
-        let own = named.or_else(|| p["internal_chat_message_metadata_passthrough"]["turn_id"].as_str());
-        log.own = own.map(|t| (t.to_owned(), log.turns.get(t).copied().unwrap_or(log.section)));
+        log.own = named.map(|t| (t.to_owned(), log.turns.get(t).copied()));
         match (kind, p.is_object()) {
             // Only the first is its own. A session that began as a copy has those of the others.
             ("session_meta", true) => _ = meta.get_or_insert_with(|| p.clone()),
@@ -577,7 +647,13 @@ fn session(
             _ => log.report.ignored(&format!("record: {kind}")),
         }
     });
-    let entries = log.entries;
+    let (mut entries, turns) = (log.entries, log.turns);
+    // Turns that got their name only after something had named them.
+    for e in entries.iter_mut().filter(|e| e.is_lost) {
+        if let Some(section) = e.turn.as_ref().and_then(|t| turns.get(t)) {
+            (e.section, e.is_lost) = (*section, false);
+        }
+    }
     if let Err(e) = read {
         return report.warn(format!("{}: {e}", file.display()));
     }
@@ -613,7 +689,9 @@ fn session(
             }
             What::Text(Kind::Thinking, text) => b.thinking(&text.join("\n"), at),
             What::Call { name, input } => b.tool(id.as_deref(), &name, &input, at),
-            What::Result { text, failed } => b.result(id.as_deref().unwrap_or_default(), &text, failed, at),
+            What::Result { text, failed, .. } => {
+                b.result(id.as_deref().unwrap_or_default(), &text, failed, at)
+            }
             What::Changes(changes) => changes.iter().for_each(|c| b.change(c, at)),
         }
     }
@@ -729,7 +807,7 @@ fn response(p: &Value, log: &mut Log<'_>) {
             if id.is_some() {
                 let text = text_of(&output);
                 let failed = has_failed(&output, &text);
-                log.add(FROM, id, What::Result { text, failed });
+                log.add(FROM, id, What::Result { text, failed, is_own: false });
             }
         }
         kind => log.report.ignored(&format!("response_item: {kind}")),
@@ -748,12 +826,13 @@ fn event(p: &Value, log: &mut Log<'_>) {
         "exec_command_end" => {
             if let Some(call) = id {
                 // Some versions only write down the end.
-                if !log.ends(call) {
+                let is_own = !log.ends(call);
+                if is_own {
                     log.add(FROM, id, shell(p));
                     log.ends(call);
                 }
                 let failed = p["exit_code"].as_i64().map(|c| c != 0);
-                log.add(FROM, id, What::Result { text: text_of(&p["aggregated_output"]), failed });
+                log.add(FROM, id, What::Result { text: text_of(&p["aggregated_output"]), failed, is_own });
             }
         }
         "patch_apply_end" => {
@@ -777,8 +856,8 @@ fn item(item: &Value, log: &mut Log<'_>) {
     let id = item["id"].as_str();
     let call = |log: &mut Log<'_>, name: String, input: Value, text: String, failed: Option<bool>| {
         log.add(FROM, id, What::Call { name, input });
-        if id.is_some() {
-            log.add(FROM, id, What::Result { text, failed });
+        if id.is_some_and(|id| !id.is_empty()) {
+            log.add(FROM, id, What::Result { text, failed, is_own: true });
         }
     };
     match item["type"].as_str().unwrap_or_default() {

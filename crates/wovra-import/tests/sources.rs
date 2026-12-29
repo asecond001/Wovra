@@ -1437,6 +1437,96 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
         assert_eq!(shown(&s, 1), ["user: q2", "assistant: second"]);
     }
 
+    // A turn that is only named by the messages in it, and what comes late names it elsewhere.
+    let late = |t: &str| {
+        let changes = json!({ "one.rs": { "content": "x" } });
+        [
+            json!({ "type": "patch_apply_end", "turn_id": t, "call_id": "c1", "success": true, "changes": changes }),
+            json!({ "type": "item_completed", "turn_id": t, "item": { "type": "FileChange", "id": "c1", "status": "completed", "changes": [{ "path": "one.rs", "kind": { "type": "add" }, "diff": "x" }] } }),
+        ]
+        .map(|v| codex_row("event_msg", v))
+    };
+    for end in late("T1") {
+        for (has_call, second) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut rows = vec![begin(Value::Null), of("T1", said("user", "q1"))];
+            rows.extend(has_call.then(|| shell("c1", "one.rs")));
+            rows.push(said("assistant", "first"));
+            // The next one may be named in either way too.
+            if second {
+                rows.extend([turn("T2"), said("user", "q2")]);
+            } else {
+                rows.push(of("T2", said("user", "q2")));
+            }
+            rows.extend([end.clone(), said("assistant", "second")]);
+            let s = read(&rows);
+            assert!(shown(&s, 0).iter().any(|b| b.starts_with("one.rs")), "{s:?}");
+            assert_eq!(
+                (shown(&s, 0).len(), shown(&s, 1)),
+                (3, vec!["user: q2".into(), "assistant: second".into()])
+            );
+            assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        }
+    }
+    // One of a turn nobody knows is not of the latest one for that. If there is only one, it is.
+    for end in late("T0") {
+        for first in [Value::Null, json!("T1")] {
+            for second in [Value::Null, json!("T2")] {
+                let s = read(&[
+                    begin(first.clone()),
+                    said("user", "q1"),
+                    shell("c1", "one.rs"),
+                    said("assistant", "first"),
+                    begin(second),
+                    said("user", "q2"),
+                    end.clone(),
+                    said("assistant", "second"),
+                ]);
+                assert_eq!(shown(&s, 0), ["user: q1", "assistant: first"]);
+                assert_eq!(shown(&s, 1), ["user: q2", "assistant: second"]);
+                assert!(lost(&s), "{:?}", s.warnings);
+            }
+        }
+        let s = read(&[begin(Value::Null), said("user", "q"), end, said("assistant", "a")]);
+        assert!(shown(&s, 0)[1].starts_with("one.rs") && s.warnings.is_empty(), "{s:?}");
+    }
+
+    // A command of which only the end is written down is kept, and is not taken for an old one
+    // with the same ID that never ended.
+    let list = |id: &str| {
+        let arguments = json!({ "command": ["ls", "old"] }).to_string();
+        response(json!({ "type": "function_call", "call_id": id, "name": "shell", "arguments": arguments }))
+    };
+    let ran = |turn: Value| {
+        codex_row(
+            "event_msg",
+            json!({ "type": "exec_command_end", "turn_id": turn, "call_id": "c1", "command": ["ls", "new"], "exit_code": 0, "aggregated_output": "x" }),
+        )
+    };
+    for (first, second) in [("", ""), ("", "T2"), ("T1", ""), ("T1", "T2")] {
+        let name = |t: &str| if t.is_empty() { Value::Null } else { json!(t) };
+        for own in [Value::Null, name(second)] {
+            let mut rows = vec![
+                begin(name(first)),
+                said("user", "q1"),
+                list("c1"),
+                said("assistant", "first"),
+                begin(name(second)),
+                said("user", "q2"),
+                ran(own),
+                said("assistant", "second"),
+            ];
+            let s = read(&rows);
+            assert_eq!(shown(&s, 0), ["user: q1", "shell(ls old) = ? None", "assistant: first"]);
+            assert_eq!(shown(&s, 1), ["user: q2", "shell(ls new) = x Some(false)", "assistant: second"]);
+            // With its beginning in the same part it is there once.
+            rows.insert(6, list("c1"));
+            let s = read(&rows);
+            assert_eq!(shown(&s, 0), ["user: q1", "shell(ls old) = ? None", "assistant: first"]);
+            assert_eq!(shown(&s, 1).len(), 3, "{s:?}");
+            assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        }
+    }
+
     // The last turn waits for calls that may still end, but not for one that nothing can end.
     let done = |id: &str| {
         let v = json!({ "type": "patch_apply_end", "call_id": id, "success": true, "changes": { "b.rs": { "content": "x" } } });
