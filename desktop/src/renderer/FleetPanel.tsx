@@ -10,6 +10,7 @@ import type {
   M3TaskMergeResult,
 } from "../shared/types";
 import { errorText } from "./errors";
+import "./panels.css";
 
 const POLL_MS = 2_000;
 const HEARTBEAT_TIMEOUT_MS = 30_000;
@@ -119,16 +120,33 @@ function adapterDegradations(a: M3AdapterInfo): string[] {
   return notes;
 }
 
-function taskStageClass(task: M3MultiMachineTask, stage: string): string {
-  const s = task.state;
-  if (s === stage) return "m3-stage active";
-  if (s === "failed" || s === "reconciling") {
-    return stage === "succeeded" ? "m3-stage" : "m3-stage";
-  }
-  const curIdx = LIFECYCLE_STAGES.indexOf(s as (typeof LIFECYCLE_STAGES)[number]);
-  const stIdx = LIFECYCLE_STAGES.indexOf(stage as (typeof LIFECYCLE_STAGES)[number]);
-  if (curIdx >= 0 && stIdx >= 0 && stIdx < curIdx) return "m3-stage done";
-  return "m3-stage";
+type Step = "done" | "active" | undefined;
+
+/** A failed or reconciling task does not say how far it got, so no stage is claimed for it. */
+function stepState(state: string, stage: (typeof LIFECYCLE_STAGES)[number]): Step {
+  const current = (LIFECYCLE_STAGES as readonly string[]).indexOf(state);
+  const index = LIFECYCLE_STAGES.indexOf(stage);
+  if (current < 0 || index > current) return undefined;
+  return index < current || state === "succeeded" ? "done" : "active";
+}
+
+const TASK_TONE: Record<string, string> = {
+  succeeded: "ok",
+  failed: "err",
+  reconciling: "warn",
+  cancel_requested: "warn",
+  queued: "idle",
+};
+
+const CAPABILITIES = ["resume", "cancel", "steer", "streaming"] as const;
+
+function SectionHead({ title, count }: { title: string; count?: number }) {
+  return (
+    <div className="wv-sec">
+      <h3>{title}</h3>
+      {count !== undefined && <span className="wv-count">{count}</span>}
+    </div>
+  );
 }
 
 const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -441,10 +459,10 @@ export function FleetPanel({
   const pinnedOffline = pinnedInfo !== null && (!pinnedInfo.online || !pinnedInfo.healthy);
 
   return (
-    <div className="scroll-pane" data-panel="fleet">
-      <div className="pane-title">M3 多机 Home 模式与安全闸门</div>
+    <div className="wv wv-scroll" data-panel="fleet">
+      <SectionHead title="Home 模式与安全闸门" />
       {loadError && (
-        <div className="host-alert host-warn m2-inline-alert" data-m3="status-error" role="alert">
+        <div className="host-alert host-warn" data-m3="status-error" role="alert">
           <strong>M3 多机状态不可用</strong>
           <span>{loadError}</span>
         </div>
@@ -452,7 +470,7 @@ export function FleetPanel({
 
       {fleet && fleet.home_mode !== "active" && (
         <div
-          className={`host-alert ${fleet.home_mode === "sealed" ? "host-error" : "host-warn"} m2-inline-alert`}
+          className={`host-alert ${fleet.home_mode === "sealed" ? "host-error" : "host-warn"}`}
           data-host="m3-home-mode-alert"
           data-m3-home-mode={fleet.home_mode}
           role="alert"
@@ -461,8 +479,8 @@ export function FleetPanel({
           <span>{modeInfo.detail}</span>
 
           {fleet.home_mode === "restored_read_only" && (
-            <div className="m3-isolation-box" data-m3="confirm-isolation-box">
-              <div className="m3-origin-box" data-m3="restore-origin">
+            <div className="host-form" data-m3="confirm-isolation-box">
+              <div className="host-origin" data-m3="restore-origin">
                 {originValid ? (
                   <>
                     <span>恢复来源（服务端持久化）：</span>
@@ -480,8 +498,9 @@ export function FleetPanel({
                   </span>
                 )}
               </div>
-              <div className="form-row">
+              <div className="host-form-row">
                 <input
+                  className="host-input"
                   data-m3-input="old-home-id"
                   aria-label="确认旧 Home ID"
                   value={oldHomeId}
@@ -489,6 +508,7 @@ export function FleetPanel({
                   placeholder={originId ? `精确输入 ${originId}` : "旧 Home ID（old_home_id）"}
                 />
                 <input
+                  className="host-input"
                   data-m3-input="old-home-epoch"
                   aria-label="确认旧 Home Epoch"
                   value={oldHomeEpoch}
@@ -499,29 +519,27 @@ export function FleetPanel({
                 />
               </div>
               {originValid && isolationHasInput && !isolationMatches && (
-                <div className="meta" data-m3="isolation-mismatch">
+                <div data-m3="isolation-mismatch">
                   输入与服务端恢复来源不匹配，请精确输入 {originId} 与 epoch {originEpoch}
                 </div>
               )}
-              <div className="form-row">
-                <select
-                  data-m3-input="isolation-proof-kind"
-                  aria-label="隔离证明类型"
-                  value={isolationProofKind}
-                  onChange={(e) =>
-                    setIsolationProofKind(
-                      e.target.value as "external_attestation" | "sealed_receipt"
-                    )
-                  }
-                >
-                  <option value="external_attestation">外部隔离证明 (external_attestation)</option>
-                  <option value="sealed_receipt">旧主封存回执 JSON (sealed_receipt)</option>
-                </select>
-              </div>
+              <select
+                className="host-input"
+                data-m3-input="isolation-proof-kind"
+                aria-label="隔离证明类型"
+                value={isolationProofKind}
+                onChange={(e) =>
+                  setIsolationProofKind(e.target.value as "external_attestation" | "sealed_receipt")
+                }
+              >
+                <option value="external_attestation">外部隔离证明 (external_attestation)</option>
+                <option value="sealed_receipt">旧主封存回执 JSON (sealed_receipt)</option>
+              </select>
               <textarea
+                className="host-input"
                 data-m3-input="isolation-proof"
                 aria-label="旧主隔离证明"
-                rows={2}
+                rows={3}
                 value={isolationProof}
                 onChange={(e) => setIsolationProof(e.target.value)}
                 placeholder={
@@ -531,7 +549,7 @@ export function FleetPanel({
                 }
               />
               {originValid && isolationMatches && !proofValid && (
-                <div className="meta" data-m3="isolation-proof-missing">
+                <div data-m3="isolation-proof-missing">
                   需要提供非空隔离证明（sealed_receipt 或 external_attestation）才可激活
                 </div>
               )}
@@ -561,43 +579,46 @@ export function FleetPanel({
         </div>
       )}
 
-      <div className="sub-card" data-m3="home-mode-card">
-        <div className="kv-row">
-          <span>Home 模式</span>
-          <span className={`host-chip ${modeInfo.chipClass}`} data-m3="home-mode">
-            {modeInfo.label}
-          </span>
-        </div>
-        <div className="kv-row">
-          <span>远端任务派发</span>
-          <span
-            className={`host-chip ${canDispatch ? "host-ok" : "host-error"}`}
-            data-m3="dispatch-enabled"
-          >
-            {canDispatch ? "允许派发" : "已禁止"}
-          </span>
-        </div>
-        <div className="kv-row">
-          <span>本机执行</span>
-          <span
-            className={`host-chip ${
-              isCoordinatorOnly
-                ? "host-pending"
+      <div className="wv-card wv-stack" data-m3="home-mode-card">
+        <div className="wv-gates">
+          <div className="wv-gate">
+            <span>Home 模式</span>
+            <span className={`host-chip ${modeInfo.chipClass}`} data-m3="home-mode">
+              {modeInfo.label}
+            </span>
+          </div>
+          <div className="wv-gate">
+            <span>远端任务派发</span>
+            <span
+              className={`host-chip ${canDispatch ? "host-ok" : "host-error"}`}
+              data-m3="dispatch-enabled"
+            >
+              {canDispatch ? "允许派发" : "已禁止"}
+            </span>
+          </div>
+          <div className="wv-gate">
+            <span>本机执行</span>
+            <span
+              className={`host-chip ${
+                isCoordinatorOnly
+                  ? "host-pending"
+                  : fleet?.home_mode === "active" && fleet.execute_enabled
+                    ? "host-ok"
+                    : "host-error"
+              }`}
+              data-m3="execute-enabled"
+            >
+              {isCoordinatorOnly
+                ? "纯 Home 协调模式：仅派发至远端 Runner"
                 : fleet?.home_mode === "active" && fleet.execute_enabled
-                  ? "host-ok"
-                  : "host-error"
-            }`}
-            data-m3="execute-enabled"
-          >
-            {isCoordinatorOnly
-              ? "纯 Home 协调模式：仅派发至远端 Runner"
-              : fleet?.home_mode === "active" && fleet.execute_enabled
-                ? "已启用"
-                : "已禁用"}
-          </span>
+                  ? "已启用"
+                  : "已禁用"}
+            </span>
+          </div>
         </div>
-        <div className="bubble-actions">
+        <div className="wv-actions">
           <button
+            className="wv-btn wv-sm"
             data-action="m3-refresh"
             disabled={busy}
             onClick={() => void fetchAll()}
@@ -607,38 +628,69 @@ export function FleetPanel({
         </div>
       </div>
 
-      <div className="pane-title">Runner 机群 ({fleet?.runners.length ?? 0})</div>
+      <SectionHead title="Runner 机群" count={fleet?.runners.length ?? 0} />
       <div data-m3="runners">
         {(fleet?.runners.length ?? 0) === 0 ? (
-          <div className="meta empty-hint">暂无已注册的执行机 Runner</div>
+          <div className="wv-empty">暂无已注册的执行机 Runner</div>
         ) : (
           fleet!.runners.map((r) => {
             const h = runnerHealth(r, nowMs);
             return (
               <div
                 key={r.device_id}
-                className="sub-card"
+                className="wv-card wv-stack"
                 data-m3-runner={r.device_id}
                 data-m3-runner-state={h.state}
               >
-                <div className="kv-row">
-                  <strong>{r.device_id}</strong>
-                  <span className={`host-chip ${h.chipClass}`} data-m3="runner-state">
-                    {h.label}
+                <div className="host-identity-box">
+                  <div className="host-identity-head">
+                    <strong data-m3="runner-id">{r.device_id}</strong>
+                    <span className={`host-chip ${h.chipClass}`} data-m3="runner-state">
+                      {h.label}
+                    </span>
+                  </div>
+                </div>
+                <div className="wv-tags">
+                  <span className="wv-tag">
+                    {r.os}/{r.arch}
+                  </span>
+                  <span className="wv-tag">
+                    <i>隔离</i>
+                    {r.isolation_level}
+                  </span>
+                  <span className="wv-tag" data-tone={r.free_slots > 0 ? undefined : "warn"}>
+                    <i>空闲槽位</i>
+                    {r.free_slots}
+                  </span>
+                  <span className="wv-tag" data-tone={r.on_ac_power ? undefined : "warn"}>
+                    <i>供电</i>
+                    {r.on_ac_power ? "交流" : "电池"}
+                  </span>
+                  <span className="wv-tag" data-tone={h.state === "online" ? undefined : "warn"}>
+                    <i>心跳</i>
+                    {h.ageText}
                   </span>
                 </div>
-                <div className="meta">
-                  {r.os}/{r.arch} · 隔离: {r.isolation_level} · 空闲槽位: {r.free_slots} ·{" "}
-                  {r.on_ac_power ? "交流供电" : "电池供电"} · 心跳: {h.ageText}
-                </div>
-                {r.toolchains.length > 0 && (
-                  <div className="meta">工具链: {r.toolchains.join(", ")}</div>
+                {(r.toolchains.length > 0 || r.models.length > 0) && (
+                  <dl className="wv-kv">
+                    {r.toolchains.length > 0 && (
+                      <>
+                        <dt>工具链</dt>
+                        <dd>{r.toolchains.join(", ")}</dd>
+                      </>
+                    )}
+                    {r.models.length > 0 && (
+                      <>
+                        <dt>模型</dt>
+                        <dd>{r.models.join(", ")}</dd>
+                      </>
+                    )}
+                  </dl>
                 )}
-                {r.models.length > 0 && <div className="meta">模型: {r.models.join(", ")}</div>}
                 {r.labels.length > 0 && (
-                  <div className="perm-row">
+                  <div className="wv-tags">
                     {r.labels.map((l) => (
-                      <span key={l} className="perm-pill">
+                      <span key={l} className="wv-tag wv-role">
                         {l}
                       </span>
                     ))}
@@ -650,25 +702,26 @@ export function FleetPanel({
         )}
       </div>
 
-      <div className="pane-title">多引擎适配器能力 ({adapters.length})</div>
+      <SectionHead title="多引擎适配器能力" count={adapters.length} />
       <div data-m3="adapters">
         {adapters.length === 0 ? (
-          <div className="meta empty-hint">尚未读取到适配器列表</div>
+          <div className="wv-empty">尚未读取到适配器列表</div>
         ) : (
           adapters.map((a) => {
             const degradations = adapterDegradations(a);
             return (
-              <div key={a.id} className="sub-card" data-m3-adapter={a.id}>
-                <div className="kv-row">
-                  <strong>
-                    {a.id} ({a.kind})
-                  </strong>
+              <div key={a.id} className="wv-card wv-stack" data-m3-adapter={a.id}>
+                <div className="wv-card-head">
+                  <div className="wv-title">
+                    {a.id}
+                    <span className="wv-note">{a.kind}</span>
+                  </div>
                   <span className={`host-chip ${a.available ? "host-ok" : "host-error"}`}>
                     {a.available ? "可用" : "不可用"}
                   </span>
                 </div>
-                <div className="perm-row">
-                  {(["resume", "cancel", "steer", "streaming"] as const).map((cap) => (
+                <div className="wv-caps">
+                  {CAPABILITIES.map((cap) => (
                     <span
                       key={cap}
                       className={`host-chip ${a.capabilities[cap] ? "host-ok" : "host-warn"}`}
@@ -679,7 +732,7 @@ export function FleetPanel({
                   ))}
                 </div>
                 {degradations.length > 0 && (
-                  <div className="meta m3-degradation" data-m3="adapter-degradation">
+                  <div className="wv-note" data-m3="adapter-degradation">
                     降级提示: {degradations.join("；")}
                   </div>
                 )}
@@ -689,107 +742,138 @@ export function FleetPanel({
         )}
       </div>
 
-      <div className="pane-title">多机任务派发</div>
-      <div className="sub-card task-form" data-m3="task-form">
-        <div className="form-row">
-          <input
-            data-m3-input="task-session"
-            aria-label="任务会话"
-            value={taskSession}
-            onChange={(e) => setTaskSession(e.target.value)}
-            placeholder="session (如 main)"
+      <SectionHead title="多机任务派发" />
+      <div className="wv-card wv-stack" data-m3="task-form">
+        <label className="wv-field">
+          <span>任务指令</span>
+          <textarea
+            className="wv-input"
+            data-m3-input="task-prompt"
+            aria-label="多机任务指令"
+            rows={3}
+            value={taskPrompt}
+            onChange={(e) => setTaskPrompt(e.target.value)}
+            placeholder="输入要派发到多机 Runner 的任务指令…"
           />
-          <select
-            data-m3-input="task-engine"
-            aria-label="执行引擎"
-            value={taskEngine}
-            onChange={(e) => setTaskEngine(e.target.value as M3Engine)}
-          >
-            {ENGINE_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <textarea
-          data-m3-input="task-prompt"
-          aria-label="多机任务指令"
-          rows={2}
-          value={taskPrompt}
-          onChange={(e) => setTaskPrompt(e.target.value)}
-          placeholder="输入要派发到多机 Runner 的任务指令…"
-        />
-        <div className="form-row">
-          <input
-            data-m3-input="task-needs"
-            aria-label="需求能力标签"
-            value={taskNeeds}
-            onChange={(e) => setTaskNeeds(e.target.value)}
-            placeholder="needs 标签（逗号分隔，如 linux, rust, gpu）"
-          />
-        </div>
-        <div className="form-row">
-          <select
-            data-m3-input="pinned-runner"
-            aria-label="指名执行机"
-            value={pinnedRunner}
-            onChange={(e) => setPinnedRunner(e.target.value)}
-          >
-            <option value="">自动路由（不指名执行机）</option>
-            {(fleet?.runners ?? []).map((r) => (
-              <option key={r.device_id} value={r.device_id}>
-                指名: {r.device_id} ({r.online ? "在线" : "离线"})
-              </option>
-            ))}
-          </select>
-          <select
-            data-m3-input="verifier-runner"
-            aria-label="独立验证机"
-            value={verifierRunner}
-            onChange={(e) => setVerifierRunner(e.target.value)}
-          >
-            <option value="">不指定独立验证机</option>
-            {(fleet?.runners ?? []).map((r) => (
-              <option key={r.device_id} value={r.device_id}>
-                验证机: {r.device_id}
-              </option>
-            ))}
-          </select>
+        </label>
+        <div className="wv-grid wv-2">
+          <label className="wv-field">
+            <span>会话</span>
+            <input
+              className="wv-input"
+              data-m3-input="task-session"
+              aria-label="任务会话"
+              value={taskSession}
+              onChange={(e) => setTaskSession(e.target.value)}
+              placeholder="main"
+            />
+          </label>
+          <label className="wv-field">
+            <span>执行引擎</span>
+            <select
+              className="wv-input"
+              data-m3-input="task-engine"
+              aria-label="执行引擎"
+              value={taskEngine}
+              onChange={(e) => setTaskEngine(e.target.value as M3Engine)}
+            >
+              {ENGINE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="wv-field">
+            <span>执行机</span>
+            <select
+              className="wv-input"
+              data-m3-input="pinned-runner"
+              aria-label="指名执行机"
+              value={pinnedRunner}
+              onChange={(e) => setPinnedRunner(e.target.value)}
+            >
+              <option value="">自动路由（不指名）</option>
+              {(fleet?.runners ?? []).map((r) => (
+                <option key={r.device_id} value={r.device_id}>
+                  指名: {r.device_id} ({r.online ? "在线" : "离线"})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="wv-field">
+            <span>独立验证机</span>
+            <select
+              className="wv-input"
+              data-m3-input="verifier-runner"
+              aria-label="独立验证机"
+              value={verifierRunner}
+              onChange={(e) => setVerifierRunner(e.target.value)}
+            >
+              <option value="">不指定</option>
+              {(fleet?.runners ?? []).map((r) => (
+                <option key={r.device_id} value={r.device_id}>
+                  验证机: {r.device_id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="wv-field">
+            <span>
+              能力标签 <i>逗号分隔</i>
+            </span>
+            <input
+              className="wv-input"
+              data-m3-input="task-needs"
+              aria-label="需求能力标签"
+              value={taskNeeds}
+              onChange={(e) => setTaskNeeds(e.target.value)}
+              placeholder="linux, rust, gpu"
+            />
+          </label>
+          <label className="wv-field">
+            <span>预算额度</span>
+            <input
+              className="wv-input"
+              data-m3-input="budget-units"
+              aria-label="预算额度"
+              value={budgetUnits}
+              onChange={(e) => setBudgetUnits(e.target.value)}
+              placeholder="budget_units"
+            />
+          </label>
         </div>
         {pinnedOffline && (
-          <div className="host-alert host-warn m2-inline-alert" data-m3="pinned-offline-warn" role="alert">
+          <div className="host-alert host-warn" data-m3="pinned-offline-warn" role="alert">
             <span>
               指名执行机 {pinnedRunner} 当前离线/异常：任务将保持排队等待该机恢复，绝不静默换机。
             </span>
           </div>
         )}
-        <div className="form-row">
-          <input
-            data-m3-input="budget-units"
-            aria-label="预算额度"
-            value={budgetUnits}
-            onChange={(e) => setBudgetUnits(e.target.value)}
-            placeholder="budget_units"
-          />
-          <label className="m2-role-check">
+        {isCoordinatorOnly && (
+          <div data-m3="coordinator-only-badge" role="status">
+            <span className="host-chip host-pending">纯 Home 协调模式：仅派发至远端 Runner</span>
+          </div>
+        )}
+        {/* The closed menus cut long IDs short; this is where the target is checked. */}
+        <dl className="host-identity-box host-fields" data-m3="dispatch-target">
+          <dt>执行机</dt>
+          <dd data-m3="target-runner">{pinnedRunner || "自动路由（未指名）"}</dd>
+          <dt>独立验证机</dt>
+          <dd data-m3="target-verifier">{verifierRunner || "未指定"}</dd>
+        </dl>
+        <div className="wv-actions">
+          <label className="wv-check">
             <input
               type="checkbox"
               data-m3-input="retry-safe"
               checked={retrySafe}
               onChange={(e) => setRetrySafe(e.target.checked)}
             />
-            <span>retry_safe</span>
+            <span title="retry_safe">可安全重试</span>
           </label>
-        </div>
-        {isCoordinatorOnly && (
-          <div className="m3-coordinator-note" data-m3="coordinator-only-badge" role="status">
-            <span className="host-chip host-pending">纯 Home 协调模式：仅派发至远端 Runner</span>
-          </div>
-        )}
-        <div className="bubble-actions">
           <button
-            className="primary"
+            className="wv-btn wv-primary wv-push"
             data-action="m3-submit-task"
             disabled={busy || !canDispatch || !taskPrompt.trim()}
             onClick={() => void submitTask()}
@@ -798,57 +882,71 @@ export function FleetPanel({
           </button>
         </div>
         {lastSubmitMsg && (
-          <div className="meta" data-m3="last-submit">
+          <div className="host-note" data-m3="last-submit">
             {lastSubmitMsg}
           </div>
         )}
       </div>
 
-      <div className="pane-title">多机任务流 ({fleet?.tasks.length ?? 0})</div>
+      <SectionHead title="多机任务流" count={fleet?.tasks.length ?? 0} />
       <div data-m3="tasks">
         {(fleet?.tasks.length ?? 0) === 0 ? (
-          <div className="meta empty-hint">暂无多机任务</div>
+          <div className="wv-empty">暂无多机任务</div>
         ) : (
           fleet!.tasks.map((t) => (
-            <div key={t.task_id} className="sub-card" data-m3-task={t.task_id}>
-              <div className="kv-row">
-                <strong>
-                  {t.task_id} · {t.engine}
-                </strong>
+            <div key={t.task_id} className="wv-card wv-stack" data-m3-task={t.task_id}>
+              <div className="wv-card-head">
+                <div className="wv-title">
+                  {t.task_id}
+                  <span className="wv-note">{t.engine}</span>
+                </div>
                 <span
-                  className={`badge status-${
-                    t.state === "succeeded"
-                      ? "completed"
-                      : t.state === "failed"
-                        ? "failed"
-                        : "pending"
-                  }`}
+                  className="wv-pill"
+                  data-tone={TASK_TONE[t.state] ?? "run"}
                   data-m3="task-state"
                 >
                   {t.state} (r{t.rev})
                 </span>
               </div>
-              <div className="m3-lifecycle">
-                {LIFECYCLE_STAGES.map((stage) => (
-                  <span key={stage} className={taskStageClass(t, stage)}>
-                    {stage}
-                  </span>
-                ))}
-                {(t.state === "failed" || t.state === "reconciling") && (
-                  <span className="m3-stage active">{t.state}</span>
+              <ol className="wv-steps" aria-label="任务生命周期">
+                {LIFECYCLE_STAGES.map((stage) => {
+                  const step = stepState(t.state, stage);
+                  return (
+                    <li
+                      key={stage}
+                      className="wv-step"
+                      data-step={step}
+                      aria-current={step === "active" ? "step" : undefined}
+                    >
+                      {stage}
+                    </li>
+                  );
+                })}
+              </ol>
+              <dl className="host-identity-box host-fields">
+                <dt>执行机</dt>
+                <dd data-m3="assigned-runner">{t.assigned_runner ?? "待分配"}</dd>
+                {t.verifier_runner && (
+                  <>
+                    <dt>验证机</dt>
+                    <dd data-m3="task-verifier">{t.verifier_runner}</dd>
+                  </>
                 )}
-              </div>
-              <div className="meta">
-                会话: {t.session} · 执行机: {t.assigned_runner ?? "待分配"}
-                {t.verifier_runner ? ` · 验证机: ${t.verifier_runner}` : ""}
-              </div>
-              <div className="meta" data-m3="routing-reason">
-                路由理由: {t.routing_reason || "—"}
-              </div>
-              {t.verification_status && (
-                <div className="meta">验证状态: {t.verification_status}</div>
-              )}
-              <div className="meta">产物清单: {summarizeManifest(t.artifact_manifest)}</div>
+                <dt>路由理由</dt>
+                <dd data-m3="routing-reason">{t.routing_reason || "—"}</dd>
+              </dl>
+              <dl className="wv-kv">
+                <dt>会话</dt>
+                <dd>{t.session}</dd>
+                {t.verification_status && (
+                  <>
+                    <dt>验证状态</dt>
+                    <dd>{t.verification_status}</dd>
+                  </>
+                )}
+                <dt>产物清单</dt>
+                <dd>{summarizeManifest(t.artifact_manifest)}</dd>
+              </dl>
               {(() => {
                 const mergeInfo = extractVerifiedMergeInfo(t);
                 if (!mergeInfo) return null;
@@ -856,19 +954,17 @@ export function FleetPanel({
                 const mergeErr = mergeErrors[t.task_id];
                 return (
                   <div
-                    className="host-alert host-pending m2-inline-alert m3-merge-box"
+                    className="host-alert host-pending"
                     data-host="m3-merge-review"
                     data-m3-merge-task={t.task_id}
                     role="region"
                     aria-label="多机已验证产物安全 CAS 发布"
                   >
                     <strong>独立验证通过 — 审阅并安全 CAS 发布</strong>
-                    <div className="m2-approval-summary" data-m3="merge-evidence">
-                      {mergeInfo.evidence.join(" · ")}
-                    </div>
+                    <div data-m3="merge-evidence">{mergeInfo.evidence.join(" · ")}</div>
                     {mergeInfo.binding ? (
                       <>
-                        <dl className="host-binding m2-binding">
+                        <dl className="host-binding">
                           <dt>候选提交 (candidate_sha)</dt>
                           <dd data-m3-binding="candidate_sha">{mergeInfo.binding.candidate_sha}</dd>
                           <dt>期望目标基线 (expected_target_sha)</dt>
@@ -897,7 +993,7 @@ export function FleetPanel({
                     )}
                     {mergeRes && (
                       <div
-                        className={`host-alert ${mergeRes.merged ? "host-ok" : "host-warn"} m2-inline-alert`}
+                        className={`host-alert ${mergeRes.merged ? "host-ok" : "host-warn"}`}
                         data-m3="merge-result"
                         role="status"
                       >
@@ -911,11 +1007,7 @@ export function FleetPanel({
                       </div>
                     )}
                     {mergeErr && (
-                      <div
-                        className="host-alert host-error m2-inline-alert"
-                        data-m3="merge-error"
-                        role="alert"
-                      >
+                      <div className="host-alert host-error" data-m3="merge-error" role="alert">
                         <strong>CAS 发布被拒绝</strong>
                         <span>{mergeErr}</span>
                       </div>
@@ -928,23 +1020,23 @@ export function FleetPanel({
         )}
       </div>
 
-      <div className="pane-title">加密备份与恢复校验</div>
-      <div className="sub-card" data-m3="backup">
-        <div className="sub-title">创建端到端加密备份（口令不落盘、不进日志）</div>
+      <SectionHead title="加密备份与恢复校验" />
+      <div className="wv-card wv-stack" data-m3="backup">
+        <div>
+          <h4 className="wv-h4">创建端到端加密备份</h4>
+          <div className="wv-note">口令不落盘、不进日志，提交后立即从界面清除。</div>
+        </div>
         {remoteBackupBlocked && (
-          <div
-            className="host-alert host-warn m2-inline-alert"
-            data-m3="backup-unsupported"
-            role="alert"
-          >
+          <div className="host-alert host-warn" data-m3="backup-unsupported" role="alert">
             <strong>当前连接远端 Home，桌面端已禁用本地备份</strong>
             <span>
               当前连接远端 Home，请通过远端 VPS 定时任务或 <code>wovra</code> CLI 执行备份。
             </span>
           </div>
         )}
-        <div className="form-row">
+        <div className="wv-inline">
           <input
+            className="wv-input"
             type="password"
             autoComplete="off"
             data-m3-input="backup-passphrase"
@@ -952,14 +1044,10 @@ export function FleetPanel({
             disabled={!backupAllowed}
             value={backupPassphrase}
             onChange={(e) => setBackupPassphrase(e.target.value)}
-            placeholder={
-              remoteBackupBlocked
-                ? "远端 Home 不可从桌面创建本地备份"
-                : "输入加密口令（至少 8 位）"
-            }
+            placeholder={remoteBackupBlocked ? "远端 Home 不可用" : "加密口令（至少 8 位）"}
           />
           <button
-            className="primary"
+            className="wv-btn wv-primary"
             data-action="m3-create-backup"
             disabled={busy || !backupAllowed || backupPassphrase.length < 8}
             onClick={() => void createBackup()}
@@ -969,14 +1057,17 @@ export function FleetPanel({
         </div>
 
         {(fleet?.backups.length ?? 0) > 0 && (
-          <div className="m3-backup-list">
+          <div className="wv-rows">
             {fleet!.backups.map((b) => (
-              <div key={b.backup_id} className="meta m3-backup-row" data-m3-backup={b.backup_id}>
-                <span>
-                  {b.backup_id} · {b.object_count} 对象 ({formatBytes(b.total_bytes)}) ·{" "}
-                  {b.sha256.slice(0, 12)}
-                </span>
+              <div key={b.backup_id} className="wv-line" data-m3-backup={b.backup_id}>
+                <div>
+                  <div className="wv-mono">{b.backup_id}</div>
+                  <div className="wv-note">
+                    {b.object_count} 对象 · {formatBytes(b.total_bytes)} · {b.sha256.slice(0, 12)}
+                  </div>
+                </div>
                 <button
+                  className="wv-btn wv-sm"
                   onClick={() => setRestorePath(b.path)}
                   data-action="m3-use-backup-path"
                 >
@@ -987,29 +1078,32 @@ export function FleetPanel({
           </div>
         )}
 
-        <div className="sub-title" style={{ marginTop: 10 }}>
-          恢复前完整性校验（对象闭包 + 篡改检测）
+        <hr className="wv-divider" />
+        <div>
+          <h4 className="wv-h4">恢复前完整性校验</h4>
+          <div className="wv-note">检查对象闭包是否完整、内容是否被篡改。</div>
         </div>
-        <div className="form-row">
+        <input
+          className="wv-input wv-code"
+          data-m3-input="restore-path"
+          aria-label="待校验备份路径"
+          value={restorePath}
+          onChange={(e) => setRestorePath(e.target.value)}
+          placeholder="备份文件路径"
+        />
+        <div className="wv-inline">
           <input
-            data-m3-input="restore-path"
-            aria-label="待校验备份路径"
-            value={restorePath}
-            onChange={(e) => setRestorePath(e.target.value)}
-            placeholder="备份文件路径（backup_path）"
-          />
-        </div>
-        <div className="form-row">
-          <input
+            className="wv-input"
             type="password"
             autoComplete="off"
             data-m3-input="restore-passphrase"
             aria-label="恢复校验口令"
             value={restorePassphrase}
             onChange={(e) => setRestorePassphrase(e.target.value)}
-            placeholder="输入备份口令（至少 8 位）"
+            placeholder="备份口令（至少 8 位）"
           />
           <button
+            className="wv-btn"
             data-action="m3-verify-restore"
             disabled={busy || !restorePath.trim() || restorePassphrase.length < 8}
             onClick={() => void verifyRestore()}
@@ -1026,7 +1120,7 @@ export function FleetPanel({
               restoreResult.tampered_objects === 0
                 ? "host-ok"
                 : "host-error"
-            } m2-inline-alert`}
+            }`}
             data-m3="restore-verify-result"
             role="status"
           >
@@ -1040,18 +1134,24 @@ export function FleetPanel({
         )}
       </div>
 
-      <div className="pane-title">6 项故障演练汇总</div>
-      <div className="sub-card" data-m3="drills">
-        <div className="form-row">
-          <input
-            data-m3-input="drill-iterations"
-            aria-label="每项演练轮数"
-            value={drillIterations}
-            onChange={(e) => setDrillIterations(e.target.value)}
-            placeholder="每项演练轮数 (1–500)"
-          />
+      <SectionHead title="故障演练" />
+      <div className="wv-card wv-stack" data-m3="drills">
+        <div className="wv-inline">
+          <label className="wv-field">
+            <span>
+              每项轮数 <i>1–500</i>
+            </span>
+            <input
+              className="wv-input"
+              data-m3-input="drill-iterations"
+              aria-label="每项演练轮数"
+              value={drillIterations}
+              onChange={(e) => setDrillIterations(e.target.value)}
+              placeholder="20"
+            />
+          </label>
           <button
-            className="primary"
+            className="wv-btn wv-primary"
             data-action="m3-run-drills"
             disabled={busy}
             onClick={() => void runDrills()}
@@ -1061,9 +1161,9 @@ export function FleetPanel({
         </div>
 
         {fleet?.drills_summary && (
-          <div data-m3="drills-summary">
+          <div className="wv-stack" data-m3="drills-summary">
             <div
-              className={`host-alert ${fleet.drills_summary.ok ? "host-ok" : "host-error"} m2-inline-alert`}
+              className={`host-alert ${fleet.drills_summary.ok ? "host-ok" : "host-error"}`}
               role="status"
             >
               <strong>
@@ -1071,12 +1171,24 @@ export function FleetPanel({
                 {fleet.drills_summary.total_iterations} 轮）
               </strong>
             </div>
-            {fleet.drills_summary.drills.map((d) => (
-              <div key={d.name} className="meta m3-drill-row" data-m3-drill={d.name}>
-                <strong>{d.name}</strong>: {d.passed}/{d.iterations} 通过（失败 {d.failed}）
-                {d.sample_trace_ids.length > 0 && ` · trace: ${d.sample_trace_ids.slice(0, 2).join(", ")}`}
-              </div>
-            ))}
+            <div className="wv-rows">
+              {fleet.drills_summary.drills.map((d) => (
+                <div key={d.name} className="wv-line" data-m3-drill={d.name}>
+                  <div>
+                    <div className="wv-mono">{d.name}</div>
+                    {d.sample_trace_ids.length > 0 && (
+                      <div className="wv-note">
+                        trace: {d.sample_trace_ids.slice(0, 2).join(", ")}
+                      </div>
+                    )}
+                  </div>
+                  <span className="wv-pill" data-tone={d.failed > 0 ? "err" : "ok"}>
+                    {d.passed}/{d.iterations} 通过
+                    {d.failed > 0 && ` · 失败 ${d.failed}`}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

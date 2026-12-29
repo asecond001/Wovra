@@ -9,6 +9,7 @@ import type {
 } from "../shared/types";
 import { errorText } from "./errors";
 import { pendingBinding } from "./HostBar";
+import "./panels.css";
 import { nodeDiff, notReady, type DiffSource } from "./plugins";
 
 const LOG_CHUNK = 64 * 1024;
@@ -40,6 +41,45 @@ export function isActive(g: GraphSummary): boolean {
 
 /** Its candidate was published; nothing about it can be changed any more. */
 const isPublished = (g: GraphSummary) => g.status === "merged" || g.status === "handed_off";
+
+type Tone = "ok" | "warn" | "err" | "run" | "idle";
+
+/** Graph and node states share names. Green means finished, never merely "ready". */
+const STATUS: Record<string, { text: string; tone: Tone }> = {
+  running: { text: "运行中", tone: "run" },
+  ready_to_integrate: { text: "待集成", tone: "run" },
+  merging: { text: "合并中", tone: "run" },
+  merged: { text: "已合并", tone: "ok" },
+  handed_off: { text: "已移交", tone: "warn" },
+  conflict: { text: "冲突", tone: "err" },
+  failed: { text: "失败", tone: "err" },
+  paused: { text: "已暂停", tone: "warn" },
+  /** Not a wovrad state: it reports "running" for a graph nobody has started yet. */
+  not_started: { text: "未启动", tone: "idle" },
+  pending: { text: "未开始", tone: "idle" },
+  queued: { text: "排队中", tone: "idle" },
+  completed: { text: "已完成", tone: "ok" },
+  discarded: { text: "已丢弃", tone: "idle" },
+  blocked: { text: "被阻塞", tone: "warn" },
+  reconciling: { text: "待核对", tone: "warn" },
+};
+
+/** A state this window does not know is shown under the name wovrad gave it. */
+export const describeStatus = (status: string): { text: string; tone: Tone } =>
+  STATUS[status] ?? { text: status, tone: "idle" };
+
+function formatTime(ms: number): string {
+  const mins = Math.floor((Date.now() - ms) / 60_000);
+  if (mins >= 0 && mins < 1) return "刚刚";
+  if (mins > 0 && mins < 60) return `${mins} 分钟前`;
+  if (mins > 0 && mins < 24 * 60) return `${Math.floor(mins / 60)} 小时前`;
+  return new Date(ms).toLocaleString("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
 
 interface MoreRows {
   loading: boolean;
@@ -91,8 +131,9 @@ export function WorkersPanel({
   onInspectDiff: (diff: DiffSource) => void;
 }) {
   const shown = summary && detail?.id === summary.id ? detail : null;
+  const notStarted = !!shown && !shown.started && summary?.status === "running";
   return (
-    <div className="scroll-pane">
+    <div className="wv wv-scroll">
       <TaskSubmit
         overview={overview}
         buddyId={buddyId}
@@ -102,16 +143,27 @@ export function WorkersPanel({
         onCreate={onCreate}
       />
 
-      <details className="sub-card">
+      <details className="wv-card">
         <summary>演练场景</summary>
-        <div className="worker-actions">
-          <button disabled={busy} data-demo="semantic_conflict" onClick={() => onDemo("semantic_conflict")}>
+        <div className="wv-actions">
+          <button
+            className="wv-btn"
+            disabled={busy}
+            data-demo="semantic_conflict"
+            onClick={() => onDemo("semantic_conflict")}
+          >
             双 Worker 语义冲突
           </button>
-          <button disabled={busy} data-demo="clean_merge" onClick={() => onDemo("clean_merge")}>
+          <button
+            className="wv-btn"
+            disabled={busy}
+            data-demo="clean_merge"
+            onClick={() => onDemo("clean_merge")}
+          >
             双 Worker 并发合并
           </button>
           <button
+            className="wv-btn"
             disabled={busy || !overview.codex.available}
             data-demo="codex_live"
             onClick={() => onDemo("codex_live")}
@@ -123,8 +175,13 @@ export function WorkersPanel({
 
       {overview.pending_graph_total > 0 && (
         <>
-          <div className="pane-title">等待你处理 ({overview.pending_graph_total})</div>
-          <div className="graph-list" role="listbox" aria-label="等待处理的任务图">
+          <div className="wv-sec">
+            <h3>等待你处理</h3>
+            <span className="wv-count" data-tone="warn">
+              {overview.pending_graph_total}
+            </span>
+          </div>
+          <div className="wv-list wv-scrollable" role="listbox" aria-label="等待处理的任务图">
             {pending.map((g) => (
               <GraphRow
                 key={g.id}
@@ -137,6 +194,7 @@ export function WorkersPanel({
           </div>
           {pending.length < overview.pending_graph_total && !morePending.done && (
             <button
+              className="wv-btn wv-wide"
               data-action="more-pending"
               disabled={morePending.loading}
               onClick={morePending.load}
@@ -147,74 +205,118 @@ export function WorkersPanel({
         </>
       )}
 
-      <div className="pane-title">任务图历史 ({graphs.length}{more.done ? "" : "+"})</div>
-      <div className="graph-list" role="listbox" aria-label="任务图历史">
-        {graphs.length === 0 && <div className="meta">还没有任务图</div>}
+      <div className="wv-sec">
+        <h3>任务图历史</h3>
+        <span className="wv-count">
+          {graphs.length}
+          {more.done ? "" : "+"}
+        </span>
+      </div>
+      {graphs.length === 0 && <div className="wv-empty">还没有任务图，提交任务后会出现在这里</div>}
+      <div className="wv-list wv-scrollable" role="listbox" aria-label="任务图历史">
         {graphs.map((g) => (
           <GraphRow key={g.id} graph={g} selected={g.id === summary?.id} onSelect={onSelect} />
         ))}
       </div>
       {!more.done && (
-        <button data-action="more-graphs" disabled={more.loading} onClick={more.load}>
+        <button
+          className="wv-btn wv-wide"
+          data-action="more-graphs"
+          disabled={more.loading}
+          onClick={more.load}
+        >
           {more.loading ? "加载中…" : "加载更多任务图"}
         </button>
       )}
 
       {summary && (
-        <div className="sub-card" data-active-graph={summary.id}>
-          <div className="kv-row">
-            <strong>{summary.title || summary.id}</strong>
-            <span className={`badge status-${summary.status}`}>{summary.status}</span>
+        <>
+          <div className="wv-sec">
+            <h3>任务图详情</h3>
           </div>
-          <div className="meta">
-            <span className="host-mono">{summary.target_ref}</span> @{" "}
-            {summary.base_commit.slice(0, 8)} · 预算 预留{" "}
-            {summary.budget_reserved} / 已用 {summary.budget_spent} / 上限 {summary.budget_limit}
-            {shown && ` · 组合测试: ${shown.combo_test_cmd ?? "未配置（候选不能批准）"}`}
-          </div>
-
-          {!summary.workspace_bound && (
-            <div className="host-note" data-host="unbound">
-              这个任务图属于工作区以前绑定的目录（{summary.repo_path ?? "未知"}），现在只能查看。
+          <div className="wv-card wv-stack" data-active-graph={summary.id}>
+            <div className="wv-card-head">
+              <div className="wv-title">{summary.title || summary.id}</div>
+              <StatusPill status={notStarted ? "not_started" : summary.status} />
             </div>
-          )}
-          {!shown && <div className="meta">正在加载任务图详情…</div>}
-          {shown?.last_error && (
-            <div className="host-note" data-host="graph-error">
-              {shown.last_error}
-            </div>
-          )}
-          {shown?.nodes.map((n) => (
-            <NodeCard
-              key={`${summary.id}/${n.id}`}
-              graph={shown}
-              node={n}
-              busy={busy}
-              onDiscard={onDiscard}
-              onRetry={onRetry}
-              onInspectDiff={onInspectDiff}
-            />
-          ))}
+            <dl className="wv-kv">
+              <dt>目标引用</dt>
+              <dd className="wv-mono">{summary.target_ref || "未报告"}</dd>
+              <dt>基线</dt>
+              <dd className="wv-mono">{summary.base_commit.slice(0, 8)}</dd>
+              <dt>预算</dt>
+              <dd>
+                预留 {summary.budget_reserved} · 已用 {summary.budget_spent} · 上限{" "}
+                {summary.budget_limit}
+              </dd>
+              {shown && (
+                <>
+                  <dt>组合测试</dt>
+                  <dd className={shown.combo_test_cmd ? "wv-mono" : undefined}>
+                    {shown.combo_test_cmd ?? "未配置（候选不能批准）"}
+                  </dd>
+                </>
+              )}
+            </dl>
 
-          <div className="bubble-actions">
-            {shown && !shown.started && summary.workspace_bound && summary.status === "running" && (
-              <button disabled={busy} onClick={() => onStart(summary.id)}>
-                启动
-              </button>
+            {!summary.workspace_bound && (
+              <div className="host-note" data-host="unbound">
+                这个任务图属于工作区以前绑定的目录（{summary.repo_path ?? "未知"}），现在只能查看。
+              </div>
             )}
-            <button
-              data-action="verify"
-              disabled={
-                busy || !summary.workspace_bound || isActive(summary) || isPublished(summary)
-              }
-              onClick={() => onVerify(summary.id)}
-            >
-              {shown && !shown.combo_test_cmd ? "生成候选（无组合测试）" : "生成候选并跑组合测试"}
-            </button>
+            {!shown && <div className="wv-note">正在加载任务图详情…</div>}
+            {shown?.last_error && (
+              <div className="host-note" data-host="graph-error">
+                {shown.last_error}
+              </div>
+            )}
+            {shown?.nodes.map((n) => (
+              <NodeCard
+                key={`${summary.id}/${n.id}`}
+                graph={shown}
+                node={n}
+                busy={busy}
+                onDiscard={onDiscard}
+                onRetry={onRetry}
+                onInspectDiff={onInspectDiff}
+              />
+            ))}
+
+            <div className="wv-actions">
+              {notStarted && summary.workspace_bound && (
+                <button
+                  className="wv-btn wv-primary"
+                  disabled={busy}
+                  onClick={() => onStart(summary.id)}
+                >
+                  启动
+                </button>
+              )}
+              <button
+                className="wv-btn"
+                data-action="verify"
+                disabled={
+                  busy || !summary.workspace_bound || isActive(summary) || isPublished(summary)
+                }
+                onClick={() => onVerify(summary.id)}
+              >
+                {shown && !shown.combo_test_cmd ? "生成候选（无组合测试）" : "生成候选并跑组合测试"}
+              </button>
+            </div>
           </div>
-        </div>
+        </>
       )}
     </div>
+  );
+}
+
+function StatusPill({ status, runs }: { status: string; runs?: number }) {
+  const { text, tone } = describeStatus(status);
+  return (
+    <span className="wv-pill" data-tone={tone} title={status}>
+      {text}
+      {runs !== undefined && ` ×${runs}`}
+    </span>
   );
 }
 
@@ -229,19 +331,39 @@ function GraphRow({
   selected: boolean;
   onSelect: (graphId: string) => void;
 }) {
+  const status = describeStatus(g.status);
   return (
     <button
       role="option"
       aria-selected={selected}
       {...(pending ? { "data-pending-graph": g.id } : { "data-graph": g.id })}
-      className={`graph-item ${selected ? "selected" : ""}`}
+      className="wv-row"
       onClick={() => onSelect(g.id)}
     >
-      <span className="graph-title">{g.title || g.id}</span>
-      <span className="meta">
-        {g.status} · {g.completed_count}/{g.node_count}
-        {g.failed_count > 0 && ` · 失败 ${g.failed_count}`}
-        {pendingBinding(g) && " · 待批准"} · {new Date(g.created_at_ms).toLocaleString()}
+      <span className="wv-dot" data-tone={status.tone} />
+      <span className="wv-row-main">
+        <span className="graph-title" title={g.title || g.id}>
+          {g.title || g.id}
+        </span>
+        <span className="wv-note">
+          {status.text} ·{" "}
+          <time title={new Date(g.created_at_ms).toLocaleString()}>{formatTime(g.created_at_ms)}</time>
+        </span>
+      </span>
+      <span className="wv-row-side">
+        {pendingBinding(g) && (
+          <span className="wv-pill" data-tone="warn">
+            待批准
+          </span>
+        )}
+        {g.failed_count > 0 && (
+          <span className="wv-pill" data-tone="err">
+            失败 {g.failed_count}
+          </span>
+        )}
+        <span className="wv-pill" title="已完成 / 全部 Worker">
+          {g.completed_count}/{g.node_count}
+        </span>
       </span>
     </button>
   );
@@ -304,39 +426,64 @@ function NodeCard({
   };
 
   return (
-    <div className="node-card" data-node-card={node.id}>
-      <div className="kv-row">
-        <strong>{node.title || node.id}</strong>
-        <span className={`badge status-${node.status}`}>
-          {node.status} (×{node.run_count})
-        </span>
+    <div className="node-card wv-node wv-stack" data-node-card={node.id}>
+      <div className="wv-card-head">
+        <div className="wv-title">
+          <span className="wv-dot" data-tone={describeStatus(node.status).tone} />
+          {node.title || node.id}
+        </div>
+        <StatusPill status={node.status} runs={node.run_count} />
       </div>
-      <div className="meta">允许路径: {node.allowed_paths.join(", ")}</div>
-      {node.candidate_sha && <div className="meta">候选: {node.candidate_sha.slice(0, 12)}</div>}
+      {node.summary && <p className="wv-sub">{node.summary}</p>}
+      <div className="wv-tags">
+        {node.allowed_paths.map((p) => (
+          <span key={p} className="wv-tag wv-code" title="允许修改的路径">
+            {p}
+          </span>
+        ))}
+        {node.candidate_sha && (
+          <span className="wv-tag wv-code">
+            <i>候选</i>
+            {node.candidate_sha.slice(0, 12)}
+          </span>
+        )}
+      </div>
       {node.status === "reconciling" && (
         <div className="host-note">
           上次执行的结果或费用无法确认。重试会再次调用引擎并重新预留预算。
         </div>
       )}
-      {node.summary && <div className="meta">{node.summary}</div>}
-      <div className="bubble-actions">
+      <div className="wv-actions">
         {node.diff && (
-          <button data-action="node-diff" onClick={() => onInspectDiff(nodeDiff(graph.id, node))}>
+          <button
+            className="wv-btn wv-sm"
+            data-action="node-diff"
+            onClick={() => onInspectDiff(nodeDiff(graph.id, node))}
+          >
             看 Diff
           </button>
         )}
-        <button data-action="node-log" onClick={() => void loadLog()}>
+        <button className="wv-btn wv-sm" data-action="node-log" onClick={() => void loadLog()}>
           {!log ? "看日志" : log.eof ? "加载新日志" : "继续加载日志"}
         </button>
-        {log && <button onClick={() => setLog(null)}>收起日志</button>}
+        {log && (
+          <button className="wv-btn wv-sm" onClick={() => setLog(null)}>
+            收起日志
+          </button>
+        )}
         {open && (node.status === "failed" || node.status === "reconciling") && (
-          <button data-action="retry" disabled={busy} onClick={() => onRetry(graph.id, node.id)}>
+          <button
+            className="wv-btn wv-sm"
+            data-action="retry"
+            disabled={busy}
+            onClick={() => onRetry(graph.id, node.id)}
+          >
             重试
           </button>
         )}
         {open && node.status !== "discarded" && (
           <button
-            className="danger"
+            className="wv-btn wv-sm wv-danger wv-push"
             data-action="discard"
             disabled={busy}
             onClick={() => onDiscard(graph.id, node.id)}
@@ -345,9 +492,17 @@ function NodeCard({
           </button>
         )}
       </div>
-      {node.attempt_id && !node.ready && <div className="meta">{notReady(node, "Diff")}</div>}
-      {logError && <div className="meta">日志加载失败: {logError}</div>}
-      {log && <pre className="mini-pre">{log.text || (log.ready ? "(日志为空)" : notReady(node, "日志"))}</pre>}
+      {node.attempt_id && !node.ready && <div className="wv-note">{notReady(node, "Diff")}</div>}
+      {logError && (
+        <div className="wv-note" data-tone="err">
+          日志加载失败: {logError}
+        </div>
+      )}
+      {log && (
+        <pre className="mini-pre wv-pre wv-scrollable">
+          {log.text || (log.ready ? "(日志为空)" : notReady(node, "日志"))}
+        </pre>
+      )}
     </div>
   );
 }
@@ -376,7 +531,7 @@ function TaskSubmit({
 
   return (
     <form
-      className="sub-card task-form"
+      className="wv-card wv-stack"
       data-form="task"
       onSubmit={(e) => {
         e.preventDefault();
@@ -396,70 +551,116 @@ function TaskSubmit({
         });
       }}
     >
-      <div className="sub-title">提交任务</div>
-      <input
-        value={form.title}
-        maxLength={200}
-        aria-label="任务标题"
-        placeholder="标题"
-        onChange={(e) => onForm({ ...form, title: e.target.value })}
-      />
-      <textarea
-        value={form.prompt}
-        maxLength={20000}
-        rows={3}
-        aria-label="任务描述"
-        placeholder="任务描述：要改什么、怎样算完成"
-        onChange={(e) => onForm({ ...form, prompt: e.target.value })}
-      />
-      <textarea
-        value={form.paths}
-        rows={2}
-        aria-label="允许修改的路径"
-        placeholder={"允许修改的路径，每行一个\n例如 src/parser.rs"}
-        onChange={(e) => onForm({ ...form, paths: e.target.value })}
-      />
-      <input
-        value={form.verify}
-        maxLength={1000}
-        aria-label="验收命令"
-        placeholder="验收命令（可选，对每个 Worker 的结果运行）"
-        onChange={(e) => onForm({ ...form, verify: e.target.value })}
-      />
-      <input
-        value={form.combo}
-        maxLength={1000}
-        aria-label="组合测试命令"
-        placeholder="组合测试命令，例如 python3 -m unittest"
-        onChange={(e) => onForm({ ...form, combo: e.target.value })}
-      />
-      {!form.combo.trim() && (
-        <div className="meta">没有组合测试命令时，候选只能查看，不能批准合并。</div>
-      )}
-      <div className="form-row">
-        <select
-          aria-label="执行引擎"
-          value={form.engine}
-          onChange={(e) => onForm({ ...form, engine: e.target.value })}
-        >
-          <option value={overview.codex.engine} disabled={!overview.codex.available}>
-            {overview.codex.engine}
-            {overview.codex.available ? "" : "（未安装）"}
-          </option>
-        </select>
+      <div className="wv-title">提交任务</div>
+      <label className="wv-field">
+        <span>标题</span>
         <input
-          value={form.branch}
+          className="wv-input"
+          value={form.title}
           maxLength={200}
-          aria-label="目标分支"
-          placeholder="基于的分支（可选，不会移动它）"
-          onChange={(e) => onForm({ ...form, branch: e.target.value })}
+          aria-label="任务标题"
+          placeholder="一句话说明要做什么"
+          onChange={(e) => onForm({ ...form, title: e.target.value })}
         />
-        <button type="submit" className="primary" disabled={busy || !complete || !engineReady}>
-          {busy ? "处理中…" : "提交并启动"}
-        </button>
+      </label>
+      <label className="wv-field">
+        <span>任务描述</span>
+        <textarea
+          className="wv-input"
+          value={form.prompt}
+          maxLength={20000}
+          rows={3}
+          aria-label="任务描述"
+          placeholder="要改什么、怎样算完成"
+          onChange={(e) => onForm({ ...form, prompt: e.target.value })}
+        />
+      </label>
+      <label className="wv-field">
+        <span>
+          允许修改的路径 <i>每行一个</i>
+        </span>
+        <textarea
+          className="wv-input wv-code"
+          value={form.paths}
+          rows={2}
+          aria-label="允许修改的路径"
+          placeholder="例如 src/parser.rs"
+          onChange={(e) => onForm({ ...form, paths: e.target.value })}
+        />
+      </label>
+      <div className="wv-grid wv-2">
+        <label className="wv-field" title="对每个 Worker 的结果运行">
+          <span>
+            验收命令 <i>可选</i>
+          </span>
+          <input
+            className="wv-input wv-code"
+            value={form.verify}
+            maxLength={1000}
+            aria-label="验收命令"
+            placeholder="逐个 Worker 运行"
+            onChange={(e) => onForm({ ...form, verify: e.target.value })}
+          />
+        </label>
+        <label className="wv-field" title="对集成后的候选运行，例如 python3 -m unittest">
+          <span>
+            组合测试命令 <i>批准前必需</i>
+          </span>
+          <input
+            className="wv-input wv-code"
+            value={form.combo}
+            maxLength={1000}
+            aria-label="组合测试命令"
+            placeholder="python3 -m unittest"
+            onChange={(e) => onForm({ ...form, combo: e.target.value })}
+          />
+        </label>
+        <label className="wv-field">
+          <span>执行引擎</span>
+          <select
+            className="wv-input"
+            aria-label="执行引擎"
+            value={form.engine}
+            onChange={(e) => onForm({ ...form, engine: e.target.value })}
+          >
+            <option value={overview.codex.engine} disabled={!overview.codex.available}>
+              {overview.codex.engine}
+              {overview.codex.available ? "" : "（未安装）"}
+            </option>
+          </select>
+        </label>
+        <label className="wv-field" title="只作为基线，不会移动这个分支">
+          <span>
+            基于的分支 <i>可选</i>
+          </span>
+          <input
+            className="wv-input wv-code"
+            value={form.branch}
+            maxLength={200}
+            aria-label="目标分支"
+            placeholder="不会移动它"
+            onChange={(e) => onForm({ ...form, branch: e.target.value })}
+          />
+        </label>
       </div>
-      {!engineReady && <div className="meta">引擎 {form.engine} 当前不可用，暂时不能提交任务</div>}
-      <div className="meta">工作区: {overview.workspace_dir}</div>
+      {!form.combo.trim() && (
+        <div className="wv-note">没有组合测试命令时，候选只能查看，不能批准合并。</div>
+      )}
+      {!engineReady && (
+        <div className="wv-note" data-tone="err">
+          引擎 {form.engine} 当前不可用，暂时不能提交任务
+        </div>
+      )}
+      <button
+        type="submit"
+        className="wv-btn wv-primary wv-wide"
+        disabled={busy || !complete || !engineReady}
+      >
+        {busy ? "处理中…" : "提交并启动"}
+      </button>
+      <div className="wv-note">
+        工作区 <span className="wv-mono">{overview.workspace_dir}</span>
+      </div>
     </form>
   );
 }
