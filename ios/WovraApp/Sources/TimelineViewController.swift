@@ -39,12 +39,29 @@ final class TimelineViewController: UIViewController {
 
     private let metricsPanel = MetricsPanelView()
     private let syncBanner = UIView()
+    private let syncStatusHalo = UIView()
+    private let syncStatusDot = UIView()
     private let syncBannerLabel = UILabel()
+    private let syncPendingBadge = UILabel()
     private let collectionView: UICollectionView
     private let refreshControl = UIRefreshControl()
 
+    // Navigation title capsule
+    private let navTitleButton = UIButton(type: .system)
+    private let navSessionLabel = UILabel()
+    private let navChevronIcon = UIImageView()
+    private let navStatusDot = UIView()
+    private let navStatusLabel = UILabel()
+    private let approvalPillButton = UIButton(type: .system)
+
     // Production auth gate / empty authorized sessions overlay (P0-1, R2 P0-2, R2 P0-3)
     private let authGateView = UIView()
+    private let authGateScrollView = UIScrollView()
+    private let authGateContentContainer = UIView()
+    private let authGateCard = UIView()
+    private let authGateIconContainer = UIView()
+    private let authGateIconView = UIImageView()
+    private let authGateEyebrowLabel = UILabel()
     private let authGateTitleLabel = UILabel()
     private let authGateDetailLabel = UILabel()
     private let authGatePrimaryButton = UIButton(type: .system)
@@ -55,14 +72,39 @@ final class TimelineViewController: UIViewController {
     private var confirmedTasksBarHeightConstraint: NSLayoutConstraint?
 
     private let composerBar = UIView()
+    private let composerStatusStack = UIStackView()
+    private let composerCapsule = UIView()
+    private let composerPlaceholderLabel = UILabel()
     private let statusLabel = UILabel()
-    private let modeBadge = UIButton(type: .system)
+    private let modeBadge = AccessibleTouchButton(type: .system)
     let inputViewField = UITextView()
-    private let sendButton = UIButton(type: .system)
+    private let sendButton = AccessibleTouchButton(type: .system)
+
+    // Viewport-adaptive compact-height constraints (portrait vs landscape protection)
+    private var portraitTopBarConstraints: [NSLayoutConstraint] = []
+    private var compactTopBarConstraints: [NSLayoutConstraint] = []
+    private var composerStatusTopConstraint: NSLayoutConstraint?
+    private var composerCapsuleTopConstraint: NSLayoutConstraint?
+    private var composerCapsuleBottomConstraint: NSLayoutConstraint?
+    private var inputViewHeightConstraint: NSLayoutConstraint?
+    private var lastCompactVerticalLayout: Bool?
+    private weak var presentedMetricsSheet: MetricsSheetViewController?
+
+    private enum ComposerStatusTone {
+        case normal
+        case accent
+        case warning
+        case error
+    }
+    private var currentStatusTone: ComposerStatusTone = .normal
+    private var hasNonEmptyComposerText: Bool {
+        !(inputViewField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var revokedOverlayView: RevokedLockoutView?
     private var approvalBarButton: UIBarButtonItem?
     private var sessionBarButton: UIBarButtonItem?
+    private var currentSyncState: SyncConnectionState = .offline(reason: nil)
 
     private(set) var currentSession: String = ReplicaService.defaultSession
     private(set) var viewGeneration: UInt64 = 1
@@ -118,8 +160,8 @@ final class TimelineViewController: UIViewController {
 
         let layout = UICollectionViewFlowLayout()
         layout.scrollDirection = .vertical
-        layout.minimumLineSpacing = 2
-        layout.sectionInset = UIEdgeInsets(top: 6, left: 0, bottom: 12, right: 0)
+        layout.minimumLineSpacing = 0
+        layout.sectionInset = UIEdgeInsets(top: 6, left: 0, bottom: 10, right: 0)
         self.collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(nibName: nil, bundle: nil)
     }
@@ -129,16 +171,48 @@ final class TimelineViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Wovra · session:\(currentSession)"
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = WovraTheme.canvas
+        if let navBar = navigationController?.navigationBar {
+            SceneDelegate.configureNavigationBarAppearance(navBar)
+        }
 
         setupNavigationBar()
         setupUI()
+        updateNavTitle()
+        updateAdaptiveBordersAndShadows()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self]) { (self: TimelineViewController, _) in
+            self.updateAdaptiveBordersAndShadows()
+            self.updateViewportAdaptiveLayout()
+            if let navBar = self.navigationController?.navigationBar {
+                SceneDelegate.configureNavigationBarAppearance(navBar)
+            }
+        }
         bindSyncCoordinator()
         MetricsTracker.shared.onUpdate = { [weak self] in
             self?.metricsPanel.refresh()
         }
         bootstrap()
     }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateViewportAdaptiveLayout()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        updateViewportAdaptiveLayout(for: size)
+        coordinator.animate(alongsideTransition: { _ in
+            self.view.layoutIfNeeded()
+        })
+    }
+
+    func setMetricsPanelExpanded(_ expanded: Bool) {
+        updateViewportAdaptiveLayout()
+        metricsPanel.setExpanded(expanded)
+    }
+
+    var isMetricsPanelExpanded: Bool { metricsPanel.isExpanded }
 
     func handleSceneWillEnterForeground() {
         Task { @MainActor [weak self] in
@@ -163,66 +237,207 @@ final class TimelineViewController: UIViewController {
     }
 
     private func setupNavigationBar() {
+        let symbolCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+
         let sessionBtn = UIBarButtonItem(
-            title: "会话",
+            image: UIImage(systemName: "sidebar.left", withConfiguration: symbolCfg),
             style: .plain,
             target: self,
             action: #selector(tappedSwitchSession)
         )
+        sessionBtn.accessibilityLabel = "会话"
         sessionBtn.accessibilityIdentifier = "nav-session-button"
         sessionBarButton = sessionBtn
         navigationItem.leftBarButtonItem = sessionBtn
 
+        // T3 Code / Lody style two-line interactive session switcher title
+        navTitleButton.addTarget(self, action: #selector(tappedSwitchSession), for: .touchUpInside)
+        navTitleButton.accessibilityLabel = "切换会话"
+
+        navSessionLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        navSessionLabel.textColor = .label
+        navSessionLabel.lineBreakMode = .byTruncatingMiddle
+        navSessionLabel.isUserInteractionEnabled = false
+
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        navChevronIcon.image = UIImage(systemName: "chevron.down", withConfiguration: chevronCfg)
+        navChevronIcon.tintColor = .tertiaryLabel
+        navChevronIcon.contentMode = .scaleAspectFit
+        navChevronIcon.isUserInteractionEnabled = false
+
+        let topTitleRow = UIStackView(arrangedSubviews: [navSessionLabel, navChevronIcon])
+        topTitleRow.axis = .horizontal
+        topTitleRow.alignment = .center
+        topTitleRow.spacing = 4
+        topTitleRow.isUserInteractionEnabled = false
+
+        navStatusDot.layer.cornerRadius = 3
+        navStatusDot.backgroundColor = WovraTheme.amber
+        navStatusDot.isUserInteractionEnabled = false
+        navStatusDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            navStatusDot.widthAnchor.constraint(equalToConstant: 6),
+            navStatusDot.heightAnchor.constraint(equalToConstant: 6),
+        ])
+
+        navStatusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        navStatusLabel.textColor = .secondaryLabel
+        navStatusLabel.isUserInteractionEnabled = false
+
+        let bottomStatusRow = UIStackView(arrangedSubviews: [navStatusDot, navStatusLabel])
+        bottomStatusRow.axis = .horizontal
+        bottomStatusRow.alignment = .center
+        bottomStatusRow.spacing = 4
+        bottomStatusRow.isUserInteractionEnabled = false
+
+        let titleStack = UIStackView(arrangedSubviews: [topTitleRow, bottomStatusRow])
+        titleStack.axis = .vertical
+        titleStack.alignment = .center
+        titleStack.spacing = 1
+        titleStack.isUserInteractionEnabled = false
+        titleStack.translatesAutoresizingMaskIntoConstraints = false
+
+        navTitleButton.addSubview(titleStack)
+        NSLayoutConstraint.activate([
+            titleStack.topAnchor.constraint(equalTo: navTitleButton.topAnchor, constant: 2),
+            titleStack.bottomAnchor.constraint(equalTo: navTitleButton.bottomAnchor, constant: -2),
+            titleStack.leadingAnchor.constraint(equalTo: navTitleButton.leadingAnchor, constant: 8),
+            titleStack.trailingAnchor.constraint(equalTo: navTitleButton.trailingAnchor, constant: -8),
+        ])
+        navigationItem.titleView = navTitleButton
+
         let pairBtn = UIBarButtonItem(
-            image: UIImage(systemName: "qrcode.viewfinder"),
+            image: UIImage(systemName: "qrcode.viewfinder", withConfiguration: symbolCfg),
             style: .plain,
             target: self,
             action: #selector(tappedPairing)
         )
+        pairBtn.accessibilityLabel = "配对"
         pairBtn.accessibilityIdentifier = "nav-pairing-button"
 
-        let approvalBtn = UIBarButtonItem(
-            title: "审批",
-            style: .plain,
-            target: self,
-            action: #selector(tappedApprovals)
-        )
+        approvalPillButton.addTarget(self, action: #selector(tappedApprovals), for: .touchUpInside)
+        approvalPillButton.accessibilityIdentifier = "nav-approvals-button"
+        updateApprovalBadge(pendingCount: 0)
+        let approvalBtn = UIBarButtonItem(customView: approvalPillButton)
+        approvalBtn.title = "审批"
         approvalBtn.accessibilityIdentifier = "nav-approvals-button"
         approvalBarButton = approvalBtn
 
         let diffBtn = UIBarButtonItem(
-            image: UIImage(systemName: "doc.text.magnifyingglass"),
+            image: UIImage(systemName: "doc.text.magnifyingglass", withConfiguration: symbolCfg),
             style: .plain,
             target: self,
             action: #selector(tappedQuickDiff)
         )
+        diffBtn.accessibilityLabel = "Diff"
         diffBtn.accessibilityIdentifier = "nav-diff-button"
 
         navigationItem.rightBarButtonItems = [pairBtn, approvalBtn, diffBtn]
     }
 
+    private func updateApprovalBadge(pendingCount: Int) {
+        var cfg = UIButton.Configuration.plain()
+        cfg.cornerStyle = .capsule
+        let imgCfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        cfg.image = UIImage(systemName: "checkmark.shield", withConfiguration: imgCfg)
+        if pendingCount > 0 {
+            cfg.baseForegroundColor = WovraTheme.amber
+            cfg.background.backgroundColor = WovraTheme.amber.withAlphaComponent(0.15)
+            cfg.imagePadding = 3
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 7, bottom: 4, trailing: 7)
+            cfg.attributedTitle = AttributedString(
+                "\(pendingCount)",
+                attributes: AttributeContainer([.font: UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)])
+            )
+            approvalBarButton?.title = "审批(\(pendingCount))"
+            approvalPillButton.accessibilityLabel = "审批(\(pendingCount))"
+        } else {
+            cfg.baseForegroundColor = .label
+            cfg.background.backgroundColor = .clear
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 5, bottom: 4, trailing: 5)
+            cfg.attributedTitle = nil
+            approvalBarButton?.title = "审批"
+            approvalPillButton.accessibilityLabel = "审批"
+        }
+        approvalPillButton.configuration = cfg
+    }
+
+    private func updateNavTitle() {
+        title = "Wovra · session:\(currentSession)"
+        navSessionLabel.text = currentSession
+        switch currentSyncState {
+        case .online:
+            navStatusDot.backgroundColor = WovraTheme.online
+            navStatusLabel.text = "Wovra · 在线"
+        case .connecting:
+            navStatusDot.backgroundColor = WovraTheme.accent
+            navStatusLabel.text = "Wovra · 连接中"
+        case .offline:
+            navStatusDot.backgroundColor = WovraTheme.amber
+            navStatusLabel.text = "Wovra · 离线"
+        case .unpaired:
+            navStatusDot.backgroundColor = .tertiaryLabel
+            navStatusLabel.text = "Wovra · 未配对"
+        case .revoked:
+            navStatusDot.backgroundColor = WovraTheme.danger
+            navStatusLabel.text = "Wovra · 已撤权"
+        }
+        navTitleButton.sizeToFit()
+    }
+
     private func setupUI() {
+        // Slim T3/Lody status capsule bar
+        syncBanner.backgroundColor = WovraTheme.amber.withAlphaComponent(0.10)
+        syncBanner.layer.cornerRadius = 15
+        syncBanner.layer.cornerCurve = .continuous
+        syncBanner.layer.borderWidth = 0.5
+        syncBanner.translatesAutoresizingMaskIntoConstraints = false
+        syncBanner.accessibilityIdentifier = "sync-status-banner"
+
+        syncStatusHalo.backgroundColor = WovraTheme.amber.withAlphaComponent(0.22)
+        syncStatusHalo.layer.cornerRadius = 6.5
+        syncStatusHalo.translatesAutoresizingMaskIntoConstraints = false
+
+        syncStatusDot.backgroundColor = WovraTheme.amber
+        syncStatusDot.layer.cornerRadius = 3.5
+        syncStatusDot.translatesAutoresizingMaskIntoConstraints = false
+
+        syncBannerLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        syncBannerLabel.textColor = WovraTheme.amber
+        syncBannerLabel.lineBreakMode = .byTruncatingTail
+        syncBannerLabel.text = "离线 · 上次同步 从未同步 · 待发 0 条"
+        syncBannerLabel.translatesAutoresizingMaskIntoConstraints = false
+        syncBannerLabel.accessibilityIdentifier = "sync-status-banner-label"
+
+        syncPendingBadge.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        syncPendingBadge.textColor = WovraTheme.pending
+        syncPendingBadge.backgroundColor = WovraTheme.pending.withAlphaComponent(0.14)
+        syncPendingBadge.textAlignment = .center
+        syncPendingBadge.layer.cornerRadius = 9
+        syncPendingBadge.layer.cornerCurve = .continuous
+        syncPendingBadge.layer.masksToBounds = true
+        syncPendingBadge.isHidden = true
+        syncPendingBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        syncBanner.addSubview(syncStatusHalo)
+        syncBanner.addSubview(syncStatusDot)
+        syncBanner.addSubview(syncBannerLabel)
+        syncBanner.addSubview(syncPendingBadge)
+        view.addSubview(syncBanner)
+
         metricsPanel.translatesAutoresizingMaskIntoConstraints = false
         metricsPanel.onScrub = { [weak self] in self?.triggerScrub() }
         metricsPanel.onJumpToGap = { [weak self] in self?.pageUntilGapVisible() }
         metricsPanel.onRunPageBench = { [weak self] in self?.runTenPageBenchmark() }
+        metricsPanel.onRequestSheetPresentation = { [weak self] shouldPresent in
+            self?.handleMetricsSheetPresentation(shouldPresent)
+        }
+        metricsPanel.onDetailsUpdated = { [weak self] attributed in
+            self?.presentedMetricsSheet?.updateDetails(attributed)
+        }
         view.addSubview(metricsPanel)
 
-        syncBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
-        syncBanner.layer.borderWidth = 0.5
-        syncBanner.layer.borderColor = UIColor.separator.cgColor
-        syncBanner.translatesAutoresizingMaskIntoConstraints = false
-        syncBanner.accessibilityIdentifier = "sync-status-banner"
-
-        syncBannerLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
-        syncBannerLabel.textColor = .systemOrange
-        syncBannerLabel.text = "离线 · 上次同步 从未同步 · 待发 0 条"
-        syncBannerLabel.translatesAutoresizingMaskIntoConstraints = false
-        syncBannerLabel.accessibilityIdentifier = "sync-status-banner-label"
-        syncBanner.addSubview(syncBannerLabel)
-        view.addSubview(syncBanner)
-
-        collectionView.backgroundColor = .systemGroupedBackground
+        collectionView.backgroundColor = WovraTheme.canvas
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .interactive
         collectionView.dataSource = self
@@ -233,20 +448,52 @@ final class TimelineViewController: UIViewController {
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.accessibilityIdentifier = "timeline-collection-view"
 
+        refreshControl.tintColor = WovraTheme.accent
         refreshControl.addTarget(self, action: #selector(pulledToRefresh), for: .valueChanged)
         collectionView.refreshControl = refreshControl
         view.addSubview(collectionView)
 
-        authGateView.backgroundColor = .systemGroupedBackground
+        // T3/Lody high-craft scrollable Auth Gate empty state card (safe on landscape & short viewports)
+        authGateView.backgroundColor = WovraTheme.canvas
         authGateView.isHidden = true
         authGateView.translatesAutoresizingMaskIntoConstraints = false
         authGateView.accessibilityIdentifier = "auth-gate-view"
 
+        authGateScrollView.showsVerticalScrollIndicator = true
+        authGateScrollView.alwaysBounceVertical = true
+        authGateScrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        authGateContentContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        authGateCard.backgroundColor = WovraTheme.surface
+        authGateCard.layer.cornerRadius = 24
+        authGateCard.layer.cornerCurve = .continuous
+        authGateCard.layer.borderWidth = 0.5
+        authGateCard.translatesAutoresizingMaskIntoConstraints = false
+
+        authGateIconContainer.backgroundColor = WovraTheme.accent.withAlphaComponent(0.12)
+        authGateIconContainer.layer.cornerRadius = 20
+        authGateIconContainer.layer.cornerCurve = .continuous
+        authGateIconContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        let gateIconCfg = UIImage.SymbolConfiguration(pointSize: 28, weight: .semibold)
+        authGateIconView.image = UIImage(systemName: "qrcode.viewfinder", withConfiguration: gateIconCfg)
+        authGateIconView.tintColor = WovraTheme.accent
+        authGateIconView.contentMode = .scaleAspectFit
+        authGateIconView.translatesAutoresizingMaskIntoConstraints = false
+        authGateIconContainer.addSubview(authGateIconView)
+
+        authGateEyebrowLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        authGateEyebrowLabel.textColor = WovraTheme.accent
+        authGateEyebrowLabel.textAlignment = .center
+        authGateEyebrowLabel.text = "WORKSPACE ACCESS"
+
         authGateTitleLabel.font = .systemFont(ofSize: 20, weight: .bold)
+        authGateTitleLabel.textColor = .label
         authGateTitleLabel.textAlignment = .center
         authGateTitleLabel.numberOfLines = 0
 
-        authGateDetailLabel.font = .systemFont(ofSize: 14)
+        authGateDetailLabel.font = .systemFont(ofSize: 14, weight: .regular)
         authGateDetailLabel.textColor = .secondaryLabel
         authGateDetailLabel.textAlignment = .center
         authGateDetailLabel.numberOfLines = 0
@@ -254,135 +501,452 @@ final class TimelineViewController: UIViewController {
         var gateBtnCfg = UIButton.Configuration.filled()
         gateBtnCfg.title = "扫码配对工作区主机"
         gateBtnCfg.cornerStyle = .large
+        gateBtnCfg.baseBackgroundColor = WovraTheme.accent
+        gateBtnCfg.baseForegroundColor = .white
+        gateBtnCfg.contentInsets = NSDirectionalEdgeInsets(top: 13, leading: 20, bottom: 13, trailing: 20)
         authGatePrimaryButton.configuration = gateBtnCfg
         authGatePrimaryButton.addTarget(self, action: #selector(tappedAuthGatePrimary), for: .touchUpInside)
+        authGatePrimaryButton.translatesAutoresizingMaskIntoConstraints = false
 
-        let gateStack = UIStackView(arrangedSubviews: [authGateTitleLabel, authGateDetailLabel, authGatePrimaryButton])
+        let gateStack = UIStackView(arrangedSubviews: [
+            authGateIconContainer,
+            authGateEyebrowLabel,
+            authGateTitleLabel,
+            authGateDetailLabel,
+            authGatePrimaryButton,
+        ])
         gateStack.axis = .vertical
-        gateStack.spacing = 12
+        gateStack.spacing = 10
+        gateStack.setCustomSpacing(14, after: authGateIconContainer)
+        gateStack.setCustomSpacing(20, after: authGateDetailLabel)
         gateStack.alignment = .center
         gateStack.translatesAutoresizingMaskIntoConstraints = false
-        authGateView.addSubview(gateStack)
+
+        authGateCard.addSubview(gateStack)
+        authGateContentContainer.addSubview(authGateCard)
+        authGateScrollView.addSubview(authGateContentContainer)
+        authGateView.addSubview(authGateScrollView)
         view.addSubview(authGateView)
 
+        // Confirmed formal tasks pill strip
         confirmedTasksBar.showsHorizontalScrollIndicator = false
-        confirmedTasksBar.backgroundColor = .tertiarySystemBackground
-        confirmedTasksBar.layer.borderWidth = 0.5
-        confirmedTasksBar.layer.borderColor = UIColor.separator.cgColor
+        confirmedTasksBar.backgroundColor = WovraTheme.canvas
         confirmedTasksBar.isHidden = true
         confirmedTasksBar.translatesAutoresizingMaskIntoConstraints = false
         confirmedTasksBar.accessibilityIdentifier = "confirmed-tasks-bar"
 
         confirmedTasksStack.axis = .horizontal
-        confirmedTasksStack.spacing = 8
+        confirmedTasksStack.spacing = 10
         confirmedTasksStack.alignment = .center
         confirmedTasksStack.translatesAutoresizingMaskIntoConstraints = false
         confirmedTasksBar.addSubview(confirmedTasksStack)
         view.addSubview(confirmedTasksBar)
 
-        composerBar.backgroundColor = .secondarySystemBackground
-        composerBar.layer.borderWidth = 0.5
-        composerBar.layer.borderColor = UIColor.separator.cgColor
+        // Floating rounded capsule composer dock (T3 Code / Lody iOS style)
+        composerBar.backgroundColor = WovraTheme.canvas
         composerBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(composerBar)
 
-        statusLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        statusLabel.textColor = .secondaryLabel
-        statusLabel.text = "离线副本就绪 · 写入即落盘 (FULL + F_FULLFSYNC)"
+        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.textColor = WovraTheme.statusTextNormal
+        statusLabel.numberOfLines = 2
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.text = "本地副本就绪 · 写入即落盘 (FULL + F_FULLFSYNC)"
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.accessibilityIdentifier = "composer-status-label"
 
-        modeBadge.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
         modeBadge.isHidden = true
         modeBadge.addTarget(self, action: #selector(clearFollowUpTarget), for: .touchUpInside)
         modeBadge.translatesAutoresizingMaskIntoConstraints = false
 
-        inputViewField.font = .preferredFont(forTextStyle: .body)
-        inputViewField.backgroundColor = .systemBackground
-        inputViewField.layer.cornerRadius = 10
-        inputViewField.layer.borderWidth = 0.5
-        inputViewField.layer.borderColor = UIColor.separator.cgColor
-        inputViewField.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        composerStatusStack.axis = .horizontal
+        composerStatusStack.alignment = .center
+        composerStatusStack.spacing = 8
+        composerStatusStack.translatesAutoresizingMaskIntoConstraints = false
+        composerStatusStack.addArrangedSubview(statusLabel)
+        composerStatusStack.addArrangedSubview(modeBadge)
+
+        composerCapsule.backgroundColor = WovraTheme.surface
+        composerCapsule.layer.cornerRadius = 23
+        composerCapsule.layer.cornerCurve = .continuous
+        composerCapsule.layer.borderWidth = 0.5
+        composerCapsule.translatesAutoresizingMaskIntoConstraints = false
+
+        inputViewField.font = .systemFont(ofSize: 15.5, weight: .regular)
+        inputViewField.textColor = .label
+        inputViewField.backgroundColor = .clear
+        inputViewField.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 4)
         inputViewField.delegate = self
         inputViewField.translatesAutoresizingMaskIntoConstraints = false
         inputViewField.accessibilityIdentifier = "composer-input"
 
+        composerPlaceholderLabel.text = "给 Agent 发消息或追问…"
+        composerPlaceholderLabel.font = .systemFont(ofSize: 15.5, weight: .regular)
+        composerPlaceholderLabel.textColor = .placeholderText
+        composerPlaceholderLabel.isUserInteractionEnabled = false
+        composerPlaceholderLabel.translatesAutoresizingMaskIntoConstraints = false
+
         var sendCfg = UIButton.Configuration.filled()
-        sendCfg.title = "发送"
-        sendCfg.cornerStyle = .medium
+        sendCfg.cornerStyle = .capsule
+        sendCfg.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 5, bottom: 5, trailing: 5)
+        sendCfg.image = UIImage(systemName: "arrow.up", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .bold))
+        sendCfg.baseBackgroundColor = WovraTheme.accent
+        sendCfg.baseForegroundColor = .white
         sendButton.configuration = sendCfg
+        sendButton.configurationUpdateHandler = { [weak self] button in
+            var cfg = button.configuration ?? UIButton.Configuration.filled()
+            cfg.cornerStyle = .capsule
+            cfg.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 5, bottom: 5, trailing: 5)
+            if !button.isEnabled {
+                cfg.baseBackgroundColor = .quaternarySystemFill
+                cfg.baseForegroundColor = .tertiaryLabel
+            } else if self?.hasNonEmptyComposerText == true {
+                cfg.baseBackgroundColor = WovraTheme.accent
+                cfg.baseForegroundColor = .white
+            } else {
+                cfg.baseBackgroundColor = WovraTheme.accent.withAlphaComponent(0.32)
+                cfg.baseForegroundColor = UIColor.white.withAlphaComponent(0.90)
+            }
+            button.configuration = cfg
+        }
         sendButton.addTarget(self, action: #selector(tappedSend), for: .touchUpInside)
+        sendButton.accessibilityLabel = "发送"
         sendButton.translatesAutoresizingMaskIntoConstraints = false
         sendButton.accessibilityIdentifier = "composer-send-button"
 
-        composerBar.addSubview(statusLabel)
-        composerBar.addSubview(modeBadge)
-        composerBar.addSubview(inputViewField)
-        composerBar.addSubview(sendButton)
+        composerCapsule.addSubview(inputViewField)
+        composerCapsule.addSubview(composerPlaceholderLabel)
+        composerCapsule.addSubview(sendButton)
+
+        composerBar.addSubview(composerStatusStack)
+        composerBar.addSubview(composerCapsule)
 
         let tasksBarHeight = confirmedTasksBar.heightAnchor.constraint(equalToConstant: 0)
         confirmedTasksBarHeightConstraint = tasksBarHeight
 
+        let composerStatusTop = composerStatusStack.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: 4)
+        let composerCapsuleTop = composerCapsule.topAnchor.constraint(equalTo: composerStatusStack.bottomAnchor, constant: 5)
+        let composerCapsuleBottom = composerCapsule.bottomAnchor.constraint(equalTo: composerBar.bottomAnchor, constant: -8)
+
+        composerStatusTopConstraint = composerStatusTop
+        composerCapsuleTopConstraint = composerCapsuleTop
+        composerCapsuleBottomConstraint = composerCapsuleBottom
+
+        portraitTopBarConstraints = [
+            syncBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            syncBanner.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            syncBanner.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            syncBanner.heightAnchor.constraint(equalToConstant: 30),
+
+            metricsPanel.topAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: 4),
+            metricsPanel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            metricsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+
+            collectionView.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
+            authGateView.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
+        ]
+
+        compactTopBarConstraints = [
+            syncBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 1),
+            syncBanner.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            syncBanner.heightAnchor.constraint(equalToConstant: 24),
+
+            metricsPanel.centerYAnchor.constraint(equalTo: syncBanner.centerYAnchor),
+            metricsPanel.leadingAnchor.constraint(equalTo: syncBanner.trailingAnchor, constant: 8),
+            metricsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            metricsPanel.widthAnchor.constraint(equalToConstant: 296),
+
+            collectionView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: 2),
+            authGateView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: 2),
+        ]
+
+        let authCardCenterY = authGateCard.centerYAnchor.constraint(equalTo: authGateContentContainer.centerYAnchor)
+        authCardCenterY.priority = .defaultHigh
+        let authCardPreferredWidth = authGateCard.widthAnchor.constraint(equalTo: authGateContentContainer.widthAnchor, constant: -40)
+        authCardPreferredWidth.priority = .defaultHigh
+
+        NSLayoutConstraint.activate(portraitTopBarConstraints)
         NSLayoutConstraint.activate([
-            metricsPanel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            metricsPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            metricsPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            syncStatusHalo.leadingAnchor.constraint(equalTo: syncBanner.leadingAnchor, constant: 10),
+            syncStatusHalo.centerYAnchor.constraint(equalTo: syncBanner.centerYAnchor),
+            syncStatusHalo.widthAnchor.constraint(equalToConstant: 13),
+            syncStatusHalo.heightAnchor.constraint(equalToConstant: 13),
 
-            syncBanner.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
-            syncBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            syncBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            syncStatusDot.centerXAnchor.constraint(equalTo: syncStatusHalo.centerXAnchor),
+            syncStatusDot.centerYAnchor.constraint(equalTo: syncStatusHalo.centerYAnchor),
+            syncStatusDot.widthAnchor.constraint(equalToConstant: 7),
+            syncStatusDot.heightAnchor.constraint(equalToConstant: 7),
 
-            syncBannerLabel.topAnchor.constraint(equalTo: syncBanner.topAnchor, constant: 6),
-            syncBannerLabel.bottomAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: -6),
-            syncBannerLabel.leadingAnchor.constraint(equalTo: syncBanner.leadingAnchor, constant: 12),
-            syncBannerLabel.trailingAnchor.constraint(equalTo: syncBanner.trailingAnchor, constant: -12),
+            syncBannerLabel.leadingAnchor.constraint(equalTo: syncStatusHalo.trailingAnchor, constant: 7),
+            syncBannerLabel.centerYAnchor.constraint(equalTo: syncBanner.centerYAnchor),
+            syncBannerLabel.trailingAnchor.constraint(lessThanOrEqualTo: syncPendingBadge.leadingAnchor, constant: -8),
 
-            collectionView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            syncPendingBadge.trailingAnchor.constraint(equalTo: syncBanner.trailingAnchor, constant: -8),
+            syncPendingBadge.centerYAnchor.constraint(equalTo: syncBanner.centerYAnchor),
+            syncPendingBadge.heightAnchor.constraint(equalToConstant: 18),
+
+            collectionView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: confirmedTasksBar.topAnchor),
 
-            authGateView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor),
             authGateView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             authGateView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             authGateView.bottomAnchor.constraint(equalTo: composerBar.topAnchor),
 
-            gateStack.centerYAnchor.constraint(equalTo: authGateView.centerYAnchor),
-            gateStack.leadingAnchor.constraint(equalTo: authGateView.leadingAnchor, constant: 24),
-            gateStack.trailingAnchor.constraint(equalTo: authGateView.trailingAnchor, constant: -24),
+            authGateScrollView.topAnchor.constraint(equalTo: authGateView.topAnchor),
+            authGateScrollView.bottomAnchor.constraint(equalTo: authGateView.bottomAnchor),
+            authGateScrollView.leadingAnchor.constraint(equalTo: authGateView.safeAreaLayoutGuide.leadingAnchor),
+            authGateScrollView.trailingAnchor.constraint(equalTo: authGateView.safeAreaLayoutGuide.trailingAnchor),
 
-            confirmedTasksBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            confirmedTasksBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            authGateContentContainer.topAnchor.constraint(equalTo: authGateScrollView.contentLayoutGuide.topAnchor),
+            authGateContentContainer.bottomAnchor.constraint(equalTo: authGateScrollView.contentLayoutGuide.bottomAnchor),
+            authGateContentContainer.leadingAnchor.constraint(equalTo: authGateScrollView.contentLayoutGuide.leadingAnchor),
+            authGateContentContainer.trailingAnchor.constraint(equalTo: authGateScrollView.contentLayoutGuide.trailingAnchor),
+            authGateContentContainer.widthAnchor.constraint(equalTo: authGateScrollView.frameLayoutGuide.widthAnchor),
+            authGateContentContainer.heightAnchor.constraint(greaterThanOrEqualTo: authGateScrollView.frameLayoutGuide.heightAnchor),
+
+            authGateCard.centerXAnchor.constraint(equalTo: authGateContentContainer.centerXAnchor),
+            authCardCenterY,
+            authGateCard.topAnchor.constraint(greaterThanOrEqualTo: authGateContentContainer.topAnchor, constant: 14),
+            authGateCard.bottomAnchor.constraint(lessThanOrEqualTo: authGateContentContainer.bottomAnchor, constant: -14),
+            authGateCard.leadingAnchor.constraint(greaterThanOrEqualTo: authGateContentContainer.leadingAnchor, constant: 20),
+            authGateCard.trailingAnchor.constraint(lessThanOrEqualTo: authGateContentContainer.trailingAnchor, constant: -20),
+            authCardPreferredWidth,
+            authGateCard.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+
+            authGateIconContainer.widthAnchor.constraint(equalToConstant: 60),
+            authGateIconContainer.heightAnchor.constraint(equalToConstant: 60),
+            authGateIconView.centerXAnchor.constraint(equalTo: authGateIconContainer.centerXAnchor),
+            authGateIconView.centerYAnchor.constraint(equalTo: authGateIconContainer.centerYAnchor),
+
+            authGatePrimaryButton.widthAnchor.constraint(equalTo: gateStack.widthAnchor),
+            authGatePrimaryButton.heightAnchor.constraint(equalToConstant: 46),
+
+            gateStack.topAnchor.constraint(equalTo: authGateCard.topAnchor, constant: 24),
+            gateStack.bottomAnchor.constraint(equalTo: authGateCard.bottomAnchor, constant: -22),
+            gateStack.leadingAnchor.constraint(equalTo: authGateCard.leadingAnchor, constant: 22),
+            gateStack.trailingAnchor.constraint(equalTo: authGateCard.trailingAnchor, constant: -22),
+
+            confirmedTasksBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            confirmedTasksBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             confirmedTasksBar.bottomAnchor.constraint(equalTo: composerBar.topAnchor),
             tasksBarHeight,
 
-            confirmedTasksStack.topAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.topAnchor, constant: 4),
-            confirmedTasksStack.bottomAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.bottomAnchor, constant: -4),
-            confirmedTasksStack.leadingAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.leadingAnchor, constant: 10),
-            confirmedTasksStack.trailingAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.trailingAnchor, constant: -10),
-            confirmedTasksStack.heightAnchor.constraint(equalToConstant: 32),
+            confirmedTasksStack.topAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.topAnchor, constant: 3),
+            confirmedTasksStack.bottomAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.bottomAnchor, constant: -3),
+            confirmedTasksStack.leadingAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.leadingAnchor, constant: 14),
+            confirmedTasksStack.trailingAnchor.constraint(equalTo: confirmedTasksBar.contentLayoutGuide.trailingAnchor, constant: -14),
+            confirmedTasksStack.heightAnchor.constraint(equalToConstant: 44),
 
             composerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             composerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             composerBar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
 
-            statusLabel.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: 6),
-            statusLabel.leadingAnchor.constraint(equalTo: composerBar.leadingAnchor, constant: 12),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: modeBadge.leadingAnchor, constant: -8),
+            composerStatusTop,
+            composerStatusStack.leadingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            composerStatusStack.trailingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.trailingAnchor, constant: -14),
 
-            modeBadge.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
-            modeBadge.trailingAnchor.constraint(equalTo: composerBar.trailingAnchor, constant: -12),
+            composerCapsuleTop,
+            composerCapsule.leadingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            composerCapsule.trailingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            composerCapsuleBottom,
 
-            inputViewField.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 6),
-            inputViewField.leadingAnchor.constraint(equalTo: composerBar.leadingAnchor, constant: 12),
-            inputViewField.bottomAnchor.constraint(equalTo: composerBar.bottomAnchor, constant: -8),
-            inputViewField.heightAnchor.constraint(equalToConstant: 42),
+            inputViewField.topAnchor.constraint(equalTo: composerCapsule.topAnchor, constant: 1),
+            inputViewField.bottomAnchor.constraint(equalTo: composerCapsule.bottomAnchor, constant: -1),
+            inputViewField.leadingAnchor.constraint(equalTo: composerCapsule.leadingAnchor, constant: 8),
+            {
+                let h = inputViewField.heightAnchor.constraint(equalToConstant: 44)
+                inputViewHeightConstraint = h
+                return h
+            }(),
 
-            sendButton.leadingAnchor.constraint(equalTo: inputViewField.trailingAnchor, constant: 8),
-            sendButton.trailingAnchor.constraint(equalTo: composerBar.trailingAnchor, constant: -12),
-            sendButton.centerYAnchor.constraint(equalTo: inputViewField.centerYAnchor),
-            sendButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
+            composerPlaceholderLabel.leadingAnchor.constraint(equalTo: inputViewField.leadingAnchor, constant: 15),
+            composerPlaceholderLabel.centerYAnchor.constraint(equalTo: inputViewField.centerYAnchor),
+            composerPlaceholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: sendButton.leadingAnchor, constant: -6),
+
+            sendButton.leadingAnchor.constraint(equalTo: inputViewField.trailingAnchor, constant: 2),
+            sendButton.trailingAnchor.constraint(equalTo: composerCapsule.trailingAnchor, constant: -2),
+            sendButton.centerYAnchor.constraint(equalTo: composerCapsule.centerYAnchor),
+            sendButton.widthAnchor.constraint(equalToConstant: 44),
+            sendButton.heightAnchor.constraint(equalToConstant: 44),
         ])
+
+        syncPendingBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        syncBannerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modeBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        modeBadge.setContentHuggingPriority(.required, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    }
+
+    private func handleMetricsSheetPresentation(_ shouldPresent: Bool) {
+        if shouldPresent {
+            guard presentedMetricsSheet == nil else { return }
+            guard view.window != nil, presentedViewController == nil else { return }
+            let sheetVC = MetricsSheetViewController(attributedDetails: metricsPanel.attributedDetailsText)
+            sheetVC.onScrub = { [weak self] in self?.triggerScrub() }
+            sheetVC.onJumpToGap = { [weak self] in self?.pageUntilGapVisible() }
+            sheetVC.onRunPageBench = { [weak self] in self?.runTenPageBenchmark() }
+            sheetVC.onDismissed = { [weak self] in
+                self?.presentedMetricsSheet = nil
+                self?.metricsPanel.setExpanded(false, notifySheet: false)
+            }
+            let nav = UINavigationController(rootViewController: sheetVC)
+            SceneDelegate.configureNavigationBarAppearance(nav.navigationBar)
+            if let sheet = nav.sheetPresentationController {
+                sheet.detents = [.medium(), .large()]
+                sheet.prefersGrabberVisible = true
+                sheet.prefersEdgeAttachedInCompactHeight = true
+                sheet.widthFollowsPreferredContentSizeWhenEdgeAttached = false
+            }
+            presentedMetricsSheet = sheetVC
+            present(nav, animated: true)
+        } else if let sheetVC = presentedMetricsSheet {
+            presentedMetricsSheet = nil
+            sheetVC.dismiss(animated: true)
+        }
+    }
+
+    private func updateViewportAdaptiveLayout(for targetSize: CGSize? = nil) {
+        let viewportHeight = targetSize?.height ?? view.bounds.height
+        let viewportWidth = targetSize?.width ?? view.bounds.width
+        guard viewportHeight > 0 else { return }
+
+        let isCompactHeight = (traitCollection.verticalSizeClass == .compact) || (viewportHeight < 500)
+        let useSideBySideTopBar = isCompactHeight && (viewportWidth >= 560)
+
+        // Auto-collapse expanded telemetry when rotating from portrait/regular into compact landscape height.
+        if let wasCompact = lastCompactVerticalLayout, !wasCompact && isCompactHeight && metricsPanel.isExpanded {
+            metricsPanel.setExpanded(false, notifySheet: true)
+        }
+        // If rotating back to portrait while telemetry sheet is open, dismiss sheet cleanly.
+        if let wasCompact = lastCompactVerticalLayout, wasCompact && !isCompactHeight, presentedMetricsSheet != nil {
+            handleMetricsSheetPresentation(false)
+            metricsPanel.setExpanded(false, notifySheet: false)
+        }
+        lastCompactVerticalLayout = isCompactHeight
+
+        metricsPanel.prefersSheetPresentation = isCompactHeight
+
+        if useSideBySideTopBar {
+            NSLayoutConstraint.deactivate(portraitTopBarConstraints)
+            NSLayoutConstraint.activate(compactTopBarConstraints)
+            syncBanner.layer.cornerRadius = 12
+        } else {
+            NSLayoutConstraint.deactivate(compactTopBarConstraints)
+            NSLayoutConstraint.activate(portraitTopBarConstraints)
+            syncBanner.layer.cornerRadius = 15
+        }
+
+        composerStatusTopConstraint?.constant = isCompactHeight ? 1 : 4
+        composerCapsuleTopConstraint?.constant = isCompactHeight ? 1 : 5
+        composerCapsuleBottomConstraint?.constant = isCompactHeight ? -1 : -8
+        inputViewHeightConstraint?.constant = isCompactHeight ? 40 : 44
+        composerCapsule.layer.cornerRadius = isCompactHeight ? 21 : 23
+        inputViewField.textContainerInset = isCompactHeight
+            ? UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 4)
+            : UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 4)
+
+        if !confirmedTasksBar.isHidden {
+            confirmedTasksBarHeightConstraint?.constant = isCompactHeight ? 44 : 50
+        }
+
+        let safeHeight = max(180, viewportHeight - view.safeAreaInsets.top - view.safeAreaInsets.bottom)
+        let maxDetailsHeight: CGFloat = isCompactHeight ? 64 : min(152, max(80, safeHeight - 360))
+        metricsPanel.updateMaxExpandedHeight(maxDetailsHeight, compact: useSideBySideTopBar)
+    }
+
+    private func setComposerStatus(_ text: String, tone: ComposerStatusTone = .normal) {
+        currentStatusTone = tone
+        statusLabel.text = text
+        switch tone {
+        case .normal:
+            statusLabel.textColor = WovraTheme.statusTextNormal
+        case .accent:
+            statusLabel.textColor = WovraTheme.accent
+        case .warning:
+            statusLabel.textColor = WovraTheme.statusTextWarning
+        case .error:
+            statusLabel.textColor = WovraTheme.statusTextError
+        }
+    }
+
+    private func restoreDefaultComposerStatus() {
+        if !authGateView.isHidden {
+            let title = authGateTitleLabel.text ?? ""
+            if title.contains("离线授权已过期") {
+                setComposerStatus("离线授权已过期 · 请联网重连并刷新授权", tone: .warning)
+            } else if title.contains("在线复核") {
+                setComposerStatus("需要在线复核 · 联网同步后自动恢复输入", tone: .warning)
+            } else if title.contains("授权已撤销") {
+                setComposerStatus("当前会话授权已撤销 · 输入已锁定", tone: .error)
+            } else if title.contains("暂无授权会话") {
+                setComposerStatus("暂无授权会话 · 待管理员恢复授权后刷新", tone: .normal)
+            } else {
+                setComposerStatus("未配对工作区主机 · 请先扫码配对", tone: .normal)
+            }
+        } else {
+            setComposerStatus("本地副本就绪 · 写入即落盘 (FULL + F_FULLFSYNC)", tone: .normal)
+        }
+    }
+
+    private func updateAdaptiveBordersAndShadows() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let hairline = WovraTheme.hairline.resolvedColor(with: traitCollection).cgColor
+
+        composerCapsule.layer.borderColor = hairline
+        composerCapsule.layer.shadowColor = UIColor.black.cgColor
+        composerCapsule.layer.shadowOpacity = isDark ? 0.28 : 0.07
+        composerCapsule.layer.shadowRadius = 12
+        composerCapsule.layer.shadowOffset = CGSize(width: 0, height: 4)
+
+        authGateCard.layer.borderColor = hairline
+        authGateCard.layer.shadowColor = UIColor.black.cgColor
+        authGateCard.layer.shadowOpacity = isDark ? 0.24 : 0.06
+        authGateCard.layer.shadowRadius = 16
+        authGateCard.layer.shadowOffset = CGSize(width: 0, height: 6)
+
+        for chip in confirmedTasksStack.arrangedSubviews {
+            if let pillBg = chip.viewWithTag(9001) {
+                pillBg.layer.borderColor = hairline
+            }
+        }
+
+        updateSyncBannerBorderColor()
+    }
+
+    private func updateSyncBannerBorderColor() {
+        let tint: UIColor
+        switch currentSyncState {
+        case .online: tint = WovraTheme.online.withAlphaComponent(0.26)
+        case .connecting: tint = WovraTheme.accent.withAlphaComponent(0.26)
+        case .offline: tint = WovraTheme.amber.withAlphaComponent(0.28)
+        case .unpaired: tint = WovraTheme.hairline
+        case .revoked: tint = WovraTheme.danger.withAlphaComponent(0.32)
+        }
+        syncBanner.layer.borderColor = tint.resolvedColor(with: traitCollection).cgColor
+    }
+
+    private func updateComposerPlaceholder() {
+        composerPlaceholderLabel.isHidden = !(inputViewField.text ?? "").isEmpty
+        sendButton.setNeedsUpdateConfiguration()
+    }
+
+    private func configureModeBadge(title: String) {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .mini
+        cfg.baseForegroundColor = WovraTheme.pending
+        cfg.baseBackgroundColor = WovraTheme.pending
+        cfg.image = UIImage(systemName: "arrowshape.turn.up.left.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
+        cfg.imagePadding = 4
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+        cfg.attributedTitle = AttributedString(
+            title,
+            attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11, weight: .semibold)])
+        )
+        modeBadge.configuration = cfg
+        modeBadge.isHidden = false
     }
 
     private func bindSyncCoordinator() {
@@ -395,7 +959,7 @@ final class TimelineViewController: UIViewController {
             self.isFrozenForIdentityChange = false
             self.currentSession = ReplicaService.defaultSession
             self.viewGeneration = self.syncCoordinator.viewGeneration
-            self.title = "Wovra · session:\(self.currentSession)"
+            self.updateNavTitle()
             self.hideAuthGate()
         }
 
@@ -458,7 +1022,7 @@ final class TimelineViewController: UIViewController {
             let changedSession = (self.currentSession != syncedSession)
             self.currentSession = syncedSession
             self.viewGeneration = newGen
-            self.title = "Wovra · session:\(syncedSession)"
+            self.updateNavTitle()
 
             if changedSession || reauthorized.contains(syncedSession) {
                 self.heightCache.clear()
@@ -466,6 +1030,7 @@ final class TimelineViewController: UIViewController {
                 var state = self.composerStates[syncedSession] ?? SessionComposerState()
                 if !state.hasUnsavedEdits {
                     self.inputViewField.text = state.draftText
+                    self.updateComposerPlaceholder()
                 }
                 self.composerStates[syncedSession] = state
             }
@@ -501,7 +1066,7 @@ final class TimelineViewController: UIViewController {
         }
         syncCoordinator.onApprovalsUpdated = { [weak self] approvals in
             let pendingCount = approvals.filter { !$0.parsedStatus.isTerminal }.count
-            self?.approvalBarButton?.title = pendingCount > 0 ? "审批(\(pendingCount))" : "审批"
+            self?.updateApprovalBadge(pendingCount: pendingCount)
         }
         syncCoordinator.onSessionTasksUpdated = { [weak self] session, tasks in
             guard let self, session == self.currentSession else { return }
@@ -520,7 +1085,7 @@ final class TimelineViewController: UIViewController {
         }
         syncCoordinator.onSessionRevoked = { [weak self] revokedSession, fallbackSession, reason in
             guard let self else { return }
-            self.statusLabel.text = "会话 \(revokedSession) 授权已撤销（\(reason)）"
+            self.setComposerStatus("会话 \(revokedSession) 授权已撤销（\(reason)）", tone: .error)
             if self.currentSession == revokedSession {
                 if let fallback = fallbackSession {
                     Task { @MainActor [weak self] in
@@ -531,10 +1096,10 @@ final class TimelineViewController: UIViewController {
         }
         syncCoordinator.onPermissionDenied = { [weak self] message in
             self?.lastPermissionDeniedBanner = message
-            self?.statusLabel.text = "权限不足：\(message)"
+            self?.setComposerStatus("权限不足：\(message)", tone: .error)
         }
         syncCoordinator.onTlsUntrusted = { [weak self] message in
-            self?.statusLabel.text = "TLS 证书不受信任：\(message)"
+            self?.setComposerStatus("TLS 证书不受信任：\(message)", tone: .error)
         }
         syncCoordinator.onRevoked = { [weak self] reason in
             self?.presentRevokedLockout(reason: reason)
@@ -557,6 +1122,7 @@ final class TimelineViewController: UIViewController {
 
         clearFollowUpTarget()
         inputViewField.text = ""
+        updateComposerPlaceholder()
         inputViewField.isEditable = false
         sendButton.isEnabled = false
 
@@ -584,6 +1150,7 @@ final class TimelineViewController: UIViewController {
             dismissTransientChildControllers()
             clearFollowUpTarget()
             inputViewField.text = ""
+            updateComposerPlaceholder()
             blocks.removeAll()
             gaps.removeAll()
             bubbles.removeAll()
@@ -592,7 +1159,7 @@ final class TimelineViewController: UIViewController {
             heightCache.clear()
             renderConfirmedTasksBar()
             collectionView.reloadData()
-            statusLabel.text = "会话 \(revokedSession) 授权已撤销（\(reason)）"
+            setComposerStatus("会话 \(revokedSession) 授权已撤销（\(reason)）", tone: .error)
         }
     }
 
@@ -606,31 +1173,56 @@ final class TimelineViewController: UIViewController {
     }
 
     private func renderSyncBanner(state: SyncConnectionState, status: SyncStatusSnapshot) {
+        currentSyncState = state
         let pending = max(status.pendingOutboxCount, UInt64(bubbles.count))
         let lastSync = syncCoordinator.formattedLastSyncTime()
+
+        let accent: UIColor
+        let bannerBg: UIColor
+        let showHalo: Bool
         switch state {
         case .online:
-            syncBanner.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.13)
-            syncBannerLabel.textColor = .systemGreen
+            accent = WovraTheme.online
+            bannerBg = WovraTheme.online.withAlphaComponent(0.10)
+            showHalo = true
             syncBannerLabel.text = "在线 · 上次同步 \(lastSync) · 待发 \(pending) 条"
         case .connecting:
-            syncBanner.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
-            syncBannerLabel.textColor = .systemBlue
+            accent = WovraTheme.accent
+            bannerBg = WovraTheme.accent.withAlphaComponent(0.10)
+            showHalo = true
             syncBannerLabel.text = "连接中 · 上次同步 \(lastSync) · 待发 \(pending) 条"
         case .offline(let reason):
-            syncBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.15)
-            syncBannerLabel.textColor = .systemOrange
+            accent = WovraTheme.amber
+            bannerBg = WovraTheme.amber.withAlphaComponent(0.10)
+            showHalo = false
             let suffix = reason.map { " · \($0)" } ?? ""
             syncBannerLabel.text = "离线 · 上次同步 \(lastSync) · 待发 \(pending) 条\(suffix)"
         case .unpaired:
-            syncBanner.backgroundColor = UIColor.secondarySystemFill
-            syncBannerLabel.textColor = .secondaryLabel
+            accent = .secondaryLabel
+            bannerBg = WovraTheme.surfaceSecondary
+            showHalo = false
             syncBannerLabel.text = "离线 · 未配对主机 · 上次同步 \(lastSync) · 待发 \(pending) 条"
         case .revoked(let reason):
-            syncBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.16)
-            syncBannerLabel.textColor = .systemRed
+            accent = WovraTheme.danger
+            bannerBg = WovraTheme.danger.withAlphaComponent(0.12)
+            showHalo = false
             syncBannerLabel.text = "已撤权 · \(reason)"
         }
+
+        syncBanner.backgroundColor = bannerBg
+        syncBannerLabel.textColor = accent
+        syncStatusDot.backgroundColor = accent
+        syncStatusHalo.backgroundColor = accent.withAlphaComponent(showHalo ? 0.24 : 0.0)
+
+        if pending > 0 {
+            syncPendingBadge.text = "  \(pending) 待发  "
+            syncPendingBadge.isHidden = false
+        } else {
+            syncPendingBadge.isHidden = true
+        }
+
+        updateSyncBannerBorderColor()
+        updateNavTitle()
     }
 
     // MARK: - Cold-Start Bootstrap (P0-1, R2 P0-2)
@@ -726,8 +1318,9 @@ final class TimelineViewController: UIViewController {
                 if !cState.hasUnsavedEdits && cState.localEditRevision == 0 {
                     cState.draftText = aux.draft.text ?? ""
                     self.inputViewField.text = cState.draftText
+                    self.updateComposerPlaceholder()
                     if !cState.draftText.isEmpty {
-                        self.statusLabel.text = "已恢复本机草稿（\(cState.draftText.count) 字）"
+                        self.setComposerStatus("已恢复本机草稿（\(cState.draftText.count) 字）", tone: .normal)
                     }
                 }
                 self.composerStates[targetSession] = cState
@@ -755,7 +1348,7 @@ final class TimelineViewController: UIViewController {
                     self.showSessionRevokedGate(session: lockedSession, reason: msg)
                     self.syncCoordinator.startAfterFirstFrame()
                 } else {
-                    self.statusLabel.text = "打开副本失败: \(mapped.localizedDescription)"
+                    self.setComposerStatus("打开副本失败: \(mapped.localizedDescription)", tone: .error)
                 }
                 completion?()
             }
@@ -771,15 +1364,80 @@ final class TimelineViewController: UIViewController {
         collectionView.reloadData()
         renderConfirmedTasksBar()
 
+        let iconName: String
+        let accent: UIColor
+        let eyebrow: String
+        let buttonIcon: String
+        if title.contains("离线授权已过期") {
+            iconName = "clock.badge.exclamationmark"
+            accent = WovraTheme.amber
+            eyebrow = "OFFLINE GRANT EXPIRED"
+            buttonIcon = "arrow.clockwise"
+        } else if title.contains("在线复核") {
+            iconName = "checkmark.shield"
+            accent = WovraTheme.accent
+            eyebrow = "VERIFICATION REQUIRED"
+            buttonIcon = "arrow.triangle.2.circlepath"
+        } else if title.contains("授权已撤销") {
+            iconName = "hand.raised.slash"
+            accent = WovraTheme.danger
+            eyebrow = "SESSION REVOKED"
+            buttonIcon = "arrow.clockwise"
+        } else if title.contains("暂无授权会话") {
+            iconName = "lock.doc"
+            accent = .secondaryLabel
+            eyebrow = "NO AUTHORIZED SESSIONS"
+            buttonIcon = "arrow.clockwise"
+        } else {
+            iconName = "qrcode.viewfinder"
+            accent = WovraTheme.accent
+            eyebrow = "WORKSPACE PAIRING"
+            buttonIcon = "qrcode.viewfinder"
+        }
+
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 28, weight: .semibold)
+        authGateIconView.image = UIImage(systemName: iconName, withConfiguration: iconCfg)
+        authGateIconView.tintColor = accent
+        authGateIconContainer.backgroundColor = accent.withAlphaComponent(0.13)
+        authGateEyebrowLabel.text = eyebrow
+        authGateEyebrowLabel.textColor = accent
+
         authGateTitleLabel.text = title
-        authGateDetailLabel.text = detail
+        let detailParagraph = NSMutableParagraphStyle()
+        detailParagraph.lineSpacing = 4.0
+        detailParagraph.alignment = .center
+        authGateDetailLabel.attributedText = NSAttributedString(
+            string: detail,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 14, weight: .regular),
+                .foregroundColor: UIColor.secondaryLabel,
+                .paragraphStyle: detailParagraph,
+            ]
+        )
+
         var cfg = authGatePrimaryButton.configuration ?? UIButton.Configuration.filled()
         cfg.title = buttonTitle
+        cfg.cornerStyle = .large
+        cfg.baseBackgroundColor = (accent == .secondaryLabel) ? WovraTheme.accent : accent
+        cfg.baseForegroundColor = .white
+        cfg.image = UIImage(systemName: buttonIcon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+        cfg.imagePadding = 7
+        cfg.attributedTitle = AttributedString(
+            buttonTitle,
+            attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 15, weight: .semibold)])
+        )
         authGatePrimaryButton.configuration = cfg
         authGateView.isHidden = false
+        authGateScrollView.setContentOffset(.zero, animated: false)
         inputViewField.text = ""
+        updateComposerPlaceholder()
         inputViewField.isEditable = false
         sendButton.isEnabled = false
+        if case .needsPairing = startupAuthState {
+            syncCoordinator.updateLocalPendingOutboxCount(0)
+            metricsPanel.refresh()
+        }
+        restoreDefaultComposerStatus()
     }
 
     private func hideAuthGate() {
@@ -788,6 +1446,7 @@ final class TimelineViewController: UIViewController {
             inputViewField.isEditable = true
             sendButton.isEnabled = true
         }
+        restoreDefaultComposerStatus()
     }
 
     private func showSessionRevokedGate(session: String, reason: String) {
@@ -862,7 +1521,7 @@ final class TimelineViewController: UIViewController {
             revokedSessionsGuard.insert(newSession)
             currentSession = newSession
             viewGeneration = await syncCoordinator.switchSessionAndSubscribe(to: newSession)
-            title = "Wovra · session:\(newSession)"
+            updateNavTitle()
             heightCache.clear()
             showSessionRevokedGate(
                 session: newSession,
@@ -878,11 +1537,12 @@ final class TimelineViewController: UIViewController {
         composerStates[newSession] = targetState
         // Immediately replace input box with newSession's latest in-memory draft (prevents A->B leakage!).
         inputViewField.text = targetState.draftText
+        updateComposerPlaceholder()
         let capturedEditRev = targetState.localEditRevision
 
         viewGeneration = await syncCoordinator.switchSessionAndSubscribe(to: newSession)
         let myGeneration = viewGeneration
-        title = "Wovra · session:\(newSession)"
+        updateNavTitle()
         heightCache.clear()
         clearFollowUpTarget()
 
@@ -951,6 +1611,7 @@ final class TimelineViewController: UIViewController {
                 let diskDraft = aux.draft.text ?? ""
                 state.draftText = diskDraft
                 inputViewField.text = diskDraft
+                updateComposerPlaceholder()
             } else {
                 state.draftVersion = max(state.draftVersion, aux.draft.version)
             }
@@ -985,7 +1646,7 @@ final class TimelineViewController: UIViewController {
                 revokedSessionsGuard.insert(lockedSession)
                 showSessionRevokedGate(session: lockedSession, reason: msg)
             } else {
-                statusLabel.text = "刷新会话失败: \(mapped.localizedDescription)"
+                setComposerStatus("刷新会话失败: \(mapped.localizedDescription)", tone: .error)
             }
         }
     }
@@ -1017,45 +1678,100 @@ final class TimelineViewController: UIViewController {
         }
 
         confirmedTasksBar.isHidden = false
-        confirmedTasksBarHeightConstraint?.constant = 40
+        let isCompactHeight = (traitCollection.verticalSizeClass == .compact) || (view.bounds.height > 0 && view.bounds.height < 500)
+        confirmedTasksBarHeightConstraint?.constant = isCompactHeight ? 44 : 50
 
+        let hairline = WovraTheme.hairline.resolvedColor(with: traitCollection).cgColor
         for (idx, task) in activeTasks.enumerated() {
-            let chip = UIStackView()
-            chip.axis = .horizontal
-            chip.spacing = 6
-            chip.alignment = .center
-            chip.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.10)
-            chip.layer.cornerRadius = 8
-            chip.isLayoutMarginsRelativeArrangement = true
-            chip.layoutMargins = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
+            // 44pt-tall container ensures real >=44x44pt non-overlapping hit targets while rendering a sleek 36pt visual pill.
+            let chipContainer = UIView()
+            chipContainer.translatesAutoresizingMaskIntoConstraints = false
+
+            let pillBg = UIView()
+            pillBg.tag = 9001
+            pillBg.backgroundColor = WovraTheme.surface
+            pillBg.layer.cornerRadius = 18
+            pillBg.layer.cornerCurve = .continuous
+            pillBg.layer.borderWidth = 0.5
+            pillBg.layer.borderColor = hairline
+            pillBg.isUserInteractionEnabled = false
+            pillBg.translatesAutoresizingMaskIntoConstraints = false
+
+            let dot = UIView()
+            dot.backgroundColor = WovraTheme.online
+            dot.layer.cornerRadius = 3
+            dot.translatesAutoresizingMaskIntoConstraints = false
 
             let lbl = UILabel()
             lbl.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
             lbl.textColor = .label
             lbl.text = "\(task.taskId.prefix(12)) · \(task.state) · r\(task.rev)"
 
-            let fuBtn = UIButton(type: .system)
+            let fuBtn = AccessibleTouchButton(type: .system)
             var fuCfg = UIButton.Configuration.tinted()
-            fuCfg.title = "追问"
+            fuCfg.cornerStyle = .capsule
             fuCfg.buttonSize = .mini
+            fuCfg.baseForegroundColor = WovraTheme.accent
+            fuCfg.baseBackgroundColor = WovraTheme.accent
+            fuCfg.background.backgroundInsets = NSDirectionalEdgeInsets(top: 9, leading: 0, bottom: 9, trailing: 0)
+            fuCfg.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 10, bottom: 12, trailing: 10)
+            fuCfg.attributedTitle = AttributedString(
+                "追问",
+                attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11, weight: .semibold)])
+            )
             fuBtn.configuration = fuCfg
             fuBtn.tag = idx
             fuBtn.addTarget(self, action: #selector(tappedConfirmedTaskFollowUp(_:)), for: .touchUpInside)
 
-            let cancelBtn = UIButton(type: .system)
+            let cancelBtn = AccessibleTouchButton(type: .system)
             var cCfg = UIButton.Configuration.tinted()
-            cCfg.title = "取消"
-            cCfg.baseForegroundColor = .systemRed
-            cCfg.baseBackgroundColor = .systemRed
+            cCfg.cornerStyle = .capsule
             cCfg.buttonSize = .mini
+            cCfg.baseForegroundColor = WovraTheme.danger
+            cCfg.baseBackgroundColor = WovraTheme.danger
+            cCfg.background.backgroundInsets = NSDirectionalEdgeInsets(top: 9, leading: 0, bottom: 9, trailing: 0)
+            cCfg.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 10, bottom: 12, trailing: 10)
+            cCfg.attributedTitle = AttributedString(
+                "取消",
+                attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11, weight: .semibold)])
+            )
             cancelBtn.configuration = cCfg
             cancelBtn.tag = idx
             cancelBtn.addTarget(self, action: #selector(tappedConfirmedTaskCancel(_:)), for: .touchUpInside)
 
-            chip.addArrangedSubview(lbl)
-            chip.addArrangedSubview(fuBtn)
-            chip.addArrangedSubview(cancelBtn)
-            confirmedTasksStack.addArrangedSubview(chip)
+            let row = UIStackView(arrangedSubviews: [dot, lbl, fuBtn, cancelBtn])
+            row.axis = .horizontal
+            row.spacing = 7
+            row.setCustomSpacing(10, after: fuBtn)
+            row.alignment = .center
+            row.translatesAutoresizingMaskIntoConstraints = false
+
+            chipContainer.addSubview(pillBg)
+            chipContainer.addSubview(row)
+
+            NSLayoutConstraint.activate([
+                chipContainer.heightAnchor.constraint(equalToConstant: 44),
+
+                pillBg.leadingAnchor.constraint(equalTo: chipContainer.leadingAnchor),
+                pillBg.trailingAnchor.constraint(equalTo: chipContainer.trailingAnchor),
+                pillBg.centerYAnchor.constraint(equalTo: chipContainer.centerYAnchor),
+                pillBg.heightAnchor.constraint(equalToConstant: 36),
+
+                dot.widthAnchor.constraint(equalToConstant: 6),
+                dot.heightAnchor.constraint(equalToConstant: 6),
+
+                fuBtn.heightAnchor.constraint(equalToConstant: 44),
+                fuBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+                cancelBtn.heightAnchor.constraint(equalToConstant: 44),
+                cancelBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+
+                row.topAnchor.constraint(equalTo: chipContainer.topAnchor),
+                row.bottomAnchor.constraint(equalTo: chipContainer.bottomAnchor),
+                row.leadingAnchor.constraint(equalTo: chipContainer.leadingAnchor, constant: 12),
+                row.trailingAnchor.constraint(equalTo: chipContainer.trailingAnchor, constant: -6),
+            ])
+
+            confirmedTasksStack.addArrangedSubview(chipContainer)
         }
     }
 
@@ -1076,12 +1792,14 @@ final class TimelineViewController: UIViewController {
 
     func startFollowUpOnConfirmedTask(_ task: SessionTaskRef) {
         guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return }
+        if metricsPanel.isExpanded {
+            metricsPanel.setExpanded(false)
+        }
         followUpTargetTask = task.taskId
         followUpExpectedRev = task.rev
-        modeBadge.setTitle("追问 \(task.taskId.prefix(12)) r\(task.rev) ✕", for: .normal)
-        modeBadge.isHidden = false
+        configureModeBadge(title: "追问 \(task.taskId.prefix(12)) r\(task.rev) ✕")
+        setComposerStatus("追问正式任务 · expected_rev=\(task.rev)", tone: .normal)
         inputViewField.becomeFirstResponder()
-        statusLabel.text = "追问正式任务：\(task.taskId) (expected_rev=\(task.rev))"
     }
 
     /// Gate 2 R2 P1-3: Cancels confirmed formal task (including Desktop-created tasks!) via `cancelTask(taskId:expectedRev:)`
@@ -1111,7 +1829,7 @@ final class TimelineViewController: UIViewController {
                 msg = "取消失败：未找到正式任务 \(task.taskId.prefix(12)) 或已终态"
             }
             lastCancelStatusMessage = msg
-            statusLabel.text = msg
+            setComposerStatus(msg, tone: outcome == .notFound ? .warning : .normal)
             confirmedTasks = syncCoordinator.tasksForActiveSession()
             renderConfirmedTasksBar()
             return outcome
@@ -1120,7 +1838,7 @@ final class TimelineViewController: UIViewController {
                 let mapped = LiveFfiErrorMapper.map(error, defaultSession: targetSession)
                 let msg = "取消正式任务失败: \(mapped.localizedDescription)"
                 lastCancelStatusMessage = msg
-                statusLabel.text = msg
+                setComposerStatus(msg, tone: .error)
             }
             return nil
         }
@@ -1189,7 +1907,7 @@ final class TimelineViewController: UIViewController {
             if case .offlineGrantExpired(let exp, let gen, _) = mapped {
                 syncCoordinator.triggerOfflineGrantLockout(expiresAtMs: exp, policyGeneration: gen)
             } else {
-                statusLabel.text = "翻页失败: \(mapped.localizedDescription)"
+                setComposerStatus("翻页失败: \(mapped.localizedDescription)", tone: .error)
             }
             return nil
         }
@@ -1297,6 +2015,7 @@ final class TimelineViewController: UIViewController {
         }
         composerStates.removeAll()
         inputViewField.text = ""
+        updateComposerPlaceholder()
         inputViewField.isEditable = false
         sendButton.isEnabled = false
         navigationItem.leftBarButtonItem?.isEnabled = false
@@ -1362,7 +2081,7 @@ final class TimelineViewController: UIViewController {
     @discardableResult
     func submitComposerText(simulatedSendDelayNs: UInt64 = 0) async -> Bool {
         guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else {
-            statusLabel.text = "当前状态禁止发送"
+            setComposerStatus("当前状态禁止发送", tone: .error)
             return false
         }
         let grantOk = await syncCoordinator.verifyOfflineGrantNow()
@@ -1374,7 +2093,7 @@ final class TimelineViewController: UIViewController {
 
         let targetSession = currentSession
         guard !revokedSessionsGuard.contains(targetSession), !syncCoordinator.isSessionRevoked(targetSession) else {
-            statusLabel.text = "当前会话授权已撤销，禁止发送"
+            setComposerStatus("当前会话授权已撤销，禁止发送", tone: .error)
             return false
         }
         let targetGeneration = viewGeneration
@@ -1501,14 +2220,18 @@ final class TimelineViewController: UIViewController {
                 if targetSession == self.currentSession {
                     if inputUnmodified {
                         self.inputViewField.text = ""
+                        self.updateComposerPlaceholder()
                     }
                     if targetGeneration == self.viewGeneration {
                         self.clearFollowUpTarget()
                     }
                     self.lastDiskFullAlertMessage = nil
-                    self.statusLabel.text = targetTask != nil
-                        ? String(format: "追问已落盘 (%.2fms) · task:%@", commitMs, taskId)
-                        : String(format: "待发气泡已落盘 (%.2fms) · %@", commitMs, committedCommandId)
+                    self.setComposerStatus(
+                        targetTask != nil
+                            ? String(format: "追问已落盘 (%.2fms) · task:%@", commitMs, taskId)
+                            : String(format: "待发气泡已落盘 (%.2fms) · %@", commitMs, committedCommandId),
+                        tone: .normal
+                    )
 
                     let liveViewGen = self.viewGeneration
                     let aux = try await self.service.fetchBubblesAndDraftSnapshot(session: targetSession)
@@ -1550,7 +2273,7 @@ final class TimelineViewController: UIViewController {
                     let alertMsg = "本机存储空间不足，已保留输入框草稿内容不丢失。请清理存储空间后重试。\n(\(detail))"
                     self.lastDiskFullAlertMessage = alertMsg
                     if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
-                        self.statusLabel.text = "本机空间不足 · 草稿已保留未丢失"
+                        self.setComposerStatus("本机空间不足 · 草稿已保留未丢失", tone: .error)
                         self.presentDiskFullAlert(message: alertMsg)
                     }
                 case .offlineGrantExpired(let exp, let gen, _):
@@ -1564,7 +2287,7 @@ final class TimelineViewController: UIViewController {
                 case .permissionDenied(let msg):
                     self.lastPermissionDeniedBanner = msg
                     if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
-                        self.statusLabel.text = "权限不足（草稿已保留）：\(msg)"
+                        self.setComposerStatus("权限不足（草稿已保留）：\(msg)", tone: .error)
                     }
                 case .versionConflict(let currentRev, _, _, _):
                     if var liveState = self.composerStates[targetSession] {
@@ -1572,11 +2295,11 @@ final class TimelineViewController: UIViewController {
                         self.composerStates[targetSession] = liveState
                     }
                     if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
-                        self.statusLabel.text = "草稿版本已更新（输入已保留），请重试发送"
+                        self.setComposerStatus("草稿版本已更新（输入已保留），请重试发送", tone: .warning)
                     }
                 default:
                     if targetGeneration == self.viewGeneration && targetSession == self.currentSession {
-                        self.statusLabel.text = "提交失败（输入已保留）: \(mapped.localizedDescription)"
+                        self.setComposerStatus("提交失败（输入已保留）: \(mapped.localizedDescription)", tone: .error)
                     }
                 }
             }
@@ -1694,18 +2417,24 @@ final class TimelineViewController: UIViewController {
 
     private func startFollowUp(on bubble: FfiPendingBubble) {
         guard !syncCoordinator.isRevoked else { return }
+        if metricsPanel.isExpanded {
+            metricsPanel.setExpanded(false)
+        }
         followUpTargetTask = bubble.task
         followUpExpectedRev = bubble.taskRev > 0 ? bubble.taskRev : nil
-        modeBadge.setTitle("追问 \(bubble.task.prefix(12)) ✕", for: .normal)
-        modeBadge.isHidden = false
+        configureModeBadge(title: "追问 \(bubble.task.prefix(12)) ✕")
+        setComposerStatus("追问前置待发任务 · 依赖 \(bubble.commandId.prefix(14))", tone: .normal)
         inputViewField.becomeFirstResponder()
-        statusLabel.text = "追问模式：绑定前置依赖 \(bubble.commandId)"
     }
 
     @objc private func clearFollowUpTarget() {
+        let wasFollowingUp = (followUpTargetTask != nil) || !modeBadge.isHidden
         followUpTargetTask = nil
         followUpExpectedRev = nil
         modeBadge.isHidden = true
+        if wasFollowingUp {
+            restoreDefaultComposerStatus()
+        }
     }
 
     @MainActor
@@ -1727,7 +2456,7 @@ final class TimelineViewController: UIViewController {
             case .notFound: desc = "未找到对应待发项"
             }
             if idGen == syncCoordinator.identityGeneration && targetGen == viewGeneration && targetSession == currentSession {
-                statusLabel.text = String(format: "%@ · %.2fms", desc, res.commitMs)
+                setComposerStatus(String(format: "%@ · %.2fms", desc, res.commitMs), tone: res.outcome == .notFound ? .warning : .normal)
                 let aux = try await service.fetchBubblesAndDraftSnapshot(session: targetSession)
                 if idGen == syncCoordinator.identityGeneration && targetGen == viewGeneration && targetSession == currentSession {
                     bubbles = aux.bubbles
@@ -1745,7 +2474,7 @@ final class TimelineViewController: UIViewController {
             return res.outcome
         } catch {
             if idGen == syncCoordinator.identityGeneration && targetGen == viewGeneration {
-                statusLabel.text = "取消失败: \(error.localizedDescription)"
+                setComposerStatus("取消失败: \(error.localizedDescription)", tone: .error)
             }
             return nil
         }
@@ -1756,18 +2485,21 @@ final class TimelineViewController: UIViewController {
             guard let self else { return }
             do {
                 let res = try await self.service.scrub()
-                self.statusLabel.text = String(
-                    format: "Scrub %@ (%.2fms) · WAL %llu→%lluB",
-                    res.ok ? "成功" : "有读占用",
-                    res.ms,
-                    res.walBefore,
-                    res.walAfter
+                self.setComposerStatus(
+                    String(
+                        format: "Scrub %@ (%.2fms) · WAL %llu→%lluB",
+                        res.ok ? "成功" : "有读占用",
+                        res.ms,
+                        res.walBefore,
+                        res.walAfter
+                    ),
+                    tone: res.ok ? .normal : .warning
                 )
                 if let stats = try? await self.service.fetchStats(session: self.currentSession) {
                     self.syncMetrics(stats: stats)
                 }
             } catch {
-                self.statusLabel.text = "Scrub 失败: \(error.localizedDescription)"
+                self.setComposerStatus("Scrub 失败: \(error.localizedDescription)", tone: .error)
             }
         }
     }
@@ -1782,7 +2514,7 @@ final class TimelineViewController: UIViewController {
             }
             if let idx = self.items.firstIndex(where: { if case .gap = $0 { return true }; return false }) {
                 self.collectionView.scrollToItem(at: IndexPath(item: idx, section: 0), at: .centeredVertically, animated: true)
-                self.statusLabel.text = "已定位显式缺页（上翻 \(steps) 页）"
+                self.setComposerStatus("已定位显式缺页（上翻 \(steps) 页）", tone: .normal)
             }
         }
     }
@@ -1800,7 +2532,7 @@ final class TimelineViewController: UIViewController {
                     break
                 }
             }
-            self.statusLabel.text = String(format: "连续翻页 %d 次完成 · 最大锚点偏移 %.2fpt", count, maxDrift)
+            self.setComposerStatus(String(format: "连续翻页 %d 次完成 · 最大锚点偏移 %.2fpt", count, maxDrift), tone: .normal)
         }
     }
 }
@@ -1869,10 +2601,18 @@ extension TimelineViewController: UITextViewDelegate {
         if inputViewField.text != newText {
             inputViewField.text = newText
         }
+        updateComposerPlaceholder()
         handleComposerTextChanged(newText)
     }
 
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        if metricsPanel.isExpanded {
+            metricsPanel.setExpanded(false)
+        }
+    }
+
     func textViewDidChange(_ textView: UITextView) {
+        updateComposerPlaceholder()
         handleComposerTextChanged(textView.text ?? "")
     }
 
@@ -1988,9 +2728,12 @@ extension TimelineViewController: UITextViewDelegate {
                     self.composerStates[session] = updated
 
                     if session == self.currentSession && updated.localEditRevision == targetEditRev {
-                        self.statusLabel.text = textToSave.isEmpty
-                            ? String(format: "草稿已清空 (%.2fms)", res.commitMs)
-                            : String(format: "草稿已落盘 CAS v%llu (%.2fms)", res.version, res.commitMs)
+                        self.setComposerStatus(
+                            textToSave.isEmpty
+                                ? String(format: "草稿已清空 (%.2fms)", res.commitMs)
+                                : String(format: "草稿已落盘 CAS v%llu (%.2fms)", res.version, res.commitMs),
+                            tone: .normal
+                        )
                     }
                     return
                 } catch {
@@ -2019,7 +2762,7 @@ extension TimelineViewController: UITextViewDelegate {
                     }
                     if case .diskFull(let detail) = mapped {
                         self.lastDiskFullAlertMessage = "本机存储空间不足，草稿保留在当前输入框中（\(detail)）"
-                        self.statusLabel.text = "本机空间不足 · 输入草稿已保留"
+                        self.setComposerStatus("本机空间不足 · 输入草稿已保留", tone: .error)
                     } else if case .offlineGrantExpired(let exp, let gen, _) = mapped {
                         self.syncCoordinator.triggerOfflineGrantLockout(expiresAtMs: exp, policyGeneration: gen)
                     } else if case .reverifyRequired(let msg) = mapped {
@@ -2027,7 +2770,7 @@ extension TimelineViewController: UITextViewDelegate {
                     } else if case .sessionLocked(let s, let msg) = mapped {
                         await self.syncCoordinator.handleSessionRevocation(session: s, reason: msg)
                     } else {
-                        self.statusLabel.text = "草稿落盘失败: \(mapped.localizedDescription)"
+                        self.setComposerStatus("草稿落盘失败: \(mapped.localizedDescription)", tone: .error)
                     }
                     return
                 }
