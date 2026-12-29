@@ -339,7 +339,7 @@ impl DaemonState {
         let m2 = Arc::new(m2_rpc::M2HomeManager::new(
             home_dir,
             config.workspace.clone(),
-            home_id,
+            home_id.clone(),
             Arc::clone(&client),
             config.workspace_dir.clone(),
             Arc::clone(&draining_for_update),
@@ -415,10 +415,12 @@ impl DaemonState {
         } else {
             (None, None)
         };
+        let publisher_id = format!("home-{home_id}");
         let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
             store: v2_store,
             team_store,
             team_worktree_root,
+            publisher_id,
             events: Arc::clone(&events),
             client: Arc::clone(&client),
             m1: m1.clone(),
@@ -492,9 +494,14 @@ impl DaemonState {
     }
 
     /// Test-only helper to inject a deterministic stage hook in `TeamOrchestrator` (`before_git_cas`,
-    /// `after_git_cas`, `after_bundle_landed`, `after_model_completed`).
+    /// `after_git_cas`, `after_bundle_landed`, `after_model_completed`, `during_combo_test`).
     pub fn set_team_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
         self.v2.set_team_stage_hook_for_test(hook);
+    }
+
+    /// Test-only helper to inject a one-shot `StopTimeout` during two-phase worker stop (#2).
+    pub fn inject_team_stop_timeout_once_for_test(&self, enabled: bool) {
+        self.v2.inject_team_stop_timeout_once_for_test(enabled);
     }
 
     fn next_conn_id(&self) -> u64 {

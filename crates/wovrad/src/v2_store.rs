@@ -26,7 +26,7 @@ use wovra_m1::{
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 const FILE_NAME: &str = "workbench_v2.db";
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const TEAM_WORKTREES_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS v2_team_worktrees (
@@ -169,7 +169,10 @@ CREATE TABLE IF NOT EXISTS v2_approvals (
     -- All of what is approved, and where it may work.
     body TEXT NOT NULL DEFAULT '',
     work_dir TEXT NOT NULL DEFAULT '',
-    allowed_paths TEXT NOT NULL DEFAULT '[]'
+    allowed_paths TEXT NOT NULL DEFAULT '[]',
+    -- Team origin binding (NULL for non-team tasks so team reconciliation never touches non-team graphs).
+    team_id TEXT,
+    team_execution_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_v2_approvals_state ON v2_approvals(state, project_id);
 CREATE INDEX IF NOT EXISTS idx_v2_approvals_turn ON v2_approvals(turn_id);
@@ -365,6 +368,10 @@ pub struct ApprovalRecord {
     pub body_chars: u64,
     pub work_dir: String,
     pub allowed_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_execution_id: Option<String>,
 }
 
 /// What an approval is asked for.
@@ -781,15 +788,19 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
     }
     if version < SCHEMA_VERSION {
         tx.execute_batch(TEAM_WORKTREES_TABLE)?;
-        for (column, ty) in
-            [("team_id", "TEXT NOT NULL DEFAULT ''"), ("worker_id", "TEXT NOT NULL DEFAULT ''")]
-        {
-            if !has_column(&tx, "v2_team_worktrees", column)? {
-                tx.execute_batch(&format!("ALTER TABLE v2_team_worktrees ADD COLUMN {column} {ty}"))?;
+        for (table, column, ty) in [
+            ("v2_team_worktrees", "team_id", "TEXT NOT NULL DEFAULT ''"),
+            ("v2_team_worktrees", "worker_id", "TEXT NOT NULL DEFAULT ''"),
+            ("v2_approvals", "team_id", "TEXT"),
+            ("v2_approvals", "team_execution_id", "TEXT"),
+        ] {
+            if !has_column(&tx, table, column)? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
             }
         }
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_owner ON v2_team_worktrees(project_id, team_id, worker_id);",
+            "CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_owner ON v2_team_worktrees(project_id, team_id, worker_id);
+             CREATE INDEX IF NOT EXISTS idx_v2_approvals_team ON v2_approvals(team_id, state);",
         )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
@@ -1695,6 +1706,8 @@ impl V2Store {
                             session_id: Some(session_id),
                             turn_id: Some(turn_id),
                             graph_id: None,
+                            team_id: None,
+                            team_execution_id: None,
                             title: &title,
                             body: turn.prompt.trim(),
                             work_dir: &dir.display().to_string(),
@@ -1888,6 +1901,26 @@ impl V2Store {
 
     /// Asks the user about a worker task of a sensitive project.
     pub fn request_approval(&self, r: &ApprovalRequest<'_>) -> Result<ApprovalRecord, M1Error> {
+        self.request_approval_with_team(r, None, None)
+    }
+
+    /// Asks the user about a multi-agent team worker task, explicitly tagging `(team_id, team_execution_id)`
+    /// at insert time so startup reconciliation strictly isolates team approvals from non-team graphs (#3).
+    pub fn request_team_approval(
+        &self,
+        r: &ApprovalRequest<'_>,
+        team_id: &str,
+        team_execution_id: &str,
+    ) -> Result<ApprovalRecord, M1Error> {
+        self.request_approval_with_team(r, Some(team_id), Some(team_execution_id))
+    }
+
+    fn request_approval_with_team(
+        &self,
+        r: &ApprovalRequest<'_>,
+        team_id: Option<&str>,
+        team_execution_id: Option<&str>,
+    ) -> Result<ApprovalRecord, M1Error> {
         self.write(|tx| {
             let project = project_in(tx, r.project_id)?;
             ask_approval(
@@ -1897,6 +1930,8 @@ impl V2Store {
                     session_id: None,
                     turn_id: None,
                     graph_id: Some(r.graph_id),
+                    team_id,
+                    team_execution_id,
                     title: r.title,
                     body: r.body,
                     work_dir: r.work_dir,
@@ -1983,17 +2018,27 @@ impl V2Store {
         Ok(n > 0)
     }
 
-    /// Lists all currently pending or approved graph-backed approvals (not tied to a chat turn)
-    /// so team startup reconciliation can clean up orphan approvals after cross-DB crashes (#2).
-    pub fn list_open_graph_approvals(&self) -> Result<Vec<ApprovalRecord>, M1Error> {
+    /// Lists ONLY currently open team-origin graph approvals (`team_id IS NOT NULL`) so team startup
+    /// reconciliation cleans up orphan team approvals without EVER touching ordinary non-team graphs (#3).
+    pub fn list_open_team_approvals(&self) -> Result<Vec<ApprovalRecord>, M1Error> {
         let conn = self.db();
         let mut st = conn.prepare(&format!(
             "SELECT {APPROVAL_COLUMNS} FROM v2_approvals
-             WHERE graph_id IS NOT NULL AND turn_id IS NULL AND state IN ('pending', 'approved')
+             WHERE team_id IS NOT NULL AND graph_id IS NOT NULL AND state IN ('pending', 'approved')
              ORDER BY created_at_ms ASC"
         ))?;
         let rows = st.query_map([], map_approval_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Invalidates a specific approval by `approval_id` if still `pending` or `approved` (#4).
+    pub fn drop_approval_by_id(&self, approval_id: &str) -> Result<bool, M1Error> {
+        let n = self.db().execute(
+            "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
+             WHERE approval_id = ?1 AND state IN ('pending', 'approved')",
+            params![approval_id, now_wall_ms() as i64],
+        )?;
+        Ok(n > 0)
     }
 
     /// Stores what the user decided, if everything they saw is still so. A message that was
@@ -2422,7 +2467,7 @@ const TURN_COLUMNS: &str = "turn_id, session_id, prompt, status, harness, model,
 
 const APPROVAL_COLUMNS: &str = "approval_id, project_id, session_id, turn_id, graph_id, title,
     policy_version, harness, model, effort, budget_usd, state, attempt_id, created_at_ms, decided_at_ms,
-     title <> body, length(body), work_dir, allowed_paths";
+     title <> body, length(body), work_dir, allowed_paths, team_id, team_execution_id";
 
 const HANDOFF_COLUMNS: &str = "handoff_id, packet_json, from_harness, from_model, to_harness, to_model,
     runtime_version, work_dir, memory_revision";
@@ -2815,6 +2860,8 @@ fn map_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
         body_chars: r.get::<_, i64>(16)?.max(0) as u64,
         work_dir: r.get(17)?,
         allowed_paths: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
+        team_id: r.get(19)?,
+        team_execution_id: r.get(20)?,
     })
 }
 
@@ -2887,6 +2934,8 @@ struct Ask<'a> {
     session_id: Option<&'a str>,
     turn_id: Option<&'a str>,
     graph_id: Option<&'a str>,
+    team_id: Option<&'a str>,
+    team_execution_id: Option<&'a str>,
     title: &'a str,
     body: &'a str,
     work_dir: &'a str,
@@ -2914,8 +2963,8 @@ fn ask_approval(tx: &Transaction<'_>, a: &Ask<'_>) -> Result<ApprovalRecord, M1E
     tx.execute(
         "INSERT INTO v2_approvals (approval_id, project_id, session_id, turn_id, graph_id, title,
            policy_version, harness, model, effort, budget_usd, state, created_at_ms,
-           body, work_dir, allowed_paths)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15)",
+           body, work_dir, allowed_paths, team_id, team_execution_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             id,
             a.project.project_id,
@@ -2932,6 +2981,8 @@ fn ask_approval(tx: &Transaction<'_>, a: &Ask<'_>) -> Result<ApprovalRecord, M1E
             a.body,
             a.work_dir,
             serde_json::to_string(a.allowed_paths)?,
+            a.team_id,
+            a.team_execution_id,
         ],
     )?;
     approval_in(tx, &id)

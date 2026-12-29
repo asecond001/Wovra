@@ -25,7 +25,7 @@ use crate::{
         TeamOrchestratorParts, UserDecisionKind,
     },
     team_store::TeamStore,
-    turns::{RunnerParts, TurnRunner},
+    turns::{DecideOutcome, RunnerParts, TurnRunner},
     v2_store::{
         ApprovalDecision, ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, NewHandoff,
         NewProjectInput, NewSessionInput, PatchField, ProjectRecord, RuntimeSwitch, SessionRecord,
@@ -101,6 +101,7 @@ pub struct Parts {
     pub egress: Option<Arc<EgressManager>>,
     pub role_mode: DaemonRoleMode,
     pub account: String,
+    pub publisher_id: String,
     pub workspace_dir: Option<PathBuf>,
 }
 
@@ -151,6 +152,7 @@ impl V2Manager {
                 catalog: Arc::clone(&catalog),
                 egress: p.egress.clone(),
                 worktree_root: p.team_worktree_root,
+                publisher_id: p.publisher_id,
             }))
         });
         Self {
@@ -184,6 +186,12 @@ impl V2Manager {
     pub fn set_team_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
         if let Some(t) = &self.teams {
             t.set_stage_hook_for_test(hook);
+        }
+    }
+
+    pub fn inject_team_stop_timeout_once_for_test(&self, enabled: bool) {
+        if let Some(t) = &self.teams {
+            t.inject_stop_timeout_once_for_test(enabled);
         }
     }
 
@@ -855,18 +863,21 @@ impl V2Manager {
                 self.engine(method)?;
                 let turns =
                     self.turns.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no engine"))?;
-                match turns.decide(&d) {
-                    Ok(approval) => {
+                // #4: Strictly distinguish pre-decision validation/staleness/duplicate-click errors
+                // (`Err` — must NEVER notify or disturb a team waiting on a newer approval) from
+                // post-decision `set_graph_owner`/`start_graph` failures (`DecideOutcome::StartFailed`).
+                match turns.decide_detailed(&d)? {
+                    DecideOutcome::Decided(approval) => {
                         if let Some(teams) = &self.teams {
                             teams.on_approval_decided(&approval, d.approve);
                         }
                         Ok(json!({ "approval": approval }))
                     }
-                    Err(e) => {
+                    DecideOutcome::StartFailed { approval, error } => {
                         if let Some(teams) = &self.teams {
-                            teams.on_approval_start_failed(&d.approval_id, &e.to_string());
+                            teams.on_approval_start_failed(&approval, &error.to_string());
                         }
-                        Err(e)
+                        Err(error)
                     }
                 }
             }

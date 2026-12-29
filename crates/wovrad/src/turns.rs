@@ -122,6 +122,13 @@ impl Drop for Closed<'_> {
     }
 }
 
+/// Outcome of [`TurnRunner::decide_detailed`]: separates pre-decision validation failures (which
+/// return `Err` and leave all state untouched) from post-decision graph start failures (#4).
+pub enum DecideOutcome {
+    Decided(ApprovalRecord),
+    StartFailed { approval: ApprovalRecord, error: M1Error },
+}
+
 impl TurnRunner {
     pub fn new(p: RunnerParts) -> Self {
         Self {
@@ -398,8 +405,10 @@ impl TurnRunner {
         done
     }
 
-    /// Stores the user's decision about a message or worker task and acts on it.
-    pub fn decide(self: &Arc<Self>, d: &ApprovalDecision) -> Result<ApprovalRecord, M1Error> {
+    /// Distinguishes pre-decision validation/staleness errors (`Err`) from post-decision M1 graph
+    /// start failures (`Ok(DecideOutcome::StartFailed)`) so team orchestration ONLY notifies
+    /// `on_approval_start_failed` when an actual committed approval failed to launch (#4).
+    pub fn decide_detailed(self: &Arc<Self>, d: &ApprovalDecision) -> Result<DecideOutcome, M1Error> {
         let approval = self.store.decide_approval(d)?;
         self.announce_approval(&approval);
         if let Some(id) = &approval.turn_id {
@@ -414,13 +423,16 @@ impl TurnRunner {
                     project_id: approval.project_id.clone(),
                     policy_version: approval.policy_version,
                 };
-                self.m1.set_graph_owner(graph, &owner)?;
-                self.m1.start_graph(graph)?;
+                if let Err(error) =
+                    self.m1.set_graph_owner(graph, &owner).and_then(|()| self.m1.start_graph(graph))
+                {
+                    return Ok(DecideOutcome::StartFailed { approval, error });
+                }
             } else {
                 self.m1.discard_node(graph, NODE)?;
             }
         }
-        Ok(approval)
+        Ok(DecideOutcome::Decided(approval))
     }
 
     /// Changes the policy of a project with `change` and looks again at its messages. Also says
