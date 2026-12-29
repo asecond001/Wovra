@@ -57,6 +57,8 @@ export function SettingsModal({
   onToggleReduceMotion,
   onScrubWal,
   onStatus,
+  hasHostApproval = false,
+  onJumpToHostBar,
 }: {
   open: boolean;
   activeTab: SettingsTab;
@@ -88,6 +90,8 @@ export function SettingsModal({
   onToggleReduceMotion: (next: boolean) => void;
   onScrubWal: () => Promise<void>;
   onStatus: (text: string) => void;
+  hasHostApproval?: boolean;
+  onJumpToHostBar?: () => void;
 }) {
   const [m2PendingCount, setM2PendingCount] = useState(0);
   const [closing, setClosing] = useState(false);
@@ -121,9 +125,11 @@ export function SettingsModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
+        // If focus is currently in `.host-stack`, let App's F6/Escape bridge return focus to modal first.
+        if (document.activeElement?.closest(".host-stack")) return;
         e.preventDefault();
         requestClose();
-      } else if (e.key === "Tab" && dialogRef.current) {
+      } else if (e.key === "Tab" && dialogRef.current && dialogRef.current.contains(document.activeElement)) {
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
           'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
         );
@@ -330,7 +336,6 @@ export function SettingsModal({
         ref={dialogRef}
         className="settings-modal motion-dialog"
         role="dialog"
-        aria-modal="true"
         aria-label="设置与设备管理中心"
         data-closing={closing ? "true" : "false"}
       >
@@ -370,16 +375,28 @@ export function SettingsModal({
         <div className="settings-content">
           <div className="settings-content-head">
             <strong>{SETTINGS_NAV.find((n) => n.id === activeTab)?.label}</strong>
-            <button
-              ref={closeBtnRef}
-              type="button"
-              className="ghost"
-              data-action="close-settings"
-              aria-label="关闭设置中心"
-              onClick={requestClose}
-            >
-              关闭 (Esc)
-            </button>
+            <div className="settings-head-actions">
+              {hasHostApproval && onJumpToHostBar && (
+                <button
+                  type="button"
+                  className="ghost modal-host-jump-btn"
+                  data-action="jump-to-hostbar"
+                  onClick={onJumpToHostBar}
+                >
+                  跳至待批准项 (F6)
+                </button>
+              )}
+              <button
+                ref={closeBtnRef}
+                type="button"
+                className="ghost"
+                data-action="close-settings"
+                aria-label="关闭设置中心"
+                onClick={requestClose}
+              >
+                关闭 (Esc)
+              </button>
+            </div>
           </div>
           <div className="settings-content-body">{renderContent()}</div>
         </div>

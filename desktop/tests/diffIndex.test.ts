@@ -8,6 +8,8 @@ import {
   lowerBoundOffset,
   searchDiffIndex,
   sliceFileDiff,
+  WORKSPACE_SECTION_STAGED,
+  WORKSPACE_SECTION_UNSTAGED,
 } from "../src/renderer/diffIndex";
 
 /** Generates the exact 10 MiB / 100,000-line / 100-file ADR-002 G2 benchmark fixture. */
@@ -116,24 +118,82 @@ test("diffIndex normalizes CRLF/CR identically to CM6 and preserves exact Unicod
   assert.equal(istanbulHit.count, 2);
   assert.equal(idx.text.slice(istanbulHit.froms[0], istanbulHit.tos[0]), "İstanbul");
   assert.equal(idx.text.slice(istanbulHit.froms[1], istanbulHit.tos[1]), "İSTANBUL");
+
+  // P1 #3: Astral / surrogate-pair case folding (`𐐀` U+10400 ↔ `𐐨` U+10428) right after `İ`
+  const astral = buildDiffIndex("İ𐐀");
+  const deseretHit = searchDiffIndex(astral, "𐐨", { caseSensitive: false });
+  assert.equal(deseretHit.totalMatches, 1);
+  assert.equal(deseretHit.froms[0], 1);
+  assert.equal(deseretHit.tos[0], 3);
+  assert.equal(astral.text.slice(deseretHit.froms[0], deseretHit.tos[0]), "𐐀");
 });
 
-test("diffIndex supports high-frequency continuation past maxMatches and per-file slicing", () => {
-  const body = Array.from({ length: 40 }, (_, i) => `+needle-${i}`).join("\n");
-  const diff = `diff --git a/f1.txt b/f1.txt\n@@ -1,20 +1,20 @@\n${body}\ndiff --git a/f2.txt b/f2.txt\n@@ -1,1 +1,1 @@\n+second-file\n`;
-  const idx = buildDiffIndex(diff);
+test("10 MiB Unicode diff starting with İ and astral 𐐀 completes cold case-insensitive search < 100ms (P1 #3)", () => {
+  const { diff } = make10MiBDiff();
+  const unicodeDiff = `diff --git a/İ𐐀.ts b/İ𐐀.ts\n@@ -1 +1 @@\n+İ𐐀 marker\n${diff}`;
+  const idx = buildDiffIndex(unicodeDiff);
 
-  // Truncated match cache (maxMatches=5) still reports totalMatches=40 and navigates past index 4
-  const res = searchDiffIndex(idx, "needle", { caseSensitive: true, maxMatches: 5 });
-  assert.equal(res.totalMatches, 40);
-  assert.equal(res.count, 5);
+  const coldStart = performance.now();
+  const hit = searchDiffIndex(idx, "𐐨", { caseSensitive: false });
+  const coldMs = performance.now() - coldStart;
+  console.log(`  • 10 MiB Unicode (İ + 𐐀) cold CI search: ${coldMs.toFixed(2)}ms (budget <=100ms)`);
+  assert.equal(hit.totalMatches, 3);
+  assert.equal(idx.text.slice(hit.froms[0], hit.tos[0]), "𐐀");
+  assert.ok(coldMs <= 100, `expected 10 MiB Unicode cold CI search <= 100ms, got ${coldMs.toFixed(2)}ms`);
+
+  const warmHit = searchDiffIndex(idx, "FILE-MARKER", { caseSensitive: false });
+  assert.equal(warmHit.totalMatches, 100);
+  assert.ok(warmHit.elapsedMs <= 100, `expected warm CI search <= 100ms, got ${warmHit.elapsedMs.toFixed(2)}ms`);
+});
+
+test("diffIndex supports high-frequency non-overlapping bidirectional navigation & segmented sections (P2 #11, P1 #2)", () => {
+  // Exact regression test from Astra P2 #11: 100,002 × 'a' searching 'aa' -> 50,001 non-overlapping matches
+  const repeated = buildDiffIndex("a".repeat(100_002));
+  const res = searchDiffIndex(repeated, "aa", { caseSensitive: true, maxMatches: 50_000 });
+  assert.equal(res.totalMatches, 50_001);
+  assert.equal(res.count, 50_000);
   assert.equal(res.truncated, true);
+  assert.equal(res.froms[49_999], 99_998);
+  assert.equal(res.tos[49_999], 100_000);
 
-  const sixth = findAdjacentMatch(idx, "needle", res.froms[4], "next", true);
-  assert.ok(sixth && sixth.from > res.froms[4]);
-  assert.equal(idx.text.slice(sixth.from, sixth.to), "needle");
+  const cached = { froms: res.froms, tos: res.tos };
+  // Next after index 49,999 (`[99998, 100000)`) MUST be `[100000, 100002)` (NOT overlapping 99999!)
+  const match50000 = findAdjacentMatch(
+    repeated,
+    "aa",
+    { from: res.froms[49_999], to: res.tos[49_999] },
+    "next",
+    true,
+    cached
+  );
+  assert.deepEqual(match50000, { from: 100_000, to: 100_002 });
 
-  const f2Slice = sliceFileDiff(idx, 1);
-  assert.match(f2Slice, /^diff --git a\/f2\.txt b\/f2\.txt/);
-  assert.doesNotMatch(f2Slice, /f1\.txt/);
+  // Next after last match wraps cleanly to `[0, 2)`
+  const wrappedForward = findAdjacentMatch(repeated, "aa", match50000!, "next", true, cached);
+  assert.deepEqual(wrappedForward, { from: 0, to: 2 });
+
+  // Prev from `[0, 2)` wraps cleanly to the last non-overlapping match `[100000, 100002)`
+  const wrappedBackward = findAdjacentMatch(repeated, "aa", { from: 0, to: 2 }, "prev", true, cached);
+  assert.deepEqual(wrappedBackward, { from: 100_000, to: 100_002 });
+
+  // Prev from `[100000, 100002)` lands on `[99998, 100000)`
+  const backTo49999 = findAdjacentMatch(repeated, "aa", wrappedBackward!, "prev", true, cached);
+  assert.deepEqual(backTo49999, { from: 99_998, to: 100_000 });
+
+  // Odd length `"aaaaa"` searching `"aa"`: non-overlapping hits are `[0,2)` & `[2,4)` — backward MUST NOT hit `[3,5)`!
+  const odd = buildDiffIndex("aaaaa");
+  const oddPrev = findAdjacentMatch(odd, "aa", { from: 0, to: 2 }, "prev", true);
+  assert.deepEqual(oddPrev, { from: 2, to: 4 });
+
+  // Segmented unstaged + staged workspace diff distinguishes same file cleanly
+  const segmented = buildDiffIndex(
+    `${WORKSPACE_SECTION_UNSTAGED}\ndiff --git a/lib.py b/lib.py\n@@ -1 +1 @@\n+unstaged\n` +
+      `${WORKSPACE_SECTION_STAGED}\ndiff --git a/lib.py b/lib.py\n@@ -1 +1 @@\n+staged\n`
+  );
+  assert.equal(segmented.files.length, 2);
+  assert.equal(segmented.files[0].section, "unstaged");
+  assert.equal(segmented.files[1].section, "staged");
+  const f2Slice = sliceFileDiff(segmented, 1);
+  assert.match(f2Slice, /\+staged/);
+  assert.doesNotMatch(f2Slice, /\+unstaged/);
 });

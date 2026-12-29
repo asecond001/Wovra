@@ -136,7 +136,7 @@ export function ExecutionSteps({
             </div>
           ))}
           <div className="exec-step-source">
-            数据来源：wovrad 轮次记录{changedFiles.length > 0 ? " + 当前项目 Git 快照" : ""}（非细粒度工具流）
+            数据来源：wovrad 轮次账本元数据{changedFiles.length > 0 ? " + 当前项目 Git 只读摘要" : ""}（不含逐工具调用日志或逐文件回退）
           </div>
           <div className="exec-steps-actions">
             {turn.handoff_id && onOpenHandoff && (
@@ -199,13 +199,13 @@ export function InlineDiffCard({
         </svg>
       </span>
       <span className="inline-diff-body">
-        <strong>{title ?? `工作区变更 · ${files.length} 个文件`}</strong>
+        <strong>{title ?? `工作区变更摘要 · ${files.length} 个文件`}</strong>
         <span className="inline-diff-files">
           {shown.join(" · ")}
           {extra > 0 ? ` 等 +${extra}` : ""}
         </span>
       </span>
-      <span className="inline-diff-cta">查看 Diff →</span>
+      <span className="inline-diff-cta">查看只读 Diff →</span>
     </button>
   );
 }

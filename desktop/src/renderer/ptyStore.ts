@@ -19,8 +19,10 @@ interface Entry {
   since: number;
   /** Said once the output that is still being read is there. */
   farewell: string | null;
-  /** Bytes shown so far. Every output event says where it begins. */
+  /** Last contiguous byte offset received without an unresolved gap. */
   end: number;
+  /** True when a gap or failed attach left missing bytes unresolved. */
+  gapDirty: boolean;
   decoder: TextDecoder;
   /** Output that arrives while the scrollback is being read. */
   waiting: { offset: number; bytes: Uint8Array }[] | null;
@@ -152,19 +154,22 @@ export class PtyStore {
   handle(ev: V2PushEvent): void {
     if (ev.kind === "stream.interrupted") {
       for (const e of this.alive()) {
+        e.gapDirty = true;
         this.show(e, { gapBanner: "实时输出流已中断，正在重新连接并校验滚动缓冲…" });
         this.append(e, "\n[输出流已中断，正在重新连接…]\n");
       }
     } else if (ev.kind === "stream.ready") {
       // Only clear gap banners after resyncing scrollback succeeds cleanly.
-      if (this.alive().some((e) => e.view.gapBanner !== null)) {
+      if (this.alive().some((e) => e.gapDirty || e.view.gapBanner !== null)) {
         void this.sync().catch(() => undefined);
       }
     } else if (ev.kind === "stream.gap") {
       const why =
         ev.payload.reason === "instance_changed" ? "wovrad 已重启" : "有一段输出没有收到";
       for (const e of this.alive()) {
-        this.show(e, { gapBanner: `${why}，已自动重同步终端缓冲` });
+        e.gapDirty = true;
+        // Never claim "已自动重同步" until `list` + `attach` actually succeed without loss (P2 #12).
+        this.show(e, { gapBanner: `${why}，正在重同步终端缓冲…` });
         this.append(e, `\n[${why}，正在重新读取]\n`);
       }
       void this.sync().catch(() => undefined);
@@ -199,6 +204,7 @@ export class PtyStore {
       since: ++this.clock,
       farewell: null,
       end: 0,
+      gapDirty: false,
       decoder: new TextDecoder(),
       waiting: null,
     };
@@ -241,9 +247,11 @@ export class PtyStore {
   ): Promise<void> {
     if (entry.waiting) return;
     const waiting = (entry.waiting = first ? [first] : []);
+    let attachSucceeded = false;
     try {
       const got = await this.deps.attach(entry.view.pty.pty_id, projectId);
       if (this.byProject.get(projectId) !== entry) return;
+      attachSucceeded = true;
       const scrollback = decodeBase64(got.scrollback_b64);
       const from = got.end_offset - scrollback.length;
       const missing = from > entry.end;
@@ -257,12 +265,14 @@ export class PtyStore {
         this.append(entry, entry.decoder.decode(fresh, { stream: true }));
       }
       if (!got.pty.alive) this.ended.add(got.pty.pty_id);
+      entry.gapDirty = missing;
       this.show(entry, {
         pty: this.current(got.pty),
         gapBanner: missing ? "更早的终端输出已不可用，以下为最新缓冲" : null,
       });
     } catch {
-      // Preserve explicit gap state and reset decoder so partial UTF-8 sequences cannot corrupt later output.
+      // Preserve explicit gap state and last contiguous offset `entry.end`, and reset decoder.
+      entry.gapDirty = true;
       entry.decoder = new TextDecoder();
       if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
         this.show(entry, { gapBanner: "终端滚动缓冲同步失败，可能存在输出缺口" });
@@ -270,8 +280,26 @@ export class PtyStore {
     }
     entry.waiting = null;
     for (const w of waiting) {
-      // Still a hole: show what there is rather than ask forever.
-      if (w.offset > entry.end) entry.end = w.offset;
+      if (w.offset > entry.end) {
+        // An unresolved byte hole remains: preserve explicit gap banner and do NOT pretend contiguous
+        // unless attach failed and we still show the live tail while keeping `gapDirty = true`.
+        entry.gapDirty = true;
+        entry.decoder = new TextDecoder();
+        if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
+          this.show(entry, {
+            gapBanner: attachSucceeded
+              ? "检测到终端输出缺口，部分输出未能补齐"
+              : "终端滚动缓冲同步失败，存在未补齐的输出缺口",
+          });
+        }
+        // Only display tail output after recording the unresolved gap; keep `entry.end` at last
+        // contiguous byte when attach failed so a subsequent `sync()` can backfill from `entry.end`!
+        if (!attachSucceeded) {
+          this.append(entry, entry.decoder.decode(w.bytes, { stream: false }));
+          continue;
+        }
+        entry.end = w.offset;
+      }
       this.output(projectId, entry, w.offset, w.bytes);
     }
     if (entry.farewell !== null) {

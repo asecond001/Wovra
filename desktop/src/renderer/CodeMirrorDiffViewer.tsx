@@ -30,9 +30,11 @@ export interface CodeMirrorDiffViewerProps {
   totalBytes: number;
   /** Why the change shown was replaced by a newer one; `diffText` must be empty then. */
   outdated?: string | null;
-  /** Untracked files when workspace has no tracked unified diff (P1 #4). */
+  /** Untracked files when workspace has untracked additions (shown standalone or alongside tracked diff). */
   untrackedFiles?: string[];
-  /** Explicit warning when workspace diff failed or hit truncation limits (P1 #4). */
+  /** Total untracked files count before capping display at 200. */
+  untrackedTotalCount?: number;
+  /** Explicit warning when workspace diff failed, drifted, or hit truncation limits (P1 #2). */
   warning?: string | null;
   onLoadFull?: () => void;
   onLoadSample?: () => void;
@@ -194,6 +196,7 @@ export function CodeMirrorDiffViewer({
   totalBytes,
   outdated = null,
   untrackedFiles = [],
+  untrackedTotalCount = untrackedFiles.length,
   warning = null,
   onLoadFull,
   onLoadSample,
@@ -238,10 +241,40 @@ export function CodeMirrorDiffViewer({
   const [query, setQuery] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [searchResult, setSearchResult] = useState<DiffSearchResult | null>(null);
+  const [searchSeq, setSearchSeq] = useState(0);
   const [activeMatchIdx, setActiveMatchIdx] = useState(-1);
   const [activeRange, setActiveRange] = useState<DiffMatchRange | null>(null);
   const [currentFileLine, setCurrentFileLine] = useState<number | undefined>(undefined);
   const jumpLockRef = useRef<{ lineIndex: number; scrollTop: number } | null>(null);
+
+  const syncFileForOffset = useCallback(
+    (offset: number, view?: EditorView | null) => {
+      if (filterMode === "file" || fullIndex.files.length === 0) return;
+      const lineIdx = lineIndexAtOffset(fullIndex, offset);
+      const hit =
+        fullIndex.files.filter((f) => f.lineIndex <= lineIdx).pop() ?? fullIndex.files[0];
+      if (hit) {
+        setCurrentFileLine(hit.lineIndex);
+        const idx = fullIndex.files.indexOf(hit);
+        if (idx >= 0) setSelectedFileIdx(idx);
+        if (view) {
+          // Lock the file highlight at the post-scroll position so `y: "center"` scrolling
+          // doesn't snap `currentFileLine` back to the tail of the previous file above the match (P2 #14).
+          jumpLockRef.current = { lineIndex: hit.lineIndex, scrollTop: view.scrollDOM.scrollTop };
+          requestAnimationFrame(() => {
+            if (viewRef.current === view) {
+              jumpLockRef.current = {
+                lineIndex: hit.lineIndex,
+                scrollTop: view.scrollDOM.scrollTop,
+              };
+              setCurrentFileLine(hit.lineIndex);
+            }
+          });
+        }
+      }
+    },
+    [filterMode, fullIndex]
+  );
 
   const updateCurrentFileFromScroll = useCallback(
     (view: EditorView) => {
@@ -316,50 +349,45 @@ export function CodeMirrorDiffViewer({
     };
   }, [cmDocText]);
 
-  // Run flat-string index search (light debounce on >1 MiB diffs so rapid typing stays smooth).
+  // Run flat-string index search synchronously (no artificial 50ms debounce so real input-to-paint stays <= 100ms, P1 #4).
   useEffect(() => {
     if (!query || activeIndex.lineCount === 0) {
       setSearchResult(null);
       setActiveMatchIdx(-1);
       setActiveRange(null);
+      setSearchSeq((s) => s + 1);
       viewRef.current?.dispatch({ effects: setSearchOverlay.of(EMPTY_SEARCH_OVERLAY) });
       return;
     }
 
-    const run = () => {
-      const res = searchDiffIndex(activeIndex, query, { caseSensitive });
-      setSearchResult(res);
-      const nextIdx = res.count > 0 ? 0 : -1;
-      const nextRange: DiffMatchRange | null =
-        nextIdx >= 0 ? { from: res.froms[0], to: res.tos[0] } : null;
-      setActiveMatchIdx(nextIdx);
-      setActiveRange(nextRange);
+    const res = searchDiffIndex(activeIndex, query, { caseSensitive });
+    setSearchResult(res);
+    const nextIdx = res.count > 0 ? 0 : -1;
+    const nextRange: DiffMatchRange | null =
+      nextIdx >= 0 ? { from: res.froms[0], to: res.tos[0] } : null;
+    setActiveMatchIdx(nextIdx);
+    setActiveRange(nextRange);
 
-      const view = viewRef.current;
-      if (view) {
-        const effects: StateEffect<unknown>[] = [
-          setSearchOverlay.of({
-            froms: res.froms,
-            tos: res.tos,
-            activeRange: nextRange,
-          }),
-        ];
-        if (nextRange) {
-          const pos = Math.min(view.state.doc.length, nextRange.from);
-          effects.push(EditorView.scrollIntoView(pos, { y: "center" }));
-        }
-        view.dispatch({ effects });
+    const view = viewRef.current;
+    if (view) {
+      const effects: StateEffect<unknown>[] = [
+        setSearchOverlay.of({
+          froms: res.froms,
+          tos: res.tos,
+          activeRange: nextRange,
+        }),
+      ];
+      if (nextRange) {
+        const pos = Math.min(view.state.doc.length, nextRange.from);
+        effects.push(EditorView.scrollIntoView(pos, { y: "center" }));
       }
-    };
-
-    const delayMs = activeIndex.byteLength > 1024 * 1024 ? 50 : 0;
-    if (delayMs === 0) {
-      run();
-      return;
+      view.dispatch({ effects });
+      if (nextRange) {
+        syncFileForOffset(nextRange.from, view);
+      }
     }
-    const timer = window.setTimeout(run, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [query, caseSensitive, activeIndex]);
+    setSearchSeq((s) => s + 1);
+  }, [query, caseSensitive, activeIndex, syncFileForOffset]);
 
   const stepMatch = useCallback(
     (direction: "next" | "prev") => {
@@ -374,14 +402,14 @@ export function CodeMirrorDiffViewer({
       if (wrapped < searchResult.count) {
         nextRange = { from: searchResult.froms[wrapped], to: searchResult.tos[wrapped] };
       } else {
-        // High-frequency continuation beyond the 50k cached array.
-        const cursorFrom = activeRange?.from ?? 0;
+        // High-frequency non-overlapping continuation beyond the 50k cached array (P2 #11).
         nextRange = findAdjacentMatch(
           activeIndex,
           searchResult.query,
-          cursorFrom,
+          activeRange ?? { from: 0, to: 0 },
           direction,
-          searchResult.caseSensitive
+          searchResult.caseSensitive,
+          { froms: searchResult.froms, tos: searchResult.tos }
         );
       }
 
@@ -399,9 +427,11 @@ export function CodeMirrorDiffViewer({
             EditorView.scrollIntoView(pos, { y: "center" }),
           ],
         });
+        syncFileForOffset(nextRange.from, view);
       }
+      setSearchSeq((s) => s + 1);
     },
-    [activeIndex, activeMatchIdx, activeRange, searchResult]
+    [activeIndex, activeMatchIdx, activeRange, searchResult, syncFileForOffset]
   );
 
   const jumpToFile = useCallback(
@@ -447,6 +477,8 @@ export function CodeMirrorDiffViewer({
       data-diff-state={outdated ? "outdated" : state}
       data-diff-engine="codemirror6"
       data-diff-filter-mode={filterMode}
+      data-search-query={searchResult?.query ?? ""}
+      data-match-seq={searchSeq}
       onKeyDown={(e) => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
           e.preventDefault();
@@ -482,8 +514,19 @@ export function CodeMirrorDiffViewer({
               className={`wv-btn wv-sm ${filterMode === "file" ? "wv-primary" : ""}`}
               data-action="diff-filter-file"
               aria-pressed={filterMode === "file"}
-              title="切换查看全部文件或仅查看当前选中文件"
-              onClick={() => setFilterMode((m) => (m === "all" ? "file" : "all"))}
+              title="切换查看全部文件或仅查看当前高亮文件"
+              onClick={() => {
+                if (filterMode === "all") {
+                  // P2 #14: Lock onto the file currently highlighted by scroll/search (`currentFileLine`).
+                  const currentIdx = fullIndex.files.findIndex(
+                    (f) => f.lineIndex === currentFileLine
+                  );
+                  if (currentIdx >= 0) setSelectedFileIdx(currentIdx);
+                  setFilterMode("file");
+                } else {
+                  setFilterMode("all");
+                }
+              }}
             >
               {filterMode === "file" ? "显示全部文件" : "仅看当前文件"}
             </button>
@@ -614,14 +657,16 @@ export function CodeMirrorDiffViewer({
         <div className="diff-files wv-scrollable" ref={filesRef}>
           {fullIndex.files.map((f, idx) => (
             <button
-              key={f.lineIndex}
+              key={`${f.section ?? "all"}:${f.lineIndex}`}
               type="button"
               className="chip wv-chip"
+              data-diff-section={f.section ?? undefined}
               aria-current={
                 filterMode === "file" ? idx === selectedFileIdx : f.lineIndex === currentFileLine
               }
               onClick={() => jumpToFile(idx)}
             >
+              {f.section === "staged" ? "[已暂存] " : f.section === "unstaged" ? "[未暂存] " : ""}
               {f.name}
               <span className="wv-plus">+{f.added}</span>
               <span className="wv-minus">-{f.removed}</span>
@@ -630,11 +675,35 @@ export function CodeMirrorDiffViewer({
         </div>
       )}
 
+      {!outdated && activeIndex.lineCount > 0 && untrackedFiles.length > 0 && (
+        <div className="diff-untracked-inline" data-diff-untracked="true">
+          <strong>
+            另有 {untrackedTotalCount} 个未跟踪新文件
+            {untrackedTotalCount > untrackedFiles.length
+              ? `（仅展示前 ${untrackedFiles.length} 个）`
+              : ""}
+          </strong>
+          <div className="diff-untracked-chips">
+            {untrackedFiles.slice(0, 12).map((f) => (
+              <code key={f}>{f}</code>
+            ))}
+            {untrackedFiles.length > 12 && (
+              <span className="wv-muted">…等共 {untrackedTotalCount} 项</span>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="cm-diff-mount-wrap">
         {outdated || state === "not_ready" ? null : activeIndex.lineCount === 0 ? (
           untrackedFiles.length > 0 ? (
             <div className="wv-diff-empty" data-diff-untracked="true">
-              <strong>当前仅有 {untrackedFiles.length} 个未跟踪新文件</strong>
+              <strong>
+                当前仅有 {untrackedTotalCount} 个未跟踪新文件
+                {untrackedTotalCount > untrackedFiles.length
+                  ? `（仅展示前 ${untrackedFiles.length} 个）`
+                  : ""}
+              </strong>
               <span>Git 未跟踪文件不直接输出 unified diff，以下为受控工作区探测到的新增文件：</span>
               <ul className="diff-untracked-list">
                 {untrackedFiles.map((f) => (
@@ -643,6 +712,11 @@ export function CodeMirrorDiffViewer({
                   </li>
                 ))}
               </ul>
+            </div>
+          ) : state !== "complete" || warning ? (
+            <div className="wv-diff-empty" data-diff-incomplete-empty="true">
+              <strong>无法确认工作区是否干净</strong>
+              <span>{warning ?? "工作区 Diff 或 Git 状态读取不完整，请重试刷新。"}</span>
             </div>
           ) : (
             <div className="wv-diff-empty">

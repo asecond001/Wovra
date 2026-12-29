@@ -26,6 +26,8 @@ export function CommandPalette({
   onOpenDrawer,
   onOpenSettings,
   onToggleSidebar,
+  hasHostApproval = false,
+  onJumpToHostBar,
 }: {
   open: boolean;
   projects: V2Project[];
@@ -40,6 +42,8 @@ export function CommandPalette({
   onOpenDrawer: (tab: DrawerTab) => void;
   onOpenSettings: (tab: SettingsTab) => void;
   onToggleSidebar: () => void;
+  hasHostApproval?: boolean;
+  onJumpToHostBar?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -76,10 +80,11 @@ export function CommandPalette({
       // P1 #8: Never close palette while IME composition is active!
       if (ime.composing.current || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
+        if (document.activeElement?.closest(".host-stack")) return;
         e.preventDefault();
         finishClose();
-      } else if (e.key === "Tab" && dialogRef.current) {
-        // P1 #9: Keep Tab focus trapped inside the active modal dialog.
+      } else if (e.key === "Tab" && dialogRef.current && dialogRef.current.contains(document.activeElement)) {
+        // P1 #9 / P2 #8: Trap Tab only while focus is inside the dialog so HostBar stays navigable after F6.
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
           'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
         );
@@ -265,7 +270,6 @@ export function CommandPalette({
         ref={dialogRef}
         className="palette-dialog motion-dialog"
         role="dialog"
-        aria-modal="true"
         aria-label="全局快捷搜索"
         data-closing={closing ? "true" : "false"}
       >
@@ -301,6 +305,16 @@ export function CommandPalette({
             }}
             placeholder="搜索项目、对话、@模型别名 或 命令…"
           />
+          {hasHostApproval && onJumpToHostBar && (
+            <button
+              type="button"
+              className="ghost modal-host-jump-btn"
+              data-action="jump-to-hostbar"
+              onClick={onJumpToHostBar}
+            >
+              待批准 (F6)
+            </button>
+          )}
           <kbd>ESC</kbd>
         </div>
 

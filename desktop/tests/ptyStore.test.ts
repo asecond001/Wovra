@@ -241,6 +241,49 @@ test("gap banner stays until resync succeeds and clampPtySize matches IPC bounds
   await store.sync();
   assert.equal(store.view("alpha")?.gapBanner, null);
 
+  // P2 #12: stream.gap MUST NOT prematurely claim "已自动重同步" before attach succeeds,
+  // and a byte hole while attach fails preserves gap + contiguous offset until next sync backfills!
+  let rejectNextAttach = false;
+  const ptyB = { pty_id: "p2", project_id: "beta", alive: true, shell: "sh", cwd: "/beta" } as unknown as V2PtyInfo;
+  let scrollbackB = "0123456789";
+  const store2 = new PtyStore({
+    list: async () => ({ ptys: [ptyB] }),
+    attach: async () => {
+      if (rejectNextAttach) throw new Error("ERR_TEMP_ATTACH");
+      return { pty: ptyB, scrollback_b64: b64(scrollbackB), end_offset: scrollbackB.length };
+    },
+  });
+  await store2.opened("beta", ptyB);
+  assert.equal(store2.view("beta")?.gapBanner, null);
+
+  // Emit stream.gap while attach fails -> banner MUST say syncing/failed, NEVER "已自动重同步"
+  rejectNextAttach = true;
+  store2.handle(event("stream.gap", { reason: "lagged" }));
+  assert.doesNotMatch(store2.view("beta")?.gapBanner ?? "", /已自动重同步/);
+  await settle();
+  await settle();
+  assert.ok(store2.view("beta")?.gapBanner);
+
+  // Emit an out-of-order byte hole while attach fails -> keeps gap & last contiguous offset (10)
+  scrollbackB = "0123456789MISSING_TAIL";
+  store2.handle(
+    event("pty.output", {
+      pty_id: "p2",
+      project_id: "beta",
+      offset: 18,
+      data_b64: b64("TAIL"),
+    })
+  );
+  await settle();
+  await settle();
+  assert.ok(store2.view("beta")?.gapBanner);
+
+  // Next sync succeeds -> backfills the missing bytes from offset 10 and clears gap banner!
+  rejectNextAttach = false;
+  await store2.sync();
+  assert.equal(store2.view("beta")?.gapBanner, null);
+  assert.ok(store2.view("beta")?.text.includes("MISSING_TAIL"));
+
   assert.deepEqual(clampPtySize(5, 1), { cols: 20, rows: 5 });
   assert.deepEqual(clampPtySize(999, 500), { cols: 400, rows: 200 });
   assert.deepEqual(clampPtySize(120, 32), { cols: 120, rows: 32 });

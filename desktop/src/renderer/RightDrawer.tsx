@@ -38,12 +38,18 @@ export function RightDrawer({
   renderBody: (tab: DrawerTab) => ReactNode;
 }) {
   const tabsRef = useRef<HTMLDivElement | null>(null);
-  const indicator = useSlidingIndicator(tabsRef, `${open}:${activeTab}:${widthPx}`);
   const draggingRef = useRef(false);
 
   // P2 #15: Mounted exit animation lifecycle (instant unmount when reduceMotion is true).
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
+
+  // P2 #10: Depend on `rendered`, `open`, `activeTab`, `widthPx`, and badge counts so
+  // reopening the drawer on a different tab ALWAYS re-measures and aligns the sliding pill.
+  const indicator = useSlidingIndicator(
+    tabsRef,
+    `${rendered}:${open}:${activeTab}:${widthPx}:${diffCount}:${workerCount}`
+  );
 
   useEffect(() => {
     if (open) {

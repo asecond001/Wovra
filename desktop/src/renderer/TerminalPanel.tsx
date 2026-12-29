@@ -231,12 +231,18 @@ export function TerminalPanel({
     xtermRef.current = term;
 
     const sendResize = (cols: number, rows: number, attempt = 0) => {
+      if (attempt === 0) {
+        // Cancel any pending stale retry whenever a newer size arrives (P2 #12).
+        window.clearTimeout(retryTimer);
+        retryTimer = 0;
+      }
       if (disposed || !aliveRef.current || !boundProjectId || !boundPtyId) return;
       const clamped = clampPtySize(cols, rows);
       void window.wovra
         .v2PtyResize(boundPtyId, boundProjectId, clamped.cols, clamped.rows)
         .catch(() => {
           if (!disposed && aliveRef.current && attempt < 1) {
+            window.clearTimeout(retryTimer);
             retryTimer = window.setTimeout(() => sendResize(cols, rows, attempt + 1), 180);
           }
         });
@@ -260,6 +266,9 @@ export function TerminalPanel({
       term.write(snap.raw, () => {
         replaying = false;
       });
+    } else if (boundPtyId && aliveRef.current) {
+      // Cleared while PTY is still alive: never mislead the user into thinking Shell stopped (P2 #12).
+      term.write("\x1b[2m屏幕已清空（Shell 仍在运行，直接键入即可继续）。\x1b[0m\r\n");
     } else {
       const hint =
         boundProjectId === null

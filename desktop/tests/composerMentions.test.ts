@@ -6,6 +6,7 @@ import {
   detectMentionTrigger,
   parseSlashModelCommand,
   stripSlashModelLine,
+  stripSlashModelPrefix,
 } from "../src/renderer/composerMentions";
 import { isImeComposing } from "../src/renderer/ime";
 import type { V2ModelAlias, V2RuntimeCatalog } from "../src/shared/types";
@@ -92,6 +93,22 @@ test("parses /model trigger and resolves alias or model_id", () => {
   assert.equal(multi?.matchedAlias?.alias, "neon");
   assert.equal(multi?.restText, "帮我重构 App.tsx");
   assert.equal(stripSlashModelLine("/model neon\n帮我重构 App.tsx"), "帮我重构 App.tsx");
+
+  // P1 #5: Line-1 `/model <alias> <inline body>` preserves inline trailing body text!
+  const inline = parseSlashModelCommand("/model astra 请保留这段文字", catalog);
+  assert.equal(inline?.matchedAlias?.alias, "astra");
+  assert.equal(inline?.restText, "请保留这段文字");
+
+  const inlineAndMulti = parseSlashModelCommand("/model neon 第一行正文\n第二行正文", catalog);
+  assert.equal(inlineAndMulti?.matchedAlias?.alias, "neon");
+  assert.equal(inlineAndMulti?.restText, "第一行正文\n第二行正文");
+
+  // Accepting a slash-model completion via Tab/Click/Arrow+Enter strips ONLY the command prefix up to trigger.end
+  assert.equal(stripSlashModelPrefix("/model ne 请保留这段文字", 9), "请保留这段文字");
+  assert.equal(stripSlashModelPrefix("/model ne\n第二行正文", 9), "第二行正文");
+
+  // Once trailing inline body text begins after `/model astra `, mention trigger closes cleanly
+  assert.equal(detectMentionTrigger("/model astra 请保留这段文字", 19), null);
 
   // `/model` on line 2 is NOT treated as a slash command
   assert.equal(parseSlashModelCommand("普通正文\n/model neon", catalog), null);

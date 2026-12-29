@@ -27,7 +27,7 @@ import {
   buildMentionCandidates,
   detectMentionTrigger,
   parseSlashModelCommand,
-  stripSlashModelLine,
+  stripSlashModelPrefix,
   type MentionCandidate,
   type MentionTrigger,
 } from "./composerMentions";
@@ -289,6 +289,7 @@ export function SessionPanel({
   needsRuntime,
   runtimeError,
   workspaceFiles = [],
+  workspaceFilesTruncated = false,
   changedFiles = [],
   workMode = "auto_code",
   onWorkModeChange,
@@ -318,6 +319,8 @@ export function SessionPanel({
   runtimeError: string | null;
   /** Controlled workspace file index for `@file` completion (P1 #12). */
   workspaceFiles?: string[];
+  /** True when workspace file scan was capped at 500 entries / depth 4 (P1 #6). */
+  workspaceFilesTruncated?: boolean;
   /** Currently changed Git files for inline diff summary cards. */
   changedFiles?: string[];
   workMode?: WorkMode;
@@ -337,6 +340,7 @@ export function SessionPanel({
   onStatus: (text: string) => void;
 }) {
   const scrollerRef = useRef<HTMLElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
   const modelSelectRef = useRef<HTMLSelectElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(480);
@@ -487,10 +491,16 @@ export function SessionPanel({
     const el = scrollerRef.current;
     if (!el) return;
     const observer = new ResizeObserver(() => {
-      if (scrollMemory.current === null) el.scrollTop = el.scrollHeight;
+      if (scrollMemory.current === null) {
+        el.scrollTop = el.scrollHeight;
+      }
       setViewportH(el.clientHeight);
     });
     observer.observe(el);
+    // P2 #9: Also observe `.timeline-inner` so async tail cards (InlineDiffCard / handoff preview)
+    // scroll fully into view while pinned at tail, without disturbing scrolled-up history.
+    const inner = innerRef.current;
+    if (inner) observer.observe(inner);
     return () => {
       observer.disconnect();
       window.clearTimeout(scrollIdleTimer.current);
@@ -604,7 +614,7 @@ export function SessionPanel({
           if (el.scrollTop < 240 && hasMore) onLoadOlder();
         }}
       >
-        <div className="timeline-inner">
+        <div className="timeline-inner" ref={innerRef}>
           <div style={{ height: vwin.topSpacer }} />
           {rows.slice(vwin.startIdx, vwin.endIdx).map((row) => (
             <MeasuredRow key={row.key} rowKey={row.key} onMeasure={measureRow}>
@@ -679,6 +689,7 @@ export function SessionPanel({
         needsRuntime={needsRuntime}
         runtimeError={runtimeError}
         workspaceFiles={workspaceFiles}
+        workspaceFilesTruncated={workspaceFilesTruncated}
         workMode={workMode}
         onWorkModeChange={onWorkModeChange}
         modalOpen={modalOpen}
@@ -730,7 +741,7 @@ function MeasuredRow({
   }, [rowKey, onMeasure]);
 
   return (
-    <div ref={ref} data-measured-row={rowKey}>
+    <div ref={ref} className="timeline-measured-row" data-measured-row={rowKey}>
       {children}
     </div>
   );
@@ -1043,6 +1054,7 @@ function Composer({
   needsRuntime,
   runtimeError,
   workspaceFiles,
+  workspaceFilesTruncated,
   workMode,
   onWorkModeChange,
   modalOpen,
@@ -1066,6 +1078,7 @@ function Composer({
   needsRuntime: boolean;
   runtimeError: string | null;
   workspaceFiles: string[];
+  workspaceFilesTruncated: boolean;
   workMode: WorkMode;
   onWorkModeChange?: (mode: WorkMode) => void;
   modalOpen: boolean;
@@ -1200,9 +1213,10 @@ function Composer({
         model: cand.alias.model_id,
         ...(cand.alias.effort ? { effort: cand.alias.effort } : {}),
       });
-      // P1 #7: Only strip `/model ...` prefix if switch succeeded AND draft wasn't edited meanwhile.
+      // P1 #5: Strip ONLY the `/model <token>` command prefix up to trigger end so trailing inline
+      // text on line 1 and subsequent lines are preserved intact.
       if (ok && draft.getText() === beforeText) {
-        const rest = stripSlashModelLine(beforeText);
+        const rest = stripSlashModelPrefix(beforeText, mentionTrigger.end);
         draft.set(rest);
         setCursorPos(0);
       }
@@ -1267,7 +1281,7 @@ function Composer({
             <div className="mention-popover-head">
               {mentionTrigger.kind === "slash-model"
                 ? "快捷切换模型 (/model · ↑↓ 选中后回车或点击)"
-                : "补全模型别名 (@alias) 或工作区文件 (@file)"}
+                : `补全模型别名 (@alias) 或工作区文件 (@file · 深度≤4${workspaceFilesTruncated ? "，已截断至前 500 项" : "，最多 500 项"})`}
             </div>
             {mentionCandidates.map((cand, idx) => (
               <button
@@ -1277,9 +1291,10 @@ function Composer({
                 aria-selected={idx === safeMentionIdx}
                 className={`mention-item ${idx === safeMentionIdx ? "active" : ""}`}
                 data-mention-kind={cand.kind}
+                // P1 #5: Mouse hover updates visual index ONLY — never counts as explicit selection
+                // for Enter hijacking on `/model`.
                 onMouseEnter={() => {
                   setMentionIdx(idx);
-                  setExplicitSelection(true);
                 }}
                 onMouseDown={(e) => {
                   e.preventDefault();

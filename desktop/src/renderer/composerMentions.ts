@@ -21,14 +21,16 @@ export interface MentionCandidate {
 
 /**
  * Detects whether the cursor is currently inside an `@alias`/`@file` mention
- * or a line-1 `/model <query>` slash command (never triggers on later lines).
+ * or a line-1 `/model <token>` slash command (never triggers on later lines or after
+ * trailing inline body text following the model token).
  */
 export function detectMentionTrigger(text: string, cursor: number): MentionTrigger | null {
   const before = text.slice(0, cursor);
 
-  // Only recognize `/model` when it is at the very start of line 1 (no newline before cursor).
+  // Only recognize `/model` when it is at the very start of line 1 (no newline before cursor)
+  // and the user has typed at most one target token (no space after the token).
   if (!before.includes("\n")) {
-    const slashMatch = /^\/model(?:\s+([^\n]*))?$/i.exec(before);
+    const slashMatch = /^\/model(?:\s+([^\s\n]*))?$/i.exec(before);
     if (slashMatch) {
       return {
         kind: "slash-model",
@@ -116,46 +118,56 @@ export function applyMention(
 }
 
 /**
- * Strips ONLY the leading `/model ...` command line and preserves any subsequent unsent body lines.
+ * Strips ONLY the `/model <token>` command prefix (preserving any trailing inline text on line 1
+ * as well as any subsequent lines). If the entire first line is purely the command with no
+ * trailing text, strips the line break too so the next line starts cleanly at position 0.
  */
-export function stripSlashModelLine(text: string): string {
+export function stripSlashModelPrefix(text: string, triggerEnd?: number): string {
   const nl = text.indexOf("\n");
-  if (nl === -1) return "";
-  return text.slice(nl + 1);
+  const firstLine = nl === -1 ? text : text.slice(0, nl);
+  const restLines = nl === -1 ? "" : text.slice(nl + 1);
+
+  if (triggerEnd !== undefined && triggerEnd >= 0 && triggerEnd <= firstLine.length) {
+    const inlineAfter = firstLine.slice(triggerEnd).replace(/^\s+/, "");
+    if (inlineAfter) {
+      return restLines ? `${inlineAfter}\n${restLines}` : inlineAfter;
+    }
+    return restLines;
+  }
+
+  const m = /^\/model(?:\s+\S+)?[ \t]*(.*)$/i.exec(firstLine);
+  if (!m) return text;
+  const inlineAfter = (m[1] ?? "").trimStart();
+  if (inlineAfter) {
+    return restLines ? `${inlineAfter}\n${restLines}` : inlineAfter;
+  }
+  return restLines;
+}
+
+/** Backwards-compatible helper stripping the leading `/model` command prefix while keeping inline & multi-line body. */
+export function stripSlashModelLine(text: string): string {
+  return stripSlashModelPrefix(text);
 }
 
 export interface SlashModelCommand {
   query: string;
-  /** Remaining draft lines after the `/model ...` command line (preserved on switch). */
+  /** Remaining draft text (inline text after `/model <target>` on line 1 AND lines 2+). */
   restText: string;
   matchedAlias?: V2ModelAlias;
   matchedModel?: { harness: V2HarnessId; model_id: string; effort?: V2EffortLevel };
 }
 
-/**
- * Parses a standalone line-1 `/model [target]` command.
- * Multi-line drafts preserve lines 2+ in `restText` so switching models never wipes unsent text.
- */
-export function parseSlashModelCommand(
-  text: string,
+function matchCatalogTarget(
+  target: string,
   catalog: V2RuntimeCatalog | null | undefined
-): SlashModelCommand | null {
-  if (!text) return null;
-  const nl = text.indexOf("\n");
-  const firstLine = (nl === -1 ? text : text.slice(0, nl)).trim();
-  const restText = nl === -1 ? "" : text.slice(nl + 1);
+): Pick<SlashModelCommand, "matchedAlias" | "matchedModel"> | null {
+  const clean = target.trim().replace(/^@/, "");
+  if (!clean) return null;
+  const qLower = clean.toLowerCase();
 
-  const match = /^\/model(?:\s+(.+))?$/i.exec(firstLine);
-  if (!match) return null;
-  const query = (match[1] ?? "").trim().replace(/^@/, "");
-  if (!query) return { query: "", restText };
-
-  const qLower = query.toLowerCase();
   const alias = catalog?.aliases.find((a) => a.alias.toLowerCase() === qLower);
   if (alias) {
     return {
-      query,
-      restText,
       matchedAlias: alias,
       matchedModel: {
         harness: alias.harness,
@@ -173,8 +185,6 @@ export function parseSlashModelCommand(
   );
   if (model) {
     return {
-      query,
-      restText,
       matchedModel: {
         harness: model.harness,
         model_id: model.model_id,
@@ -182,6 +192,53 @@ export function parseSlashModelCommand(
       },
     };
   }
+  return null;
+}
 
-  return { query, restText };
+/**
+ * Parses a line-1 `/model [target]` command while strictly preserving trailing inline text
+ * (e.g. `/model neon 请保留这段文字` → switches to `neon` and keeps `请保留这段文字`) as well
+ * as subsequent lines (`restText`).
+ */
+export function parseSlashModelCommand(
+  text: string,
+  catalog: V2RuntimeCatalog | null | undefined
+): SlashModelCommand | null {
+  if (!text) return null;
+  const nl = text.indexOf("\n");
+  const firstLineRaw = nl === -1 ? text : text.slice(0, nl);
+  const firstLine = firstLineRaw.trim();
+  const restLines = nl === -1 ? "" : text.slice(nl + 1);
+
+  const match = /^\/model(?:\s+(.+))?$/i.exec(firstLine);
+  if (!match) return null;
+  const args = (match[1] ?? "").trim();
+  if (!args) return { query: "", restText: restLines };
+
+  // 1. Try full line-1 argument first (handles display names containing spaces, e.g. `GPT Listed`).
+  const fullHit = matchCatalogTarget(args, catalog);
+  if (fullHit) {
+    return {
+      query: args.replace(/^@/, ""),
+      restText: restLines,
+      ...fullHit,
+    };
+  }
+
+  // 2. Try leading single token + preserve inline trailing body on line 1 (P1 #5).
+  const split = /^(\S+)[ \t]+([\s\S]+)$/.exec(args);
+  if (split) {
+    const token = split[1];
+    const inlineTrailing = split[2].trimStart();
+    const tokenHit = matchCatalogTarget(token, catalog);
+    if (tokenHit) {
+      return {
+        query: token.replace(/^@/, ""),
+        restText: restLines ? `${inlineTrailing}\n${restLines}` : inlineTrailing,
+        ...tokenHit,
+      };
+    }
+  }
+
+  return { query: args.replace(/^@/, ""), restText: restLines };
 }

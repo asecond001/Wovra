@@ -100,6 +100,9 @@ export function useReducedMotion(themeReduceMotion?: boolean): boolean {
  * Computes a GPU-only `transform` style (`translate3d` + `scaleX`) for a shared sliding
  * pill indicator inside a horizontal tablist or segmented control.
  * Never animates `width` or `left`.
+ *
+ * Uses `ResizeObserver` on both the container and its active button plus a rAF re-measure
+ * so reopening a previously unmounted drawer/tablist always aligns accurately (P2 #10).
  */
 export function useSlidingIndicator(
   containerRef: RefObject<HTMLElement | null>,
@@ -109,7 +112,10 @@ export function useSlidingIndicator(
 
   useLayoutEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container) {
+      setStyle({ opacity: 0 });
+      return;
+    }
 
     const measure = () => {
       const active = container.querySelector<HTMLElement>(
@@ -131,9 +137,17 @@ export function useSlidingIndicator(
     };
 
     measure();
+    const rafId = window.requestAnimationFrame(measure);
     const ro = new ResizeObserver(measure);
     ro.observe(container);
-    return () => ro.disconnect();
+    const activeEl = container.querySelector<HTMLElement>(
+      '[aria-selected="true"], [aria-pressed="true"], .active'
+    );
+    if (activeEl) ro.observe(activeEl);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [containerRef, activeKey]);
 
   return style;

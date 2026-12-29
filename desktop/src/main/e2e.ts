@@ -911,11 +911,16 @@ async function checkDiff(page: Page): Promise<void> {
   await page.click('[data-action="diff-filter-file"]');
   await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files diff filter restored");
 
-  // P2 #13: Real 10 MiB / 100k-line CM6 input-to-highlight search p95 & file switching E2E.
+  // P1 #4 / P2 #13 / P2 #14: Real 10 MiB / 100k-line Unicode (İ + 𐐀) CM6 end-to-end
+  // input-event -> index -> CM6 DOM highlight visible -> paint wall-clock p95 <= 100ms & file filter tracking.
   const build10MiBDiff = () => {
     const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+-=*/0123456789abcdefghijklmnopqrstuvwxyz";
-    const chunkA: string[] = ["diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts", "@@ -1,50000 +1,50000 @@"];
-    for (let i = 0; i < 50_000; i++) {
+    const chunkA: string[] = [
+      "diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts",
+      "@@ -1,50000 +1,50000 @@",
+      `+const unicode_head = "İ𐐀_${pad}";`,
+    ];
+    for (let i = 1; i < 50_000; i++) {
       chunkA.push(`+const alpha_${i} = "${pad}_${i}";`);
     }
     const chunkB: string[] = ["diff --git a/src/engine_beta.ts b/src/engine_beta.ts", "@@ -1,50000 +1,50000 @@"];
@@ -938,31 +943,89 @@ async function checkDiff(page: Page): Promise<void> {
       "10 MiB diff loaded in CM6",
       30_000
     );
-    const timings: number[] = [];
-    for (const q of ["wovra_g2_needle_10mib", "ALPHA_49999", "engine_beta.ts", "wovra_G2_Needle", "beta_42000"]) {
-      await page.js(`(() => {
+
+    const measureSearchToPaint = (q: string, expectedText: string) =>
+      page.js<{ wallMs: number; indexMs: number; count: number; hitText: string; inView: boolean }>(`(async () => {
+        const shell = document.querySelector(".diff-shell");
         const inp = document.querySelector('[data-input="diff-search"]');
+        const scroller = document.querySelector(".diff-scroller");
+        const prevSeq = Number(shell.dataset.matchSeq || 0);
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        const t0 = performance.now();
         setter.call(inp, ${JSON.stringify(q)});
         inp.dispatchEvent(new Event("input", { bubbles: true }));
+        const deadline = t0 + 15000;
+        let hit = null;
+        while (performance.now() < deadline) {
+          if (shell.dataset.searchQuery === ${JSON.stringify(q)} && Number(shell.dataset.matchSeq || 0) > prevSeq) {
+            const cur = document.querySelector(".cm-search-current");
+            if (cur && (cur.textContent || "").toLowerCase().includes(${JSON.stringify(expectedText.toLowerCase())})) {
+              hit = cur;
+              break;
+            }
+          }
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        await new Promise((r) => requestAnimationFrame(r));
+        const wallMs = performance.now() - t0;
+        const sr = scroller.getBoundingClientRect();
+        const hr = hit ? hit.getBoundingClientRect() : null;
+        const inView = !!hr && hr.height > 0 && hr.bottom > sr.top && hr.top < sr.bottom;
+        return {
+          wallMs: Number(wallMs.toFixed(2)),
+          indexMs: Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999),
+          count: Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0),
+          hitText: hit ? hit.textContent || "" : "",
+          inView,
+        };
       })()`);
-      await page.until(
-        `Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0) > 0 &&
-         !!document.querySelector(".cm-search-current")`,
-        `10 MiB CM6 highlight for ${q}`,
-        15_000
-      );
-      const ms = await page.js<number>(`Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999)`);
-      timings.push(ms);
+
+    // 1. Cold 10 MiB Unicode search (`𐐨` -> highlights astral `𐐀` right after `İ`)
+    const coldUnicode = await measureSearchToPaint("𐐨", "𐐀");
+    check(
+      "diff: 10 MiB Unicode cold search highlights astral 𐐀 in view",
+      coldUnicode.count >= 1 && coldUnicode.hitText === "𐐀" && coldUnicode.inView && coldUnicode.wallMs <= 250,
+      coldUnicode
+    );
+
+    // 2. End-to-end input-to-paint wall-clock p95 <= 100ms across diverse queries & high-frequency hits
+    const e2eSamples: { q: string; wallMs: number; indexMs: number; count: number; inView: boolean }[] = [];
+    for (const [q, expected] of [
+      ["ALPHA_49999", "alpha_49999"],
+      ["wovra_g2_needle_10mib", "wovra_G2_Needle_10MiB"],
+      ["const", "const"],
+      ["beta_42000", "beta_42000"],
+      ["engine_beta.ts", "engine_beta.ts"],
+    ] as const) {
+      const m = await measureSearchToPaint(q, expected);
+      e2eSamples.push({ q, wallMs: m.wallMs, indexMs: m.indexMs, count: m.count, inView: m.inView });
     }
-    timings.sort((a, b) => a - b);
-    const p95 = timings[Math.min(timings.length - 1, Math.floor(timings.length * 0.95))];
-    check("diff: 10 MiB / 100k-line real CM6 search-to-highlight p95 <= 100ms", p95 <= 100, {
-      bytes: huge.bytes,
-      lines: huge.lines,
-      p95,
-      timings,
-    });
+    const wallSorted = e2eSamples.map((s) => s.wallMs).sort((a, b) => a - b);
+    const wallP95 = wallSorted[Math.min(wallSorted.length - 1, Math.floor(wallSorted.length * 0.95))];
+    check(
+      "diff: 10 MiB / 100k-line real input-to-paint wall-clock p95 <= 100ms",
+      wallP95 <= 100 && e2eSamples.every((s) => s.inView && s.count > 0),
+      { bytes: huge.bytes, lines: huge.lines, wallP95, e2eSamples }
+    );
+    check(
+      "diff: high-frequency 10 MiB query reports >= 50,000 matches cleanly",
+      (e2eSamples.find((s) => s.q === "const")?.count ?? 0) >= 50_000,
+      e2eSamples.find((s) => s.q === "const")
+    );
+
+    // 3. P2 #14: Search already jumped into `engine_beta.ts` WITHOUT clicking any file chip;
+    // clicking "仅看当前文件" MUST lock onto `engine_beta.ts` (NOT stale `engine_alpha.ts`)!
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file filter after search");
+    const filteredText = await page.js<string>(`document.querySelector(".diff-scroller")?.innerText ?? ""`);
+    check(
+      "diff: per-file filter locks onto scroll/search-highlighted file (engine_beta.ts)",
+      filteredText.includes("engine_beta.ts") && !filteredText.includes("engine_alpha.ts"),
+      filteredText.slice(0, 160)
+    );
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files restored");
+
     await page.click(".diff-files .chip:last-child");
     const hugeAnchor = await page.js<string>(`(async () => {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -4678,14 +4741,16 @@ async function checkWorkbenchSessions(): Promise<void> {
   })()`);
   check("phase3: @file autocomplete resolves clean workspace files", true);
 
-  // P1 #11: Narrow window (900x560) keeps center canvas >= 380px and Send + Close Drawer clickable.
+  // P1 #11 & P2 #10: Narrow window (900x560) keeps center canvas >= 380px, Send + Close Drawer clickable,
+  // "加载更早" single-line (no wrap), and reopening RightDrawer on a different tab aligns the sliding pill.
   page.win.setSize(900, 560);
   await page.until(`window.innerWidth <= 920`, "narrow window resize");
   await openDrawer(page, "diff");
-  const narrow = await page.js<{ centerW: number; sendHit: boolean; closeHit: boolean }>(`(() => {
+  const narrow = await page.js<{ centerW: number; sendHit: boolean; closeHit: boolean; loadOlderH: number }>(`(() => {
     const c = document.querySelector(".cindy-canvas")?.getBoundingClientRect();
     const s = document.querySelector('[data-action="send"]');
     const x = document.querySelector('[data-action="close-right-drawer"]');
+    const lo = document.querySelector('[data-action="load-older"]')?.getBoundingClientRect();
     const hit = (el) => {
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -4693,15 +4758,34 @@ async function checkWorkbenchSessions(): Promise<void> {
       const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
       return !!top && (el === top || el.contains(top));
     };
-    return { centerW: Math.round(c?.width ?? 0), sendHit: hit(s), closeHit: hit(x) };
+    return { centerW: Math.round(c?.width ?? 0), sendHit: hit(s), closeHit: hit(x), loadOlderH: Math.round(lo?.height ?? 0) };
   })()`);
   check(
-    "layout: 900x560 narrow window keeps center >= 380px and send/close buttons clickable",
-    narrow.centerW >= 380 && narrow.sendHit && narrow.closeHit,
+    "layout: 900x560 narrow window keeps center >= 380px, send/close clickable, load-older single-line",
+    narrow.centerW >= 380 && narrow.sendHit && narrow.closeHit && narrow.loadOlderH > 0 && narrow.loadOlderH <= 36,
     narrow
   );
   await page.click('[data-action="close-right-drawer"]');
   await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "right drawer closed at 900x560");
+  // P2 #10: Reopen drawer on a DIFFERENT tab ("workers") and verify sliding indicator center falls inside active tab!
+  await page.click('[data-action="toggle-drawer-workers"]');
+  await page.until(`document.querySelector('[data-right-drawer="true"] [data-tab="workers"][aria-selected="true"]')`, "reopened drawer on workers");
+  const sliderAlign = await page.js<{ ok: boolean; indCenter: number; tabLeft: number; tabRight: number }>(`(async () => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const ind = document.querySelector('.drawer-tabs .motion-indicator')?.getBoundingClientRect();
+    const tab = document.querySelector('.drawer-tabs [data-tab="workers"][aria-selected="true"]')?.getBoundingClientRect();
+    if (!ind || !tab || ind.width <= 0 || tab.width <= 0) return { ok: false, indCenter: 0, tabLeft: 0, tabRight: 0 };
+    const indCenter = ind.left + ind.width / 2;
+    return {
+      ok: indCenter >= tab.left - 2 && indCenter <= tab.right + 2,
+      indCenter: Number(indCenter.toFixed(1)),
+      tabLeft: Number(tab.left.toFixed(1)),
+      tabRight: Number(tab.right.toFixed(1)),
+    };
+  })()`);
+  check("motion: reopening RightDrawer on a different tab aligns sliding pill inside active tab", sliderAlign.ok, sliderAlign);
+  await page.click('[data-action="close-right-drawer"]');
+  await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "right drawer closed after slider check");
   page.win.setSize(1360, 860);
   await page.until(`window.innerWidth >= 1300`, "window restored to 1360x860");
   if ((await page.count('[data-sidebar="true"]')) === 0) {
@@ -5003,6 +5087,19 @@ async function checkWorkbenchSessions(): Promise<void> {
     [fs.realpathSync(second), "工作目录里的所有文件"]
   );
   equal("approval: a short message is shown whole", await page.count(`${bar} [data-approval-abridged]`), 0);
+  // P2 #8: Keyboard reachability from an open Settings modal directly to HostBar strict-approve button and back!
+  await openSettings(page, "appearance");
+  await page.until(`document.querySelector('[data-modal="settings"] [data-action="jump-to-hostbar"]')`, "hostbar jump button visible");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.until(`!!document.activeElement?.closest(".host-stack")`, "F6 focused HostBar approval button");
+  const hostFocused = await page.js<string | null>(`document.activeElement?.getAttribute("data-host") ?? null`);
+  equal("modal: F6 jumps keyboard focus directly to HostBar strict-approve button", hostFocused, "strict-approve");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.until(`!!document.activeElement?.closest('[data-modal="settings"]')`, "F6 returned focus to settings modal");
+  check("modal: F6 returns keyboard focus back into open modal", true);
+  await closeSettings(page);
   await page.click(`${bar} [data-host="strict-approve"]`);
   await answered(4);
   equal("approval: once approved it is answered", await page.count(bar), 0);

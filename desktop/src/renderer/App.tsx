@@ -20,7 +20,6 @@ import type {
   UpdaterState,
   V2Approval,
   V2ApprovalDecision,
-  V2GitSnapshot,
   V2ModelAlias,
   V2PresenceStatus,
   V2Project,
@@ -34,10 +33,12 @@ import { CodeMirrorDiffViewer } from "./CodeMirrorDiffViewer";
 import { CommandPalette } from "./CommandPalette";
 import { DeclarativePluginPane } from "./DeclarativePluginPane";
 import {
+  beginDiffRequestState,
   beginWorkspaceDiffState,
   cancelWorkspaceDiffState,
   EMPTY_DIFF,
   initialDiffState,
+  resolveExplicitDiffState,
   resolveWorkspaceDiffState,
   setExplicitDiffState,
   switchDiffProjectState,
@@ -46,6 +47,13 @@ import {
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
 import { FleetPanel } from "./FleetPanel";
+import {
+  beginProjectGitRefresh,
+  initialProjectGitState,
+  mergeGitStatusSnapshot,
+  resolveProjectGitRefresh,
+  type ProjectGitState,
+} from "./gitState";
 import {
   describeOutcome,
   HostAlert,
@@ -115,14 +123,6 @@ interface StatusNotice {
   sessionId?: string;
   policyVersion?: number | null;
   runtimeVersion?: number | null;
-}
-
-interface ProjectGitState {
-  projectId: string | null;
-  generation: number;
-  git: V2GitSnapshot | null;
-  /** All controlled workspace files (for `@file` completion even on clean repos). */
-  files: string[];
 }
 
 const PAIRED_LAYOUT: LayoutConfig = {
@@ -204,6 +204,8 @@ export function App() {
   const paletteOpen = activeModal?.kind === "palette";
   const modalOpen = activeModal !== null;
   const lastFocusRef = useRef<HTMLElement | null>(null);
+  const modalReturnFocusRef = useRef<HTMLElement | null>(null);
+  const hostStackRef = useRef<HTMLDivElement | null>(null);
   const topbarBgRef = useRef<HTMLElement | null>(null);
   const workspaceBgRef = useRef<HTMLDivElement | null>(null);
   // Per-session work mode map (P1 #6).
@@ -211,14 +213,9 @@ export function App() {
   const [renamingSession, setRenamingSession] = useState(false);
   const [renameText, setRenameText] = useState("");
   const renameIme = useIme();
-  // Project-bound + generation-tagged Git snapshot & controlled workspace file index (P1 #12).
+  // Unified `(projectId, worktreeDir, generation)` Git snapshot & `@file` index (P1 #6).
   const gitGenRef = useRef(0);
-  const [gitState, setGitState] = useState<ProjectGitState>({
-    projectId: null,
-    generation: 0,
-    git: null,
-    files: [],
-  });
+  const [gitState, setGitState] = useState<ProjectGitState>(() => initialProjectGitState());
 
   // V2 multi-project / multi-session / accounts / runtime catalog state
   const [activeSessionId, setActiveSessionId] = useState<string>(SESSION);
@@ -291,6 +288,12 @@ export function App() {
     [v2Projects, activeSessionMeta]
   );
   const activeProjectId = activeProjectMeta?.project_id ?? null;
+  const activeWorktreeDir = activeSessionMeta?.worktree_path ?? activeProjectMeta?.repo_path ?? null;
+  const activeGitScopeRef = useRef<{ projectId: string | null; worktreeDir: string | null }>({
+    projectId: activeProjectId,
+    worktreeDir: activeWorktreeDir,
+  });
+  activeGitScopeRef.current = { projectId: activeProjectId, worktreeDir: activeWorktreeDir };
 
   // Responsive width tracking (P1 #11: keep center canvas >= MIN_CANVAS_PX even at 900x560).
   useEffect(() => {
@@ -299,55 +302,50 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Fetch project-bound Git snapshot + controlled workspace file index (`find`) for `@file` (P1 #12).
-  const refreshProjectGit = useCallback(async (projectId: string | null) => {
-    const gen = ++gitGenRef.current;
-    if (!projectId || pairedRef.current) {
-      setGitState({ projectId, generation: gen, git: null, files: [] });
-      return;
-    }
-    // Immediately clear stale branch/files when switching to a different project.
-    setGitState((prev) =>
-      prev.projectId === projectId
-        ? prev
-        : { projectId, generation: gen, git: null, files: [] }
-    );
-    const [gitRes, findRes] = await Promise.all([
-      window.wovra.v2ProjectGitStatus(projectId).catch(() => null),
-      window.wovra.m1ExecTerminal("find . -type f -maxdepth 4", projectId).catch(() => null),
-    ]);
-    if (gen !== gitGenRef.current) return;
-    const fromFind =
-      findRes && findRes.exit_code === 0
-        ? findRes.stdout
-            .split("\n")
-            .map((line) => line.trim().replace(/^\.\//, ""))
-            .filter((line) => line && !line.startsWith("[output truncated]"))
-            .slice(0, 500)
-        : [];
-    const fromGit = gitRes
-      ? [
-          ...gitRes.git.changed_files,
-          ...gitRes.git.status_short.map((line) => line.slice(3).trim()).filter(Boolean),
-        ]
-      : [];
-    setGitState({
-      projectId,
-      generation: gen,
-      git: gitRes?.git ?? null,
-      files: [...new Set([...fromGit, ...fromFind])],
-    });
-  }, []);
+  // Fetch `(projectId, worktreeDir, generation)` Git snapshot + controlled `@file` index (P1 #6).
+  const refreshProjectGit = useCallback(
+    async (projectId: string | null, worktreeDir: string | null = null) => {
+      const gen = ++gitGenRef.current;
+      if (!projectId || pairedRef.current) {
+        setGitState((prev) => beginProjectGitRefresh(prev, null, null, gen));
+        return;
+      }
+      setGitState((prev) => beginProjectGitRefresh(prev, projectId, worktreeDir, gen));
+      let statusError: string | null = null;
+      const [gitRes, findRes] = await Promise.all([
+        window.wovra.v2ProjectGitStatus(projectId).catch((err: unknown) => {
+          statusError = errorText(err);
+          return null;
+        }),
+        window.wovra.m1ExecTerminal("find . -type f -maxdepth 4", projectId).catch(() => null),
+      ]);
+      if (gen !== gitGenRef.current) return;
+      setGitState((prev) =>
+        resolveProjectGitRefresh(prev, {
+          projectId,
+          worktreeDir,
+          generation: gen,
+          git: gitRes?.git ?? null,
+          findStdout: findRes && findRes.exit_code === 0 ? findRes.stdout : null,
+          statusError,
+        })
+      );
+    },
+    []
+  );
 
   useEffect(() => {
     if (!ping || ping.daemonRoleMode === "paired-remote") {
-      setGitState({ projectId: null, generation: ++gitGenRef.current, git: null, files: [] });
+      const gen = ++gitGenRef.current;
+      setGitState((prev) => beginProjectGitRefresh(prev, null, null, gen));
       return;
     }
-    void refreshProjectGit(activeProjectId);
-  }, [activeProjectId, ping, refreshProjectGit]);
+    void refreshProjectGit(activeProjectId, activeWorktreeDir);
+  }, [activeProjectId, activeWorktreeDir, ping, refreshProjectGit]);
 
-  const projectGit = gitState.projectId === activeProjectId ? gitState.git : null;
+  const gitScopeMatches =
+    gitState.projectId === activeProjectId && gitState.worktreeDir === activeWorktreeDir;
+  const projectGit = gitScopeMatches ? gitState.git : null;
   const changedFiles = useMemo(() => {
     if (!projectGit) return [];
     const fromStatus = projectGit.status_short
@@ -355,14 +353,8 @@ export function App() {
       .filter(Boolean);
     return [...new Set([...projectGit.changed_files, ...fromStatus])];
   }, [projectGit]);
-  const untrackedFiles = useMemo(() => {
-    if (!projectGit) return [];
-    return projectGit.status_short
-      .filter((line) => line.startsWith("?? "))
-      .map((line) => line.slice(3).trim())
-      .filter(Boolean);
-  }, [projectGit]);
-  const workspaceFiles = gitState.projectId === activeProjectId ? gitState.files : [];
+  const workspaceFiles = gitScopeMatches ? gitState.files : [];
+  const workspaceFilesTruncated = gitScopeMatches ? gitState.filesTruncated : false;
 
   const openModal = useCallback((next: ActiveModal) => {
     setActiveModal((prev) => {
@@ -417,10 +409,58 @@ export function App() {
     [openModal]
   );
 
-  // Global keyboard shortcuts: ⌘K (Command Palette), ⌘B (Toggle Sidebar), ⌘, (Settings)
+  // P2 #8: Keyboard bridge allowing users inside a modal to jump into `.host-stack` approvals
+  // via `F6` (or the modal's jump button) and return focus cleanly back to the modal via `F6`/`Escape`.
+  const jumpToHostBar = useCallback(() => {
+    const stack = hostStackRef.current;
+    if (!stack) return;
+    const target =
+      stack.querySelector<HTMLElement>('[data-host="strict-approve"]:not(:disabled)') ??
+      stack.querySelector<HTMLElement>('[data-host="approve"]:not(:disabled)') ??
+      stack.querySelector<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      );
+    if (!target) return;
+    const cur = document.activeElement;
+    if (cur instanceof HTMLElement && !stack.contains(cur)) {
+      modalReturnFocusRef.current = cur;
+    }
+    target.focus();
+  }, []);
+
+  // Global keyboard shortcuts: ⌘K (Command Palette), ⌘B (Toggle Sidebar), ⌘, (Settings), F6 (HostBar bridge)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "F6" && activeModal !== null) {
+        const stack = hostStackRef.current;
+        if (stack && stack.contains(document.activeElement)) {
+          e.preventDefault();
+          const back = modalReturnFocusRef.current;
+          if (back && back.isConnected) back.focus();
+          else {
+            const modalEl = document.querySelector<HTMLElement>(
+              '[data-modal] button:not(:disabled), [data-modal] input:not(:disabled)'
+            );
+            modalEl?.focus();
+          }
+          return;
+        }
+        if (stack?.querySelector('button:not(:disabled), input:not(:disabled)')) {
+          e.preventDefault();
+          jumpToHostBar();
+          return;
+        }
+      }
+      if (e.key === "Escape" && activeModal !== null) {
+        const stack = hostStackRef.current;
+        if (stack && stack.contains(document.activeElement)) {
+          e.preventDefault();
+          const back = modalReturnFocusRef.current;
+          if (back && back.isConnected) back.focus();
+          return;
+        }
+      }
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const key = e.key.toLowerCase();
@@ -440,7 +480,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeModal, closeModal, openModal]);
+  }, [activeModal, closeModal, openModal, jumpToHostBar]);
 
   /** The copy of another Home: projects, sessions, turns and approvals are only over there. */
   const pairedRef = useRef(false);
@@ -716,7 +756,18 @@ export function App() {
     void loadRecords(activeSessionRef.current);
     void refreshTail().catch(() => undefined);
     void pollOverview().catch(() => undefined);
-  }, [loadV2Workspace, loadV2ProvidersAndCatalog, loadRecords, refreshTail, pollOverview]);
+    void refreshProjectGit(
+      activeGitScopeRef.current.projectId,
+      activeGitScopeRef.current.worktreeDir
+    );
+  }, [
+    loadV2Workspace,
+    loadV2ProvidersAndCatalog,
+    loadRecords,
+    refreshTail,
+    pollOverview,
+    refreshProjectGit,
+  ]);
 
   const [streamLost, setStreamLost] = useState(false);
   useEffect(() => {
@@ -753,7 +804,13 @@ export function App() {
           break;
         case "session.turn_changed":
           void loadRecords(String(ev.payload.session_id ?? active));
-          if (ev.payload.session_id === active) void refreshTail().catch(() => undefined);
+          if (ev.payload.session_id === active) {
+            void refreshTail().catch(() => undefined);
+            void refreshProjectGit(
+              activeGitScopeRef.current.projectId,
+              activeGitScopeRef.current.worktreeDir
+            );
+          }
           break;
         case "provider.auth_changed":
         case "provider.quota_updated":
@@ -1310,29 +1367,83 @@ export function App() {
     });
 
   const [fullDiff, setFullDiff] = useState<{ candidateId: string; complete: boolean } | null>(null);
-  const fullDiffRead = useRef(0);
   const diffGenRef = useRef(0);
-  const untrackedFilesRef = useRef<string[]>(untrackedFiles);
-  untrackedFilesRef.current = untrackedFiles;
 
-  const openDiff = (source: DiffSource) => {
-    fullDiffRead.current++;
-    diffGenRef.current++;
-    setDiffState((prev) => setExplicitDiffState(prev, source, activeProjectId));
+  const openDiff = (source: DiffSource, origin: "explicit" | "sample" = "explicit") => {
+    const generation = ++diffGenRef.current;
+    setDiffState((prev) => {
+      const next = setExplicitDiffState(prev, source, activeProjectId, generation, origin);
+      diffStateRef.current = next;
+      return next;
+    });
     showPanel("diff");
   };
+
+  const loadSampleDiff = useCallback(async () => {
+    const projId = activeProjectId;
+    const generation = ++diffGenRef.current;
+    setDiffState((prev) => {
+      const next = beginDiffRequestState(prev, projId, generation);
+      diffStateRef.current = next;
+      return next;
+    });
+    showPanel("diff");
+    try {
+      const s = await window.wovra.m1SampleLargeDiff(4000);
+      if (generation !== diffGenRef.current) return;
+      setDiffState((prev) =>
+        resolveExplicitDiffState(prev, {
+          projectId: projId,
+          generation,
+          origin: "sample",
+          source: {
+            ...EMPTY_DIFF,
+            title: "长 Diff 样本",
+            text: s.diff,
+            totalBytes: s.bytes,
+          },
+        })
+      );
+    } catch (err) {
+      if (generation !== diffGenRef.current) return;
+      setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
+      setStatus(`加载样本失败: ${errorText(err)}`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProjectId]);
 
   const loadWorkspaceDiff = useCallback(
     async (force = false) => {
       if (pairedRef.current || !activeProjectId) return;
       const cur = diffStateRef.current;
-      if (!force && cur.origin === "explicit") return;
+      if (!force && (cur.origin === "explicit" || cur.origin === "sample")) return;
 
       const projId = activeProjectId;
+      const worktreeDir = activeGitScopeRef.current.worktreeDir;
       const projName = activeProjectMeta?.name ?? "当前项目";
       const generation = ++diffGenRef.current;
-      setDiffState((prev) => beginWorkspaceDiffState(prev, projId, generation));
+      // Read (do NOT increment) `gitGenRef` so `loadWorkspaceDiff` never cancels an in-flight
+      // `refreshProjectGit` that is populating the `@file` index via `find` (P1 #6).
+      const gitSnapGen = gitGenRef.current;
 
+      setDiffState((prev) => {
+        const next = beginWorkspaceDiffState(prev, projId, generation);
+        diffStateRef.current = next;
+        return next;
+      });
+
+      const readHead = async (): Promise<string | null> => {
+        const res = await window.wovra
+          .m1ExecTerminal("git rev-parse HEAD", projId)
+          .catch(() => null);
+        if (!res || res.exit_code !== 0) return null;
+        return res.stdout.trim() || null;
+      };
+
+      const headBefore = await readHead();
+      if (generation !== diffGenRef.current) return;
+
+      let statusError: string | null = null;
       const [unstaged, staged, freshGit] = await Promise.all([
         window.wovra
           .m1ExecTerminal("git diff", projId)
@@ -1340,33 +1451,33 @@ export function App() {
         window.wovra
           .m1ExecTerminal("git diff --staged", projId)
           .catch((err: unknown) => ({ error: errorText(err) })),
-        window.wovra.v2ProjectGitStatus(projId).catch(() => null),
+        window.wovra.v2ProjectGitStatus(projId).catch((err: unknown) => {
+          statusError = errorText(err);
+          return null;
+        }),
       ]);
       if (generation !== diffGenRef.current) return;
 
-      const freshUntracked = freshGit
+      const headAfter = await readHead();
+      if (generation !== diffGenRef.current) return;
+
+      // P1 #2: NEVER fall back to stale cache when `v2ProjectGitStatus` failed (`null` signals unknown).
+      const freshUntracked: string[] | null = freshGit
         ? freshGit.git.status_short
             .filter((line) => line.startsWith("?? "))
             .map((line) => line.slice(3).trim())
             .filter(Boolean)
-        : untrackedFilesRef.current;
-      if (freshGit) {
-        setGitState((prev) =>
-          prev.projectId === projId
-            ? {
-                ...prev,
-                git: freshGit.git,
-                files: [
-                  ...new Set([
-                    ...freshGit.git.changed_files,
-                    ...freshGit.git.status_short.map((line) => line.slice(3).trim()).filter(Boolean),
-                    ...prev.files,
-                  ]),
-                ],
-              }
-            : prev
-        );
-      }
+        : null;
+
+      setGitState((prev) =>
+        mergeGitStatusSnapshot(prev, {
+          projectId: projId,
+          worktreeDir,
+          generation: gitSnapGen,
+          git: freshGit?.git ?? null,
+          statusError,
+        })
+      );
 
       setDiffState((prev) =>
         resolveWorkspaceDiffState(prev, {
@@ -1376,55 +1487,83 @@ export function App() {
           unstaged,
           staged,
           untrackedFiles: freshUntracked,
+          statusError,
+          headBefore,
+          headAfter,
         })
       );
     },
     [activeProjectId, activeProjectMeta?.name]
   );
 
-  // Atomically reset project-bound diff state when switching projects (P1 #3).
+  // P1 #1: Single coordinated project-switch & drawer lifecycle effect so switching projects
+  // ALWAYS resets stale workspace/sample diff BEFORE deciding whether to auto-load the new project!
+  const prevDiffProjectRef = useRef<string | null>(activeProjectId);
   useEffect(() => {
-    diffGenRef.current++;
-    setDiffState((prev) => switchDiffProjectState(prev, activeProjectId));
-  }, [activeProjectId]);
+    const projectChanged = prevDiffProjectRef.current !== activeProjectId;
+    prevDiffProjectRef.current = activeProjectId;
 
-  // Auto-load real workspace git diff when Diff drawer opens; cancel in-flight load on close (P1 #3).
-  useEffect(() => {
+    if (projectChanged) {
+      const nextGen = ++diffGenRef.current;
+      const reset = switchDiffProjectState(diffStateRef.current, activeProjectId, nextGen);
+      diffStateRef.current = reset;
+      setDiffState(reset);
+    }
+
     if (!drawerOpen || drawerTab !== "diff" || pairedRemote) {
-      diffGenRef.current++;
-      setDiffState((prev) => cancelWorkspaceDiffState(prev));
+      const nextGen = ++diffGenRef.current;
+      const cancelled = cancelWorkspaceDiffState(diffStateRef.current, nextGen);
+      diffStateRef.current = cancelled;
+      setDiffState(cancelled);
       return;
     }
     if (!activeProjectId) return;
-    if (diffStateRef.current.origin === "explicit") return;
+    if (diffStateRef.current.origin === "explicit" || diffStateRef.current.origin === "sample") {
+      return;
+    }
     void loadWorkspaceDiff(false);
   }, [drawerOpen, drawerTab, activeProjectId, pairedRemote, loadWorkspaceDiff]);
 
   const loadFullDiff = async (source: DiffSource) => {
     const { target } = source;
     if (!target) return;
-    const read = ++fullDiffRead.current;
-    const superseded = () => read !== fullDiffRead.current;
+    const projId = activeProjectId;
+    const generation = ++diffGenRef.current;
+    const superseded = () => generation !== diffGenRef.current;
+    setDiffState((prev) => {
+      const next = beginDiffRequestState(prev, projId, generation);
+      diffStateRef.current = next;
+      return next;
+    });
     try {
       const whole = await readWholeDiff(target, superseded);
       if (superseded()) return;
       if (!whole) {
         setDiffState((prev) =>
-          setExplicitDiffState(prev, { ...source, text: "", totalBytes: 0, state: "not_ready" }, activeProjectId)
+          resolveExplicitDiffState(prev, {
+            projectId: projId,
+            generation,
+            origin: "explicit",
+            source: { ...source, text: "", totalBytes: 0, state: "not_ready" },
+          })
         );
         return;
       }
       const { text, totalBytes, complete } = whole;
       setDiffState((prev) =>
-        setExplicitDiffState(
-          prev,
-          { ...source, text, totalBytes, state: complete ? "complete" : "incomplete" },
-          activeProjectId
-        )
+        resolveExplicitDiffState(prev, {
+          projectId: projId,
+          generation,
+          origin: "explicit",
+          source: { ...source, text, totalBytes, state: complete ? "complete" : "incomplete" },
+        })
       );
       if ("candidateId" in target) setFullDiff({ candidateId: target.candidateId, complete });
     } catch (err) {
-      if (!superseded()) setStatus(`加载完整 Diff 失败: ${errorText(err)}`);
+      if (!superseded()) {
+        setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
+        setStatus(`加载完整 Diff 失败: ${errorText(err)}`);
+      }
     }
   };
   const candidate = detail?.integration ?? null;
@@ -1561,6 +1700,7 @@ export function App() {
         runtimeError={activeRuntimeError}
         catalog={v2Catalog}
         workspaceFiles={workspaceFiles}
+        workspaceFilesTruncated={workspaceFilesTruncated}
         changedFiles={changedFiles}
         workMode={activeWorkMode}
         onWorkModeChange={(mode) => {
@@ -1600,24 +1740,14 @@ export function App() {
             totalBytes={diff.totalBytes}
             outdated={diffOutdated}
             untrackedFiles={diffState.origin === "workspace" ? diffState.untrackedFiles : []}
+            untrackedTotalCount={diffState.origin === "workspace" ? diffState.untrackedTotalCount : 0}
             warning={diffState.origin === "workspace" ? diffState.warning : null}
             onLoadFull={diff.target ? () => void loadFullDiff(diff) : undefined}
             onRefreshWorkspaceDiff={
               activeProjectId ? () => void loadWorkspaceDiff(true) : undefined
             }
             loadingWorkspaceDiff={diffState.loading}
-            onLoadSample={() =>
-              void window.wovra.m1SampleLargeDiff(4000).then(
-                (s) =>
-                  openDiff({
-                    ...EMPTY_DIFF,
-                    title: "长 Diff 样本",
-                    text: s.diff,
-                    totalBytes: s.bytes,
-                  }),
-                (err: unknown) => setStatus(`加载样本失败: ${errorText(err)}`)
-              )
-            }
+            onLoadSample={() => void loadSampleDiff()}
           />
         );
       case "workers":
@@ -1941,7 +2071,7 @@ export function App() {
         )}
       </header>
 
-      <div className="host-stack" data-host="stack">
+      <div ref={hostStackRef} className="host-stack" data-host="stack">
         <HostUpdateBar
           state={updaterState}
           busy={updaterBusy}
@@ -2160,6 +2290,8 @@ export function App() {
           onToggleReduceMotion={toggleReduceMotion}
           onScrubWal={scrubWal}
           onStatus={setStatus}
+          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+          onJumpToHostBar={jumpToHostBar}
         />
 
         <CommandPalette
@@ -2176,6 +2308,8 @@ export function App() {
           onOpenDrawer={openDrawerTo}
           onOpenSettings={openSettingsTo}
           onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+          onJumpToHostBar={jumpToHostBar}
         />
       </div>
 
