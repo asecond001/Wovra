@@ -59,11 +59,15 @@ fn an_offer_of_a_real_home_makes_the_round_trip_and_starts_a_pairing() {
     let directory =
         |devices: Vec<DeviceEntry>| serde_json::to_string(&DeviceDirectory::new(devices)).unwrap();
     let phone = device("phone", DeviceRole::IosCompanion, None);
-    let find = |offer: &str, dir: String| ffi_find_offering_home(offer.into(), dir, now_ms()).unwrap();
+    let find_as = |account: &str, offer: &str, dir: String| {
+        ffi_find_offering_home(offer.into(), dir, account.into(), now_ms()).unwrap()
+    };
+    let find = |offer: &str, dir: String| find_as("acc-1", offer, dir);
     let found = find(&text, directory(vec![phone.clone(), entry.clone()])).unwrap();
     assert_eq!(found, shown);
     let impostor = DeviceEntry { ed25519_pubkey: None, ..entry.clone() };
-    assert!(find(&text, directory(vec![impostor])).is_none(), "a name proves nothing");
+    assert!(find(&text, directory(vec![impostor])).is_none(), "a name says nothing");
+    assert!(find_as("acc-2", &text, directory(vec![entry.clone()])).is_none(), "somebody else's directory");
     let revoked = DeviceEntry { revoked: true, ..entry.clone() };
     assert!(find(&text, directory(vec![revoked])).is_none());
 

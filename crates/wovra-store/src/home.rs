@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS home_relay_ticket (
     body TEXT NOT NULL,
     PRIMARY KEY (home_id, ticket_id)
 ) WITHOUT ROWID;
+-- What a device said about itself when it was paired. Pairing sessions are deleted soon after.
+CREATE TABLE IF NOT EXISTS home_device_detail (
+    device_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    ed25519_pubkey TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pairing_invite (
     invite_id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
@@ -451,6 +457,71 @@ pub(crate) fn ensure_m2_migrations(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE m3_verify_receipt ADD COLUMN assignment_id TEXT NOT NULL DEFAULT ''", [])?;
     }
     Ok(())
+}
+
+/// One device as its Home has it on record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeDeviceRecord {
+    pub device_id: String,
+    pub revoked: bool,
+    /// Missing if it was paired before this was recorded.
+    pub name: Option<String>,
+    /// Base64url without padding.
+    pub ed25519_pubkey: Option<String>,
+    pub relay_ticket_id: Option<String>,
+}
+
+fn read_device_records(conn: &Connection) -> Result<Vec<HomeDeviceRecord>> {
+    let has = |table: &str| -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+        Ok(conn.query_row(sql, [table], |r| r.get(0))?)
+    };
+    if !has("device")? {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    let mut devices = conn.prepare("SELECT body FROM device ORDER BY id")?;
+    for body in devices.query_map([], |r| r.get::<_, String>(0))? {
+        let d: Device = serde_json::from_str(&body?)?;
+        out.push(HomeDeviceRecord {
+            device_id: d.id,
+            revoked: d.revoked,
+            name: None,
+            ed25519_pubkey: None,
+            relay_ticket_id: None,
+        });
+    }
+    if has("home_device_detail")? {
+        let mut q =
+            conn.prepare("SELECT name, ed25519_pubkey FROM home_device_detail WHERE device_id = ?1")?;
+        for d in &mut out {
+            if let Some((name, key)) =
+                q.query_row([&d.device_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
+            {
+                (d.name, d.ed25519_pubkey) = (Some(name), Some(key));
+            }
+        }
+    }
+    if has("home_relay_ticket")? {
+        let mut q = conn.prepare("SELECT ticket_id FROM home_relay_ticket WHERE device_id = ?1")?;
+        for d in &mut out {
+            d.relay_ticket_id = q.query_row([&d.device_id], |r| r.get(0)).optional()?;
+        }
+    }
+    Ok(out)
+}
+
+/// The devices of the Home in `dir` while it is stopped. Changes nothing there, and in particular
+/// does not take the Home over. `None` if there is no Home.
+pub fn home_device_records(dir: &Path) -> Result<Option<Vec<HomeDeviceRecord>>> {
+    let file = dir.join("home.db");
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(file, flags)?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    read_device_records(&conn).map(Some)
 }
 
 impl HomeDb {
@@ -2060,7 +2131,7 @@ impl HomeDb {
             &[(String, String)],
         ) -> std::result::Result<(String, Device, Vec<(String, String)>, R), StoreError>,
     ) -> Result<R> {
-        self.approve_pairing_with_relay_tx(pairing_id, now, None, plan)
+        self.approve_pairing_with_relay_tx(pairing_id, now, None, None, plan)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2069,6 +2140,7 @@ impl HomeDb {
         pairing_id: &str,
         now: Now,
         relay_record: Option<(&str, &str)>,
+        detail: Option<(&str, &str)>,
         plan: impl FnOnce(
             &str,
             &[(String, String)],
@@ -2110,6 +2182,12 @@ impl HomeDb {
             tx.execute(
                 "INSERT OR REPLACE INTO pairing_session (pairing_id, body) VALUES (?1, ?2)",
                 params![pid, body],
+            )?;
+        }
+        if let Some((name, ed25519_pubkey)) = detail {
+            tx.execute(
+                "INSERT OR REPLACE INTO home_device_detail VALUES (?1, ?2, ?3)",
+                params![device.id, name, ed25519_pubkey],
             )?;
         }
         if let Some((ticket, body)) = relay_record {
@@ -2164,14 +2242,9 @@ impl HomeDb {
         Ok(())
     }
 
-    /// Which device holds which route ticket, without the tickets themselves.
-    pub fn relay_device_tickets(&self) -> Result<Vec<(String, String)>> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT device_id, ticket_id FROM home_relay_ticket
-             WHERE home_id = ?1 AND device_id IS NOT NULL ORDER BY device_id, ticket_id",
-        )?;
-        let rows = statement.query_map([&self.state.ws().home_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    /// Everything recorded about the devices of this Home.
+    pub fn device_records(&self) -> Result<Vec<HomeDeviceRecord>> {
+        read_device_records(&self.conn)
     }
 
     pub fn relay_ticket_snapshot(&self) -> Result<(Vec<String>, Vec<String>)> {

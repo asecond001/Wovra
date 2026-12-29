@@ -6,6 +6,10 @@
 //!   listen. It gets no private key, no task and no conversation.
 //! - Session tokens go to the secure storage of the operating system and nowhere else. If there
 //!   is none, signing in fails. No event, answer or log contains a token, a code or a verifier.
+//! - Every session has a version, and its tokens are kept under a name made of the service, the
+//!   account and that version. New tokens are written beside the old ones and count from the
+//!   moment the state names their version. So a service never gets tokens of another one, and
+//!   whoever comes back late with an earlier version changes nothing.
 //! - One sign-in runs at a time. Its answer is accepted once, only for the `state` and with the
 //!   PKCE verifier of that run, and only if nobody has reset or restarted it meanwhile.
 //! - Everything here belongs to one `(account, workspace)` binding, like the rest of its store.
@@ -19,8 +23,8 @@ pub use secrets::{OsSecretStore, SecretStore};
 use crate::{
     EventBus,
     home_relay::{
-        CloudHomeConnector, HomeMode, HomeModeRequest, HomeRelayManager, RelaySettings, RemoteHomeTarget,
-        UnconfiguredCloudHome,
+        CloudHomeConnector, HomeMode, HomeModeRequest, HomeRelayManager, RelaySettings, RemoteCheck,
+        RemoteHomeTarget, UnconfiguredCloudHome,
     },
     provider_auth::ProviderAuthManager,
     v2_store::V2Store,
@@ -60,6 +64,18 @@ CREATE TABLE IF NOT EXISTS v2_devices (
     device_id TEXT PRIMARY KEY,
     body TEXT NOT NULL
 );
+-- Devices of an account as its service listed them last.
+CREATE TABLE IF NOT EXISTS v2_account_devices (
+    account TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (account, device_id)
+);
+-- What is left to do of revocations that not everybody has confirmed.
+CREATE TABLE IF NOT EXISTS v2_revocations (
+    device_id TEXT PRIMARY KEY,
+    body TEXT NOT NULL
+);
 ";
 
 pub const REDIRECT_URI: &str = "wovra://auth/callback";
@@ -87,44 +103,103 @@ pub struct AccountRecord {
     pub email: Option<String>,
     pub display_name: Option<String>,
     pub signed_in_at_ms: u64,
+    /// Made when signing in. Stays while the session is renewed.
+    #[serde(default)]
+    pub login: String,
+    /// Version of the session. Every renewal makes a new one.
+    #[serde(default)]
+    pub session: String,
     /// The service no longer accepts the session. The user has to sign in again.
     #[serde(default)]
     pub session_expired: bool,
+}
+
+impl AccountRecord {
+    /// Names the account at its service, whatever session it has.
+    fn key(&self) -> Result<String, M1Error> {
+        Ok(sha256_hex(serde_json::to_string(&(&self.service, &self.account_id))?.as_bytes()))
+    }
 }
 
 /// Everything decided so far. No secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OnboardingState {
+    /// Grows with every change.
+    pub revision: u64,
     pub completed: bool,
     pub current_step: u8,
     pub auth_mode: AuthMode,
     pub account: Option<AccountRecord>,
     pub home_mode: Option<HomeMode>,
     pub relay: Option<RelaySettings>,
+    /// Whether the relay may be used. It stays in the settings if not.
+    pub relay_enabled: bool,
     pub remote: Option<RemoteHomeTarget>,
+    pub remote_check: Option<RemoteCheck>,
     /// Whether the Home listens for other computers of the local network.
     pub lan_access: bool,
     /// The Home was started to be reached through a relay and comes back with the daemon.
     pub home_autostart: bool,
     pub device_id: String,
     pub device_name: String,
+    /// Names of everything that may be in the secure storage. Written down before it is put
+    /// there and removed after it is gone, so nothing is forgotten in between.
+    pub session_keys: Vec<String>,
+}
+
+impl OnboardingState {
+    /// The relay the Home may register with.
+    pub(crate) fn relay_in_use(&self) -> Option<(String, Option<String>)> {
+        self.relay.as_ref().filter(|_| self.relay_enabled).map(RelaySettings::for_home)
+    }
+
+    /// Whether the local Home starts with the daemon.
+    pub(crate) fn comes_back(&self) -> bool {
+        self.home_autostart
+            && self.relay_in_use().is_some()
+            && self.home_mode == Some(HomeMode::LocalEmbedded)
+            && self.auth_mode != AuthMode::Uninitialized
+    }
+
+    /// Everything that concerns the Home, and nothing of the account.
+    pub(crate) fn take_home_from(&mut self, new: &Self) {
+        let new = new.clone();
+        (self.home_mode, self.remote, self.remote_check) = (new.home_mode, new.remote, new.remote_check);
+        (self.relay, self.relay_enabled) = (new.relay, new.relay_enabled);
+        (self.lan_access, self.home_autostart) = (new.lan_access, new.home_autostart);
+        (self.completed, self.current_step) = (new.completed, new.current_step);
+    }
+
+    /// What an event may say.
+    pub(crate) fn summary(&self) -> Value {
+        json!({
+            "completed": self.completed,
+            "current_step": self.current_step,
+            "auth_mode": self.auth_mode,
+            "home_mode": self.home_mode,
+        })
+    }
 }
 
 impl Default for OnboardingState {
     fn default() -> Self {
         Self {
+            revision: 0,
             completed: false,
             current_step: 1,
             auth_mode: AuthMode::Uninitialized,
             account: None,
             home_mode: None,
             relay: None,
+            relay_enabled: false,
             remote: None,
+            remote_check: None,
             lan_access: false,
             home_autostart: false,
             device_id: String::new(),
             device_name: String::new(),
+            session_keys: vec![],
         }
     }
 }
@@ -157,8 +232,13 @@ pub(crate) fn update_state<T>(
     f: impl FnOnce(&mut OnboardingState) -> Result<T, M1Error>,
 ) -> Result<T, M1Error> {
     store.write(|tx| {
-        let mut state = read_state(tx)?.unwrap_or_default();
+        let old = read_state(tx)?;
+        let mut state = old.clone().unwrap_or_default();
         let out = f(&mut state)?;
+        if old.as_ref() == Some(&state) {
+            return Ok(out);
+        }
+        state.revision += 1;
         tx.execute(
             "INSERT OR REPLACE INTO v2_onboarding (id, body, updated_at_ms) VALUES (1, ?1, ?2)",
             params![serde_json::to_string(&state)?, now_wall_ms() as i64],
@@ -179,8 +259,7 @@ pub struct OnboardingHost {
 }
 
 impl OnboardingHost {
-    /// `private_dir` belongs to one binding alone.
-    pub(crate) fn of_user(private_dir: &Path) -> Self {
+    pub(crate) fn of_user() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let account_service = var("WOVRA_ACCOUNT_API_URL")
             .map(|url| AccountServiceConfig::Http { url, allow_insecure_loopback: false })
@@ -190,7 +269,7 @@ impl OnboardingHost {
             });
         Self {
             account_service,
-            secrets: Arc::new(OsSecretStore::new(private_dir)),
+            secrets: Arc::new(OsSecretStore::default()),
             user_home: user_home_dir(),
             cloud: Arc::new(UnconfiguredCloudHome),
         }
@@ -254,7 +333,10 @@ pub struct OnboardingManager {
     epoch: AtomicU64,
     /// Held while the account changes, never while waiting for the network.
     account_change: tokio::sync::Mutex<()>,
-    renewing: tokio::sync::Mutex<()>,
+    /// Held while a session is renewed. Every sign-in brings its own, so that it never waits for
+    /// the service of the one before.
+    renewing: Mutex<Arc<tokio::sync::Mutex<()>>>,
+    revoking: tokio::sync::Mutex<()>,
     running: AtomicBool,
 }
 
@@ -265,7 +347,8 @@ impl OnboardingManager {
             attempt: Mutex::default(),
             epoch: AtomicU64::new(1),
             account_change: tokio::sync::Mutex::default(),
-            renewing: tokio::sync::Mutex::default(),
+            renewing: Mutex::default(),
+            revoking: tokio::sync::Mutex::default(),
             running: AtomicBool::new(false),
         }
     }
@@ -287,7 +370,9 @@ impl OnboardingManager {
                 }
                 me.p.home.tick(n.is_multiple_of(DEVICES_EVERY)).await;
                 if n.is_multiple_of(ACCOUNT_EVERY) {
+                    let _ = me.clean_up().await;
                     let _ = me.announce_device().await;
+                    let _ = me.retry_revocations().await;
                 }
                 drop(me);
                 n += 1;
@@ -328,29 +413,15 @@ impl OnboardingManager {
             }
             "v2.onboarding.complete" => {
                 let _: Nothing = parse_args(params)?;
-                let state = self.state()?;
-                if state.auth_mode == AuthMode::Uninitialized || state.home_mode.is_none() {
-                    return Err(step_error("sign in or continue offline, and choose a Home first"));
-                }
-                // Finishing here would open a workbench whose Home is not the one chosen.
-                self.p.home.check_active(&state)?;
-                update_state(&self.p.store, |s| {
-                    if s.auth_mode == AuthMode::Uninitialized || s.home_mode != state.home_mode {
-                        return Err(step_error("the choice was changed meanwhile"));
-                    }
-                    (s.completed, s.current_step) = (true, 3);
-                    Ok(())
-                })?;
-                self.changed()?;
-                self.status(false).await
+                self.complete().await
             }
             "v2.onboarding.reset" => {
                 let _: Nothing = parse_args(params)?;
                 self.reset().await
             }
             "v2.home.devices" => {
-                let _: Nothing = parse_args(params)?;
-                self.devices().await
+                let a: DevicesArgs = parse_args(params)?;
+                self.devices(a.offset).await
             }
             "v2.home.revoke_device" => {
                 let a: DeviceArgs = parse_args(params)?;
@@ -368,24 +439,21 @@ impl OnboardingManager {
         self.attempt.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn renewing(&self) -> MutexGuard<'_, Arc<tokio::sync::Mutex<()>>> {
+        self.renewing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn changed(&self) -> Result<(), M1Error> {
-        let s = self.state()?;
-        self.p.events.emit(
-            "onboarding.changed",
-            json!({
-                "completed": s.completed,
-                "current_step": s.current_step,
-                "auth_mode": s.auth_mode,
-                "home_mode": s.home_mode,
-            }),
-        );
+        self.p.events.emit("onboarding.changed", self.state()?.summary());
         Ok(())
     }
 
     // -------------------------------------------------------------------------------- Status
 
     async fn status(&self, include_probes: bool) -> Result<Value, M1Error> {
-        let s = self.state()?;
+        let mut s = self.state()?;
+        // Also if the identity at the Home was removed behind our back.
+        s.completed &= self.p.home.check_active(&s).is_ok();
         let sign_in = self
             .attempt()
             .as_ref()
@@ -481,6 +549,32 @@ impl OnboardingManager {
         };
         service.validate()?;
         Ok(service)
+    }
+
+    /// Ends the first steps, but only for the choice that was checked and only if it works.
+    async fn complete(&self) -> Result<Value, M1Error> {
+        self.p.home.wait_for_remote().await;
+        loop {
+            let _settings = self.p.home.hold().await;
+            let state = self.state()?;
+            if state.auth_mode == AuthMode::Uninitialized || state.home_mode.is_none() {
+                return Err(step_error("sign in or continue offline, and choose a Home first"));
+            }
+            // Finishing here would open a workbench whose Home is not the one chosen.
+            self.p.home.check_active(&state)?;
+            let done = update_state(&self.p.store, |s| {
+                let same = s.revision == state.revision;
+                if same {
+                    (s.completed, s.current_step) = (true, 3);
+                }
+                Ok(same)
+            })?;
+            if done {
+                break;
+            }
+        }
+        self.changed()?;
+        self.status(false).await
     }
 
     async fn sign_in_start(&self, a: SignInArgs) -> Result<Value, M1Error> {
@@ -608,31 +702,36 @@ impl OnboardingManager {
 
         let old = {
             let _one = self.account_change.lock().await;
-            let old = self.stored_session().await.ok().flatten();
-            let old = self.state()?.account.map(|a| a.service).zip(old);
-            if self.epoch.load(Ordering::SeqCst) != attempt.epoch {
+            let old = match self.state()?.account {
+                Some(a) => self.stored_session(&a).await.ok().flatten().map(|s| (a.service, s)),
+                None => None,
+            };
+            let record = AccountRecord {
+                service: attempt.service.clone(),
+                account_id: session.account_id.clone(),
+                email: session.email.clone(),
+                display_name: session.display_name.clone(),
+                signed_in_at_ms: now_wall_ms(),
+                login: random_hex(8)?,
+                session: random_hex(8)?,
+                session_expired: false,
+            };
+            let published = self
+                .publish(record, &StoredSession::from(&session), |s| {
+                    if self.epoch.load(Ordering::SeqCst) != attempt.epoch {
+                        return false;
+                    }
+                    s.auth_mode = AuthMode::SignedIn;
+                    s.current_step = s.current_step.max(2);
+                    true
+                })
+                .await;
+            if !matches!(published, Ok(true)) {
                 let service = attempt.service.clone();
                 tokio::spawn(async move { service.sign_out(&session.access_token).await });
-                return Err(attempt_ended());
+                return Err(published.err().unwrap_or_else(attempt_ended));
             }
-            self.put_session(&StoredSession::from(&session)).await?;
-            let saved = update_state(&self.p.store, |s| {
-                s.auth_mode = AuthMode::SignedIn;
-                s.account = Some(AccountRecord {
-                    service: attempt.service.clone(),
-                    account_id: session.account_id.clone(),
-                    email: session.email.clone(),
-                    display_name: session.display_name.clone(),
-                    signed_in_at_ms: now_wall_ms(),
-                    session_expired: false,
-                });
-                s.current_step = s.current_step.max(2);
-                Ok(())
-            });
-            if let Err(e) = saved {
-                let _ = self.delete_session().await;
-                return Err(e);
-            }
+            *self.renewing() = Arc::default();
             old
         };
         if let Some((service, old)) = old {
@@ -648,21 +747,28 @@ impl OnboardingManager {
 
     async fn skip_local(&self, a: SkipArgs) -> Result<Value, M1Error> {
         let _one = self.account_change.lock().await;
-        let role = self.p.home.local_mode();
+        let check = |s: &OnboardingState| match s.auth_mode {
+            AuthMode::SignedIn => Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_ALREADY_SIGNED_IN: sign out with v2.onboarding.reset first",
+            )),
+            _ => Ok(()),
+        };
+        check(&self.state()?)?;
+        if !a.continue_setup {
+            // Said first and done first: nobody is told to be offline while a relay is connected.
+            self.p.home.go_offline().await?;
+        }
+        let state = self.state()?;
+        // A Home elsewhere cannot be guessed, and without one there is no workbench to open.
+        let ready = !a.continue_setup && self.p.home.check_active(&state).is_ok();
         update_state(&self.p.store, |s| {
-            if s.auth_mode == AuthMode::SignedIn {
-                return Err(M1Error::new(
-                    ErrorCode::InvalidArgument,
-                    "ERR_ALREADY_SIGNED_IN: sign out with v2.onboarding.reset first",
-                ));
-            }
+            check(s)?;
             s.auth_mode = AuthMode::OfflineLocal;
-            if a.continue_setup {
-                s.current_step = s.current_step.max(2);
-            } else {
-                // Straight to the workbench. A Home elsewhere cannot be guessed, though.
-                s.home_mode = s.home_mode.or(role);
+            if ready && s.home_mode == state.home_mode && s.remote_check == state.remote_check {
                 (s.completed, s.current_step) = (true, 3);
+            } else {
+                s.current_step = s.current_step.max(2);
             }
             Ok(())
         })?;
@@ -682,111 +788,204 @@ impl OnboardingManager {
         self.end_attempt();
         {
             let _one = self.account_change.lock().await;
-            let old = self.state()?.account.map(|a| a.service);
-            let session = if old.is_some() { self.stored_session().await.ok().flatten() } else { None };
-            // First the token. If that cannot be removed, nothing claims that it was.
-            if old.is_some() {
-                self.delete_session().await?;
-            }
+            let account = self.state()?.account;
+            let session = match &account {
+                Some(a) => self.stored_session(a).await.ok().flatten(),
+                None => None,
+            };
+            // First the tokens. If one cannot be removed, nothing claims that it was, and the
+            // same call can be made again.
+            self.forget_sessions(None).await?;
+            let _settings = self.p.home.hold().await;
             update_state(&self.p.store, |s| {
                 (s.completed, s.current_step) = (false, 1);
                 (s.auth_mode, s.account, s.home_mode) = (AuthMode::Uninitialized, None, None);
                 Ok(())
             })?;
-            if let Some((service, session)) = old.zip(session) {
-                tokio::spawn(async move { service.sign_out(&session.access_token).await });
+            if let Some(a) = &account {
+                self.p.store.db().execute("DELETE FROM v2_account_devices WHERE account = ?1", [a.key()?])?;
+            }
+            if let Some((a, session)) = account.zip(session) {
+                tokio::spawn(async move { a.service.sign_out(&session.access_token).await });
             }
         }
-        self.p.home.apply_link();
+        self.p.home.forget_choice().await;
         self.changed()?;
         self.status(false).await
     }
 
     async fn secrets<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&dyn SecretStore, &str) -> Result<T, M1Error> + Send + 'static,
+        f: impl FnOnce(&dyn SecretStore) -> Result<T, M1Error> + Send + 'static,
     ) -> Result<T, M1Error> {
-        let (store, key) = (Arc::clone(&self.p.host.secrets), self.p.secret_key.clone());
-        tokio::task::spawn_blocking(move || f(&*store, &key))
+        let store = Arc::clone(&self.p.host.secrets);
+        tokio::task::spawn_blocking(move || f(&*store))
             .await
             .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))?
     }
 
-    async fn stored_session(&self) -> Result<Option<StoredSession>, M1Error> {
-        let raw = self.secrets(|s, key| s.get(key)).await?;
+    /// Where the tokens of exactly this session of this account at this service are kept.
+    fn session_key(&self, a: &AccountRecord) -> Result<String, M1Error> {
+        let name = serde_json::to_string(&(&self.p.secret_key, a.key()?, &a.login, &a.session))?;
+        Ok(sha256_hex(name.as_bytes())[..40].to_owned())
+    }
+
+    async fn stored_session(&self, a: &AccountRecord) -> Result<Option<StoredSession>, M1Error> {
+        let key = self.session_key(a)?;
+        let raw = self.secrets(move |s| s.get(&key)).await?;
         // The parser would quote what it cannot read.
         raw.map(|r| serde_json::from_str(&r))
             .transpose()
             .map_err(|_| M1Error::new(ErrorCode::Storage, "ERR_ACCOUNT_SESSION_UNREADABLE: sign in again"))
     }
 
-    async fn put_session(&self, session: &StoredSession) -> Result<(), M1Error> {
-        let text = serde_json::to_string(session)?;
-        self.secrets(move |s, key| s.put(key, &text)).await
-    }
-
-    async fn delete_session(&self) -> Result<(), M1Error> {
-        self.secrets(|s, key| s.delete(key)).await
-    }
-
-    fn session_expired(&self, epoch: u64) -> M1Error {
-        let marked = update_state(&self.p.store, |s| {
-            let same = self.epoch.load(Ordering::SeqCst) == epoch;
-            Ok(match s.account.as_mut().filter(|a| same && !a.session_expired) {
-                Some(a) => {
-                    a.session_expired = true;
-                    true
+    /// Writes `session` beside the current one, reads it back and only then makes it the current
+    /// one, if `still_wanted` agrees. Whatever fails, the current one is untouched. Needs
+    /// `account_change`.
+    async fn publish(
+        &self,
+        record: AccountRecord,
+        session: &StoredSession,
+        still_wanted: impl FnOnce(&mut OnboardingState) -> bool,
+    ) -> Result<bool, M1Error> {
+        let (key, text) = (self.session_key(&record)?, serde_json::to_string(session)?);
+        let written = key.clone();
+        update_state(&self.p.store, |s| {
+            s.session_keys.push(written);
+            Ok(())
+        })?;
+        let stored = self
+            .secrets(move |s| {
+                s.put(&key, &text)?;
+                match s.get(&key)?.as_deref() == Some(text.as_str()) {
+                    true => Ok(()),
+                    false => Err(M1Error::new(
+                        ErrorCode::Storage,
+                        "ERR_SECURE_STORAGE_UNAVAILABLE: it did not keep what was written",
+                    )),
                 }
-                None => false,
             })
-        });
-        if marked.unwrap_or(false) {
-            let _ = self.changed();
-        }
-        M1Error::new(ErrorCode::PolicyDenied, "ERR_ACCOUNT_SESSION_EXPIRED: sign in again")
+            .await;
+        let published = match stored {
+            Ok(()) => update_state(&self.p.store, |s| {
+                let wanted = still_wanted(s);
+                if wanted {
+                    s.account = Some(record);
+                }
+                Ok(wanted)
+            }),
+            Err(e) => Err(e),
+        };
+        // What is left over now is tried again later.
+        let _ = self.forget_old_sessions().await;
+        published
     }
 
-    /// Runs `f` with a valid session, renewed if it is about to end. `None` if nobody is signed in.
+    async fn clean_up(&self) -> Result<(), M1Error> {
+        let _one = self.account_change.lock().await;
+        self.forget_old_sessions().await
+    }
+
+    async fn forget_old_sessions(&self) -> Result<(), M1Error> {
+        let current = self.state()?.account.map(|a| self.session_key(&a)).transpose()?;
+        self.forget_sessions(current).await
+    }
+
+    /// Removes all tokens but those of `keep`. What could not be removed stays on the list.
+    async fn forget_sessions(&self, keep: Option<String>) -> Result<(), M1Error> {
+        let mut result = Ok(());
+        for key in self.state()?.session_keys.into_iter().filter(|k| Some(k) != keep.as_ref()) {
+            let name = key.clone();
+            match self.secrets(move |s| s.delete(&name)).await {
+                Ok(()) => update_state(&self.p.store, |s| {
+                    s.session_keys.retain(|k| *k != key);
+                    Ok(())
+                })?,
+                Err(e) => result = result.and(Err(e)),
+            }
+        }
+        result
+    }
+
+    /// The session `used` has ended. If it was replaced meanwhile, that says nothing about the
+    /// current one.
+    fn session_expired(&self, used: &AccountRecord) -> M1Error {
+        let marked = update_state(&self.p.store, |s| {
+            let current = s.account.as_mut().filter(|a| a.session == used.session && a.login == used.login);
+            Ok(current.map(|a| a.session_expired = true).is_some())
+        });
+        match marked {
+            Ok(true) => {
+                let _ = self.changed();
+                expired()
+            }
+            Ok(false) => account_changed(),
+            Err(e) => e,
+        }
+    }
+
+    /// The account with a token that is valid for a while, renewed if necessary.
+    async fn session(&self) -> Result<Option<(AccountRecord, String)>, M1Error> {
+        let renewing = Arc::clone(&self.renewing());
+        let _one = renewing.lock().await;
+        let Some(account) = self.state()?.account else { return Ok(None) };
+        if account.session_expired {
+            return Err(expired());
+        }
+        let Some(stored) = self.stored_session(&account).await? else {
+            return Err(self.session_expired(&account));
+        };
+        let refresh = match (stored.expires_at_ms, stored.refresh_token) {
+            (Some(end), refresh) if end <= now_wall_ms() + RENEW_BEFORE_MS => refresh,
+            _ => return Ok(Some((account, stored.access_token))),
+        };
+        let Some(refresh) = refresh else { return Err(self.session_expired(&account)) };
+        let mut new = match account.service.refresh(&refresh).await {
+            Ok(s) if s.account_id == account.account_id => s,
+            Ok(_) | Err(ServiceError::Rejected | ServiceError::Unauthorized) => {
+                return Err(self.session_expired(&account));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        new.refresh_token = new.refresh_token.or(Some(refresh));
+        let record = AccountRecord { session: random_hex(8)?, ..account.clone() };
+        let _change = self.account_change.lock().await;
+        let published = self
+            .publish(record.clone(), &StoredSession::from(&new), |s| s.account.as_ref() == Some(&account))
+            .await?;
+        if !published {
+            // Somebody signed in or out meanwhile. Nobody is going to use these tokens.
+            tokio::spawn(async move { account.service.sign_out(&new.access_token).await });
+            return Err(account_changed());
+        }
+        Ok(Some((record, new.access_token)))
+    }
+
+    /// Runs `f` with a valid session and returns whose it was. `None` if nobody is signed in. What
+    /// `f` learns is thrown away if another sign-in has taken place meanwhile.
     async fn with_account<T, F>(
         &self,
-        f: impl FnOnce(AccountServiceConfig, String) -> F,
-    ) -> Result<Option<T>, M1Error>
+        f: impl Fn(AccountServiceConfig, String) -> F,
+    ) -> Result<Option<(AccountRecord, T)>, M1Error>
     where
         F: Future<Output = Result<T, ServiceError>>,
     {
-        let epoch = self.epoch.load(Ordering::SeqCst);
-        let Some(account) = self.state()?.account else { return Ok(None) };
-        if account.session_expired {
-            return Err(M1Error::new(ErrorCode::PolicyDenied, "ERR_ACCOUNT_SESSION_EXPIRED: sign in again"));
-        }
-        let token = {
-            let _one = self.renewing.lock().await;
-            let Some(stored) = self.stored_session().await? else { return Err(self.session_expired(epoch)) };
-            match (stored.expires_at_ms, stored.refresh_token) {
-                (Some(end), refresh) if end <= now_wall_ms() + RENEW_BEFORE_MS => {
-                    let Some(refresh) = refresh else { return Err(self.session_expired(epoch)) };
-                    let mut new = match account.service.refresh(&refresh).await {
-                        Ok(s) if s.account_id == account.account_id => s,
-                        Ok(_) | Err(ServiceError::Rejected | ServiceError::Unauthorized) => {
-                            return Err(self.session_expired(epoch));
-                        }
-                        Err(e) => return Err(e.into()),
-                    };
-                    new.refresh_token = new.refresh_token.or(Some(refresh));
-                    let _change = self.account_change.lock().await;
-                    if self.epoch.load(Ordering::SeqCst) != epoch {
-                        return Ok(None);
-                    }
-                    self.put_session(&StoredSession::from(&new)).await?;
-                    new.access_token
+        let mut again = true;
+        loop {
+            let Some((used, token)) = self.session().await? else { return Ok(None) };
+            let result = f(used.service.clone(), token).await;
+            let current = self.state()?.account.filter(|a| a.login == used.login);
+            return match (result, current) {
+                (_, None) => Err(account_changed()),
+                (Ok(v), Some(_)) => Ok(Some((used, v))),
+                // Renewed by somebody else while this one was on its way.
+                (Err(ServiceError::Unauthorized), Some(a)) if a.session != used.session && again => {
+                    again = false;
+                    continue;
                 }
-                _ => stored.access_token,
-            }
-        };
-        match f(account.service, token).await {
-            Ok(v) => Ok(Some(v)),
-            Err(ServiceError::Unauthorized) => Err(self.session_expired(epoch)),
-            Err(e) => Err(e.into()),
+                (Err(ServiceError::Unauthorized), Some(_)) => Err(self.session_expired(&used)),
+                (Err(e), Some(_)) => Err(e.into()),
+            };
         }
     }
 
@@ -799,78 +998,295 @@ impl OnboardingManager {
             return Ok(());
         }
         let entry = self.p.home.own_entry(&state).await?;
-        self.with_account(|service, token| async move { service.register(&token, &entry).await }).await?;
+        self.with_account(|service, token| {
+            let entry = entry.clone();
+            async move { service.register(&token, &entry).await }
+        })
+        .await?;
         Ok(())
     }
 
-    async fn devices(&self) -> Result<Value, M1Error> {
-        let state = self.state()?;
-        let account = self.with_account(|service, token| async move { service.devices(&token).await }).await;
-        let (listed, error) = match account {
-            Ok(l) => (l.unwrap_or_default(), None),
-            Err(e) => (vec![], Some(code_of(&e))),
-        };
-        let own = self.p.home.own_entry(&state).await?;
-        let paired = self.p.home.paired_devices().await?;
-        let devices = merge_devices(own, paired, listed);
-        let directory = DeviceDirectory::new(devices.iter().map(|(d, _)| d.clone()).collect());
-        let sources: serde_json::Map<String, Value> =
-            devices.into_iter().map(|(d, from)| (d.device_id, json!(from))).collect();
-        Ok(json!({
-            "v": directory.v,
-            "devices": directory.devices,
-            "this_device_id": state.device_id,
-            "known_from": sources,
-            "account_error": error,
-        }))
+    /// The devices of the account, and why the service could not be asked. Then they are those it
+    /// listed last.
+    async fn listed(&self) -> Result<(Vec<DeviceEntry>, Option<M1Error>), M1Error> {
+        match self.with_account(|service, token| async move { service.devices(&token).await }).await {
+            Ok(None) => Ok((vec![], None)),
+            Ok(Some((account, devices))) => {
+                let key = account.key()?;
+                self.p.store.write(|tx| {
+                    tx.execute("DELETE FROM v2_account_devices WHERE account = ?1", [&key])?;
+                    for d in &devices {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO v2_account_devices VALUES (?1, ?2, ?3)",
+                            params![key, d.device_id, serde_json::to_string(d)?],
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                Ok((devices, None))
+            }
+            Err(e) => {
+                let Some(account) = self.state()?.account else { return Ok((vec![], Some(e))) };
+                let db = self.p.store.db();
+                let mut q =
+                    db.prepare("SELECT body FROM v2_account_devices WHERE account = ?1 ORDER BY device_id")?;
+                let rows = q.query_map([account.key()?], |r| r.get::<_, String>(0))?;
+                let known: Result<Vec<DeviceEntry>, M1Error> =
+                    rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect();
+                let offline = known?.into_iter().map(|d| DeviceEntry { online: false, ..d });
+                Ok((offline.collect(), Some(e)))
+            }
+        }
     }
 
-    async fn revoke_device(&self, device_id: &str) -> Result<Value, M1Error> {
+    /// The devices from the `offset`th on. As many as a reader of the directory accepts at once;
+    /// `next_offset` leads to the rest.
+    async fn devices(&self, offset: usize) -> Result<Value, M1Error> {
         let state = self.state()?;
-        if device_id == state.device_id {
-            return Err(invalid("ERR_CANNOT_REVOKE_SELF: sign out instead"));
-        }
-        // The Home comes first: it alone decides who may connect. A device has one name there and
-        // another at the account, but one key.
-        let listed = self.with_account(|service, token| async move { service.devices(&token).await }).await;
-        let listed = listed.ok().flatten().unwrap_or_default();
+        let (listed, error) = self.listed().await?;
+        let own = self.p.home.own_entry(&state).await?;
         let paired = self.p.home.paired_devices().await?;
-        let at_home = self.p.home.revoke_paired(&same_device(device_id, &listed, &paired)).await?;
-        let id = same_device(device_id, &paired, &listed);
-        if id == state.device_id {
+        let all = merge_devices(own, paired, listed);
+        let rest = all.get(offset..).unwrap_or_default();
+        let answer = |n: usize| {
+            let page = &rest[..n];
+            let sources: serde_json::Map<String, Value> =
+                page.iter().map(|(d, from)| (d.device_id.clone(), json!(from))).collect();
+            let directory = DeviceDirectory::new(page.iter().map(|(d, _)| d.clone()).collect());
+            json!({
+                "v": directory.v,
+                "devices": directory.devices,
+                "total": all.len(),
+                "next_offset": (n < rest.len()).then_some(offset + n),
+                "this_device_id": state.device_id,
+                "known_from": sources,
+                "account_error": error.as_ref().map(code_of),
+            })
+        };
+        // The whole answer is what is read, so the whole answer has to fit.
+        let mut n = rest.len().min(DeviceDirectory::MAX_DEVICES);
+        loop {
+            let page = answer(n);
+            match DeviceDirectory::parse(&page.to_string()) {
+                Ok(_) => return Ok(page),
+                Err(_) if n > 1 => n /= 2,
+                Err(e) => {
+                    let why = format!("ERR_DEVICE_DIRECTORY_INVALID: {e}");
+                    return Err(M1Error::new(ErrorCode::Internal, why));
+                }
+            }
+        }
+    }
+
+    /// Takes every access from a device: at the Home, which alone decides who may connect, at the
+    /// relay and at the account. Each says for itself whether it did. What did not work yet is
+    /// written down and tried again.
+    async fn revoke_device(&self, device_id: &str) -> Result<Value, M1Error> {
+        let _one = self.revoking.lock().await;
+        let state = self.state()?;
+        let (listed, error) = self.listed().await?;
+        let paired = self.p.home.paired_devices().await?;
+        // A device has one name at the Home and another at the account, but one key.
+        let at_home = same_device(device_id, &listed, &paired);
+        let at_account = same_device(device_id, &paired, &listed);
+        if [device_id, &at_home, &at_account].contains(&state.device_id.as_str()) {
             return Err(invalid("ERR_CANNOT_REVOKE_SELF: sign out instead"));
         }
-        let at_account =
-            self.with_account(|service, token| async move { service.revoke(&token, &id).await }).await;
-        let (at_account, account_error) = match at_account {
-            Ok(found) => (found.unwrap_or(false), None),
-            Err(e) => (false, Some(code_of(&e))),
+        let entry = paired.iter().chain(&listed).find(|d| d.device_id == device_id);
+        if let (None, Some(e)) = (entry, &error) {
+            return Err(M1Error::new(
+                ErrorCode::NotFound,
+                format!("{}: the device is not paired here and its account could not be asked", code_of(e)),
+            ));
+        }
+        let home = if self.p.home.decides_about_devices() { Step::Pending } else { Step::DecidedElsewhere };
+        let account = state.account.as_ref().map(AccountRecord::key).transpose()?;
+        let mut r = Revocation {
+            device_id: device_id.to_owned(),
+            home,
+            relay: Step::NotUsed,
+            account: if account.is_some() { Step::Pending } else { Step::NotSignedIn },
+            id_at_home: at_home,
+            id_at_account: at_account,
+            account_key: account.unwrap_or_default(),
+            key: entry.and_then(|d| d.ed25519_pubkey.clone()),
+            policy_generation: None,
+            relay_ticket_id: None,
         };
-        if at_home.is_none() && !at_account {
-            return Err(match account_error {
-                Some(code) => M1Error::new(
-                    ErrorCode::NotFound,
-                    format!("{code}: the device is not paired here and its account could not be asked"),
-                ),
-                None => M1Error::new(ErrorCode::NotFound, "ERR_DEVICE_NOT_FOUND: no such device"),
-            });
+        // Written down first, so that it is finished also if the daemon stops in the middle.
+        self.save_revocation(&r)?;
+        let errors = self.advance(&mut r).await;
+        self.save_revocation(&r)?;
+        if ![r.home, r.account].iter().any(|s| matches!(s, Step::Revoked | Step::Pending)) {
+            return Err(M1Error::new(ErrorCode::NotFound, "ERR_DEVICE_NOT_FOUND: no such device"));
         }
-        self.p.events.emit("home.devices_changed", json!({ "device_id": device_id, "revoked": true }));
-        let mut out = json!({
-            "device_id": device_id,
-            "revoked": true,
-            "home_revoked": at_home.is_some(),
-            "account_revoked": at_account,
-            "account_error": account_error,
-        });
-        if let Some(home) = at_home {
-            out["policy_generation"] = home.policy_generation.into();
-            out["relay_ticket_id"] = home.relay_ticket_id.into();
-            // Without a relay there is no route to cut.
-            out["relay_route_revoked"] = home.relay_route_revoked.into();
-            out["relay_error"] = home.relay_error.into();
-        }
+        let out = r.report(&errors);
+        self.p.events.emit("home.devices_changed", out.clone());
         Ok(out)
+    }
+
+    /// Keeps it for as long as something is pending.
+    fn save_revocation(&self, r: &Revocation) -> Result<(), M1Error> {
+        let db = self.p.store.db();
+        if r.pending().is_empty() {
+            db.execute("DELETE FROM v2_revocations WHERE device_id = ?1", [&r.device_id])?;
+        } else {
+            db.execute(
+                "INSERT OR REPLACE INTO v2_revocations (device_id, body) VALUES (?1, ?2)",
+                params![r.device_id, serde_json::to_string(r)?],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Tries everything that is pending and returns why something still is.
+    async fn advance(&self, r: &mut Revocation) -> serde_json::Map<String, Value> {
+        let mut errors = serde_json::Map::new();
+        let mut failed = |field: &str, code: String| _ = errors.insert(field.to_owned(), code.into());
+        if r.relay == Step::Pending {
+            match self.p.home.sync_relay().await {
+                None => r.relay = Step::NotUsed,
+                Some(Ok(())) => r.relay = Step::Revoked,
+                Some(Err(_)) => failed("relay_error", "ERR_RELAY_UNAVAILABLE".into()),
+            }
+        }
+        if r.home == Step::Pending {
+            match self.p.home.revoke_paired(&r.id_at_home).await {
+                Ok(None) => r.home = Step::NotPaired,
+                Ok(Some(done)) => {
+                    r.home = Step::Revoked;
+                    r.relay = match done.relay_route_revoked {
+                        // Without a relay there is no route to cut.
+                        None => Step::NotUsed,
+                        Some(true) => Step::Revoked,
+                        Some(false) => Step::Pending,
+                    };
+                    (r.policy_generation, r.relay_ticket_id) =
+                        (Some(done.policy_generation), done.relay_ticket_id);
+                    if let Some(code) = done.relay_error {
+                        failed("relay_error", code);
+                    }
+                }
+                Err(e) => failed("home_error", code_of(&e)),
+            }
+        }
+        if r.account == Step::Pending {
+            match self.revoke_at_account(r).await {
+                Ok(true) => r.account = Step::Revoked,
+                Ok(false) => r.account = Step::NotListed,
+                Err(e) => failed("account_error", code_of(&e)),
+            }
+        }
+        errors
+    }
+
+    /// Whether the account had the device.
+    async fn revoke_at_account(&self, r: &Revocation) -> Result<bool, M1Error> {
+        let key = self.state()?.account.map(|a| a.key()).transpose()?;
+        if key.as_ref() != Some(&r.account_key) {
+            return Err(account_changed());
+        }
+        let (listed, error) = self.listed().await?;
+        if let Some(e) = error {
+            return Err(e);
+        }
+        let same =
+            |d: &&DeviceEntry| d.device_id == r.id_at_account || r.key.is_some() && d.ed25519_pubkey == r.key;
+        let Some(id) = listed.iter().find(same).map(|d| d.device_id.clone()) else { return Ok(false) };
+        let found = self
+            .with_account(|service, token| {
+                let id = id.clone();
+                async move { service.revoke(&token, &id).await }
+            })
+            .await?;
+        Ok(found.is_some_and(|(_, found)| found))
+    }
+
+    async fn retry_revocations(&self) -> Result<(), M1Error> {
+        let _one = self.revoking.lock().await;
+        let open: Vec<String> = {
+            let db = self.p.store.db();
+            let mut q = db.prepare("SELECT body FROM v2_revocations")?;
+            q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        for body in open {
+            let old: Revocation = serde_json::from_str(&body)?;
+            let mut r = old.clone();
+            let errors = self.advance(&mut r).await;
+            if r != old {
+                self.save_revocation(&r)?;
+                self.p.events.emit("home.devices_changed", r.report(&errors));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How far a revocation got with one of those who have to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Step {
+    /// Confirmed.
+    Revoked,
+    /// Not confirmed yet. Tried again by itself.
+    Pending,
+    /// The Home has no such device.
+    NotPaired,
+    /// This computer does not decide about the devices of its Home.
+    DecidedElsewhere,
+    /// There is no relay.
+    NotUsed,
+    /// The account has no such device.
+    NotListed,
+    NotSignedIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Revocation {
+    device_id: String,
+    home: Step,
+    relay: Step,
+    account: Step,
+    id_at_home: String,
+    id_at_account: String,
+    /// Another account is not asked.
+    account_key: String,
+    key: Option<String>,
+    policy_generation: Option<u64>,
+    relay_ticket_id: Option<String>,
+}
+
+impl Revocation {
+    fn pending(&self) -> Vec<&'static str> {
+        let steps = [("home", self.home), ("relay", self.relay), ("account", self.account)];
+        steps.into_iter().filter(|(_, s)| *s == Step::Pending).map(|(name, _)| name).collect()
+    }
+
+    fn report(&self, errors: &serde_json::Map<String, Value>) -> Value {
+        let pending = self.pending();
+        // The Home alone lets devices in, so only its word makes a device revoked.
+        let revoked = self.home == Step::Revoked;
+        json!({
+            "device_id": self.device_id,
+            "revoked": revoked,
+            "complete": pending.is_empty(),
+            "pending": pending,
+            "home": self.home,
+            "relay": self.relay,
+            "account": self.account,
+            "home_revoked": revoked,
+            "account_revoked": self.account == Step::Revoked,
+            "relay_route_revoked": match self.relay {
+                Step::Revoked => Some(true),
+                Step::Pending => Some(false),
+                _ => None,
+            },
+            "home_error": errors.get("home_error"),
+            "relay_error": errors.get("relay_error"),
+            "account_error": errors.get("account_error"),
+            "policy_generation": self.policy_generation,
+            "relay_ticket_id": self.relay_ticket_id,
+        })
     }
 }
 
@@ -1056,6 +1472,17 @@ fn step_error(why: &str) -> M1Error {
     M1Error::new(ErrorCode::InvalidArgument, format!("ERR_ONBOARDING_STEP: {why}"))
 }
 
+fn expired() -> M1Error {
+    M1Error::new(ErrorCode::PolicyDenied, "ERR_ACCOUNT_SESSION_EXPIRED: sign in again")
+}
+
+fn account_changed() -> M1Error {
+    M1Error::new(
+        ErrorCode::PolicyDenied,
+        "ERR_ACCOUNT_CHANGED: somebody signed in or out meanwhile; try again",
+    )
+}
+
 fn attempt_ended() -> M1Error {
     M1Error::new(ErrorCode::NotFound, "ERR_AUTH_ATTEMPT_ENDED: no such sign-in is running; start again")
 }
@@ -1129,6 +1556,13 @@ struct SkipArgs {
     /// Goes on with choosing a Home instead of opening the workbench.
     #[serde(default)]
     continue_setup: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevicesArgs {
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Deserialize)]

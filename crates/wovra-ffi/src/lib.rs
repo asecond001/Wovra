@@ -589,10 +589,8 @@ impl From<RelayCredential> for FfiRelayCredential {
 
 impl From<FfiRelayCredential> for RelayCredential {
     fn from(value: FfiRelayCredential) -> Self {
-        Self {
-            route: RelayRoute { relay_url: value.relay_url, home_route_id: value.home_route_id },
-            ticket: value.ticket,
-        }
+        let route = RelayRoute { relay_url: value.relay_url, home_route_id: value.home_route_id };
+        Self::new(route, value.ticket)
     }
 }
 

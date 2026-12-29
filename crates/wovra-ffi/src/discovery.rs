@@ -80,15 +80,20 @@ pub fn ffi_parse_device_directory(payload: String) -> Result<Vec<FfiDiscoveredDe
     Ok(DeviceDirectory::parse(&payload)?.devices.into_iter().map(Into::into).collect())
 }
 
-/// The Home of the same account an offer comes from, proven by its key. `None` means that the
-/// directory does not vouch for this offer.
+/// The listed Home an offer *says* it comes from, to be shown as "probably this one". Not verified:
+/// an offer is not signed and may contain the public key of somebody else's Home. The user still
+/// has to compare the six digits of the pairing on both devices.
+///
+/// `account_id` is the account `directory_payload` was read for. `None` is returned if the offer
+/// names another account, if the Home was revoked, or if no listed Home has the key of the offer.
 #[uniffi::export]
 pub fn ffi_find_offering_home(
     offer_payload: String,
     directory_payload: String,
+    account_id: String,
     now_ms: u64,
 ) -> Result<Option<FfiDiscoveredDevice>, FfiError> {
     let offer = ParsedOffer::parse(&offer_payload, now_ms)?;
     let directory = DeviceDirectory::parse(&directory_payload)?;
-    Ok(offer.find_in(&directory).cloned().map(Into::into))
+    Ok(offer.candidate_in(&directory, &account_id).cloned().map(Into::into))
 }

@@ -40,17 +40,35 @@ use wovrad::{
 // ------------------------------------------------------------------------------------- Daemon
 
 #[derive(Debug, Default)]
-struct MemorySecrets(Mutex<HashMap<String, String>>);
+struct MemorySecrets(Mutex<HashMap<String, String>>, Mutex<&'static str>);
+
+impl MemorySecrets {
+    /// `what` fails from now on: `put` (after it has written) or `delete`.
+    fn fail(&self, what: &'static str) {
+        *self.1.lock().unwrap() = what;
+    }
+    fn check(&self, what: &str) -> Result<(), M1Error> {
+        match *self.1.lock().unwrap() == what {
+            true => Err(M1Error::new(wovra_m1::ErrorCode::Storage, "ERR_SECURE_STORAGE_UNAVAILABLE: test")),
+            false => Ok(()),
+        }
+    }
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().values().cloned().collect()
+    }
+}
 
 impl SecretStore for MemorySecrets {
     fn put(&self, key: &str, secret: &str) -> Result<(), M1Error> {
-        self.0.lock().unwrap().insert(key.into(), secret.into());
-        Ok(())
+        let old = self.0.lock().unwrap().insert(key.into(), secret.into());
+        assert!(old.is_none(), "a session was written over another one");
+        self.check("put")
     }
     fn get(&self, key: &str) -> Result<Option<String>, M1Error> {
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
     fn delete(&self, key: &str) -> Result<(), M1Error> {
+        self.check("delete")?;
         self.0.lock().unwrap().remove(key);
         Ok(())
     }
@@ -118,6 +136,22 @@ impl World {
         self.launch(Launch::default()).await
     }
 
+    /// Makes the project a repository. Returns its first commit, which tasks start from.
+    fn git(&self) -> String {
+        let project = self.path("project");
+        fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let out = std::process::Command::new("git").current_dir(&project).args(who).args(args).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&["rev-parse", "HEAD"])
+    }
+
     async fn launch(&self, l: Launch<'_>) -> Running {
         let sock = self.path(&format!("{}.sock", l.name));
         let _ = fs::remove_file(&sock);
@@ -173,24 +207,42 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+async fn ask(client: &mut UnixStream, id: u64, method: &str, params: Value) -> Result<Value, String> {
+    let request = LocalRequest {
+        request_id: id,
+        auth_token: String::new(),
+        body: Some(ReqBody::M1Call(M1CallRequest {
+            method: method.to_owned(),
+            params_json: params.to_string(),
+        })),
+    };
+    write_frame(client, &request).await.unwrap();
+    let answer: LocalResponse = read_frame(client).await.unwrap().expect("an answer");
+    match answer.body {
+        Some(ResBody::M1Call(r)) => Ok(serde_json::from_str(&r.result_json).unwrap()),
+        Some(ResBody::Error(e)) => Err(e.message),
+        other => panic!("unexpected body: {other:?}"),
+    }
+}
+
 impl Running {
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
-        let request = LocalRequest {
-            request_id: self.next,
-            auth_token: String::new(),
-            body: Some(ReqBody::M1Call(M1CallRequest {
-                method: method.to_owned(),
-                params_json: params.to_string(),
-            })),
-        };
-        write_frame(&mut self.client, &request).await.unwrap();
-        let answer: LocalResponse = read_frame(&mut self.client).await.unwrap().expect("an answer");
-        match answer.body {
-            Some(ResBody::M1Call(r)) => Ok(serde_json::from_str(&r.result_json).unwrap()),
-            Some(ResBody::Error(e)) => Err(e.message),
-            other => panic!("unexpected body: {other:?}"),
-        }
+        ask(&mut self.client, self.next, method, params).await
+    }
+
+    /// Asks as another client, at the same time as this one goes on.
+    fn meanwhile(
+        &self,
+        w: &World,
+        method: &'static str,
+        params: Value,
+    ) -> tokio::task::JoinHandle<Result<Value, String>> {
+        let sock = w.path("a.sock");
+        tokio::spawn(async move {
+            let mut client = UnixStream::connect(sock).await.unwrap();
+            ask(&mut client, 1, method, params).await
+        })
     }
 
     async fn ok(&mut self, method: &str, params: Value) -> Value {
@@ -259,6 +311,11 @@ struct Account {
     devices: Vec<Value>,
     seen: Vec<String>,
     down: bool,
+    /// Account of this service. Empty: `acc-1`.
+    who: String,
+    /// Renewals are accepted and not answered while this is set.
+    hold: bool,
+    held: usize,
 }
 
 const MAIL_CODE: &str = "493817";
@@ -283,6 +340,12 @@ impl AccountService {
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let token = head.header("authorization").and_then(|a| a.strip_prefix("Bearer "));
                     let (status, answer) = shared.lock().unwrap().answer(&head.path, token, &body);
+                    if body["grant_type"] == "refresh_token" {
+                        shared.lock().unwrap().held += 1;
+                        while shared.lock().unwrap().hold {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
                     let _ = write_json_response(&mut conn, status, "x", &answer).await;
                     let _ = conn.shutdown().await;
                 });
@@ -341,7 +404,8 @@ impl Account {
                 }
             }
             self.issued += 1;
-            let new = |kind: &str| format!("{kind}-token-secret-{:04}", self.issued);
+            let who = if self.who.is_empty() { "acc-1" } else { &self.who };
+            let new = |kind: &str| format!("{kind}-token-secret-{:04}{}", self.issued, self.who);
             let (access, refresh) = (new("access"), new("refresh"));
             self.access = vec![access.clone()];
             self.refresh.push(refresh.clone());
@@ -349,7 +413,7 @@ impl Account {
                 200,
                 json!({
                     "access_token": access, "refresh_token": refresh, "expires_in_secs": self.lives_secs,
-                    "account": { "account_id": "acc-1", "email": "me@example.com", "display_name": "Me" },
+                    "account": { "account_id": who, "email": "me@example.com", "display_name": "Me" },
                 }),
             );
         }
@@ -826,7 +890,7 @@ async fn pair_through_relay(d: &mut Running, name: &str, id: &str, dead: &str) -
     assert_eq!(pending.as_array().unwrap().len(), 1);
     let approve = json!({
         "pairing_id": session.pairing_id, "short_code": session.short_code, "device_id": id,
-        "roles": ["read", "submit"], "session_access": { "mode": "all" },
+        "roles": ["read", "submit", "manage"], "session_access": { "mode": "all" },
     });
     d.ok("m2.pairing.approve", approve).await;
     let mut identity =
@@ -1084,4 +1148,692 @@ async fn a_second_computer_uses_the_home_over_lan_or_else_the_relay() {
     second.home("still revoked", |s| s["remote"]["link"]["state"] == "revoked").await;
     second.stop().await;
     home.stop().await;
+}
+
+// --------------------------------------------------------------------------- Session versions
+
+/// Signs in by mail at `service`, or at the configured one.
+async fn sign_in(d: &mut Running, service: Option<&AccountService>) -> Result<Value, String> {
+    let mut start = json!({ "method": "email", "email": "me@example.com" });
+    if let Some(s) = service {
+        start["service"] = json!({ "kind": "http", "url": s.url, "allow_insecure_loopback": true });
+    }
+    let a = d.ok("v2.onboarding.sign_in_start", start).await;
+    let done = json!({ "attempt_id": a["attempt_id"], "code": MAIL_CODE });
+    d.call("v2.onboarding.sign_in_complete", done).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_renewal_neither_replaces_a_new_sign_in_nor_reaches_its_service() {
+    let (one, two) = (AccountService::start().await, AccountService::start().await);
+    one.with(|s| s.lives_secs = 1);
+    two.with(|s| s.who = "acc-2".into());
+    let w = World::new(Some(one.config()));
+    let mut d = w.start().await;
+    sign_in(&mut d, None).await.unwrap();
+
+    // Every use renews the first session. This one is on its way when somebody else signs in.
+    let before = one.with(|s| {
+        s.hold = true;
+        s.held
+    });
+    let late = d.meanwhile(&w, "v2.home.devices", json!({}));
+    while one.with(|s| s.held) == before {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let s = tokio::time::timeout(Duration::from_secs(5), sign_in(&mut d, Some(&two)))
+        .await
+        .expect("the new sign-in waits for the old service")
+        .unwrap();
+    assert_eq!((&s["account"]["account_id"], &s["device_registered"]), (&json!("acc-2"), &json!(true)));
+    one.with(|s| s.hold = false);
+    let late = late.await.unwrap().unwrap();
+    assert_eq!(late["account_error"], "ERR_ACCOUNT_CHANGED");
+
+    assert_eq!(d.status().await["account"]["account_id"], "acc-2");
+    assert_eq!(d.ok("v2.home.devices", json!({})).await["account_error"], Value::Null);
+    let kept = w.secrets.all();
+    assert!(kept.len() == 1 && kept[0].contains("acc-2"), "only the current session is kept");
+    assert!(
+        !one.with(|s| s.seen.join("\n")).contains("secret-0001acc-2"),
+        "the first service got its tokens"
+    );
+    assert!(two.with(|s| s.seen.iter().all(|r| !r.contains("refresh_token"))));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_that_is_interrupted_leaves_the_one_before() {
+    let (one, two) = (AccountService::start().await, AccountService::start().await);
+    two.with(|s| s.who = "acc-2".into());
+    let w = World::new(Some(one.config()));
+    let mut d = w.start().await;
+    sign_in(&mut d, None).await.unwrap();
+
+    // The tokens were written, but it could not be made sure. Nor can they be removed again.
+    w.secrets.fail("put");
+    let e = sign_in(&mut d, Some(&two)).await.unwrap_err();
+    assert!(e.contains("ERR_SECURE_STORAGE_UNAVAILABLE"), "{e}");
+    w.secrets.fail("delete");
+    assert_eq!(d.status().await["account"]["account_id"], "acc-1");
+    assert_eq!(d.ok("v2.home.devices", json!({})).await["account_error"], Value::Null);
+
+    // A new session counts even if the old one cannot be removed yet.
+    let s = sign_in(&mut d, Some(&two)).await.unwrap();
+    assert_eq!(s["account"]["account_id"], "acc-2");
+    assert_eq!(w.secrets.all().len(), 2);
+    // Signing out does not claim more than it did.
+    d.err("v2.onboarding.reset", json!({}), "ERR_SECURE_STORAGE_UNAVAILABLE").await;
+    assert_eq!(d.status().await["auth_mode"], "signed_in");
+    d.stop().await;
+
+    // What is left over is removed after a restart, and the current session is not.
+    w.secrets.fail("");
+    let mut d = w.start().await;
+    d.status().await;
+    for _ in 0..100 {
+        if w.secrets.all().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kept = w.secrets.all();
+    assert!(kept.len() == 1 && kept[0].contains("acc-2"), "{} are left", kept.len());
+    assert_eq!(d.ok("v2.home.devices", json!({})).await["account_error"], Value::Null);
+    d.ok("v2.onboarding.reset", json!({})).await;
+    assert!(w.secrets.all().is_empty());
+    d.stop().await;
+}
+
+// ------------------------------------------------------------------- Settings and what is used
+
+async fn start_relay() -> (RelayServer, String) {
+    let relay =
+        RelayServer::bind("127.0.0.1:0".parse().unwrap(), RelayServerConfig::default()).await.unwrap();
+    let url = format!("ws://{}", relay.local_addr());
+    (relay, url)
+}
+
+fn plain(url: &str) -> Value {
+    json!({ "relay_url": url, "allow_insecure_loopback": true })
+}
+
+const LOCAL: &str = "local_embedded_home";
+const SET: &str = "v2.onboarding.set_home_mode";
+const CONFIGURE: &str = "v2.home.configure_relay";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn working_offline_ends_what_was_open_and_it_stays_closed() {
+    let (relay, url) = start_relay().await;
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(SET, json!({ "home_mode": LOCAL, "lan_access": true })).await;
+    let st = d.ok(CONFIGURE, plain(&url)).await;
+    assert_eq!((&st["connection_state"], &st["relay"]["enabled"]), (&json!("relay_connected"), &json!(true)));
+    let route = st["relay"]["home_route_id"].as_str().unwrap().to_owned();
+    assert_eq!(relay.home_state(&route), RelayState::Active);
+
+    d.ok("v2.onboarding.reset", json!({})).await;
+    let s = d.ok("v2.onboarding.skip_local", json!({})).await;
+    assert_eq!((&s["completed"], &s["mode"]), (&json!(true), &json!("local_only")));
+    let closed = |st: &Value| {
+        assert_eq!(
+            (&st["connection_state"], &st["lan_access"]),
+            (&json!("relay_unconfigured"), &json!(false))
+        );
+        assert_eq!((&st["relay"]["url"], &st["relay"]["enabled"]), (&json!(url), &json!(false)), "{st}");
+        assert_eq!((&st["relay"]["link"], &st["home"]["lan_ready"]), (&Value::Null, &json!(false)), "{st}");
+    };
+    closed(&d.ok("v2.home.status", json!({})).await);
+    for _ in 0..100 {
+        if relay.home_state(&route) != RelayState::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_ne!(relay.home_state(&route), RelayState::Active, "the relay is still connected");
+    d.stop().await;
+
+    let mut d = w.start().await;
+    d.status().await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let st = d.ok("v2.home.status", json!({})).await;
+    closed(&st);
+    assert_eq!(st["home"]["running"], false);
+    // Also not if the Home is started for another reason.
+    d.ok("m2.home.start", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    closed(&d.ok("v2.home.status", json!({})).await);
+    assert_ne!(relay.home_state(&route), RelayState::Active);
+
+    // Nothing was forgotten: the user can allow it again.
+    let st = d.ok(CONFIGURE, json!({ "enabled": true })).await;
+    assert_eq!((&st["connection_state"], &st["autostart"]), (&json!("relay_connected"), &json!(true)));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_alone_does_not_bring_the_relay_back_after_a_restart() {
+    let (relay, url) = start_relay().await;
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    let st = d.ok(CONFIGURE, plain(&url)).await;
+    let route = st["relay"]["home_route_id"].as_str().unwrap().to_owned();
+    d.ok("v2.onboarding.reset", json!({})).await;
+    d.stop().await;
+    let mut d = w.start().await;
+    d.ok("m2.home.start", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_ne!(relay.home_state(&route), RelayState::Active, "nobody has chosen anything yet");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_setting_changes_completely_or_not_at_all() {
+    let (_relay, url) = start_relay().await;
+    let w = World::new(None);
+    let commit = w.git();
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    d.err(CONFIGURE, json!({}), "ERR_RELAY_SETTINGS_MISSING").await;
+    d.ok("m2.home.start", json!({})).await;
+
+    // The key for the relay is damaged, so the Home cannot start with one. It comes back without.
+    let mut keys = vec![];
+    find_files(&w.path("state"), "pk8", &mut keys);
+    if keys.is_empty() {
+        d.state.m2_home_runtime_for_test().await.unwrap().relay_public_key().unwrap();
+        find_files(&w.path("state"), "pk8", &mut keys);
+    }
+    let good = fs::read(&keys[0]).unwrap();
+    fs::write(&keys[0], "damaged").unwrap();
+    let before = d.ok("v2.home.status", json!({})).await;
+    d.call(CONFIGURE, plain(&url)).await.expect_err("the Home cannot start");
+    let after = d.ok("v2.home.status", json!({})).await;
+    assert_eq!((&after["relay"], &after["autostart"]), (&Value::Null, &json!(false)));
+    assert_eq!(after["home"]["running"], true, "the Home did not come back");
+    assert_eq!(after["home"]["home_cert_fp"], before["home"]["home_cert_fp"]);
+    d.ok("m3.task.submit", m3_task("after-roll-back", &commit)).await;
+    fs::write(&keys[0], good).unwrap();
+
+    assert_eq!(d.ok(CONFIGURE, plain(&url)).await["connection_state"], "relay_connected");
+    for bad in [
+        json!({}),
+        json!({ "relay_url": "ws://relay.example" }),
+        json!({ "relay_ca_pem": "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----" }),
+        json!({ "relay_url": 7 }),
+        json!({ "url": url }),
+    ] {
+        d.call(CONFIGURE, bad).await.expect_err("refused");
+        let st = d.ok("v2.home.status", json!({})).await;
+        assert_eq!((&st["connection_state"], &st["relay"]["url"]), (&json!("relay_connected"), &json!(url)));
+    }
+    d.stop().await;
+}
+
+fn find_files(dir: &Path, extension: &str, found: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        match e.path() {
+            p if p.is_dir() => find_files(&p, extension, found),
+            p if p.extension().is_some_and(|x| x == extension) => found.push(p),
+            _ => {}
+        }
+    }
+}
+
+fn m3_task(id: &str, commit: &str) -> Value {
+    json!({
+        "task_id": id, "session": "main", "prompt": "wait for a runner", "engine": "codex",
+        "repo_baseline": commit, "verify_cmd": "true", "allowed_paths": ["hello.txt"],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_task_gets_lost_while_the_home_starts_again() {
+    let (_relay, url) = start_relay().await;
+    let w = World::new(None);
+    let commit = w.git();
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    d.ok("m2.home.start", json!({})).await;
+    d.ok("m3.task.submit", m3_task("first", &commit)).await;
+    let tasks: Vec<_> = (0..24)
+        .map(|i| {
+            let (sock, commit) = (w.path("a.sock"), commit.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(i * 15)).await;
+                let mut client = UnixStream::connect(sock).await.unwrap();
+                let id = format!("t-{i}");
+                ask(&mut client, 1, "m3.task.submit", m3_task(&id, &commit)).await.map(|_| id)
+            })
+        })
+        .collect();
+    for change in [plain(&url), json!({ "enabled": false }), json!({ "enabled": true })] {
+        d.ok(CONFIGURE, change).await;
+    }
+    let mut accepted = vec!["first".to_owned()];
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(id) => accepted.push(id),
+            Err(e) => assert!(e.contains("ERR_DAEMON_DRAINING") || e.contains("not running"), "{e}"),
+        }
+    }
+    let list = d.ok("m3.task.list", json!({})).await;
+    let kept: Vec<&str> =
+        list["tasks"].as_array().unwrap().iter().filter_map(|t| t["task_id"].as_str()).collect();
+    for id in &accepted {
+        assert!(kept.contains(&id.as_str()), "{id} was accepted and is gone");
+    }
+    d.ok("m3.task.submit", m3_task("last", &commit)).await;
+    d.stop().await;
+}
+
+// ------------------------------------------------------------------------------ Remote Home
+
+const REPLICA: Launch<'static> = Launch {
+    name: "b",
+    workspace: "w1",
+    state_dir: "s2",
+    mode: Some(DaemonRoleMode::PairedRemoteReplica),
+    identity: None,
+};
+
+/// A relay with a certificate of its own authority in front of `relay`. Returns URL and CA.
+async fn tls_relay(relay: SocketAddr) -> (String, String) {
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer, version::TLS13};
+    let own = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(own.key_pair.serialize_der());
+    let config = ServerConfig::builder_with_provider(wovra_net::pki::crypto_provider())
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![own.cert.der().clone()], key.into())
+        .unwrap();
+    let accept = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("wss://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            let accept = accept.clone();
+            tokio::spawn(async move {
+                if let (Ok(mut a), Ok(mut b)) = (accept.accept(conn).await, TcpStream::connect(relay).await) {
+                    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                }
+            });
+        }
+    });
+    (url, own.cert.pem())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_that_asks_the_remote_home_takes_the_route_in_the_settings() {
+    let (relay, url) = start_relay().await;
+    let (_dead, dead) = dead_end().await;
+    let w = World::new(None);
+    let commit = w.git();
+    let mut home = w.start().await;
+    home.ok("v2.onboarding.skip_local", json!({})).await;
+    let st = home.ok(CONFIGURE, plain(&url)).await;
+    let (lan, fp) = (st["home"]["sync_addr"].clone(), st["home"]["home_cert_fp"].clone());
+    let identity = pair_through_relay(&mut home, "Second Mac", "second-mac", &dead).await;
+    let file = w.path("identity.json");
+    fs::write(&file, serde_json::to_vec(&identity).unwrap()).unwrap();
+    home.ok("m3.task.submit", m3_task("at-home", &commit)).await;
+
+    let mut b = w.launch(Launch { identity: Some(file.clone()), ..REPLICA }).await;
+    // There is no Home yet, so there is nothing to finish with.
+    let s = b.ok("v2.onboarding.skip_local", json!({})).await;
+    assert_eq!((&s["completed"], &s["current_step"]), (&json!(false), &json!(2)));
+    // Launched with an identity, as before there were settings.
+    b.call("m3.task.list", json!({})).await.expect("the relay it was paired through");
+    let to = |lan: Value, relay: Value, ca: Value| {
+        json!({ "home_mode": "remote_self_hosted_home", "remote": {
+            "device_id": "home-mac", "lan_addr": lan, "relay_url": relay, "relay_ca_pem": ca,
+            "allow_insecure_loopback": true, "home_cert_fp": fp,
+        }})
+    };
+    let none = Value::Null;
+
+    // Only the local address: the relay it was paired through is not used in its place.
+    let s = b.ok(SET, to(json!(dead), none.clone(), none.clone())).await;
+    assert_ne!(s["home_activation"]["state"], "active");
+    let st = b.ok("v2.home.status", json!({})).await;
+    assert_eq!(st["remote"]["routes"], json!({ "lan": dead, "relay": null }));
+    b.err("v2.onboarding.complete", json!({}), "ERR_REMOTE_HOME_NOT_CONNECTED").await;
+    b.ok(SET, to(lan.clone(), none.clone(), none.clone())).await;
+    assert_eq!(b.ok("v2.onboarding.complete", json!({})).await["completed"], true);
+    assert_eq!(b.ok("m3.task.list", json!({})).await["tasks"][0]["task_id"], "at-home");
+
+    // Only a relay with a certificate of its own: both the replica and the management use it.
+    let (tls, ca) = tls_relay(relay.local_addr()).await;
+    b.ok(SET, to(none.clone(), json!(tls), json!(ca))).await;
+    let st = b.home("over the own relay", |s| s["connection_state"] == "relay_connected").await;
+    assert_eq!(st["remote"]["routes"], json!({ "lan": null, "relay": tls }));
+    assert_eq!(b.ok("m3.task.list", json!({})).await["tasks"][0]["task_id"], "at-home");
+    let (_, other_ca) = tls_relay(relay.local_addr()).await;
+    b.ok(SET, to(none.clone(), json!(tls), json!(other_ca))).await;
+    b.call("m3.task.list", json!({})).await.expect_err("the relay has another certificate");
+
+    // After a reset no Home is chosen, so none is asked. That does not stand in the way of an update.
+    b.ok("v2.onboarding.reset", json!({})).await;
+    b.err("m3.task.list", json!({}), "ERR_REMOTE_HOME_NOT_CHOSEN").await;
+    assert_eq!(b.ok("daemon.update.preflight", json!({})).await["can_install"], true);
+
+    // An identity from before there was a relay. The local address in it is not tried silently.
+    b.stop().await;
+    let old = PairedIdentity { relay: None, sync_addr: lan.as_str().unwrap().to_owned(), ..identity };
+    fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+    let again = Launch { name: "c", state_dir: "s3", identity: Some(file.clone()), ..REPLICA };
+    let mut b = w.launch(again).await;
+    b.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    let s = b.ok(SET, to(none.clone(), json!(url), none.clone())).await;
+    assert_eq!(s["home_activation"]["error"], "ERR_REMOTE_HOME_PAIR_AGAIN");
+    assert_eq!((&s["home_activation"]["state"], &s["completed"]), (&json!("needs_pairing"), &json!(false)));
+    let st = b.ok("v2.home.status", json!({})).await;
+    assert_eq!(
+        (&st["remote"]["link"]["state"], &st["remote"]["routes"]),
+        (&json!("pairing_required"), &none)
+    );
+    b.err("m3.task.list", json!({}), "ERR_REMOTE_HOME_PAIR_AGAIN").await;
+    b.stop().await;
+    home.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_steps_are_not_over_with_a_home_that_is_not_there() {
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    assert_eq!(d.status().await["completed"], true);
+    let remote = json!({ "home_mode": "remote_self_hosted_home", "remote": target(None) });
+    let s = d.ok(SET, remote).await;
+    assert_eq!((&s["completed"], &s["home_activation"]["state"]), (&json!(false), &json!("needs_relaunch")));
+    d.err("m2.home.start", json!({}), "ERR_HOME_MODE_NOT_LOCAL").await;
+    d.err("v2.onboarding.complete", json!({}), "ERR_HOME_MODE_NEEDS_RELAUNCH").await;
+    d.stop().await;
+    let mut d = w.start().await;
+    d.err("m2.home.start", json!({}), "ERR_HOME_MODE_NOT_LOCAL").await;
+    d.ok("v2.onboarding.reset", json!({})).await;
+    d.ok("m2.home.start", json!({})).await;
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    assert_eq!(d.ok("v2.onboarding.complete", json!({})).await["completed"], true);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_home_is_not_asked_where_another_home_decides() {
+    let mut w = World::new(None);
+    w.cloud = Arc::new(TestCloud);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    d.ok("m2.home.start", json!({})).await;
+    d.ok("m2.home.stop", json!({})).await;
+    let cloud = json!({ "home_mode": "cloud_managed_home", "accept_trust_boundary": true });
+    d.err(SET, cloud, "ERR_ROLE_MODE_CONFLICT").await;
+    assert_eq!(d.status().await["home_mode"], LOCAL);
+    d.ok("m2.home.start", json!({})).await;
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_many_changes_only_the_last_connection_is_left() {
+    let (_relay, url) = start_relay().await;
+    let (_dead, dead) = dead_end().await;
+    let w = World::new(None);
+    let mut home = w.start().await;
+    home.ok("v2.onboarding.skip_local", json!({})).await;
+    let st = home.ok(CONFIGURE, plain(&url)).await;
+    let (lan, fp) = (st["home"]["sync_addr"].clone(), st["home"]["home_cert_fp"].clone());
+    let identity = pair_through_relay(&mut home, "Second Mac", "second-mac", &dead).await;
+    let file = w.path("identity.json");
+    fs::write(&file, serde_json::to_vec(&identity).unwrap()).unwrap();
+    let mut b = w.launch(Launch { name: "a2", identity: Some(file), ..REPLICA }).await;
+    b.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    let to = |lan: &Value| {
+        json!({ "home_mode": "remote_self_hosted_home", "remote": {
+            "device_id": "home-mac", "lan_addr": lan, "home_cert_fp": fp,
+        }})
+    };
+    let sock = w.path("a2.sock");
+    let other = |method: &'static str, params: Value| {
+        let sock = sock.clone();
+        tokio::spawn(async move {
+            let mut client = UnixStream::connect(sock).await.unwrap();
+            ask(&mut client, 1, method, params).await
+        })
+    };
+    // Some of these hang while connecting, some connect, some are taken back.
+    let mut all = vec![];
+    for i in 0..4 {
+        all.push(other(SET, to(&json!(dead))));
+        tokio::time::sleep(Duration::from_millis(30 * i)).await;
+        all.push(other(SET, to(&lan)));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        all.push(other("v2.onboarding.reset", json!({})));
+        all.push(other("v2.onboarding.skip_local", json!({ "continue_setup": true })));
+    }
+    for a in all {
+        // Between a reset and the next step there is nothing to choose a Home for.
+        if let Err(e) = a.await.unwrap() {
+            assert!(e.contains("ERR_ONBOARDING_STEP"), "{e}");
+        }
+    }
+    b.ok("v2.onboarding.reset", json!({})).await;
+    b.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    assert_eq!(b.ok("v2.home.status", json!({})).await["remote"]["link"]["state"], "inactive");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.ok("v2.home.status", json!({})).await["remote"]["link"]["state"], "inactive", "a late one");
+
+    b.ok(SET, to(&lan)).await;
+    b.home("the last one", |s| s["remote"]["link"]["state"] == "connected").await;
+    // It stays, and the replica really uses it.
+    let rt = home.state.m2_home_runtime_for_test().await.unwrap();
+    rt.submit_as_operator("task-1", "main", "after all changes").unwrap();
+    let client = b.state.desktop_client_for_test();
+    for _ in 0..100 {
+        let page = client.page("main", None, 20).unwrap();
+        if page.blocks.iter().any(|b| b.text == "after all changes") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(client.page("main", None, 20).unwrap().blocks.iter().any(|b| b.text == "after all changes"));
+
+    // Revoked while the settings are being changed: it is not connected and not finished.
+    assert_eq!(b.ok("v2.onboarding.complete", json!({})).await["completed"], true);
+    let change = other(SET, to(&lan));
+    drop(rt);
+    home.ok("v2.home.revoke_device", json!({ "device_id": "second-mac" })).await;
+    let _ = change.await.unwrap();
+    b.home("revoked", |s| s["remote"]["link"]["state"] == "revoked").await;
+    let s = b.status().await;
+    assert_eq!((&s["completed"], &s["home_activation"]["state"]), (&json!(false), &json!("revoked")));
+    b.err("v2.onboarding.complete", json!({}), "ERR_DEVICE_REVOKED").await;
+    b.stop().await;
+    home.stop().await;
+}
+
+// --------------------------------------------------------------------------------- Revocation
+
+/// Pairs a device in the local network.
+async fn pair_directly(d: &mut Running, name: &str, id: &str) -> PairedIdentity {
+    let offer = d.ok("v2.home.pairing_payload", json!({ "ttl_secs": 120 })).await;
+    let parsed = ParsedOffer::parse(offer["payload"].as_str().unwrap(), now_wall_ms()).unwrap();
+    let session = pair_begin_v2(&serde_json::to_string(&parsed.qr).unwrap(), name, None).await.unwrap();
+    let approve = json!({
+        "pairing_id": session.pairing_id, "short_code": session.short_code, "device_id": id,
+        "roles": ["read", "submit"], "session_access": { "mode": "all" },
+    });
+    d.ok("m2.pairing.approve", approve).await;
+    pair_finish_v2(&session, Duration::from_secs(10), None, |_| Ok(())).await.unwrap().identity
+}
+
+/// The entry of a device at its account, where it has another name.
+fn listed_as(id: &str, identity: &PairedIdentity) -> Value {
+    let key = wovra_net::pki::ed25519_pubkey_from_pem(&identity.client_key_pem).unwrap();
+    json!({
+        "device_id": id, "display_name": "Phone", "platform": "ios", "role": "ios_companion",
+        "online": true, "last_seen_ms": 1, "lan_addrs": [], "relay_ticket_id": null,
+        "ed25519_pubkey": URL_SAFE_NO_PAD.encode(key), "revoked": false,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_says_who_confirmed_it_and_is_finished_later() {
+    let service = AccountService::start().await;
+    let w = World::new(Some(service.config()));
+    let mut d = w.start().await;
+    sign_in(&mut d, None).await.unwrap();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    let revoke = "v2.home.revoke_device";
+
+    // Paired, and the Home is stopped at once: nothing but its own records knows the device.
+    let phone = pair_directly(&mut d, "iPhone", "home-id-1").await;
+    d.ok("m2.home.stop", json!({})).await;
+    service.with(|s| s.devices.push(listed_as("phone-own-id", &phone)));
+    // The account calls it something else. The key connects both.
+    let r = d.ok(revoke, json!({ "device_id": "phone-own-id" })).await;
+    assert_eq!(
+        (&r["home"], &r["account"], &r["relay"]),
+        (&json!("revoked"), &json!("revoked"), &json!("not_used"))
+    );
+    assert_eq!((&r["revoked"], &r["complete"]), (&json!(true), &json!(true)));
+    assert_eq!(d.ok("v2.home.status", json!({})).await["home"]["running"], false, "the Home stays stopped");
+    let st = d.ok("m2.home.start", json!({})).await;
+    let addr = d.ok("v2.home.status", json!({})).await["home"]["sync_addr"].as_str().unwrap().to_owned();
+    let refused =
+        connect(&w, "phone", &PairedIdentity { sync_addr: addr, ..phone }).await.err().expect("refused");
+    assert!(refused.to_string().contains("CertificateRevoked"), "{refused} {st}");
+
+    // The account is away. The Home acts, and nobody claims that the account did.
+    let tablet = pair_directly(&mut d, "iPad", "home-id-2").await;
+    service.with(|s| s.devices.push(listed_as("tablet-own-id", &tablet)));
+    d.ok("v2.home.devices", json!({})).await;
+    service.with(|s| s.down = true);
+    let r = d.ok(revoke, json!({ "device_id": "tablet-own-id" })).await;
+    assert_eq!((&r["home_revoked"], &r["account_revoked"]), (&json!(true), &json!(false)));
+    assert_eq!((&r["pending"], &r["complete"]), (&json!(["account"]), &json!(false)));
+    assert_eq!(r["account_error"], "ERR_ACCOUNT_SERVICE_UNAVAILABLE");
+    let e = d.err(revoke, json!({ "device_id": "never-seen" }), "ERR_ACCOUNT_SERVICE_UNAVAILABLE").await;
+    assert!(e.contains("could not be asked"), "{e}");
+    d.stop().await;
+    service.with(|s| s.down = false);
+    let mut d = w.start().await;
+    d.status().await;
+    let gone =
+        |s: &Account| s.devices.iter().any(|x| x["device_id"] == "tablet-own-id" && x["revoked"] == true);
+    for _ in 0..100 {
+        if service.with(|s| gone(s)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(service.with(|s| gone(s)), "it was not tried again");
+
+    // Only the account knows this one. That is no reason to say that it is locked out here.
+    service.with(|s| s.devices.push(listed_as("elsewhere", &other_identity())));
+    let r = d.ok(revoke, json!({ "device_id": "elsewhere" })).await;
+    assert_eq!(
+        (&r["home"], &r["account"], &r["revoked"]),
+        (&json!("not_paired"), &json!("revoked"), &json!(false))
+    );
+    let said = d.events();
+    let event = said.lines().rfind(|l| l.starts_with("home.devices_changed")).unwrap();
+    assert!(event.contains("\"revoked\":false") && !event.contains("\"revoked\":true"), "{event}");
+    d.stop().await;
+}
+
+fn other_identity() -> PairedIdentity {
+    PairedIdentity {
+        workspace: "w1".into(),
+        device_id: "x".into(),
+        home_cert_pem: String::new(),
+        client_cert_pem: String::new(),
+        client_key_pem: rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap().serialize_pem(),
+        sync_addr: String::new(),
+        home_cert_fp: String::new(),
+        relay: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_is_away_hears_about_a_revocation_later() {
+    let (relay, _) = start_relay().await;
+    let (proxy, open) = switchable_proxy(relay.local_addr()).await;
+    let (_dead, dead) = dead_end().await;
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    d.ok(CONFIGURE, plain(&proxy)).await;
+    pair_through_relay(&mut d, "iPhone", "phone", &dead).await;
+    d.ok("m2.home.stop", json!({})).await;
+    open.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = d.ok("v2.home.revoke_device", json!({ "device_id": "phone" })).await;
+    assert_eq!(
+        (&r["home"], &r["relay"], &r["pending"]),
+        (&json!("revoked"), &json!("pending"), &json!(["relay"]))
+    );
+    assert_eq!(
+        (&r["relay_route_revoked"], &r["relay_error"]),
+        (&json!(false), &json!("ERR_RELAY_UNAVAILABLE"))
+    );
+    open.store(true, std::sync::atomic::Ordering::SeqCst);
+    d.ok("m2.home.start", json!({})).await;
+    d.home("the relay is back", |s| s["connection_state"] == "relay_connected").await;
+    let r = d.ok("v2.home.revoke_device", json!({ "device_id": "phone" })).await;
+    assert_eq!((&r["relay"], &r["complete"]), (&json!("revoked"), &json!(true)), "{r}");
+    d.stop().await;
+}
+
+/// Passes connections on to `to` while it is switched on.
+async fn switchable_proxy(to: SocketAddr) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let on = Arc::clone(&open);
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = listener.accept().await {
+            if on.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::spawn(async move {
+                    if let Ok(mut b) = TcpStream::connect(to).await {
+                        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                    }
+                });
+            }
+        }
+    });
+    (url, open)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_list_of_devices_comes_in_pages_every_reader_accepts() {
+    let service = AccountService::start().await;
+    let w = World::new(Some(service.config()));
+    let mut d = w.start().await;
+    sign_in(&mut d, None).await.unwrap();
+    let entry = |i: usize, addrs: usize| {
+        json!({
+            "device_id": format!("d-{i:03}"), "display_name": "x", "platform": "ios", "role": "ios_companion",
+            "online": false, "last_seen_ms": null, "relay_ticket_id": null, "ed25519_pubkey": null,
+            "revoked": false, "lan_addrs": vec![format!("{}.example:1", "a".repeat(60)); addrs],
+        })
+    };
+    // The account may have as many as fit into one answer. This computer comes on top.
+    for (count, addrs) in [(256, 0), (256, 8)] {
+        service.with(|s| s.devices = (0..count).map(|i| entry(i, addrs)).collect());
+        let (mut ids, mut offset, mut pages) = (std::collections::BTreeSet::new(), json!(0), 0);
+        while !offset.is_null() {
+            let page = d.ok("v2.home.devices", json!({ "offset": offset })).await;
+            assert_eq!((&page["account_error"], &page["total"]), (&Value::Null, &json!(count + 1)));
+            let read = wovra_net::DeviceDirectory::parse(&page.to_string()).expect("a readable page");
+            ids.extend(read.devices.into_iter().map(|x| x.device_id));
+            offset = page["next_offset"].clone();
+            pages += 1;
+        }
+        assert_eq!((ids.len(), pages > 1), (count + 1, true));
+    }
+    d.stop().await;
 }

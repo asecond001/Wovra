@@ -20,7 +20,7 @@
 //! error: they could contain what was sent.
 
 use super::{REDIRECT_URI, clean_name, random_b64, random_hex};
-use crate::home_relay::Origin;
+use crate::home_relay::checked_origin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -35,7 +35,7 @@ use wovra_m1::{
     util::{ensure_private_dir, lock_exclusive_path, sha256_hex, validate_id},
 };
 use wovra_net::{
-    DeviceDirectory, DeviceEntry,
+    DeviceDirectory, DeviceEntry, Origin,
     http1::{HttpResponse, send_http_request},
     pki::{constant_time_eq, server_name_for_addr},
 };
@@ -137,7 +137,7 @@ impl AccountServiceConfig {
     pub fn validate(&self) -> Result<(), M1Error> {
         match self {
             Self::Http { url, allow_insecure_loopback } => {
-                Origin::parse(url, ["https", "http"], *allow_insecure_loopback).map(|_| ())
+                checked_origin(url, ["https", "http"], *allow_insecure_loopback).map(|_| ())
             }
             Self::LocalDirectory { path } if path.is_absolute() => Ok(()),
             Self::LocalDirectory { .. } => {
@@ -333,7 +333,7 @@ impl AccountServiceConfig {
         body: Option<&Value>,
     ) -> Answer<T> {
         let Self::Http { url, allow_insecure_loopback } = self else { return Err(malformed()) };
-        let origin = Origin::parse(url, ["https", "http"], *allow_insecure_loopback)?;
+        let origin = checked_origin(url, ["https", "http"], *allow_insecure_loopback)?;
         let answer = tokio::time::timeout(HTTP_TIMEOUT, send(&origin, method, path, token, body))
             .await
             .map_err(|_| ServiceError::Unavailable("it did not answer in time"))??;

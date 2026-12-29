@@ -71,14 +71,6 @@ fn update<T>(link: &SharedLink, f: impl FnOnce(&mut RelayLinkStatus) -> T) -> T 
     f(&mut link.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// What a device said about itself when it was paired.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PairedDeviceDetails {
-    pub device_id: String,
-    pub device_name: String,
-    pub ed25519_pubkey: String,
-}
-
 impl HomeRuntime {
     /// Route and state of the configured relay. `None` without one.
     pub fn relay_link(&self) -> Option<(RelayRoute, RelayLinkStatus)> {
@@ -103,26 +95,10 @@ impl HomeRuntime {
         Ok(registration_key(&self.home_dir.join("pki"), &home_id)?.public_key_b64())
     }
 
-    /// `(device, ticket id)` of every device with a route ticket.
-    pub fn relay_device_tickets(&self) -> Result<Vec<(String, String)>> {
+    /// What each device said when it was paired, also long after that.
+    pub fn device_records(&self) -> Result<Vec<wovra_store::HomeDeviceRecord>> {
         let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
-        Ok(db.relay_device_tickets()?)
-    }
-
-    /// Devices whose approved pairing is still remembered. Kept a few minutes, not forever.
-    pub fn paired_device_details(&self) -> Vec<PairedDeviceDetails> {
-        let pairings = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
-        pairings
-            .values()
-            .filter_map(|p| match &p.outcome {
-                PairingOutcome::Approved { device_id, .. } => Some(PairedDeviceDetails {
-                    device_id: device_id.clone(),
-                    device_name: p.device_name.clone(),
-                    ed25519_pubkey: URL_SAFE_NO_PAD.encode(&p.client_pubkey_raw),
-                }),
-                _ => None,
-            })
-            .collect()
+        Ok(db.device_records()?)
     }
 }
 

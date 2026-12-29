@@ -94,7 +94,7 @@ const LEGACY_RESTORE_DISABLED: &str = "ConfirmIsolation is gone. Record isolatio
 mod home_relay;
 
 use home_relay::ConfiguredHomeRelay;
-pub use home_relay::{PairedDeviceDetails, RelayLinkState, RelayLinkStatus};
+pub use home_relay::{RelayLinkState, RelayLinkStatus};
 
 /// Explicit session access scope (empty `Only` NEVER escalates to `All`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,7 +744,7 @@ impl HomeRuntime {
         }
 
         // Pre-validate CSR and issue certificate before acquiring DB lock (re-verified inside tx!).
-        let (csr_pem_preview, supports_pickup) = {
+        let (csr_pem_preview, supports_pickup, device_name, device_key) = {
             let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let rows = db.load_pairing_sessions()?;
             let raw = rows
@@ -761,7 +761,8 @@ impl HomeRuntime {
                     "short code mismatch — possible MITM or mistyped code".into(),
                 ));
             }
-            (rec.csr_pem, rec.receipt_ack)
+            let key = URL_SAFE_NO_PAD.encode(&rec.client_pubkey_raw);
+            (rec.csr_pem, rec.receipt_ack, rec.device_name, key)
         };
         let configured_ticket =
             if self.configured_relay.is_some() && supports_pickup && device_route_ticket.is_none() {
@@ -800,8 +801,12 @@ impl HomeRuntime {
             let now = self.now();
             let now_ms = now.wall_ms;
             let device_for_tx = device.clone();
-            let res =
-                db.approve_pairing_with_relay_tx(pairing_id, now, relay_record, |target_raw, all_rows| {
+            let res = db.approve_pairing_with_relay_tx(
+                pairing_id,
+                now,
+                relay_record,
+                Some((&device_name, &device_key)),
+                |target_raw, all_rows| {
                     let target: PairingRecord = serde_json::from_str(target_raw)?;
                     if !matches!(target.outcome, PairingOutcome::Pending) {
                         return Err(wovra_store::StoreError::Corrupt(
@@ -854,7 +859,8 @@ impl HomeRuntime {
                         }
                     }
                     Ok((invite_id, device_for_tx, updates, records))
-                });
+                },
+            );
             res.map_err(|e| match e {
                 wovra_store::StoreError::StaleWriter { .. } => NetError::Store(e),
                 other => NetError::PairingFailed(other.to_string()),

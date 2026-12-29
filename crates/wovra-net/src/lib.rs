@@ -13,8 +13,9 @@ pub mod discovery;
 pub mod effect_exec;
 pub mod error;
 pub mod http1;
+mod origin;
 pub mod pairing;
-pub mod pairing_offer;
+mod pairing_offer;
 pub mod pki;
 pub mod relay_transport;
 pub mod runner_job;
@@ -41,6 +42,7 @@ pub use discovery::{BONJOUR_SERVICE_TYPE, DiscoveryBeacon};
 pub use effect_exec::{ExternalEffectExecutor, HttpEffectMethod, HttpEffectPayload};
 pub use error::{NetError, Result};
 pub use http1::OBJECT_CHUNK_BYTES;
+pub use origin::{Origin, is_host_port};
 pub use pairing::{
     CreatedInvite, PairedCredentialsV2, PairedIdentity, PairingEndpoints, PairingRelayEndpoint,
     PairingSession, PendingPairingSummary, QrPairingPayload, QrPayloadV2, RateLimitConfig,
@@ -48,14 +50,13 @@ pub use pairing::{
     pair_finish_with_timeout, pair_pickup_v2,
 };
 pub use pairing_offer::{
-    DeviceDirectory, DeviceEntry, DevicePlatform, DeviceRole, PairingOffer, ParsedOffer, is_host_port,
-    security_code,
+    DeviceDirectory, DeviceEntry, DevicePlatform, DeviceRole, PairingOffer, ParsedOffer, security_code,
 };
 pub use pki::{
     HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, cert_fingerprint_der,
     detect_lan_ipv4, extract_device_identity,
 };
-pub use relay_transport::{RelayCredential, RelayRoute, RouteSelector, Transport};
+pub use relay_transport::{RelayCredential, RelayRoute, RouteSelector, Transport, relay_ca_roots};
 pub use runner_job::{
     ERR_EMPTY_WRITE_SUBSET, ERR_TASK_KIND_MISMATCH, ERR_UNSAFE_PATH, RUNNER_PROTO_SCHEMA_VERSION_V2,
     ResultKindSpec, RunnerControlFrameV2, RunnerControlMessage, RunnerFrameError, TaskKindSpec,
@@ -71,7 +72,7 @@ pub use runner_proto::{
 };
 pub use server::{
     AuthorizedSessionsReply, DeviceSummary, FeedHead, HomeRuntime, HomeServer, HomeServerConfig, HomeStatus,
-    LOCAL_OPERATOR_DEVICE, NarrowedFromAllEvent, PairedDeviceDetails, RelayLinkState, RelayLinkStatus,
-    SessionAccessSpec, parse_role, role_to_str,
+    LOCAL_OPERATOR_DEVICE, NarrowedFromAllEvent, RelayLinkState, RelayLinkStatus, SessionAccessSpec,
+    parse_role, role_to_str,
 };
 pub use wovra_relay::TicketPurpose;

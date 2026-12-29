@@ -7,6 +7,7 @@
 
 use crate::{
     error::{NetError, Result},
+    origin::is_host_port,
     pairing::QrPayloadV2,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -16,7 +17,6 @@ use wovra_protocol::{hex, sha256};
 const OFFER_KIND: &str = "wovra.pairing_offer";
 const VERSION: u32 = 1;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
-const MAX_DEVICES: usize = 256;
 const MAX_LAN_ADDRS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,24 +126,6 @@ impl DeviceEntry {
     }
 }
 
-/// `host:port` or `[v6]:port`, and nothing that could be taken for a URL.
-pub fn is_host_port(addr: &str) -> bool {
-    let Some((host, port)) = addr.rsplit_once(':') else { return false };
-    let host = match host.strip_prefix('[') {
-        Some(v6) => match v6.strip_suffix(']') {
-            Some(v6) => {
-                return port.parse::<u16>().is_ok_and(|p| p > 0) && v6.parse::<std::net::Ipv6Addr>().is_ok();
-            }
-            None => return false,
-        },
-        None => host,
-    };
-    port.parse::<u16>().is_ok_and(|p| p > 0)
-        && !host.is_empty()
-        && host.len() <= 253
-        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
-}
-
 fn pubkey_bytes(b64: &str) -> Option<[u8; 32]> {
     URL_SAFE_NO_PAD.decode(b64).ok()?.try_into().ok()
 }
@@ -156,24 +138,45 @@ pub struct DeviceDirectory {
 }
 
 impl DeviceDirectory {
+    /// More are refused by the reader.
+    pub const MAX_DEVICES: usize = 256;
+
     pub fn new(devices: Vec<DeviceEntry>) -> Self {
         Self { v: VERSION, devices }
     }
 
     pub fn parse(text: &str) -> Result<Self> {
         if text.len() > MAX_TEXT_BYTES {
-            return Err(NetError::Invalid("device directory is too large".into()));
+            return Err(too_large("device directory"));
         }
         let dir: Self = serde_json::from_str(text)?;
-        if dir.v != VERSION {
-            return Err(NetError::Invalid(format!("unsupported device directory version {}", dir.v)));
-        }
-        if dir.devices.len() > MAX_DEVICES {
-            return Err(NetError::Invalid("too many devices".into()));
-        }
-        dir.devices.iter().try_for_each(DeviceEntry::validate)?;
+        dir.validate()?;
         Ok(dir)
     }
+
+    /// The text of this directory, if [`DeviceDirectory::parse`] is going to accept it.
+    pub fn encode(&self) -> Result<String> {
+        self.validate()?;
+        let text = serde_json::to_string(self)?;
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(too_large("device directory"));
+        }
+        Ok(text)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.v != VERSION {
+            return Err(NetError::Invalid(format!("unsupported device directory version {}", self.v)));
+        }
+        if self.devices.len() > Self::MAX_DEVICES {
+            return Err(too_large("device directory"));
+        }
+        self.devices.iter().try_for_each(DeviceEntry::validate)
+    }
+}
+
+fn too_large(what: &str) -> NetError {
+    NetError::Invalid(format!("the {what} is too large"))
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,7 +196,11 @@ impl PairingOffer {
 
     pub fn encode(&self, now_ms: u64) -> Result<String> {
         self.validate(now_ms)?;
-        Ok(serde_json::to_string(self)?)
+        let text = serde_json::to_string(self)?;
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(too_large("pairing offer"));
+        }
+        Ok(text)
     }
 
     fn validate(&self, now_ms: u64) -> Result<()> {
@@ -231,7 +238,7 @@ impl ParsedOffer {
     pub fn parse(text: &str, now_ms: u64) -> Result<Self> {
         let text = text.trim();
         if text.len() > MAX_TEXT_BYTES {
-            return Err(NetError::PairingFailed("pairing offer is too large".into()));
+            return Err(too_large("pairing offer"));
         }
         // Errors of the parser could quote a ticket.
         let malformed = |_| NetError::PairingFailed("not a Wovra pairing offer".into());
@@ -246,9 +253,16 @@ impl ParsedOffer {
         Ok(Self { account_id: None, home: None, qr })
     }
 
-    /// The Home in `directory` this offer comes from, proven by its key. A name or an id that
-    /// matches while the key does not is no match.
-    pub fn find_in<'a>(&self, directory: &'a DeviceDirectory) -> Option<&'a DeviceEntry> {
+    /// The Home in `directory` this offer says it comes from. **Only a hint for the user.** An
+    /// offer is not signed: whoever made it may have copied the public key of another Home. What
+    /// proves the Home are the six digits both sides show while pairing.
+    ///
+    /// `account` is the account the directory was read for. An offer that names another one, a
+    /// revoked Home, or a key that differs from the listed one gives no hint.
+    pub fn candidate_in<'a>(&self, directory: &'a DeviceDirectory, account: &str) -> Option<&'a DeviceEntry> {
+        if self.account_id.as_deref().is_some_and(|a| a != account) {
+            return None;
+        }
         let key = self.home.as_ref()?.ed25519_pubkey.as_deref()?;
         directory
             .devices
@@ -310,10 +324,14 @@ mod tests {
         assert!(bare.home.is_none() && bare.qr == offer.qr);
 
         let mut dir = DeviceDirectory::new(vec![offer.home.clone()]);
-        assert_eq!(parsed.find_in(&dir).unwrap().device_id, "mac-1");
-        assert!(bare.find_in(&dir).is_none());
+        assert_eq!(parsed.candidate_in(&dir, "acc-1").unwrap().device_id, "mac-1");
+        assert!(parsed.candidate_in(&dir, "acc-2").is_none(), "an offer of another account");
+        assert!(bare.candidate_in(&dir, "acc-1").is_none());
+        dir.devices[0].revoked = true;
+        assert!(parsed.candidate_in(&dir, "acc-1").is_none(), "a revoked Home");
+        dir.devices[0].revoked = false;
         dir.devices[0].ed25519_pubkey = Some(URL_SAFE_NO_PAD.encode([8u8; 32]));
-        assert!(parsed.find_in(&dir).is_none(), "the same name with another key");
+        assert!(parsed.candidate_in(&dir, "acc-1").is_none(), "the same name with another key");
     }
 
     #[test]
@@ -338,13 +356,40 @@ mod tests {
     }
 
     #[test]
-    fn addresses_and_codes() {
-        for ok in ["10.0.0.1:1", "[::1]:65535", "mac.local:80"] {
-            assert!(is_host_port(ok), "{ok}");
+    fn what_is_written_can_be_read_up_to_the_limits() {
+        let one = offer().home;
+        let mut dir = DeviceDirectory::new(vec![one.clone(); DeviceDirectory::MAX_DEVICES]);
+        assert_eq!(
+            DeviceDirectory::parse(&dir.encode().unwrap()).unwrap().devices.len(),
+            DeviceDirectory::MAX_DEVICES
+        );
+        dir.devices.push(one.clone());
+        assert!(
+            dir.encode().is_err() && DeviceDirectory::parse(&serde_json::to_string(&dir).unwrap()).is_err()
+        );
+
+        // Few devices, but too much text.
+        let long = DeviceEntry { lan_addrs: vec![format!("{}example:1", "a.".repeat(100)); 8], ..one };
+        let fits = |n: usize| DeviceDirectory::new(vec![long.clone(); n]).encode();
+        let most = (1..=DeviceDirectory::MAX_DEVICES).take_while(|n| fits(*n).is_ok()).last().unwrap();
+        assert!(most < DeviceDirectory::MAX_DEVICES && fits(most + 1).is_err());
+        assert!(DeviceDirectory::parse(&fits(most).unwrap()).is_ok());
+
+        // Both addresses of a QR code are checked, by the writer and by the reader.
+        let set: [fn(&mut PairingOffer, String); 2] =
+            [|o, a| o.qr.endpoints.pairing_addr = a, |o, a| o.qr.endpoints.sync_addr = a];
+        for f in set {
+            for bad in ["x", "http://x:1", "u@x:1", "0.0.0.0:1", "x:0"] {
+                let mut o = offer();
+                f(&mut o, bad.into());
+                assert!(o.encode(10).is_err(), "{bad}");
+                assert!(ParsedOffer::parse(&serde_json::to_string(&o).unwrap(), 10).is_err(), "{bad}");
+            }
         }
-        for bad in ["10.0.0.1", ":80", "a/b:80", "a@b:80", "[::1:80", "h:0", "h:70000", "[x]:1"] {
-            assert!(!is_host_port(bad), "{bad}");
-        }
+    }
+
+    #[test]
+    fn codes_and_platforms() {
         assert_eq!(security_code(&"ab12".repeat(16)), "AB12-AB12-AB12-AB12-AB12");
         assert_eq!(serde_json::from_str::<DevicePlatform>("\"visionos\"").unwrap(), DevicePlatform::Unknown);
     }

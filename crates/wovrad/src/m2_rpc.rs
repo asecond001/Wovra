@@ -33,11 +33,62 @@ struct LocalSyncSlot {
     last_error: Option<String>,
 }
 
+/// How a Home was or is to be started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HomeLaunch {
+    /// URL and own CA of the relay it registers with.
+    pub relay: Option<(String, Option<String>)>,
+    /// Parameters of `m2.home.start`.
+    pub params: String,
+}
+
 struct RunningHome {
+    launch: HomeLaunch,
     server: HomeServer,
     sync_slot: Arc<Mutex<LocalSyncSlot>>,
     attach_stop: watch::Sender<bool>,
     attach_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// A shared value that belongs to whoever began the latest version. Those before can neither
+/// replace it nor take it away, however late they are.
+pub(crate) struct Versioned<T>(std::sync::Mutex<(u64, Option<Arc<T>>)>);
+
+impl<T> Default for Versioned<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new((0, None)))
+    }
+}
+
+impl<T> Versioned<T> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Option<Arc<T>>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Empties it and returns the version that may fill it from now on.
+    pub fn begin(&self) -> u64 {
+        let mut slot = self.lock();
+        *slot = (slot.0 + 1, None);
+        slot.0
+    }
+
+    pub fn is_current(&self, version: u64) -> bool {
+        self.lock().0 == version
+    }
+
+    /// Does nothing and returns `false` if `version` is over.
+    pub fn set(&self, version: u64, value: Option<Arc<T>>) -> bool {
+        let mut slot = self.lock();
+        let current = slot.0 == version;
+        if current {
+            slot.1 = value;
+        }
+        current
+    }
+
+    pub fn get(&self) -> Option<Arc<T>> {
+        self.lock().1.clone()
+    }
 }
 
 pub struct M2HomeManager {
@@ -55,10 +106,11 @@ pub struct M2HomeManager {
     local_sync_overrides: std::sync::Mutex<Option<LocalSyncTestOverrides>>,
     /// URL and own CA of the relay the Home registers with from its next start on.
     relay: std::sync::Mutex<Option<(String, Option<String>)>>,
-    /// Parameters of the latest `m2.home.start`, to start the same Home again.
-    last_start: std::sync::Mutex<Option<String>>,
+    /// The user chose a Home elsewhere, so none may be started here. Read and written while
+    /// `running` is locked.
+    elsewhere: AtomicBool,
     /// The connection to the Home elsewhere, in mode paired-remote.
-    remote_sync: std::sync::Mutex<Option<Arc<SyncClient>>>,
+    remote_sync: Versioned<SyncClient>,
 }
 
 impl M2HomeManager {
@@ -83,8 +135,8 @@ impl M2HomeManager {
             injected_attach_failures: Arc::new(AtomicU32::new(0)),
             local_sync_overrides: std::sync::Mutex::new(None),
             relay: std::sync::Mutex::new(None),
-            last_start: std::sync::Mutex::new(None),
-            remote_sync: std::sync::Mutex::new(None),
+            elsewhere: AtomicBool::new(false),
+            remote_sync: Versioned::default(),
         }
     }
 
@@ -92,15 +144,43 @@ impl M2HomeManager {
         *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = relay;
     }
 
-    pub fn set_remote_sync(&self, sync: Option<Arc<SyncClient>>) {
-        *self.remote_sync.lock().unwrap_or_else(|e| e.into_inner()) = sync;
+    pub(crate) fn remote_sync(&self) -> &Versioned<SyncClient> {
+        &self.remote_sync
     }
 
-    /// Starts the local Home with `params`, or else the way it was started the last time.
-    pub async fn start_home(&self, params: Option<String>) -> Result<Value, M1Error> {
+    pub(crate) async fn start_home(&self, launch: &HomeLaunch) -> Result<(), M1Error> {
         self.mode.check_local_home("m2.home.start")?;
-        let last = self.last_start.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        self.run("m2.home.start", params.or(last).as_deref().unwrap_or("{}")).await
+        self.set_relay(launch.relay.clone());
+        self.run("m2.home.start", &launch.params).await.map(|_| ())
+    }
+
+    /// How the running Home was started.
+    pub(crate) async fn launched(&self) -> Option<HomeLaunch> {
+        self.running.lock().await.as_ref().map(|r| r.launch.clone())
+    }
+
+    /// From here on another Home decides. Refused once there is one here: tasks of this binding
+    /// were decided by it, and two Homes would disagree about them.
+    pub(crate) async fn leave_to_another_home(&self) -> Result<(), M1Error> {
+        let running = self.running.lock().await;
+        if running.is_some() || self.home_dir.join("home.db").try_exists()? {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_ROLE_MODE_CONFLICT: this workspace already has a local Home; use another state directory for another one",
+            ));
+        }
+        self.elsewhere.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// For a manager nobody else uses yet.
+    pub(crate) fn begin_elsewhere(&self, elsewhere: bool) {
+        self.elsewhere.store(elsewhere, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn set_elsewhere(&self, elsewhere: bool) {
+        let _running = self.running.lock().await;
+        self.elsewhere.store(elsewhere, Ordering::SeqCst);
     }
 
     pub fn inject_attach_failures_for_test(&self, count: u32) {
@@ -129,10 +209,6 @@ impl M2HomeManager {
 
     pub fn mode(&self) -> DaemonRoleMode {
         self.mode
-    }
-
-    pub fn workspace(&self) -> &str {
-        &self.workspace
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -198,7 +274,7 @@ impl M2HomeManager {
             guard.as_ref().map(|r| Arc::clone(&r.sync_slot))
         };
         let Some(slot_arc) = slot_arc else {
-            let remote = self.remote_sync.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let remote = self.remote_sync.get();
             if let Some(sync) = remote.filter(|s| s.status().connected) {
                 if let Some(s) = session_opt.filter(|s| !s.is_empty()) {
                     let _ = sync.set_active_session(s.to_owned()).await;
@@ -252,11 +328,19 @@ impl M2HomeManager {
             "m2.home.start" => {
                 let a: HomeStartArgs = parse_args(params)?;
                 let mut guard = self.running.lock().await;
+                if self.elsewhere.load(Ordering::SeqCst) {
+                    return Err(M1Error::new(
+                        ErrorCode::InvalidArgument,
+                        "ERR_HOME_MODE_NOT_LOCAL: another Home is chosen; choose the local one first",
+                    ));
+                }
                 if guard.is_none() {
                     let mut cfg = HomeServerConfig::local(&self.home_dir, &self.workspace);
                     cfg.home_id = self.home_id.clone();
                     cfg.draining_for_update = Arc::clone(&self.draining_for_update);
-                    if let Some((url, ca)) = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    let relay = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let launch = HomeLaunch { relay: relay.clone(), params: params.to_owned() };
+                    if let Some((url, ca)) = relay {
                         (cfg.relay_url, cfg.relay_ca_pem) = (Some(url), ca);
                     }
                     cfg.persist_ports = a.pairing_port.is_none() && a.sync_port.is_none();
@@ -282,7 +366,6 @@ impl M2HomeManager {
                     }
                     let srv = HomeServer::start(cfg).await.map_err(map_net_err)?;
                     let rt = srv.runtime();
-                    *self.last_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.to_owned());
 
                     let overrides = self.local_sync_overrides.lock().ok().and_then(|g| *g);
                     // Perform one immediate attach attempt so the happy path returns
@@ -411,6 +494,7 @@ impl M2HomeManager {
                     });
 
                     *guard = Some(RunningHome {
+                        launch,
                         server: srv,
                         sync_slot,
                         attach_stop,
@@ -757,4 +841,23 @@ struct DecideApprovalArgs {
     params_digest_hex: String,
     policy_generation: u64,
     verdict: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Versioned;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_late_connection_neither_replaces_nor_removes_the_current_one() {
+        let slot = Versioned::<&str>::default();
+        let old = slot.begin();
+        assert!(slot.set(old, Some(Arc::new("old"))));
+        let new = slot.begin();
+        assert!(slot.get().is_none(), "nobody uses the old one while the new one connects");
+        assert!(!slot.set(old, Some(Arc::new("late"))) && slot.get().is_none());
+        assert!(slot.set(new, Some(Arc::new("new"))));
+        assert!(!slot.set(old, None) && !slot.is_current(old));
+        assert_eq!(slot.get().as_deref(), Some(&"new"));
+    }
 }

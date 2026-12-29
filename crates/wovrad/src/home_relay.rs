@@ -10,20 +10,24 @@
 //!
 //! The role of a daemon stays what it was launched as (`role.rs`). Choosing a Home that needs
 //! another role is recorded and reported as not active, never acted out.
+//!
+//! What was configured and whether it may be used are two things. Working offline takes away the
+//! second only: a relay stays in the settings and is not contacted until the user allows it.
 
 use crate::{
     DaemonRoleMode, EventBus,
-    m2_rpc::{M2HomeManager, map_net_err},
+    m2_rpc::{HomeLaunch, M2HomeManager, map_net_err},
     onboarding::{OnboardingState, clean_name, code_of, load_state, parse_args, update_state},
     role::load_remote_identity,
+    task_gate::TaskGate,
     v2_store::V2Store,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Debug,
     net::IpAddr,
     path::PathBuf,
@@ -33,14 +37,18 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 use wovra_client::WovraClient;
-use wovra_m1::{ErrorCode, M1Error, now_wall_ms, util::validate_id};
-use wovra_net::{
-    DeviceEntry, DevicePlatform, DeviceRole, HomeRuntime, NetError, PairedIdentity, PairingOffer,
-    QrPayloadV2, RelayLinkState, RouteSelector, SyncClient, SyncClientOptions, SyncOutcome, TicketPurpose,
-    is_host_port, pki::ed25519_pubkey_from_pem, security_code,
+use wovra_m1::{
+    ErrorCode, M1Error, now_wall_ms,
+    util::{sha256_hex, validate_id},
 };
+use wovra_net::{
+    DeviceEntry, DevicePlatform, DeviceRole, HomeRuntime, LOCAL_OPERATOR_DEVICE, NetError, Origin,
+    PairedIdentity, PairingOffer, QrPayloadV2, RelayLinkState, RouteSelector, SyncClient, SyncClientOptions,
+    SyncOutcome, TicketPurpose, is_host_port, pki::ed25519_pubkey_from_pem, relay_ca_roots, security_code,
+};
+use wovra_store::{HomeDeviceRecord, home_device_records};
 
 const MAX_CA_BYTES: usize = 64 * 1024;
 /// How long configuring a relay waits to tell whether it works.
@@ -49,6 +57,8 @@ const CONFIGURE_WAIT: Duration = Duration::from_secs(3);
 const OFFER_WAIT: Duration = Duration::from_secs(8);
 const LINK_CHECK: Duration = Duration::from_secs(1);
 const MAX_LINK_DELAY: Duration = Duration::from_secs(15);
+/// How long a connection that was replaced may take to end.
+const LINK_END: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeMode {
@@ -104,92 +114,9 @@ pub struct HomeModeRequest {
 
 // ---------------------------------------------------------------------------------- Addresses
 
-/// Where to connect: scheme, host and port, and nothing else.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Origin {
-    pub secure: bool,
-    /// Without brackets.
-    pub host: String,
-    pub port: u16,
-    scheme: String,
-}
-
-impl Origin {
-    /// Takes `secure` origins, and with `allow_loopback` also `plain` ones, but only to an IP
-    /// address of this computer: a name could be made to point elsewhere.
-    pub fn parse(url: &str, [secure, plain]: [&str; 2], allow_loopback: bool) -> Result<Self, M1Error> {
-        let bad = |why: &str| {
-            let text = format!("ERR_ENDPOINT_NOT_ALLOWED: {why}; use {secure}://host[:port]");
-            M1Error::new(ErrorCode::InvalidArgument, text)
-        };
-        let (scheme, rest) = url.split_once("://").ok_or_else(|| bad("the address has no scheme"))?;
-        let is_secure = scheme == secure;
-        if !is_secure && scheme != plain {
-            return Err(bad("the scheme is not supported"));
-        }
-        let rest = rest.strip_suffix('/').unwrap_or(rest);
-        if !rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b)) {
-            return Err(bad("the address may only name a host and a port"));
-        }
-        let (host, port) = match rest.strip_prefix('[') {
-            Some(v6) => {
-                let (host, port) = v6.split_once(']').ok_or_else(|| bad("the host is invalid"))?;
-                host.parse::<std::net::Ipv6Addr>().map_err(|_| bad("the host is invalid"))?;
-                let port = if port.is_empty() { None } else { port.strip_prefix(':').or(Some("")) };
-                (host, port)
-            }
-            None => rest.split_once(':').map_or((rest, None), |(h, p)| (h, Some(p))),
-        };
-        let port = match port {
-            None => [80, 443][usize::from(is_secure)],
-            Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
-                p.parse().ok().filter(|p| *p > 0).ok_or_else(|| bad("the port is invalid"))?
-            }
-            Some(_) => return Err(bad("the port is invalid")),
-        };
-        let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-        match ip {
-            Some(ip) if never_a_server(ip) => return Err(bad("this address cannot be a server")),
-            Some(_) => {}
-            // `127.1` or `0x7f000001` are no names, but some resolvers take them for addresses.
-            None if !is_host_name(host) => return Err(bad("the host is invalid")),
-            None => {}
-        }
-        if !is_secure && !ip.is_some_and(|ip| ip.is_loopback()) {
-            return Err(bad("unencrypted connections may not leave this computer"));
-        }
-        if !is_secure && !allow_loopback {
-            return Err(bad("unencrypted connections have to be allowed explicitly"));
-        }
-        Ok(Self { secure: is_secure, host: host.to_ascii_lowercase(), port, scheme: scheme.to_owned() })
-    }
-
-    /// `host[:port]` as in a `Host` header.
-    pub fn authority(&self) -> String {
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        if self.port == [80, 443][usize::from(self.secure)] { host } else { format!("{host}:{}", self.port) }
-    }
-
-    fn url(&self) -> String {
-        format!("{}://{}", self.scheme, self.authority())
-    }
-}
-
-/// Link-local addresses include the metadata services of cloud providers.
-fn never_a_server(ip: IpAddr) -> bool {
-    ip.is_unspecified()
-        || ip.is_multicast()
-        || match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
-            IpAddr::V6(v6) => v6.is_unicast_link_local(),
-        }
-}
-
-fn is_host_name(host: &str) -> bool {
-    host.len() <= 253
-        && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-'))
-        && !host.contains(':')
-        && host.rsplit('.').next().is_some_and(|last| !last.starts_with(|c: char| c.is_ascii_digit()))
+/// An address the rules of [`Origin`] allow.
+pub(crate) fn checked_origin(url: &str, schemes: [&str; 2], allow_loopback: bool) -> Result<Origin, M1Error> {
+    Origin::parse(url, schemes, allow_loopback).map_err(|e| M1Error::new(ErrorCode::InvalidArgument, e))
 }
 
 fn check_ca(pem: Option<&str>) -> Result<Option<String>, M1Error> {
@@ -199,15 +126,15 @@ fn check_ca(pem: Option<&str>) -> Result<Option<String>, M1Error> {
             "ERR_RELAY_CA_INVALID: this contains a private key; only the certificate is needed",
         ));
     }
-    if pem.len() > MAX_CA_BYTES || !pem.contains("-----BEGIN CERTIFICATE-----") {
-        return Err(invalid("ERR_RELAY_CA_INVALID: not a PEM certificate"));
+    if pem.len() > MAX_CA_BYTES || relay_ca_roots(pem).is_err() {
+        return Err(invalid("ERR_RELAY_CA_INVALID: not a list of X.509 certificates in PEM format"));
     }
     Ok(Some(pem.to_owned()))
 }
 
 impl RelaySettings {
     fn checked(url: &str, ca: Option<&str>, allow_insecure_loopback: bool) -> Result<Self, M1Error> {
-        let origin = Origin::parse(url.trim(), ["wss", "ws"], allow_insecure_loopback)?;
+        let origin = checked_origin(url.trim(), ["wss", "ws"], allow_insecure_loopback)?;
         Ok(Self {
             url: origin.url(),
             ca_pem: check_ca(ca)?,
@@ -227,12 +154,8 @@ impl RemoteHomeTarget {
         if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid("ERR_REMOTE_HOME_FINGERPRINT: name the SHA-256 of the Home's certificate"));
         }
-        if let Some(addr) = &self.lan_addr {
-            let ip =
-                addr.rsplit_once(':').and_then(|(h, _)| h.trim_matches(['[', ']']).parse::<IpAddr>().ok());
-            if !is_host_port(addr) || ip.is_some_and(|ip| never_a_server(ip.to_canonical())) {
-                return Err(invalid("ERR_ENDPOINT_NOT_ALLOWED: the local address has to be host:port"));
-            }
+        if self.lan_addr.as_deref().is_some_and(|a| !is_host_port(a)) {
+            return Err(invalid("ERR_ENDPOINT_NOT_ALLOWED: the local address has to be host:port"));
         }
         let relay = self
             .relay_url
@@ -253,6 +176,109 @@ impl RemoteHomeTarget {
             ..self
         })
     }
+}
+
+/// What the Home elsewhere said when this device last asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCheck {
+    /// Digest of the identity that was used. Another one has not been checked.
+    identity: String,
+    accepted: bool,
+}
+
+fn identity_digest(id: &PairedIdentity) -> String {
+    sha256_hex(format!("{}\n{}\n{}", id.workspace, id.home_cert_fp, id.client_cert_pem).as_bytes())
+}
+
+/// The Home elsewhere: who this device is there and by which routes it is reached. Everything
+/// that connects to it asks here, so nothing uses a route the settings do not show.
+pub(crate) struct RemoteHome {
+    store: Arc<V2Store>,
+    /// Written by pairing.
+    file: Option<PathBuf>,
+    workspace: String,
+}
+
+impl RemoteHome {
+    pub fn new(store: Arc<V2Store>, file: Option<PathBuf>, workspace: String) -> Self {
+        Self { store, file, workspace }
+    }
+
+    /// Whether this computer was paired with a Home elsewhere.
+    fn is_paired(&self) -> bool {
+        self.file.as_deref().is_some_and(|p| p.exists())
+    }
+
+    /// As it was handed out while pairing.
+    fn paired(&self) -> Result<PairedIdentity, M1Error> {
+        let file = self.file.as_deref().ok_or_else(|| {
+            invalid("ERR_REMOTE_HOME_IDENTITY: mode paired-remote needs WOVRA_REMOTE_HOME_IDENTITY")
+        })?;
+        load_remote_identity(file, &self.workspace)
+    }
+
+    /// The identity to connect with now. If the user never chose anything, the daemon was only
+    /// launched with an identity, and that says it all. After a reset nothing is chosen.
+    pub fn identity(&self) -> Result<PairedIdentity, M1Error> {
+        let state = load_state(&self.store)?;
+        match (state.home_mode, &state.remote) {
+            (None, None) => self.paired(),
+            _ => self.chosen(&state),
+        }
+    }
+
+    /// The same for questions that also make sense without a Home. One that is there and cannot
+    /// be used is still an error.
+    pub fn identity_if_any(&self) -> Result<Option<PairedIdentity>, M1Error> {
+        if self.file.is_none() {
+            return Ok(None);
+        }
+        match self.identity() {
+            Err(e) if needs_pairing(&e) || code_of(&e) == "ERR_REMOTE_HOME_NOT_CHOSEN" => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    /// The identity at the chosen Home with exactly the routes the user named. Its certificate has
+    /// to be the one the user named as well.
+    fn chosen(&self, state: &OnboardingState) -> Result<PairedIdentity, M1Error> {
+        let target = state
+            .remote
+            .as_ref()
+            .filter(|_| state.home_mode == Some(HomeMode::RemoteSelfHosted))
+            .ok_or_else(|| invalid("ERR_REMOTE_HOME_NOT_CHOSEN: name the Home to use"))?;
+        if !self.is_paired() {
+            return Err(invalid("ERR_REMOTE_HOME_NOT_PAIRED: pair this computer with the Home first"));
+        }
+        with_routes(self.paired()?, target)
+    }
+}
+
+fn with_routes(mut id: PairedIdentity, target: &RemoteHomeTarget) -> Result<PairedIdentity, M1Error> {
+    if !id.home_cert_fp.trim().eq_ignore_ascii_case(&target.home_cert_fp) {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            "ERR_REMOTE_HOME_FINGERPRINT: this computer is paired with a Home that has another certificate",
+        ));
+    }
+    if let Some(addr) = &target.lan_addr {
+        id.sync_addr = addr.clone();
+    }
+    id.relay = match (&target.relay_url, id.relay.take()) {
+        (None, _) => None,
+        (Some(url), Some(mut relay)) => {
+            relay.route.relay_url = url.clone();
+            relay.ca_pem = target.relay_ca_pem.clone();
+            relay.relay_only = target.lan_addr.is_none();
+            Some(relay)
+        }
+        (Some(_), None) => {
+            return Err(invalid(
+                "ERR_REMOTE_HOME_PAIR_AGAIN: this computer was paired without a relay and has no ticket for one; pair it again",
+            ));
+        }
+    };
+    Ok(id)
 }
 
 // -------------------------------------------------------------------------------------- Cloud
@@ -344,7 +370,8 @@ pub(crate) struct Parts {
     pub events: Arc<EventBus>,
     pub m2: Arc<M2HomeManager>,
     pub client: Arc<WovraClient>,
-    pub remote_identity: Option<PathBuf>,
+    pub remote: Arc<RemoteHome>,
+    pub gate: Arc<TaskGate>,
     /// For downloads from a Home elsewhere.
     pub staging: PathBuf,
     pub cloud: Arc<dyn CloudHomeConnector>,
@@ -356,6 +383,8 @@ pub struct HomeRelayManager {
     /// Held while the Home is configured, started or restarted.
     change: tokio::sync::Mutex<()>,
     link_stop: Mutex<Option<watch::Sender<bool>>>,
+    /// Held while one connection takes the place of another.
+    link_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     link: Arc<Mutex<RemoteLink>>,
     announced: Mutex<Option<Value>>,
     closing: AtomicBool,
@@ -367,17 +396,32 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl HomeRelayManager {
     pub(crate) fn new(p: Parts) -> Result<Self, M1Error> {
-        // Whoever starts the Home, it registers with the relay the user chose.
-        p.m2.set_relay(load_state(&p.store)?.relay.map(|r| r.for_home()));
+        let state = load_state(&p.store)?;
+        // Whoever starts the Home, it registers with the relay the user allowed. Before anything
+        // is chosen again after a reset, nothing is.
+        p.m2.set_relay(state.home_mode.and_then(|_| state.relay_in_use()));
+        p.m2.begin_elsewhere(is_elsewhere(state.home_mode));
         Ok(Self {
             role: p.m2.mode(),
             p,
             change: tokio::sync::Mutex::default(),
             link_stop: Mutex::default(),
+            link_task: tokio::sync::Mutex::default(),
             link: Arc::new(Mutex::new(RemoteLink::new("inactive"))),
             announced: Mutex::default(),
             closing: AtomicBool::new(false),
         })
+    }
+
+    /// After a reset no Home is chosen, here or elsewhere.
+    pub async fn forget_choice(&self) {
+        self.p.m2.set_elsewhere(false).await;
+        self.apply_link().await;
+    }
+
+    /// While this is held, no setting of the Home changes.
+    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.change.lock().await
     }
 
     pub fn is_closing(&self) -> bool {
@@ -387,17 +431,19 @@ impl HomeRelayManager {
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.stop_link();
+        self.p.m2.remote_sync().begin();
     }
 
     /// Brings back what was running before the daemon was started again.
     pub async fn resume(&self) {
-        self.apply_link();
+        self.apply_link().await;
         let _one = self.change.lock().await;
         let Ok(state) = load_state(&self.p.store) else { return };
-        let wanted = state.home_autostart && state.relay.is_some() && self.runs_home(&state).is_ok();
-        if wanted
+        if state.comes_back()
+            && self.role.may_run_home()
             && !self.is_closing()
-            && let Err(e) = self.p.m2.start_home(Some(start_params(&state))).await
+            && self.p.m2.launched().await.is_none()
+            && let Err(e) = self.p.m2.start_home(&launch_of(&state)).await
         {
             eprintln!("wovrad: the Home could not be started again: {}", e.code());
         }
@@ -406,7 +452,7 @@ impl HomeRelayManager {
     /// Notices what changed by itself.
     pub async fn tick(&self, refresh_devices: bool) {
         if refresh_devices && let Some(rt) = self.p.m2.running_runtime().await {
-            let _ = self.refresh_devices(&rt);
+            let _ = self.refresh_devices(Some(&rt));
         }
         let Ok(state) = load_state(&self.p.store) else { return };
         let (connection, error) = self.connection(&state, self.p.m2.running_runtime().await.as_deref());
@@ -429,11 +475,6 @@ impl HomeRelayManager {
             DaemonRoleMode::EmbeddedHome => DeviceRole::EmbeddedHome,
             DaemonRoleMode::PairedRemoteReplica => DeviceRole::PairedRemote,
         }
-    }
-
-    /// The mode that needs no decision, if there is one.
-    pub fn local_mode(&self) -> Option<HomeMode> {
-        self.role.may_run_home().then_some(HomeMode::LocalEmbedded)
     }
 
     pub fn choices(&self) -> Value {
@@ -473,7 +514,20 @@ impl HomeRelayManager {
                 ErrorCode::InvalidArgument,
                 "ERR_HOME_MODE_NEEDS_RELAUNCH: start Wovra in mode paired-remote with a state directory of its own",
             )),
-            Some(HomeMode::RemoteSelfHosted) => self.remote_identity(state).map(|_| ()),
+            Some(HomeMode::RemoteSelfHosted) => {
+                let digest = identity_digest(&self.p.remote.chosen(state)?);
+                match state.remote_check.as_ref().filter(|c| c.identity == digest) {
+                    Some(c) if c.accepted => Ok(()),
+                    Some(_) => Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        "ERR_DEVICE_REVOKED: the Home no longer accepts this computer; pair it again",
+                    )),
+                    None => Err(M1Error::new(
+                        ErrorCode::UpstreamUnavailable,
+                        "ERR_REMOTE_HOME_NOT_CONNECTED: the Home has not answered this computer yet",
+                    )),
+                }
+            }
             Some(HomeMode::CloudManaged) if self.p.cloud.trust_boundary().configured => Ok(()),
             Some(HomeMode::CloudManaged) => Err(cloud_not_configured()),
         }
@@ -487,7 +541,9 @@ impl HomeRelayManager {
         let code = code_of(&e);
         let name = match code.as_str() {
             "ERR_HOME_MODE_NEEDS_RELAUNCH" => "needs_relaunch",
-            "ERR_REMOTE_HOME_NOT_PAIRED" => "needs_pairing",
+            "ERR_REMOTE_HOME_NOT_PAIRED" | "ERR_REMOTE_HOME_PAIR_AGAIN" => "needs_pairing",
+            "ERR_REMOTE_HOME_NOT_CONNECTED" => "connecting",
+            "ERR_DEVICE_REVOKED" => "revoked",
             _ => "unavailable",
         };
         let requires = (name == "needs_relaunch").then(|| {
@@ -512,39 +568,31 @@ impl HomeRelayManager {
         }
     }
 
-    /// This device's identity at the chosen Home. Its certificate has to be the one the user named.
-    fn remote_identity(&self, state: &OnboardingState) -> Result<PairedIdentity, M1Error> {
-        let Some(target) = state.remote.as_ref() else {
-            return Err(invalid("ERR_REMOTE_HOME_NOT_CHOSEN: name the Home to use"));
-        };
-        let path =
-            self.p.remote_identity.as_deref().filter(|p| p.exists()).ok_or_else(|| {
-                invalid("ERR_REMOTE_HOME_NOT_PAIRED: pair this computer with the Home first")
-            })?;
-        let mut id = load_remote_identity(path, self.p.m2.workspace())?;
-        if !id.home_cert_fp.trim().eq_ignore_ascii_case(&target.home_cert_fp) {
-            return Err(M1Error::new(
-                ErrorCode::PolicyDenied,
-                "ERR_REMOTE_HOME_FINGERPRINT: this computer is paired with a Home that has another certificate",
-            ));
+    /// Gives the Home elsewhere a moment to accept or refuse this computer.
+    pub async fn wait_for_remote(&self) {
+        let until = Instant::now() + CONFIGURE_WAIT;
+        while !self.role.may_run_home() && lock(&self.link).state == "connecting" && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Some(addr) = &target.lan_addr {
-            id.sync_addr = addr.clone();
-        }
-        if let (Some(relay), Some(url)) = (&mut id.relay, &target.relay_url) {
-            relay.route.relay_url = url.clone();
-        }
-        Ok(id)
     }
 
     pub async fn set_mode(&self, a: HomeModeRequest) -> Result<(), M1Error> {
-        let _one = self.change.lock().await;
+        {
+            let _one = self.change.lock().await;
+            self.set_mode_locked(a).await?;
+        }
+        self.apply_link().await;
+        self.wait_for_remote().await;
+        Ok(())
+    }
+
+    async fn set_mode_locked(&self, a: HomeModeRequest) -> Result<(), M1Error> {
         let old = load_state(&self.p.store)?;
         if a.remote.is_some() && a.home_mode != HomeMode::RemoteSelfHosted {
             return Err(invalid("remote belongs to remote_self_hosted_home only"));
         }
         let mut new = old.clone();
-        new.home_mode = Some(a.home_mode);
+        (new.home_mode, new.current_step) = (Some(a.home_mode), 3);
         match a.home_mode {
             HomeMode::LocalEmbedded => {
                 if !self.role.may_run_home() {
@@ -553,13 +601,14 @@ impl HomeRelayManager {
                     ));
                 }
                 new.lan_access = a.lan_access.unwrap_or(old.lan_access);
-                if new.lan_access != old.lan_access
-                    && let Some(rt) = self.p.m2.running_runtime().await
-                {
-                    let relay = old.relay.as_ref().map(RelaySettings::for_home);
-                    let params = |s| Some(start_params(s));
-                    self.restart(&rt, [relay.clone(), relay], [params(&new), params(&old)]).await?;
+                let params = (new.lan_access != old.lan_access).then(|| start_params(&new));
+                self.p.m2.set_elsewhere(false).await;
+                let start = new.comes_back();
+                let done = self.reconfigure(&old, &new, params, start).await;
+                if done.is_err() {
+                    self.p.m2.set_elsewhere(is_elsewhere(old.home_mode)).await;
                 }
+                return done;
             }
             HomeMode::RemoteSelfHosted => {
                 let target = a
@@ -567,24 +616,19 @@ impl HomeRelayManager {
                     .or_else(|| old.remote.clone())
                     .ok_or_else(|| invalid("ERR_REMOTE_HOME_NOT_CHOSEN: name the Home to use"))?;
                 new.remote = Some(target.checked()?);
+                // Asked for again, a refusal is checked again.
+                new.remote_check = old.remote_check.clone().filter(|c| c.accepted);
                 if self.role.may_run_home() {
-                    // Tasks of this binding were decided here. Two Homes would disagree about them.
-                    let has_home = self.p.m2.home_dir().join("home.db").exists();
-                    if has_home || self.p.m2.running_runtime().await.is_some() {
-                        return Err(role_conflict(
-                            "this workspace already has a local Home; use another state directory for a remote one",
-                        ));
-                    }
+                    self.p.m2.leave_to_another_home().await?;
                 } else {
-                    match self.remote_identity(&new) {
-                        Err(e) if code_of(&e) != "ERR_REMOTE_HOME_NOT_PAIRED" => return Err(e),
+                    match self.p.remote.chosen(&new) {
+                        Err(e) if !needs_pairing(&e) => return Err(e),
                         _ => {}
                     }
                 }
             }
             HomeMode::CloudManaged => {
-                let cloud = Arc::clone(&self.p.cloud);
-                if !cloud.trust_boundary().configured {
+                if !self.p.cloud.trust_boundary().configured {
                     return Err(cloud_not_configured());
                 }
                 if !a.accept_trust_boundary {
@@ -593,41 +637,112 @@ impl HomeRelayManager {
                         "ERR_TRUST_BOUNDARY_NOT_ACCEPTED: the operator of a cloud Home can read its content; confirm that first",
                     ));
                 }
-                tokio::task::spawn_blocking(move || cloud.activate())
+                // The same rule as above, before anything outside learns about it.
+                if self.role.may_run_home() {
+                    self.p.m2.leave_to_another_home().await?;
+                } else if self.p.remote.is_paired() {
+                    return Err(role_conflict(
+                        "this computer is paired with another Home; use another state directory for a cloud Home",
+                    ));
+                }
+                let cloud = Arc::clone(&self.p.cloud);
+                let activated = tokio::task::spawn_blocking(move || cloud.activate())
                     .await
-                    .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))??;
+                    .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))
+                    .and_then(|r| r);
+                if let Err(e) = activated {
+                    self.p.m2.set_elsewhere(is_elsewhere(old.home_mode)).await;
+                    return Err(e);
+                }
             }
         }
-        update_state(&self.p.store, |s| {
-            (s.home_mode, s.remote, s.lan_access) = (new.home_mode, new.remote, new.lan_access);
-            s.current_step = 3;
-            Ok(())
-        })?;
-        self.apply_link();
-        Ok(())
+        new.completed = old.completed && self.check_active(&new).is_ok();
+        let saved = self.save(&new);
+        if saved.is_err() {
+            self.p.m2.set_elsewhere(is_elsewhere(old.home_mode)).await;
+        }
+        saved
     }
 
-    /// Starts the Home again with the first relay and parameters, or if that fails with the
-    /// second. Parameters of `None` are those it was started with before.
-    async fn restart(
+    /// Writes down what concerns the Home and leaves the account alone.
+    fn save(&self, new: &OnboardingState) -> Result<(), M1Error> {
+        update_state(&self.p.store, |s| {
+            s.take_home_from(new);
+            Ok(())
+        })
+    }
+
+    /// Replaces the settings of the local Home, which starts again if they concern it. While it is
+    /// busy nothing changes, and if it does not start it comes back as it was. `params` of `None`
+    /// are those it runs with.
+    async fn reconfigure(
         &self,
-        rt: &HomeRuntime,
-        [relay, old_relay]: [Option<(String, Option<String>)>; 2],
-        [params, old_params]: [Option<String>; 2],
+        old: &OnboardingState,
+        new: &OnboardingState,
+        params: Option<String>,
+        start: bool,
     ) -> Result<(), M1Error> {
-        if rt.list_m3_tasks(None).map_err(map_net_err)?.iter().any(|t| t.has_active_attempt) {
-            return Err(M1Error::new(
-                ErrorCode::PolicyDenied,
-                "ERR_ACTIVE_TASKS_RUNNING: the Home has to start again, but tasks are running on it",
-            ));
+        let m2 = &self.p.m2;
+        let is_changed = |running: &HomeLaunch| {
+            running.relay != new.relay_in_use() || params.as_ref().is_some_and(|p| *p != running.params)
+        };
+        let gate = match m2.launched().await {
+            Some(running) if is_changed(&running) => Some(self.p.gate.close_if_idle().await?),
+            _ => None,
+        };
+        let running = m2.launched().await;
+        let done = async {
+            // Written down first: a Home must never use a relay nobody can see in the settings.
+            self.save(new)?;
+            m2.set_relay(new.relay_in_use());
+            match &running {
+                Some(running) if is_changed(running) => {
+                    m2.stop_if_running().await;
+                    let params = params.clone().unwrap_or_else(|| running.params.clone());
+                    m2.start_home(&HomeLaunch { relay: new.relay_in_use(), params }).await
+                }
+                None if start => m2.start_home(&launch_of(new)).await,
+                _ => Ok(()),
+            }
         }
-        self.p.m2.stop_if_running().await;
-        self.p.m2.set_relay(relay);
-        if let Err(e) = self.p.m2.start_home(params).await {
-            self.p.m2.set_relay(old_relay);
-            let _ = self.p.m2.start_home(old_params).await;
-            return Err(e);
+        .await;
+        let done = match done {
+            Ok(()) => Ok(()),
+            Err(e) => self.roll_back(old, running.as_ref()).await.and(Err(e)),
+        };
+        if let Some(gate) = gate {
+            gate.open().await;
         }
+        done
+    }
+
+    async fn roll_back(&self, old: &OnboardingState, running: Option<&HomeLaunch>) -> Result<(), M1Error> {
+        let back = match running {
+            Some(launch) => self.p.m2.start_home(launch).await,
+            None => Ok(()),
+        };
+        self.p.m2.set_relay(old.relay_in_use());
+        self.save(old)?;
+        back.map_err(|e| {
+            let why = "ERR_HOME_STOPPED: the Home started neither with the new nor with the old settings";
+            M1Error::new(e.code(), format!("{why}: {}", e.message()))
+        })
+    }
+
+    /// Ends every way by which others reach this computer and forbids to open them again. The
+    /// relay stays in the settings.
+    pub async fn go_offline(&self) -> Result<(), M1Error> {
+        if !self.role.may_run_home() {
+            return Ok(());
+        }
+        let _one = self.change.lock().await;
+        let old = load_state(&self.p.store)?;
+        let mut new = old.clone();
+        new.home_mode = Some(HomeMode::LocalEmbedded);
+        (new.relay_enabled, new.home_autostart, new.lan_access) = (false, false, false);
+        let open = self.p.m2.running_runtime().await.is_some_and(|rt| is_reachable(rt.sync_addr()));
+        self.reconfigure(&old, &new, open.then(|| start_params(&new)), false).await?;
+        self.p.m2.set_elsewhere(false).await;
         Ok(())
     }
 
@@ -652,42 +767,9 @@ impl HomeRelayManager {
         let _one = self.change.lock().await;
         let old = load_state(&self.p.store)?;
         self.runs_home(&old)?;
-        let relay = a
-            .relay_url
-            .as_deref()
-            .map(|url| RelaySettings::checked(url, a.relay_ca_pem.as_deref(), a.allow_insecure_loopback))
-            .transpose()?;
-        let start = relay.is_some() && a.start_home;
-        let save = |relay: &Option<RelaySettings>, autostart: bool| {
-            update_state(&self.p.store, |s| {
-                (s.relay, s.home_autostart) = (relay.clone(), autostart);
-                Ok(())
-            })
-        };
-        let for_home = |r: &Option<RelaySettings>| r.as_ref().map(RelaySettings::for_home);
-        let running = self.p.m2.running_runtime().await;
-        // Written down first: a Home must never use a relay nobody can see in the settings.
-        save(&relay, start)?;
-        let done = match running {
-            Some(rt) if relay != old.relay => {
-                self.restart(&rt, [for_home(&relay), for_home(&old.relay)], [None, None]).await
-            }
-            Some(_) => Ok(()),
-            None => {
-                self.p.m2.set_relay(for_home(&relay));
-                match start {
-                    true => self.p.m2.start_home(Some(start_params(&old))).await.map(|_| ()),
-                    false => Ok(()),
-                }
-            }
-        };
-        if let Err(e) = done {
-            if self.p.m2.running_runtime().await.is_none() {
-                self.p.m2.set_relay(for_home(&old.relay));
-            }
-            save(&old.relay, old.home_autostart)?;
-            return Err(e);
-        }
+        let new = a.applied_to(&old)?;
+        let start = new.home_autostart && new.relay_in_use().is_some();
+        self.reconfigure(&old, &new, None, start).await?;
         if start {
             self.wait_for_relay(CONFIGURE_WAIT).await;
         }
@@ -728,7 +810,7 @@ impl HomeRelayManager {
             };
         }
         let lan = rt.is_some_and(|rt| is_reachable(rt.sync_addr()));
-        if state.relay.is_none() {
+        if state.relay_in_use().is_none() {
             return (if lan { "lan_ready" } else { "relay_unconfigured" }, None);
         }
         let Some((_, link)) = rt.and_then(HomeRuntime::relay_link) else {
@@ -768,6 +850,7 @@ impl HomeRelayManager {
             let (route, link) = link.map_or((None, None), |(r, l)| (Some(r.home_route_id), Some(l)));
             json!({
                 "url": r.url,
+                "enabled": state.relay_enabled,
                 "own_ca": r.ca_pem.is_some(),
                 "allow_insecure_loopback": r.allow_insecure_loopback,
                 "home_route_id": route,
@@ -776,8 +859,15 @@ impl HomeRelayManager {
             })
         });
         let remote = state.remote.as_ref().map(|t| {
+            // The routes that are really tried, or none.
+            let routes = self.p.remote.chosen(&state).ok().map(|id| {
+                let relay = id.relay.as_ref();
+                let lan = relay.is_none_or(|r| !r.relay_only).then_some(&id.sync_addr);
+                json!({ "lan": lan, "relay": relay.map(|r| &r.route.relay_url) })
+            });
             json!({
                 "target": t,
+                "routes": routes,
                 "security_code": security_code(&t.home_cert_fp),
                 "link": lock(&self.link).clone(),
             })
@@ -805,7 +895,7 @@ impl HomeRelayManager {
             let state = load_state(&self.p.store)?;
             self.runs_home(&state)?;
             if a.start_home && self.p.m2.running_runtime().await.is_none() {
-                self.p.m2.start_home(Some(start_params(&state))).await?;
+                self.p.m2.start_home(&launch_of(&state)).await?;
             }
             state
         };
@@ -863,13 +953,13 @@ impl HomeRelayManager {
             None if self.role.may_run_home() => None,
             None => self
                 .p
-                .remote_identity
-                .as_deref()
-                .and_then(|p| load_remote_identity(p, self.p.m2.workspace()).ok())
+                .remote
+                .paired()
+                .ok()
                 .and_then(|id| ed25519_pubkey_from_pem(&id.client_key_pem).ok())
                 .map(|k| URL_SAFE_NO_PAD.encode(k)),
         };
-        let addr = rt.map(|rt| rt.sync_addr().to_owned()).filter(|a| is_reachable(a));
+        let addr = rt.map(|rt| rt.sync_addr().to_owned()).filter(|a| is_reachable(a) && is_host_port(a));
         Ok(DeviceEntry {
             device_id: state.device_id.clone(),
             display_name: state.device_name.clone(),
@@ -891,20 +981,25 @@ impl HomeRelayManager {
         rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
     }
 
-    /// Writes down what the Home knows now: it forgets names and keys once a pairing is done.
-    fn refresh_devices(&self, rt: &HomeRuntime) -> Result<(), M1Error> {
+    /// Writes down what the Home knows now, also if it is stopped: its own records count, and they
+    /// name every device with its key.
+    fn refresh_devices(&self, rt: Option<&HomeRuntime>) -> Result<(), M1Error> {
         let mut known: HashMap<String, DeviceEntry> =
             self.stored_devices()?.into_iter().map(|d| (d.device_id.clone(), d)).collect();
-        let tickets: HashMap<String, String> =
-            rt.relay_device_tickets().map_err(map_net_err)?.into_iter().collect();
-        let details = rt.paired_device_details();
-        let devices = rt.status(true).map_err(map_net_err)?.devices;
+        let (records, connected) = match rt {
+            Some(rt) => {
+                let devices = rt.status(true).map_err(map_net_err)?.devices;
+                let connected = devices.into_iter().filter(|d| d.connected).map(|d| d.device_id).collect();
+                (rt.device_records().map_err(map_net_err)?, connected)
+            }
+            None => (self.records_on_disk()?, HashSet::new()),
+        };
         let mut changed = vec![];
-        for d in devices.into_iter().filter(|d| !d.is_local_operator) {
-            let old = known.remove(&d.device_id);
+        for r in records.into_iter().filter(|r| r.device_id != LOCAL_OPERATOR_DEVICE) {
+            let old = known.remove(&r.device_id);
             let mut e = old.clone().unwrap_or_else(|| DeviceEntry {
-                device_id: d.device_id.clone(),
-                display_name: d.device_id.clone(),
+                device_id: r.device_id.clone(),
+                display_name: r.device_id.clone(),
                 platform: DevicePlatform::Unknown,
                 role: DeviceRole::PairedRemote,
                 online: false,
@@ -914,20 +1009,17 @@ impl HomeRelayManager {
                 ed25519_pubkey: None,
                 revoked: false,
             });
-            if let Some(p) = details.iter().find(|p| p.device_id == d.device_id) {
-                let name = clean_name(&p.device_name);
-                if !name.is_empty() {
-                    (e.platform, e.role) = kind_from_name(&name);
-                    e.display_name = name;
-                }
-                e.ed25519_pubkey = Some(p.ed25519_pubkey.clone());
+            if let Some(name) = r.name.map(|n| clean_name(&n)).filter(|n| !n.is_empty()) {
+                (e.platform, e.role) = kind_from_name(&name);
+                e.display_name = name;
             }
-            e.revoked = d.revoked;
-            e.online = d.connected && !d.revoked;
+            e.ed25519_pubkey = r.ed25519_pubkey.or(e.ed25519_pubkey);
+            e.revoked = r.revoked;
+            e.online = !r.revoked && connected.contains(&r.device_id);
             if e.online {
                 e.last_seen_ms = Some(now_wall_ms());
             }
-            e.relay_ticket_id = tickets.get(&d.device_id).filter(|_| !d.revoked).cloned();
+            e.relay_ticket_id = r.relay_ticket_id.filter(|_| !r.revoked);
             if old.as_ref() != Some(&e) {
                 changed.push(e);
             }
@@ -946,60 +1038,78 @@ impl HomeRelayManager {
         })
     }
 
+    fn records_on_disk(&self) -> Result<Vec<HomeDeviceRecord>, M1Error> {
+        let records = home_device_records(self.p.m2.home_dir());
+        Ok(records.map_err(|e| map_net_err(e.into()))?.unwrap_or_default())
+    }
+
     pub async fn paired_devices(&self) -> Result<Vec<DeviceEntry>, M1Error> {
         let rt = self.p.m2.running_runtime().await;
-        if let Some(rt) = &rt {
-            self.refresh_devices(rt)?;
+        if self.role.may_run_home() {
+            self.refresh_devices(rt.as_deref())?;
         }
-        let mut devices = self.stored_devices()?;
-        if rt.is_none() {
-            devices.iter_mut().for_each(|d| d.online = false);
-        }
-        Ok(devices)
+        self.stored_devices()
+    }
+
+    /// Whether this daemon decides which devices are paired.
+    pub fn decides_about_devices(&self) -> bool {
+        self.role.may_run_home()
     }
 
     /// Ends every access of one device: its session at the Home and its route at the relay.
-    /// `None` if it is not paired here.
+    /// `None` if the records of the Home do not contain it.
     pub async fn revoke_paired(&self, device_id: &str) -> Result<Option<RevokedAtHome>, M1Error> {
         if !self.role.may_run_home() {
             return Ok(None);
         }
         let _one = self.change.lock().await;
-        let running = self.p.m2.running_runtime().await;
-        if running.is_none() && !self.stored_devices()?.iter().any(|d| d.device_id == device_id) {
+        if let Some(rt) = self.p.m2.running_runtime().await {
+            return self.revoke_at(&rt, device_id).await;
+        }
+        if !self.records_on_disk()?.iter().any(|d| d.device_id == device_id) {
             return Ok(None);
         }
-        // A stopped Home has to learn it too, or the device is let in at its next start.
-        let borrowed = running.is_none();
-        if borrowed {
-            self.p.m2.start_home(Some("{}".into())).await?;
-        }
-        let out = match self.p.m2.running_runtime().await {
-            Some(rt) => {
-                if borrowed && rt.relay_link().is_some() {
+        // A stopped Home has to learn it too, or the device is let in at its next start. It runs
+        // for this alone and takes on nothing else.
+        let gate = self.p.gate.close_if_idle().await?;
+        let relay = load_state(&self.p.store)?.relay_in_use();
+        let started = self.p.m2.start_home(&HomeLaunch { relay, params: "{}".into() }).await;
+        let out = match (started, self.p.m2.running_runtime().await) {
+            (Err(e), _) => Err(e),
+            (_, None) => Err(M1Error::new(ErrorCode::Internal, "the Home did not start")),
+            (_, Some(rt)) => {
+                if rt.relay_link().is_some() {
                     self.wait_for_relay(CONFIGURE_WAIT).await;
                 }
                 self.revoke_at(&rt, device_id).await
             }
-            None => Err(M1Error::new(ErrorCode::Internal, "the Home did not start")),
         };
-        if borrowed {
-            self.p.m2.stop_if_running().await;
-        }
+        self.p.m2.stop_if_running().await;
+        gate.open().await;
         out
     }
 
+    /// Tells the relay again which devices were revoked. `None` if there is none any more, and
+    /// with it no route.
+    pub async fn sync_relay(&self) -> Option<Result<(), M1Error>> {
+        let used = load_state(&self.p.store).ok()?.relay.is_some();
+        let rt = self.p.m2.running_runtime().await.filter(|rt| rt.relay_link().is_some());
+        let unavailable = "ERR_RELAY_UNAVAILABLE: the relay is not connected";
+        match rt {
+            Some(rt) => Some(rt.sync_relay().await.map_err(map_net_err)),
+            None => used.then(|| Err(M1Error::new(ErrorCode::UpstreamUnavailable, unavailable))),
+        }
+    }
+
     async fn revoke_at(&self, rt: &HomeRuntime, device_id: &str) -> Result<Option<RevokedAtHome>, M1Error> {
-        let known = rt.status(true).map_err(map_net_err)?.devices;
-        let Some(device) = known.iter().find(|d| d.device_id == device_id && !d.is_local_operator) else {
-            return Ok(None);
-        };
-        let tickets = rt.relay_device_tickets().map_err(map_net_err)?;
-        let ticket = tickets.into_iter().find(|(d, _)| d == device_id).map(|(_, t)| t);
+        let known = rt.device_records().map_err(map_net_err)?;
+        let device =
+            known.into_iter().find(|d| d.device_id == device_id && device_id != LOCAL_OPERATOR_DEVICE);
+        let Some(device) = device else { return Ok(None) };
         if !device.revoked {
             rt.revoke_device(device_id).map_err(map_net_err)?;
         }
-        self.refresh_devices(rt)?;
+        self.refresh_devices(Some(rt))?;
         // The Home refuses the device from here on. The relay hears about it right away as well,
         // or else as soon as it is back.
         let (cut, error) = match rt.relay_link() {
@@ -1011,7 +1121,7 @@ impl HomeRelayManager {
         };
         Ok(Some(RevokedAtHome {
             policy_generation: rt.status(true).map_err(map_net_err)?.policy_generation,
-            relay_ticket_id: ticket,
+            relay_ticket_id: device.relay_ticket_id,
             relay_route_revoked: cut,
             relay_error: error,
         }))
@@ -1023,14 +1133,23 @@ impl HomeRelayManager {
         if let Some(stop) = lock(&self.link_stop).take() {
             let _ = stop.send(true);
         }
-        self.p.m2.set_remote_sync(None);
     }
 
     /// Connects to the chosen Home elsewhere, or ends that connection if there is none any more.
-    pub fn apply_link(&self) {
+    /// The connection before it has ended when the next one begins.
+    pub async fn apply_link(&self) {
+        let mut running = self.link_task.lock().await;
         self.stop_link();
+        // From here on the old connection can no longer put itself or its state in place.
+        let version = self.p.m2.remote_sync().begin();
+        *lock(&self.link) = RemoteLink::new("inactive");
+        if let Some(mut old) = running.take()
+            && tokio::time::timeout(LINK_END, &mut old).await.is_err()
+        {
+            old.abort();
+            let _ = old.await;
+        }
         let set = |l: RemoteLink| *lock(&self.link) = l;
-        set(RemoteLink::new("inactive"));
         if self.role.may_run_home() || self.is_closing() {
             return;
         }
@@ -1038,27 +1157,28 @@ impl HomeRelayManager {
         if state.home_mode != Some(HomeMode::RemoteSelfHosted) {
             return;
         }
-        let identity = match self.remote_identity(&state) {
+        let identity = match self.p.remote.chosen(&state) {
             Ok(id) => id,
-            Err(e) if code_of(&e) == "ERR_REMOTE_HOME_NOT_PAIRED" => {
+            Err(e) if needs_pairing(&e) => {
                 return set(RemoteLink::failed("pairing_required", code_of(&e)));
             }
             Err(e) => return set(RemoteLink::failed("error", code_of(&e))),
         };
-        let ca = state.remote.and_then(|t| t.relay_ca_pem);
-        let routes = match identity
-            .relay
-            .clone()
-            .map(|c| RouteSelector::configured(c, TicketPurpose::DeviceStream, ca))
-            .transpose()
-        {
+        let routes =
+            identity.relay.clone().map(|c| RouteSelector::configured(c, TicketPurpose::DeviceStream, None));
+        let routes = match routes.transpose() {
             Ok(r) => r.map(Arc::new),
             Err(_) => return set(RemoteLink::failed("error", "ERR_ENDPOINT_NOT_ALLOWED".into())),
         };
         set(RemoteLink::new("connecting"));
         let (stop, stopped) = watch::channel(false);
         *lock(&self.link_stop) = Some(stop);
+        if self.is_closing() {
+            self.stop_link();
+        }
         let task = LinkTask {
+            version,
+            store: Arc::clone(&self.p.store),
             m2: Arc::clone(&self.p.m2),
             client: Arc::clone(&self.p.client),
             events: Arc::clone(&self.p.events),
@@ -1068,12 +1188,15 @@ impl HomeRelayManager {
             routes,
             stopped,
         };
-        tokio::spawn(task.run());
+        *running = Some(tokio::spawn(task.run()));
     }
 }
 
 /// Keeps this device connected to its Home. Never decides anything while that is away.
 struct LinkTask {
+    /// Of the shared connection. Once there is a later one, this task changes nothing any more.
+    version: u64,
+    store: Arc<V2Store>,
     m2: Arc<M2HomeManager>,
     client: Arc<WovraClient>,
     events: Arc<EventBus>,
@@ -1101,14 +1224,32 @@ impl LinkTask {
     }
 
     fn set(&self, new: RemoteLink) {
-        // Checked under the lock: whoever stops this task writes the state afterwards.
+        // Checked under the lock: whoever replaces this task writes the state afterwards.
         let mut link = lock(&self.link);
-        if *self.stopped.borrow() || self.stopped.has_changed().is_err() || *link == new {
+        if !self.m2.remote_sync().is_current(self.version) || *link == new {
             return;
         }
         *link = new.clone();
         drop(link);
         self.events.emit("home.remote_link", json!(new));
+    }
+
+    /// Writes down whether the Home accepts this computer. One that does not is no Home to finish
+    /// the first steps with.
+    fn record(&self, accepted: bool) {
+        let check = RemoteCheck { identity: identity_digest(&self.identity), accepted };
+        let changed = update_state(&self.store, |s| {
+            let current = self.m2.remote_sync().is_current(self.version);
+            if !current || s.remote_check.as_ref() == Some(&check) {
+                return Ok(false);
+            }
+            s.remote_check = Some(check);
+            s.completed &= accepted;
+            Ok(true)
+        });
+        if let (Ok(true), Ok(state)) = (changed, load_state(&self.store)) {
+            self.events.emit("onboarding.changed", state.summary());
+        }
     }
 
     async fn connect(&mut self) -> Option<Arc<SyncClient>> {
@@ -1119,7 +1260,11 @@ impl LinkTask {
             let (client, id) = (Arc::clone(&self.client), self.identity.clone());
             match SyncClient::connect_with_options(client, id, "main".into(), options).await {
                 Ok(sync) => {
-                    self.m2.set_remote_sync(Some(Arc::clone(&sync)));
+                    if !self.m2.remote_sync().set(self.version, Some(Arc::clone(&sync))) {
+                        sync.shutdown().await;
+                        return None;
+                    }
+                    self.record(true);
                     return Some(sync);
                 }
                 Err(e) if self.is_final(&e) => return None,
@@ -1137,8 +1282,9 @@ impl LinkTask {
         let refused = matches!(e, NetError::Network(why) if why.contains("CertificateRevoked"));
         match e {
             _ if refused || matches!(e, NetError::DeviceRevoked(_)) => {
+                self.record(false);
                 self.set(RemoteLink::failed("revoked", "ERR_DEVICE_REVOKED".into()));
-                self.m2.set_remote_sync(None);
+                self.m2.remote_sync().set(self.version, None);
                 return true;
             }
             NetError::TlsUntrusted(_) => self.set(RemoteLink::failed("error", "ERR_TLS_UNTRUSTED".into())),
@@ -1185,6 +1331,18 @@ fn start_params(state: &OnboardingState) -> String {
     if state.lan_access { json!({ "bind_host": "0.0.0.0" }).to_string() } else { "{}".into() }
 }
 
+fn launch_of(state: &OnboardingState) -> HomeLaunch {
+    HomeLaunch { relay: state.relay_in_use(), params: start_params(state) }
+}
+
+fn is_elsewhere(mode: Option<HomeMode>) -> bool {
+    mode.is_some_and(|m| m != HomeMode::LocalEmbedded)
+}
+
+fn needs_pairing(e: &M1Error) -> bool {
+    matches!(code_of(e).as_str(), "ERR_REMOTE_HOME_NOT_PAIRED" | "ERR_REMOTE_HOME_PAIR_AGAIN")
+}
+
 /// Whether another computer could connect to `addr`.
 fn is_reachable(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h).trim_matches(['[', ']']);
@@ -1224,18 +1382,68 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Tells `null`, which removes a value, from a field that is not there, which leaves it.
+fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
+/// A change. What is missing stays as it is, and one that names nothing is an error.
+#[derive(Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 struct ConfigureRelayArgs {
-    /// `null` stops using a relay.
-    relay_url: Option<String>,
-    #[serde(default)]
-    relay_ca_pem: Option<String>,
-    #[serde(default)]
-    allow_insecure_loopback: bool,
-    /// Starts the Home now and whenever the daemon starts.
-    #[serde(default = "yes")]
-    start_home: bool,
+    /// `null` forgets the relay.
+    #[serde(deserialize_with = "given")]
+    relay_url: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    relay_ca_pem: Option<Option<String>>,
+    allow_insecure_loopback: Option<bool>,
+    /// Whether the relay may be used. Default: yes if one is named.
+    enabled: Option<bool>,
+    /// Starts the Home now and whenever the daemon starts. Default: yes if one is named or enabled.
+    start_home: Option<bool>,
+}
+
+impl ConfigureRelayArgs {
+    fn applied_to(self, old: &OnboardingState) -> Result<OnboardingState, M1Error> {
+        if self == Self::default() {
+            return Err(invalid("ERR_RELAY_SETTINGS_MISSING: name relay_url, or null to remove the relay"));
+        }
+        let mut new = old.clone();
+        let touches_relay = self.relay_ca_pem.is_some() || self.allow_insecure_loopback.is_some();
+        match (&self.relay_url, &old.relay) {
+            (Some(None), _) => {
+                if self.enabled == Some(true) || matches!(self.relay_ca_pem, Some(Some(_))) {
+                    return Err(invalid("ERR_RELAY_SETTINGS_CONFLICT: a relay cannot be removed and used"));
+                }
+                (new.relay, new.relay_enabled, new.home_autostart) = (None, false, false);
+                return Ok(new);
+            }
+            (None, None) => {
+                return Err(invalid("ERR_RELAY_SETTINGS_MISSING: there is no relay yet; name relay_url"));
+            }
+            (Some(Some(url)), saved) => {
+                // The certificate and the consent belong to one relay and not to the next one.
+                let same = saved.as_ref().filter(|s| s.url == url.trim().trim_end_matches('/'));
+                new.relay = Some(self.checked(url, same)?);
+            }
+            (None, Some(saved)) if touches_relay => new.relay = Some(self.checked(&saved.url, Some(saved))?),
+            (None, Some(_)) => {}
+        }
+        new.relay_enabled = self.enabled.unwrap_or(old.relay_enabled || self.relay_url.is_some());
+        let named = self.relay_url.is_some() || self.enabled == Some(true);
+        new.home_autostart = new.relay_enabled && self.start_home.unwrap_or(named || old.home_autostart);
+        Ok(new)
+    }
+
+    fn checked(&self, url: &str, saved: Option<&RelaySettings>) -> Result<RelaySettings, M1Error> {
+        let ca = match &self.relay_ca_pem {
+            Some(ca) => ca.as_deref(),
+            None => saved.and_then(|s| s.ca_pem.as_deref()),
+        };
+        let plain =
+            self.allow_insecure_loopback.unwrap_or_else(|| saved.is_some_and(|s| s.allow_insecure_loopback));
+        RelaySettings::checked(url, ca, plain)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1250,61 +1458,97 @@ struct PairingPayloadArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wovra_net::{RelayCredential, RelayRoute};
 
     #[test]
-    fn origins_name_a_server_and_nothing_else() {
-        let parse = |u, l| Origin::parse(u, ["wss", "ws"], l);
-        assert_eq!(parse("wss://Relay.example.com/", false).unwrap().url(), "wss://relay.example.com");
-        assert_eq!(parse("wss://10.0.0.5:8443", false).unwrap().url(), "wss://10.0.0.5:8443");
-        assert_eq!(parse("wss://[fd00::1]:8443", false).unwrap().url(), "wss://[fd00::1]:8443");
-        assert_eq!(parse("ws://127.0.0.1:9000", true).unwrap().url(), "ws://127.0.0.1:9000");
-        assert_eq!(parse("ws://[::1]:9000", true).unwrap().port, 9000);
-        assert!(parse("ws://127.0.0.1:9000", false).is_err(), "has to be allowed");
-        for bad in [
-            "",
-            "relay.example.com",
-            "https://relay.example.com",
-            "ws://relay.example.com",
-            "ws://localhost:1",
-            "ws://10.0.0.5:1",
-            "wss://",
-            "wss://user@relay.example.com",
-            "wss://user:pw@relay.example.com",
-            "wss://relay.example.com/path",
-            "wss://relay.example.com?x=1",
-            "wss://relay.example.com#x",
-            "wss://relay.example.com:0",
-            "wss://relay.example.com:99999",
-            "wss://relay.example.com:",
-            "wss://relay.example.com:+1",
-            "wss://0.0.0.0",
-            "wss://169.254.169.254",
-            "wss://[fe80::1]",
-            "wss://[::]",
-            "wss://224.0.0.1",
-            "wss://127.1",
-            "wss://2130706433",
-            "wss://0x7f000001",
-            "wss://a..b",
-            "wss://[::1",
-            "wss://[::1]x",
-            "wss://relay.example.com\r\nX: y",
-            "ws://127.0.0.1.evil.com",
-            "wss://[::ffff:169.254.169.254]",
-        ] {
-            let e = parse(bad, true).expect_err(bad);
-            assert_eq!(code_of(&e), "ERR_ENDPOINT_NOT_ALLOWED", "{bad}");
+    fn a_relay_certificate_is_no_place_for_a_key() {
+        assert!(check_ca(Some(" ")).unwrap().is_none());
+        let fake = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----";
+        for bad in ["x", fake, "-----BEGIN PRIVATE KEY-----"] {
+            assert_eq!(code_of(&check_ca(Some(bad)).unwrap_err()), "ERR_RELAY_CA_INVALID", "{bad}");
         }
     }
 
     #[test]
-    fn a_relay_certificate_is_no_place_for_a_key() {
-        let cert = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----";
-        assert_eq!(check_ca(Some(cert)).unwrap().as_deref(), Some(cert));
-        assert!(check_ca(Some(" ")).unwrap().is_none());
-        for bad in ["x".to_owned(), format!("{cert}\n-----BEGIN PRIVATE KEY-----"), cert.repeat(2000)] {
-            assert_eq!(code_of(&check_ca(Some(&bad)).unwrap_err()), "ERR_RELAY_CA_INVALID");
+    fn a_relay_setting_that_is_not_named_stays() {
+        let old = OnboardingState::default();
+        let apply = |json: &str, to: &OnboardingState| {
+            serde_json::from_str::<ConfigureRelayArgs>(json).unwrap().applied_to(to)
+        };
+        let code = |r: Result<OnboardingState, M1Error>| code_of(&r.err().unwrap());
+        assert_eq!(code(apply("{}", &old)), "ERR_RELAY_SETTINGS_MISSING");
+        assert_eq!(code(apply(r#"{"enabled":true}"#, &old)), "ERR_RELAY_SETTINGS_MISSING");
+        let on = apply(r#"{"relay_url":"wss://r.example/"}"#, &old).unwrap();
+        assert!(on.relay_enabled && on.home_autostart);
+        assert_eq!(on.relay.as_ref().unwrap().url, "wss://r.example");
+        assert_eq!(code(apply("{}", &on)), "ERR_RELAY_SETTINGS_MISSING");
+        assert_eq!(code(apply(r#"{"relay_ca_pem":"x"}"#, &on)), "ERR_RELAY_CA_INVALID");
+        assert_eq!(code(apply(r#"{"relay_url":null,"enabled":true}"#, &on)), "ERR_RELAY_SETTINGS_CONFLICT");
+
+        let off = apply(r#"{"enabled":false}"#, &on).unwrap();
+        assert!(off.relay == on.relay && !off.home_autostart && off.relay_in_use().is_none());
+        let again = apply(r#"{"enabled":true}"#, &off).unwrap();
+        assert!(again.home_autostart && again.relay_in_use().is_some());
+        let manual = apply(r#"{"start_home":false}"#, &on).unwrap();
+        assert!(manual.relay_enabled && !manual.home_autostart);
+        let gone = apply(r#"{"relay_url":null}"#, &on).unwrap();
+        assert!(gone.relay.is_none() && !gone.relay_enabled && !gone.home_autostart);
+
+        // Consent to an unencrypted relay on this computer does not pass on to another one.
+        let plain = r#"{"relay_url":"ws://127.0.0.1:9","allow_insecure_loopback":true}"#;
+        let plain = apply(plain, &old).unwrap();
+        assert!(apply(r#"{"relay_url":"ws://127.0.0.1:9"}"#, &plain).is_ok());
+        assert_eq!(code(apply(r#"{"relay_url":"ws://127.0.0.1:8"}"#, &plain)), "ERR_ENDPOINT_NOT_ALLOWED");
+    }
+
+    #[test]
+    fn only_the_routes_the_user_named_are_used() {
+        let relay = |url: &str| {
+            let route = RelayRoute { relay_url: url.into(), home_route_id: "0".repeat(64) };
+            Some(RelayCredential::new(route, "ticket".into()))
+        };
+        let id = |relay| PairedIdentity {
+            workspace: "w1".into(),
+            device_id: "me".into(),
+            home_cert_pem: String::new(),
+            client_cert_pem: String::new(),
+            client_key_pem: String::new(),
+            sync_addr: "10.0.0.1:1".into(),
+            home_cert_fp: "AB".repeat(32),
+            relay,
+        };
+        let to = |lan: Option<&str>, url: Option<&str>| RemoteHomeTarget {
+            device_id: "home".into(),
+            display_name: None,
+            lan_addr: lan.map(Into::into),
+            relay_url: url.map(Into::into),
+            relay_ca_pem: url.map(|_| "ca".into()),
+            allow_insecure_loopback: false,
+            home_cert_fp: "ab".repeat(32),
+        };
+        let (lan, url) = (Some("10.0.0.2:2"), Some("wss://new.example"));
+        let only_lan = with_routes(id(relay("wss://old.example")), &to(lan, None)).unwrap();
+        assert!(
+            only_lan.relay.is_none() && only_lan.sync_addr == "10.0.0.2:2",
+            "the old relay is still used"
+        );
+        let only_relay = with_routes(id(relay("wss://old.example")), &to(None, url)).unwrap().relay.unwrap();
+        assert!(only_relay.relay_only, "the old local address is still tried");
+        assert_eq!(
+            (only_relay.route.relay_url.as_str(), only_relay.ca_pem.as_deref()),
+            (url.unwrap(), Some("ca"))
+        );
+        assert!(
+            !with_routes(id(relay("wss://old.example")), &to(lan, url)).unwrap().relay.unwrap().relay_only
+        );
+        // Paired before there was a relay: no ticket, and nothing else is tried in its place.
+        for t in [to(None, url), to(lan, url)] {
+            let e = with_routes(id(None), &t).unwrap_err();
+            assert_eq!(code_of(&e), "ERR_REMOTE_HOME_PAIR_AGAIN");
         }
+        assert!(with_routes(id(None), &to(lan, None)).is_ok());
+        let other = RemoteHomeTarget { home_cert_fp: "cd".repeat(32), ..to(lan, None) };
+        assert_eq!(code_of(&with_routes(id(None), &other).unwrap_err()), "ERR_REMOTE_HOME_FINGERPRINT");
     }
 
     #[test]

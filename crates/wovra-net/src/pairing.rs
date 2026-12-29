@@ -15,6 +15,7 @@ use crate::relay_transport::{RelayCredential, RouteSelector, Transport};
 use crate::{
     error::{NetError, Result},
     http1::{MAX_PAIRING_BODY_BYTES, send_http_request},
+    origin::is_host_port,
     pki::{
         constant_time_eq, ed25519_pubkey_from_pem, ed25519_sign_pem, generate_client_keypair_and_csr,
         pairing_client_config, random_bytes, server_name_for_addr,
@@ -64,6 +65,9 @@ impl QrPairingPayload {
             || self.token.trim().is_empty()
         {
             return Err(NetError::PairingFailed("incomplete pairing QR payload".into()));
+        }
+        if !is_host_port(&self.pairing_addr) || !is_host_port(&self.sync_addr) {
+            return Err(NetError::PairingFailed("invalid address in pairing QR".into()));
         }
         let fp = self.home_cert_fp.trim();
         if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -119,7 +123,7 @@ impl QrPayloadV2 {
             .relay
             .clone()
             .zip(self.pairing_route_ticket.clone())
-            .map(|(route, ticket)| RelayCredential { route, ticket })
+            .map(|(route, ticket)| RelayCredential::new(route, ticket))
     }
 
     fn direct(&self) -> QrPairingPayload {
@@ -712,10 +716,12 @@ async fn finish_with_transport(
                 {
                     return Err(NetError::PairingFailed("approved relay differs from the pairing QR".into()));
                 }
-                let relay =
-                    parsed.relay.as_ref().or(scanned).zip(parsed.device_route_ticket.as_ref()).map(
-                        |(route, ticket)| RelayCredential { route: route.clone(), ticket: ticket.clone() },
-                    );
+                let relay = parsed
+                    .relay
+                    .as_ref()
+                    .or(scanned)
+                    .zip(parsed.device_route_ticket.as_ref())
+                    .map(|(route, ticket)| RelayCredential::new(route.clone(), ticket.clone()));
                 return Ok(PairedCredentialsV2 {
                     device_route_ticket: parsed.device_route_ticket.clone(),
                     identity: PairedIdentity {

@@ -6,7 +6,7 @@
 //! Supports BOTH a local Home (`m2.home.start`) AND a remote always-on VPS Home (`execute_enabled = false`)
 //! configured via `WOVRA_REMOTE_HOME_IDENTITY` over authenticated mTLS 1.3 (P0-2).
 
-use crate::{m2_rpc::M2HomeManager, role::load_remote_identity};
+use crate::{home_relay::RemoteHome, m2_rpc::M2HomeManager};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -86,7 +86,7 @@ pub(crate) type MergeStageHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct M3Manager {
     m2: Arc<M2HomeManager>,
     workspace_dir: Option<PathBuf>,
-    remote_home_path: Option<PathBuf>,
+    remote_home: Arc<RemoteHome>,
     backups_dir: PathBuf,
     backups_index: Mutex<Vec<BackupIndexEntry>>,
     last_drills: Mutex<Option<DrillsReport>>,
@@ -101,14 +101,14 @@ impl M3Manager {
         state_root: &Path,
         workspace_dir: Option<PathBuf>,
         draining_for_update: Arc<AtomicBool>,
-        remote_home_path: Option<PathBuf>,
+        remote_home: Arc<RemoteHome>,
     ) -> Self {
         let backups_dir = state_root.join("backups");
         let index = load_backups_index(&backups_dir);
         Self {
             m2,
             workspace_dir,
-            remote_home_path,
+            remote_home,
             backups_dir,
             backups_index: Mutex::new(index),
             last_drills: Mutex::new(None),
@@ -169,20 +169,15 @@ impl M3Manager {
         Ok(())
     }
 
-    /// Loads the identity at the remote Home (`WOVRA_REMOTE_HOME_IDENTITY`) for a paired replica,
-    /// so that the desktop can dispatch to and inspect it (P0-2). A machine that runs its own
-    /// Home has none. An identity that cannot be used is an error, never "no Home".
+    /// The identity at the remote Home (`WOVRA_REMOTE_HOME_IDENTITY`) for a paired replica, with
+    /// the routes the user chose, so that the desktop can dispatch to and inspect it (P0-2). A
+    /// machine that runs its own Home has none. An identity that cannot be used is an error, never
+    /// "no Home".
     fn remote_home_identity(&self) -> Result<Option<PairedIdentity>, M1Error> {
         if self.m2.mode().may_run_home() {
             return Ok(None);
         }
-        let path = self.remote_home_path.as_ref().ok_or_else(|| {
-            M1Error::new(
-                ErrorCode::InvalidArgument,
-                "ERR_REMOTE_HOME_IDENTITY: mode paired-remote needs WOVRA_REMOTE_HOME_IDENTITY",
-            )
-        })?;
-        load_remote_identity(path, self.m2.workspace()).map(Some)
+        self.remote_home.identity().map(Some)
     }
 
     /// Returns all active / transitional M3 multi-machine tasks: any task with an active attempt
@@ -200,10 +195,10 @@ impl M3Manager {
         ];
         let tasks = if let Some(rt) = self.m2.running_runtime().await {
             rt.list_m3_tasks(None).map_err(net_err)?
-        } else if self.remote_home_path.is_none() {
-            // Also for a paired replica: without a Home it cannot have handed out any task.
+        } else if self.m2.mode().may_run_home() {
             Vec::new()
-        } else if let Some(remote) = self.remote_home_identity()? {
+        } else if let Some(remote) = self.remote_home.identity_if_any()? {
+            // Without a Home, a paired replica cannot have handed out any task.
             admin_list_m3_tasks(&remote, None).await.map_err(net_err)?
         } else {
             Vec::new()

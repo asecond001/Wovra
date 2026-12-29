@@ -1,6 +1,6 @@
 //! Direct LAN and blind relay connections carry the same inner TLS byte stream.
 
-use crate::{NetError, Result, pki::server_name_for_addr};
+use crate::{NetError, Origin, Result, pki::server_name_for_addr};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -17,7 +17,6 @@ use tokio::{
     net::TcpStream,
 };
 use tokio_rustls::TlsConnector;
-use tokio_tungstenite::tungstenite::http::Uri;
 use wovra_relay::{
     HomeRegistrationKey, MuxConfig, RedactedTicket, RelayByteStream, RelayClient, RelayHomeClient,
     TicketPurpose, TicketTransport,
@@ -45,6 +44,39 @@ pub struct RelayRoute {
 pub struct RelayCredential {
     pub route: RelayRoute,
     pub ticket: String,
+    /// Certificate authority of a relay the user runs. A setting of this device, not part of
+    /// what a Home hands out.
+    #[serde(skip)]
+    pub ca_pem: Option<String>,
+    /// The user named no address in the local network, so none is tried.
+    #[serde(skip)]
+    pub relay_only: bool,
+}
+
+impl RelayCredential {
+    pub fn new(route: RelayRoute, ticket: String) -> Self {
+        Self { route, ticket, ca_pem: None, relay_only: false }
+    }
+}
+
+/// Reads the certificates of a relay's own authority. Anything else in there is refused, above
+/// all a private key.
+pub fn relay_ca_roots(pem: &str) -> Result<rustls::RootCertStore> {
+    let mut store = rustls::RootCertStore::empty();
+    for item in rustls_pemfile::read_all(&mut pem.as_bytes()) {
+        let Ok(rustls_pemfile::Item::X509Certificate(cert)) = item else {
+            return Err(NetError::TlsUntrusted("the relay CA may only contain certificates".into()));
+        };
+        x509_parser::parse_x509_certificate(&cert)
+            .ok()
+            .filter(|(rest, _)| rest.is_empty())
+            .ok_or_else(|| NetError::TlsUntrusted("the relay CA is not an X.509 certificate".into()))?;
+        store.add(cert).map_err(|_| NetError::TlsUntrusted("invalid outer relay root".into()))?;
+    }
+    if store.is_empty() {
+        return Err(NetError::TlsUntrusted("the relay CA contains no certificate".into()));
+    }
+    Ok(store)
 }
 
 impl fmt::Debug for RelayCredential {
@@ -61,39 +93,24 @@ impl RelayRoute {
         {
             return Err(NetError::Invalid("invalid Home route id".into()));
         }
-        self.base_uri().map(|_| ())
+        self.origin().map(|_| ())
     }
 
-    fn base_uri(&self) -> Result<Uri> {
-        let uri: Uri = self.relay_url.parse().map_err(|_| NetError::Invalid("invalid relay URL".into()))?;
-        let host = uri.host().map(|host| host.trim_matches(['[', ']']));
-        let loopback = host.is_some_and(|host| {
-            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|addr| addr.is_loopback())
-        });
-        if host.is_none()
-            || uri.authority().is_some_and(|authority| authority.as_str().contains('@'))
-            || uri.query().is_some()
-            || !matches!(uri.path(), "" | "/")
-            || !(uri.scheme_str() == Some("wss") || uri.scheme_str() == Some("ws") && loopback)
-        {
-            return Err(NetError::Invalid("relay URL must be a WSS origin or loopback WS origin".into()));
-        }
-        Ok(uri)
+    /// Whether somebody agreed to a relay without TLS is asked where the address is entered. Here
+    /// it is only certain that such a connection stays on this computer.
+    fn origin(&self) -> Result<Origin> {
+        Origin::parse(&self.relay_url, ["wss", "ws"], true).map_err(NetError::Invalid)
     }
 
     async fn connect_outer(&self, server_role: &str, relay_ca_pem: Option<&str>) -> Result<(String, Outer)> {
         self.validate()?;
-        let uri = self.base_uri()?;
-        let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-        let secure = uri.scheme_str() == Some("wss");
-        let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-        let authority = uri.authority().map(UriAuthority::as_str).unwrap_or_default();
+        let Origin { secure, host, port, .. } = &self.origin()?;
         let endpoint =
             format!("{}/v1/relay/{server_role}/{}", self.relay_url.trim_end_matches('/'), self.home_route_id);
-        let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port)))
+        let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host.as_str(), *port)))
             .await
             .map_err(|_| NetError::Network("outer relay connect timed out".into()))??;
-        if !secure {
+        if !*secure {
             return Ok((endpoint, Outer::Loopback(tcp)));
         }
         let installed_roots;
@@ -105,19 +122,13 @@ impl RelayRoute {
         } else {
             RELAY_ROOTS
         };
-        let mut store = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut roots.as_bytes()) {
-            store.add(cert?).map_err(|_| NetError::TlsUntrusted("invalid outer relay root".into()))?;
-        }
-        if store.is_empty() {
-            return Err(NetError::TlsUntrusted("outer relay CA file is empty".into()));
-        }
+        let store = relay_ca_roots(roots)?;
         let config = rustls::ClientConfig::builder_with_provider(crate::pki::crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| NetError::TlsUntrusted("cannot configure outer TLS 1.3".into()))?
             .with_root_certificates(store)
             .with_no_client_auth();
-        let name = server_name_for_addr(authority)?;
+        let name = server_name_for_addr(&self.origin()?.authority())?;
         let tls = tokio::time::timeout(
             Duration::from_secs(5),
             TlsConnector::from(Arc::new(config)).connect(name, tcp),
@@ -161,8 +172,6 @@ impl RelayRoute {
         result.map_err(|error| NetError::Network(format!("relay registration failed: {error}")))
     }
 }
-
-use tokio_tungstenite::tungstenite::http::uri::Authority as UriAuthority;
 
 enum Outer {
     Loopback(TcpStream),
@@ -276,6 +285,7 @@ impl AsyncWrite for Transport {
 /// Selects LAN first, then a relay connected with the corresponding outer route ticket.
 pub struct RouteSelector {
     relay: RelayBackend,
+    relay_only: bool,
     lan_timeout: Duration,
     lan_hysteresis: Duration,
     next_lan_attempt: Mutex<Option<Instant>>,
@@ -296,6 +306,7 @@ impl RouteSelector {
     pub fn new(relay: RelayClient, lan_timeout: Duration, lan_hysteresis: Duration) -> Self {
         Self {
             relay: RelayBackend::Connected(Arc::new(relay)),
+            relay_only: false,
             lan_timeout,
             lan_hysteresis,
             next_lan_attempt: Mutex::new(None),
@@ -313,9 +324,10 @@ impl RouteSelector {
             return Err(NetError::Invalid("relay ticket is missing".into()));
         }
         Ok(Self {
+            relay_only: credential.relay_only,
             relay: RelayBackend::Configured(Box::new(ConfiguredRelay {
+                relay_ca_pem: relay_ca_pem.or_else(|| credential.ca_pem.clone()),
                 credential,
-                relay_ca_pem,
                 purpose,
                 client: tokio::sync::Mutex::new(None),
             })),
@@ -360,11 +372,12 @@ impl RouteSelector {
         F: Fn(Transport) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let probe_lan = self
-            .next_lan_attempt
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .is_none_or(|next| Instant::now() >= next);
+        let probe_lan = !self.relay_only
+            && self
+                .next_lan_attempt
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_none_or(|next| Instant::now() >= next);
         let lan = || async { establish(Transport::Tcp(TcpStream::connect(lan_addr).await?)).await };
         if probe_lan {
             match tokio::time::timeout(self.lan_timeout, lan()).await {
@@ -402,7 +415,7 @@ impl RouteSelector {
         if relay_result.is_ok() {
             self.used(true);
         }
-        if relay_result.is_err() && !probe_lan {
+        if relay_result.is_err() && !probe_lan && !self.relay_only {
             // With the relay unavailable, a now-healthy LAN can recover immediately.
             match tokio::time::timeout(self.lan_timeout, lan()).await {
                 Ok(Ok(stream)) => {
@@ -415,5 +428,26 @@ impl RouteSelector {
             }
         }
         relay_result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_ca_consists_of_real_certificates() {
+        let ca = || rcgen::generate_simple_self_signed(vec!["relay.example".into()]).unwrap();
+        let (one, two) = (ca(), ca().cert.pem());
+        let pem = one.cert.pem();
+        assert_eq!(relay_ca_roots(&pem).unwrap().len(), 1);
+        assert_eq!(relay_ca_roots(&format!("{pem}\n{two}")).unwrap().len(), 2);
+        let fake = "-----BEGIN CERTIFICATE-----\nAAECAw==\n-----END CERTIFICATE-----\n";
+        let key = one.key_pair.serialize_pem();
+        for bad in
+            ["", "x", fake, &key, &format!("{pem}{key}"), &format!("{pem}{fake}"), &pem[..pem.len() - 40]]
+        {
+            assert!(relay_ca_roots(bad).is_err(), "{bad}");
+        }
     }
 }
