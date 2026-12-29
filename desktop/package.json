@@ -1,6 +1,6 @@
 {
   "name": "wovra-desktop",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "author": "Wovra Contributors",
   "description": "Wovra Electron + React desktop workbench over wovrad local IPC",
