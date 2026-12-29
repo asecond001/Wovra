@@ -261,7 +261,7 @@ fn session(id: &str, v: &Value, home: Option<&Root>, report: &mut SourceReport) 
         } else {
             items().for_each(|i| item(&mut b, i, at));
             for d in h["fileDiff"].as_array().into_iter().flatten() {
-                b.tool(None, "edit", &serde_json::json!({ "changes": [d] }), at);
+                b.changed(&serde_json::json!({ "changes": [d] }), at);
             }
             if let Some(m) = &model {
                 b.model(m);

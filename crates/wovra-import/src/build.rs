@@ -254,7 +254,7 @@ impl Builder {
     }
 
     /// Something the engine did. Changes of files are kept as such, once their result is there
-    /// and is no failure. Without an `id` there is none to wait for.
+    /// and is no failure. Without an `id` none can ever be found, so they never count.
     pub fn tool(&mut self, id: Option<&str>, name: &str, input: &Value, at: Option<u64>) {
         let mut input = input.clone();
         self.redacted += scrub_named(&mut input);
@@ -265,8 +265,7 @@ impl Builder {
             Slot::Block(ImportedBlock::ToolCallSummary { tool, input, output: None, is_error: None })
         } else {
             let blocks = changes.iter().filter(|_| self.step(at)).collect::<Vec<_>>();
-            let blocks: Vec<_> = blocks.into_iter().map(|c| self.diff(c)).collect();
-            if id.is_some() { Slot::Open(blocks) } else { Slot::Changed(blocks) }
+            Slot::Open(blocks.into_iter().map(|c| self.diff(c)).collect())
         };
         if matches!(slot, Slot::Block(_)) && !self.step(at) {
             return;
@@ -275,6 +274,13 @@ impl Builder {
         if let Some(id) = id {
             self.calls.insert(id.to_owned(), place);
         }
+    }
+
+    /// Changes the source itself says were made, as the input of a tool that would make them.
+    pub fn changed(&mut self, input: &Value, at: Option<u64>) {
+        let mut input = input.clone();
+        self.redacted += scrub_named(&mut input);
+        changes_of("edit", &input).iter().for_each(|c| self.change(c, at));
     }
 
     /// What came of a tool call. Not kept for one that is not known.

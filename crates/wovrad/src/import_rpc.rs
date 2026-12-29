@@ -40,10 +40,14 @@ use wovra_import::{
 use wovra_m1::{ErrorCode, M1Error, util::sha256_hex};
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
-/// Sessions written in one transaction, and bytes after which it is not waited for more of them.
-/// Each is there completely or not at all.
+/// Sessions written in one transaction, and bytes of them as they are stored, after which it is
+/// not waited for more. Each session is there completely or not at all: one that is larger than
+/// this is not divided, but has a transaction for itself. How large that can get is up to the
+/// limits of the source.
 const BATCH: usize = 16;
 const BATCH_BYTES: u64 = 4 * 1024 * 1024;
+/// What a row takes besides its text: its key, and that once more in the index.
+const ROW_BYTES: u64 = 128;
 /// Characters shown of a text in a preview.
 const SAMPLE_CHARS: usize = 2_000;
 const SAMPLE_BLOCKS: usize = 40;
@@ -262,6 +266,8 @@ struct Traffic {
     read: Vec<usize>,
     /// Sessions and bytes of each transaction.
     written: Vec<(usize, u64)>,
+    /// Bytes of the rows of blocks each has written.
+    stored: Vec<u64>,
 }
 
 #[cfg(test)]
@@ -442,7 +448,8 @@ impl V2Store {
     fn import_batch(&self, batch: &[Placed], out: &mut Outcome) -> Result<(), M1Error> {
         #[cfg(test)]
         TRAFFIC.with_borrow_mut(|t| {
-            t.written.push((batch.len(), batch.iter().map(|p| summary_of(&p.session).estimated_bytes).sum()))
+            t.written.push((batch.len(), batch.iter().map(|p| stored_size(&p.session)).sum()));
+            t.stored.push(0);
         });
         let done = self.write(|tx| {
             // The user was shown a project and its security level, and what is part of what
@@ -671,6 +678,15 @@ struct Done {
     conflicts: u64,
 }
 
+/// Bytes a session takes when all of it is written. For one that is here already that is the
+/// most it can be, and also what has to be compared.
+fn stored_size(s: &ImportedSession) -> u64 {
+    let block = |b: &ImportedBlock| ROW_BYTES + size_of(b) as u64;
+    let turn =
+        |t: &ImportedTurn| ROW_BYTES + t.content_hash.len() as u64 + t.blocks.iter().map(block).sum::<u64>();
+    s.turns.iter().map(turn).sum()
+}
+
 fn import_one(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<Done, M1Error> {
     let s = &p.session;
     // Whether it is new or has more now: it has to be as it was when this was decided.
@@ -678,6 +694,9 @@ fn import_one(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<Done, M1Erro
     let is_new = existing.is_none();
     let (session_id, project_id, new_project) = match (existing, &p.to.session_id) {
         (Some(e), Some(id)) if e.session_id == *id && e.project_id == p.to.project_id() => {
+            if e.worktree.map(PathBuf::from) != p.to.worktree {
+                return Err(outdated("a session was moved to another worktree meanwhile"));
+            }
             (e.session_id, e.project_id, false)
         }
         (None, None) => create(tx, p, now)?,
@@ -693,7 +712,10 @@ fn import_one(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<Done, M1Erro
              VALUES (?1, ?2, ?3, ?4)",
         )?;
         for i in blocks {
-            stmt.execute(params![session_id, ordinal, i as i64, serde_json::to_string(&t.blocks[i])?])?;
+            let json = serde_json::to_string(&t.blocks[i])?;
+            #[cfg(test)]
+            TRAFFIC.with_borrow_mut(|t| *t.stored.last_mut().unwrap() += ROW_BYTES + json.len() as u64);
+            stmt.execute(params![session_id, ordinal, i as i64, json])?;
         }
         Ok::<_, M1Error>(())
     };
@@ -1005,7 +1027,10 @@ struct ExecuteArgs {
 #[serde(deny_unknown_fields)]
 struct TurnsArgs {
     session_id: String,
-    /// These three from `next_cursor` of the answer before.
+    /// These three from `next_cursor` of the answer before, all of them together. With
+    /// `import_revision` every page is of the same history, also from one turn to the next: if
+    /// that has changed, the answer is `ERR_HISTORY_CHANGED`. Without it `after_ordinal` only
+    /// finds a place in the history as it is now, which may not go with what was read before.
     #[serde(default)]
     after_ordinal: Option<u64>,
     #[serde(default)]
@@ -1050,7 +1075,7 @@ fn wish(
 }
 
 /// Bytes of `v` as it is sent.
-fn size_of(v: &Value) -> usize {
+fn size_of(v: &impl Serialize) -> usize {
     struct Count(usize);
     impl io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -1465,7 +1490,7 @@ fn execute(
             }
             found.insert(s.external_id.clone());
             found.insert(s.idempotency_key.clone());
-            let size = summary_of(&s).estimated_bytes;
+            let size = stored_size(&s);
             // One that is very large does not make the others wait with it. What it goes to is
             // decided after those are written.
             if bytes + size > BATCH_BYTES && !batch.is_empty() {
@@ -2702,6 +2727,34 @@ mod tests {
         assert_eq!(w.texts(id), ["change it", "done\n(files changed: done.rs)"]);
         let history = crate::handoff::imported_history(&w.store, id).unwrap();
         assert!(!json!(history).to_string().contains("refused.rs"));
+
+        // One without an ID, and one that is known to have failed only when its ID is used again.
+        let w = world();
+        let turn =
+            |id: &str| json!({ "type": "event_msg", "payload": { "type": "task_started", "turn_id": id } });
+        let mut nameless = patch("", "nameless.rs");
+        nameless["payload"].as_object_mut().unwrap().remove("call_id");
+        let of = |turn: &str, mut v: Value| {
+            v["payload"]["internal_chat_message_metadata_passthrough"] = json!({ "turn_id": turn });
+            v
+        };
+        let out = w.codex(&[
+            turn("T1"),
+            said("user", "first"),
+            nameless,
+            patch("c1", "late.rs"),
+            said("assistant", "one"),
+            turn("T2"),
+            said("user", "second"),
+            patch("c1", "done.rs"),
+            of("T1", output("c1", 1)),
+            of("T2", output("c1", 0)),
+            said("assistant", "two"),
+        ]);
+        let id = out["sessions"][0]["session_id"].as_str().unwrap();
+        assert_eq!(w.texts(id), ["first", "one", "second", "two\n(files changed: done.rs)"]);
+        let history = json!(crate::handoff::imported_history(&w.store, id).unwrap()).to_string();
+        assert!(!history.contains("late.rs") && !history.contains("nameless.rs"), "{history}");
     }
 
     #[test]
@@ -2779,9 +2832,112 @@ mod tests {
         TRAFFIC.with_borrow_mut(std::mem::take);
         let out = w.import_all();
         assert_eq!((&out["created_sessions"], &out["created_projects"]), (&json!(7), &json!(1)));
-        let written = TRAFFIC.with_borrow_mut(std::mem::take).written;
+        let Traffic { written, stored, .. } = TRAFFIC.with_borrow_mut(std::mem::take);
+        assert!(written.iter().zip(&stored).all(|((_, planned), real)| real <= planned && *real > 0));
         assert_eq!(written.iter().map(|(n, _)| n).sum::<usize>(), 7);
         assert!(written.len() >= 5 && written.iter().all(|(_, bytes)| *bytes <= BATCH_BYTES), "{written:?}");
+    }
+
+    #[test]
+    fn batches_are_measured_by_what_is_stored() {
+        // Hardly any text, but very many rows.
+        let w = world();
+        w.answers(&["x"; 9_000]);
+        let dir = w.path("source/projects/-x");
+        for n in 2..8 {
+            fs::copy(dir.join("s1.jsonl"), dir.join(format!("s{n}.jsonl"))).unwrap();
+        }
+        let traffic = || TRAFFIC.with_borrow_mut(std::mem::take);
+        traffic();
+        assert_eq!(w.import_all()["created_sessions"], 7);
+        let Traffic { written, stored, .. } = traffic();
+        assert!(written.len() > 2 && stored.iter().all(|n| *n <= BATCH_BYTES), "{written:?} {stored:?}");
+
+        // One that is larger than a batch is written at once, and is alone.
+        let w = world();
+        for id in ["a", "z"] {
+            w.talk(id, &w.path("app"), 0..1);
+        }
+        w.answers(&["x".repeat(60_000).as_str(); 100]);
+        traffic();
+        assert_eq!(w.import_all()["created_sessions"], 3);
+        let Traffic { written, stored, .. } = traffic();
+        let large = stored.iter().position(|n| *n > BATCH_BYTES).unwrap();
+        assert_eq!(written[large].0, 1, "{written:?}");
+        assert_eq!(written.iter().map(|(n, _)| n).sum::<usize>(), 3);
+        // If it cannot be written, nothing of it is there.
+        let mut decided = w.scanned();
+        w.answers(&["y"]);
+        decided.retain(|p| p.session.external_id == "s1");
+        w.store.db().execute_batch("DELETE FROM v2_sessions WHERE external_session_id = 's1'").unwrap();
+        decided[0].to.session_id = None;
+        w.store
+            .db()
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON v2_imported_blocks WHEN NEW.block_ordinal = 90
+                 BEGIN SELECT RAISE(ABORT, 'full'); END",
+            )
+            .unwrap();
+        w.store.import_batch(&decided, &mut Outcome::default()).unwrap_err();
+        let sql = "SELECT COUNT(*) FROM v2_sessions WHERE external_session_id = 's1'";
+        assert_eq!(w.store.db().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_session_that_was_moved_to_another_worktree_is_not_written_to() {
+        use crate::v2_store::{NextTurn, PatchField, UpdateSessionInput};
+        let w = world();
+        let app = w.path("app");
+        git(&app, &["init", "-q", "-b", "main"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let trees = [w.path("tree-a"), w.path("tree-b")];
+        for t in &trees {
+            git(&app, &["worktree", "add", "-q", t.to_str().unwrap()]);
+        }
+        w.add(&app, true);
+        let [a, b] = [0, 1].map(|n| Some(trees[n].display().to_string()));
+        for (n, (from, to)) in [(&a, &b), (&a, &None), (&None, &a), (&a, &a)].into_iter().enumerate() {
+            let external = format!("s{n}");
+            let cwd = from.as_ref().map_or(app.clone(), PathBuf::from);
+            w.talk(&external, &cwd, 0..1);
+            w.place(&external, json!({})).unwrap();
+            let all = w.store.list_sessions(None, true).unwrap();
+            let s = all.iter().find(|s| s.external_session_id.as_ref() == Some(&external)).unwrap();
+            assert_eq!(&s.worktree_path, from);
+            let id = s.session_id.clone();
+            w.talk(&external, &cwd, 0..2);
+            let mut decided = w.scanned();
+            decided.retain(|p| p.session.external_id == external);
+            let worktree_path = to.clone().map_or(PatchField::Null, PatchField::Value);
+            if from != to {
+                w.store
+                    .update_session(&id, UpdateSessionInput { worktree_path, ..Default::default() })
+                    .unwrap();
+            }
+            // Somebody was asked about it as it is now.
+            let turn = format!("t{n}");
+            w.store.stage_turn(&id, &turn, "go on").unwrap();
+            w.store.activate_turn(&turn).unwrap();
+            let NextTurn::AwaitingApproval(_, asked) = w.store.begin_next_turn(&id).unwrap() else {
+                panic!()
+            };
+            let state = || {
+                let approval = w.store.approval_body(&asked.approval_id).unwrap().0.state;
+                (w.said(&id).len(), w.store.import_revision(&id).unwrap(), approval)
+            };
+            let before = state();
+            assert_eq!(before, (2, 1, "pending".into()));
+            let done = w.store.import_batch(&decided, &mut Outcome::default());
+            if from == to {
+                done.unwrap();
+                assert_eq!(state(), (4, 2, "invalidated".into()));
+            } else {
+                let e = done.unwrap_err();
+                assert!(e.message().contains("ERR_IMPORT_OUTDATED"), "{e}");
+                assert_eq!(state(), before);
+                assert_eq!(&w.store.get_session(&id).unwrap().worktree_path, to);
+            }
+        }
     }
 
     #[test]
@@ -2790,6 +2946,8 @@ mod tests {
         for n in 0..12 {
             w.talk(&format!("s{n}"), &w.path("app"), 0..n + 1);
         }
+        let said =
+            |t: &str| json!({ "type": "event_msg", "payload": { "type": "user_message", "message": t } });
         let outdated = |r: Result<Value, M1Error>, what: &str| {
             let e = r.unwrap_err();
             assert!(e.code() == ErrorCode::VersionConflict && e.message().starts_with(what), "{e}");
@@ -2838,6 +2996,25 @@ mod tests {
         outdated(page(&first["next_cursor"]), "ERR_HISTORY_CHANGED");
         assert_eq!(page(&json!({ "block_offset": 1 })).unwrap_err().code(), ErrorCode::InvalidArgument);
         assert_eq!(page(&json!({})).unwrap()["import_revision"], 2);
+
+        // Nothing new at the end, but the turn that was just read has more in it now.
+        let w = world();
+        w.codex(&[said("one"), said("two")]);
+        let id = w.store.list_sessions(None, true).unwrap();
+        let id = &id.iter().find(|s| s.imported_from.is_some()).unwrap().session_id;
+        let first = w.call("v2.import.turns", json!({ "session_id": id, "limit": 1 })).unwrap();
+        let mut cursor = first["next_cursor"].clone();
+        assert_eq!(cursor, json!({ "after_ordinal": 0, "block_offset": 0, "import_revision": 1 }));
+        let more = json!({ "type": "event_msg", "payload": { "type": "agent_message", "message": "more" } });
+        let out = w.codex(&[said("one"), more, said("two")]);
+        assert_eq!((&out["extended_turns"], &out["appended_turns"]), (&json!(1), &json!(0)));
+        cursor["session_id"] = json!(id);
+        outdated(w.call("v2.import.turns", cursor.clone()), "ERR_HISTORY_CHANGED");
+        // Also at the very end, and never for one that only asks for a place.
+        cursor["after_ordinal"] = json!(1);
+        outdated(w.call("v2.import.turns", cursor), "ERR_HISTORY_CHANGED");
+        let v = w.call("v2.import.turns", json!({ "session_id": id, "after_ordinal": 0 })).unwrap();
+        assert_eq!((&v["import_revision"], &v["turns"][0]["ordinal"]), (&json!(2), &json!(1)));
     }
 
     #[test]

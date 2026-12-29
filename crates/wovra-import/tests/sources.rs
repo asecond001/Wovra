@@ -1297,6 +1297,82 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
         assert_eq!(shown(&s, 2), ["user: q3", "assistant: third"], "{named}");
     }
 
+    // Nothing can say what came of a call without an ID.
+    for mut call in [shell("", "a.rs"), custom("", "a.rs")] {
+        for is_empty in [true, false] {
+            if !is_empty {
+                call["payload"].as_object_mut().unwrap().remove("call_id");
+            }
+            let s = read(&[said("user", "q"), call.clone(), output("", code(0)), said("assistant", "a")]);
+            assert_eq!(shown(&s, 0), ["user: q", "assistant: a"]);
+            assert!(s.warnings[0].contains("nothing says what came of 1 calls"), "{:?}", s.warnings);
+        }
+    }
+    let ended =
+        json!({ "type": "patch_apply_end", "success": true, "changes": { "a.rs": { "content": "x" } } });
+    let s = read(&[said("user", "q"), codex_row("event_msg", ended), said("assistant", "a")]);
+    assert_eq!(shown(&s, 0), ["user: q", "a.rs +1 -0", "assistant: a"], "said to be done");
+
+    // The same ID in two turns whose results come late, in any order and however they say it.
+    let of = |turn: &str, mut v: Value| {
+        v["payload"]["internal_chat_message_metadata_passthrough"] = json!({ "turn_id": turn });
+        v
+    };
+    let end = |turn: &str, n: i64| {
+        let v = json!({ "type": "exec_command_end", "turn_id": turn, "call_id": "c1", "exit_code": n, "aggregated_output": "x" });
+        codex_row("event_msg", v)
+    };
+    let two = |results: &[Value]| {
+        let begin = [
+            turn("T1"),
+            said("user", "q1"),
+            shell("c1", "one.rs"),
+            said("assistant", "first"),
+            turn("T2"),
+            said("user", "q2"),
+            shell("c1", "two.rs"),
+        ];
+        let s = read(&[&begin, results, &[said("assistant", "second")]].concat());
+        assert_eq!(s.turns.len(), 2);
+        let has = |n: usize, file: &str| shown(&s, n).iter().any(|b| b.starts_with(file));
+        assert!(!has(0, "two.rs") && !has(1, "one.rs") && !has(0, "shell") && !has(1, "shell"), "{s:?}");
+        assert_eq!(shown(&s, 1).last().unwrap(), "assistant: second");
+        (has(0, "one.rs"), has(1, "two.rs"))
+    };
+    for (one, other) in [(1, 0), (0, 1), (0, 0), (1, 1)] {
+        let is = (one == 0, other == 0);
+        let (a, b) = (of("T1", output("c1", code(one))), of("T2", output("c1", code(other))));
+        assert_eq!(two(&[a.clone(), b.clone()]), is);
+        assert_eq!(two(&[b.clone(), a.clone()]), is);
+        assert_eq!(two(&[end("T1", one), end("T2", other)]), is);
+        assert_eq!(two(&[end("T2", other), end("T1", one)]), is);
+        assert_eq!(two(&[end("T1", one), b, a, end("T2", other)]), is);
+        // One that does not say which it is about: neither is taken for one that worked.
+        let (a, b) = (output("c1", code(one)), output("c1", code(other)));
+        assert_eq!(two(&[a, b]), (false, false));
+    }
+    assert_eq!(two(&[of("T1", output("c1", code(1)))]), (false, false));
+    // That of the second is said to be done. What fails after that is the first.
+    let done = json!({ "type": "patch_apply_end", "turn_id": "T2", "call_id": "c1", "success": true, "changes": { "two.rs": { "content": "x" } } });
+    assert_eq!(two(&[codex_row("event_msg", done), output("c1", code(1))]), (false, true));
+    // Late, but before the ID is used again, with names of the turns and without.
+    for id in [json!("T2"), Value::Null] {
+        for (n, is) in [(0, true), (1, false)] {
+            let s = read(&[
+                said("user", "q1"),
+                shell("c1", "one.rs"),
+                codex_row("event_msg", json!({ "type": "task_started", "turn_id": id })),
+                said("user", "q2"),
+                output("c1", code(n)),
+                shell("c1", "two.rs"),
+                output("c1", code(0)),
+                said("assistant", "a"),
+            ]);
+            assert_eq!(shown(&s, 0).len() == 2, is);
+            assert_eq!(shown(&s, 1), ["user: q2", "two.rs +1 -1", "assistant: a"]);
+        }
+    }
+
     // Two at once, read while the first is still at work: what is there only grows at its end.
     let ls = response(
         json!({ "type": "function_call", "call_id": "c2", "name": "shell", "arguments": "{\"command\":[\"ls\"]}" }),

@@ -128,6 +128,8 @@ struct Entry {
     at: Option<u64>,
     /// The turn it belongs to, if the log gives turns names.
     turn: Option<String>,
+    /// Whether it says so itself, and not only by where it is in the log.
+    is_sure: bool,
     /// Which part of the log it is in. A new one begins with every turn, named or not.
     section: usize,
     /// Its own name, or that of the call it is about.
@@ -152,22 +154,48 @@ struct Log<'a> {
     /// How many entries there were when it began.
     turn_from: usize,
     section: usize,
+    /// The turns there were, and the parts of the log that began with them.
+    turns: HashMap<String, usize>,
+    /// The turn that the line which is read names itself.
+    own: Option<(String, usize)>,
     at: Option<u64>,
-    /// Calls that have not ended yet, and the turns they were made in.
-    called: HashMap<String, Option<String>>,
+    /// Calls that have not ended yet, each with its turn, or with its part of the log without one.
+    called: HashMap<String, HashSet<Result<String, usize>>>,
     report: &'a mut SourceReport,
 }
 
 impl Log<'_> {
+    /// The turn and the part of the log of the line that is read.
+    fn place(&self) -> (Option<String>, usize) {
+        match &self.own {
+            Some((turn, section)) => (Some(turn.clone()), *section),
+            None => (self.turn.clone(), self.section),
+        }
+    }
+
+    /// Whether the call that ends now was written down when it began.
+    fn ends(&mut self, id: &str) -> bool {
+        let (turn, section) = self.place();
+        let Some(open) = self.called.get_mut(id) else { return false };
+        // One that does not say its turn may end a call of an earlier one.
+        let elsewhere = || open.iter().find(|_| self.own.is_none()).cloned();
+        let key = Some(turn.ok_or(section)).filter(|k| open.contains(k)).or_else(elsewhere);
+        key.is_some_and(|k| open.remove(&k))
+    }
+
     fn add(&mut self, from: From, id: Option<&str>, what: What) {
+        let (turn, section) = self.place();
+        let id = id.filter(|id| !id.is_empty());
         if let (What::Call { .. }, Some(id)) = (&what, id) {
-            self.called.insert(id.to_owned(), self.turn.clone());
+            let place = turn.clone().ok_or(section);
+            self.called.entry(id.to_owned()).or_default().insert(place);
         }
         self.entries.push(Entry {
             from,
             at: self.at,
-            turn: self.turn.clone(),
-            section: self.section,
+            turn,
+            is_sure: self.own.is_some(),
+            section,
             id: id.map(str::to_owned),
             what,
         });
@@ -226,11 +254,6 @@ impl Said {
     }
 }
 
-/// Whether two turns are different ones for certain.
-fn differ(a: Option<&String>, b: Option<&String>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if a != b)
-}
-
 /// A call with everything the log has about it.
 struct Call {
     turn: Option<String>,
@@ -239,29 +262,84 @@ struct Call {
     from: Vec<From>,
     at: usize,
     results: Vec<usize>,
+    /// The places that have a result.
+    ended: Vec<From>,
     text: Option<(From, String)>,
     failed: Option<bool>,
+    /// The log says itself that this very call did what it should.
+    is_done: bool,
+    /// It cannot be told which of several calls with this ID a result was about.
+    is_unclear: bool,
+}
+
+impl Call {
+    fn is_near(&self, e: &Entry) -> bool {
+        match (&self.turn, &e.turn) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.section == e.section,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.results.is_empty() && !self.is_done
+    }
+}
+
+/// How many of the latest calls with the same ID a result may be about.
+const SAME_ID: usize = 64;
+
+/// The call a result is about, of those with its ID. One that names its turn is about a call of
+/// that turn, however late it comes. Of others it is only known where they are: that is the
+/// first guess, and if there is more than one possible call, nothing is said about any of them.
+fn call_of(e: &Entry, failed: bool, ids: &[usize], calls: &mut [Call]) -> Option<usize> {
+    let mut all: Vec<usize> = ids[ids.len().saturating_sub(SAME_ID)..].to_vec();
+    if e.is_sure {
+        let is_in_turn = |c: &usize| calls[*c].turn == e.turn;
+        let has_turn = all.iter().any(is_in_turn);
+        all.retain(|c| if has_turn { is_in_turn(c) } else { calls[*c].turn.is_none() });
+    }
+    let open: Vec<usize> =
+        all.iter().copied().filter(|&c| calls[c].is_open() && !calls[c].is_unclear).collect();
+    let near = all.iter().copied().rfind(|&c| {
+        let c = &calls[c];
+        // What has worked for certain did not fail too, if another call may have.
+        c.is_near(e) && !c.ended.contains(&e.from) && !(failed && c.is_done && !open.is_empty())
+    });
+    let chosen = near
+        .or(open.last().copied())
+        .or_else(|| all.iter().copied().rfind(|&c| calls[c].is_open()))
+        .or(all.last().copied())?;
+    if open.contains(&chosen) && open.len() > 1 {
+        open.iter().for_each(|&c| calls[c].is_unclear = true);
+    }
+    // It may as well be that this one failed, and was taken for one that worked.
+    if failed && !e.is_sure && !calls[chosen].is_near(e) {
+        all.iter()
+            .filter(|c| calls[**c].is_near(e) && !calls[**c].is_done)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .for_each(|c| calls[c].is_unclear = true);
+    }
+    Some(chosen)
 }
 
 /// Puts calls together with what came of them, before anything is said about either. An ID
-/// counts within its turn. Returns for every entry which call it is about.
+/// counts within its turn, or its part of the log if turns have no names. Returns for every
+/// entry which call it is about.
 fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
     let mut calls: Vec<Call> = vec![];
-    let mut latest: HashMap<&str, usize> = HashMap::new();
+    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut about = vec![None; entries.len()];
     for (i, e) in entries.iter().enumerate() {
         let Some(id) = e.id.as_deref() else { continue };
-        let known = latest.get(id).copied().filter(|&c| !differ(calls[c].turn.as_ref(), e.turn.as_ref()));
+        let ids = by_id.entry(id).or_default();
         match &e.what {
             What::Call { .. } | What::Changes(_) => {
                 // The same call from another place. The same place says a call once.
-                let known = known.filter(|&c| {
-                    let c = &calls[c];
-                    !c.from.contains(&e.from)
-                        && (c.section == e.section
-                            || c.results.is_empty()
-                            || c.turn.is_some() && e.turn.is_some())
-                });
+                let known = ids.iter().rev().take(SAME_ID).copied();
+                let known =
+                    known.into_iter().find(|&c| calls[c].is_near(e) && !calls[c].from.contains(&e.from));
                 let n = known.unwrap_or(calls.len());
                 if let Some(c) = known.map(|c| &mut calls[c]) {
                     if c.from.iter().all(|f| e.from < *f) {
@@ -275,17 +353,22 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
                         from: vec![e.from],
                         at: i,
                         results: vec![],
+                        ended: vec![],
                         text: None,
                         failed: None,
+                        is_done: false,
+                        is_unclear: false,
                     });
-                    latest.insert(id, n);
+                    ids.push(n);
                 }
+                calls[n].is_done |= matches!(&e.what, What::Changes(all) if !all.is_empty());
                 about[i] = Some(n);
             }
             What::Result { text, failed } => {
-                let Some(n) = known else { continue };
+                let Some(n) = call_of(e, *failed == Some(true), ids, &mut calls) else { continue };
                 let c = &mut calls[n];
                 c.results.push(i);
+                c.ended.push(e.from);
                 if !text.trim().is_empty() && c.text.as_ref().is_none_or(|(from, _)| e.from <= *from) {
                     c.text = Some((e.from, text.clone()));
                 }
@@ -293,6 +376,7 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
                 if *failed == Some(true) || c.failed.is_none() {
                     c.failed = *failed;
                 }
+                c.is_done |= e.is_sure && !c.is_unclear && *failed == Some(false);
                 about[i] = Some(n);
             }
             _ => {}
@@ -362,17 +446,18 @@ fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
             if e.is_tool() && e.from != From::Response {
                 own_tools.insert(round);
             }
-            let result = about[i].filter(|c| !calls[*c].results.is_empty()).map(|c| {
+            let result = about[i].filter(|c| !calls[*c].results.is_empty() && !calls[*c].is_unclear);
+            let result = result.map(|c| {
                 let id = format!("call-{c}");
                 e.id = Some(id.clone());
                 let (c, text) = (&calls[c], calls[c].text.as_ref().map(|(_, t)| t.clone()));
                 let what = What::Result { text: text.unwrap_or_default(), failed: c.failed };
                 (c.results.iter().map(|r| at[*r]).max().flatten(), id, what)
             });
-            let (from, turn, section) = (e.from, e.turn.clone(), e.section);
+            let (from, turn, is_sure, section) = (e.from, e.turn.clone(), e.is_sure, e.section);
             out.push((round, e));
             if let Some((at, id, what)) = result {
-                out.push((round, Entry { from, at, turn, section, id: Some(id), what }));
+                out.push((round, Entry { from, at, turn, is_sure, section, id: Some(id), what }));
             }
         }
     }
@@ -407,6 +492,8 @@ fn session(
         turn: None,
         turn_from: 0,
         section: 0,
+        turns: HashMap::new(),
+        own: None,
         at: None,
         called: HashMap::new(),
         report: &mut *report,
@@ -423,20 +510,34 @@ fn session(
         let p = &v["payload"];
         let mark = p["type"].as_str().unwrap_or_default();
         let ended = matches!(mark, "task_complete" | "turn_complete" | "turn_aborted");
-        if let Some(turn) = p["turn_id"].as_str().filter(|_| !ended) {
-            if log.turn.as_deref() != Some(turn) {
-                log.turn = Some(turn.to_owned());
-                log.turn_from = log.entries.len();
-                log.section += 1;
+        let begins = matches!(mark, "task_started" | "turn_started") || kind == "turn_context";
+        let named = p["turn_id"].as_str();
+        log.own = None;
+        match named.filter(|_| !ended) {
+            // Something late of an earlier turn says nothing about where the log is now.
+            Some(turn) if begins || !log.turns.contains_key(turn) => {
+                if log.turn.as_deref() != Some(turn) {
+                    log.turn = Some(turn.to_owned());
+                    log.turn_from = log.entries.len();
+                    log.section += 1;
+                    log.turns.entry(turn.to_owned()).or_insert(log.section);
+                }
             }
-        } else if ended
-            || matches!(mark, "task_started" | "turn_started")
-            || kind == "turn_context" && log.entries.len() > log.turn_from
-        {
-            // Another turn, by a version that gives them no names.
-            log.turn = None;
-            log.section += 1;
+            Some(_) => {}
+            None => {
+                let is_other = named.is_some() && log.turn.is_some() && log.turn.as_deref() != named;
+                if ended && !is_other
+                    || matches!(mark, "task_started" | "turn_started")
+                    || kind == "turn_context" && log.entries.len() > log.turn_from
+                {
+                    // Another turn, by a version that gives them no names.
+                    log.turn = None;
+                    log.section += 1;
+                }
+            }
         }
+        let own = named.or_else(|| p["internal_chat_message_metadata_passthrough"]["turn_id"].as_str());
+        log.own = own.map(|t| (t.to_owned(), log.turns.get(t).copied().unwrap_or(log.section)));
         match (kind, p.is_object()) {
             // Only the first is its own. A session that began as a copy has those of the others.
             ("session_meta", true) => _ = meta.get_or_insert_with(|| p.clone()),
@@ -568,7 +669,7 @@ fn has_failed(output: &Value, text: &str) -> Option<bool> {
 fn response(p: &Value, log: &mut Log<'_>) {
     const FROM: From = From::Response;
     let own = p["id"].as_str();
-    let id = p["call_id"].as_str().or(own);
+    let id = p["call_id"].as_str().filter(|id| !id.is_empty()).or(own);
     let call = |log: &mut Log<'_>, name: &str, input: Value| {
         log.add(FROM, id, What::Call { name: name.into(), input });
     };
@@ -611,7 +712,7 @@ fn response(p: &Value, log: &mut Log<'_>) {
 
 fn event(p: &Value, log: &mut Log<'_>) {
     const FROM: From = From::Event;
-    let id = p["call_id"].as_str();
+    let id = p["call_id"].as_str().filter(|id| !id.is_empty());
     let shell = |input: &Value| What::Call { name: "shell".into(), input: input.clone() };
     match p["type"].as_str().unwrap_or_default() {
         "user_message" => log.say(FROM, Kind::User, None, vec![text_of(&p["message"])]),
@@ -621,12 +722,10 @@ fn event(p: &Value, log: &mut Log<'_>) {
         "exec_command_end" => {
             if let Some(call) = id {
                 // Some versions only write down the end.
-                let known =
-                    log.called.get(call).is_some_and(|turn| !differ(turn.as_ref(), log.turn.as_ref()));
-                if !known {
+                if !log.ends(call) {
                     log.add(FROM, id, shell(p));
+                    log.ends(call);
                 }
-                log.called.remove(call);
                 let failed = p["exit_code"].as_i64().map(|c| c != 0);
                 log.add(FROM, id, What::Result { text: text_of(&p["aggregated_output"]), failed });
             }

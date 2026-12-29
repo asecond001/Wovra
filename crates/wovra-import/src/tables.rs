@@ -307,7 +307,7 @@ pub fn item(b: &mut Builder, i: &Value, at: Option<u64>) {
                 let edit = serde_json::json!({
                     "path": field("path"), "old_string": field("oldText"), "new_string": field("newText"),
                 });
-                b.tool(None, "edit", &edit, at);
+                b.changed(&edit, at);
                 changed = true;
             }
             if changed {
