@@ -1355,23 +1355,106 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
     // That of the second is said to be done. What fails after that is the first.
     let done = json!({ "type": "patch_apply_end", "turn_id": "T2", "call_id": "c1", "success": true, "changes": { "two.rs": { "content": "x" } } });
     assert_eq!(two(&[codex_row("event_msg", done), output("c1", code(1))]), (false, true));
-    // Late, but before the ID is used again, with names of the turns and without.
-    for id in [json!("T2"), Value::Null] {
-        for (n, is) in [(0, true), (1, false)] {
-            let s = read(&[
-                said("user", "q1"),
-                shell("c1", "one.rs"),
-                codex_row("event_msg", json!({ "type": "task_started", "turn_id": id })),
-                said("user", "q2"),
-                output("c1", code(n)),
-                shell("c1", "two.rs"),
-                output("c1", code(0)),
-                said("assistant", "a"),
-            ]);
-            assert_eq!(shown(&s, 0).len() == 2, is);
-            assert_eq!(shown(&s, 1), ["user: q2", "two.rs +1 -1", "assistant: a"]);
+    // A result in another part of the log is of a call whose line is missing there, and says
+    // nothing about an old one with the same ID. With names of the turns and without.
+    let begin = |id: Value| codex_row("event_msg", json!({ "type": "task_started", "turn_id": id }));
+    let lost = |s: &ImportedSession| s.warnings.iter().any(|w| w.starts_with("1 results belong to no call"));
+    for (first, second) in [
+        (Value::Null, json!("T2")),
+        (Value::Null, Value::Null),
+        (json!("T1"), json!("T2")),
+        (json!("T1"), Value::Null),
+    ] {
+        for n in [0, 1] {
+            let named = second.as_str().map_or(output("c1", code(n)), |t| of(t, output("c1", code(n))));
+            for result in [output("c1", code(n)), named] {
+                let mut rows = vec![
+                    begin(first.clone()),
+                    said("user", "q1"),
+                    shell("c1", "one.rs"),
+                    said("assistant", "a1"),
+                    begin(second.clone()),
+                    said("user", "q2"),
+                    result,
+                    said("assistant", "a2"),
+                ];
+                let s = read(&rows);
+                assert_eq!(shown(&s, 0), ["user: q1", "assistant: a1"], "{first} {second}");
+                assert_eq!(shown(&s, 1), ["user: q2", "assistant: a2"]);
+                assert!(
+                    lost(&s) && s.warnings.iter().any(|w| w.contains("came of 1 calls")),
+                    "{:?}",
+                    s.warnings
+                );
+                // Without any call at all.
+                rows.remove(2);
+                let s = read(&rows);
+                assert!(lost(&s) && s.turns.iter().all(|t| t.blocks.len() == 2), "{s:?}");
+            }
         }
     }
+    // Beside it in the same part of the log it is the one, if there is only one.
+    let rows = [
+        begin(Value::Null),
+        said("user", "q"),
+        shell("c1", "a.rs"),
+        of("T1", output("c1", code(0))),
+        said("assistant", "a"),
+    ];
+    assert_eq!(shown(&read(&rows), 0), ["user: q", "a.rs +1 -1", "assistant: a"]);
+    let twice = [&rows[..3], &[shell("c1", "b.rs")], &rows[3..]].concat();
+    let s = read(&twice);
+    assert!(shown(&s, 0) == ["user: q", "assistant: a"] && lost(&s), "{s:?}");
+
+    // The end of a call that is only written down in the next turn belongs to the call.
+    let event = json!({ "type": "patch_apply_end", "turn_id": "T1", "call_id": "c1", "success": true, "changes": { "one.rs": { "content": "x" } } });
+    let item = json!({ "type": "item_completed", "turn_id": "T1", "item": { "type": "FileChange", "id": "c1", "status": "completed", "changes": [{ "path": "one.rs", "kind": { "type": "add" }, "diff": "x" }] } });
+    for late in [event, item] {
+        let late = codex_row("event_msg", late);
+        let failed = of("T2", output("c1", code(1)));
+        for results in [[late.clone(), failed.clone()], [failed, late.clone()]] {
+            assert_eq!(two(&results), (true, false));
+        }
+        assert_eq!(two(&[late.clone(), of("T2", output("c1", code(0)))]), (true, true));
+        // Its place is that of the call, also if that is not at the end of the turn, and that of
+        // its turn if the call is missing.
+        let mut rows = vec![
+            turn("T1"),
+            said("user", "q1"),
+            shell("c1", "one.rs"),
+            said("assistant", "first"),
+            turn("T2"),
+            said("user", "q2"),
+            late,
+            said("assistant", "second"),
+        ];
+        let s = read(&rows);
+        assert!(shown(&s, 0)[1].starts_with("one.rs") && shown(&s, 0)[2] == "assistant: first", "{s:?}");
+        assert_eq!(shown(&s, 1), ["user: q2", "assistant: second"]);
+        rows.remove(2);
+        let s = read(&rows);
+        assert!(shown(&s, 0)[2].starts_with("one.rs"), "{s:?}");
+        assert_eq!(shown(&s, 1), ["user: q2", "assistant: second"]);
+    }
+
+    // The last turn waits for calls that may still end, but not for one that nothing can end.
+    let done = |id: &str| {
+        let v = json!({ "type": "patch_apply_end", "call_id": id, "success": true, "changes": { "b.rs": { "content": "x" } } });
+        codex_row("event_msg", v)
+    };
+    let s = read(&[said("user", "q"), shell("", "a.rs"), done("")]);
+    assert_eq!(shown(&s, 0), ["user: q", "b.rs +1 -0"]);
+    assert_eq!(s.warnings, ["nothing says what came of 1 calls that would change files; they are left out"]);
+    let s = read(&[
+        said("user", "q"),
+        shell("c1", "a.rs"),
+        shell("c1", "c.rs"),
+        output("c1", code(0)),
+        done("c9"),
+    ]);
+    assert_eq!(shown(&s, 0), ["user: q", "b.rs +1 -0"]);
+    assert!(s.warnings[0].contains("came of 2 calls"), "{:?}", s.warnings);
+    assert_eq!(shown(&read(&[said("user", "q"), shell("c1", "a.rs"), done("c9")]), 0), ["user: q"]);
 
     // Two at once, read while the first is still at work: what is there only grows at its end.
     let ls = response(

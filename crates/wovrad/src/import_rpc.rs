@@ -2755,6 +2755,29 @@ mod tests {
         assert_eq!(w.texts(id), ["first", "one", "second", "two\n(files changed: done.rs)"]);
         let history = json!(crate::handoff::imported_history(&w.store, id).unwrap()).to_string();
         assert!(!history.contains("late.rs") && !history.contains("nameless.rs"), "{history}");
+
+        // What is only said to be done in the next turn is of the turn it was done in.
+        let event = json!({ "type": "patch_apply_end", "turn_id": "T1", "call_id": "c1", "success": true, "changes": { "one.rs": { "content": "x" } } });
+        let item = json!({ "type": "item_completed", "turn_id": "T1", "item": { "type": "FileChange", "id": "c1", "status": "completed", "changes": [{ "path": "one.rs", "kind": { "type": "add" }, "diff": "x" }] } });
+        for late in [event, item] {
+            let w = world();
+            let out = w.codex(&[
+                turn("T1"),
+                said("user", "first"),
+                patch("c1", "one.rs"),
+                said("assistant", "one"),
+                turn("T2"),
+                said("user", "second"),
+                patch("c1", "two.rs"),
+                json!({ "type": "event_msg", "payload": late }),
+                of("T2", output("c1", 1)),
+                said("assistant", "two"),
+            ]);
+            let id = out["sessions"][0]["session_id"].as_str().unwrap();
+            assert_eq!(w.texts(id), ["first", "one\n(files changed: one.rs)", "second", "two"]);
+            let history = json!(crate::handoff::imported_history(&w.store, id).unwrap()).to_string();
+            assert!(history.contains("one.rs") && !history.contains("two.rs"), "{history}");
+        }
     }
 
     #[test]

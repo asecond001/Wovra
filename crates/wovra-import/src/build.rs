@@ -151,6 +151,8 @@ pub struct Builder {
     calls: HashMap<String, (usize, usize)>,
     first_ms: Option<u64>,
     last_ms: Option<u64>,
+    /// Calls that would change files, and of which it will never be known whether they did.
+    unknown: usize,
     redacted: u64,
 }
 
@@ -254,7 +256,8 @@ impl Builder {
     }
 
     /// Something the engine did. Changes of files are kept as such, once their result is there
-    /// and is no failure. Without an `id` none can ever be found, so they never count.
+    /// and is no failure. Without an `id` none can ever be found, so there is nothing to wait
+    /// for: they are only counted.
     pub fn tool(&mut self, id: Option<&str>, name: &str, input: &Value, at: Option<u64>) {
         let mut input = input.clone();
         self.redacted += scrub_named(&mut input);
@@ -263,6 +266,9 @@ impl Builder {
             let tool = clip(&self.clean(name, 100), 100);
             let input = self.clean(&input_summary(&input), MAX_INPUT);
             Slot::Block(ImportedBlock::ToolCallSummary { tool, input, output: None, is_error: None })
+        } else if id.is_none() {
+            self.unknown += 1;
+            return self.seen(at);
         } else {
             let blocks = changes.iter().filter(|_| self.step(at)).collect::<Vec<_>>();
             Slot::Open(blocks.into_iter().map(|c| self.diff(c)).collect())
@@ -350,7 +356,7 @@ impl Builder {
         if left_out > 0 {
             warnings.push(format!("{left_out} tool calls of very long turns are left out"));
         }
-        let (count, mut unknown) = (self.turns.len(), 0);
+        let (count, mut unknown) = (self.turns.len(), self.unknown);
         let mut turns: Vec<ImportedTurn> = vec![];
         for (n, mut t) in self.turns.into_iter().enumerate() {
             let (external_id, model) = (t.external_id.take(), t.model.take());

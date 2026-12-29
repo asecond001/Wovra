@@ -258,9 +258,12 @@ impl Said {
 struct Call {
     turn: Option<String>,
     section: usize,
-    /// The places that have it, and where in the log the best of them does.
+    /// The places that have it.
     from: Vec<From>,
+    /// Where in the log it was made. That stays, whatever is known of it later.
     at: usize,
+    /// Which entry knows best what it was.
+    best: usize,
     results: Vec<usize>,
     /// The places that have a result.
     ended: Vec<From>,
@@ -291,46 +294,44 @@ const SAME_ID: usize = 64;
 /// The call a result is about, of those with its ID. One that names its turn is about a call of
 /// that turn, however late it comes. Of others it is only known where they are: that is the
 /// first guess, and if there is more than one possible call, nothing is said about any of them.
+/// A result is never about a call of another turn or part of the log: the line with its own call
+/// may be missing.
 fn call_of(e: &Entry, failed: bool, ids: &[usize], calls: &mut [Call]) -> Option<usize> {
     let mut all: Vec<usize> = ids[ids.len().saturating_sub(SAME_ID)..].to_vec();
     if e.is_sure {
         let is_in_turn = |c: &usize| calls[*c].turn == e.turn;
-        let has_turn = all.iter().any(is_in_turn);
-        all.retain(|c| if has_turn { is_in_turn(c) } else { calls[*c].turn.is_none() });
+        if all.iter().any(is_in_turn) {
+            all.retain(is_in_turn);
+        } else {
+            // Not every line names its turn. Those beside it are of the same one.
+            all.retain(|&c| calls[c].turn.is_none() && calls[c].section == e.section);
+            if all.len() != 1 {
+                return None;
+            }
+        }
     }
     let open: Vec<usize> =
         all.iter().copied().filter(|&c| calls[c].is_open() && !calls[c].is_unclear).collect();
-    let near = all.iter().copied().rfind(|&c| {
-        let c = &calls[c];
-        // What has worked for certain did not fail too, if another call may have.
-        c.is_near(e) && !c.ended.contains(&e.from) && !(failed && c.is_done && !open.is_empty())
-    });
-    let chosen = near
-        .or(open.last().copied())
-        .or_else(|| all.iter().copied().rfind(|&c| calls[c].is_open()))
-        .or(all.last().copied())?;
+    // What has worked for certain did not fail too, if another call may have.
+    let near = |c: &Call| c.is_near(e) && !(failed && c.is_done && !open.is_empty());
+    let chosen = all
+        .iter()
+        .copied()
+        .rfind(|&c| near(&calls[c]) && !calls[c].ended.contains(&e.from))
+        .or_else(|| all.iter().copied().rfind(|&c| near(&calls[c])))?;
     if open.contains(&chosen) && open.len() > 1 {
         open.iter().for_each(|&c| calls[c].is_unclear = true);
-    }
-    // It may as well be that this one failed, and was taken for one that worked.
-    if failed && !e.is_sure && !calls[chosen].is_near(e) {
-        all.iter()
-            .filter(|c| calls[**c].is_near(e) && !calls[**c].is_done)
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .for_each(|c| calls[c].is_unclear = true);
     }
     Some(chosen)
 }
 
 /// Puts calls together with what came of them, before anything is said about either. An ID
 /// counts within its turn, or its part of the log if turns have no names. Returns for every
-/// entry which call it is about.
-fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
+/// entry which call it is about, and how many results are about none that is known.
+fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>, usize) {
     let mut calls: Vec<Call> = vec![];
     let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut about = vec![None; entries.len()];
+    let (mut about, mut lost) = (vec![None; entries.len()], 0);
     for (i, e) in entries.iter().enumerate() {
         let Some(id) = e.id.as_deref() else { continue };
         let ids = by_id.entry(id).or_default();
@@ -343,7 +344,7 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
                 let n = known.unwrap_or(calls.len());
                 if let Some(c) = known.map(|c| &mut calls[c]) {
                     if c.from.iter().all(|f| e.from < *f) {
-                        c.at = i;
+                        c.best = i;
                     }
                     c.from.push(e.from);
                 } else {
@@ -352,6 +353,7 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
                         section: e.section,
                         from: vec![e.from],
                         at: i,
+                        best: i,
                         results: vec![],
                         ended: vec![],
                         text: None,
@@ -361,11 +363,19 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
                     });
                     ids.push(n);
                 }
-                calls[n].is_done |= matches!(&e.what, What::Changes(all) if !all.is_empty());
+                if let What::Changes(all) = &e.what {
+                    calls[n].is_done |= !all.is_empty();
+                    if all.is_empty() {
+                        calls[n].failed = Some(true);
+                    }
+                }
                 about[i] = Some(n);
             }
             What::Result { text, failed } => {
-                let Some(n) = call_of(e, *failed == Some(true), ids, &mut calls) else { continue };
+                let Some(n) = call_of(e, *failed == Some(true), ids, &mut calls) else {
+                    lost += 1;
+                    continue;
+                };
                 let c = &mut calls[n];
                 c.results.push(i);
                 c.ended.push(e.from);
@@ -382,11 +392,14 @@ fn calls_of(entries: &[Entry]) -> (Vec<Call>, Vec<Option<usize>>) {
             _ => {}
         }
     }
-    (calls, about)
+    (calls, about, lost)
 }
 
-/// Takes out what is there more than once, in each turn for itself.
-fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
+/// Takes out what is there more than once, in each turn for itself. Also returns how many
+/// results are about no call that is known.
+fn once_each(mut entries: Vec<Entry>, report: &mut SourceReport) -> (Vec<Entry>, usize) {
+    // What comes late and names its turn belongs there, and not where it was written down.
+    entries.sort_by_key(|e| e.section);
     // Turns that have the user's words as they were typed. In those, whatever else is in the
     // user's place for the model was put there by the program.
     let mut typed: HashMap<String, HashSet<String>> = HashMap::new();
@@ -395,7 +408,12 @@ fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
             typed.entry(turn.clone()).or_default().extend(parts.iter().map(|t| words(t)));
         }
     }
-    let (calls, about) = calls_of(&entries);
+    let (calls, about, lost) = calls_of(&entries);
+    for c in calls.iter().filter(|c| c.best != c.at) {
+        // Its place is where it was made, what is said of it is from the one that knows best.
+        let what = std::mem::replace(&mut entries[c.best].what, What::Changes(vec![]));
+        (entries[c.at].what, entries[c.at].from) = (what, entries[c.best].from);
+    }
     let at: Vec<Option<u64>> = entries.iter().map(|e| e.at).collect();
 
     let mut said = Said::default();
@@ -454,6 +472,10 @@ fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
                 let what = What::Result { text: text.unwrap_or_default(), failed: c.failed };
                 (c.results.iter().map(|r| at[*r]).max().flatten(), id, what)
             });
+            if about[i].is_some_and(|c| calls[c].is_unclear) {
+                // There is no use in waiting for its result.
+                e.id = None;
+            }
             let (from, turn, is_sure, section) = (e.from, e.turn.clone(), e.is_sure, e.section);
             out.push((round, e));
             if let Some((at, id, what)) = result {
@@ -468,7 +490,7 @@ fn once_each(entries: Vec<Entry>, report: &mut SourceReport) -> Vec<Entry> {
             && matches!(&e.what, What::Call { name, .. } if name == "exec" || name == "wait")
     };
     out.retain(|(round, e)| !(is_program(e) && own_tools.contains(round)));
-    out.into_iter().map(|(_, e)| e).collect()
+    (out.into_iter().map(|(_, e)| e).collect(), lost)
 }
 
 fn session(
@@ -520,7 +542,7 @@ fn session(
                     log.turn = Some(turn.to_owned());
                     log.turn_from = log.entries.len();
                     log.section += 1;
-                    log.turns.entry(turn.to_owned()).or_insert(log.section);
+                    log.turns.insert(turn.to_owned(), log.section);
                 }
             }
             Some(_) => {}
@@ -574,7 +596,11 @@ fn session(
     let mut b = Builder::default();
     // Not every version says with each turn what answers it.
     let (mut model, mut latest) = (field(&meta["model"]), None);
-    for Entry { at, id, what, .. } in once_each(entries, report) {
+    let (entries, lost) = once_each(entries, report);
+    if lost > 0 {
+        warnings.push(format!("{lost} results belong to no call that is known; they are left out"));
+    }
+    for Entry { at, id, what, .. } in entries {
         match what {
             What::Model(m) => model = Some(m),
             What::Text(Kind::User, text) => b.user(&text.join("\n"), None, at),
