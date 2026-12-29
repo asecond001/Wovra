@@ -7,7 +7,14 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { BlockView, OrdRange, PendingBubble, ReplicaStats } from "../shared/types";
+import type {
+  BlockAuthor,
+  BlockView,
+  BubbleState,
+  OrdRange,
+  PendingBubble,
+  ReplicaStats,
+} from "../shared/types";
 import type { DraftStore } from "./draft";
 import { errorText } from "./errors";
 import { useIme } from "./ime";
@@ -15,6 +22,18 @@ import { useIme } from "./ime";
 export const SESSION = "main";
 const ROW_ESTIMATE_PX = 94;
 const OVERSCAN = 12;
+const MAX_BLOCK_CHARS = 500;
+
+const AUTHORS: Record<BlockAuthor, string> = { user: "你", agent: "Agent", unspecified: "未标注" };
+
+const BUBBLE_STATES: Record<BubbleState, { label: string; tone: string }> = {
+  saved: { label: "已落盘", tone: "info" },
+  sent: { label: "已发送", tone: "info" },
+  accepted: { label: "已接受", tone: "ok" },
+  rejected: { label: "被拒绝", tone: "danger" },
+  withdrawn: { label: "已撤回", tone: "" },
+  needsReview: { label: "待复核", tone: "warn" },
+};
 
 type RowItem =
   | { kind: "block"; key: string; block: BlockView }
@@ -187,12 +206,30 @@ export function SessionPanel({
     setViewportH(el.clientHeight);
   }, [rows, timeline.blocks, scrollMemory]);
 
+  // The composer grows with its text and takes that height from the timeline.
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (scrollMemory.current === null) el.scrollTop = el.scrollHeight;
+      setViewportH(el.clientHeight);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollMemory]);
+
   const visibleCount = Math.ceil(viewportH / ROW_ESTIMATE_PX) + OVERSCAN * 2;
   const startIdx = Math.min(
     Math.max(0, rows.length - visibleCount),
     Math.max(0, Math.floor(scrollTop / ROW_ESTIMATE_PX) - OVERSCAN)
   );
   const endIdx = Math.min(rows.length, startIdx + visibleCount);
+
+  // Real rows replace estimated heights, which moves the tail; stay on it while following.
+  useLayoutEffect(() => {
+    const el = scrollerRef.current;
+    if (el && scrollMemory.current === null) el.scrollTop = el.scrollHeight;
+  }, [startIdx, endIdx, scrollMemory]);
 
   const cancel = async (b: PendingBubble) => {
     try {
@@ -207,14 +244,22 @@ export function SessionPanel({
   return (
     <div className="session-col">
       <div className="session-toolbar">
-        <span className="meta">
-          session:{SESSION} · 已载 {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} 块
-        </span>
+        <div className="session-heading">
+          <strong>{SESSION}</strong>
+          <span className="session-count">
+            已载 {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} 块
+          </span>
+        </div>
         <button
+          className="ghost"
+          title="向上翻页，再载入 60 块"
           onClick={() => void timeline.loadOlder()}
           disabled={!timeline.hasMore || timeline.loading}
         >
-          向上翻页 (+60)
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 12.5v-9M4.25 7.25 8 3.5l3.75 3.75" />
+          </svg>
+          {timeline.loading ? "加载中…" : timeline.hasMore ? "加载更早" : "已到最早"}
         </button>
       </div>
       <main
@@ -233,6 +278,9 @@ export function SessionPanel({
         {rows.slice(startIdx, endIdx).map((row) => (
           <Row key={row.key} row={row} onFollowUp={onFollowUp} onCancel={(b) => void cancel(b)} />
         ))}
+        {rows.length === 0 && timeline.stats && (
+          <div className="empty-state">还没有消息，在下方写下第一条。</div>
+        )}
         <div style={{ height: Math.max(0, (rows.length - endIdx) * ROW_ESTIMATE_PX) }} />
       </main>
       <Composer
@@ -258,39 +306,63 @@ function Row({
   if (row.kind === "gap") {
     const { start, end } = row.range;
     return (
-      <div className="card gap-card">
-        <div className="card-meta">
-          缺页范围 #{start} – #{end}（缺失 {end - start + 1} 块）
+      <div className="tl-row">
+        <div className="card gap-card">
+          <div className="card-meta">
+            <strong>
+              缺页 #{start} – #{end}
+            </strong>
+            <span>共 {end - start + 1} 块</span>
+          </div>
+          <div className="card-body">这段内容没有缓存在本机，时间线在这里不连续。</div>
         </div>
-        <div className="card-body">显式缺页展示 · 本机未缓存此区间</div>
       </div>
     );
   }
   if (row.kind === "bubble") {
     const b = row.bubble;
     return (
-      <div className="card bubble-card" data-bubble={b.commandId}>
-        <div className="card-meta">
-          待发气泡 · {b.state.toUpperCase()} · task:{b.task}
-        </div>
-        <div className="card-body">{b.text}</div>
-        <div className="bubble-actions">
-          <button onClick={() => onFollowUp(b.task)}>追问</button>
-          <button className="danger" onClick={() => onCancel(b)}>
-            取消
-          </button>
+      <div className="tl-row tl-own">
+        <div className="card bubble-card" data-bubble={b.commandId}>
+          <div className="card-meta">
+            <strong>待发</strong>
+            <span className={`state-pill ${BUBBLE_STATES[b.state].tone}`}>
+              {BUBBLE_STATES[b.state].label}
+            </span>
+            <span className="card-id" title={b.task}>
+              {b.task}
+            </span>
+          </div>
+          <div className="card-body">{b.text}</div>
+          <div className="bubble-actions">
+            <button onClick={() => onFollowUp(b.task)}>追问</button>
+            <button className="danger" onClick={() => onCancel(b)}>
+              取消
+            </button>
+          </div>
         </div>
       </div>
     );
   }
   const b = row.block;
+  const state = b.deleted ? "deleted" : b.sealed ? "sealed" : "live";
   return (
-    <div className={`card block-card ${b.author}`}>
-      <div className="card-meta">
-        #{b.ord} · {b.author.toUpperCase()} · r{b.rev} ·{" "}
-        {b.deleted ? "DELETED" : b.sealed ? "SEALED" : "LIVE"}
+    <div className={`tl-row ${b.author === "user" ? "tl-own" : ""}`}>
+      <div className={`card block-card ${b.author}`}>
+        <div className="card-meta">
+          <strong>{AUTHORS[b.author]}</strong>
+          <span>#{b.ord}</span>
+          <span>r{b.rev}</span>
+          <span className={`block-state ${state}`}>{state.toUpperCase()}</span>
+        </div>
+        <div className="card-body">
+          {b.deleted
+            ? "此块已删除，仅保留墓碑"
+            : b.text.length > MAX_BLOCK_CHARS
+              ? `${b.text.slice(0, MAX_BLOCK_CHARS)}…`
+              : b.text}
+        </div>
       </div>
-      <div className="card-body">{b.deleted ? "（此块已删除 · 墓碑保留）" : b.text.slice(0, 500)}</div>
     </div>
   );
 }
@@ -322,13 +394,22 @@ function Composer({
   };
   return (
     <footer className="composer">
-      {followUpTask && (
-        <div className="meta">
-          追问目标: {followUpTask} <button onClick={() => onFollowUp(null)}>取消追问</button>
-        </div>
-      )}
-      <div className="composer-row">
+      <div className="composer-dock">
+        {followUpTask && (
+          <div className="follow-up">
+            <span className="follow-up-label">追问</span>
+            <span className="follow-up-task" title={followUpTask}>
+              {followUpTask}
+            </span>
+            <button aria-label="取消追问" title="取消追问" onClick={() => onFollowUp(null)}>
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="m4.75 4.75 6.5 6.5m0-6.5-6.5 6.5" />
+              </svg>
+            </button>
+          </div>
+        )}
         <textarea
+          aria-label="消息内容"
           data-input="composer"
           value={text}
           onBeforeInput={(e) => captureSelection(e.currentTarget)}
@@ -354,12 +435,23 @@ function Composer({
             e.preventDefault();
             onSend();
           }}
-          placeholder="输入中文或指令（回车发送、Shift+回车换行，组合输入时回车只确认候选词）..."
+          placeholder={followUpTask ? "继续追问…" : "给伙伴发消息，或写下要做的事…"}
           rows={2}
         />
-        <button className="primary" data-action="send" disabled={sending} onClick={onSend}>
-          {sending ? "发送中…" : "发送"}
-        </button>
+        <div className="composer-row">
+          <span className="composer-hint">回车发送，Shift + 回车换行</span>
+          <button
+            className="primary send-button"
+            data-action="send"
+            disabled={sending}
+            onClick={onSend}
+          >
+            {sending ? "发送中…" : "发送"}
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 12.5v-9M4.25 7.25 8 3.5l3.75 3.75" />
+            </svg>
+          </button>
+        </div>
       </div>
     </footer>
   );

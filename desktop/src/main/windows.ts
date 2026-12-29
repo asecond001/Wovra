@@ -64,7 +64,9 @@ function windowOptions(show: boolean): Electron.BrowserWindowConstructorOptions 
     minWidth: 900,
     minHeight: 560,
     show,
-    title: "Wovra Desktop Workbench (M1)",
+    title: "Wovra",
+    // Shown until the page paints; the page itself starts with the same dark color.
+    backgroundColor: "#0e121a",
     webPreferences: {
       preload: PRELOAD,
       sandbox: true,
