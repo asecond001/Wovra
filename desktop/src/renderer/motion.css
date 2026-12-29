@@ -1,0 +1,229 @@
+/*
+ * Wovra Unified Motion System (v0.3.0 Phase 3)
+ *
+ * Strictly GPU-composited properties only: `transform`, `opacity`, `clip-path`.
+ * Never animate `width`, `height`, `top`, `left`, `margin`, or `padding`.
+ */
+
+/* 1. Shared sliding indicator (tabs, mode capsules, sidebar nav) */
+.motion-segmented {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.motion-indicator {
+  position: absolute;
+  inset: 2px 0;
+  width: 100%;
+  border-radius: 7px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-sm);
+  transform-origin: left center;
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition:
+    transform var(--dur-ui) var(--ease-spring-subtle),
+    opacity var(--dur-micro) var(--ease-out-expo);
+  z-index: 0;
+}
+
+.motion-segmented > button {
+  position: relative;
+  z-index: 1;
+}
+
+/* 2. Sidebar & right drawer GPU glide */
+.workbench-sidebar-wrap {
+  will-change: transform, opacity;
+  transition:
+    transform var(--dur-layout) var(--ease-out-expo),
+    opacity var(--dur-ui) var(--ease-out-expo);
+}
+
+.workbench-sidebar-wrap[data-collapsed="true"] {
+  opacity: 0;
+  transform: translate3d(-12px, 0, 0);
+  pointer-events: none;
+}
+
+.workbench-drawer-wrap {
+  will-change: transform, opacity;
+  animation: wv-drawer-in var(--dur-layout) var(--ease-out-expo) both;
+}
+
+@keyframes wv-drawer-in {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* 3. Collapsible execution steps & composer attachments */
+.motion-disclosure-panel {
+  will-change: transform, opacity, clip-path;
+  animation: wv-disclosure-open var(--dur-ui) var(--ease-out-expo) both;
+}
+
+@keyframes wv-disclosure-open {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+    clip-path: inset(0 0 18% 0 round 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    clip-path: inset(0 0 0 0 round 8px);
+  }
+}
+
+.motion-chevron {
+  transition: transform var(--dur-micro) var(--ease-out-expo);
+}
+
+.motion-chevron[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+/* 4. Tail-only new message fade-up entrance (disabled during scroll/paging) */
+.tl-enter {
+  animation: wv-msg-enter var(--dur-ui) var(--ease-out-expo) both;
+}
+
+.timeline[data-scrolling="true"] .tl-enter,
+.timeline[data-paging="true"] .tl-enter,
+[data-reduce-motion="true"] .tl-enter {
+  animation: none;
+}
+
+@keyframes wv-msg-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--motion-slide-px, 6px), 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* 5. Modal, popover & ⌘K command palette entrance / crisp exit */
+.motion-backdrop {
+  animation: wv-fade-in var(--dur-ui) var(--ease-out-expo) both;
+}
+
+.motion-backdrop[data-closing="true"] {
+  animation: wv-fade-out var(--dur-exit) var(--ease-exit) both;
+}
+
+.motion-dialog {
+  will-change: transform, opacity;
+  animation: wv-dialog-in var(--dur-ui) var(--ease-out-expo) both;
+}
+
+.motion-dialog[data-closing="true"] {
+  animation: wv-dialog-out var(--dur-exit) var(--ease-exit) both;
+}
+
+.motion-popover {
+  will-change: transform, opacity;
+  animation: wv-popover-in var(--dur-micro) var(--ease-out-expo) both;
+}
+
+@keyframes wv-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes wv-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes wv-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(var(--motion-scale-from, 0.97));
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes wv-dialog-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(var(--motion-scale-from, 0.97));
+  }
+}
+
+@keyframes wv-popover-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(var(--motion-scale-from, 0.98));
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* 6. Ambient running pulse dot */
+.status-pulse {
+  animation: wv-pulse var(--dur-ambient) ease-in-out infinite;
+}
+
+@keyframes wv-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.82);
+  }
+}
+
+[data-reduce-motion="true"] .status-pulse,
+[data-reduce-motion="true"] .motion-dialog,
+[data-reduce-motion="true"] .motion-backdrop,
+[data-reduce-motion="true"] .motion-popover,
+[data-reduce-motion="true"] .motion-disclosure-panel,
+[data-reduce-motion="true"] .workbench-drawer-wrap {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-pulse,
+  .tl-enter,
+  .motion-dialog,
+  .motion-backdrop,
+  .motion-popover,
+  .motion-disclosure-panel,
+  .workbench-drawer-wrap,
+  .motion-indicator {
+    animation: none !important;
+    transition-duration: 0ms !important;
+  }
+}

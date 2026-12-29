@@ -179,3 +179,48 @@ export function refusalText(message: string): string {
   const code = Object.keys(REFUSALS).find((c) => message.includes(c));
   return code ? `${REFUSALS[code]}（${code}）` : message;
 }
+
+/**
+ * A runtime-switch refusal remembered for one session, bound to the project policy version
+ * and session runtime version under which it occurred. When either moves (e.g. switching a
+ * project from standard to high-sensitivity), the stale refusal vanishes immediately.
+ */
+export interface BoundRuntimeError {
+  message: string;
+  policyVersion: number | null;
+  runtimeVersion: number | null;
+}
+
+export function projectPolicyVersion(project: V2Project | null | undefined): number | null {
+  if (!project) return null;
+  return typeof project.policy_version === "number" ? project.policy_version : project.version;
+}
+
+export function bindRuntimeError(
+  message: string,
+  project: V2Project | null | undefined,
+  session: V2Session | null | undefined
+): BoundRuntimeError {
+  return {
+    message,
+    policyVersion: projectPolicyVersion(project),
+    runtimeVersion: session ? session.runtime_version : null,
+  };
+}
+
+export function visibleRuntimeError(
+  entry: BoundRuntimeError | null | undefined,
+  project: V2Project | null | undefined,
+  session: V2Session | null | undefined
+): string | null {
+  if (!entry) return null;
+  const curPolicy = projectPolicyVersion(project);
+  if (entry.policyVersion !== null && curPolicy !== null && entry.policyVersion !== curPolicy) {
+    return null;
+  }
+  const curRuntime = session ? session.runtime_version : null;
+  if (entry.runtimeVersion !== null && curRuntime !== null && entry.runtimeVersion !== curRuntime) {
+    return null;
+  }
+  return entry.message;
+}

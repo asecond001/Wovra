@@ -1,0 +1,509 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
+import {
+  Decoration,
+  EditorView,
+  lineNumbers,
+  ViewPlugin,
+  type DecorationSet,
+  type ViewUpdate,
+} from "@codemirror/view";
+import {
+  buildDiffIndex,
+  lineIndexAtOffset,
+  lowerBoundOffset,
+  searchDiffIndex,
+  type DiffSearchResult,
+} from "./diffIndex";
+import { DIFF_NOT_READY, type DiffSource } from "./plugins";
+import "./panels.css";
+
+export interface CodeMirrorDiffViewerProps {
+  title: string;
+  diffText: string;
+  state: DiffSource["state"];
+  /** Size of the whole diff, as far as wovrad knows it. */
+  totalBytes: number;
+  /** Why the change shown was replaced by a newer one; `diffText` must be empty then. */
+  outdated?: string | null;
+  onLoadFull?: () => void;
+  onLoadSample?: () => void;
+}
+
+interface SearchOverlayState {
+  offsets: number[];
+  queryLen: number;
+  activeIndex: number;
+}
+
+const EMPTY_SEARCH_OVERLAY: SearchOverlayState = {
+  offsets: [],
+  queryLen: 0,
+  activeIndex: -1,
+};
+
+const setSearchOverlay = StateEffect.define<SearchOverlayState>();
+
+const searchOverlayField = StateField.define<SearchOverlayState>({
+  create: () => EMPTY_SEARCH_OVERLAY,
+  update(value, tr) {
+    for (const eff of tr.effects) {
+      if (eff.is(setSearchOverlay)) return eff.value;
+    }
+    if (tr.docChanged) return EMPTY_SEARCH_OVERLAY;
+    return value;
+  },
+});
+
+const LINE_DECOS = {
+  file: Decoration.line({ attributes: { class: "diff-line diff-meta wv-diff-file" } }),
+  meta: Decoration.line({ attributes: { class: "diff-line diff-meta" } }),
+  hunk: Decoration.line({ attributes: { class: "diff-line diff-hunk" } }),
+  add: Decoration.line({ attributes: { class: "diff-line diff-add" } }),
+  del: Decoration.line({ attributes: { class: "diff-line diff-del" } }),
+  plain: Decoration.line({ attributes: { class: "diff-line" } }),
+};
+
+const MARK_HIT = Decoration.mark({ class: "cm-search-hit" });
+const MARK_CURRENT = Decoration.mark({ class: "cm-search-hit cm-search-current" });
+
+/** Computes diff line classes and search marks ONLY for currently visible CM6 ranges. */
+function buildVisibleDecorations(view: EditorView): DecorationSet {
+  const lineBuilder = new RangeSetBuilder<Decoration>();
+  const doc = view.state.doc;
+  const seenLines = new Set<number>();
+
+  for (const { from, to } of view.visibleRanges) {
+    let pos = from;
+    while (pos <= to) {
+      const line = doc.lineAt(pos);
+      if (!seenLines.has(line.number)) {
+        seenLines.add(line.number);
+        const text = line.text;
+        let deco = LINE_DECOS.plain;
+        if (text.startsWith("diff --git")) deco = LINE_DECOS.file;
+        else if (text.startsWith("+++") || text.startsWith("---")) deco = LINE_DECOS.meta;
+        else if (text.startsWith("@@")) deco = LINE_DECOS.hunk;
+        else if (text.startsWith("+")) deco = LINE_DECOS.add;
+        else if (text.startsWith("-")) deco = LINE_DECOS.del;
+        lineBuilder.add(line.from, line.from, deco);
+      }
+      if (line.to >= to || line.to >= doc.length) break;
+      pos = line.to + 1;
+    }
+  }
+
+  const search = view.state.field(searchOverlayField);
+  if (search.queryLen <= 0 || search.offsets.length === 0) {
+    return lineBuilder.finish();
+  }
+
+  // Merge line decorations + viewport-only search mark decorations in sorted document order.
+  const marks: { from: number; to: number; deco: Decoration }[] = [];
+  for (const { from, to } of view.visibleRanges) {
+    const startIdx = lowerBoundOffset(search.offsets, Math.max(0, from - search.queryLen));
+    for (let i = startIdx; i < search.offsets.length; i++) {
+      const mFrom = search.offsets[i];
+      if (mFrom > to) break;
+      const mTo = Math.min(doc.length, mFrom + search.queryLen);
+      if (mTo > mFrom) {
+        marks.push({
+          from: mFrom,
+          to: mTo,
+          deco: i === search.activeIndex ? MARK_CURRENT : MARK_HIT,
+        });
+      }
+    }
+  }
+
+  if (marks.length === 0) return lineBuilder.finish();
+
+  const merged = new RangeSetBuilder<Decoration>();
+  const lineSet = lineBuilder.finish();
+  const lineIter = lineSet.iter();
+  let mi = 0;
+
+  while (lineIter.value !== null || mi < marks.length) {
+    const takeLine =
+      lineIter.value !== null &&
+      (mi >= marks.length || lineIter.from <= marks[mi].from);
+    if (takeLine) {
+      merged.add(lineIter.from, lineIter.to, lineIter.value!);
+      lineIter.next();
+    } else {
+      const m = marks[mi++];
+      merged.add(m.from, m.to, m.deco);
+    }
+  }
+  return merged.finish();
+}
+
+const diffHighlightPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildVisibleDecorations(view);
+    }
+    update(update: ViewUpdate) {
+      const overlayChanged = update.transactions.some((tr) =>
+        tr.effects.some((e) => e.is(setSearchOverlay))
+      );
+      if (update.docChanged || update.viewportChanged || overlayChanged) {
+        this.decorations = buildVisibleDecorations(update.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations }
+);
+
+/**
+ * CodeMirror 6 Large Diff Viewer backed by Flat-String Index Search.
+ *
+ * Satisfies ADR-002 G2 (10 MiB / 100k lines, search + jump p95 <= 100ms) while
+ * keeping styling in bundled CSS under strict `style-src 'self'` CSP.
+ */
+export function CodeMirrorDiffViewer({
+  title,
+  diffText,
+  state,
+  totalBytes,
+  outdated = null,
+  onLoadFull,
+  onLoadSample,
+}: CodeMirrorDiffViewerProps) {
+  const effectiveText = outdated || state === "not_ready" ? "" : diffText;
+  const index = useMemo(() => buildDiffIndex(effectiveText), [effectiveText]);
+  // CM6 treats a trailing LF as an extra empty line; trim only the single terminal LF so
+  // CM6's line numbers and counts match `index.lineCount` exactly.
+  const cmDocText = useMemo(
+    () => (effectiveText.endsWith("\n") ? effectiveText.slice(0, -1) : effectiveText),
+    [effectiveText]
+  );
+
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const filesRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [query, setQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [searchResult, setSearchResult] = useState<DiffSearchResult | null>(null);
+  const [activeMatchIdx, setActiveMatchIdx] = useState(-1);
+  const [currentFileLine, setCurrentFileLine] = useState<number | undefined>(undefined);
+  const jumpLockRef = useRef<{ lineIndex: number; scrollTop: number } | null>(null);
+
+  const updateCurrentFileFromScroll = useCallback(
+    (view: EditorView) => {
+      if (index.files.length === 0) {
+        setCurrentFileLine(undefined);
+        return;
+      }
+      const scroller = view.scrollDOM;
+      if (
+        jumpLockRef.current &&
+        Math.abs(jumpLockRef.current.scrollTop - scroller.scrollTop) < 2
+      ) {
+        setCurrentFileLine(jumpLockRef.current.lineIndex);
+        return;
+      }
+      jumpLockRef.current = null;
+      const topBlock = view.lineBlockAtHeight(scroller.scrollTop);
+      const topLine = lineIndexAtOffset(index, topBlock.from);
+      const hit =
+        index.files.filter((f) => f.lineIndex <= topLine).pop() ?? index.files[0];
+      setCurrentFileLine(hit?.lineIndex);
+    },
+    [index]
+  );
+
+  // Mount / rebuild CodeMirror 6 view whenever `cmDocText` changes.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    if (!cmDocText) {
+      viewRef.current?.destroy();
+      viewRef.current = null;
+      setCurrentFileLine(undefined);
+      return;
+    }
+
+    const scrollListener = EditorView.domEventHandlers({
+      scroll(_event, view) {
+        updateCurrentFileFromScroll(view);
+        return false;
+      },
+    });
+
+    const editorState = EditorState.create({
+      doc: cmDocText,
+      extensions: [
+        EditorState.readOnly.of(true),
+        EditorView.editable.of(false),
+        lineNumbers(),
+        searchOverlayField,
+        diffHighlightPlugin,
+        scrollListener,
+      ],
+    });
+
+    const view = new EditorView({ state: editorState, parent: host });
+    view.scrollDOM.classList.add("diff-scroller", "wv-scrollable");
+    viewRef.current = view;
+    setCurrentFileLine(index.files[0]?.lineIndex);
+
+    return () => {
+      view.destroy();
+      if (viewRef.current === view) viewRef.current = null;
+    };
+  }, [cmDocText, index, updateCurrentFileFromScroll]);
+
+  // Run flat-string index search whenever query, case sensitivity, or diff index changes.
+  useEffect(() => {
+    const trimmed = query;
+    if (!trimmed || index.lineCount === 0) {
+      setSearchResult(null);
+      setActiveMatchIdx(-1);
+      const view = viewRef.current;
+      if (view) {
+        view.dispatch({ effects: setSearchOverlay.of(EMPTY_SEARCH_OVERLAY) });
+      }
+      return;
+    }
+
+    const res = searchDiffIndex(index, trimmed, { caseSensitive });
+    setSearchResult(res);
+    const nextIdx = res.offsets.length > 0 ? 0 : -1;
+    setActiveMatchIdx(nextIdx);
+
+    const view = viewRef.current;
+    if (view) {
+      const effects: StateEffect<unknown>[] = [
+        setSearchOverlay.of({
+          offsets: res.offsets,
+          queryLen: trimmed.length,
+          activeIndex: nextIdx,
+        }),
+      ];
+      if (nextIdx >= 0) {
+        const pos = Math.min(view.state.doc.length, res.offsets[nextIdx]);
+        effects.push(EditorView.scrollIntoView(pos, { y: "center" }));
+      }
+      view.dispatch({ effects });
+    }
+  }, [query, caseSensitive, index]);
+
+  const jumpToMatch = useCallback(
+    (nextIndex: number) => {
+      if (!searchResult || searchResult.offsets.length === 0) return;
+      const total = searchResult.offsets.length;
+      const wrapped = ((nextIndex % total) + total) % total;
+      setActiveMatchIdx(wrapped);
+      const view = viewRef.current;
+      if (!view) return;
+      const pos = Math.min(view.state.doc.length, searchResult.offsets[wrapped]);
+      view.dispatch({
+        effects: [
+          setSearchOverlay.of({
+            offsets: searchResult.offsets,
+            queryLen: searchResult.query.length,
+            activeIndex: wrapped,
+          }),
+          EditorView.scrollIntoView(pos, { y: "center" }),
+        ],
+      });
+    },
+    [searchResult]
+  );
+
+  const jumpToFile = useCallback((lineIndex: number, fromOffset: number) => {
+    const view = viewRef.current;
+    if (!view) return;
+    const pos = Math.min(view.state.doc.length, fromOffset);
+    view.dispatch({
+      effects: EditorView.scrollIntoView(pos, { y: "start", yMargin: 0 }),
+    });
+    requestAnimationFrame(() => {
+      if (viewRef.current === view) {
+        jumpLockRef.current = { lineIndex, scrollTop: view.scrollDOM.scrollTop };
+        setCurrentFileLine(lineIndex);
+      }
+    });
+  }, []);
+
+  // Keep the active file chip scrolled into view horizontally.
+  useLayoutEffect(() => {
+    const strip = filesRef.current;
+    const chip = strip?.querySelector<HTMLElement>('[aria-current="true"]');
+    if (!strip || !chip) return;
+    const [s, c] = [strip.getBoundingClientRect(), chip.getBoundingClientRect()];
+    if (c.left < s.left) strip.scrollLeft += c.left - s.left - 14;
+    else if (c.right > s.right) strip.scrollLeft += c.right - s.right + 14;
+  }, [currentFileLine]);
+
+  return (
+    <div
+      className="wv diff-shell cm-diff-shell"
+      data-lines={index.lineCount}
+      data-bytes={index.byteLength}
+      data-diff-state={outdated ? "outdated" : state}
+      data-diff-engine="codemirror6"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+      }}
+    >
+      <div className="diff-header">
+        <div className="wv-diff-title">
+          <strong>{title}</strong>
+          {index.lineCount > 0 && (
+            <>
+              <span className="wv-pill" title="CodeMirror 6 虚拟化渲染 + 扁平索引检索">
+                {state === "complete" ? "" : "已加载 "}
+                {index.lineCount.toLocaleString()} 行
+              </span>
+              <span className="wv-pill">{(index.byteLength / 1024).toFixed(1)} KiB</span>
+              <span
+                className="wv-pill"
+                aria-label={`新增 ${index.added} 行，删除 ${index.removed} 行`}
+              >
+                <span className="wv-plus">+{index.added.toLocaleString()}</span>
+                <span className="wv-minus">-{index.removed.toLocaleString()}</span>
+              </span>
+            </>
+          )}
+        </div>
+        {onLoadSample && (
+          <button
+            type="button"
+            className="wv-btn wv-sm"
+            data-action="load-sample-diff"
+            onClick={onLoadSample}
+          >
+            加载 4,000 行长 Diff 样本
+          </button>
+        )}
+      </div>
+
+      {index.lineCount > 0 && (
+        <div className="diff-search-bar" data-diff-search-bar="true">
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="diff-search-input"
+            data-input="diff-search"
+            aria-label="检索 Diff 内容"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                jumpToMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
+              } else if (e.key === "Escape") {
+                setQuery("");
+              }
+            }}
+            placeholder="扁平索引检索 (⌘F)…"
+          />
+          <button
+            type="button"
+            className={`wv-btn wv-sm ${caseSensitive ? "wv-primary" : ""}`}
+            aria-pressed={caseSensitive}
+            title="区分大小写"
+            data-action="diff-search-case"
+            onClick={() => setCaseSensitive((v) => !v)}
+          >
+            Aa
+          </button>
+          {searchResult && (
+            <>
+              <span className="diff-search-meta" data-diff-search-count={searchResult.totalMatches}>
+                {searchResult.totalMatches === 0
+                  ? "0 / 0"
+                  : `${activeMatchIdx + 1} / ${searchResult.totalMatches.toLocaleString()}`}
+              </span>
+              <span
+                className="diff-search-ms"
+                data-diff-search-ms={searchResult.elapsedMs.toFixed(2)}
+                title="扁平字符串索引检索耗时"
+              >
+                {searchResult.elapsedMs.toFixed(1)} ms
+              </span>
+              <button
+                type="button"
+                className="wv-btn wv-sm"
+                data-action="diff-search-prev"
+                disabled={searchResult.offsets.length === 0}
+                onClick={() => jumpToMatch(activeMatchIdx - 1)}
+                aria-label="上一处匹配"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="wv-btn wv-sm"
+                data-action="diff-search-next"
+                disabled={searchResult.offsets.length === 0}
+                onClick={() => jumpToMatch(activeMatchIdx + 1)}
+                aria-label="下一处匹配"
+              >
+                ↓
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {outdated && (
+        <div className="host-note" role="alert">
+          {outdated}
+        </div>
+      )}
+      {!outdated && state !== "complete" && (
+        <div className="host-note" role="alert">
+          {state === "not_ready"
+            ? DIFF_NOT_READY
+            : state === "preview"
+              ? `这里只显示了开头部分，完整 Diff 共 ${(totalBytes / 1024).toFixed(1)} KiB。`
+              : "Diff 不完整：wovrad 没有提供全部内容，不能据此完成审阅。"}{" "}
+          {onLoadFull && (
+            <button data-action="load-full-diff" onClick={onLoadFull}>
+              {state === "preview" ? "加载完整 Diff" : "重新加载"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {index.files.length > 0 && (
+        <div className="diff-files wv-scrollable" ref={filesRef}>
+          {index.files.map((f) => (
+            <button
+              key={f.lineIndex}
+              type="button"
+              className="chip wv-chip"
+              aria-current={f.lineIndex === currentFileLine}
+              onClick={() => jumpToFile(f.lineIndex, f.fromOffset)}
+            >
+              {f.name}
+              <span className="wv-plus">+{f.added}</span>
+              <span className="wv-minus">-{f.removed}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="cm-diff-mount-wrap">
+        {outdated || state === "not_ready" ? null : index.lineCount === 0 ? (
+          <div className="wv-diff-empty">
+            <strong>还没有打开 Diff</strong>
+            <span>在对话变更卡或 Worker 任务图里点「看 Diff」查看改动，或加载长 Diff 样本。</span>
+          </div>
+        ) : (
+          <div className="cm-diff-host" ref={hostRef} />
+        )}
+      </div>
+    </div>
+  );
+}

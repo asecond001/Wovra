@@ -5,6 +5,12 @@ const MAX_CHARS = 64 * 1024;
 export interface PtyView {
   pty: V2PtyInfo;
   text: string;
+  /** Monotonic total characters appended since the last reset (for incremental xterm.js streaming). */
+  totalChars: number;
+  /** Incremented whenever the terminal buffer is reset or cleared. */
+  resetGen: number;
+  /** Non-null when the event stream was interrupted or reported a gap for this terminal. */
+  gapBanner: string | null;
 }
 
 interface Entry {
@@ -100,7 +106,14 @@ export class PtyStore {
 
   clear(projectId: string): void {
     const entry = this.byProject.get(projectId);
-    if (entry) this.show(entry, { text: "" });
+    if (entry) {
+      this.show(entry, {
+        text: "",
+        totalChars: 0,
+        resetGen: entry.view.resetGen + 1,
+        gapBanner: null,
+      });
+    }
   }
 
   note(projectId: string, text: string): void {
@@ -138,11 +151,21 @@ export class PtyStore {
 
   handle(ev: V2PushEvent): void {
     if (ev.kind === "stream.interrupted") {
-      for (const e of this.alive()) this.append(e, "\n[输出流已中断，正在重新连接…]\n");
+      for (const e of this.alive()) {
+        this.show(e, { gapBanner: "实时输出流已中断，正在重新连接并校验滚动缓冲…" });
+        this.append(e, "\n[输出流已中断，正在重新连接…]\n");
+      }
+    } else if (ev.kind === "stream.ready") {
+      for (const e of this.alive()) {
+        if (e.view.gapBanner) this.show(e, { gapBanner: null });
+      }
     } else if (ev.kind === "stream.gap") {
       const why =
         ev.payload.reason === "instance_changed" ? "wovrad 已重启" : "有一段输出没有收到";
-      for (const e of this.alive()) this.append(e, `\n[${why}，正在重新读取]\n`);
+      for (const e of this.alive()) {
+        this.show(e, { gapBanner: `${why}，已自动重同步终端缓冲` });
+        this.append(e, `\n[${why}，正在重新读取]\n`);
+      }
       void this.sync().catch(() => undefined);
     } else if (ev.kind === "pty.output" || ev.kind === "pty.exit") {
       // Also one that is not known here yet: its start or the list may still be on the way.
@@ -163,8 +186,15 @@ export class PtyStore {
   }
 
   private add(projectId: string, pty: V2PtyInfo, text: string): Entry {
+    const prevGen = this.byProject.get(projectId)?.view.resetGen ?? 0;
     const entry: Entry = {
-      view: { pty: this.current(pty), text },
+      view: {
+        pty: this.current(pty),
+        text,
+        totalChars: text.length,
+        resetGen: prevGen + 1,
+        gapBanner: null,
+      },
       since: ++this.clock,
       farewell: null,
       end: 0,
@@ -243,7 +273,12 @@ export class PtyStore {
   }
 
   private append(entry: Entry, text: string): void {
-    if (text) this.show(entry, { text: (entry.view.text + text).slice(-MAX_CHARS) });
+    if (text) {
+      this.show(entry, {
+        text: (entry.view.text + text).slice(-MAX_CHARS),
+        totalChars: entry.view.totalChars + text.length,
+      });
+    }
   }
 
   private show(entry: Entry, change: Partial<PtyView>): void {

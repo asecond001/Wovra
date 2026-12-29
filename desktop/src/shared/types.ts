@@ -908,6 +908,8 @@ export interface V2Project {
   archived: boolean;
   /** Raised by every change. */
   version: number;
+  /** Raised whenever security policy changes (sensitivity, subscription mode, archive). */
+  policy_version?: number;
   created_at_ms: number;
   updated_at_ms: number;
 }
