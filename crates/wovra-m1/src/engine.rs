@@ -960,6 +960,64 @@ impl M1Engine {
         Ok(store::artifact(&conn, graph_id, attempt)?.map_or(String::new(), |a| a.log))
     }
 
+    /// Exports a completed node's candidate commit as a raw byte-lossless Git bundle at `dest`.
+    /// Returns `Ok(None)` when the node produced no file changes; otherwise returns
+    /// `Ok(Some((baseline_commit, candidate_commit, tree_sha)))`.
+    pub fn export_node_bundle(
+        &self,
+        graph_id: &str,
+        node_id: &str,
+        dest: &Path,
+    ) -> Result<Option<(String, String, String)>> {
+        let g = self.get_graph(graph_id)?;
+        let node = g.node(node_id)?;
+        let (Some(baseline), Some(candidate)) = (&node.baseline_commit, &node.candidate_commit) else {
+            return Ok(None);
+        };
+        let repo = self.graph_repo(&g)?;
+        let tree_sha = repo.tree_of(candidate)?;
+        repo.write_bundle(baseline, candidate, dest)?;
+        Ok(Some((baseline.clone(), candidate.clone(), tree_sha)))
+    }
+
+    /// Reads the project's `.wovra/verify.json` `combo_test_cmd` using the same fail-closed
+    /// configuration check as M1 task graphs.
+    pub fn project_combo_test_cmd(&self, project_dir: &Path) -> Result<Option<String>> {
+        let guard = WorkspaceGuard::read_only(project_dir)?;
+        Ok(project_checks(&guard)?.combo_test_cmd)
+    }
+
+    /// Executes a candidate combo test command inside `wovra-m1`'s deny-by-default sandbox
+    /// (`Isolated`), returning the captured exit code, stdout, and stderr.
+    pub fn run_isolated_combo_test(&self, work_dir: &Path, command: &str) -> Result<CommandOutput> {
+        let dir = self.work.create(&self.db(), WorkdirKind::Integration, "team-combo")?;
+        let running = self.enlist(&dir.id);
+        let result = (|| {
+            let scratch = dir.path.join("scratch");
+            let denied = dir.path.join("denied");
+            crate::util::create_private_dir(&scratch)?;
+            crate::util::create_private_dir(&denied)?;
+            let isolated = crate::isolation::Isolated {
+                work: work_dir,
+                scratch: &scratch,
+                denied: &denied,
+                tag: &dir.id,
+                limits: crate::supervisor::Limits::new(
+                    self.limits.verify_timeout,
+                    crate::codex::MAX_LOG_BYTES,
+                    crate::codex::MAX_LOG_BYTES,
+                ),
+                cancel: running.cancel(),
+            };
+            isolated.run(command, &mut |child| self.register(&dir.id, child, None))
+        })();
+        self.confirm_ended(&dir.id)?;
+        if !matches!(&result, Err(e) if e.code() == ErrorCode::ProcessUnconfirmed) {
+            self.reclaim(&dir.id)?;
+        }
+        result
+    }
+
     /// `(status, candidate)` of each merge operation of a graph, oldest first.
     pub fn merge_history(&self, graph_id: &str) -> Result<Vec<(String, String)>> {
         store::merge_history(&self.db(), graph_id)

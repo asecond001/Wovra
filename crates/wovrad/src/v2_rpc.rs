@@ -81,6 +81,7 @@ pub fn is_slow(method: &str) -> bool {
             | "v2.team.user_decision"
             | "v2.team.approve_integration"
             | "v2.team.cancel"
+            | "v2.team.resume"
     )
 }
 
@@ -178,6 +179,12 @@ impl V2Manager {
 
     pub fn active_team_blockers(&self) -> Result<Vec<Value>, M1Error> {
         self.teams.as_ref().map_or(Ok(Vec::new()), |t| t.active_update_blockers())
+    }
+
+    pub fn set_team_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
+        if let Some(t) = &self.teams {
+            t.set_stage_hook_for_test(hook);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -1076,7 +1083,7 @@ impl V2Manager {
             "v2.team.templates.delete" => {
                 let a: TeamTemplateDeleteArgs = parse_args(params)?;
                 let orch = self.team_orchestrator(method)?;
-                let deleted = orch.delete_template(&a.template_id, a.project_id.as_deref())?;
+                let deleted = orch.delete_template(&a.template_id, &a.project_id)?;
                 Ok(json!({ "template_id": a.template_id, "deleted": deleted }))
             }
             "v2.team.plan.parse" => {
@@ -1133,13 +1140,24 @@ impl V2Manager {
             "v2.team.approve_integration" => {
                 let a: TeamApproveIntegrationArgs = parse_args(params)?;
                 let orch = self.team_orchestrator(method)?;
-                orch.approve_integration(&a.team_id, &a.candidate_sha, &a.expected_target_sha)
+                orch.approve_integration(
+                    &a.team_id,
+                    &a.candidate_sha,
+                    &a.expected_target_sha,
+                    &a.test_digest,
+                    a.policy_version,
+                )
             }
             "v2.team.cancel" => {
                 let a: TeamCancelArgs = parse_args(params)?;
                 let orch = self.team_orchestrator(method)?;
                 let team = orch.cancel_team(&a.team_id, a.reason.as_deref())?;
                 Ok(json!({ "team": team }))
+            }
+            "v2.team.resume" => {
+                let a: TeamIdArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.resume_team(&a.team_id)
             }
 
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
@@ -1516,8 +1534,7 @@ struct TeamTemplateSaveArgs {
 #[serde(deny_unknown_fields)]
 struct TeamTemplateDeleteArgs {
     template_id: String,
-    #[serde(default)]
-    project_id: Option<String>,
+    project_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1587,6 +1604,9 @@ struct TeamApproveIntegrationArgs {
     team_id: String,
     candidate_sha: String,
     expected_target_sha: String,
+    test_digest: String,
+    #[serde(default)]
+    policy_version: Option<u64>,
 }
 
 #[derive(Deserialize)]

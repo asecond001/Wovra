@@ -1065,6 +1065,18 @@ impl GraphRepo {
         Ok((out.exit_code == Some(0)).then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
     }
 
+    /// Exports `base..candidate` as a raw byte-lossless Git bundle at `dest`.
+    pub fn write_bundle(&self, base: &str, candidate: &str, dest: &Path) -> Result<()> {
+        self.pin("export", candidate)?;
+        let _ = fs::remove_file(dest);
+        let not_base = format!("^{base}");
+        self.git.bytes(
+            &["bundle", "create", &dest.display().to_string(), "refs/wovra/export", &not_base],
+            None,
+        )?;
+        Ok(())
+    }
+
     /// Applies each candidate's own change onto `base`, in the given (topological) order.
     pub fn compose(&self, base: &str, candidates: &[CandidateRef]) -> Result<Composition> {
         let mut acc = base.to_owned();

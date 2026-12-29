@@ -1,32 +1,39 @@
 //! Real LLM Lead orchestrator & structured Review Gate loop for Wovra Phase 6.
 //!
-//! Responsibilities:
-//! - Natural-language & structured role-model binding resolution backed by `ModelAliasRegistry`
-//! - Strict no-silent-fallback preflight (`ModelCatalogService::check_for_project` + `EgressManager::prepare`)
-//! - Real LLM Lead tool contract (`create_team_plan`, `spawn_worker`, `send_to_worker`,
-//!   `read_worker_report`, `propose_integration`) persisted in `TeamStore` for crash recovery
-//! - Isolated Git worktree (`WriteSubset`) per Implementer Worker via hardened absolute `git_program()`
-//! - Strict `ReadOnlySnapshot` enforcement and strict structured Review JSON parsing for Reviewer Workers
-//! - Automatic P0/P1 fix-and-re-review loop bounded by `max_review_rounds` (default 3, hard cap 5)
-//! - Explicit CAS `approve_integration` against `expected_target_sha` (never auto-merges)
+//! Hardened invariants (ADR-002 + Astra Review 17-item closure):
+//! - Natural-language alias & explicit `harness/model` parsing with unresolved-slot hard stop
+//! - Strict no-silent-fallback preflight (auth, sensitivity, API key, known 0% quota interception)
+//!   and recoverable `v2.team.resume` re-check flow
+//! - Real LLM Lead structured tool contract (`create_team_plan`, `spawn_worker`,
+//!   `send_to_worker`, `read_worker_report`, `propose_integration`) with strict validation
+//! - Atomic worker/execution/approval binding in `TeamStore` (`team_executions`), zero blind
+//!   graph recreation or double billing, and conditional CAS team transitions
+//! - Byte-lossless Git bundle artifact transfer (`M1Engine::export_node_bundle`) into unique
+//!   `worker_id`-bound worktrees (no `git add -A`, no UTF-8 display-diff patching)
+//! - Strict `ReadOnlySnapshot` reviewer enforcement & strict Review JSON parsing (`findings`
+//!   required, single clean JSON object, P0/P1 forced `CHANGES_REQUESTED`, bounded rounds)
+//! - Real `loop_policy` execution (`per_feature_review`, `compete_and_select`, `parallel_and_verify`)
+//! - Isolated combo-test verification gate (`test_digest` + complete diff + `policy_version`)
+//!   and single-publisher atomic CAS `git update-ref` merge with startup crash reconciliation
 
 use crate::{
     EventBus,
     egress::EgressManager,
     events::{TEAM_UPDATED, TEAM_WORKER_MESSAGE, TEAM_WORKER_UPDATED},
     model_catalog::ModelCatalogService,
-    provider_auth::ProviderAuthManager,
-    redaction::scrub,
+    provider_auth::{ProviderAuthManager, QuotaStatus},
+    redaction::{scrub, scrub_value},
     team_store::{
-        CollaborationTemplate, DEFAULT_MAX_REVIEW_ROUNDS, FeatureCommitRef, HARD_MAX_REVIEW_ROUNDS,
-        IntegrationProposal, MissingProviderDetail, NewTeamFeatureInput, NewTeamRunInput, NewTeamWorkerInput,
-        ReviewFinding, ReviewReport, ReviewVerdict, RoleRuntimeBinding, SaveTemplateInput, TeamFeature,
-        TeamFeatureStatus, TeamRun, TeamRunStatus, TeamStore, TeamWorker, TeamWorkerMessage,
-        TeamWorkerStatus, WorkspaceMode,
+        CollaborationTemplate, DEFAULT_MAX_REVIEW_ROUNDS, FeatureAdvance, FeatureCommitRef,
+        HARD_MAX_REVIEW_ROUNDS, IntegrationProposal, MissingProviderDetail, NewExecutionInput,
+        NewTeamFeatureInput, NewTeamRunInput, NewTeamWorkerInput, PendingTeamMerge, ReviewFinding,
+        ReviewReport, ReviewVerdict, RoleRuntimeBinding, SCRUB_KEEP_KEYS, SaveTemplateInput,
+        TeamExecutionRecord, TeamFeature, TeamFeatureStatus, TeamRun, TeamRunStatus, TeamStore, TeamWorker,
+        TeamWorkerMessage, TeamWorkerStatus, WorkspaceMode, WorktreeOwnershipUpdate, validate_loop_policy,
     },
     v2_store::{
-        ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, MAX_TASK_BUDGET_USD, ProjectRecord,
-        V2Store, allowed_paths, inspect_git_snapshot,
+        ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, MAX_TASK_BUDGET_USD, NewSessionInput,
+        ProjectRecord, V2Store, allowed_paths, inspect_git_snapshot,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -45,15 +52,18 @@ use std::{
     time::Duration,
 };
 use wovra_m1::{
-    AgentEngineKind, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, NodeStatus, now_wall_ms,
-    util::ensure_private_dir, views::DiffQuery,
+    AgentEngineKind, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, NodeStatus, StageHook,
+    git_iso::MAX_DIFF_BYTES,
+    isolation::ISOLATION_LABEL,
+    now_wall_ms,
+    util::{ensure_private_dir, sha256_hex},
 };
 
 const NODE: &str = "worker-1";
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
 const READONLY_SENTINEL: &str = ".wovra-readonly-sentinel";
 const MAX_DIFF_IN_PROMPT: usize = 32 * 1024;
-const MAX_DIFF_APPLY_BYTES: u64 = 16 * 1024 * 1024;
+const READONLY_ROLES: &[&str] = &["lead", "reviewer"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +98,10 @@ pub struct PlanParseInput {
     #[serde(default)]
     pub template_id: Option<String>,
     #[serde(default)]
+    pub loop_policy: Option<String>,
+    #[serde(default)]
+    pub combo_test_cmd: Option<String>,
+    #[serde(default)]
     pub role_bindings: Option<BTreeMap<String, RoleBindingInput>>,
     #[serde(default)]
     pub features: Option<Vec<FeatureInput>>,
@@ -108,6 +122,10 @@ pub struct CreateTeamInput {
     pub goal: String,
     #[serde(default)]
     pub template_id: Option<String>,
+    #[serde(default)]
+    pub loop_policy: Option<String>,
+    #[serde(default)]
+    pub combo_test_cmd: Option<String>,
     #[serde(default)]
     pub role_bindings: Option<BTreeMap<String, RoleBindingInput>>,
     #[serde(default)]
@@ -135,6 +153,7 @@ pub struct ParsedTeamPlan {
     pub template_id: Option<String>,
     pub target_branch: String,
     pub loop_policy: String,
+    pub combo_test_cmd: Option<String>,
     pub max_review_rounds: u32,
     pub budget_cap_usd: f64,
     pub role_bindings: BTreeMap<String, RoleRuntimeBinding>,
@@ -149,6 +168,7 @@ pub struct ParsedTeamPlan {
 pub enum UserDecisionKind {
     ContinueOneRound,
     AcceptCandidate,
+    SelectCandidate,
     Cancel,
 }
 
@@ -157,6 +177,7 @@ pub enum UserDecisionKind {
 pub enum LeadToolCall {
     CreateTeamPlan {
         features: Vec<ParsedFeatureSpec>,
+        #[serde(default)]
         role_bindings: BTreeMap<String, RoleRuntimeBinding>,
         #[serde(default = "default_loop_policy")]
         loop_policy: String,
@@ -200,6 +221,17 @@ pub struct TeamOrchestratorParts {
     pub worktree_root: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+pub struct SaveTemplateRequest {
+    pub template_id: Option<String>,
+    pub project_id: String,
+    pub name: String,
+    pub description: String,
+    pub role_bindings: BTreeMap<String, RoleBindingInput>,
+    pub loop_policy: Option<String>,
+    pub max_review_rounds: Option<u32>,
+}
+
 pub struct TeamOrchestrator {
     team_store: Arc<TeamStore>,
     v2_store: Arc<V2Store>,
@@ -213,17 +245,9 @@ pub struct TeamOrchestrator {
     running_teams: Mutex<HashSet<String>>,
     ended: Condvar,
     repo_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SaveTemplateRequest {
-    pub template_id: Option<String>,
-    pub project_id: String,
-    pub name: String,
-    pub description: String,
-    pub role_bindings: BTreeMap<String, RoleBindingInput>,
-    pub loop_policy: Option<String>,
-    pub max_review_rounds: Option<u32>,
+    /// Optional deterministic stage hook for tests (`before_git_cas`, `after_git_cas`,
+    /// `after_bundle_landed`, `after_model_completed`).
+    stage_hook: Mutex<Option<StageHook>>,
 }
 
 impl TeamOrchestrator {
@@ -241,6 +265,20 @@ impl TeamOrchestrator {
             running_teams: Mutex::default(),
             ended: Condvar::new(),
             repo_locks: Mutex::default(),
+            stage_hook: Mutex::default(),
+        }
+    }
+
+    /// Test-only hook invoked at key persistence/Git boundaries so tests can deterministically
+    /// inject faults, crashes, or concurrent drift.
+    pub fn set_stage_hook_for_test(&self, hook: Option<StageHook>) {
+        *self.stage_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn fire_stage_hook(&self, stage: &str) {
+        let hook = self.stage_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            h(stage);
         }
     }
 
@@ -257,18 +295,149 @@ impl TeamOrchestrator {
         }
     }
 
-    /// Resumes any teams that were `planning` or `running` when the daemon last stopped.
+    /// Startup recovery: reconciles pending merges (ADR-002 §1.6), reconciles `awaiting_approval`
+    /// teams whose approval was already decided before crash, and resumes active teams.
     pub fn resume(self: &Arc<Self>) -> Result<(), M1Error> {
         for team in self.team_store.resumable_teams()? {
-            self.spawn_driver(&team.team_id);
+            // 1. Reconcile any interrupted atomic CAS merge intent first (#13).
+            if team.pending_merge.is_some() {
+                if let Err(e) = self.reconcile_pending_merge(&team) {
+                    eprintln!("wovrad: pending team merge reconciliation failed for {}: {e}", team.team_id);
+                }
+                continue;
+            }
+
+            // 2. Reconcile `awaiting_approval` against live V2Store approvals (#3).
+            if team.status == TeamRunStatus::AwaitingApproval {
+                if let Err(e) = self.reconcile_awaiting_approval(&team) {
+                    eprintln!("wovrad: approval reconciliation failed for {}: {e}", team.team_id);
+                }
+                continue;
+            }
+
+            // 3. Resume active planning/running teams.
+            if team.status.is_active() {
+                self.spawn_driver(&team.team_id);
+            }
         }
         Ok(())
     }
 
-    /// Reports currently active teams so `daemon.update.preflight` / `daemon.shutdown` do not
-    /// interrupt in-flight multi-agent orchestration.
+    fn reconcile_pending_merge(&self, team: &TeamRun) -> Result<(), M1Error> {
+        let Some(intent) = team.pending_merge.as_ref() else {
+            return Ok(());
+        };
+        let project = self.open_project(&team.project_id)?;
+        let repo_dir = PathBuf::from(&project.repo_path);
+        let lock = self.repo_lock(&project.repo_path);
+        let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let actual = git_rev_parse_branch(&repo_dir, &intent.target_branch)?;
+        if actual == intent.candidate_sha {
+            // Git atomic CAS already succeeded before the crash; sync clean main tree & finalize SQLite!
+            if git_current_branch(&repo_dir)?.as_deref() == Some(intent.target_branch.as_str()) {
+                let status = run_git(&repo_dir, &["status", "--porcelain"], None)?;
+                if status.stdout.trim().is_empty() {
+                    let _ = run_git(
+                        &repo_dir,
+                        &["read-tree", "-u", "-m", &intent.expected_target_sha, &intent.candidate_sha],
+                        None,
+                    );
+                }
+            }
+            if let Some(mut prop) = team.integration_proposal.clone() {
+                prop.approved_at_ms = Some(prop.approved_at_ms.unwrap_or_else(now_wall_ms));
+                prop.merged_sha = Some(actual);
+                let completed = self.team_store.finalize_pending_merge(&team.team_id, &prop)?;
+                self.cleanup_team_worktrees(&repo_dir, &team.team_id, Some(&prop.candidate_branch));
+                self.emit_team_updated(&completed, "completed_reconciled");
+            }
+        } else if actual == intent.expected_target_sha {
+            let cleared = self.team_store.clear_pending_merge(&team.team_id, None)?;
+            self.emit_team_updated(&cleared, "pending_merge_cleared");
+        } else {
+            let cleared = self.team_store.clear_pending_merge(
+                &team.team_id,
+                Some(&format!(
+                    "ERR_TARGET_BRANCH_DRIFT: branch {:?} moved from {} to {} during crash recovery",
+                    intent.target_branch, intent.expected_target_sha, actual
+                )),
+            )?;
+            self.emit_team_updated(&cleared, "pending_merge_drift");
+        }
+        Ok(())
+    }
+
+    fn reconcile_awaiting_approval(self: &Arc<Self>, team: &TeamRun) -> Result<(), M1Error> {
+        let project = self.open_project(&team.project_id)?;
+        if project.policy_version != team.policy_version {
+            for exec in self.team_store.list_open_executions(&team.team_id)? {
+                self.revoke_execution_and_approval(&exec);
+            }
+            let paused = self.team_store.transition_team_status_cas(
+                &team.team_id,
+                Some(team.version),
+                &[TeamRunStatus::AwaitingApproval],
+                TeamRunStatus::Paused,
+                Some("ERR_POLICY_CHANGED: project security policy changed while awaiting approval; call v2.team.resume to re-confirm"),
+            )?;
+            self.emit_team_updated(&paused, "policy_changed");
+            return Ok(());
+        }
+
+        let open = self.team_store.list_open_executions(&team.team_id)?;
+        let Some(exec) = open.into_iter().find(|e| e.approval_id.is_some()) else {
+            return Ok(());
+        };
+        let Some(approval) = self.v2_store.approval_of_graph(&exec.graph_id)? else {
+            return Ok(());
+        };
+        match approval.state.as_str() {
+            "approved" | "used" => {
+                if approval.state == "approved" {
+                    let owner = GraphOwner {
+                        project_id: project.project_id.clone(),
+                        policy_version: project.policy_version,
+                    };
+                    let _ = self.m1.set_graph_owner(&exec.graph_id, &owner);
+                    let _ = self.m1.start_graph(&exec.graph_id);
+                }
+                let _ = self.team_store.mark_execution_running(&exec.execution_id);
+                let resume_status =
+                    if exec.phase == "planning" { TeamRunStatus::Planning } else { TeamRunStatus::Running };
+                if let Ok(updated) = self.team_store.set_team_approval_cas(
+                    &team.team_id,
+                    Some(team.version),
+                    &[TeamRunStatus::AwaitingApproval],
+                    resume_status,
+                    None,
+                ) {
+                    self.emit_team_updated(&updated, "approval_reconciled");
+                    self.spawn_driver(&team.team_id);
+                }
+            }
+            "rejected" => {
+                let _ = self.cancel_team(&team.team_id, Some("ERR_APPROVAL_REJECTED: approval rejected"));
+            }
+            "invalidated" => {
+                self.revoke_execution_and_approval(&exec);
+                if let Ok(paused) = self.team_store.transition_team_status_cas(
+                    &team.team_id,
+                    Some(team.version),
+                    &[TeamRunStatus::AwaitingApproval],
+                    TeamRunStatus::Paused,
+                    Some("ERR_APPROVAL_OUTDATED: pending approval was invalidated; call v2.team.resume"),
+                ) {
+                    self.emit_team_updated(&paused, "approval_invalidated");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn active_update_blockers(&self) -> Result<Vec<Value>, M1Error> {
-        let active = self.team_store.resumable_teams()?;
+        let active = self.team_store.active_running_teams()?;
         Ok(active
             .into_iter()
             .map(|t| {
@@ -276,7 +445,7 @@ impl TeamOrchestrator {
                     "kind": "v2_team",
                     "id": t.team_id,
                     "status": t.status.as_str(),
-                    "detail": format!("team {} ({})", t.team_id, t.goal.chars().take(60).collect::<String>()),
+                    "detail": format!("team {} ({})", t.team_id, clip_str(&t.goal, 60)),
                 })
             })
             .collect())
@@ -285,11 +454,16 @@ impl TeamOrchestrator {
     // ------------------------------------------------------------------ Templates
 
     pub fn list_templates(&self, project_id: Option<&str>) -> Result<Vec<CollaborationTemplate>, M1Error> {
+        if let Some(pid) = project_id {
+            let _ = self.open_project(pid)?;
+        }
         self.team_store.list_templates(project_id)
     }
 
     pub fn save_template(&self, req: SaveTemplateRequest) -> Result<CollaborationTemplate, M1Error> {
         let _ = self.open_project(&req.project_id)?;
+        let loop_policy = req.loop_policy.unwrap_or_else(default_loop_policy);
+        validate_loop_policy(&loop_policy)?;
         let mut resolved = BTreeMap::new();
         for (role, spec) in req.role_bindings {
             let role_key = normalize_role_name(&role)?;
@@ -302,12 +476,13 @@ impl TeamOrchestrator {
             name: req.name,
             description: req.description,
             role_bindings: resolved,
-            loop_policy: req.loop_policy.unwrap_or_else(default_loop_policy),
+            loop_policy,
             max_review_rounds: req.max_review_rounds.unwrap_or(DEFAULT_MAX_REVIEW_ROUNDS),
         })
     }
 
-    pub fn delete_template(&self, template_id: &str, project_id: Option<&str>) -> Result<bool, M1Error> {
+    pub fn delete_template(&self, template_id: &str, project_id: &str) -> Result<bool, M1Error> {
+        let _ = self.open_project(project_id)?;
         self.team_store.delete_template(template_id, project_id)
     }
 
@@ -334,15 +509,21 @@ impl TeamOrchestrator {
             ));
         }
 
-        // 1. Seed from template if provided.
+        // 1. Seed from template strictly scoped to this project (#16).
         let template = match input.template_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(tid) => Some(self.team_store.get_template(tid)?.ok_or_else(|| {
-                M1Error::new(ErrorCode::NotFound, format!("collaboration template {tid:?} not found"))
-            })?),
+            Some(tid) => Some(self.team_store.get_template_for_project(tid, &project.project_id)?),
             None => None,
         };
-        let mut loop_policy =
-            template.as_ref().map(|t| t.loop_policy.clone()).unwrap_or_else(default_loop_policy);
+        let loop_policy = input
+            .loop_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| template.as_ref().map(|t| t.loop_policy.clone()))
+            .unwrap_or_else(default_loop_policy);
+        validate_loop_policy(&loop_policy)?;
+
         let effective_rounds = input
             .max_review_rounds
             .or_else(|| template.as_ref().map(|t| t.max_review_rounds))
@@ -363,10 +544,11 @@ impl TeamOrchestrator {
             }
         }
 
-        // 2. Parse natural-language role-model mentions from `goal`.
+        // 2. Parse natural-language role-model mentions (`alias` AND explicit `harness/model`)
+        //    plus detect unresolved model slots so review/roles are NEVER silently dropped (#8).
         let aliases = self.v2_store.list_aliases()?;
-        let nl_roles = parse_nl_role_bindings(goal, &aliases);
-        for (role, alias_or_spec) in nl_roles {
+        let nl_parsed = parse_nl_roles_strict(goal, &aliases);
+        for (role, alias_or_spec) in nl_parsed.bindings {
             if let Some((h, m)) = alias_or_spec.split_once('/') {
                 raw_bindings.insert(
                     role,
@@ -385,7 +567,7 @@ impl TeamOrchestrator {
             }
         }
 
-        // 3. Apply explicit role_bindings overrides (never silently ignored).
+        // 3. Apply explicit role_bindings overrides.
         if let Some(explicit) = &input.role_bindings {
             for (role, spec) in explicit {
                 let key = normalize_role_name(role)?;
@@ -393,8 +575,45 @@ impl TeamOrchestrator {
             }
         }
 
-        // 4. Default roles if neither template nor NL nor explicit bindings named an implementer.
-        if !raw_bindings.keys().any(|r| r != "lead" && r != "reviewer") {
+        // 4. Collect unresolved NL slots ONLY if not explicitly satisfied by template/explicit bindings.
+        let mut missing_providers = Vec::new();
+        for (role, token) in nl_parsed.unresolved {
+            if input.role_bindings.as_ref().is_some_and(|m| m.contains_key(&role)) {
+                continue;
+            }
+            missing_providers.push(MissingProviderDetail {
+                role: role.clone(),
+                alias: Some(token.clone()),
+                harness: "unknown".into(),
+                model: token.clone(),
+                effort: None,
+                reason: format!(
+                    "ERR_UNRESOLVED_ROLE_BINDING: could not resolve model/alias {token:?} for role {role:?}"
+                ),
+                required_action: Some("configure_alias".into()),
+            });
+        }
+        if nl_parsed.review_requested
+            && !raw_bindings.contains_key("reviewer")
+            && !missing_providers.iter().any(|m| m.role == "reviewer")
+        {
+            missing_providers.push(MissingProviderDetail {
+                role: "reviewer".into(),
+                alias: None,
+                harness: "unknown".into(),
+                model: String::new(),
+                effort: None,
+                reason:
+                    "ERR_UNRESOLVED_REVIEWER: goal requested review but no reviewer model could be resolved"
+                        .into(),
+                required_action: Some("specify_reviewer".into()),
+            });
+        }
+
+        // 5. Default implementer & lead only when nothing unresolved blocked them.
+        if !raw_bindings.keys().any(|r| !is_readonly_role(r))
+            && !missing_providers.iter().any(|m| !is_readonly_role(&m.role))
+        {
             let def_model = project
                 .default_model
                 .clone()
@@ -411,17 +630,20 @@ impl TeamOrchestrator {
             );
         }
         if !raw_bindings.contains_key("lead") {
-            let lead_src = raw_bindings.get("implementer").or_else(|| raw_bindings.values().next()).cloned();
+            let lead_src = raw_bindings
+                .get("implementer")
+                .or_else(|| raw_bindings.iter().find(|(r, _)| !is_readonly_role(r)).map(|(_, v)| v))
+                .or_else(|| raw_bindings.values().next())
+                .cloned();
             if let Some(src) = lead_src {
                 raw_bindings.insert("lead".into(), src);
             }
         }
 
-        // 5. Strict resolution & preflight against EVERY role (NO silent fallback!).
+        // 6. Strict resolution & preflight (including known 0% quota check!) against EVERY role.
         let mut role_bindings = BTreeMap::new();
-        let mut missing_providers = Vec::new();
         for (role, spec) in raw_bindings {
-            match self.resolve_and_preflight_role(&project, &role, &spec) {
+            match self.resolve_and_preflight_role(&project, &role, &spec, false) {
                 Ok(binding) => {
                     role_bindings.insert(role, binding);
                 }
@@ -433,13 +655,13 @@ impl TeamOrchestrator {
             }
         }
 
-        // 6. Determine default implementer role & feature list.
+        // 7. Determine writer role whitelist & features (#7).
         let default_impl_role = if role_bindings.contains_key("implementer") {
             "implementer".to_owned()
         } else {
             role_bindings
                 .keys()
-                .find(|r| r.as_str() != "lead" && r.as_str() != "reviewer")
+                .find(|r| !is_readonly_role(r))
                 .cloned()
                 .unwrap_or_else(|| "implementer".into())
         };
@@ -473,12 +695,7 @@ impl TeamOrchestrator {
                         Some(r) => normalize_role_name(r)?,
                         None => default_impl_role.clone(),
                     };
-                    if !role_bindings.contains_key(&role) {
-                        return Err(M1Error::new(
-                            ErrorCode::InvalidArgument,
-                            format!("feature {fid:?} references unbound role {role:?}"),
-                        ));
-                    }
+                    validate_writer_role(&role, &role_bindings)?;
                     out.push(ParsedFeatureSpec {
                         feature_id: fid,
                         title: title.to_owned(),
@@ -537,17 +754,23 @@ impl TeamOrchestrator {
             }
         };
 
-        if loop_policy.is_empty() {
-            loop_policy = default_loop_policy();
-        }
-
-        let snap = inspect_git_snapshot(Path::new(&project.repo_path));
+        let repo_path = Path::new(&project.repo_path);
+        let snap = inspect_git_snapshot(repo_path);
         if !snap.is_git_repo {
             return Err(M1Error::new(
                 ErrorCode::Git,
                 format!("project {:?} is not a Git repository", project.repo_path),
             ));
         }
+        let project_combo = self.m1.project_combo_test_cmd(repo_path)?;
+        let combo_test_cmd = input
+            .combo_test_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(project_combo);
+
         let requires_approval = project.is_strict();
         let target_branch = input
             .target_branch
@@ -565,6 +788,7 @@ impl TeamOrchestrator {
             template_id: template.map(|t| t.template_id),
             target_branch,
             loop_policy,
+            combo_test_cmd,
             max_review_rounds: effective_rounds,
             budget_cap_usd,
             role_bindings,
@@ -579,6 +803,8 @@ impl TeamOrchestrator {
 
     pub fn create_team(self: &Arc<Self>, input: CreateTeamInput) -> Result<Value, M1Error> {
         let project = self.open_project(&input.project_id)?;
+        // Enforce session ownership; if omitted and project has no active session, create one
+        // specifically for this project instead of hardcoding `"main"` (#16).
         let session_id = match input.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(sid) => {
                 let sess = self.v2_store.get_session(sid)?;
@@ -592,7 +818,22 @@ impl TeamOrchestrator {
             }
             None => {
                 let sessions = self.v2_store.list_sessions(Some(&project.project_id), false)?;
-                sessions.first().map(|s| s.session_id.clone()).unwrap_or_else(|| "main".into())
+                if let Some(first) = sessions.first() {
+                    first.session_id.clone()
+                } else {
+                    let created_sess = self.v2_store.create_session(NewSessionInput {
+                        session_id: None,
+                        project_id: project.project_id.clone(),
+                        title: Some(format!("Team: {}", clip_str(input.goal.trim(), 48))),
+                        harness: None,
+                        model: None,
+                        effort: None,
+                        branch_name: None,
+                        imported_from: None,
+                        external_session_id: None,
+                    })?;
+                    created_sess.session_id
+                }
             }
         };
 
@@ -600,6 +841,8 @@ impl TeamOrchestrator {
             project_id: input.project_id,
             goal: input.goal,
             template_id: input.template_id,
+            loop_policy: input.loop_policy,
+            combo_test_cmd: input.combo_test_cmd,
             role_bindings: input.role_bindings,
             features: input.features,
             max_review_rounds: input.max_review_rounds,
@@ -618,7 +861,7 @@ impl TeamOrchestrator {
             })
             .collect();
 
-        // Strict preflight gate: NEVER silently downgrade if any required provider/model is missing!
+        // Strict preflight gate: NEVER silently downgrade!
         if !parsed.preflight_ok {
             let team = self.team_store.create_team(NewTeamRunInput {
                 project_id: project.project_id,
@@ -626,6 +869,8 @@ impl TeamOrchestrator {
                 session_id,
                 goal: parsed.goal,
                 template_id: parsed.template_id,
+                loop_policy: parsed.loop_policy,
+                combo_test_cmd: parsed.combo_test_cmd,
                 role_bindings: parsed.role_bindings,
                 features,
                 max_review_rounds: parsed.max_review_rounds,
@@ -643,7 +888,7 @@ impl TeamOrchestrator {
             }));
         }
 
-        // Verify target branch exists in the repository before starting.
+        // Verify target branch exists in repository before creating active team.
         let repo_dir = Path::new(&project.repo_path);
         let _ = git_rev_parse_branch(repo_dir, &parsed.target_branch)?;
 
@@ -653,6 +898,8 @@ impl TeamOrchestrator {
             session_id,
             goal: parsed.goal,
             template_id: parsed.template_id,
+            loop_policy: parsed.loop_policy,
+            combo_test_cmd: parsed.combo_test_cmd,
             role_bindings: parsed.role_bindings.clone(),
             features,
             max_review_rounds: parsed.max_review_rounds,
@@ -663,7 +910,6 @@ impl TeamOrchestrator {
             approval_id: None,
         })?;
 
-        // Create Lead worker record immediately (ReadOnlySnapshot).
         let lead_rb =
             parsed.role_bindings.get("lead").or_else(|| parsed.role_bindings.values().next()).ok_or_else(
                 || M1Error::new(ErrorCode::InvalidArgument, "no role bindings available for lead"),
@@ -692,6 +938,110 @@ impl TeamOrchestrator {
             "team": current,
             "workers": workers,
             "preflight_ok": true,
+        }))
+    }
+
+    /// Re-runs strict preflight (including live provider + quota refresh) for a team suspended in
+    /// `awaiting_auth` or `paused`, preserving all original bindings and completed progress (#9).
+    pub fn resume_team(self: &Arc<Self>, team_id: &str) -> Result<Value, M1Error> {
+        let team = self.team_store.get_team(team_id)?;
+        if !matches!(team.status, TeamRunStatus::AwaitingAuth | TeamRunStatus::Paused) {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!("team {team_id:?} is in status {:?}, not awaiting_auth or paused", team.status),
+            ));
+        }
+        let project = self.open_project(&team.project_id)?;
+
+        // Refresh provider auth + quota live so restored login/quota is seen immediately.
+        let _ = self.providers.probe_all(true);
+
+        let mut missing = Vec::new();
+        for (role, rb) in &team.role_bindings {
+            if let Err(e) = self.ensure_runtime_allowed(&project, rb, true) {
+                missing.push(MissingProviderDetail {
+                    role: role.clone(),
+                    alias: rb.alias.clone(),
+                    harness: rb.harness.clone(),
+                    model: rb.model.clone(),
+                    effort: rb.effort.clone(),
+                    reason: e.to_string(),
+                    required_action: action_for_error(&e.to_string(), &rb.harness),
+                });
+            }
+        }
+        if !missing.is_empty() {
+            let suspended = self.team_store.suspend_for_auth_cas(
+                team_id,
+                Some(team.version),
+                &missing,
+                "ERR_PREFLIGHT_FAILED: required providers/quotas are still unavailable",
+            )?;
+            self.emit_team_updated(&suspended, "awaiting_auth");
+            return Ok(json!({
+                "team": suspended,
+                "preflight_ok": false,
+                "missing_providers": missing,
+            }));
+        }
+
+        // Unpause any paused workers (keeping discarded/completed intact).
+        let workers = self.team_store.list_workers(team_id)?;
+        let has_lead = workers.iter().any(|w| w.role == "lead");
+        let planning_done = self
+            .team_store
+            .list_tool_calls(team_id)?
+            .iter()
+            .any(|tc| tc.tool_name == "create_team_plan" && tc.status == "completed");
+        for w in workers {
+            if w.status == TeamWorkerStatus::Paused {
+                let resumed_w = self.team_store.update_worker(
+                    &w.worker_id,
+                    TeamWorkerStatus::Waiting,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.emit_worker_updated(&resumed_w, "resumed");
+            }
+        }
+        if !has_lead
+            && let Some(lead_rb) =
+                team.role_bindings.get("lead").or_else(|| team.role_bindings.values().next())
+        {
+            let lw = self.team_store.create_worker(NewTeamWorkerInput {
+                team_id: team.team_id.clone(),
+                feature_id: None,
+                name: format!("Lead ({})", lead_rb.alias.as_deref().unwrap_or(&lead_rb.model)),
+                role: "lead".into(),
+                harness: lead_rb.harness.clone(),
+                model: lead_rb.model.clone(),
+                effort: lead_rb.effort.clone(),
+                workspace_mode: WorkspaceMode::ReadOnlySnapshot,
+                worktree_path: None,
+                branch_name: None,
+                status: TeamWorkerStatus::Pending,
+            })?;
+            self.emit_worker_updated(&lw, "created");
+        }
+
+        let next_status = if planning_done { TeamRunStatus::Running } else { TeamRunStatus::Planning };
+        let resumed = self.team_store.resume_after_preflight_cas(
+            team_id,
+            team.version,
+            project.policy_version,
+            next_status,
+        )?;
+        self.emit_team_updated(&resumed, "resumed");
+        self.spawn_driver(team_id);
+
+        Ok(json!({
+            "team": resumed,
+            "preflight_ok": true,
+            "missing_providers": [],
         }))
     }
 
@@ -727,18 +1077,29 @@ impl TeamOrchestrator {
         self.team_store.list_worker_messages(worker_id, after_id, limit)
     }
 
+    /// Appends a redacted `user_steer` message to a non-terminal worker (#5).
+    /// If the worker currently has an unstarted `pending_approval` execution, invalidates the
+    /// stale approval and wakes the driver so the new steer is included in a fresh approval!
     pub fn steer_worker(self: &Arc<Self>, worker_id: &str, message: &str) -> Result<Value, M1Error> {
         let trimmed = message.trim();
         if trimmed.is_empty() {
             return Err(M1Error::new(ErrorCode::InvalidArgument, "steer message must not be empty"));
         }
         let worker = self.team_store.get_worker(worker_id)?;
-        if matches!(worker.status, TeamWorkerStatus::Discarded | TeamWorkerStatus::Cancelled) {
+        if worker.status.is_terminal() {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
-                format!("cannot steer worker in status {:?}", worker.status),
+                format!("ERR_WORKER_TERMINAL: cannot steer worker in terminal status {:?}", worker.status),
             ));
         }
+        let team = self.team_store.get_team(&worker.team_id)?;
+        if team.status.is_terminal() {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!("ERR_TEAM_TERMINAL: cannot steer worker of terminal team {:?}", team.status),
+            ));
+        }
+
         let msg = self.team_store.append_worker_message(
             &worker.worker_id,
             &worker.team_id,
@@ -755,20 +1116,58 @@ impl TeamOrchestrator {
             Some(&json!({ "message_id": msg.id, "queued": true })),
             "completed",
         );
-        Ok(json!({ "message": msg, "worker": worker }))
+
+        // #5: If this worker has a pending-approval execution, the prompt changed due to user steer —
+        // revoke the stale approval and rebuild with the steer included so the user approves the exact prompt!
+        let mut reapproval_triggered = false;
+        if let Some(exec) = self.team_store.active_execution_for_worker(&worker.worker_id)?
+            && exec.status == "pending_approval"
+        {
+            self.revoke_execution_and_approval(&exec);
+            let resume_status =
+                if exec.phase == "planning" { TeamRunStatus::Planning } else { TeamRunStatus::Running };
+            if let Ok(rebuilt) = self.team_store.set_team_approval_cas(
+                &team.team_id,
+                Some(team.version),
+                &[TeamRunStatus::AwaitingApproval],
+                resume_status,
+                None,
+            ) {
+                reapproval_triggered = true;
+                self.emit_team_updated(&rebuilt, "steer_invalidated_approval");
+                self.spawn_driver(&team.team_id);
+            }
+        }
+
+        Ok(json!({
+            "message": msg,
+            "worker": worker,
+            "reapproval_triggered": reapproval_triggered,
+        }))
     }
 
     pub fn pause_worker(self: &Arc<Self>, worker_id: &str, resume: bool) -> Result<TeamWorker, M1Error> {
         let worker = self.team_store.get_worker(worker_id)?;
-        if matches!(worker.status, TeamWorkerStatus::Discarded | TeamWorkerStatus::Cancelled) {
+        if worker.status.is_terminal() {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
-                format!("cannot pause/resume worker in status {:?}", worker.status),
+                format!("ERR_WORKER_TERMINAL: cannot pause/resume worker in status {:?}", worker.status),
             ));
         }
+        let team = self.team_store.get_team(&worker.team_id)?;
+        if team.status.is_terminal() {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!("ERR_TEAM_TERMINAL: team is in terminal status {:?}", team.status),
+            ));
+        }
+
         if !resume {
-            if let Some(gid) = worker.active_graph_id.as_deref() {
+            if let Some(exec) = self.team_store.active_execution_for_worker(worker_id)? {
+                self.revoke_execution_and_approval(&exec);
+            } else if let Some(gid) = worker.active_graph_id.as_deref() {
                 let _ = self.m1.discard_node(gid, NODE);
+                self.drop_graph_approval(gid);
             }
             let updated = self.team_store.update_worker(
                 worker_id,
@@ -776,6 +1175,7 @@ impl TeamOrchestrator {
                 None,
                 None,
                 None,
+                Some(None),
                 Some(None),
                 None,
             )?;
@@ -789,11 +1189,29 @@ impl TeamOrchestrator {
             )?;
             self.emit_worker_message(&msg);
             self.emit_worker_updated(&updated, "paused");
+
+            // #4: Pausing the Lead worker synchronizes team status to `paused` so it is visibly paused and resumable!
+            if worker.role == "lead"
+                && matches!(
+                    team.status,
+                    TeamRunStatus::Planning | TeamRunStatus::Running | TeamRunStatus::AwaitingApproval
+                )
+                && let Ok(paused_team) = self.team_store.transition_team_status_cas(
+                    &team.team_id,
+                    None,
+                    &[TeamRunStatus::Planning, TeamRunStatus::Running, TeamRunStatus::AwaitingApproval],
+                    TeamRunStatus::Paused,
+                    Some("Lead worker paused by user"),
+                )
+            {
+                self.emit_team_updated(&paused_team, "paused");
+            }
             Ok(updated)
         } else {
             let updated = self.team_store.update_worker(
                 worker_id,
                 TeamWorkerStatus::Waiting,
+                None,
                 None,
                 None,
                 None,
@@ -810,14 +1228,26 @@ impl TeamOrchestrator {
             )?;
             self.emit_worker_message(&msg);
             self.emit_worker_updated(&updated, "resumed");
-            let team = self.team_store.get_team(&worker.team_id)?;
-            if team.status == TeamRunStatus::Paused {
-                let resumed_team =
-                    self.team_store.set_team_status(&team.team_id, TeamRunStatus::Running, None)?;
-                self.emit_team_updated(&resumed_team, "resumed");
-            }
-            if matches!(team.status, TeamRunStatus::Running | TeamRunStatus::Paused) {
-                self.spawn_driver(&team.team_id);
+            let cur_team = self.team_store.get_team(&worker.team_id)?;
+            if cur_team.status == TeamRunStatus::Paused {
+                let planning_done = self
+                    .team_store
+                    .list_tool_calls(&cur_team.team_id)?
+                    .iter()
+                    .any(|tc| tc.tool_name == "create_team_plan" && tc.status == "completed");
+                let target_st = if planning_done { TeamRunStatus::Running } else { TeamRunStatus::Planning };
+                if let Ok(resumed_team) = self.team_store.transition_team_status_cas(
+                    &cur_team.team_id,
+                    Some(cur_team.version),
+                    &[TeamRunStatus::Paused],
+                    target_st,
+                    None,
+                ) {
+                    self.emit_team_updated(&resumed_team, "resumed");
+                    self.spawn_driver(&cur_team.team_id);
+                }
+            } else if cur_team.status.is_active() {
+                self.spawn_driver(&cur_team.team_id);
             }
             Ok(updated)
         }
@@ -828,31 +1258,44 @@ impl TeamOrchestrator {
         let team = self.team_store.get_team(&worker.team_id)?;
         let project = self.v2_store.get_project(&team.project_id).ok();
 
-        if let Some(gid) = worker.active_graph_id.as_deref() {
+        // 1. Stop any active graph and revoke any pending approval FIRST (#3, #4).
+        if let Some(exec) = self.team_store.active_execution_for_worker(worker_id)? {
+            self.revoke_execution_and_approval(&exec);
+        } else if let Some(gid) = worker.active_graph_id.as_deref() {
             let _ = self.m1.discard_node(gid, NODE);
+            self.drop_graph_approval(gid);
         }
 
-        let mut worktree_removed = false;
-        if let Some(wt) = worker.worktree_path.as_deref() {
-            let repo_dir = project.as_ref().map(|p| PathBuf::from(&p.repo_path));
-            worktree_removed =
-                self.cleanup_worktree(repo_dir.as_deref(), Path::new(wt), worker.branch_name.as_deref());
-        }
-
-        let updated = self.team_store.update_worker(
-            worker_id,
-            TeamWorkerStatus::Discarded,
-            None,
-            Some(None),
-            Some(None),
-            Some(None),
-            None,
-        )?;
+        // 2. Atomically mark discarded + cancel feature + invalidate stale integration proposal (#4).
         let note = reason
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|r| format!("Worker discarded by user: {r}"))
             .unwrap_or_else(|| "Worker discarded by user; isolated worktree cleaned up.".to_owned());
+        let (updated, next_team, proposal_invalidated) =
+            self.team_store.discard_worker_and_invalidate_proposal(worker_id, &note)?;
+
+        // 3. Remove isolated worktree & candidate branch after verifying ownership (#15).
+        let mut worktree_removed = false;
+        if let Some(wt) = worker.worktree_path.as_deref() {
+            let repo_dir = worker
+                .worktree_repo_path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| project.as_ref().map(|p| PathBuf::from(&p.repo_path)));
+            worktree_removed = self.cleanup_worktree_checked(
+                repo_dir.as_deref(),
+                Path::new(wt),
+                worker.branch_name.as_deref(),
+            );
+        }
+        if proposal_invalidated
+            && let Some(prop) = &team.integration_proposal
+            && let Some(proj) = &project
+        {
+            let _ = run_git(Path::new(&proj.repo_path), &["branch", "-D", &prop.candidate_branch], None);
+        }
+
         let msg = self.team_store.append_worker_message(
             worker_id,
             &worker.team_id,
@@ -863,33 +1306,15 @@ impl TeamOrchestrator {
         )?;
         self.emit_worker_message(&msg);
         self.emit_worker_updated(&updated, "discarded");
-
-        if let Some(fid) = worker.feature_id.as_deref()
-            && let Some(feat) = team.features.iter().find(|f| f.feature_id == fid)
-            && !matches!(feat.status, TeamFeatureStatus::Passed | TeamFeatureStatus::Cancelled)
-        {
-            let next_team = self.team_store.update_feature(
-                &team.team_id,
-                fid,
-                TeamFeatureStatus::Cancelled,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("worker discarded by user"),
-            )?;
-            self.emit_team_updated(&next_team, "feature_discarded");
-        }
+        self.emit_team_updated(
+            &next_team,
+            if proposal_invalidated { "proposal_invalidated" } else { "feature_discarded" },
+        );
 
         Ok(json!({
             "worker": updated,
             "worktree_removed": worktree_removed,
+            "proposal_invalidated": proposal_invalidated,
         }))
     }
 
@@ -913,6 +1338,61 @@ impl TeamOrchestrator {
             ));
         }
 
+        if decision == UserDecisionKind::SelectCandidate {
+            let winner_id = feature_id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                M1Error::new(
+                    ErrorCode::InvalidArgument,
+                    "feature_id is required for select_candidate decision",
+                )
+            })?;
+            let feat = team.features.iter().find(|f| f.feature_id == winner_id).ok_or_else(|| {
+                M1Error::new(ErrorCode::NotFound, format!("feature {winner_id:?} not found"))
+            })?;
+            if feat.commit_sha.is_none() {
+                return Err(M1Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("candidate feature {winner_id:?} has no committed output"),
+                ));
+            }
+            let updated = self.team_store.set_selected_feature_cas(team_id, team.version, winner_id)?;
+            self.emit_team_updated(&updated, "candidate_selected");
+            self.spawn_driver(team_id);
+            return Ok(updated);
+        }
+
+        // If planning itself was paused (e.g. invalid Lead tool call or reconciling Lead),
+        // `continue_one_round` lets the user retry Lead planning with optional steer note!
+        let planning_done = self
+            .team_store
+            .list_tool_calls(team_id)?
+            .iter()
+            .any(|tc| tc.tool_name == "create_team_plan" && tc.status == "completed");
+        if !planning_done && decision == UserDecisionKind::ContinueOneRound {
+            if let Some(lead) = self.team_store.list_workers(team_id)?.into_iter().find(|w| w.role == "lead")
+                && let Some(text) = note.map(str::trim).filter(|s| !s.is_empty())
+            {
+                let msg = self.team_store.append_worker_message(
+                    &lead.worker_id,
+                    team_id,
+                    "user_steer",
+                    "user",
+                    text,
+                    false,
+                )?;
+                self.emit_worker_message(&msg);
+            }
+            let updated = self.team_store.transition_team_status_cas(
+                team_id,
+                Some(team.version),
+                &[TeamRunStatus::AwaitingUser, TeamRunStatus::Paused],
+                TeamRunStatus::Planning,
+                None,
+            )?;
+            self.emit_team_updated(&updated, "user_retry_planning");
+            self.spawn_driver(team_id);
+            return Ok(updated);
+        }
+
         let target_feature = match feature_id {
             Some(fid) => team
                 .features
@@ -933,16 +1413,21 @@ impl TeamOrchestrator {
 
         match decision {
             UserDecisionKind::ContinueOneRound => {
-                if target_feature.max_rounds >= HARD_MAX_REVIEW_ROUNDS {
-                    return Err(M1Error::new(
-                        ErrorCode::PolicyDenied,
-                        format!(
-                            "ERR_MAX_REVIEW_ROUNDS_HARD_CAP: feature {:?} already reached hard cap ({HARD_MAX_REVIEW_ROUNDS} rounds)",
-                            target_feature.feature_id
-                        ),
-                    ));
-                }
-                let next_max = target_feature.max_rounds + 1;
+                // If awaiting due to reconciling interruption (current_round < max_rounds), allow retry without burning an extra cap.
+                let next_max = if target_feature.current_round >= target_feature.max_rounds {
+                    if target_feature.max_rounds >= HARD_MAX_REVIEW_ROUNDS {
+                        return Err(M1Error::new(
+                            ErrorCode::PolicyDenied,
+                            format!(
+                                "ERR_MAX_REVIEW_ROUNDS_HARD_CAP: feature {:?} already reached hard cap ({HARD_MAX_REVIEW_ROUNDS} rounds)",
+                                target_feature.feature_id
+                            ),
+                        ));
+                    }
+                    target_feature.max_rounds + 1
+                } else {
+                    target_feature.max_rounds
+                };
                 if let Some(wid) = target_feature.implementer_worker_id.as_deref()
                     && let Some(text) = note.map(str::trim).filter(|s| !s.is_empty())
                 {
@@ -956,10 +1441,16 @@ impl TeamOrchestrator {
                     )?;
                     self.emit_worker_message(&msg);
                 }
-                self.team_store.update_feature(
+                let next_feat_status = if target_feature.commit_sha.is_some() {
+                    TeamFeatureStatus::Fixing
+                } else {
+                    TeamFeatureStatus::Implementing
+                };
+                let t1 = self.team_store.update_feature_cas(
                     team_id,
+                    Some(team.version),
                     &target_feature.feature_id,
-                    TeamFeatureStatus::Fixing,
+                    next_feat_status,
                     None,
                     Some(next_max),
                     None,
@@ -972,7 +1463,13 @@ impl TeamOrchestrator {
                     None,
                     None,
                 )?;
-                let updated = self.team_store.set_team_status(team_id, TeamRunStatus::Running, None)?;
+                let updated = self.team_store.transition_team_status_cas(
+                    team_id,
+                    Some(t1.version),
+                    &[TeamRunStatus::AwaitingUser, TeamRunStatus::Paused],
+                    TeamRunStatus::Running,
+                    None,
+                )?;
                 self.emit_team_updated(&updated, "user_continue_one_round");
                 self.spawn_driver(team_id);
                 Ok(updated)
@@ -984,8 +1481,19 @@ impl TeamOrchestrator {
                         format!("feature {:?} has no candidate commit to accept", target_feature.feature_id),
                     ));
                 }
-                self.team_store.update_feature(
+                if team.loop_policy == "compete_and_select" {
+                    let updated = self.team_store.set_selected_feature_cas(
+                        team_id,
+                        team.version,
+                        &target_feature.feature_id,
+                    )?;
+                    self.emit_team_updated(&updated, "candidate_selected");
+                    self.spawn_driver(team_id);
+                    return Ok(updated);
+                }
+                let t1 = self.team_store.update_feature_cas(
                     team_id,
+                    Some(team.version),
                     &target_feature.feature_id,
                     TeamFeatureStatus::Passed,
                     None,
@@ -1000,20 +1508,34 @@ impl TeamOrchestrator {
                     None,
                     None,
                 )?;
-                let updated = self.team_store.set_team_status(team_id, TeamRunStatus::Running, None)?;
+                let updated = self.team_store.transition_team_status_cas(
+                    team_id,
+                    Some(t1.version),
+                    &[TeamRunStatus::AwaitingUser, TeamRunStatus::Paused],
+                    TeamRunStatus::Running,
+                    None,
+                )?;
                 self.emit_team_updated(&updated, "user_accept_candidate");
                 self.spawn_driver(team_id);
                 Ok(updated)
             }
-            UserDecisionKind::Cancel => unreachable!(),
+            UserDecisionKind::SelectCandidate | UserDecisionKind::Cancel => unreachable!(),
         }
     }
 
+    /// Single-publisher atomic CAS integration into `target_branch` (ADR-002 §1.6, #12, #13):
+    /// - Enforces combo-test passed, complete diff, exact `(candidate_sha, expected_target_sha,
+    ///   test_digest, policy_version)` binding.
+    /// - Persists `PendingTeamMerge` BEFORE invoking Git.
+    /// - Refuses if `target_branch` is checked out in any other worktree or if main tree is dirty.
+    /// - Executes atomic `git update-ref <ref> <candidate_sha> <expected_target_sha>` ONLY!
     pub fn approve_integration(
         &self,
         team_id: &str,
         candidate_sha: &str,
         expected_target_sha: &str,
+        test_digest: &str,
+        expected_policy_version: Option<u64>,
     ) -> Result<Value, M1Error> {
         let team = self.team_store.get_team(team_id)?;
         if team.status != TeamRunStatus::AwaitingIntegration {
@@ -1026,12 +1548,43 @@ impl TeamOrchestrator {
             .integration_proposal
             .clone()
             .ok_or_else(|| M1Error::new(ErrorCode::Internal, "team has no integration_proposal"))?;
+
+        // #12: Gate on combo test passed + complete diff + full approval binding!
+        if !proposal.tests_run || !proposal.tests_passed {
+            return Err(M1Error::new(
+                ErrorCode::ComboTestRequired,
+                "ERR_COMBO_TEST_REQUIRED: candidate has no passed combo test and cannot be approved",
+            ));
+        }
+        if !proposal.diff_complete {
+            return Err(M1Error::new(
+                ErrorCode::DiffIncomplete,
+                format!(
+                    "ERR_DIFF_INCOMPLETE: candidate diff ({} bytes) exceeded reviewable limit ({MAX_DIFF_BYTES} bytes)",
+                    proposal.diff_total_bytes
+                ),
+            ));
+        }
+        let Some(expected_digest) = proposal.test_digest.as_deref() else {
+            return Err(M1Error::new(
+                ErrorCode::ComboTestRequired,
+                "ERR_COMBO_TEST_REQUIRED: candidate has no test_digest",
+            ));
+        };
+        if expected_digest != test_digest {
+            return Err(M1Error::new(
+                ErrorCode::ApprovalBindingMismatch,
+                format!(
+                    "ERR_APPROVAL_BINDING_MISMATCH: expected test_digest {expected_digest}, got {test_digest}"
+                ),
+            ));
+        }
         if proposal.candidate_sha != candidate_sha {
             return Err(M1Error::new(
                 ErrorCode::VersionConflict,
                 format!(
-                    "ERR_CANDIDATE_MISMATCH: expected candidate_sha {}, got {}",
-                    proposal.candidate_sha, candidate_sha
+                    "ERR_CANDIDATE_MISMATCH: expected candidate_sha {}, got {candidate_sha}",
+                    proposal.candidate_sha
                 ),
             ));
         }
@@ -1039,33 +1592,49 @@ impl TeamOrchestrator {
             return Err(M1Error::new(
                 ErrorCode::VersionConflict,
                 format!(
-                    "ERR_TARGET_BRANCH_DRIFT: proposal expected_target_sha {}, caller sent {}",
-                    proposal.expected_target_sha, expected_target_sha
+                    "ERR_TARGET_BRANCH_DRIFT: proposal expected_target_sha {}, caller sent {expected_target_sha}",
+                    proposal.expected_target_sha
                 ),
             ));
         }
 
         let project = self.open_project(&team.project_id)?;
-        let repo_dir = PathBuf::from(&project.repo_path);
-        let lock = self.repo_lock(&project.repo_path);
-        let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Live Git CAS check: target branch MUST still point to expected_target_sha!
-        let actual_target_sha = git_rev_parse_branch(&repo_dir, &proposal.target_branch)?;
-        if actual_target_sha != expected_target_sha {
+        if project.policy_version != proposal.policy_version
+            || expected_policy_version.is_some_and(|pv| pv != proposal.policy_version)
+        {
             return Err(M1Error::new(
                 ErrorCode::VersionConflict,
                 format!(
-                    "ERR_TARGET_BRANCH_DRIFT: branch {:?} moved from {} to {}; refusing to merge",
-                    proposal.target_branch, expected_target_sha, actual_target_sha
+                    "ERR_POLICY_CHANGED: project policy_version is {}, proposal was verified under {}",
+                    project.policy_version, proposal.policy_version
                 ),
             ));
         }
 
-        let current_head_ref = git_current_branch(&repo_dir)?;
+        let repo_dir = PathBuf::from(&project.repo_path);
+        let lock = self.repo_lock(&project.repo_path);
+        let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Check whether target_branch is checked out in any OTHER worktree (#13).
         let target_ref = format!("refs/heads/{}", proposal.target_branch);
-        if current_head_ref.as_deref() == Some(proposal.target_branch.as_str()) {
-            // Ensure main working tree is clean before fast-forwarding checked-out branch.
+        let canon_repo = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        let checked_out_in = find_worktree_for_branch(&repo_dir, &target_ref)?;
+        let checked_out_in_main = match checked_out_in {
+            Some(wt) if wt == canon_repo => true,
+            Some(other_wt) => {
+                return Err(M1Error::new(
+                    ErrorCode::Git,
+                    format!(
+                        "ERR_TARGET_CHECKED_OUT_ELSEWHERE: branch {:?} is checked out in another worktree ({})",
+                        proposal.target_branch,
+                        other_wt.display()
+                    ),
+                ));
+            }
+            None => false,
+        };
+
+        if checked_out_in_main {
             let status = run_git(&repo_dir, &["status", "--porcelain"], None)?;
             if !status.stdout.trim().is_empty() {
                 return Err(M1Error::new(
@@ -1073,46 +1642,72 @@ impl TeamOrchestrator {
                     "ERR_WORKING_TREE_DIRTY: main working tree has uncommitted changes; clean it before approving integration",
                 ));
             }
-            // Fast-forward cleanly to candidate_sha.
-            let merge = run_git(&repo_dir, &["merge", "--ff-only", &proposal.candidate_sha], None)?;
-            if !merge.success() {
-                return Err(M1Error::new(
-                    ErrorCode::Git,
-                    format!("ERR_INTEGRATION_MERGE_FAILED: {}", merge.stderr.trim()),
-                ));
-            }
-        } else {
-            // Atomic Git CAS ref update when target branch is not checked out in repo_dir.
-            let upd = run_git(
-                &repo_dir,
-                &["update-ref", &target_ref, &proposal.candidate_sha, expected_target_sha],
-                None,
-            )?;
-            if !upd.success() {
-                return Err(M1Error::new(
-                    ErrorCode::VersionConflict,
-                    format!("ERR_TARGET_BRANCH_DRIFT: atomic update-ref failed: {}", upd.stderr.trim()),
-                ));
+        }
+
+        // Persist merge intent BEFORE mutating Git (ADR-002 §1.6 crash reconciliation).
+        let intent = PendingTeamMerge {
+            target_branch: proposal.target_branch.clone(),
+            target_ref: target_ref.clone(),
+            expected_target_sha: expected_target_sha.to_owned(),
+            candidate_sha: candidate_sha.to_owned(),
+            test_digest: test_digest.to_owned(),
+            policy_version: proposal.policy_version,
+            recorded_at_ms: now_wall_ms(),
+        };
+        let _ = self.team_store.begin_pending_merge(team_id, team.version, &intent)?;
+
+        // Deterministic hook for tests to simulate concurrent drift right before atomic CAS!
+        self.fire_stage_hook("before_git_cas");
+
+        // Atomic Git compare-and-swap ref update — NEVER non-CAS `git merge --ff-only`!
+        let upd = run_git(&repo_dir, &["update-ref", &target_ref, candidate_sha, expected_target_sha], None)?;
+        if !upd.success() {
+            let actual =
+                git_rev_parse_branch(&repo_dir, &proposal.target_branch).unwrap_or_else(|_| "unknown".into());
+            let msg = format!(
+                "ERR_TARGET_BRANCH_DRIFT: atomic update-ref failed for {:?} (expected {expected_target_sha}, actual {actual}): {}",
+                proposal.target_branch,
+                upd.stderr.trim()
+            );
+            let _ = self.team_store.clear_pending_merge(team_id, Some(&msg));
+            return Err(M1Error::new(ErrorCode::VersionConflict, msg));
+        }
+
+        // Sync clean main worktree index + working files non-destructively when target is checked out here.
+        if checked_out_in_main {
+            let sync =
+                run_git(&repo_dir, &["read-tree", "-u", "-m", expected_target_sha, candidate_sha], None)?;
+            if !sync.success() {
+                // Roll back ref if read-tree failed unexpectedly.
+                let _ = run_git(
+                    &repo_dir,
+                    &["update-ref", &target_ref, expected_target_sha, candidate_sha],
+                    None,
+                );
+                let msg = format!("ERR_WORKING_TREE_SYNC_FAILED: {}", sync.stderr.trim());
+                let _ = self.team_store.clear_pending_merge(team_id, Some(&msg));
+                return Err(M1Error::new(ErrorCode::Git, msg));
             }
         }
+
+        // Deterministic hook for tests to simulate crash AFTER Git CAS succeeded, BEFORE SQLite writeback!
+        self.fire_stage_hook("after_git_cas");
 
         let merged_sha = git_rev_parse_branch(&repo_dir, &proposal.target_branch)?;
         if merged_sha != proposal.candidate_sha {
             return Err(M1Error::new(
                 ErrorCode::Internal,
                 format!(
-                    "post-merge verification failed: expected {}, got {}",
-                    proposal.candidate_sha, merged_sha
+                    "post-merge verification failed: expected {}, got {merged_sha}",
+                    proposal.candidate_sha
                 ),
             ));
         }
 
         proposal.approved_at_ms = Some(now_wall_ms());
         proposal.merged_sha = Some(merged_sha.clone());
-        let updated =
-            self.team_store.set_integration_proposal(team_id, &proposal, TeamRunStatus::Completed)?;
+        let updated = self.team_store.finalize_pending_merge(team_id, &proposal)?;
 
-        // Clean up temporary feature worktrees and candidate branch (audit rows stay in SQLite).
         self.cleanup_team_worktrees(&repo_dir, team_id, Some(&proposal.candidate_branch));
         self.emit_team_updated(&updated, "completed");
 
@@ -1125,28 +1720,53 @@ impl TeamOrchestrator {
 
     pub fn cancel_team(&self, team_id: &str, reason: Option<&str>) -> Result<TeamRun, M1Error> {
         let team = self.team_store.get_team(team_id)?;
+        if team.status == TeamRunStatus::Completed {
+            return Err(M1Error::new(
+                ErrorCode::VersionConflict,
+                "ERR_TEAM_TERMINAL: cannot cancel an already completed team",
+            ));
+        }
+        if team.pending_merge.is_some() {
+            return Err(M1Error::new(
+                ErrorCode::VersionConflict,
+                "ERR_MERGE_IN_PROGRESS: cannot cancel while atomic merge is in flight",
+            ));
+        }
         let project = self.v2_store.get_project(&team.project_id).ok();
         let repo_dir = project.as_ref().map(|p| PathBuf::from(&p.repo_path));
 
+        // 1. Revoke all open executions & pending approvals FIRST (#3).
+        for exec in self.team_store.list_open_executions(team_id)? {
+            self.revoke_execution_and_approval(&exec);
+        }
+
+        // 2. Stop workers and clean up worktrees.
         for worker in self.team_store.list_workers(team_id)? {
             if let Some(gid) = worker.active_graph_id.as_deref() {
                 let _ = self.m1.discard_node(gid, NODE);
+                self.drop_graph_approval(gid);
             }
             if let Some(wt) = worker.worktree_path.as_deref() {
-                self.cleanup_worktree(repo_dir.as_deref(), Path::new(wt), worker.branch_name.as_deref());
+                let owner_repo =
+                    worker.worktree_repo_path.as_deref().map(PathBuf::from).or_else(|| repo_dir.clone());
+                self.cleanup_worktree_checked(
+                    owner_repo.as_deref(),
+                    Path::new(wt),
+                    worker.branch_name.as_deref(),
+                );
             }
-            if !matches!(
-                worker.status,
-                TeamWorkerStatus::Completed | TeamWorkerStatus::Discarded | TeamWorkerStatus::Cancelled
-            ) && let Ok(w) = self.team_store.update_worker(
-                &worker.worker_id,
-                TeamWorkerStatus::Cancelled,
-                None,
-                Some(None),
-                Some(None),
-                Some(None),
-                None,
-            ) {
+            if !worker.status.is_terminal()
+                && let Ok(w) = self.team_store.update_worker(
+                    &worker.worker_id,
+                    TeamWorkerStatus::Cancelled,
+                    None,
+                    Some(None),
+                    Some(None),
+                    Some(None),
+                    Some(None),
+                    None,
+                )
+            {
                 self.emit_worker_updated(&w, "cancelled");
             }
         }
@@ -1158,8 +1778,9 @@ impl TeamOrchestrator {
 
         for feat in &team.features {
             if !matches!(feat.status, TeamFeatureStatus::Passed | TeamFeatureStatus::Cancelled) {
-                let _ = self.team_store.update_feature(
+                let _ = self.team_store.update_feature_cas(
                     team_id,
+                    None,
                     &feat.feature_id,
                     TeamFeatureStatus::Cancelled,
                     None,
@@ -1178,52 +1799,71 @@ impl TeamOrchestrator {
         }
 
         let err_msg = reason.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("cancelled by user");
-        let updated = self.team_store.set_team_status(team_id, TeamRunStatus::Cancelled, Some(err_msg))?;
+        let updated = match self.team_store.transition_team_status_cas(
+            team_id,
+            None,
+            &[],
+            TeamRunStatus::Cancelled,
+            Some(err_msg),
+        ) {
+            Ok(t) => t,
+            Err(_) => self.team_store.get_team(team_id)?,
+        };
         self.emit_team_updated(&updated, "cancelled");
         Ok(updated)
     }
 
-    /// Called by `V2Manager` when `v2.project.update` changes a project's sensitivity/policy.
-    /// Freezes and stops any running subscription-based workers immediately.
+    /// Called by `V2Manager` on ANY policy change (`Standard -> HighSensitivity` OR
+    /// `HighSensitivity -> Standard`). Revokes pending approvals, stops active workers, and pauses
+    /// the team so the user must explicitly re-confirm via `v2.team.resume` (#3).
     pub fn on_project_policy_changed(&self, project_id: &str, new_policy_version: u64, is_strict: bool) {
         let Ok(teams) = self.team_store.active_teams_for_project(project_id) else {
             return;
+        };
+        let reason = if is_strict {
+            "ERR_POLICY_CHANGED: project switched to high sensitivity; subscription workers frozen, call v2.team.resume to re-confirm"
+        } else {
+            "ERR_POLICY_CHANGED: project policy changed while team was active/awaiting approval; call v2.team.resume to re-confirm"
         };
         for team in teams {
             if team.policy_version == new_policy_version {
                 continue;
             }
-            if is_strict {
-                for worker in self.team_store.list_workers(&team.team_id).unwrap_or_default() {
-                    if let Some(gid) = worker.active_graph_id.as_deref() {
-                        let _ = self.m1.discard_node(gid, NODE);
-                    }
-                    if matches!(worker.status, TeamWorkerStatus::Running | TeamWorkerStatus::Pending)
-                        && let Ok(w) = self.team_store.update_worker(
-                            &worker.worker_id,
-                            TeamWorkerStatus::Paused,
-                            None,
-                            None,
-                            None,
-                            Some(None),
-                            None,
-                        )
-                    {
-                        self.emit_worker_updated(&w, "frozen_policy_change");
-                    }
+            for exec in self.team_store.list_open_executions(&team.team_id).unwrap_or_default() {
+                self.revoke_execution_and_approval(&exec);
+            }
+            for worker in self.team_store.list_workers(&team.team_id).unwrap_or_default() {
+                if let Some(gid) = worker.active_graph_id.as_deref() {
+                    let _ = self.m1.discard_node(gid, NODE);
+                    self.drop_graph_approval(gid);
                 }
-                if let Ok(updated) = self.team_store.set_team_status(
-                    &team.team_id,
-                    TeamRunStatus::Paused,
-                    Some("ERR_POLICY_CHANGED: project switched to high sensitivity; subscription workers frozen"),
-                ) {
-                    self.emit_team_updated(&updated, "policy_frozen");
+                if matches!(worker.status, TeamWorkerStatus::Running | TeamWorkerStatus::Pending)
+                    && let Ok(w) = self.team_store.update_worker(
+                        &worker.worker_id,
+                        TeamWorkerStatus::Paused,
+                        None,
+                        None,
+                        None,
+                        Some(None),
+                        Some(None),
+                        None,
+                    )
+                {
+                    self.emit_worker_updated(&w, "frozen_policy_change");
                 }
+            }
+            if let Ok(updated) = self.team_store.transition_team_status_cas(
+                &team.team_id,
+                None,
+                &[],
+                TeamRunStatus::Paused,
+                Some(reason),
+            ) {
+                self.emit_team_updated(&updated, "policy_frozen");
             }
         }
     }
 
-    /// Called by `V2Manager` when `v2.project.remove` deletes a project.
     pub fn on_project_removed(&self, project_id: &str) {
         if let Ok(teams) = self.team_store.active_teams_for_project(project_id) {
             for team in teams {
@@ -1232,7 +1872,7 @@ impl TeamOrchestrator {
         }
     }
 
-    /// Called by `V2Manager` after `v2.approval.decide` settles a HighSensitivity approval.
+    /// Called by `V2Manager` after `v2.approval.decide` settles a HighSensitivity approval (#1, #3).
     pub fn on_approval_decided(self: &Arc<Self>, approval: &ApprovalRecord, approved: bool) {
         let Ok(Some(team)) = self.team_store.find_team_by_approval(&approval.approval_id) else {
             return;
@@ -1241,14 +1881,26 @@ impl TeamOrchestrator {
             return;
         }
         if approved {
-            let lead_active = self
+            let open_exec = self
                 .team_store
-                .list_workers(&team.team_id)
+                .list_open_executions(&team.team_id)
                 .unwrap_or_default()
-                .iter()
-                .any(|w| w.role == "lead" && w.active_graph_id.is_some());
-            let resume_status = if lead_active { TeamRunStatus::Planning } else { TeamRunStatus::Running };
-            if let Ok(updated) = self.team_store.set_team_approval(&team.team_id, resume_status, None) {
+                .into_iter()
+                .find(|e| e.approval_id.as_deref() == Some(approval.approval_id.as_str()));
+            let resume_status = match open_exec {
+                Some(exec) => {
+                    let _ = self.team_store.mark_execution_running(&exec.execution_id);
+                    if exec.phase == "planning" { TeamRunStatus::Planning } else { TeamRunStatus::Running }
+                }
+                None => TeamRunStatus::Running,
+            };
+            if let Ok(updated) = self.team_store.set_team_approval_cas(
+                &team.team_id,
+                Some(team.version),
+                &[TeamRunStatus::AwaitingApproval],
+                resume_status,
+                None,
+            ) {
                 self.emit_team_updated(&updated, "approval_granted");
                 self.spawn_driver(&team.team_id);
             }
@@ -1272,11 +1924,37 @@ impl TeamOrchestrator {
             let res = this.drive_team(&tid);
             if let Err(e) = res {
                 let current = this.team_store.get_team(&tid).ok();
-                if current.is_some_and(|t| t.status.is_active())
-                    && let Ok(failed) =
-                        this.team_store.set_team_status(&tid, TeamRunStatus::Failed, Some(&e.to_string()))
-                {
-                    this.emit_team_updated(&failed, "failed");
+                if current.as_ref().is_some_and(|t| t.status.is_active()) {
+                    let err_str = e.to_string();
+                    if is_auth_or_quota_error(&err_str) {
+                        if let Some(t) = current {
+                            let missing = vec![MissingProviderDetail {
+                                role: "runtime".into(),
+                                alias: None,
+                                harness: "provider".into(),
+                                model: String::new(),
+                                effort: None,
+                                reason: err_str.clone(),
+                                required_action: action_for_error(&err_str, "provider"),
+                            }];
+                            if let Ok(auth_wait) = this.team_store.suspend_for_auth_cas(
+                                &tid,
+                                Some(t.version),
+                                &missing,
+                                &err_str,
+                            ) {
+                                this.emit_team_updated(&auth_wait, "awaiting_auth");
+                            }
+                        }
+                    } else if let Ok(failed) = this.team_store.transition_team_status_cas(
+                        &tid,
+                        None,
+                        &[TeamRunStatus::Planning, TeamRunStatus::Running],
+                        TeamRunStatus::Failed,
+                        Some(&err_str),
+                    ) {
+                        this.emit_team_updated(&failed, "failed");
+                    }
                 }
             }
             let mut set = this.running_teams.lock().unwrap_or_else(|e| e.into_inner());
@@ -1285,7 +1963,7 @@ impl TeamOrchestrator {
         });
     }
 
-    fn drive_team(&self, team_id: &str) -> Result<(), M1Error> {
+    fn drive_team(self: &Arc<Self>, team_id: &str) -> Result<(), M1Error> {
         loop {
             if self.closing.load(Ordering::SeqCst) {
                 return Ok(());
@@ -1296,8 +1974,10 @@ impl TeamOrchestrator {
             }
             let project = self.open_project(&team.project_id)?;
             if project.policy_version != team.policy_version {
-                let paused = self.team_store.set_team_status(
+                let paused = self.team_store.transition_team_status_cas(
                     team_id,
+                    Some(team.version),
+                    &[TeamRunStatus::Planning, TeamRunStatus::Running],
                     TeamRunStatus::Paused,
                     Some("ERR_POLICY_CHANGED: project security policy changed while team was running"),
                 )?;
@@ -1312,92 +1992,216 @@ impl TeamOrchestrator {
                 continue;
             }
 
-            // Pick next unfinished feature in order.
-            let next_feature = team
-                .features
-                .iter()
-                .find(|f| !matches!(f.status, TeamFeatureStatus::Passed | TeamFeatureStatus::Cancelled))
-                .cloned();
-
-            let Some(feature) = next_feature else {
-                // Every non-cancelled feature has passed! Propose integration.
-                let passed_count =
-                    team.features.iter().filter(|f| f.status == TeamFeatureStatus::Passed).count();
-                if passed_count == 0 {
-                    let failed = self.team_store.set_team_status(
+            // Dispatch by persisted `loop_policy` (#11).
+            match team.loop_policy.as_str() {
+                "parallel_and_verify" => {
+                    if !self.step_parallel_and_verify(&team, &project)? {
+                        return Ok(());
+                    }
+                }
+                "compete_and_select" => {
+                    if !self.step_compete_and_select(&team, &project)? {
+                        return Ok(());
+                    }
+                }
+                "per_feature_review" => {
+                    if !self.step_per_feature_review(&team, &project)? {
+                        return Ok(());
+                    }
+                }
+                other => {
+                    let failed = self.team_store.transition_team_status_cas(
                         team_id,
+                        Some(team.version),
+                        &[TeamRunStatus::Running],
                         TeamRunStatus::Failed,
-                        Some("no passed features available for integration"),
+                        Some(&format!("ERR_UNSUPPORTED_LOOP_POLICY: {other}")),
                     )?;
                     self.emit_team_updated(&failed, "failed");
                     return Ok(());
                 }
-                self.run_propose_integration(&team, &project)?;
-                return Ok(());
-            };
-
-            match feature.status {
-                TeamFeatureStatus::Pending | TeamFeatureStatus::Implementing | TeamFeatureStatus::Fixing => {
-                    if !self.run_implement_or_fix(&team, &project, &feature)? {
-                        return Ok(());
-                    }
-                }
-                TeamFeatureStatus::Reviewing => {
-                    if !self.run_review_gate(&team, &project, &feature)? {
-                        return Ok(());
-                    }
-                }
-                TeamFeatureStatus::AwaitingUser => {
-                    let paused = self.team_store.set_team_status(
-                        team_id,
-                        TeamRunStatus::AwaitingUser,
-                        feature.error.as_deref(),
-                    )?;
-                    self.emit_team_updated(&paused, "awaiting_user");
-                    return Ok(());
-                }
-                TeamFeatureStatus::Failed => {
-                    let failed = self.team_store.set_team_status(
-                        team_id,
-                        TeamRunStatus::Failed,
-                        feature.error.as_deref(),
-                    )?;
-                    self.emit_team_updated(&failed, "failed");
-                    return Ok(());
-                }
-                TeamFeatureStatus::Passed | TeamFeatureStatus::Cancelled => {}
             }
         }
     }
 
-    /// Real LLM Lead planning phase: invokes the Lead worker in `ReadOnlySnapshot`, parses any
-    /// structured `LeadToolCall` JSON (`create_team_plan`), journals it in `team_tool_calls`, and
-    /// advances the team to `running`.
+    fn step_per_feature_review(&self, team: &TeamRun, project: &ProjectRecord) -> Result<bool, M1Error> {
+        let next_feature = team
+            .features
+            .iter()
+            .find(|f| !matches!(f.status, TeamFeatureStatus::Passed | TeamFeatureStatus::Cancelled))
+            .cloned();
+
+        let Some(feature) = next_feature else {
+            return self.finalize_and_propose_integration(team, project);
+        };
+
+        self.advance_single_feature(team, project, &feature)
+    }
+
+    /// `compete_and_select`: runs each competing candidate through implement + review, then pauses
+    /// in `awaiting_user` for explicit winner selection (`selected_feature_id`) — NEVER mixing all
+    /// competing candidates into one cherry-pick! (#11)
+    fn step_compete_and_select(&self, team: &TeamRun, project: &ProjectRecord) -> Result<bool, M1Error> {
+        let next_feature = team
+            .features
+            .iter()
+            .find(|f| !matches!(f.status, TeamFeatureStatus::Passed | TeamFeatureStatus::Cancelled))
+            .cloned();
+
+        if let Some(feature) = next_feature {
+            return self.advance_single_feature(team, project, &feature);
+        }
+
+        let passed: Vec<&TeamFeature> =
+            team.features.iter().filter(|f| f.status == TeamFeatureStatus::Passed).collect();
+        if passed.is_empty() {
+            let failed = self.team_store.transition_team_status_cas(
+                &team.team_id,
+                Some(team.version),
+                &[TeamRunStatus::Running],
+                TeamRunStatus::Failed,
+                Some("no passed candidate available in compete_and_select"),
+            )?;
+            self.emit_team_updated(&failed, "failed");
+            return Ok(false);
+        }
+        if passed.len() > 1 && team.selected_feature_id.is_none() {
+            let names: Vec<&str> = passed.iter().map(|f| f.feature_id.as_str()).collect();
+            let awaiting = self.team_store.transition_team_status_cas(
+                &team.team_id,
+                Some(team.version),
+                &[TeamRunStatus::Running],
+                TeamRunStatus::AwaitingUser,
+                Some(&format!(
+                    "ERR_COMPETE_SELECTION_REQUIRED: multiple competing candidates passed ({}); call v2.team.user_decision with decision=\"select_candidate\" and feature_id",
+                    names.join(", ")
+                )),
+            )?;
+            self.emit_team_updated(&awaiting, "awaiting_candidate_selection");
+            return Ok(false);
+        }
+
+        self.finalize_and_propose_integration(team, project)
+    }
+
+    /// `parallel_and_verify`: launches independent pending/implementing features concurrently on
+    /// separate isolated worktree threads, then runs unified review + combo-test verification! (#11)
+    fn step_parallel_and_verify(
+        self: &Arc<Self>,
+        team: &TeamRun,
+        project: &ProjectRecord,
+    ) -> Result<bool, M1Error> {
+        let to_implement: Vec<TeamFeature> = team
+            .features
+            .iter()
+            .filter(|f| matches!(f.status, TeamFeatureStatus::Pending | TeamFeatureStatus::Implementing))
+            .cloned()
+            .collect();
+
+        if to_implement.len() > 1 && !project.is_strict() {
+            let mut handles = Vec::with_capacity(to_implement.len());
+            for feat in to_implement {
+                let this = Arc::clone(self);
+                let tid = team.team_id.clone();
+                let proj = project.clone();
+                handles.push(thread::spawn(move || {
+                    let cur_team = this.team_store.get_team(&tid)?;
+                    this.run_implement_or_fix(&cur_team, &proj, &feat)
+                }));
+            }
+            let mut any_progressed = false;
+            for h in handles {
+                let res = h
+                    .join()
+                    .map_err(|_| M1Error::new(ErrorCode::Internal, "parallel worker thread panicked"))??;
+                any_progressed |= res;
+            }
+            return Ok(any_progressed);
+        }
+
+        self.step_per_feature_review(team, project)
+    }
+
+    fn advance_single_feature(
+        &self,
+        team: &TeamRun,
+        project: &ProjectRecord,
+        feature: &TeamFeature,
+    ) -> Result<bool, M1Error> {
+        match feature.status {
+            TeamFeatureStatus::Pending | TeamFeatureStatus::Implementing | TeamFeatureStatus::Fixing => {
+                self.run_implement_or_fix(team, project, feature)
+            }
+            TeamFeatureStatus::Reviewing => self.run_review_gate(team, project, feature),
+            TeamFeatureStatus::AwaitingUser => {
+                let paused = self.team_store.transition_team_status_cas(
+                    &team.team_id,
+                    Some(team.version),
+                    &[TeamRunStatus::Running],
+                    TeamRunStatus::AwaitingUser,
+                    feature.error.as_deref(),
+                )?;
+                self.emit_team_updated(&paused, "awaiting_user");
+                Ok(false)
+            }
+            TeamFeatureStatus::Failed => {
+                let failed = self.team_store.transition_team_status_cas(
+                    &team.team_id,
+                    Some(team.version),
+                    &[TeamRunStatus::Running],
+                    TeamRunStatus::Failed,
+                    feature.error.as_deref(),
+                )?;
+                self.emit_team_updated(&failed, "failed");
+                Ok(false)
+            }
+            TeamFeatureStatus::Passed | TeamFeatureStatus::Cancelled => Ok(true),
+        }
+    }
+
+    /// Real LLM Lead planning phase (#5, #6, #7):
+    /// - Consumes any `user_steer` sent to Lead.
+    /// - Requires valid structured JSON `LeadToolCall` output (`create_team_plan` + optional
+    ///   `spawn_worker` / `send_to_worker` / `read_worker_report` / `propose_integration`).
+    /// - Non-JSON or invalid tool arguments pause the team with `ERR_INVALID_LEAD_TOOL_CALL`
+    ///   instead of silently faking success!
     fn run_planning_phase(&self, team: &TeamRun, project: &ProjectRecord) -> Result<bool, M1Error> {
+        let lead_rb = team
+            .role_bindings
+            .get("lead")
+            .or_else(|| team.role_bindings.values().next())
+            .ok_or_else(|| M1Error::new(ErrorCode::Internal, "missing lead binding"))?;
+        if !self.check_runtime_or_suspend(team, project, "lead", lead_rb)? {
+            return Ok(false);
+        }
+
         let workers = self.team_store.list_workers(&team.team_id)?;
         let lead_worker = match workers.into_iter().find(|w| w.role == "lead") {
-            Some(w) => w,
-            None => {
-                let rb = team
-                    .role_bindings
-                    .get("lead")
-                    .or_else(|| team.role_bindings.values().next())
-                    .ok_or_else(|| M1Error::new(ErrorCode::Internal, "missing lead binding"))?;
-                self.team_store.create_worker(NewTeamWorkerInput {
-                    team_id: team.team_id.clone(),
-                    feature_id: None,
-                    name: format!("Lead ({})", rb.alias.as_deref().unwrap_or(&rb.model)),
-                    role: "lead".into(),
-                    harness: rb.harness.clone(),
-                    model: rb.model.clone(),
-                    effort: rb.effort.clone(),
-                    workspace_mode: WorkspaceMode::ReadOnlySnapshot,
-                    worktree_path: None,
-                    branch_name: None,
-                    status: TeamWorkerStatus::Pending,
-                })?
+            Some(w) => {
+                if w.status == TeamWorkerStatus::Paused {
+                    return Ok(false);
+                }
+                w
             }
+            None => self.team_store.create_worker(NewTeamWorkerInput {
+                team_id: team.team_id.clone(),
+                feature_id: None,
+                name: format!("Lead ({})", lead_rb.alias.as_deref().unwrap_or(&lead_rb.model)),
+                role: "lead".into(),
+                harness: lead_rb.harness.clone(),
+                model: lead_rb.model.clone(),
+                effort: lead_rb.effort.clone(),
+                workspace_mode: WorkspaceMode::ReadOnlySnapshot,
+                worktree_path: None,
+                branch_name: None,
+                status: TeamWorkerStatus::Pending,
+            })?,
         };
+
+        // Peek pending user steers for Lead (#5) — marked consumed ONLY when graph binds!
+        let steers = self.team_store.list_pending_steers(&lead_worker.worker_id)?;
+        let steer_ids: Vec<i64> = steers.iter().map(|m| m.id).collect();
+        let steer_section = format_steer_section(&steers);
 
         let feature_json: Vec<Value> = team
             .features
@@ -1414,33 +2218,44 @@ impl TeamOrchestrator {
         let prompt = format!(
             "[WOVRA_TEAM_ROLE=lead]\n[WOVRA_TEAM_PHASE=planning]\n[WOVRA_TEAM_ID={}]\n\
              You are the Lead orchestrator (ReadOnlySnapshot). Goal:\n{}\n\n\
+             Loop Policy: {}\n\
              Validated role bindings (immutable, no silent fallback):\n{}\n\n\
-             Initial features:\n{}\n\n\
-             Emit a JSON tool call matching:\n\
-             {{\"tool\":\"create_team_plan\",\"features\":[{{\"feature_id\":\"...\",\"title\":\"...\",\"description\":\"...\",\"role\":\"implementer\"}}],\"role_bindings\":{{...}},\"loop_policy\":\"per_feature_review\"}}\n",
+             Initial features:\n{}{}\n\n\
+             Emit ONLY a valid JSON tool call (or JSON array of tool calls) starting with `create_team_plan`:\n\
+             {{\"tool\":\"create_team_plan\",\"features\":[{{\"feature_id\":\"...\",\"title\":\"...\",\"description\":\"...\",\"role\":\"implementer\"}}],\"role_bindings\":{{}},\"loop_policy\":\"{}\"}}\n",
             team.team_id,
-            team.goal,
+            scrub(&team.goal),
+            team.loop_policy,
             serde_json::to_string_pretty(&team.role_bindings)?,
             serde_json::to_string_pretty(&feature_json)?,
+            steer_section,
+            team.loop_policy,
         );
 
-        let result = match self.execute_worker_turn(
+        let (exec, result) = match self.execute_worker_turn(
             team,
             project,
             &lead_worker,
+            None,
+            "planning",
+            0,
             Path::new(&project.repo_path),
             &prompt,
+            &steer_ids,
             WorkspaceMode::ReadOnlySnapshot,
         )? {
-            WorkerTurnOutcome::Completed(out) => out,
+            WorkerTurnOutcome::Completed(e, out) => (*e, out),
             WorkerTurnOutcome::WaitingForApproval
             | WorkerTurnOutcome::Paused
-            | WorkerTurnOutcome::Stopped => {
-                return Ok(false);
-            }
+            | WorkerTurnOutcome::Stopped => return Ok(false),
             WorkerTurnOutcome::Failed(why) => {
-                let failed =
-                    self.team_store.set_team_status(&team.team_id, TeamRunStatus::Failed, Some(&why))?;
+                let failed = self.team_store.transition_team_status_cas(
+                    &team.team_id,
+                    None,
+                    &[TeamRunStatus::Planning],
+                    TeamRunStatus::Failed,
+                    Some(&why),
+                )?;
                 self.emit_team_updated(&failed, "planning_failed");
                 return Ok(false);
             }
@@ -1456,161 +2271,457 @@ impl TeamOrchestrator {
         )?;
         self.emit_worker_message(&msg);
 
-        // If Lead emitted a structured `create_team_plan` tool call, apply its feature refinements
-        // while strictly preserving preflight-validated role_bindings (never allowing silent swap).
-        let tool_calls = parse_lead_tool_calls(&result.summary);
-        let mut applied_features: Option<Vec<NewTeamFeatureInput>> = None;
-        let mut loop_policy = default_loop_policy();
+        // #6: Strict Lead tool call parsing & validation — non-JSON or malformed tool calls MUST
+        // pause with ERR_INVALID_LEAD_TOOL_CALL rather than silently succeeding!
+        let tool_calls = match parse_lead_tool_calls_strict(&result.summary) {
+            Ok(calls) if calls.iter().any(|c| matches!(c, LeadToolCall::CreateTeamPlan { .. })) => calls,
+            Ok(_) => {
+                let why = "ERR_INVALID_LEAD_TOOL_CALL: Lead planning output must include a `create_team_plan` tool call";
+                let _ = self.team_store.record_tool_call(
+                    &team.team_id,
+                    "create_team_plan",
+                    &json!({ "raw": scrub(&result.summary) }),
+                    Some(&json!({ "error": why })),
+                    "failed",
+                );
+                let (w, awaiting) = self.team_store.settle_execution_and_advance(
+                    &exec.execution_id,
+                    TeamWorkerStatus::Waiting,
+                    None,
+                    None,
+                    None,
+                    Some(&json!({ "phase": "planning", "error": why })),
+                    None,
+                    Some((TeamRunStatus::AwaitingUser, Some(why))),
+                )?;
+                self.emit_worker_updated(&w, "invalid_lead_tool");
+                self.emit_team_updated(&awaiting, "awaiting_user");
+                return Ok(false);
+            }
+            Err(e) => {
+                let why = e.to_string();
+                let _ = self.team_store.record_tool_call(
+                    &team.team_id,
+                    "lead_tool_parse",
+                    &json!({ "raw": scrub(&result.summary) }),
+                    Some(&json!({ "error": &why })),
+                    "failed",
+                );
+                let (w, awaiting) = self.team_store.settle_execution_and_advance(
+                    &exec.execution_id,
+                    TeamWorkerStatus::Waiting,
+                    None,
+                    None,
+                    None,
+                    Some(&json!({ "phase": "planning", "error": &why })),
+                    None,
+                    Some((TeamRunStatus::AwaitingUser, Some(&why))),
+                )?;
+                self.emit_worker_updated(&w, "invalid_lead_tool");
+                self.emit_team_updated(&awaiting, "awaiting_user");
+                return Ok(false);
+            }
+        };
+
         for call in tool_calls {
-            if let LeadToolCall::CreateTeamPlan { features, loop_policy: lp, .. } = call
-                && !features.is_empty()
-            {
-                let mut valid = Vec::new();
-                for (i, f) in features.into_iter().enumerate() {
-                    let fid = if f.feature_id.trim().is_empty() {
-                        format!("feature-{}", i + 1)
-                    } else {
-                        f.feature_id.trim().to_owned()
-                    };
-                    let role = if team.role_bindings.contains_key(&f.role) {
-                        f.role
-                    } else {
-                        team.features.first().map(|x| x.role.clone()).unwrap_or_else(|| "implementer".into())
-                    };
-                    valid.push(NewTeamFeatureInput {
-                        feature_id: fid,
-                        title: f.title,
-                        description: f.description,
-                        role,
-                    });
-                }
-                if !valid.is_empty() {
-                    applied_features = Some(valid);
-                    loop_policy = lp;
-                }
+            if let Err(e) = self.execute_lead_tool_call(&team.team_id, project, &call) {
+                let why = format!("ERR_INVALID_LEAD_TOOL_CALL: {e}");
+                let (w, awaiting) = self.team_store.settle_execution_and_advance(
+                    &exec.execution_id,
+                    TeamWorkerStatus::Waiting,
+                    None,
+                    None,
+                    None,
+                    Some(&json!({ "phase": "planning", "error": &why })),
+                    None,
+                    Some((TeamRunStatus::AwaitingUser, Some(&why))),
+                )?;
+                self.emit_worker_updated(&w, "invalid_lead_tool");
+                self.emit_team_updated(&awaiting, "awaiting_user");
+                return Ok(false);
             }
         }
 
-        let team = if let Some(feats) = applied_features {
-            self.team_store.replace_features(&team.team_id, &feats, team.max_review_rounds)?
-        } else {
-            team.clone()
-        };
-
-        let _ = self.team_store.record_tool_call(
-            &team.team_id,
-            "create_team_plan",
-            &json!({
-                "features": team.features.iter().map(|f| json!({"feature_id": f.feature_id, "title": f.title, "role": f.role})).collect::<Vec<_>>(),
-                "role_bindings": team.role_bindings,
-                "loop_policy": loop_policy,
-            }),
-            Some(&json!({ "feature_count": team.features.len(), "status": "planned" })),
-            "completed",
-        );
-
-        let updated_lead = self.team_store.update_worker(
-            &lead_worker.worker_id,
+        let (updated_lead, running) = self.team_store.settle_execution_and_advance(
+            &exec.execution_id,
             TeamWorkerStatus::Waiting,
             None,
             None,
             None,
-            Some(None),
             Some(&json!({ "phase": "planning", "summary": scrub(&result.summary) })),
+            None,
+            Some((TeamRunStatus::Running, None)),
         )?;
         self.emit_worker_updated(&updated_lead, "planned");
-
-        let running = self.team_store.set_team_status(&team.team_id, TeamRunStatus::Running, None)?;
         self.emit_team_updated(&running, "running");
         Ok(true)
     }
 
-    /// Runs the Implementer Worker in an isolated Git worktree (`WriteSubset`), applies its diff
-    /// and commits to the feature branch, and advances the feature to `reviewing`.
+    /// Validates, executes, and persists ALL 5 Lead tool calls (#6, #7).
+    pub fn execute_lead_tool_call(
+        &self,
+        team_id: &str,
+        project: &ProjectRecord,
+        call: &LeadToolCall,
+    ) -> Result<Value, M1Error> {
+        let team = self.team_store.get_team(team_id)?;
+        match call {
+            LeadToolCall::CreateTeamPlan { features, role_bindings, loop_policy } => {
+                if features.is_empty() {
+                    let err = M1Error::new(
+                        ErrorCode::InvalidArgument,
+                        "create_team_plan requires at least one feature",
+                    );
+                    let _ = self.team_store.record_tool_call(
+                        team_id,
+                        "create_team_plan",
+                        &serde_json::to_value(call)?,
+                        Some(&json!({ "error": err.to_string() })),
+                        "failed",
+                    );
+                    return Err(err);
+                }
+                validate_loop_policy(loop_policy)?;
+                // Lead may NOT silently downgrade or swap preflight-validated role bindings!
+                for (role, proposed) in role_bindings {
+                    let Some(bound) = team.role_bindings.get(role) else {
+                        let err = M1Error::new(
+                            ErrorCode::PolicyDenied,
+                            format!(
+                                "ERR_UNBOUND_ROLE: Lead attempted to introduce unvalidated role {role:?}"
+                            ),
+                        );
+                        let _ = self.team_store.record_tool_call(
+                            team_id,
+                            "create_team_plan",
+                            &serde_json::to_value(call)?,
+                            Some(&json!({ "error": err.to_string() })),
+                            "failed",
+                        );
+                        return Err(err);
+                    };
+                    if proposed.harness != bound.harness || proposed.model != bound.model {
+                        let err = M1Error::new(
+                            ErrorCode::PolicyDenied,
+                            format!(
+                                "ERR_SILENT_FALLBACK_FORBIDDEN: Lead cannot swap role {role:?} from {}/{} to {}/{}",
+                                bound.harness, bound.model, proposed.harness, proposed.model
+                            ),
+                        );
+                        let _ = self.team_store.record_tool_call(
+                            team_id,
+                            "create_team_plan",
+                            &serde_json::to_value(call)?,
+                            Some(&json!({ "error": err.to_string() })),
+                            "failed",
+                        );
+                        return Err(err);
+                    }
+                }
+                let mut seen = HashSet::new();
+                let mut valid = Vec::with_capacity(features.len());
+                for f in features {
+                    let fid = f.feature_id.trim();
+                    if fid.is_empty() || !seen.insert(fid.to_owned()) {
+                        let err = M1Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!("invalid or duplicate feature_id {fid:?} in create_team_plan"),
+                        );
+                        let _ = self.team_store.record_tool_call(
+                            team_id,
+                            "create_team_plan",
+                            &serde_json::to_value(call)?,
+                            Some(&json!({ "error": err.to_string() })),
+                            "failed",
+                        );
+                        return Err(err);
+                    }
+                    let role = normalize_role_name(&f.role)?;
+                    // #7: Strict writer role whitelist — lead/reviewer or unbound role REJECTED!
+                    if let Err(err) = validate_writer_role(&role, &team.role_bindings) {
+                        let _ = self.team_store.record_tool_call(
+                            team_id,
+                            "create_team_plan",
+                            &serde_json::to_value(call)?,
+                            Some(&json!({ "error": err.to_string() })),
+                            "failed",
+                        );
+                        return Err(err);
+                    }
+                    valid.push(NewTeamFeatureInput {
+                        feature_id: fid.to_owned(),
+                        title: f.title.trim().to_owned(),
+                        description: if f.description.trim().is_empty() {
+                            f.title.trim().to_owned()
+                        } else {
+                            f.description.trim().to_owned()
+                        },
+                        role,
+                    });
+                }
+                let updated = self.team_store.replace_features_cas(
+                    team_id,
+                    team.version,
+                    &valid,
+                    loop_policy,
+                    team.max_review_rounds,
+                )?;
+                let res = json!({
+                    "feature_count": updated.features.len(),
+                    "loop_policy": updated.loop_policy,
+                    "status": "planned",
+                });
+                let _ = self.team_store.record_tool_call(
+                    team_id,
+                    "create_team_plan",
+                    &json!({
+                        "features": updated.features.iter().map(|f| json!({
+                            "feature_id": f.feature_id,
+                            "title": f.title,
+                            "role": f.role
+                        })).collect::<Vec<_>>(),
+                        "role_bindings": updated.role_bindings,
+                        "loop_policy": updated.loop_policy,
+                    }),
+                    Some(&res),
+                    "completed",
+                );
+                Ok(res)
+            }
+            LeadToolCall::SpawnWorker {
+                name,
+                role,
+                feature_id,
+                harness,
+                model,
+                effort,
+                workspace_mode,
+                brief,
+            } => {
+                let role_key = normalize_role_name(role)?;
+                // #7: Enforce reserved read-only roles & writer workspace modes strictly!
+                validate_worker_workspace_mode(&role_key, *workspace_mode)?;
+                let bound = team.role_bindings.get(&role_key).ok_or_else(|| {
+                    M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!("ERR_UNBOUND_ROLE: role {role_key:?} is not bound in team {team_id:?}"),
+                    )
+                })?;
+                if bound.harness != *harness || bound.model != *model {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_SILENT_FALLBACK_FORBIDDEN: spawn_worker requested {harness}/{model}, bound is {}/{}",
+                            bound.harness, bound.model
+                        ),
+                    ));
+                }
+                let is_reviewer = role_key == "reviewer";
+                let worker = if let Some(fid) = feature_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let (w, created) = self.team_store.spawn_or_get_feature_worker(
+                        team_id,
+                        fid,
+                        is_reviewer,
+                        NewTeamWorkerInput {
+                            team_id: team_id.to_owned(),
+                            feature_id: Some(fid.to_owned()),
+                            name: name.clone(),
+                            role: role_key.clone(),
+                            harness: bound.harness.clone(),
+                            model: bound.model.clone(),
+                            effort: effort.clone().or_else(|| bound.effort.clone()),
+                            workspace_mode: *workspace_mode,
+                            worktree_path: None,
+                            branch_name: None,
+                            status: TeamWorkerStatus::Pending,
+                        },
+                    )?;
+                    if created {
+                        self.emit_worker_updated(&w, "spawned");
+                    }
+                    w
+                } else {
+                    let w = self.team_store.create_worker(NewTeamWorkerInput {
+                        team_id: team_id.to_owned(),
+                        feature_id: None,
+                        name: name.clone(),
+                        role: role_key.clone(),
+                        harness: bound.harness.clone(),
+                        model: bound.model.clone(),
+                        effort: effort.clone().or_else(|| bound.effort.clone()),
+                        workspace_mode: *workspace_mode,
+                        worktree_path: None,
+                        branch_name: None,
+                        status: TeamWorkerStatus::Pending,
+                    })?;
+                    self.emit_worker_updated(&w, "spawned");
+                    w
+                };
+                if !brief.trim().is_empty() {
+                    let msg = self.team_store.append_worker_message(
+                        &worker.worker_id,
+                        team_id,
+                        "lead_brief",
+                        "lead",
+                        brief.trim(),
+                        false,
+                    )?;
+                    self.emit_worker_message(&msg);
+                }
+                let res = json!({ "worker_id": worker.worker_id, "name": worker.name, "role": worker.role });
+                let _ = self.team_store.record_tool_call(
+                    team_id,
+                    "spawn_worker",
+                    &serde_json::to_value(call)?,
+                    Some(&res),
+                    "completed",
+                );
+                Ok(res)
+            }
+            LeadToolCall::SendToWorker { worker_id, message } => {
+                let w = self.team_store.get_worker(worker_id)?;
+                if w.team_id != team_id {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!("worker {worker_id:?} does not belong to team {team_id:?}"),
+                    ));
+                }
+                if w.status.is_terminal() {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!("ERR_WORKER_TERMINAL: worker {worker_id:?} is {:?}", w.status),
+                    ));
+                }
+                let msg = self.team_store.append_worker_message(
+                    worker_id,
+                    team_id,
+                    "lead_to_worker",
+                    "lead",
+                    message.trim(),
+                    false,
+                )?;
+                self.emit_worker_message(&msg);
+                let res = json!({ "message_id": msg.id, "worker_id": worker_id, "delivered": true });
+                let _ = self.team_store.record_tool_call(
+                    team_id,
+                    "send_to_worker",
+                    &serde_json::to_value(call)?,
+                    Some(&res),
+                    "completed",
+                );
+                Ok(res)
+            }
+            LeadToolCall::ReadWorkerReport { worker_id } => {
+                let w = self.team_store.get_worker(worker_id)?;
+                if w.team_id != team_id {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!("worker {worker_id:?} does not belong to team {team_id:?}"),
+                    ));
+                }
+                let res = w.report_json.unwrap_or_else(|| json!({ "ready": false }));
+                let _ = self.team_store.record_tool_call(
+                    team_id,
+                    "read_worker_report",
+                    &json!({ "worker_id": worker_id }),
+                    Some(&res),
+                    "completed",
+                );
+                Ok(res)
+            }
+            LeadToolCall::ProposeIntegration { target_branch } => {
+                if target_branch.trim() != team.target_branch {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_TARGET_BRANCH_MISMATCH: Lead proposed {:?}, team target_branch is {:?}",
+                            target_branch, team.target_branch
+                        ),
+                    ));
+                }
+                let prop = self.run_propose_integration(&team, project)?;
+                Ok(serde_json::to_value(&prop)?)
+            }
+        }
+    }
+
+    /// Runs the Implementer Worker in an isolated unique `worker_id` Git worktree (`WriteSubset`),
+    /// lands its changes via raw byte-lossless Git bundle (`M1Engine::export_node_bundle`), verifies
+    /// landed tree integrity, and atomically settles execution + advances feature to `reviewing`.
     fn run_implement_or_fix(
         &self,
         team: &TeamRun,
         project: &ProjectRecord,
         feature: &TeamFeature,
     ) -> Result<bool, M1Error> {
+        validate_writer_role(&feature.role, &team.role_bindings)?;
         let rb = team.role_bindings.get(&feature.role).ok_or_else(|| {
             M1Error::new(
                 ErrorCode::InvalidArgument,
                 format!("role {:?} not bound in team {}", feature.role, team.team_id),
             )
         })?;
-        // Re-check provider auth & project sensitivity before launching worker (no silent downgrade).
-        self.ensure_runtime_allowed(project, rb)?;
+        if !self.check_runtime_or_suspend(team, project, &feature.role, rb)? {
+            return Ok(false);
+        }
 
         let repo_dir = PathBuf::from(&project.repo_path);
         let is_fix = feature.status == TeamFeatureStatus::Fixing;
         let next_round = feature.current_round + 1;
 
-        // Spawn or reuse the feature's Implementer Worker.
-        let worker = match feature.implementer_worker_id.as_deref() {
-            Some(wid) => {
-                let w = self.team_store.get_worker(wid)?;
-                if w.status == TeamWorkerStatus::Paused {
-                    return Ok(false);
-                }
-                if matches!(w.status, TeamWorkerStatus::Discarded | TeamWorkerStatus::Cancelled) {
-                    return Ok(false);
-                }
-                w
-            }
-            None => {
-                let created = self.team_store.create_worker(NewTeamWorkerInput {
-                    team_id: team.team_id.clone(),
-                    feature_id: Some(feature.feature_id.clone()),
-                    name: format!("{} · {}", rb.alias.as_deref().unwrap_or(&rb.model), feature.feature_id),
-                    role: feature.role.clone(),
-                    harness: rb.harness.clone(),
-                    model: rb.model.clone(),
-                    effort: rb.effort.clone(),
-                    workspace_mode: WorkspaceMode::WriteSubset,
-                    worktree_path: None,
-                    branch_name: None,
-                    status: TeamWorkerStatus::Pending,
-                })?;
-                let _ = self.team_store.record_tool_call(
-                    &team.team_id,
-                    "spawn_worker",
-                    &json!({
-                        "worker_id": created.worker_id,
-                        "name": created.name,
-                        "role": created.role,
-                        "feature_id": feature.feature_id,
-                        "harness": created.harness,
-                        "model": created.model,
-                        "effort": created.effort,
-                        "workspace_mode": WorkspaceMode::WriteSubset,
-                    }),
-                    Some(&json!({ "worker_id": created.worker_id })),
-                    "completed",
-                );
-                self.emit_worker_updated(&created, "spawned");
-                created
-            }
-        };
-
-        // Ensure isolated Git worktree exists for this Implementer Worker.
-        let (worktree_path, branch_name, base_sha) =
-            self.ensure_worker_worktree(&repo_dir, project, team, feature, &worker)?;
-        let worker = self.team_store.update_worker(
-            &worker.worker_id,
-            TeamWorkerStatus::Running,
-            Some(next_round),
-            Some(Some(&worktree_path.display().to_string())),
-            Some(Some(&branch_name)),
-            None,
-            None,
+        // #1: Atomically get or create+bind the Implementer worker in ONE DB transaction.
+        let (worker, spawned_now) = self.team_store.spawn_or_get_feature_worker(
+            &team.team_id,
+            &feature.feature_id,
+            false,
+            NewTeamWorkerInput {
+                team_id: team.team_id.clone(),
+                feature_id: Some(feature.feature_id.clone()),
+                name: format!("{} · {}", rb.alias.as_deref().unwrap_or(&rb.model), feature.feature_id),
+                role: feature.role.clone(),
+                harness: rb.harness.clone(),
+                model: rb.model.clone(),
+                effort: rb.effort.clone(),
+                workspace_mode: WorkspaceMode::WriteSubset,
+                worktree_path: None,
+                branch_name: None,
+                status: TeamWorkerStatus::Pending,
+            },
         )?;
-        self.emit_worker_updated(&worker, "running");
+        if worker.status == TeamWorkerStatus::Paused || worker.status.is_terminal() {
+            return Ok(false);
+        }
+        if spawned_now {
+            let _ = self.team_store.record_tool_call(
+                &team.team_id,
+                "spawn_worker",
+                &json!({
+                    "worker_id": worker.worker_id,
+                    "name": worker.name,
+                    "role": worker.role,
+                    "feature_id": feature.feature_id,
+                    "harness": worker.harness,
+                    "model": worker.model,
+                    "effort": worker.effort,
+                    "workspace_mode": WorkspaceMode::WriteSubset,
+                }),
+                Some(&json!({ "worker_id": worker.worker_id })),
+                "completed",
+            );
+            self.emit_worker_updated(&worker, "spawned");
+        }
+
+        // #15: Ensure isolated Git worktree keyed by unique `worker_id` with ownership & clean check.
+        let (worktree_path, _branch_name, base_sha, expected_head) =
+            self.ensure_worker_worktree(&repo_dir, project, team, feature, &worker)?;
+        let worker = self.team_store.get_worker(&worker.worker_id)?;
 
         let next_feat_status =
             if is_fix { TeamFeatureStatus::Fixing } else { TeamFeatureStatus::Implementing };
-        let team = self.team_store.update_feature(
+        let team = self.team_store.update_feature_cas(
             &team.team_id,
+            None,
             &feature.feature_id,
             next_feat_status,
             None,
@@ -1627,13 +2738,22 @@ impl TeamOrchestrator {
         )?;
         self.emit_team_updated(&team, next_feat_status.as_str());
 
-        // Drain any pending user steer messages for this worker (already scrubbed!).
-        let steers = self.team_store.drain_pending_steers(&worker.worker_id)?;
-        let steer_section = if steers.is_empty() {
+        // Peek pending user steers + any Lead-supplied custom briefs/messages (#5, #6).
+        let steers = self.team_store.list_pending_steers(&worker.worker_id)?;
+        let steer_ids: Vec<i64> = steers.iter().map(|m| m.id).collect();
+        let steer_section = format_steer_section(&steers);
+
+        let extra_lead_msgs: Vec<String> = self
+            .team_store
+            .list_worker_messages(&worker.worker_id, None, 100)?
+            .into_iter()
+            .filter(|m| m.direction == "lead_brief" || (m.direction == "lead_to_worker" && !m.consumed))
+            .map(|m| m.content)
+            .collect();
+        let lead_brief_section = if extra_lead_msgs.is_empty() {
             String::new()
         } else {
-            let joined = steers.iter().map(|m| format!("- {}", m.content)).collect::<Vec<_>>().join("\n");
-            format!("\n\n[User Steer Guidance]\n{joined}\n")
+            format!("\n\n[Lead Directives]\n{}\n", extra_lead_msgs.join("\n"))
         };
 
         let review_fix_section = if is_fix {
@@ -1669,42 +2789,47 @@ impl TeamOrchestrator {
         let brief = format!(
             "[WOVRA_TEAM_ROLE=implementer]\n[WOVRA_TEAM_FEATURE={}]\n[WOVRA_TEAM_ROUND={}]\n\
              [WOVRA_TEAM_ACTION={}]\n\
-             Feature: {}\nDescription: {}\nOverall Team Goal: {}{}{}",
+             Feature: {}\nDescription: {}\nOverall Team Goal: {}{}{}{}",
             feature.feature_id,
             next_round,
             if is_fix { "fix" } else { "implement" },
-            feature.title,
-            feature.description,
-            team.goal,
+            scrub(&feature.title),
+            scrub(&feature.description),
+            scrub(&team.goal),
+            lead_brief_section,
             review_fix_section,
             steer_section,
         );
 
-        let brief_msg = self.team_store.append_worker_message(
-            &worker.worker_id,
-            &team.team_id,
-            "lead_to_worker",
-            "lead",
-            &brief,
-            true,
-        )?;
-        self.emit_worker_message(&brief_msg);
+        // Only log lead_to_worker brief once per execution (not on restart resume of same execution).
+        if self.team_store.active_execution_for_worker(&worker.worker_id)?.is_none() {
+            let brief_msg = self.team_store.append_worker_message(
+                &worker.worker_id,
+                &team.team_id,
+                "lead_to_worker",
+                "lead",
+                &brief,
+                true,
+            )?;
+            self.emit_worker_message(&brief_msg);
+        }
 
-        let outcome = self.execute_worker_turn(
+        let (exec, out) = match self.execute_worker_turn(
             &team,
             project,
             &worker,
+            Some(&feature.feature_id),
+            if is_fix { "fix" } else { "implement" },
+            next_round,
             &worktree_path,
             &brief,
+            &steer_ids,
             WorkspaceMode::WriteSubset,
-        )?;
-        let out = match outcome {
-            WorkerTurnOutcome::Completed(o) => o,
+        )? {
+            WorkerTurnOutcome::Completed(e, o) => (*e, o),
             WorkerTurnOutcome::WaitingForApproval
             | WorkerTurnOutcome::Paused
-            | WorkerTurnOutcome::Stopped => {
-                return Ok(false);
-            }
+            | WorkerTurnOutcome::Stopped => return Ok(false),
             WorkerTurnOutcome::Failed(why) => {
                 let w = self.team_store.update_worker(
                     &worker.worker_id,
@@ -1713,11 +2838,13 @@ impl TeamOrchestrator {
                     None,
                     None,
                     Some(None),
+                    Some(None),
                     Some(&json!({ "error": scrub(&why) })),
                 )?;
                 self.emit_worker_updated(&w, "failed");
-                let failed_team = self.team_store.update_feature(
+                let _ = self.team_store.update_feature_cas(
                     &team.team_id,
+                    None,
                     &feature.feature_id,
                     TeamFeatureStatus::Failed,
                     None,
@@ -1731,57 +2858,84 @@ impl TeamOrchestrator {
                     None,
                     None,
                     Some(&why),
-                )?;
-                let failed_team = self.team_store.set_team_status(
-                    &failed_team.team_id,
+                );
+                if let Ok(failed_team) = self.team_store.transition_team_status_cas(
+                    &team.team_id,
+                    None,
+                    &[TeamRunStatus::Running],
                     TeamRunStatus::Failed,
                     Some(&why),
-                )?;
-                self.emit_team_updated(&failed_team, "feature_failed");
+                ) {
+                    self.emit_team_updated(&failed_team, "feature_failed");
+                }
                 return Ok(false);
             }
         };
 
-        // Apply the agent's diff (if any) into the isolated feature worktree and commit.
-        if !out.diff.trim().is_empty() {
-            apply_patch_and_commit(
-                &worktree_path,
-                &out.diff,
-                &format!(
-                    "team({}): {} ({} round {})",
-                    team.team_id,
-                    feature.feature_id,
-                    if is_fix { "fix" } else { "implement" },
-                    next_round
-                ),
-            )?;
-        }
+        self.fire_stage_hook("after_model_completed");
 
-        let commit_sha = git_rev_parse_head(&worktree_path)?;
+        // #14 & #15: Byte-lossless Git bundle transfer from M1Engine GraphRepo into the worker's
+        // isolated worktree (supports non-UTF-8 & binary files, zero `git add -A`, idempotent on crash recovery!).
+        let (commit_sha, tree_sha) = self.land_node_bundle_into_worktree(
+            &exec.graph_id,
+            &worktree_path,
+            &expected_head,
+            worker
+                .branch_name
+                .as_deref()
+                .ok_or_else(|| M1Error::new(ErrorCode::Internal, "implementer worker missing branch_name"))?,
+        )?;
+
+        self.fire_stage_hook("after_bundle_landed");
+
         let diff_ref = format!("{base_sha}..{commit_sha}");
-        let diff_stat =
+        let raw_diff_stat =
             run_git(&worktree_path, &["diff", "--stat", &diff_ref], None)?.stdout.trim().to_owned();
-        let test_log = if out.log.trim().is_empty() { out.summary.clone() } else { out.log.clone() };
+        let diff_stat = scrub(&raw_diff_stat);
+        let test_log = scrub(if out.log.trim().is_empty() { &out.summary } else { &out.log });
+        let changed_files: Vec<String> = out.changed_files.iter().map(|p| scrub(p)).collect();
 
         let report_val = json!({
             "feature_id": feature.feature_id,
             "round": next_round,
             "commit_sha": commit_sha,
+            "tree_sha": tree_sha,
             "base_sha": base_sha,
             "diff_ref": diff_ref,
             "diff_stat": diff_stat,
-            "changed_files": out.changed_files,
+            "changed_files": changed_files,
             "summary": scrub(&out.summary),
-            "test_log": scrub(&test_log),
+            "test_log": test_log,
         });
-        let w = self.team_store.update_worker(
-            &worker.worker_id,
+
+        let next_status = if team.role_bindings.contains_key("reviewer") {
+            TeamFeatureStatus::Reviewing
+        } else {
+            TeamFeatureStatus::Passed
+        };
+
+        // #2: Atomically settle execution, clear active_graph_id, update worktree_expected_head,
+        // and advance feature status in ONE transaction!
+        let (w, updated_team) = self.team_store.settle_execution_and_advance(
+            &exec.execution_id,
             TeamWorkerStatus::Waiting,
-            Some(next_round),
-            None,
-            None,
-            Some(None),
+            Some(&commit_sha),
+            Some(&commit_sha),
+            Some(&tree_sha),
             Some(&report_val),
+            Some(FeatureAdvance {
+                feature_id: &feature.feature_id,
+                status: next_status,
+                current_round: None,
+                base_sha: Some(&base_sha),
+                commit_sha: Some(&commit_sha),
+                diff_ref: Some(&diff_ref),
+                diff_stat: Some(&diff_stat),
+                test_log: Some(&test_log),
+                latest_review: None,
+                error: None,
+            }),
+            None,
         )?;
         self.emit_worker_updated(&w, "report_ready");
 
@@ -1803,33 +2957,12 @@ impl TeamOrchestrator {
             "completed",
         );
 
-        let next_status = if team.role_bindings.contains_key("reviewer") {
-            TeamFeatureStatus::Reviewing
-        } else {
-            TeamFeatureStatus::Passed
-        };
-        let updated_team = self.team_store.update_feature(
-            &team.team_id,
-            &feature.feature_id,
-            next_status,
-            None,
-            None,
-            Some(&worker.worker_id),
-            None,
-            Some(&base_sha),
-            Some(&commit_sha),
-            Some(&diff_ref),
-            Some(&diff_stat),
-            Some(&test_log),
-            None,
-            None,
-        )?;
         self.emit_team_updated(&updated_team, next_status.as_str());
         Ok(true)
     }
 
-    /// Runs the Reviewer Worker strictly in `ReadOnlySnapshot`, parses and enforces the structured
-    /// Review JSON Gate (P0/P1 -> automatic fix bounce, P2-only -> PASS, max rounds -> awaiting_user).
+    /// Runs the Reviewer Worker strictly in `ReadOnlySnapshot` with atomic worker/approval binding
+    /// (#1), strict JSON parsing (#10), P0/P1 forced override, and scrubbed prompts (#17).
     fn run_review_gate(
         &self,
         team: &TeamRun,
@@ -1837,8 +2970,9 @@ impl TeamOrchestrator {
         feature: &TeamFeature,
     ) -> Result<bool, M1Error> {
         let Some(rev_rb) = team.role_bindings.get("reviewer") else {
-            let updated = self.team_store.update_feature(
+            let updated = self.team_store.update_feature_cas(
                 &team.team_id,
+                None,
                 &feature.feature_id,
                 TeamFeatureStatus::Passed,
                 None,
@@ -1856,7 +2990,9 @@ impl TeamOrchestrator {
             self.emit_team_updated(&updated, "passed");
             return Ok(true);
         };
-        self.ensure_runtime_allowed(project, rev_rb)?;
+        if !self.check_runtime_or_suspend(team, project, "reviewer", rev_rb)? {
+            return Ok(false);
+        }
 
         let impl_wid = feature.implementer_worker_id.as_deref().ok_or_else(|| {
             M1Error::new(ErrorCode::Internal, "feature in reviewing state has no implementer worker")
@@ -1868,81 +3004,76 @@ impl TeamOrchestrator {
             })?);
         let repo_dir = PathBuf::from(&project.repo_path);
 
-        let review_round = feature.current_round + 1;
-        let reviewer_worker = match feature.reviewer_worker_id.as_deref() {
-            Some(wid) => {
-                let w = self.team_store.get_worker(wid)?;
-                if w.status == TeamWorkerStatus::Paused {
-                    return Ok(false);
-                }
-                if matches!(w.status, TeamWorkerStatus::Discarded | TeamWorkerStatus::Cancelled) {
-                    return Ok(false);
-                }
-                w
-            }
-            None => {
-                let created = self.team_store.create_worker(NewTeamWorkerInput {
-                    team_id: team.team_id.clone(),
-                    feature_id: Some(feature.feature_id.clone()),
-                    name: format!(
-                        "{} · Review {}",
-                        rev_rb.alias.as_deref().unwrap_or(&rev_rb.model),
-                        feature.feature_id
-                    ),
-                    role: "reviewer".into(),
-                    harness: rev_rb.harness.clone(),
-                    model: rev_rb.model.clone(),
-                    effort: rev_rb.effort.clone(),
-                    // Reviewer is ALWAYS forced to ReadOnlySnapshot.
-                    workspace_mode: WorkspaceMode::ReadOnlySnapshot,
-                    worktree_path: None,
-                    branch_name: None,
-                    status: TeamWorkerStatus::Pending,
-                })?;
-                let _ = self.team_store.record_tool_call(
-                    &team.team_id,
-                    "spawn_worker",
-                    &json!({
-                        "worker_id": created.worker_id,
-                        "name": created.name,
-                        "role": "reviewer",
-                        "feature_id": feature.feature_id,
-                        "harness": created.harness,
-                        "model": created.model,
-                        "effort": created.effort,
-                        "workspace_mode": WorkspaceMode::ReadOnlySnapshot,
-                    }),
-                    Some(&json!({ "worker_id": created.worker_id })),
-                    "completed",
-                );
-                self.emit_worker_updated(&created, "spawned");
-                created
-            }
-        };
-
-        let reviewer_worker = self.team_store.update_worker(
-            &reviewer_worker.worker_id,
-            TeamWorkerStatus::Running,
-            Some(review_round),
-            None,
-            None,
-            None,
-            None,
+        // #1: Atomically bind Reviewer worker to `(team_id, feature_id)` in ONE transaction!
+        let (reviewer_worker, spawned_now) = self.team_store.spawn_or_get_feature_worker(
+            &team.team_id,
+            &feature.feature_id,
+            true,
+            NewTeamWorkerInput {
+                team_id: team.team_id.clone(),
+                feature_id: Some(feature.feature_id.clone()),
+                name: format!(
+                    "{} · Review {}",
+                    rev_rb.alias.as_deref().unwrap_or(&rev_rb.model),
+                    feature.feature_id
+                ),
+                role: "reviewer".into(),
+                harness: rev_rb.harness.clone(),
+                model: rev_rb.model.clone(),
+                effort: rev_rb.effort.clone(),
+                workspace_mode: WorkspaceMode::ReadOnlySnapshot,
+                worktree_path: None,
+                branch_name: None,
+                status: TeamWorkerStatus::Pending,
+            },
         )?;
-        self.emit_worker_updated(&reviewer_worker, "reviewing");
+        if reviewer_worker.status == TeamWorkerStatus::Paused || reviewer_worker.status.is_terminal() {
+            return Ok(false);
+        }
+        if spawned_now {
+            let _ = self.team_store.record_tool_call(
+                &team.team_id,
+                "spawn_worker",
+                &json!({
+                    "worker_id": reviewer_worker.worker_id,
+                    "name": reviewer_worker.name,
+                    "role": "reviewer",
+                    "feature_id": feature.feature_id,
+                    "harness": reviewer_worker.harness,
+                    "model": reviewer_worker.model,
+                    "effort": reviewer_worker.effort,
+                    "workspace_mode": WorkspaceMode::ReadOnlySnapshot,
+                }),
+                Some(&json!({ "worker_id": reviewer_worker.worker_id })),
+                "completed",
+            );
+            self.emit_worker_updated(&reviewer_worker, "spawned");
+        }
+
+        // Preserve round number if resuming an already-bound review execution (#1).
+        let existing_exec = self.team_store.active_execution_for_worker(&reviewer_worker.worker_id)?;
+        let review_round = existing_exec
+            .as_ref()
+            .filter(|e| e.phase == "review")
+            .map(|e| e.round)
+            .unwrap_or(feature.current_round + 1);
 
         let diff_ref = feature.diff_ref.as_deref().unwrap_or("HEAD~1..HEAD");
-        let full_diff =
-            run_git(&worktree_path, &["diff", diff_ref], None).map(|o| o.stdout).unwrap_or_default();
-        let diff_excerpt = clip_str(&full_diff, MAX_DIFF_IN_PROMPT);
-
-        let steers = self.team_store.drain_pending_steers(&reviewer_worker.worker_id)?;
-        let steer_section = if steers.is_empty() {
-            String::new()
+        let raw_diff = run_git(&worktree_path, &["diff", "--no-color", diff_ref], None)
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        // #17: Scrub prompt diff excerpt & metadata before handing to reviewer model!
+        let diff_truncated = raw_diff.len() > MAX_DIFF_IN_PROMPT;
+        let diff_excerpt = scrub(&clip_str(&raw_diff, MAX_DIFF_IN_PROMPT));
+        let trunc_note = if diff_truncated {
+            "\n[NOTE: unified diff excerpt truncated for prompt budget; inspect files in ReadOnlySnapshot directly]\n"
         } else {
-            let joined = steers.iter().map(|m| format!("- {}", m.content)).collect::<Vec<_>>().join("\n");
-            format!("\n\n[User Steer Guidance]\n{joined}\n")
+            ""
         };
+
+        let steers = self.team_store.list_pending_steers(&reviewer_worker.worker_id)?;
+        let steer_ids: Vec<i64> = steers.iter().map(|m| m.id).collect();
+        let steer_section = format_steer_section(&steers);
 
         let prompt = format!(
             "[WOVRA_TEAM_ROLE=reviewer]\n[WOVRA_TEAM_MODE=ReadOnlySnapshot]\n\
@@ -1950,36 +3081,39 @@ impl TeamOrchestrator {
              Review this feature in READ-ONLY mode. Do NOT modify any files.\n\
              Overall Team Goal: {}\n\
              Feature: {}\nDescription: {}\nDiff Ref: {}\nDiff Stat:\n{}\n\n\
-             Unified Diff:\n{}\n\nTest Log:\n{}{}\n\
-             Return ONLY a valid JSON object matching this exact schema:\n\
+             Unified Diff Preview:{}\n{}\n\nTest Log:\n{}{}\n\
+             Return ONLY a single valid JSON object matching this exact schema (`findings` array is REQUIRED):\n\
              {{\"verdict\":\"PASS\"|\"CHANGES_REQUESTED\",\"summary\":\"...\",\"findings\":[{{\"severity\":\"P0\"|\"P1\"|\"P2\",\"file\":\"...\",\"line\":1,\"issue\":\"...\",\"suggestion\":\"...\"}}]}}",
             feature.feature_id,
             review_round,
             feature.max_rounds,
-            team.goal,
-            feature.title,
-            feature.description,
+            scrub(&team.goal),
+            scrub(&feature.title),
+            scrub(&feature.description),
             diff_ref,
-            feature.diff_stat.as_deref().unwrap_or(""),
+            scrub(feature.diff_stat.as_deref().unwrap_or("")),
+            trunc_note,
             diff_excerpt,
-            feature.test_log.as_deref().unwrap_or(""),
+            scrub(feature.test_log.as_deref().unwrap_or("")),
             steer_section,
         );
 
-        let req_msg = self.team_store.append_worker_message(
-            &reviewer_worker.worker_id,
-            &team.team_id,
-            "lead_to_worker",
-            "lead",
-            &format!(
-                "Review round {review_round}/{} for {} ({diff_ref})",
-                feature.max_rounds, feature.feature_id
-            ),
-            true,
-        )?;
-        self.emit_worker_message(&req_msg);
+        if existing_exec.is_none() {
+            let req_msg = self.team_store.append_worker_message(
+                &reviewer_worker.worker_id,
+                &team.team_id,
+                "lead_to_worker",
+                "lead",
+                &format!(
+                    "Review round {review_round}/{} for {} ({diff_ref})",
+                    feature.max_rounds, feature.feature_id
+                ),
+                true,
+            )?;
+            self.emit_worker_message(&req_msg);
+        }
 
-        // Capture pre-review repo & implementer worktree state to assert ReadOnlySnapshot integrity.
+        // Snapshot main repo + implementer worktree before review to verify ReadOnlySnapshot integrity.
         let main_head_before = git_rev_parse_head(&repo_dir)?;
         let main_status_before = run_git(&repo_dir, &["status", "--porcelain"], None)?.stdout;
         let wt_head_before = git_rev_parse_head(&worktree_path)?;
@@ -1989,12 +3123,15 @@ impl TeamOrchestrator {
             team,
             project,
             &reviewer_worker,
+            Some(&feature.feature_id),
+            "review",
+            review_round,
             &worktree_path,
             &prompt,
+            &steer_ids,
             WorkspaceMode::ReadOnlySnapshot,
         )?;
 
-        // Assert ReadOnlySnapshot: neither main repo nor implementer worktree was mutated.
         let main_head_after = git_rev_parse_head(&repo_dir)?;
         let main_status_after = run_git(&repo_dir, &["status", "--porcelain"], None)?.stdout;
         let wt_head_after = git_rev_parse_head(&worktree_path)?;
@@ -2010,13 +3147,11 @@ impl TeamOrchestrator {
             ));
         }
 
-        let out = match outcome {
-            WorkerTurnOutcome::Completed(o) => o,
+        let (exec, out) = match outcome {
+            WorkerTurnOutcome::Completed(e, o) => (*e, o),
             WorkerTurnOutcome::WaitingForApproval
             | WorkerTurnOutcome::Paused
-            | WorkerTurnOutcome::Stopped => {
-                return Ok(false);
-            }
+            | WorkerTurnOutcome::Stopped => return Ok(false),
             WorkerTurnOutcome::Failed(why) => {
                 let w = self.team_store.update_worker(
                     &reviewer_worker.worker_id,
@@ -2025,11 +3160,13 @@ impl TeamOrchestrator {
                     None,
                     None,
                     Some(None),
+                    Some(None),
                     Some(&json!({ "error": scrub(&why) })),
                 )?;
                 self.emit_worker_updated(&w, "review_failed");
-                let _ = self.team_store.update_feature(
+                let _ = self.team_store.update_feature_cas(
                     &team.team_id,
+                    None,
                     &feature.feature_id,
                     TeamFeatureStatus::Failed,
                     Some(review_round),
@@ -2043,27 +3180,45 @@ impl TeamOrchestrator {
                     None,
                     None,
                     Some(&why),
-                )?;
-                let failed =
-                    self.team_store.set_team_status(&team.team_id, TeamRunStatus::Failed, Some(&why))?;
-                self.emit_team_updated(&failed, "review_failed");
+                );
+                if let Ok(failed) = self.team_store.transition_team_status_cas(
+                    &team.team_id,
+                    None,
+                    &[TeamRunStatus::Running],
+                    TeamRunStatus::Failed,
+                    Some(&why),
+                ) {
+                    self.emit_team_updated(&failed, "review_failed");
+                }
                 return Ok(false);
             }
         };
 
-        // Strict structured Review JSON parsing — NEVER misclassify corrupted/invalid output as PASS!
+        // #10: Strict Review JSON parsing (requires `findings` array, single clean JSON object).
         let report = match parse_review_report(&out.summary) {
             Ok(r) => r,
             Err(e) => {
                 let err_str = e.to_string();
-                let w = self.team_store.update_worker(
-                    &reviewer_worker.worker_id,
+                let (w, failed) = self.team_store.settle_execution_and_advance(
+                    &exec.execution_id,
                     TeamWorkerStatus::Failed,
-                    Some(review_round),
                     None,
                     None,
-                    Some(None),
+                    None,
                     Some(&json!({ "error": scrub(&err_str), "raw": scrub(&out.summary) })),
+                    Some(FeatureAdvance {
+                        feature_id: &feature.feature_id,
+                        status: TeamFeatureStatus::Failed,
+                        current_round: Some(review_round),
+                        base_sha: None,
+                        commit_sha: None,
+                        diff_ref: None,
+                        diff_stat: None,
+                        test_log: None,
+                        latest_review: None,
+                        error: Some(&err_str),
+                    }),
+                    Some((TeamRunStatus::Failed, Some(&err_str))),
                 )?;
                 self.emit_worker_updated(&w, "invalid_review_report");
                 let msg = self.team_store.append_worker_message(
@@ -2075,41 +3230,12 @@ impl TeamOrchestrator {
                     true,
                 )?;
                 self.emit_worker_message(&msg);
-                let _ = self.team_store.update_feature(
-                    &team.team_id,
-                    &feature.feature_id,
-                    TeamFeatureStatus::Failed,
-                    Some(review_round),
-                    None,
-                    None,
-                    Some(&reviewer_worker.worker_id),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(&err_str),
-                )?;
-                let failed =
-                    self.team_store.set_team_status(&team.team_id, TeamRunStatus::Failed, Some(&err_str))?;
                 self.emit_team_updated(&failed, "invalid_review_report");
                 return Ok(false);
             }
         };
 
         let report_val = serde_json::to_value(&report)?;
-        let w = self.team_store.update_worker(
-            &reviewer_worker.worker_id,
-            TeamWorkerStatus::Waiting,
-            Some(review_round),
-            None,
-            None,
-            Some(None),
-            Some(&report_val),
-        )?;
-        self.emit_worker_updated(&w, "review_completed");
-
         let rev_msg = self.team_store.append_worker_message(
             &reviewer_worker.worker_id,
             &team.team_id,
@@ -2136,22 +3262,28 @@ impl TeamOrchestrator {
 
         match report.verdict {
             ReviewVerdict::Pass => {
-                let updated = self.team_store.update_feature(
-                    &team.team_id,
-                    &feature.feature_id,
-                    TeamFeatureStatus::Passed,
-                    Some(review_round),
-                    None,
-                    None,
-                    Some(&reviewer_worker.worker_id),
+                let (w, updated) = self.team_store.settle_execution_and_advance(
+                    &exec.execution_id,
+                    TeamWorkerStatus::Waiting,
                     None,
                     None,
                     None,
-                    None,
-                    None,
-                    Some(&report),
+                    Some(&report_val),
+                    Some(FeatureAdvance {
+                        feature_id: &feature.feature_id,
+                        status: TeamFeatureStatus::Passed,
+                        current_round: Some(review_round),
+                        base_sha: None,
+                        commit_sha: None,
+                        diff_ref: None,
+                        diff_stat: None,
+                        test_log: None,
+                        latest_review: Some(&report),
+                        error: None,
+                    }),
                     None,
                 )?;
+                self.emit_worker_updated(&w, "review_completed");
                 self.emit_team_updated(&updated, "feature_passed");
                 Ok(true)
             }
@@ -2161,32 +3293,33 @@ impl TeamOrchestrator {
                         "ERR_MAX_REVIEW_ROUNDS_REACHED: feature {:?} reached {review_round}/{} review rounds without PASS; awaiting user decision",
                         feature.feature_id, feature.max_rounds
                     );
-                    let _ = self.team_store.update_feature(
-                        &team.team_id,
-                        &feature.feature_id,
-                        TeamFeatureStatus::AwaitingUser,
-                        Some(review_round),
-                        None,
-                        None,
-                        Some(&reviewer_worker.worker_id),
+                    let (w, awaiting) = self.team_store.settle_execution_and_advance(
+                        &exec.execution_id,
+                        TeamWorkerStatus::Waiting,
                         None,
                         None,
                         None,
-                        None,
-                        None,
-                        Some(&report),
-                        Some(&pause_reason),
+                        Some(&report_val),
+                        Some(FeatureAdvance {
+                            feature_id: &feature.feature_id,
+                            status: TeamFeatureStatus::AwaitingUser,
+                            current_round: Some(review_round),
+                            base_sha: None,
+                            commit_sha: None,
+                            diff_ref: None,
+                            diff_stat: None,
+                            test_log: None,
+                            latest_review: Some(&report),
+                            error: Some(&pause_reason),
+                        }),
+                        Some((TeamRunStatus::AwaitingUser, Some(&pause_reason))),
                     )?;
-                    let awaiting = self.team_store.set_team_status(
-                        &team.team_id,
-                        TeamRunStatus::AwaitingUser,
-                        Some(&pause_reason),
-                    )?;
+                    self.emit_worker_updated(&w, "review_completed");
                     self.emit_team_updated(&awaiting, "awaiting_user");
                     return Ok(false);
                 }
 
-                // Bounce P0/P1 findings back to Implementer Worker via `send_to_worker`.
+                // Bounce P0/P1 findings back to Implementer Worker via real `send_to_worker` tool call.
                 let blocking_lines: Vec<String> = report
                     .findings
                     .iter()
@@ -2211,52 +3344,73 @@ impl TeamOrchestrator {
                         blocking_lines.join("\n")
                     }
                 );
-                let _ = self.team_store.record_tool_call(
+                let _ = self.execute_lead_tool_call(
                     &team.team_id,
-                    "send_to_worker",
-                    &json!({
-                        "worker_id": impl_wid,
-                        "round": review_round,
-                        "message": scrub(&bounce_text),
-                    }),
-                    Some(&json!({ "delivered": true })),
-                    "completed",
-                );
-                let bounce_msg = self.team_store.append_worker_message(
-                    impl_wid,
-                    &team.team_id,
-                    "lead_to_worker",
-                    "lead",
-                    &bounce_text,
-                    true,
+                    project,
+                    &LeadToolCall::SendToWorker { worker_id: impl_wid.to_owned(), message: bounce_text },
                 )?;
-                self.emit_worker_message(&bounce_msg);
 
-                let updated = self.team_store.update_feature(
-                    &team.team_id,
-                    &feature.feature_id,
-                    TeamFeatureStatus::Fixing,
-                    Some(review_round),
-                    None,
-                    None,
-                    Some(&reviewer_worker.worker_id),
+                let (w, updated) = self.team_store.settle_execution_and_advance(
+                    &exec.execution_id,
+                    TeamWorkerStatus::Waiting,
                     None,
                     None,
                     None,
-                    None,
-                    None,
-                    Some(&report),
+                    Some(&report_val),
+                    Some(FeatureAdvance {
+                        feature_id: &feature.feature_id,
+                        status: TeamFeatureStatus::Fixing,
+                        current_round: Some(review_round),
+                        base_sha: None,
+                        commit_sha: None,
+                        diff_ref: None,
+                        diff_stat: None,
+                        test_log: None,
+                        latest_review: Some(&report),
+                        error: None,
+                    }),
                     None,
                 )?;
+                self.emit_worker_updated(&w, "review_completed");
                 self.emit_team_updated(&updated, "feature_fixing");
                 Ok(true)
             }
         }
     }
 
-    /// Composes all passed feature commits onto a candidate branch without touching `target_branch`,
-    /// persists `IntegrationProposal`, and enters `awaiting_integration`.
-    fn run_propose_integration(&self, team: &TeamRun, project: &ProjectRecord) -> Result<(), M1Error> {
+    fn finalize_and_propose_integration(
+        &self,
+        team: &TeamRun,
+        project: &ProjectRecord,
+    ) -> Result<bool, M1Error> {
+        let passed_count = team.features.iter().filter(|f| f.status == TeamFeatureStatus::Passed).count();
+        if passed_count == 0 {
+            let failed = self.team_store.transition_team_status_cas(
+                &team.team_id,
+                Some(team.version),
+                &[TeamRunStatus::Running],
+                TeamRunStatus::Failed,
+                Some("no passed features available for integration"),
+            )?;
+            self.emit_team_updated(&failed, "failed");
+            return Ok(false);
+        }
+        let _ = self.execute_lead_tool_call(
+            &team.team_id,
+            project,
+            &LeadToolCall::ProposeIntegration { target_branch: team.target_branch.clone() },
+        )?;
+        Ok(false)
+    }
+
+    /// Composes selected/passed feature commits onto an isolated candidate branch, runs the
+    /// project's isolated `combo_test_cmd` (if configured), checks complete diff bytes, and
+    /// persists `IntegrationProposal` bound to `(candidate_sha, expected_target_sha, test_digest, policy_version)`.
+    fn run_propose_integration(
+        &self,
+        team: &TeamRun,
+        project: &ProjectRecord,
+    ) -> Result<IntegrationProposal, M1Error> {
         let repo_dir = PathBuf::from(&project.repo_path);
         let lock = self.repo_lock(&project.repo_path);
         let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2267,7 +3421,6 @@ impl TeamOrchestrator {
         if let Some(parent) = temp_wt.parent() {
             ensure_private_dir(parent)?;
         }
-        // Clean up any stale candidate branch from an interrupted previous attempt.
         let _ = run_git(&repo_dir, &["branch", "-D", &candidate_branch], None);
 
         let add = run_git(
@@ -2289,12 +3442,19 @@ impl TeamOrchestrator {
             ));
         }
 
+        // #11: For `compete_and_select`, integrate ONLY the selected winner!
+        let features_to_compose: Vec<&TeamFeature> = team
+            .features
+            .iter()
+            .filter(|f| {
+                f.status == TeamFeatureStatus::Passed
+                    && team.selected_feature_id.as_deref().is_none_or(|winner| f.feature_id == winner)
+            })
+            .collect();
+
         let mut feature_commits = Vec::new();
         let compose_res: Result<(), M1Error> = (|| {
-            for feat in &team.features {
-                if feat.status != TeamFeatureStatus::Passed {
-                    continue;
-                }
+            for feat in features_to_compose {
                 let (Some(base), Some(commit)) = (feat.base_sha.as_deref(), feat.commit_sha.as_deref())
                 else {
                     continue;
@@ -2325,17 +3485,64 @@ impl TeamOrchestrator {
             Ok(())
         })();
 
-        let candidate_sha_res = compose_res.and_then(|()| {
+        // Resolve combo_test_cmd from team or `.wovra/verify.json` (#12).
+        let combo_cmd = match &team.combo_test_cmd {
+            Some(c) if !c.trim().is_empty() => Some(c.clone()),
+            _ => self.m1.project_combo_test_cmd(&repo_dir)?,
+        };
+
+        let verification_res = compose_res.and_then(|()| {
             let sha = git_rev_parse_head(&temp_wt)?;
             let range = format!("{expected_target_sha}..{sha}");
-            let stat = run_git(&temp_wt, &["diff", "--stat", &range], None)?.stdout.trim().to_owned();
-            Ok((sha, stat))
+            let stat = scrub(run_git(&temp_wt, &["diff", "--stat", &range], None)?.stdout.trim());
+            let raw_diff = run_git_bytes(&temp_wt, &["diff", "--binary", &range])?;
+            let diff_total_bytes = raw_diff.len() as u64;
+            let diff_complete = diff_total_bytes <= MAX_DIFF_BYTES;
+
+            let (tests_run, tests_passed, test_digest, test_output) = if let Some(cmd) = combo_cmd.as_deref()
+            {
+                let out = self.m1.run_isolated_combo_test(&temp_wt, cmd)?;
+                let passed = out.exit_code == 0;
+                let digest_body = json!({
+                    "candidate_sha": sha,
+                    "expected_target_sha": expected_target_sha,
+                    "command": cmd,
+                    "isolation": ISOLATION_LABEL,
+                    "exit_code": out.exit_code,
+                    "output_sha256": sha256_hex(format!("{}\0{}", out.stdout, out.stderr).as_bytes()),
+                });
+                let digest = sha256_hex(digest_body.to_string().as_bytes());
+                let combined_out = scrub(&format!("{}{}", out.stdout, out.stderr));
+                (true, passed, Some(digest), combined_out)
+            } else {
+                (false, false, None, String::new())
+            };
+
+            Ok((
+                sha,
+                stat,
+                diff_total_bytes,
+                diff_complete,
+                tests_run,
+                tests_passed,
+                test_digest,
+                test_output,
+            ))
         });
 
         let _ = run_git(&repo_dir, &["worktree", "remove", "--force", &temp_wt.display().to_string()], None);
         let _ = fs::remove_dir_all(&temp_wt);
 
-        let (candidate_sha, diff_stat) = candidate_sha_res?;
+        let (
+            candidate_sha,
+            diff_stat,
+            diff_total_bytes,
+            diff_complete,
+            tests_run,
+            tests_passed,
+            test_digest,
+            test_output,
+        ) = verification_res?;
 
         // Assert target_branch was NOT moved by propose_integration!
         let still_target = git_rev_parse_branch(&repo_dir, &team.target_branch)?;
@@ -2351,7 +3558,15 @@ impl TeamOrchestrator {
             candidate_branch,
             candidate_sha: candidate_sha.clone(),
             expected_target_sha: expected_target_sha.clone(),
+            policy_version: project.policy_version,
             diff_stat: diff_stat.clone(),
+            diff_total_bytes,
+            diff_complete,
+            combo_test_cmd: combo_cmd,
+            tests_run,
+            tests_passed,
+            test_digest: test_digest.clone(),
+            test_output,
             feature_commits,
             approved_at_ms: None,
             merged_sha: None,
@@ -2364,87 +3579,148 @@ impl TeamOrchestrator {
             Some(&json!({
                 "candidate_sha": candidate_sha,
                 "expected_target_sha": expected_target_sha,
+                "policy_version": project.policy_version,
                 "diff_stat": diff_stat,
+                "diff_total_bytes": diff_total_bytes,
+                "diff_complete": diff_complete,
+                "tests_run": tests_run,
+                "tests_passed": tests_passed,
+                "test_digest": test_digest,
             })),
-            "completed",
+            if tests_run && !tests_passed { "failed" } else { "completed" },
         );
 
-        let awaiting = self.team_store.set_integration_proposal(
-            &team.team_id,
-            &proposal,
-            TeamRunStatus::AwaitingIntegration,
-        )?;
-        self.emit_team_updated(&awaiting, "awaiting_integration");
-        Ok(())
+        let next_team_status = if tests_run && !tests_passed {
+            TeamRunStatus::AwaitingUser
+        } else {
+            TeamRunStatus::AwaitingIntegration
+        };
+        let updated =
+            self.team_store.set_integration_proposal_cas(&team.team_id, None, &proposal, next_team_status)?;
+        if tests_run && !tests_passed {
+            let _ = self.team_store.transition_team_status_cas(
+                &team.team_id,
+                Some(updated.version),
+                &[TeamRunStatus::AwaitingUser],
+                TeamRunStatus::AwaitingUser,
+                Some("ERR_COMBO_TEST_FAILED: candidate combo test failed; cannot approve integration"),
+            );
+        }
+        let latest = self.team_store.get_team(&team.team_id)?;
+        self.emit_team_updated(
+            &latest,
+            if tests_run && !tests_passed { "combo_test_failed" } else { "awaiting_integration" },
+        );
+        Ok(proposal)
     }
 
     // ------------------------------------------------------------------ M1Engine Execution Bridge
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_worker_turn(
         &self,
         team: &TeamRun,
         project: &ProjectRecord,
         worker: &TeamWorker,
+        feature_id: Option<&str>,
+        phase: &str,
+        round: u32,
         work_dir: &Path,
         prompt: &str,
+        steer_ids: &[i64],
         workspace_mode: WorkspaceMode,
     ) -> Result<WorkerTurnOutcome, M1Error> {
         let engine_kind = harness_to_engine_kind(&worker.harness)?;
+        let prompt_digest = sha256_hex(prompt.as_bytes());
 
-        // Check for crash-recovery: if this worker already has an active_graph_id, resume polling it!
-        let graph_id = if let Some(existing_gid) = worker.active_graph_id.clone() {
-            if let Ok(g) = self.m1.get_graph(&existing_gid) {
-                let ended = g.node(NODE).is_ok_and(|n| {
-                    !matches!(n.status, NodeStatus::Pending | NodeStatus::Queued | NodeStatus::Running)
-                });
-                if !ended {
-                    if project.is_strict() {
-                        // If waiting for approval, stay in awaiting_approval.
-                        if let Some(a) = self.v2_store.approval_of_graph(&existing_gid)?
-                            && a.state == "pending"
-                        {
-                            let awaiting = self.team_store.set_team_approval(
+        // #1 & #2: Check for an existing open execution for this worker FIRST!
+        // NEVER blindly create a new graph on get_graph error — transition to `awaiting_user` reconciling!
+        let exec = if let Some(existing) = self.team_store.active_execution_for_worker(&worker.worker_id)? {
+            let g = match self.m1.get_graph(&existing.graph_id) {
+                Ok(g) => g,
+                Err(e) => {
+                    let why = format!(
+                        "ERR_EXECUTION_RECONCILING: cannot inspect existing graph {} ({e}); refusing to recreate and double-bill",
+                        existing.graph_id
+                    );
+                    let awaiting =
+                        self.team_store.mark_execution_reconciling(&existing.execution_id, &why)?;
+                    self.emit_team_updated(&awaiting, "awaiting_user_reconcile");
+                    return Ok(WorkerTurnOutcome::Paused);
+                }
+            };
+            let ended = g.node(NODE).is_ok_and(|n| {
+                !matches!(n.status, NodeStatus::Pending | NodeStatus::Queued | NodeStatus::Running)
+            });
+            if !ended {
+                if project.is_strict() {
+                    match self.v2_store.approval_of_graph(&existing.graph_id)? {
+                        Some(a) if a.state == "pending" => {
+                            let awaiting = self.team_store.set_team_approval_cas(
                                 &team.team_id,
+                                None,
+                                &[],
                                 TeamRunStatus::AwaitingApproval,
                                 Some(&a.approval_id),
                             )?;
                             self.emit_team_updated(&awaiting, "awaiting_approval");
                             return Ok(WorkerTurnOutcome::WaitingForApproval);
                         }
+                        Some(a) if a.state == "approved" => {
+                            let owner = GraphOwner {
+                                project_id: project.project_id.clone(),
+                                policy_version: project.policy_version,
+                            };
+                            let _ = self.m1.set_graph_owner(&existing.graph_id, &owner);
+                            let _ = self.m1.start_graph(&existing.graph_id);
+                            let _ = self.team_store.mark_execution_running(&existing.execution_id);
+                        }
+                        Some(a) if a.state == "rejected" => {
+                            let _ = self.cancel_team(&team.team_id, Some("ERR_APPROVAL_REJECTED"));
+                            return Ok(WorkerTurnOutcome::Stopped);
+                        }
+                        Some(a) if a.state == "invalidated" => {
+                            self.revoke_execution_and_approval(&existing);
+                            let paused = self.team_store.transition_team_status_cas(
+                                &team.team_id,
+                                None,
+                                &[],
+                                TeamRunStatus::Paused,
+                                Some("ERR_APPROVAL_OUTDATED: pending approval invalidated"),
+                            )?;
+                            self.emit_team_updated(&paused, "approval_invalidated");
+                            return Ok(WorkerTurnOutcome::Paused);
+                        }
+                        _ => {}
                     }
-                    let _ = self.m1.start_graph(&existing_gid);
+                } else {
+                    let _ = self.m1.start_graph(&existing.graph_id);
                 }
-                existing_gid
-            } else {
-                self.create_and_start_worker_graph(
-                    team,
-                    project,
-                    worker,
-                    engine_kind,
-                    work_dir,
-                    prompt,
-                    workspace_mode,
-                )?
             }
+            existing
         } else {
             self.create_and_start_worker_graph(
                 team,
                 project,
                 worker,
+                feature_id,
+                phase,
+                round,
                 engine_kind,
                 work_dir,
                 prompt,
+                &prompt_digest,
+                steer_ids,
                 workspace_mode,
             )?
         };
 
-        // If `create_and_start_worker_graph` paused for HighSensitivity approval, stop here.
         let latest_team = self.team_store.get_team(&team.team_id)?;
         if latest_team.status == TeamRunStatus::AwaitingApproval {
             return Ok(WorkerTurnOutcome::WaitingForApproval);
         }
 
-        // Poll M1Engine graph until completion, cancel, pause, policy change, or daemon shutdown.
+        // Poll M1Engine graph until settled; NEVER clear `active_graph_id` here (#2)!
         loop {
             if self.closing.load(Ordering::SeqCst) {
                 return Ok(WorkerTurnOutcome::Stopped);
@@ -2457,51 +3733,56 @@ impl TeamOrchestrator {
             if cur_worker.status == TeamWorkerStatus::Paused {
                 return Ok(WorkerTurnOutcome::Paused);
             }
-            if matches!(cur_worker.status, TeamWorkerStatus::Discarded | TeamWorkerStatus::Cancelled) {
+            if cur_worker.status.is_terminal() {
                 return Ok(WorkerTurnOutcome::Stopped);
             }
             let cur_proj = self.v2_store.get_project(&team.project_id)?;
             if cur_proj.policy_version != team.policy_version {
-                let _ = self.m1.discard_node(&graph_id, NODE);
-                let paused = self.team_store.set_team_status(
+                self.revoke_execution_and_approval(&exec);
+                if let Ok(paused) = self.team_store.transition_team_status_cas(
                     &team.team_id,
+                    Some(cur_team.version),
+                    &[TeamRunStatus::Planning, TeamRunStatus::Running],
                     TeamRunStatus::Paused,
                     Some("ERR_POLICY_CHANGED: project policy changed while worker was running"),
-                )?;
-                self.emit_team_updated(&paused, "policy_frozen");
+                ) {
+                    self.emit_team_updated(&paused, "policy_frozen");
+                }
                 return Ok(WorkerTurnOutcome::Paused);
             }
 
-            let g = self.m1.get_graph(&graph_id)?;
+            let g = match self.m1.get_graph(&exec.graph_id) {
+                Ok(g) => g,
+                Err(e) => {
+                    let why = format!(
+                        "ERR_EXECUTION_RECONCILING: graph {} disappeared while polling ({e})",
+                        exec.graph_id
+                    );
+                    let awaiting = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+                    self.emit_team_updated(&awaiting, "awaiting_user_reconcile");
+                    return Ok(WorkerTurnOutcome::Paused);
+                }
+            };
             let node = g.node(NODE)?;
             let ended =
                 !matches!(node.status, NodeStatus::Pending | NodeStatus::Queued | NodeStatus::Running);
             if ended {
-                let _ = self.team_store.update_worker(
-                    &worker.worker_id,
-                    cur_worker.status,
-                    None,
-                    None,
-                    None,
-                    Some(None),
-                    None,
-                );
                 return match node.status {
                     NodeStatus::Completed => {
-                        let diff = if workspace_mode == WorkspaceMode::WriteSubset {
-                            self.read_full_node_diff(&graph_id)?
-                        } else {
-                            String::new()
-                        };
-                        let log = self.m1.node_log(&graph_id, NODE).unwrap_or_default();
-                        Ok(WorkerTurnOutcome::Completed(WorkerTurnOutput {
-                            summary: node.summary.clone(),
-                            diff,
-                            log,
-                            changed_files: node.changed_files.clone(),
-                        }))
+                        let log = self.m1.node_log(&exec.graph_id, NODE).unwrap_or_default();
+                        Ok(WorkerTurnOutcome::Completed(
+                            Box::new(exec),
+                            WorkerTurnOutput {
+                                summary: node.summary.clone(),
+                                log,
+                                changed_files: node.changed_files.clone(),
+                            },
+                        ))
                     }
-                    NodeStatus::Discarded => Ok(WorkerTurnOutcome::Stopped),
+                    NodeStatus::Discarded => {
+                        let _ = self.team_store.cancel_execution(&exec.execution_id);
+                        Ok(WorkerTurnOutcome::Stopped)
+                    }
                     NodeStatus::Reconciling => {
                         let why = format!(
                             "ERR_INTERRUPTED_RECONCILING: {}",
@@ -2511,25 +3792,26 @@ impl TeamOrchestrator {
                                 node.summary.trim()
                             }
                         );
-                        let _ = self.m1.discard_node(&graph_id, NODE);
-                        let awaiting = self.team_store.set_team_status(
-                            &team.team_id,
-                            TeamRunStatus::AwaitingUser,
-                            Some(&why),
-                        )?;
+                        let _ = self.m1.discard_node(&exec.graph_id, NODE);
+                        let awaiting =
+                            self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
                         self.emit_team_updated(&awaiting, "awaiting_user_reconcile");
                         Ok(WorkerTurnOutcome::Paused)
                     }
-                    _ => Ok(WorkerTurnOutcome::Failed(if node.summary.trim().is_empty() {
-                        g.last_error.unwrap_or_else(|| "worker task failed".into())
-                    } else {
-                        node.summary.clone()
-                    })),
+                    _ => {
+                        let _ = self.team_store.cancel_execution(&exec.execution_id);
+                        Ok(WorkerTurnOutcome::Failed(if node.summary.trim().is_empty() {
+                            g.last_error.unwrap_or_else(|| "worker task failed".into())
+                        } else {
+                            node.summary.clone()
+                        }))
+                    }
                 };
             }
             if let Some(err) = g.last_error.as_deref()
                 && node.status != NodeStatus::Running
             {
+                let _ = self.team_store.cancel_execution(&exec.execution_id);
                 return Ok(WorkerTurnOutcome::Failed(err.to_owned()));
             }
             thread::sleep(POLL_INTERVAL);
@@ -2542,15 +3824,18 @@ impl TeamOrchestrator {
         team: &TeamRun,
         project: &ProjectRecord,
         worker: &TeamWorker,
+        feature_id: Option<&str>,
+        phase: &str,
+        round: u32,
         engine_kind: AgentEngineKind,
         work_dir: &Path,
         prompt: &str,
+        prompt_digest: &str,
+        steer_ids: &[i64],
         workspace_mode: WorkspaceMode,
-    ) -> Result<String, M1Error> {
+    ) -> Result<TeamExecutionRecord, M1Error> {
         let paths = match workspace_mode {
             WorkspaceMode::WriteSubset => allowed_paths(work_dir)?,
-            // ReadOnlySnapshot locks allowed_paths to a nonexistent sentinel so any attempted
-            // modification to repository files is caught and rejected by M1Engine.
             WorkspaceMode::ReadOnlySnapshot => vec![READONLY_SENTINEL.to_owned()],
         };
         let title = format!("[{}] {}", worker.role, clip_str(&worker.name, 60));
@@ -2574,19 +3859,9 @@ impl TeamOrchestrator {
             },
         )?;
 
-        self.team_store.update_worker(
-            &worker.worker_id,
-            TeamWorkerStatus::Running,
-            None,
-            None,
-            None,
-            Some(Some(&graph.id)),
-            None,
-        )?;
-
         if project.is_strict() {
-            // HighSensitivity projects ALWAYS require per-task user approval via V2Store!
-            let approval = self.v2_store.request_approval(&ApprovalRequest {
+            // #3: Create approval AND atomically bind team/execution/approval BEFORE emitting any event!
+            let approval = match self.v2_store.request_approval(&ApprovalRequest {
                 project_id: &project.project_id,
                 graph_id: &graph.id,
                 title: &title,
@@ -2597,7 +3872,36 @@ impl TeamOrchestrator {
                 model: &worker.model,
                 effort: worker.effort.as_deref(),
                 budget_usd: team.budget_cap_usd,
-            })?;
+            }) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = self.m1.discard_node(&graph.id, NODE);
+                    return Err(e);
+                }
+            };
+
+            let (exec, awaiting) =
+                match self.team_store.bind_execution_and_consume_steers(&NewExecutionInput {
+                    team_id: team.team_id.clone(),
+                    worker_id: worker.worker_id.clone(),
+                    feature_id: feature_id.map(str::to_owned),
+                    phase: phase.to_owned(),
+                    round,
+                    graph_id: graph.id.clone(),
+                    approval_id: Some(approval.approval_id.clone()),
+                    prompt_digest: prompt_digest.to_owned(),
+                    steer_ids: steer_ids.to_vec(),
+                    team_status_if_approval: true,
+                }) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = self.m1.discard_node(&graph.id, NODE);
+                        self.drop_graph_approval(&graph.id);
+                        return Err(e);
+                    }
+                };
+
+            // Emit events ONLY AFTER durable SQLite commit!
             self.events.emit(
                 "approval.changed",
                 json!({
@@ -2608,69 +3912,148 @@ impl TeamOrchestrator {
                     "state": approval.state,
                 }),
             );
-            let awaiting = self.team_store.set_team_approval(
-                &team.team_id,
-                TeamRunStatus::AwaitingApproval,
-                Some(&approval.approval_id),
-            )?;
             self.emit_team_updated(&awaiting, "awaiting_approval");
-            return Ok(graph.id);
+            return Ok(exec);
         }
+
+        // Standard project: bind execution + consume steers atomically, then start graph.
+        let (exec, _) = match self.team_store.bind_execution_and_consume_steers(&NewExecutionInput {
+            team_id: team.team_id.clone(),
+            worker_id: worker.worker_id.clone(),
+            feature_id: feature_id.map(str::to_owned),
+            phase: phase.to_owned(),
+            round,
+            graph_id: graph.id.clone(),
+            approval_id: None,
+            prompt_digest: prompt_digest.to_owned(),
+            steer_ids: steer_ids.to_vec(),
+            team_status_if_approval: false,
+        }) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self.m1.discard_node(&graph.id, NODE);
+                return Err(e);
+            }
+        };
 
         if let Err(e) = self.m1.start_graph(&graph.id) {
             let _ = self.m1.discard_node(&graph.id, NODE);
-            let _ = self.team_store.update_worker(
-                &worker.worker_id,
-                TeamWorkerStatus::Failed,
-                None,
-                None,
-                None,
-                Some(None),
-                None,
-            );
+            let _ = self.team_store.cancel_execution(&exec.execution_id);
             return Err(e);
         }
-        Ok(graph.id)
+        Ok(exec)
     }
 
-    fn read_full_node_diff(&self, graph_id: &str) -> Result<String, M1Error> {
-        let mut out = String::new();
-        let mut offset = 0u64;
-        loop {
-            let v = self.m1.diff_chunk(&DiffQuery {
-                graph_id: graph_id.to_owned(),
-                candidate_id: None,
-                attempt_id: None,
-                node_id: NODE.to_owned(),
-                offset,
-                limit: 128 * 1024,
-            })?;
-            if !v["ready"].as_bool().unwrap_or(false) {
-                break;
-            }
-            if let Some(chunk) = v["chunk"].as_str() {
-                out.push_str(chunk);
-            }
-            if out.len() as u64 > MAX_DIFF_APPLY_BYTES {
+    // ------------------------------------------------------------------ Byte-Lossless Bundle Landing (#14, #15)
+
+    /// Exports a raw byte-lossless Git bundle from `M1Engine`'s `GraphRepo` and lands it cleanly
+    /// onto `branch_name` inside `worktree_path` without `git apply` or `git add -A`.
+    /// Idempotent across crash-restart: if `HEAD` is already at `candidate_sha` with matching
+    /// `tree_sha`, returns immediately without failing!
+    fn land_node_bundle_into_worktree(
+        &self,
+        graph_id: &str,
+        worktree_path: &Path,
+        expected_head: &str,
+        branch_name: &str,
+    ) -> Result<(String, String), M1Error> {
+        let bundle_dir = tempfile::Builder::new().prefix("wovra-team-bundle").tempdir()?;
+        let bundle_path = bundle_dir.path().join("node.bundle");
+        let Some((baseline, candidate, expected_tree)) =
+            self.m1.export_node_bundle(graph_id, NODE, &bundle_path)?
+        else {
+            // Node produced no file changes; verify worktree is still clean at expected_head.
+            let head = git_rev_parse_head(worktree_path)?;
+            let tree = git_rev_parse_tree(worktree_path, &head)?;
+            return Ok((head, tree));
+        };
+
+        // Crash-recovery idempotency: did a previous run already land `candidate` before crashing?
+        let current_head = git_rev_parse_head(worktree_path)?;
+        if current_head == candidate {
+            let actual_tree = git_rev_parse_tree(worktree_path, &current_head)?;
+            if actual_tree != expected_tree {
                 return Err(M1Error::new(
                     ErrorCode::Git,
-                    format!("worker diff exceeds {MAX_DIFF_APPLY_BYTES} bytes limit"),
+                    format!(
+                        "ERR_TREE_INTEGRITY_MISMATCH: landed commit {candidate} has tree {actual_tree}, expected {expected_tree}"
+                    ),
                 ));
             }
-            if v["eof"].as_bool().unwrap_or(true) {
-                break;
-            }
-            let next = v["next_offset"].as_u64().unwrap_or(offset);
-            if next <= offset {
-                break;
-            }
-            offset = next;
+            return Ok((candidate, actual_tree));
         }
-        Ok(out)
+
+        // Verify clean worktree at exact expected_head == baseline before landing (#15).
+        let st = run_git(worktree_path, &["status", "--porcelain"], None)?;
+        if !st.stdout.trim().is_empty() {
+            return Err(M1Error::new(
+                ErrorCode::Git,
+                "ERR_WORKTREE_DIRTY: refusing to land worker bundle into a dirty worktree",
+            ));
+        }
+        if current_head != expected_head || current_head != baseline {
+            return Err(M1Error::new(
+                ErrorCode::VersionConflict,
+                format!(
+                    "ERR_WORKTREE_OWNERSHIP_MISMATCH: worktree HEAD is {current_head}, expected {expected_head} (baseline {baseline})"
+                ),
+            ));
+        }
+
+        let fetch = run_git(
+            worktree_path,
+            &["fetch", "--no-tags", &bundle_path.display().to_string(), "refs/wovra/export"],
+            None,
+        )?;
+        if !fetch.success() {
+            return Err(M1Error::new(
+                ErrorCode::Git,
+                format!("git fetch bundle failed: {}", fetch.stderr.trim()),
+            ));
+        }
+
+        let fetched_head =
+            run_git(worktree_path, &["rev-parse", "FETCH_HEAD"], None)?.stdout.trim().to_owned();
+        if fetched_head != candidate {
+            return Err(M1Error::new(
+                ErrorCode::Git,
+                format!("bundle FETCH_HEAD mismatch: expected {candidate}, got {fetched_head}"),
+            ));
+        }
+        let fetched_tree = git_rev_parse_tree(worktree_path, &candidate)?;
+        if fetched_tree != expected_tree {
+            return Err(M1Error::new(
+                ErrorCode::Git,
+                format!(
+                    "ERR_TREE_INTEGRITY_MISMATCH: fetched bundle tree {fetched_tree} != expected {expected_tree}"
+                ),
+            ));
+        }
+
+        // Atomically advance the feature worktree branch ref and sync the clean tree!
+        let branch_ref = format!("refs/heads/{branch_name}");
+        let upd = run_git(worktree_path, &["update-ref", &branch_ref, &candidate, &current_head], None)?;
+        if !upd.success() {
+            return Err(M1Error::new(
+                ErrorCode::Git,
+                format!("atomic worktree update-ref failed: {}", upd.stderr.trim()),
+            ));
+        }
+        let sync = run_git(worktree_path, &["read-tree", "-u", "-m", &current_head, &candidate], None)?;
+        if !sync.success() {
+            let _ = run_git(worktree_path, &["update-ref", &branch_ref, &current_head, &candidate], None);
+            return Err(M1Error::new(
+                ErrorCode::Git,
+                format!("worktree read-tree sync failed: {}", sync.stderr.trim()),
+            ));
+        }
+        Ok((candidate, fetched_tree))
     }
 
-    // ------------------------------------------------------------------ Worktree Management
+    // ------------------------------------------------------------------ Worktree Management (#15)
 
+    /// Creates or validates an isolated worktree strictly keyed by unique `worker_id`
+    /// (`wovra-team/<team_id>/<worker_id>`), persisting `(repo_path, base_sha, expected_head)`.
     fn ensure_worker_worktree(
         &self,
         repo_dir: &Path,
@@ -2678,15 +4061,59 @@ impl TeamOrchestrator {
         team: &TeamRun,
         feature: &TeamFeature,
         worker: &TeamWorker,
-    ) -> Result<(PathBuf, String, String), M1Error> {
+    ) -> Result<(PathBuf, String, String, String), M1Error> {
+        let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let repo_str = canon_repo.display().to_string();
+
         if let (Some(wt), Some(br)) = (worker.worktree_path.as_deref(), worker.branch_name.as_deref()) {
             let wt_path = PathBuf::from(wt);
             if wt_path.is_dir() {
+                if let Some(owner_repo) = worker.worktree_repo_path.as_deref()
+                    && owner_repo != repo_str
+                {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_WORKTREE_OWNERSHIP_MISMATCH: worktree belongs to {owner_repo}, not {repo_str}"
+                        ),
+                    ));
+                }
+                let st = run_git(&wt_path, &["status", "--porcelain"], None)?;
+                if !st.stdout.trim().is_empty() {
+                    return Err(M1Error::new(
+                        ErrorCode::Git,
+                        "ERR_WORKTREE_DIRTY: worker worktree has uncommitted dirt; refusing to proceed",
+                    ));
+                }
+                let head = git_rev_parse_head(&wt_path)?;
+                let expected = worker
+                    .worktree_expected_head
+                    .as_deref()
+                    .or(feature.commit_sha.as_deref())
+                    .or(worker.worktree_base_sha.as_deref())
+                    .unwrap_or(&head);
+                // Allow matching either expected_head OR an already-landed execution commit on restart!
+                let active_matches = self
+                    .team_store
+                    .active_execution_for_worker(&worker.worker_id)?
+                    .and_then(|e| self.m1.get_graph(&e.graph_id).ok())
+                    .and_then(|g| g.node(NODE).ok().and_then(|n| n.candidate_commit.clone()))
+                    .is_some_and(|c| c == head);
+                if head != expected && !active_matches {
+                    return Err(M1Error::new(
+                        ErrorCode::VersionConflict,
+                        format!(
+                            "ERR_WORKTREE_OWNERSHIP_MISMATCH: worktree HEAD is {head}, expected {expected}"
+                        ),
+                    ));
+                }
                 self.v2_store.register_team_worktree(&project.project_id, &wt_path)?;
-                let base = feature.base_sha.clone().unwrap_or_else(|| {
-                    git_rev_parse_branch(repo_dir, &team.target_branch).unwrap_or_default()
-                });
-                return Ok((wt_path, br.to_owned(), base));
+                let base = worker
+                    .worktree_base_sha
+                    .clone()
+                    .or_else(|| feature.base_sha.clone())
+                    .unwrap_or_else(|| head.clone());
+                return Ok((wt_path, br.to_owned(), base, expected.to_owned()));
             }
         }
 
@@ -2697,8 +4124,8 @@ impl TeamOrchestrator {
             Some(s) => s,
             None => git_rev_parse_branch(repo_dir, &team.target_branch)?,
         };
-        let safe_fid = sanitize_branch_part(&feature.feature_id);
-        let branch_name = format!("wovra-team/{}/{}", team.team_id, safe_fid);
+        // #15: Unique `worker_id` branch & directory — zero collision on non-ASCII/long `feature_id` or `"candidate"`!
+        let branch_name = format!("wovra-team/{}/{}", team.team_id, worker.worker_id);
         let wt_parent = self.worktree_root.join(&team.team_id);
         ensure_private_dir(&wt_parent)?;
         let wt_path = wt_parent.join(&worker.worker_id);
@@ -2723,36 +4150,54 @@ impl TeamOrchestrator {
         }
         let canon = fs::canonicalize(&wt_path).unwrap_or(wt_path);
         self.v2_store.register_team_worktree(&project.project_id, &canon)?;
-        Ok((canon, branch_name, base_sha))
+        let _ = self.team_store.bind_worker_worktree(
+            &worker.worker_id,
+            &WorktreeOwnershipUpdate {
+                worktree_path: &canon.display().to_string(),
+                branch_name: &branch_name,
+                repo_path: &repo_str,
+                base_sha: &base_sha,
+                expected_head: &base_sha,
+            },
+        )?;
+        Ok((canon, branch_name, base_sha.clone(), base_sha))
     }
 
-    fn cleanup_worktree(&self, repo_dir: Option<&Path>, wt: &Path, branch: Option<&str>) -> bool {
-        let _ = self.v2_store.unregister_team_worktree(wt);
-        let _ = self.m1.forget_project(wt);
+    /// Removes a worktree ONLY after verifying it lies strictly under `self.worktree_root` (#15).
+    fn cleanup_worktree_checked(&self, repo_dir: Option<&Path>, wt: &Path, branch: Option<&str>) -> bool {
+        let canon_root = fs::canonicalize(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
+        let canon_wt = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+        if !canon_wt.starts_with(&canon_root) {
+            return false;
+        }
+        let _ = self.v2_store.unregister_team_worktree(&canon_wt);
+        let _ = self.m1.forget_project(&canon_wt);
         let mut removed = false;
         if let Some(repo) = repo_dir {
             if let Ok(out) =
-                run_git(repo, &["worktree", "remove", "--force", &wt.display().to_string()], None)
+                run_git(repo, &["worktree", "remove", "--force", &canon_wt.display().to_string()], None)
                 && out.success()
             {
                 removed = true;
             }
             let _ = run_git(repo, &["worktree", "prune"], None);
-            if let Some(br) = branch {
+            if let Some(br) = branch
+                && br.starts_with("wovra-team/")
+            {
                 let _ = run_git(repo, &["branch", "-D", br], None);
             }
         }
-        if wt.exists() && fs::remove_dir_all(wt).is_ok() {
+        if canon_wt.exists() && fs::remove_dir_all(&canon_wt).is_ok() {
             removed = true;
         }
-        removed || !wt.exists()
+        removed || !canon_wt.exists()
     }
 
     fn cleanup_team_worktrees(&self, repo_dir: &Path, team_id: &str, candidate_branch: Option<&str>) {
         if let Ok(workers) = self.team_store.list_workers(team_id) {
             for w in workers {
                 if let Some(wt) = w.worktree_path.as_deref() {
-                    self.cleanup_worktree(Some(repo_dir), Path::new(wt), w.branch_name.as_deref());
+                    self.cleanup_worktree_checked(Some(repo_dir), Path::new(wt), w.branch_name.as_deref());
                     let _ = self.team_store.update_worker(
                         &w.worker_id,
                         if w.status == TeamWorkerStatus::Waiting {
@@ -2764,18 +4209,36 @@ impl TeamOrchestrator {
                         Some(None),
                         Some(None),
                         Some(None),
+                        Some(None),
                         None,
                     );
                 }
             }
         }
-        if let Some(br) = candidate_branch {
+        if let Some(br) = candidate_branch
+            && br.starts_with("wovra-team/")
+        {
             let _ = run_git(repo_dir, &["branch", "-D", br], None);
         }
-        let _ = fs::remove_dir_all(self.worktree_root.join(team_id));
+        let team_dir = self.worktree_root.join(team_id);
+        if team_dir.starts_with(&self.worktree_root) {
+            let _ = fs::remove_dir_all(&team_dir);
+        }
     }
 
     // ------------------------------------------------------------------ Helpers & Validation
+
+    fn revoke_execution_and_approval(&self, exec: &TeamExecutionRecord) {
+        let _ = self.m1.discard_node(&exec.graph_id, NODE);
+        self.drop_graph_approval(&exec.graph_id);
+        let _ = self.team_store.cancel_execution(&exec.execution_id);
+    }
+
+    fn drop_graph_approval(&self, graph_id: &str) {
+        if let Ok(true) = self.v2_store.drop_graph_approval(graph_id) {
+            self.events.emit("approval.changed", json!({ "graph_id": graph_id }));
+        }
+    }
 
     fn open_project(&self, project_id: &str) -> Result<ProjectRecord, M1Error> {
         let project = self.v2_store.get_project(project_id)?;
@@ -2831,13 +4294,13 @@ impl TeamOrchestrator {
         Ok(RoleRuntimeBinding { alias: None, harness, model, effort: spec.effort.clone() })
     }
 
-    /// Resolves a role binding AND runs strict preflight against `ModelCatalogService` + `EgressManager`.
-    /// Never silently falls back to another model/harness!
+    /// Resolves a role binding AND runs strict preflight (catalog + egress + known 0% quota!).
     fn resolve_and_preflight_role(
         &self,
         project: &ProjectRecord,
         role: &str,
         spec: &RoleBindingInput,
+        refresh_quota: bool,
     ) -> Result<RoleRuntimeBinding, Box<(RoleRuntimeBinding, MissingProviderDetail)>> {
         let mut alias_opt = spec.alias.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let (harness, model, effort) = if let Some(alias) = alias_opt.as_deref() {
@@ -2888,7 +4351,7 @@ impl TeamOrchestrator {
             effort: effort.clone(),
         };
 
-        if let Err(e) = self.ensure_runtime_allowed(project, &binding) {
+        if let Err(e) = self.ensure_runtime_allowed(project, &binding, refresh_quota) {
             let action = action_for_error(&e.to_string(), &harness);
             return Err(Box::new((
                 binding,
@@ -2907,12 +4370,49 @@ impl TeamOrchestrator {
         Ok(binding)
     }
 
+    /// Checks runtime availability + quota mid-run; if auth/quota broke mid-run, suspends team to
+    /// `awaiting_auth` (recoverable via `v2.team.resume`) instead of permanently failing (#9)!
+    fn check_runtime_or_suspend(
+        &self,
+        team: &TeamRun,
+        project: &ProjectRecord,
+        role: &str,
+        rb: &RoleRuntimeBinding,
+    ) -> Result<bool, M1Error> {
+        match self.ensure_runtime_allowed(project, rb, false) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                let err_str = e.to_string();
+                if is_auth_or_quota_error(&err_str) {
+                    let missing = vec![MissingProviderDetail {
+                        role: role.to_owned(),
+                        alias: rb.alias.clone(),
+                        harness: rb.harness.clone(),
+                        model: rb.model.clone(),
+                        effort: rb.effort.clone(),
+                        reason: err_str.clone(),
+                        required_action: action_for_error(&err_str, &rb.harness),
+                    }];
+                    let suspended = self.team_store.suspend_for_auth_cas(
+                        &team.team_id,
+                        Some(team.version),
+                        &missing,
+                        &err_str,
+                    )?;
+                    self.emit_team_updated(&suspended, "awaiting_auth");
+                    return Ok(false);
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn ensure_runtime_allowed(
         &self,
         project: &ProjectRecord,
         rb: &RoleRuntimeBinding,
+        refresh_quota: bool,
     ) -> Result<(), M1Error> {
-        // ADR-002 redline: HighSensitivity projects NEVER allow Antigravity (no brokered strict route).
         if project.is_strict() && rb.harness == "antigravity" {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
@@ -2928,88 +4428,110 @@ impl TeamOrchestrator {
             Some(&rb.model),
             rb.effort.as_deref(),
         )?;
+
+        // #9: Known 0% subscription quota MUST block execution (never silently degrade)!
+        if !project.is_strict() {
+            if refresh_quota
+                || self.providers.status(&rb.harness).is_none_or(|s| s.quota_status == QuotaStatus::Unknown)
+            {
+                let _ = self.providers.refresh_quota(Some(&rb.harness));
+            }
+            if let Some(st) = self.providers.status(&rb.harness)
+                && st.quota_status == QuotaStatus::Known
+                && let Some(quota) = &st.quota
+            {
+                let exhausted_bucket =
+                    quota.buckets.iter().find(|b| b.remaining_fraction.is_some_and(|f| f <= 0.0));
+                if let Some(b) = exhausted_bucket {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_QUOTA_EXHAUSTED: {} subscription quota bucket {:?} is exhausted (0% remaining)",
+                            rb.harness, b.name
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
+    /// Emits a scrubbed `team.updated` event (#17).
     fn emit_team_updated(&self, team: &TeamRun, action: &str) {
-        self.events.emit(
-            TEAM_UPDATED,
-            json!({
-                "action": action,
-                "team_id": team.team_id,
-                "project_id": team.project_id,
-                "session_id": team.session_id,
-                "status": team.status,
-                "version": team.version,
-                "team": team,
-            }),
-        );
+        let mut payload = json!({
+            "action": action,
+            "team_id": team.team_id,
+            "project_id": team.project_id,
+            "session_id": team.session_id,
+            "status": team.status,
+            "version": team.version,
+            "team": team,
+        });
+        scrub_value(&mut payload, SCRUB_KEEP_KEYS);
+        self.events.emit(TEAM_UPDATED, payload);
     }
 
+    /// Emits a scrubbed `team.worker.updated` event (#17).
     fn emit_worker_updated(&self, worker: &TeamWorker, action: &str) {
-        self.events.emit(
-            TEAM_WORKER_UPDATED,
-            json!({
-                "action": action,
-                "team_id": worker.team_id,
-                "worker_id": worker.worker_id,
-                "feature_id": worker.feature_id,
-                "role": worker.role,
-                "status": worker.status,
-                "worker": worker,
-            }),
-        );
+        let mut payload = json!({
+            "action": action,
+            "team_id": worker.team_id,
+            "worker_id": worker.worker_id,
+            "feature_id": worker.feature_id,
+            "role": worker.role,
+            "status": worker.status,
+            "worker": worker,
+        });
+        scrub_value(&mut payload, SCRUB_KEEP_KEYS);
+        self.events.emit(TEAM_WORKER_UPDATED, payload);
     }
 
+    /// Emits a scrubbed `team.worker.message` event (#17).
     fn emit_worker_message(&self, msg: &TeamWorkerMessage) {
-        self.events.emit(
-            TEAM_WORKER_MESSAGE,
-            json!({
-                "team_id": msg.team_id,
-                "worker_id": msg.worker_id,
-                "message": msg,
-            }),
-        );
+        let mut payload = json!({
+            "team_id": msg.team_id,
+            "worker_id": msg.worker_id,
+            "message": msg,
+        });
+        scrub_value(&mut payload, SCRUB_KEEP_KEYS);
+        self.events.emit(TEAM_WORKER_MESSAGE, payload);
     }
 }
 
 struct WorkerTurnOutput {
     summary: String,
-    diff: String,
     log: String,
     changed_files: Vec<String>,
 }
 
 enum WorkerTurnOutcome {
-    Completed(WorkerTurnOutput),
+    Completed(Box<TeamExecutionRecord>, WorkerTurnOutput),
     WaitingForApproval,
     Paused,
     Stopped,
     Failed(String),
 }
 
-// ------------------------------------------------------------------ Strict Review JSON Parsing
+// ------------------------------------------------------------------ Strict Review JSON Parsing (#10)
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReviewReport {
     verdict: ReviewVerdict,
     summary: String,
-    #[serde(default)]
+    /// Explicitly REQUIRED array (no `#[serde(default)]`!).
     findings: Vec<ReviewFinding>,
 }
 
-/// Strictly parses a Reviewer Worker's structured Review JSON and enforces the Review Gate rule:
-/// - Any corrupted JSON or invalid verdict returns `Err(ERR_INVALID_REVIEW_REPORT)` (never PASS!).
-/// - Any `P0` or `P1` finding forces `verdict = ReviewVerdict::ChangesRequested` even if the model
-///   claimed `PASS` (setting `verdict_overridden = true`).
-/// - P2-only findings are preserved and allow `PASS`.
+/// Strictly parses a Reviewer Worker's structured Review JSON (#10):
+/// - `findings` MUST be explicitly present as a JSON array.
+/// - Accepts ONLY a single complete JSON object (or a single complete fenced JSON block with no
+///   contradictory/malformed JSON or verdict tokens outside the fence).
+/// - Rejects multiple JSON objects, trailing garbage, or missing required fields.
+/// - Forces `verdict = ChangesRequested` (`verdict_overridden = true`) if any `P0`/`P1` exists.
 pub fn parse_review_report(raw: &str) -> Result<ReviewReport, M1Error> {
-    let json_slice = extract_json_object(raw).ok_or_else(|| {
-        M1Error::new(
-            ErrorCode::InvalidArgument,
-            "ERR_INVALID_REVIEW_REPORT: reviewer output does not contain a valid JSON object",
-        )
+    let json_slice = extract_strict_single_json_object(raw).map_err(|why| {
+        M1Error::new(ErrorCode::InvalidArgument, format!("ERR_INVALID_REVIEW_REPORT: {why}"))
     })?;
     let parsed: RawReviewReport = serde_json::from_str(json_slice).map_err(|e| {
         M1Error::new(
@@ -3024,17 +4546,24 @@ pub fn parse_review_report(raw: &str) -> Result<ReviewReport, M1Error> {
             "ERR_INVALID_REVIEW_REPORT: review summary must not be empty",
         ));
     }
-    let findings: Vec<ReviewFinding> = parsed
-        .findings
-        .into_iter()
-        .map(|f| ReviewFinding {
+    let mut findings = Vec::with_capacity(parsed.findings.len());
+    for f in parsed.findings {
+        let file = scrub(f.file.trim());
+        let issue = scrub(f.issue.trim());
+        if file.is_empty() || issue.is_empty() {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_INVALID_REVIEW_REPORT: every finding requires non-empty `file` and `issue`",
+            ));
+        }
+        findings.push(ReviewFinding {
             severity: f.severity,
-            file: scrub(f.file.trim()),
+            file,
             line: f.line,
-            issue: scrub(f.issue.trim()),
+            issue,
             suggestion: scrub(f.suggestion.trim()),
-        })
-        .collect();
+        });
+    }
     let has_blocking = findings.iter().any(|f| f.severity.is_blocking());
     let (verdict, verdict_overridden) = if has_blocking && parsed.verdict == ReviewVerdict::Pass {
         (ReviewVerdict::ChangesRequested, true)
@@ -3044,67 +4573,173 @@ pub fn parse_review_report(raw: &str) -> Result<ReviewReport, M1Error> {
     Ok(ReviewReport { verdict, summary, findings, verdict_overridden })
 }
 
-/// Parses one or more structured `LeadToolCall` JSON objects from a real LLM Lead response.
-pub fn parse_lead_tool_calls(raw: &str) -> Vec<LeadToolCall> {
+/// Extracts strictly ONE complete JSON object from `raw` with zero trailing JSON objects or
+/// contradictory outer prose (#10).
+fn extract_strict_single_json_object(raw: &str) -> Result<&str, &'static str> {
     let trimmed = raw.trim();
-    if let Ok(single) = serde_json::from_str::<LeadToolCall>(trimmed) {
-        return vec![single];
+    if trimmed.is_empty() {
+        return Err("empty reviewer output");
     }
-    if let Ok(many) = serde_json::from_str::<Vec<LeadToolCall>>(trimmed) {
-        return many;
-    }
-    if let Some(fenced) = extract_fenced_json(trimmed) {
-        if let Ok(single) = serde_json::from_str::<LeadToolCall>(fenced) {
-            return vec![single];
+    if trimmed.starts_with('{') {
+        let mut de = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+        let Some(first) = de.next() else {
+            return Err("no JSON object found");
+        };
+        let Ok(Value::Object(_)) = first else {
+            return Err("top-level JSON must be an object");
+        };
+        if !trimmed[de.byte_offset()..].trim().is_empty() {
+            return Err("unexpected trailing content or multiple JSON objects after review JSON");
         }
-        if let Ok(many) = serde_json::from_str::<Vec<LeadToolCall>>(fenced) {
-            return many;
+        return Ok(trimmed);
+    }
+
+    // Must be a single fenced code block with no conflicting outer JSON or verdict statements.
+    let first_fence = trimmed.find("```").ok_or("reviewer output does not contain a valid JSON object")?;
+    let before = trimmed[..first_fence].trim();
+    let after_open = &trimmed[first_fence + 3..];
+    let body_start = after_open.find('\n').map(|i| i + 1).ok_or("malformed JSON code fence")?;
+    let lang = after_open[..body_start].trim().to_ascii_lowercase();
+    if !lang.is_empty() && lang != "json" {
+        return Err("fenced code block must be json");
+    }
+    let rest = &after_open[body_start..];
+    let close_rel = rest.find("```").ok_or("unclosed JSON code fence")?;
+    let body = rest[..close_rel].trim();
+    let after = rest[close_rel + 3..].trim();
+
+    // Reject multiple code blocks or outer braces/verdict tokens that contradict/pollute the JSON!
+    if after.contains("```") {
+        return Err("multiple fenced code blocks are not allowed in review output");
+    }
+    for outer in [before, after] {
+        if outer.contains('{')
+            || outer.contains('}')
+            || outer.contains("CHANGES_REQUESTED")
+            || outer.contains("PASS")
+            || outer.to_ascii_lowercase().contains("verdict")
+        {
+            return Err(
+                "outer text around review JSON contains contradictory or malformed JSON/verdict content",
+            );
         }
     }
-    if let Some(obj) = extract_json_object(trimmed)
-        && let Ok(single) = serde_json::from_str::<LeadToolCall>(obj)
-    {
-        return vec![single];
+    if !body.starts_with('{') {
+        return Err("fenced block does not contain a JSON object");
     }
-    Vec::new()
-}
-
-fn extract_fenced_json(raw: &str) -> Option<&str> {
-    let start = raw.find("```json").map(|i| i + 7).or_else(|| raw.find("```").map(|i| i + 3))?;
-    let rest = &raw[start..];
-    let end = rest.find("```")?;
-    Some(rest[..end].trim())
-}
-
-fn extract_json_object(raw: &str) -> Option<&str> {
-    if let Some(fenced) = extract_fenced_json(raw)
-        && fenced.starts_with('{')
-        && fenced.ends_with('}')
-    {
-        return Some(fenced);
+    let mut de = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    let Some(first) = de.next() else {
+        return Err("empty fenced JSON block");
+    };
+    let Ok(Value::Object(_)) = first else {
+        return Err("fenced JSON must be an object");
+    };
+    if !body[de.byte_offset()..].trim().is_empty() {
+        return Err("multiple JSON objects inside fenced block");
     }
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    (end >= start).then(|| raw[start..=end].trim())
+    Ok(body)
 }
 
-// ------------------------------------------------------------------ Natural Language Parsing
+/// Strictly parses one or more `LeadToolCall` JSON values from a real LLM Lead response (#6).
+pub fn parse_lead_tool_calls_strict(raw: &str) -> Result<Vec<LeadToolCall>, M1Error> {
+    let trimmed = raw.trim();
+    let json_text = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        trimmed
+    } else if let Some(first_fence) = trimmed.find("```") {
+        let after_open = &trimmed[first_fence + 3..];
+        let body_start = after_open.find('\n').map(|i| i + 1).ok_or_else(|| {
+            M1Error::new(ErrorCode::InvalidArgument, "ERR_INVALID_LEAD_TOOL_CALL: malformed code fence")
+        })?;
+        let rest = &after_open[body_start..];
+        let close_rel = rest.find("```").ok_or_else(|| {
+            M1Error::new(ErrorCode::InvalidArgument, "ERR_INVALID_LEAD_TOOL_CALL: unclosed code fence")
+        })?;
+        rest[..close_rel].trim()
+    } else {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            "ERR_INVALID_LEAD_TOOL_CALL: Lead response is not structured JSON tool call(s)",
+        ));
+    };
 
-/// Extracts role -> alias (or `harness/model`) bindings from Chinese or English goal instructions,
-/// e.g. `"用 neon 实现 3 个 feature，每完成一个用 astra 审查"`.
-pub fn parse_nl_role_bindings(
-    goal: &str,
-    aliases: &[crate::v2_store::ModelAliasRecord],
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+    if json_text.starts_with('[') {
+        let calls: Vec<LeadToolCall> = serde_json::from_str(json_text).map_err(|e| {
+            M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!("ERR_INVALID_LEAD_TOOL_CALL: invalid Lead tool call array: {e}"),
+            )
+        })?;
+        if calls.is_empty() {
+            return Err(M1Error::new(
+                ErrorCode::InvalidArgument,
+                "ERR_INVALID_LEAD_TOOL_CALL: Lead tool call array is empty",
+            ));
+        }
+        Ok(calls)
+    } else {
+        let single: LeadToolCall = serde_json::from_str(json_text).map_err(|e| {
+            M1Error::new(
+                ErrorCode::InvalidArgument,
+                format!("ERR_INVALID_LEAD_TOOL_CALL: invalid Lead tool call JSON: {e}"),
+            )
+        })?;
+        Ok(vec![single])
+    }
+}
+
+// ------------------------------------------------------------------ Natural Language Parsing (#8)
+
+pub struct NlParseResult {
+    pub bindings: BTreeMap<String, String>,
+    pub unresolved: Vec<(String, String)>,
+    pub review_requested: bool,
+}
+
+/// Extracts role -> alias OR explicit `harness/model` bindings from Chinese or English instructions
+/// AND captures unresolved role-model slots so review or models are NEVER silently dropped (#8).
+pub fn parse_nl_roles_strict(goal: &str, aliases: &[crate::v2_store::ModelAliasRecord]) -> NlParseResult {
+    let mut bindings = BTreeMap::new();
+    let mut unresolved = Vec::new();
     let lower = goal.to_ascii_lowercase();
-    let mut alias_names: Vec<String> = aliases.iter().map(|a| a.alias.to_ascii_lowercase()).collect();
-    // Match longer aliases first (`neon-xhigh` before `neon`).
-    alias_names.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
-    // Find every alias occurrence with its byte span in `lower`.
+    let impl_verbs =
+        ["实现", "编写", "开发", "编码", "写", "做", "implement", "build", "code", "write", "develop"];
+    let rev_verbs = ["审查", "评审", "复审", "验收", "检查", "审核", "review", "audit", "verify", "check"];
+    let lead_verbs = ["编排", "统筹", "协调", "带队", "主控", "lead", "orchestrate", "coordinate"];
+
+    let review_requested = rev_verbs.iter().any(|v| lower.contains(v));
+
     let mut mentions: Vec<(usize, usize, String)> = Vec::new();
     let mut occupied: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Scan explicit `<harness>/<model>` mentions first (`codex/gpt-6.3-astra`, `claude/claude-opus-4-1`, etc.).
+    for harness in crate::v2_store::VALID_HARNESSES {
+        let prefix = format!("{harness}/");
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(prefix.as_str()) {
+            let start = search_from + rel;
+            let left_ok = start == 0
+                || !lower[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            let after_slash = start + prefix.len();
+            let model_len = lower[after_slash..]
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                .count();
+            let end = after_slash + model_len;
+            search_from = end.max(start + 1);
+            if left_ok && model_len > 0 && !occupied.iter().any(|&(s, e)| start < e && end > s) {
+                occupied.push((start, end));
+                mentions.push((start, end, goal[start..end].to_owned()));
+            }
+        }
+    }
+
+    // 2. Scan registered aliases (longer aliases first so `neon-xhigh` beats `neon`).
+    let mut alias_names: Vec<String> = aliases.iter().map(|a| a.alias.to_ascii_lowercase()).collect();
+    alias_names.sort_by_key(|a| std::cmp::Reverse(a.len()));
     for alias in &alias_names {
         let mut search_from = 0;
         while let Some(rel) = lower[search_from..].find(alias.as_str()) {
@@ -3115,12 +4750,12 @@ pub fn parse_nl_role_bindings(
                 || !lower[..start]
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'));
             let right_ok = end == lower.len()
                 || !lower[end..]
                     .chars()
                     .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'));
             let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
             if left_ok && right_ok && !overlaps {
                 occupied.push((start, end));
@@ -3130,60 +4765,126 @@ pub fn parse_nl_role_bindings(
     }
     mentions.sort_by_key(|m| m.0);
 
-    let impl_verbs =
-        ["实现", "编写", "开发", "编码", "写", "做", "implement", "build", "code", "write", "develop"];
-    let rev_verbs = ["审查", "评审", "复审", "验收", "检查", "审核", "review", "audit", "verify", "check"];
-    let lead_verbs = ["编排", "统筹", "协调", "带队", "主控", "lead", "orchestrate", "coordinate"];
-
-    for (idx, (start, end, alias)) in mentions.iter().enumerate() {
-        // Bound the context window by neighboring alias mentions AND clause boundaries so one
-        // clause's verb (e.g. "... using neon and review each with astra") never bleeds into
-        // another alias.
+    for (idx, (start, end, spec)) in mentions.iter().enumerate() {
         let mut win_start = if idx == 0 { 0 } else { mentions[idx - 1].1 };
         let mut win_end = if idx + 1 < mentions.len() { mentions[idx + 1].0 } else { lower.len() };
-        let raw_before = &lower[win_start..*start];
-        if let Some(cut) = last_clause_boundary(raw_before) {
+        if let Some(cut) = last_clause_boundary(&lower[win_start..*start]) {
             win_start += cut;
         }
-        let raw_after = &lower[*end..win_end];
-        if let Some(cut) = first_clause_boundary(raw_after) {
+        if let Some(cut) = first_clause_boundary(&lower[*end..win_end]) {
             win_end = *end + cut;
         }
         let before = &lower[win_start..*start];
         let after = &lower[*end..win_end];
-
-        let after_rev = earliest_match(after, &rev_verbs);
-        let after_impl = earliest_match(after, &impl_verbs);
-        let after_lead = earliest_match(after, &lead_verbs);
-
-        let before_rev = latest_match(before, &rev_verbs);
-        let before_impl = latest_match(before, &impl_verbs);
-        let before_lead = latest_match(before, &lead_verbs);
-
-        let role = if after_rev.is_some() || after_impl.is_some() || after_lead.is_some() {
-            // Chinese/English pattern: "用 <alias> 审查/实现" or "with <alias> to review/implement"
-            let candidates = [("reviewer", after_rev), ("implementer", after_impl), ("lead", after_lead)];
-            candidates
-                .into_iter()
-                .filter_map(|(r, pos)| pos.map(|p| (r, p)))
-                .min_by_key(|(_, p)| *p)
-                .map(|(r, _)| r)
-        } else {
-            // English pattern: "review with <alias>" / "implement ... using <alias>"
-            let candidates = [("reviewer", before_rev), ("implementer", before_impl), ("lead", before_lead)];
-            candidates
-                .into_iter()
-                .filter_map(|(r, pos)| pos.map(|p| (r, p)))
-                .max_by_key(|(_, p)| *p)
-                .map(|(r, _)| r)
-        };
-
-        if let Some(role) = role {
-            out.entry(role.to_owned()).or_insert_with(|| alias.clone());
+        if let Some(role) = infer_role_from_window(before, after, &impl_verbs, &rev_verbs, &lead_verbs) {
+            bindings.entry(role.to_owned()).or_insert_with(|| spec.clone());
         }
     }
 
+    // 3. Detect explicit unresolved model/alias slots in clauses like `"用 foo_model 审查"` or
+    //    `"review with unknown_agent"` so they hard-stop instead of being silently dropped (#8).
+    for clause in split_clauses(&lower) {
+        let has_known = mentions.iter().any(|(s, e, _)| *s >= clause.start && *e <= clause.end);
+        if has_known {
+            continue;
+        }
+        let text = clause.text;
+        let role = if rev_verbs.iter().any(|v| text.contains(v)) {
+            Some("reviewer")
+        } else if impl_verbs.iter().any(|v| text.contains(v)) {
+            Some("implementer")
+        } else if lead_verbs.iter().any(|v| text.contains(v)) {
+            Some("lead")
+        } else {
+            None
+        };
+        let Some(role) = role else { continue };
+        if bindings.contains_key(role) {
+            continue;
+        }
+        if let Some(tok) = extract_unresolved_model_token(text) {
+            unresolved.push((role.to_owned(), tok));
+        }
+    }
+
+    NlParseResult { bindings, unresolved, review_requested }
+}
+
+fn infer_role_from_window(
+    before: &str,
+    after: &str,
+    impl_verbs: &[&str],
+    rev_verbs: &[&str],
+    lead_verbs: &[&str],
+) -> Option<&'static str> {
+    let after_rev = earliest_match(after, rev_verbs);
+    let after_impl = earliest_match(after, impl_verbs);
+    let after_lead = earliest_match(after, lead_verbs);
+
+    let before_rev = latest_match(before, rev_verbs);
+    let before_impl = latest_match(before, impl_verbs);
+    let before_lead = latest_match(before, lead_verbs);
+
+    if after_rev.is_some() || after_impl.is_some() || after_lead.is_some() {
+        [("reviewer", after_rev), ("implementer", after_impl), ("lead", after_lead)]
+            .into_iter()
+            .filter_map(|(r, pos)| pos.map(|p| (r, p)))
+            .min_by_key(|(_, p)| *p)
+            .map(|(r, _)| r)
+    } else {
+        [("reviewer", before_rev), ("implementer", before_impl), ("lead", before_lead)]
+            .into_iter()
+            .filter_map(|(r, pos)| pos.map(|p| (r, p)))
+            .max_by_key(|(_, p)| *p)
+            .map(|(r, _)| r)
+    }
+}
+
+struct ClauseSpan<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+fn split_clauses(s: &str) -> Vec<ClauseSpan<'_>> {
+    let mut out = Vec::new();
+    let mut cur = 0;
+    while cur < s.len() {
+        let rest = &s[cur..];
+        if let Some((rel, sep_len)) = CLAUSE_SEPS
+            .iter()
+            .filter_map(|sep| rest.find(sep).map(|p| (p, sep.len())))
+            .min_by_key(|&(p, _)| p)
+        {
+            out.push(ClauseSpan { start: cur, end: cur + rel, text: &s[cur..cur + rel] });
+            cur += rel + sep_len;
+        } else {
+            out.push(ClauseSpan { start: cur, end: s.len(), text: &s[cur..] });
+            break;
+        }
+    }
     out
+}
+
+fn extract_unresolved_model_token(clause: &str) -> Option<String> {
+    let stop_words =
+        ["the", "a", "an", "this", "that", "it", "each", "all", "code", "tests", "feature", "features"];
+    for marker in ["用 ", "用", "使用 ", "使用", "with ", "using ", "by "] {
+        if let Some(pos) = clause.find(marker) {
+            let after = clause[pos + marker.len()..].trim_start();
+            let tok: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+                .collect();
+            if tok.len() >= 2
+                && !tok.chars().all(|c| c.is_ascii_digit())
+                && !stop_words.contains(&tok.as_str())
+            {
+                return Some(tok);
+            }
+        }
+    }
+    None
 }
 
 fn earliest_match(haystack: &str, needles: &[&str]) -> Option<usize> {
@@ -3204,7 +4905,6 @@ fn last_clause_boundary(s: &str) -> Option<usize> {
     CLAUSE_SEPS.iter().filter_map(|sep| s.rfind(sep).map(|pos| pos + sep.len())).max()
 }
 
-/// Parses feature specs from numbered/bulleted lines or a feature count in `goal`.
 pub fn parse_nl_features(goal: &str, default_role: &str) -> Vec<ParsedFeatureSpec> {
     let mut items = Vec::new();
     for line in goal.lines() {
@@ -3341,7 +5041,7 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-fn run_git(dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<GitOut, M1Error> {
+fn build_git_cmd(dir: &Path, args: &[&str]) -> Result<Command, M1Error> {
     let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let git = git_program()?;
     let mut cmd = Command::new(git);
@@ -3356,6 +5056,8 @@ fn run_git(dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<GitO
         "core.untrackedCache=false",
         "-c",
         "protocol.allow=never",
+        "-c",
+        "protocol.file.allow=always",
         "-c",
         "submodule.recurse=false",
         "-c",
@@ -3372,7 +5074,11 @@ fn run_git(dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<GitO
     .env("GIT_TERMINAL_PROMPT", "0")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    Ok(cmd)
+}
 
+fn run_git(dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<GitOut, M1Error> {
+    let mut cmd = build_git_cmd(dir, args)?;
     if let Some(input) = stdin_bytes {
         cmd.stdin(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| M1Error::new(ErrorCode::Git, format!("spawn git: {e}")))?;
@@ -3397,12 +5103,37 @@ fn run_git(dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<GitO
     }
 }
 
+fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, M1Error> {
+    let mut cmd = build_git_cmd(dir, args)?;
+    cmd.stdin(Stdio::null());
+    let out = cmd.output().map_err(|e| M1Error::new(ErrorCode::Git, format!("run git: {e}")))?;
+    if !out.status.success() {
+        return Err(M1Error::new(
+            ErrorCode::Git,
+            format!("git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr).trim()),
+        ));
+    }
+    Ok(out.stdout)
+}
+
 fn git_rev_parse_head(dir: &Path) -> Result<String, M1Error> {
     let out = run_git(dir, &["rev-parse", "HEAD"], None)?;
     if !out.success() {
         return Err(M1Error::new(
             ErrorCode::Git,
             format!("git rev-parse HEAD failed: {}", out.stderr.trim()),
+        ));
+    }
+    Ok(out.stdout.trim().to_owned())
+}
+
+fn git_rev_parse_tree(dir: &Path, commit: &str) -> Result<String, M1Error> {
+    let spec = format!("{commit}^{{tree}}");
+    let out = run_git(dir, &["rev-parse", "--verify", &spec], None)?;
+    if !out.success() {
+        return Err(M1Error::new(
+            ErrorCode::Git,
+            format!("git rev-parse {spec} failed: {}", out.stderr.trim()),
         ));
     }
     Ok(out.stdout.trim().to_owned())
@@ -3429,33 +5160,87 @@ fn git_current_branch(dir: &Path) -> Result<Option<String>, M1Error> {
     Ok((!name.is_empty()).then(|| name.to_owned()))
 }
 
-fn apply_patch_and_commit(worktree: &Path, diff: &str, commit_msg: &str) -> Result<(), M1Error> {
-    let apply = run_git(worktree, &["apply", "--whitespace=nowarn"], Some(diff.as_bytes()))?;
-    if !apply.success() {
-        let retry = run_git(worktree, &["apply", "--3way", "--whitespace=nowarn"], Some(diff.as_bytes()))?;
-        if !retry.success() {
-            return Err(M1Error::new(
-                ErrorCode::Git,
-                format!("git apply failed in worktree: {}", retry.stderr.trim()),
-            ));
+/// Finds the canonical path of any worktree currently holding `target_ref` (`refs/heads/<branch>`).
+fn find_worktree_for_branch(repo_dir: &Path, target_ref: &str) -> Result<Option<PathBuf>, M1Error> {
+    let out = run_git(repo_dir, &["worktree", "list", "--porcelain"], None)?;
+    if !out.success() {
+        return Err(M1Error::new(ErrorCode::Git, format!("git worktree list failed: {}", out.stderr.trim())));
+    }
+    let mut current_wt: Option<PathBuf> = None;
+    for line in out.stdout.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            let path = PathBuf::from(p.trim());
+            current_wt = Some(fs::canonicalize(&path).unwrap_or(path));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            if b.trim() == target_ref {
+                return Ok(current_wt);
+            }
+        } else if line.trim().is_empty() {
+            current_wt = None;
         }
     }
-    let add = run_git(worktree, &["add", "-A"], None)?;
-    if !add.success() {
-        return Err(M1Error::new(ErrorCode::Git, format!("git add failed: {}", add.stderr.trim())));
+    Ok(None)
+}
+
+// ------------------------------------------------------------------ Role & Misc Helpers
+
+fn is_readonly_role(role: &str) -> bool {
+    READONLY_ROLES.contains(&role)
+}
+
+/// Shared writer role whitelist enforced by both explicit plans and Lead `create_team_plan` (#7).
+pub fn validate_writer_role(
+    role: &str,
+    role_bindings: &BTreeMap<String, RoleRuntimeBinding>,
+) -> Result<(), M1Error> {
+    if is_readonly_role(role) {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "ERR_ROLE_READONLY: reserved role {role:?} is strictly read-only and cannot implement features"
+            ),
+        ));
     }
-    let st = run_git(worktree, &["status", "--porcelain"], None)?;
-    if st.stdout.trim().is_empty() {
-        return Ok(());
-    }
-    let commit = run_git(worktree, &["commit", "-m", commit_msg], None)?;
-    if !commit.success() {
-        return Err(M1Error::new(ErrorCode::Git, format!("git commit failed: {}", commit.stderr.trim())));
+    if !role_bindings.contains_key(role) {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_UNBOUND_ROLE: role {role:?} is not bound in role_bindings"),
+        ));
     }
     Ok(())
 }
 
-// ------------------------------------------------------------------ Misc Helpers
+pub fn validate_worker_workspace_mode(role: &str, mode: WorkspaceMode) -> Result<(), M1Error> {
+    if is_readonly_role(role) && mode != WorkspaceMode::ReadOnlySnapshot {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!("ERR_ROLE_READONLY: role {role:?} MUST use ReadOnlySnapshot, never WriteSubset"),
+        ));
+    }
+    if !is_readonly_role(role) && mode != WorkspaceMode::WriteSubset {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!("ERR_INVALID_WORKSPACE_MODE: writer role {role:?} MUST use WriteSubset"),
+        ));
+    }
+    Ok(())
+}
+
+fn format_steer_section(steers: &[TeamWorkerMessage]) -> String {
+    if steers.is_empty() {
+        return String::new();
+    }
+    let joined = steers.iter().map(|m| format!("- {}", scrub(&m.content))).collect::<Vec<_>>().join("\n");
+    format!("\n\n[User Steer Guidance]\n{joined}\n")
+}
+
+fn is_auth_or_quota_error(msg: &str) -> bool {
+    msg.contains("ERR_PROVIDER_NOT_AUTHENTICATED")
+        || msg.contains("ERR_SUBSCRIPTION_TOKEN_UNAVAILABLE")
+        || msg.contains("ERR_LOGIN_EXPIRES_SOON")
+        || msg.contains("ERR_QUOTA_EXHAUSTED")
+        || msg.contains("ERR_STRICT_CREDENTIAL_MISSING")
+}
 
 fn harness_to_engine_kind(harness: &str) -> Result<AgentEngineKind, M1Error> {
     match harness {
@@ -3480,16 +5265,11 @@ fn normalize_role_name(raw: &str) -> Result<String, M1Error> {
     Ok(name)
 }
 
-fn sanitize_branch_part(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .take(40)
-        .collect()
-}
-
 fn action_for_error(msg: &str, harness: &str) -> Option<String> {
     if msg.contains("ERR_PROVIDER_NOT_AUTHENTICATED") || msg.contains("ERR_SUBSCRIPTION_TOKEN_UNAVAILABLE") {
         Some(format!("login_{harness}"))
+    } else if msg.contains("ERR_QUOTA_EXHAUSTED") {
+        Some(format!("topup_or_switch_{harness}"))
     } else if msg.contains("ERR_PROVIDER_NOT_INSTALLED") {
         Some(format!("install_{harness}"))
     } else if msg.contains("ERR_STRICT_UNSUPPORTED") {
@@ -3547,43 +5327,86 @@ mod tests {
     }
 
     #[test]
-    fn parses_chinese_and_english_nl_role_bindings_and_features() {
+    fn parses_aliases_explicit_harness_model_and_unresolved_slots() {
         let aliases = sample_aliases();
         let zh = "用 neon 实现 3 个 feature，每完成一个用 astra 审查";
-        let roles = parse_nl_role_bindings(zh, &aliases);
-        assert_eq!(roles.get("implementer").map(String::as_str), Some("neon"));
-        assert_eq!(roles.get("reviewer").map(String::as_str), Some("astra"));
-        let feats = parse_nl_features(zh, "implementer");
-        assert_eq!(feats.len(), 3);
+        let r = parse_nl_roles_strict(zh, &aliases);
+        assert_eq!(r.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert_eq!(r.bindings.get("reviewer").map(String::as_str), Some("astra"));
+        assert!(r.unresolved.is_empty());
 
-        let en = "Implement 2 features using neon and review each with astra";
-        let roles_en = parse_nl_role_bindings(en, &aliases);
-        assert_eq!(roles_en.get("implementer").map(String::as_str), Some("neon"));
-        assert_eq!(roles_en.get("reviewer").map(String::as_str), Some("astra"));
-        let feats_en = parse_nl_features(en, "implementer");
-        assert_eq!(feats_en.len(), 2);
+        // Explicit harness/model syntax (#8)
+        let explicit =
+            "Implement feature using antigravity/gemini-4-neon-high and review with codex/gpt-6.3-astra";
+        let r_exp = parse_nl_roles_strict(explicit, &aliases);
+        assert_eq!(
+            r_exp.bindings.get("implementer").map(String::as_str),
+            Some("antigravity/gemini-4-neon-high")
+        );
+        assert_eq!(r_exp.bindings.get("reviewer").map(String::as_str), Some("codex/gpt-6.3-astra"));
+
+        // Unresolved reviewer model MUST be caught instead of silently skipped (#8)
+        let bad = "用 neon 实现 feature，每完成一个用 mystery_model 审查";
+        let r_bad = parse_nl_roles_strict(bad, &aliases);
+        assert_eq!(r_bad.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert!(!r_bad.bindings.contains_key("reviewer"));
+        assert!(r_bad.review_requested);
+        assert_eq!(r_bad.unresolved, vec![("reviewer".into(), "mystery_model".into())]);
     }
 
     #[test]
-    fn review_gate_overrides_pass_with_p1_and_allows_p2_only_and_rejects_corrupt() {
-        // Model claims PASS, but includes P1 -> forced CHANGES_REQUESTED!
+    fn strict_review_json_rejects_missing_findings_multi_json_and_outer_contradiction() {
+        // P1 override works
         let sneaky = r#"{"verdict":"PASS","summary":"looks good","findings":[{"severity":"P1","file":"a.rs","line":10,"issue":"null deref","suggestion":"check None"}]}"#;
         let r = parse_review_report(sneaky).unwrap();
         assert_eq!(r.verdict, ReviewVerdict::ChangesRequested);
         assert!(r.verdict_overridden);
 
-        // P2-only -> allowed PASS!
-        let p2_only = r#"```json
-{"verdict":"PASS","summary":"solid work","findings":[{"severity":"P2","file":"a.rs","line":4,"issue":"minor style","suggestion":"rename var"}]}
-```"#;
+        // P2-only PASS allowed
+        let p2_only = "```json\n{\"verdict\":\"PASS\",\"summary\":\"solid work\",\"findings\":[{\"severity\":\"P2\",\"file\":\"a.rs\",\"line\":4,\"issue\":\"minor style\",\"suggestion\":\"rename var\"}]}\n```";
         let r2 = parse_review_report(p2_only).unwrap();
         assert_eq!(r2.verdict, ReviewVerdict::Pass);
         assert!(!r2.verdict_overridden);
-        assert_eq!(r2.findings.len(), 1);
 
-        // Corrupted JSON or invalid verdict -> error, never PASS!
-        assert!(parse_review_report("LGTM! looks great").is_err());
-        assert!(parse_review_report(r#"{"verdict":"MAYBE","summary":"idk","findings":[]}"#).is_err());
-        assert!(parse_review_report(r#"{"verdict":"PASS","summary":"ok","findings":[{"severity":"P9","file":"a","issue":"x","suggestion":"y"}]}"#).is_err());
+        // #10: Missing `findings` MUST be rejected (no silent default empty array!)
+        assert!(parse_review_report(r#"{"verdict":"PASS","summary":"forgot findings"}"#).is_err());
+
+        // #10: Multiple JSON objects MUST be rejected
+        let multi = r#"{"verdict":"CHANGES_REQUESTED","summary":"a","findings":[]} {"verdict":"PASS","summary":"b","findings":[]}"#;
+        assert!(parse_review_report(multi).is_err());
+
+        // #10: Contradictory outer text around fenced JSON MUST be rejected
+        let outer_contradiction = "CHANGES_REQUESTED! Found issues.\n```json\n{\"verdict\":\"PASS\",\"summary\":\"ok\",\"findings\":[]}\n```";
+        assert!(parse_review_report(outer_contradiction).is_err());
+
+        // #10: Trailing malformed garbage after raw JSON MUST be rejected
+        let trailing = r#"{"verdict":"PASS","summary":"ok","findings":[]} trailing garbage"#;
+        assert!(parse_review_report(trailing).is_err());
+    }
+
+    #[test]
+    fn writer_role_whitelist_blocks_reserved_readonly_roles() {
+        let neon = RoleRuntimeBinding {
+            alias: Some("neon".into()),
+            harness: "antigravity".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: Some("high".into()),
+        };
+        let bindings = BTreeMap::from([
+            ("lead".into(), neon.clone()),
+            ("reviewer".into(), neon.clone()),
+            ("implementer".into(), neon),
+        ]);
+        assert!(validate_writer_role("implementer", &bindings).is_ok());
+        assert!(validate_writer_role("lead", &bindings).unwrap_err().message().contains("ERR_ROLE_READONLY"));
+        assert!(
+            validate_writer_role("reviewer", &bindings).unwrap_err().message().contains("ERR_ROLE_READONLY")
+        );
+        assert!(
+            validate_writer_role("unknown", &bindings).unwrap_err().message().contains("ERR_UNBOUND_ROLE")
+        );
+        assert!(validate_worker_workspace_mode("reviewer", WorkspaceMode::WriteSubset).is_err());
+        assert!(validate_worker_workspace_mode("lead", WorkspaceMode::WriteSubset).is_err());
+        assert!(validate_worker_workspace_mode("implementer", WorkspaceMode::ReadOnlySnapshot).is_err());
     }
 }

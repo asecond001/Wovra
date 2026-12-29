@@ -491,6 +491,12 @@ impl DaemonState {
         self.m3.set_merge_stage_hook_for_test(hook);
     }
 
+    /// Test-only helper to inject a deterministic stage hook in `TeamOrchestrator` (`before_git_cas`,
+    /// `after_git_cas`, `after_bundle_landed`, `after_model_completed`).
+    pub fn set_team_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
+        self.v2.set_team_stage_hook_for_test(hook);
+    }
+
     fn next_conn_id(&self) -> u64 {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
     }
