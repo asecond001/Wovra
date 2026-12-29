@@ -94,6 +94,7 @@ const LEGACY_RESTORE_DISABLED: &str = "ConfirmIsolation is gone. Record isolatio
 mod home_relay;
 
 use home_relay::ConfiguredHomeRelay;
+pub use home_relay::{PairedDeviceDetails, RelayLinkState, RelayLinkStatus};
 
 /// Explicit session access scope (empty `Only` NEVER escalates to `All`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,7 +672,8 @@ impl HomeRuntime {
         Ok(invite)
     }
 
-    async fn create_configured_invite(&self, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
+    /// A v2 invite that also leads through the configured relay, once that knows the ticket.
+    pub async fn create_configured_invite(&self, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
         let Some(relay) = self.configured_relay.as_ref() else {
             return self.create_invite_v2(ttl_secs, None);
         };

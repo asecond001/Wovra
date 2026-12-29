@@ -573,6 +573,8 @@ struct MuxState {
     total_buffered_bytes: usize,
     /// Timestamp of last received or sent activity.
     last_activity: Instant,
+    /// When the peer was last heard from, unlike `last_activity`, which also counts sending.
+    last_received: Instant,
     /// Connection start timestamp (for optional stop-line abort).
     started_at: Instant,
     /// Set to true when the underlying WebSocket closes or aborts.
@@ -583,6 +585,12 @@ struct MuxState {
 }
 
 impl MuxState {
+    fn heard_from_peer(&mut self) {
+        let now = Instant::now();
+        self.last_activity = now;
+        self.last_received = now;
+    }
+
     fn queue_orphan_rst(
         &mut self,
         stream_id: u32,
@@ -813,6 +821,7 @@ impl MuxSession {
                 in_flight_data_bytes: 0,
                 total_buffered_bytes: 0,
                 last_activity: now,
+                last_received: now,
                 started_at: now,
                 closed: false,
                 sink_error: None,
@@ -1063,6 +1072,11 @@ impl MuxSession {
 
     pub fn is_closed(&self) -> bool {
         self.shared.lock_state().closed
+    }
+
+    /// How long ago the peer sent anything, including the answer to a `Ping`.
+    pub fn silent_for(&self) -> Duration {
+        self.shared.lock_state().last_received.elapsed()
     }
 
     /// Gracefully shut down the mux session and its background tasks.
@@ -1728,7 +1742,7 @@ async fn run_reader_loop<S>(
             Message::Binary(b) => b,
             Message::Close(_) => break,
             Message::Ping(_) | Message::Pong(_) => {
-                shared.lock_state().last_activity = Instant::now();
+                shared.lock_state().heard_from_peer();
                 continue;
             }
             Message::Text(_) | Message::Frame(_) => break,
@@ -1739,7 +1753,7 @@ async fn run_reader_loop<S>(
             Err(_) => break,
         };
 
-        shared.lock_state().last_activity = Instant::now();
+        shared.lock_state().heard_from_peer();
 
         match frame {
             Frame::Open { stream_id, stream_gen, initial_window, meta } => {

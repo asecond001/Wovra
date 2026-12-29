@@ -2164,6 +2164,16 @@ impl HomeDb {
         Ok(())
     }
 
+    /// Which device holds which route ticket, without the tickets themselves.
+    pub fn relay_device_tickets(&self) -> Result<Vec<(String, String)>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT device_id, ticket_id FROM home_relay_ticket
+             WHERE home_id = ?1 AND device_id IS NOT NULL ORDER BY device_id, ticket_id",
+        )?;
+        let rows = statement.query_map([&self.state.ws().home_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn relay_ticket_snapshot(&self) -> Result<(Vec<String>, Vec<String>)> {
         let mut statement = self.conn.prepare_cached(
             "SELECT ticket_id, device_id, body FROM home_relay_ticket WHERE home_id = ?1 ORDER BY ticket_id",

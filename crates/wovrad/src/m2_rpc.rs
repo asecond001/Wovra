@@ -53,6 +53,12 @@ pub struct M2HomeManager {
     injected_attach_failures: Arc<AtomicU32>,
     /// Test-only overrides for desktop local sync pass quota / timeout (R4 P1-3).
     local_sync_overrides: std::sync::Mutex<Option<LocalSyncTestOverrides>>,
+    /// URL and own CA of the relay the Home registers with from its next start on.
+    relay: std::sync::Mutex<Option<(String, Option<String>)>>,
+    /// Parameters of the latest `m2.home.start`, to start the same Home again.
+    last_start: std::sync::Mutex<Option<String>>,
+    /// The connection to the Home elsewhere, in mode paired-remote.
+    remote_sync: std::sync::Mutex<Option<Arc<SyncClient>>>,
 }
 
 impl M2HomeManager {
@@ -76,7 +82,25 @@ impl M2HomeManager {
             running: Mutex::new(None),
             injected_attach_failures: Arc::new(AtomicU32::new(0)),
             local_sync_overrides: std::sync::Mutex::new(None),
+            relay: std::sync::Mutex::new(None),
+            last_start: std::sync::Mutex::new(None),
+            remote_sync: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn set_relay(&self, relay: Option<(String, Option<String>)>) {
+        *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = relay;
+    }
+
+    pub fn set_remote_sync(&self, sync: Option<Arc<SyncClient>>) {
+        *self.remote_sync.lock().unwrap_or_else(|e| e.into_inner()) = sync;
+    }
+
+    /// Starts the local Home with `params`, or else the way it was started the last time.
+    pub async fn start_home(&self, params: Option<String>) -> Result<Value, M1Error> {
+        self.mode.check_local_home("m2.home.start")?;
+        let last = self.last_start.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.run("m2.home.start", params.or(last).as_deref().unwrap_or("{}")).await
     }
 
     pub fn inject_attach_failures_for_test(&self, count: u32) {
@@ -173,7 +197,17 @@ impl M2HomeManager {
             let guard = self.running.lock().await;
             guard.as_ref().map(|r| Arc::clone(&r.sync_slot))
         };
-        let Some(slot_arc) = slot_arc else { return };
+        let Some(slot_arc) = slot_arc else {
+            let remote = self.remote_sync.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(sync) = remote.filter(|s| s.status().connected) {
+                if let Some(s) = session_opt.filter(|s| !s.is_empty()) {
+                    let _ = sync.set_active_session(s.to_owned()).await;
+                }
+                // What does not get through now is sent by the task that keeps the connection.
+                let _ = sync.sync_once().await;
+            }
+            return;
+        };
         let sync_opt = {
             let slot = slot_arc.lock().await;
             slot.client.clone()
@@ -205,6 +239,10 @@ impl M2HomeManager {
         if method != "m2.home.status" {
             self.mode.check_local_home(method)?;
         }
+        self.run(method, params).await
+    }
+
+    async fn run(&self, method: &str, params: &str) -> Result<Value, M1Error> {
         match method {
             "m2.home.status" => {
                 let _: Nothing = parse_args(params)?;
@@ -218,6 +256,9 @@ impl M2HomeManager {
                     let mut cfg = HomeServerConfig::local(&self.home_dir, &self.workspace);
                     cfg.home_id = self.home_id.clone();
                     cfg.draining_for_update = Arc::clone(&self.draining_for_update);
+                    if let Some((url, ca)) = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                        (cfg.relay_url, cfg.relay_ca_pem) = (Some(url), ca);
+                    }
                     cfg.persist_ports = a.pairing_port.is_none() && a.sync_port.is_none();
                     // P0-1: Wire desktop's bound workspace directory & trusted `.wovra/verify.json`
                     // into the local production Home so mobile plain `Submit` and desktop
@@ -241,6 +282,7 @@ impl M2HomeManager {
                     }
                     let srv = HomeServer::start(cfg).await.map_err(map_net_err)?;
                     let rt = srv.runtime();
+                    *self.last_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.to_owned());
 
                     let overrides = self.local_sync_overrides.lock().ok().and_then(|g| *g);
                     // Perform one immediate attach attempt so the happy path returns
@@ -626,7 +668,7 @@ fn parse_args<T: serde::de::DeserializeOwned>(params: &str) -> Result<T, M1Error
         .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))
 }
 
-fn map_net_err(e: NetError) -> M1Error {
+pub(crate) fn map_net_err(e: NetError) -> M1Error {
     match e {
         NetError::VersionConflict { current_rev, message } => M1Error::new(
             ErrorCode::InvalidArgument,

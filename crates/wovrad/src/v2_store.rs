@@ -806,6 +806,7 @@ impl V2Store {
              PRAGMA foreign_keys = ON;",
         )?;
         migrate(&mut conn)?;
+        conn.execute_batch(crate::onboarding::SCHEMA_SQL)?;
 
         let store = Self { conn: Mutex::new(conn) };
         store.seed_default_aliases()?;
@@ -815,12 +816,15 @@ impl V2Store {
         Ok(store)
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs `f` in one `IMMEDIATE` transaction: what it reads cannot change before it writes.
-    fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T, M1Error>) -> Result<T, M1Error> {
+    pub(crate) fn write<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, M1Error>,
+    ) -> Result<T, M1Error> {
         let mut conn = self.db();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let out = f(&tx)?;

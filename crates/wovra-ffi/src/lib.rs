@@ -23,6 +23,9 @@ use wovra_net::{
 
 uniffi::setup_scaffolding!();
 
+mod discovery;
+pub use discovery::*;
+
 fn ffi_runtime() -> Result<&'static tokio::runtime::Runtime, FfiError> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match RT.get_or_init(|| {

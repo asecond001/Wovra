@@ -2306,6 +2306,7 @@ dependencies = [
  "wovra-net",
  "wovra-protocol",
  "wovra-proxy",
+ "wovra-relay",
  "wovra-runner",
  "wovra-sim",
  "wovra-store",

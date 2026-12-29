@@ -279,6 +279,8 @@ pub struct RouteSelector {
     lan_timeout: Duration,
     lan_hysteresis: Duration,
     next_lan_attempt: Mutex<Option<Instant>>,
+    /// Whether the latest connection went through the relay.
+    last_was_relay: Mutex<Option<bool>>,
 }
 
 impl fmt::Debug for RouteSelector {
@@ -297,6 +299,7 @@ impl RouteSelector {
             lan_timeout,
             lan_hysteresis,
             next_lan_attempt: Mutex::new(None),
+            last_was_relay: Mutex::new(None),
         }
     }
 
@@ -319,7 +322,17 @@ impl RouteSelector {
             lan_timeout: Duration::from_millis(700),
             lan_hysteresis: Duration::from_secs(15),
             next_lan_attempt: Mutex::new(None),
+            last_was_relay: Mutex::new(None),
         })
+    }
+
+    fn used(&self, relay: bool) {
+        *self.last_was_relay.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(relay);
+    }
+
+    /// Whether the latest connection went through the relay. `None` before the first one.
+    pub fn last_was_relay(&self) -> Option<bool> {
+        *self.last_was_relay.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
     pub(crate) fn matches_pairing_credential(&self, route: &str, ticket: &str) -> bool {
@@ -356,6 +369,7 @@ impl RouteSelector {
         if probe_lan {
             match tokio::time::timeout(self.lan_timeout, lan()).await {
                 Ok(Ok(stream)) => {
+                    self.used(false);
                     *self.next_lan_attempt.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
                     return Ok(stream);
                 }
@@ -385,10 +399,14 @@ impl RouteSelector {
             establish(stream).await
         };
         let relay_result = relay.await;
+        if relay_result.is_ok() {
+            self.used(true);
+        }
         if relay_result.is_err() && !probe_lan {
             // With the relay unavailable, a now-healthy LAN can recover immediately.
             match tokio::time::timeout(self.lan_timeout, lan()).await {
                 Ok(Ok(stream)) => {
+                    self.used(false);
                     *self.next_lan_attempt.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
                     return Ok(stream);
                 }

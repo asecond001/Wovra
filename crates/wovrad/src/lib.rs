@@ -13,10 +13,12 @@ mod cli;
 mod egress;
 mod events;
 mod handoff;
+mod home_relay;
 mod m1_rpc;
 mod m2_rpc;
 mod m3_rpc;
 mod model_catalog;
+mod onboarding;
 mod presence;
 mod provider_auth;
 mod pty_manager;
@@ -28,6 +30,8 @@ mod v2_rpc;
 mod v2_store;
 
 pub use events::EventBus;
+pub use home_relay::{CloudHomeConnector, CloudTrustBoundary, UnconfiguredCloudHome};
+pub use onboarding::{AccountServiceConfig, OnboardingHost, SecretStore};
 pub use role::{DaemonRoleMode, RoleBinding, RoleGuard};
 pub use transport::{
     LocalConnection, LocalListener, constant_time_token_eq, is_valid_windows_pipe_name,
@@ -164,6 +168,8 @@ pub struct DaemonConfig {
     pub limits: RunLimits,
     /// The other agents and the provider programs. Default: what this computer has.
     pub agents: Option<AgentHost>,
+    /// Account service, secure storage and cloud connector. Default: what this computer has.
+    pub onboarding: Option<OnboardingHost>,
 }
 
 /// Agents and logins that are named instead of looked for, e.g. in tests.
@@ -199,6 +205,7 @@ impl DaemonConfig {
             codex: CodexConfig::default(),
             limits: RunLimits::default(),
             agents: None,
+            onboarding: None,
         }
     }
 }
@@ -348,7 +355,7 @@ impl DaemonState {
             &state_root,
             config.workspace_dir.clone(),
             Arc::clone(&draining_for_update),
-            config.remote_home_identity,
+            config.remote_home_identity.clone(),
         ));
         // Also without an engine, a daemon does not serve a directory that is none.
         let workspace_dir = match &config.workspace_dir {
@@ -368,6 +375,7 @@ impl DaemonState {
         let events = Arc::new(EventBus::with_instance(daemon_instance_id.clone()));
         let v2_store =
             Arc::new(v2_store::V2Store::open_bound(&state_root, &binding, workspace_dir.as_deref())?);
+        let private_dir = binding.workbench_dir(&state_root);
         let presence = Arc::new(presence::SessionPresenceLeaseManager::new(Arc::clone(&events)));
         let (mut settings, credentials, providers) = match config.agents {
             Some(host) => {
@@ -411,6 +419,25 @@ impl DaemonState {
         } else {
             (None, None)
         };
+        let host = config.onboarding.unwrap_or_else(|| OnboardingHost::of_user(&private_dir));
+        let home = home_relay::HomeRelayManager::new(home_relay::Parts {
+            store: Arc::clone(&v2_store),
+            events: Arc::clone(&events),
+            m2: Arc::clone(&m2),
+            client: Arc::clone(&client),
+            remote_identity: config.remote_home_identity,
+            staging: private_dir.join("remote-sync-staging"),
+            cloud: Arc::clone(&host.cloud),
+        })?;
+        let onboarding = Arc::new(onboarding::OnboardingManager::new(onboarding::Parts {
+            store: Arc::clone(&v2_store),
+            events: Arc::clone(&events),
+            providers: Arc::clone(&providers),
+            home: Arc::new(home),
+            host,
+            secret_key: onboarding::secret_key(&private_dir),
+            default_directory: private_dir.join("account-directory"),
+        }));
         let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
             store: v2_store,
             events: Arc::clone(&events),
@@ -420,6 +447,7 @@ impl DaemonState {
             presence,
             egress,
             role_mode: mode,
+            onboarding,
             account: config.account.clone(),
             workspace_dir: workspace_dir.clone(),
         }));

@@ -14,6 +14,7 @@ pub mod effect_exec;
 pub mod error;
 pub mod http1;
 pub mod pairing;
+pub mod pairing_offer;
 pub mod pki;
 pub mod relay_transport;
 pub mod runner_job;
@@ -46,6 +47,10 @@ pub use pairing::{
     compute_short_code, pair_ack_v2, pair_begin, pair_begin_v2, pair_finish, pair_finish_v2,
     pair_finish_with_timeout, pair_pickup_v2,
 };
+pub use pairing_offer::{
+    DeviceDirectory, DeviceEntry, DevicePlatform, DeviceRole, PairingOffer, ParsedOffer, is_host_port,
+    security_code,
+};
 pub use pki::{
     HomePki, IsolationProof, SignedHomeDeclaration, SignedSealedReceipt, cert_fingerprint_der,
     detect_lan_ipv4, extract_device_identity,
@@ -66,6 +71,7 @@ pub use runner_proto::{
 };
 pub use server::{
     AuthorizedSessionsReply, DeviceSummary, FeedHead, HomeRuntime, HomeServer, HomeServerConfig, HomeStatus,
-    LOCAL_OPERATOR_DEVICE, NarrowedFromAllEvent, SessionAccessSpec, parse_role, role_to_str,
+    LOCAL_OPERATOR_DEVICE, NarrowedFromAllEvent, PairedDeviceDetails, RelayLinkState, RelayLinkStatus,
+    SessionAccessSpec, parse_role, role_to_str,
 };
 pub use wovra_relay::TicketPurpose;
