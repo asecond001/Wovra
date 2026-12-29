@@ -11,11 +11,29 @@ final class MetricsPanelView: UIView {
     private let dividerView = UIView()
     private let detailStack = UIStackView()
     private let detailsCard = UIView()
-    private let detailsScrollView = UIScrollView()
+    let detailsScrollView = UIScrollView()
     private let detailsLabel = UILabel()
     private let scrubButton = AccessibleTouchButton(type: .system)
     private let jumpGapButton = AccessibleTouchButton(type: .system)
     private let benchButton = AccessibleTouchButton(type: .system)
+
+    private var headerHeightConstraint: NSLayoutConstraint!
+    private var detailsMaxHeightConstraint: NSLayoutConstraint!
+    private var cardTopConstraint: NSLayoutConstraint!
+    private var cardBottomConstraint: NSLayoutConstraint!
+    private var cardLeadingConstraint: NSLayoutConstraint!
+    private var cardTrailingConstraint: NSLayoutConstraint!
+    private var isCompactLayout = false
+
+    /// When true (e.g., compact landscape viewport), expanding telemetry delegates to a native
+    /// scrollable sheet instead of expanding inline so the main timeline/auth-gate keeps >100pt height.
+    var prefersSheetPresentation = false
+    var onRequestSheetPresentation: ((Bool) -> Void)?
+    var onDetailsUpdated: ((NSAttributedString) -> Void)?
+
+    var attributedDetailsText: NSAttributedString {
+        detailsLabel.attributedText ?? NSAttributedString(string: detailsText)
+    }
 
     private(set) var isExpanded = false
 
@@ -65,8 +83,10 @@ final class MetricsPanelView: UIView {
         headerButton.addSubview(headerSummaryLabel)
         headerButton.addSubview(chevronIcon)
 
+        headerHeightConstraint = headerButton.heightAnchor.constraint(equalToConstant: 30)
+
         NSLayoutConstraint.activate([
-            headerButton.heightAnchor.constraint(equalToConstant: 30),
+            headerHeightConstraint,
 
             headerIcon.leadingAnchor.constraint(equalTo: headerButton.leadingAnchor, constant: 11),
             headerIcon.centerYAnchor.constraint(equalTo: headerButton.centerYAnchor),
@@ -101,20 +121,25 @@ final class MetricsPanelView: UIView {
         detailsLabel.textColor = .secondaryLabel
         detailsLabel.numberOfLines = 0
         detailsLabel.accessibilityIdentifier = "metrics-panel-details"
+        detailsLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        detailsLabel.setContentHuggingPriority(.required, for: .vertical)
         detailsLabel.translatesAutoresizingMaskIntoConstraints = false
 
         detailsScrollView.addSubview(detailsLabel)
         detailsCard.addSubview(detailsScrollView)
 
+        detailsMaxHeightConstraint = detailsScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 152)
+        detailsMaxHeightConstraint.priority = .required
+
         let preferredScrollHeight = detailsScrollView.heightAnchor.constraint(equalTo: detailsScrollView.contentLayoutGuide.heightAnchor)
-        preferredScrollHeight.priority = .defaultHigh
+        preferredScrollHeight.priority = .defaultLow
 
         NSLayoutConstraint.activate([
             detailsScrollView.topAnchor.constraint(equalTo: detailsCard.topAnchor),
             detailsScrollView.bottomAnchor.constraint(equalTo: detailsCard.bottomAnchor),
             detailsScrollView.leadingAnchor.constraint(equalTo: detailsCard.leadingAnchor),
             detailsScrollView.trailingAnchor.constraint(equalTo: detailsCard.trailingAnchor),
-            detailsScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 152),
+            detailsMaxHeightConstraint,
             preferredScrollHeight,
 
             detailsLabel.topAnchor.constraint(equalTo: detailsScrollView.contentLayoutGuide.topAnchor, constant: 9),
@@ -155,11 +180,16 @@ final class MetricsPanelView: UIView {
         root.translatesAutoresizingMaskIntoConstraints = false
         cardView.addSubview(root)
 
+        cardTopConstraint = cardView.topAnchor.constraint(equalTo: topAnchor, constant: 2)
+        cardBottomConstraint = cardView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4)
+        cardLeadingConstraint = cardView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14)
+        cardTrailingConstraint = cardView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14)
+
         NSLayoutConstraint.activate([
-            cardView.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            cardView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-            cardView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            cardView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            cardTopConstraint,
+            cardBottomConstraint,
+            cardLeadingConstraint,
+            cardTrailingConstraint,
 
             root.topAnchor.constraint(equalTo: cardView.topAnchor),
             root.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
@@ -200,11 +230,47 @@ final class MetricsPanelView: UIView {
         detailsCard.layer.borderColor = hairline
     }
 
-    func setExpanded(_ expanded: Bool) {
+    func updateMaxExpandedHeight(_ maxHeight: CGFloat, compact: Bool = false) {
+        let clamped = max(44, maxHeight)
+        if detailsMaxHeightConstraint.constant != clamped {
+            detailsMaxHeightConstraint.constant = clamped
+        }
+        if isCompactLayout != compact {
+            isCompactLayout = compact
+            headerHeightConstraint.constant = compact ? 24 : 30
+            cardTopConstraint.constant = compact ? 0 : 2
+            cardBottomConstraint.constant = compact ? 0 : -4
+            cardLeadingConstraint.constant = compact ? 0 : 14
+            cardTrailingConstraint.constant = compact ? 0 : -14
+            cardView.layer.cornerRadius = compact ? 12 : 12
+            detailStack.spacing = compact ? 5 : 8
+            detailStack.layoutMargins = compact
+                ? UIEdgeInsets(top: 0, left: 10, bottom: 6, right: 10)
+                : UIEdgeInsets(top: 0, left: 10, bottom: 10, right: 10)
+            let verticalInset: CGFloat = compact ? 3 : 5
+            for btn in [scrubButton, jumpGapButton, benchButton] {
+                if var cfg = btn.configuration {
+                    cfg.contentInsets = NSDirectionalEdgeInsets(top: verticalInset, leading: 8, bottom: verticalInset, trailing: 8)
+                    btn.configuration = cfg
+                }
+            }
+        }
+        if prefersSheetPresentation && !detailStack.isHidden {
+            detailStack.isHidden = true
+        }
+    }
+
+    func setExpanded(_ expanded: Bool, notifySheet: Bool = true) {
         guard isExpanded != expanded else { return }
         isExpanded = expanded
-        detailStack.isHidden = !isExpanded
+        detailStack.isHidden = prefersSheetPresentation ? true : !isExpanded
         refresh()
+        if isExpanded && !prefersSheetPresentation {
+            detailsScrollView.flashScrollIndicators()
+        }
+        if prefersSheetPresentation && notifySheet {
+            onRequestSheetPresentation?(isExpanded)
+        }
     }
 
     func refresh() {
@@ -277,12 +343,11 @@ final class MetricsPanelView: UIView {
             }
         }
         detailsLabel.attributedText = attr
+        onDetailsUpdated?(attr)
     }
 
     @objc private func toggleExpanded() {
-        isExpanded.toggle()
-        detailStack.isHidden = !isExpanded
-        refresh()
+        setExpanded(!isExpanded, notifySheet: true)
         onToggleExpanded?()
     }
 
@@ -298,4 +363,152 @@ final class MetricsPanelView: UIView {
         }
         return "\(n)B"
     }
+}
+
+/// Native scrollable telemetry sheet presented in compact-height (landscape) viewports
+/// so expanding telemetry never crushes the underlying timeline or Auth Gate below 100pt.
+final class MetricsSheetViewController: UIViewController {
+    let scrollView = UIScrollView()
+    private let detailsCard = UIView()
+    private let detailsLabel = UILabel()
+    private let scrubButton = AccessibleTouchButton(type: .system)
+    private let jumpGapButton = AccessibleTouchButton(type: .system)
+    private let benchButton = AccessibleTouchButton(type: .system)
+
+    var onScrub: (() -> Void)?
+    var onJumpToGap: (() -> Void)?
+    var onRunPageBench: (() -> Void)?
+    var onDismissed: (() -> Void)?
+
+    private var initialAttributedDetails: NSAttributedString
+
+    init(attributedDetails: NSAttributedString) {
+        self.initialAttributedDetails = attributedDetails
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = WovraTheme.canvas
+        title = "性能遥测"
+
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "完成",
+            style: .done,
+            target: self,
+            action: #selector(tappedDone)
+        )
+
+        detailsCard.backgroundColor = WovraTheme.surfaceSecondary
+        detailsCard.layer.cornerRadius = 12
+        detailsCard.layer.cornerCurve = .continuous
+        detailsCard.layer.borderWidth = 0.5
+        detailsCard.clipsToBounds = true
+        detailsCard.translatesAutoresizingMaskIntoConstraints = false
+
+        scrollView.showsVerticalScrollIndicator = true
+        scrollView.alwaysBounceVertical = true
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        detailsLabel.numberOfLines = 0
+        detailsLabel.attributedText = initialAttributedDetails
+        detailsLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        detailsLabel.setContentHuggingPriority(.required, for: .vertical)
+        detailsLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        scrollView.addSubview(detailsLabel)
+        detailsCard.addSubview(scrollView)
+
+        configureActionPill(scrubButton, title: "Scrub WAL", symbol: "sparkles", tint: WovraTheme.accent)
+        scrubButton.addTarget(self, action: #selector(tappedScrub), for: .touchUpInside)
+
+        configureActionPill(jumpGapButton, title: "翻页至缺页", symbol: "arrow.up.to.line", tint: WovraTheme.amber)
+        jumpGapButton.addTarget(self, action: #selector(tappedJumpGap), for: .touchUpInside)
+
+        configureActionPill(benchButton, title: "10次翻页测漂移", symbol: "gauge.with.needle", tint: WovraTheme.pending)
+        benchButton.addTarget(self, action: #selector(tappedBench), for: .touchUpInside)
+
+        let actionRow = UIStackView(arrangedSubviews: [scrubButton, jumpGapButton, benchButton, UIView()])
+        actionRow.axis = .horizontal
+        actionRow.spacing = 8
+        actionRow.alignment = .center
+        actionRow.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(detailsCard)
+        view.addSubview(actionRow)
+
+        NSLayoutConstraint.activate([
+            detailsCard.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            detailsCard.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            detailsCard.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            detailsCard.bottomAnchor.constraint(equalTo: actionRow.topAnchor, constant: -10),
+
+            scrollView.topAnchor.constraint(equalTo: detailsCard.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: detailsCard.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: detailsCard.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: detailsCard.trailingAnchor),
+
+            detailsLabel.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 10),
+            detailsLabel.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -10),
+            detailsLabel.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 12),
+            detailsLabel.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -12),
+            detailsLabel.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -24),
+
+            actionRow.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            actionRow.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            actionRow.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            actionRow.heightAnchor.constraint(equalToConstant: 44),
+        ])
+
+        updateBorderColor()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: MetricsSheetViewController, _) in
+            self.updateBorderColor()
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            onDismissed?()
+        }
+    }
+
+    func updateDetails(_ attributed: NSAttributedString) {
+        initialAttributedDetails = attributed
+        if isViewLoaded {
+            detailsLabel.attributedText = attributed
+        }
+    }
+
+    private func updateBorderColor() {
+        detailsCard.layer.borderColor = WovraTheme.hairline.resolvedColor(with: traitCollection).cgColor
+    }
+
+    private func configureActionPill(_ button: UIButton, title: String, symbol: String, tint: UIColor) {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .mini
+        cfg.baseForegroundColor = tint
+        cfg.baseBackgroundColor = tint
+        cfg.background.backgroundInsets = NSDirectionalEdgeInsets(top: 7, leading: 0, bottom: 7, trailing: 0)
+        cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold))
+        cfg.imagePadding = 4
+        cfg.titleLineBreakMode = .byClipping
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 11, bottom: 12, trailing: 11)
+        cfg.attributedTitle = AttributedString(
+            title,
+            attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11.5, weight: .semibold)])
+        )
+        button.configuration = cfg
+    }
+
+    @objc private func tappedDone() {
+        dismiss(animated: true)
+    }
+
+    @objc private func tappedScrub() { onScrub?() }
+    @objc private func tappedJumpGap() { onJumpToGap?() }
+    @objc private func tappedBench() { onRunPageBench?() }
 }

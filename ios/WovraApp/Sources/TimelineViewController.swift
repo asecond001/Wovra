@@ -80,6 +80,16 @@ final class TimelineViewController: UIViewController {
     let inputViewField = UITextView()
     private let sendButton = AccessibleTouchButton(type: .system)
 
+    // Viewport-adaptive compact-height constraints (portrait vs landscape protection)
+    private var portraitTopBarConstraints: [NSLayoutConstraint] = []
+    private var compactTopBarConstraints: [NSLayoutConstraint] = []
+    private var composerStatusTopConstraint: NSLayoutConstraint?
+    private var composerCapsuleTopConstraint: NSLayoutConstraint?
+    private var composerCapsuleBottomConstraint: NSLayoutConstraint?
+    private var inputViewHeightConstraint: NSLayoutConstraint?
+    private var lastCompactVerticalLayout: Bool?
+    private weak var presentedMetricsSheet: MetricsSheetViewController?
+
     private enum ComposerStatusTone {
         case normal
         case accent
@@ -170,8 +180,9 @@ final class TimelineViewController: UIViewController {
         setupUI()
         updateNavTitle()
         updateAdaptiveBordersAndShadows()
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: TimelineViewController, _) in
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self]) { (self: TimelineViewController, _) in
             self.updateAdaptiveBordersAndShadows()
+            self.updateViewportAdaptiveLayout()
             if let navBar = self.navigationController?.navigationBar {
                 SceneDelegate.configureNavigationBarAppearance(navBar)
             }
@@ -183,9 +194,25 @@ final class TimelineViewController: UIViewController {
         bootstrap()
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateViewportAdaptiveLayout()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        updateViewportAdaptiveLayout(for: size)
+        coordinator.animate(alongsideTransition: { _ in
+            self.view.layoutIfNeeded()
+        })
+    }
+
     func setMetricsPanelExpanded(_ expanded: Bool) {
+        updateViewportAdaptiveLayout()
         metricsPanel.setExpanded(expanded)
     }
+
+    var isMetricsPanelExpanded: Bool { metricsPanel.isExpanded }
 
     func handleSceneWillEnterForeground() {
         Task { @MainActor [weak self] in
@@ -402,6 +429,12 @@ final class TimelineViewController: UIViewController {
         metricsPanel.onScrub = { [weak self] in self?.triggerScrub() }
         metricsPanel.onJumpToGap = { [weak self] in self?.pageUntilGapVisible() }
         metricsPanel.onRunPageBench = { [weak self] in self?.runTenPageBenchmark() }
+        metricsPanel.onRequestSheetPresentation = { [weak self] shouldPresent in
+            self?.handleMetricsSheetPresentation(shouldPresent)
+        }
+        metricsPanel.onDetailsUpdated = { [weak self] attributed in
+            self?.presentedMetricsSheet?.updateDetails(attributed)
+        }
         view.addSubview(metricsPanel)
 
         collectionView.backgroundColor = WovraTheme.canvas
@@ -591,17 +624,49 @@ final class TimelineViewController: UIViewController {
         let tasksBarHeight = confirmedTasksBar.heightAnchor.constraint(equalToConstant: 0)
         confirmedTasksBarHeightConstraint = tasksBarHeight
 
-        let authCardCenterY = authGateCard.centerYAnchor.constraint(equalTo: authGateContentContainer.centerYAnchor)
-        authCardCenterY.priority = .defaultHigh
-        let authCardPreferredWidth = authGateCard.widthAnchor.constraint(equalTo: authGateContentContainer.widthAnchor, constant: -40)
-        authCardPreferredWidth.priority = .defaultHigh
+        let composerStatusTop = composerStatusStack.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: 4)
+        let composerCapsuleTop = composerCapsule.topAnchor.constraint(equalTo: composerStatusStack.bottomAnchor, constant: 5)
+        let composerCapsuleBottom = composerCapsule.bottomAnchor.constraint(equalTo: composerBar.bottomAnchor, constant: -8)
 
-        NSLayoutConstraint.activate([
+        composerStatusTopConstraint = composerStatusTop
+        composerCapsuleTopConstraint = composerCapsuleTop
+        composerCapsuleBottomConstraint = composerCapsuleBottom
+
+        portraitTopBarConstraints = [
             syncBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
             syncBanner.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
             syncBanner.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
             syncBanner.heightAnchor.constraint(equalToConstant: 30),
 
+            metricsPanel.topAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: 4),
+            metricsPanel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            metricsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+
+            collectionView.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
+            authGateView.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
+        ]
+
+        compactTopBarConstraints = [
+            syncBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 1),
+            syncBanner.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            syncBanner.heightAnchor.constraint(equalToConstant: 24),
+
+            metricsPanel.centerYAnchor.constraint(equalTo: syncBanner.centerYAnchor),
+            metricsPanel.leadingAnchor.constraint(equalTo: syncBanner.trailingAnchor, constant: 8),
+            metricsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            metricsPanel.widthAnchor.constraint(equalToConstant: 296),
+
+            collectionView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: 2),
+            authGateView.topAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: 2),
+        ]
+
+        let authCardCenterY = authGateCard.centerYAnchor.constraint(equalTo: authGateContentContainer.centerYAnchor)
+        authCardCenterY.priority = .defaultHigh
+        let authCardPreferredWidth = authGateCard.widthAnchor.constraint(equalTo: authGateContentContainer.widthAnchor, constant: -40)
+        authCardPreferredWidth.priority = .defaultHigh
+
+        NSLayoutConstraint.activate(portraitTopBarConstraints)
+        NSLayoutConstraint.activate([
             syncStatusHalo.leadingAnchor.constraint(equalTo: syncBanner.leadingAnchor, constant: 10),
             syncStatusHalo.centerYAnchor.constraint(equalTo: syncBanner.centerYAnchor),
             syncStatusHalo.widthAnchor.constraint(equalToConstant: 13),
@@ -620,16 +685,10 @@ final class TimelineViewController: UIViewController {
             syncPendingBadge.centerYAnchor.constraint(equalTo: syncBanner.centerYAnchor),
             syncPendingBadge.heightAnchor.constraint(equalToConstant: 18),
 
-            metricsPanel.topAnchor.constraint(equalTo: syncBanner.bottomAnchor, constant: 4),
-            metricsPanel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            metricsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-
-            collectionView.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: confirmedTasksBar.topAnchor),
 
-            authGateView.topAnchor.constraint(equalTo: metricsPanel.bottomAnchor),
             authGateView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             authGateView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             authGateView.bottomAnchor.constraint(equalTo: composerBar.topAnchor),
@@ -683,19 +742,23 @@ final class TimelineViewController: UIViewController {
             composerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             composerBar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
 
-            composerStatusStack.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: 4),
+            composerStatusTop,
             composerStatusStack.leadingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             composerStatusStack.trailingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.trailingAnchor, constant: -14),
 
-            composerCapsule.topAnchor.constraint(equalTo: composerStatusStack.bottomAnchor, constant: 5),
+            composerCapsuleTop,
             composerCapsule.leadingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             composerCapsule.trailingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            composerCapsule.bottomAnchor.constraint(equalTo: composerBar.bottomAnchor, constant: -8),
+            composerCapsuleBottom,
 
             inputViewField.topAnchor.constraint(equalTo: composerCapsule.topAnchor, constant: 1),
             inputViewField.bottomAnchor.constraint(equalTo: composerCapsule.bottomAnchor, constant: -1),
             inputViewField.leadingAnchor.constraint(equalTo: composerCapsule.leadingAnchor, constant: 8),
-            inputViewField.heightAnchor.constraint(equalToConstant: 44),
+            {
+                let h = inputViewField.heightAnchor.constraint(equalToConstant: 44)
+                inputViewHeightConstraint = h
+                return h
+            }(),
 
             composerPlaceholderLabel.leadingAnchor.constraint(equalTo: inputViewField.leadingAnchor, constant: 15),
             composerPlaceholderLabel.centerYAnchor.constraint(equalTo: inputViewField.centerYAnchor),
@@ -714,6 +777,83 @@ final class TimelineViewController: UIViewController {
         modeBadge.setContentHuggingPriority(.required, for: .horizontal)
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    }
+
+    private func handleMetricsSheetPresentation(_ shouldPresent: Bool) {
+        if shouldPresent {
+            guard presentedMetricsSheet == nil else { return }
+            guard view.window != nil, presentedViewController == nil else { return }
+            let sheetVC = MetricsSheetViewController(attributedDetails: metricsPanel.attributedDetailsText)
+            sheetVC.onScrub = { [weak self] in self?.triggerScrub() }
+            sheetVC.onJumpToGap = { [weak self] in self?.pageUntilGapVisible() }
+            sheetVC.onRunPageBench = { [weak self] in self?.runTenPageBenchmark() }
+            sheetVC.onDismissed = { [weak self] in
+                self?.presentedMetricsSheet = nil
+                self?.metricsPanel.setExpanded(false, notifySheet: false)
+            }
+            let nav = UINavigationController(rootViewController: sheetVC)
+            SceneDelegate.configureNavigationBarAppearance(nav.navigationBar)
+            if let sheet = nav.sheetPresentationController {
+                sheet.detents = [.medium(), .large()]
+                sheet.prefersGrabberVisible = true
+                sheet.prefersEdgeAttachedInCompactHeight = true
+                sheet.widthFollowsPreferredContentSizeWhenEdgeAttached = false
+            }
+            presentedMetricsSheet = sheetVC
+            present(nav, animated: true)
+        } else if let sheetVC = presentedMetricsSheet {
+            presentedMetricsSheet = nil
+            sheetVC.dismiss(animated: true)
+        }
+    }
+
+    private func updateViewportAdaptiveLayout(for targetSize: CGSize? = nil) {
+        let viewportHeight = targetSize?.height ?? view.bounds.height
+        let viewportWidth = targetSize?.width ?? view.bounds.width
+        guard viewportHeight > 0 else { return }
+
+        let isCompactHeight = (traitCollection.verticalSizeClass == .compact) || (viewportHeight < 500)
+        let useSideBySideTopBar = isCompactHeight && (viewportWidth >= 560)
+
+        // Auto-collapse expanded telemetry when rotating from portrait/regular into compact landscape height.
+        if let wasCompact = lastCompactVerticalLayout, !wasCompact && isCompactHeight && metricsPanel.isExpanded {
+            metricsPanel.setExpanded(false, notifySheet: true)
+        }
+        // If rotating back to portrait while telemetry sheet is open, dismiss sheet cleanly.
+        if let wasCompact = lastCompactVerticalLayout, wasCompact && !isCompactHeight, presentedMetricsSheet != nil {
+            handleMetricsSheetPresentation(false)
+            metricsPanel.setExpanded(false, notifySheet: false)
+        }
+        lastCompactVerticalLayout = isCompactHeight
+
+        metricsPanel.prefersSheetPresentation = isCompactHeight
+
+        if useSideBySideTopBar {
+            NSLayoutConstraint.deactivate(portraitTopBarConstraints)
+            NSLayoutConstraint.activate(compactTopBarConstraints)
+            syncBanner.layer.cornerRadius = 12
+        } else {
+            NSLayoutConstraint.deactivate(compactTopBarConstraints)
+            NSLayoutConstraint.activate(portraitTopBarConstraints)
+            syncBanner.layer.cornerRadius = 15
+        }
+
+        composerStatusTopConstraint?.constant = isCompactHeight ? 1 : 4
+        composerCapsuleTopConstraint?.constant = isCompactHeight ? 1 : 5
+        composerCapsuleBottomConstraint?.constant = isCompactHeight ? -1 : -8
+        inputViewHeightConstraint?.constant = isCompactHeight ? 40 : 44
+        composerCapsule.layer.cornerRadius = isCompactHeight ? 21 : 23
+        inputViewField.textContainerInset = isCompactHeight
+            ? UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 4)
+            : UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 4)
+
+        if !confirmedTasksBar.isHidden {
+            confirmedTasksBarHeightConstraint?.constant = isCompactHeight ? 44 : 50
+        }
+
+        let safeHeight = max(180, viewportHeight - view.safeAreaInsets.top - view.safeAreaInsets.bottom)
+        let maxDetailsHeight: CGFloat = isCompactHeight ? 64 : min(152, max(80, safeHeight - 360))
+        metricsPanel.updateMaxExpandedHeight(maxDetailsHeight, compact: useSideBySideTopBar)
     }
 
     private func setComposerStatus(_ text: String, tone: ComposerStatusTone = .normal) {
@@ -1538,7 +1678,8 @@ final class TimelineViewController: UIViewController {
         }
 
         confirmedTasksBar.isHidden = false
-        confirmedTasksBarHeightConstraint?.constant = 50
+        let isCompactHeight = (traitCollection.verticalSizeClass == .compact) || (view.bounds.height > 0 && view.bounds.height < 500)
+        confirmedTasksBarHeightConstraint?.constant = isCompactHeight ? 44 : 50
 
         let hairline = WovraTheme.hairline.resolvedColor(with: traitCollection).cgColor
         for (idx, task) in activeTasks.enumerated() {
