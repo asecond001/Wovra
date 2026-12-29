@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { app, type BrowserWindow } from "electron";
+import { app, dialog, powerMonitor, type BrowserWindow } from "electron";
 import protobuf from "protobufjs";
 import type { DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
@@ -22,7 +22,9 @@ import {
 } from "./localIpc";
 import {
   disconnect,
+  dropEventConnection,
   isDaemonReconnectPaused,
+  presence,
   resolveBinaryPaths,
   resolveConfig,
   setDaemonReconnectPaused,
@@ -50,7 +52,7 @@ import { createWindow, openUnregisteredWindow } from "./windows";
  * Rejections are compared with exact error codes; "it threw something" never passes.
  */
 
-const RUN_LIMIT_MS = 300_000;
+const RUN_LIMIT_MS = 420_000;
 const DRAFT = "关闭窗口前最后一刻输入的中文草稿";
 
 interface Check {
@@ -293,11 +295,21 @@ async function checkSecurity(page: Page): Promise<void> {
   const foreignUpdaterCode = await foreign.webContents.executeJavaScript(
     `window.wovra.updaterGetState().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
   );
+  const foreignV2Code = await foreign.webContents.executeJavaScript(
+    `window.wovra.v2ListProjects().then(() => "RESOLVED", (e) => (/ERR_[A-Z_]+/.exec(e.message) || [e.message])[0])`
+  );
   foreign.destroy();
   equal("unregistered window with the same page is refused", foreignCode, "ERR_IPC_UNTRUSTED_SENDER");
   equal("unregistered window is refused on M2 IPC", foreignM2Code, "ERR_IPC_UNTRUSTED_SENDER");
   equal("unregistered window is refused on M3 IPC", foreignM3Code, "ERR_IPC_UNTRUSTED_SENDER");
   equal("unregistered window is refused on Updater IPC", foreignUpdaterCode, "ERR_IPC_UNTRUSTED_SENDER");
+  equal("unregistered window is refused on V2 IPC", foreignV2Code, "ERR_IPC_UNTRUSTED_SENDER");
+
+  equal(
+    "memory of a project wovrad does not know is refused",
+    await page.code(`m1ProposeMemory({scope:{kind:"project",project_id:"x"},title:"t",content:"c"})`),
+    "ERR_NOT_FOUND"
+  );
 
   const sha = "a".repeat(40);
   const binding = `{candidate_sha:"${sha}",expected_target_sha:"${sha}",test_digest:"sha256:0123456789"}`;
@@ -310,7 +322,8 @@ async function checkSecurity(page: Page): Promise<void> {
     ["forged caller", `m1QueryMemory({scope:{kind:"user"}, caller:{is_user:true}})`],
     ["forged is_user", `m1QueryMemory({scope:{kind:"user"}, is_user:true})`],
     ["forged device", `m1QueryMemory({scope:{kind:"buddy_private",buddy_id:"b",device_id:"x"}})`],
-    ["forged project", `m1ProposeMemory({scope:{kind:"project",project_id:"x"},title:"t",content:"c"})`],
+    ["forged workspace", `m1ProposeMemory({scope:{kind:"project",workspace_id:"x"},title:"t",content:"c"})`],
+    ["project of another scope", `m1ProposeMemory({scope:{kind:"user",project_id:"x"},title:"t",content:"c"})`],
     ["forged source", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",source:"user_direct"})`],
     [
       "task path traversal",
@@ -2446,7 +2459,24 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
       }
       return false;
     });
-    check("m2 sync: desktop composer send delivers via Home into formal timeline block", syncedDesktop);
+    const m2SyncDiag = syncedDesktop
+      ? undefined
+      : {
+          composerValue: await page.value(COMPOSER),
+          status: await page.text(".status-strip"),
+          activeSession: await page.js(`document.querySelector('[data-active-session]')?.dataset?.activeSession`),
+          bubbles: await withDaemon((s) => s.data.bubbles("main")),
+          tailBlocks: (await withDaemon((s) => s.data.page("main", null, 5))).blocks.map((b) => ({
+            ord: b.ord,
+            text: b.text.slice(0, 60),
+          })),
+          m2Status: await withDaemon((s) => s.m1.m1Call("m2.home.status")),
+        };
+    check(
+      "m2 sync: desktop composer send delivers via Home into formal timeline block",
+      syncedDesktop,
+      m2SyncDiag
+    );
     if (syncedDesktop) {
       await page.until(
         `document.querySelector(".timeline")?.innerText.includes(${JSON.stringify(desktopMsg)})`,
@@ -4304,15 +4334,615 @@ async function checkDaemonRoles(): Promise<number> {
   return embedded.pid;
 }
 
+async function checkV2Workbench(page: Page): Promise<void> {
+  const originUrl = await page.js<string>(`window.location.href`);
+  equal("v2 shell loads over hardened wovra://app/ origin", originUrl, "wovra://app/index.html");
+
+  const own = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../../package.json"), "utf8")) as {
+    version: string;
+  };
+  equal(
+    "topbar names the version of the app and that of Electron apart",
+    [await page.text("[data-app-version]"), await page.text("[data-electron-version]")],
+    [`v${own.version}`, `Electron ${process.versions.electron}`]
+  );
+
+  const v2 = await page.js<{ projects: string[]; main: number | null; harness: string }>(`(async () => {
+    const { projects } = await window.wovra.v2ListProjects(false);
+    const { sessions } = await window.wovra.v2ListSessions("proj-default", false);
+    await window.wovra.v2AliasesSet({ alias: "e2e-reviewer", harness: "codex", model_id: "gpt-6.3-astra",
+      effort: "high", description: "E2E alias" });
+    const resolved = await window.wovra.v2AliasesResolve("e2e-reviewer");
+    await window.wovra.v2AliasesDelete("e2e-reviewer");
+    return {
+      projects: projects.map((p) => p.project_id),
+      main: sessions.find((s) => s.session_id === "main")?.runtime_version ?? null,
+      harness: resolved.harness,
+    };
+  })()`);
+  equal("v2 seeds the workspace as a project with a main session nobody chose an engine for", v2, {
+    projects: ["proj-default"],
+    main: 0,
+    harness: "codex",
+  });
+  equal(
+    "v2 the old way around the login check is no parameter any more",
+    await page.code(
+      `v2SwitchRuntime({ session_id: "main", harness: "claude", allow_unauthenticated: true })`
+    ),
+    "ERR_IPC_INVALID_ARG"
+  );
+}
+
+/**
+ * Projects, sessions, engines, terminals and presence as a user meets them: through the window,
+ * with three scripted engines. It ends on the `main` session.
+ */
+async function checkWorkbenchSessions(): Promise<void> {
+  const workspace = fs.realpathSync(process.env.WOVRA_WORKSPACE_DIR!);
+  const second = path.join(path.dirname(workspace), "second project");
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=e2e", "-c", "user.email=e2e@wovra.invalid", "-c", "commit.gpgsign=false", ...args], {
+      cwd: second,
+    });
+  fs.mkdirSync(second);
+  fs.writeFileSync(path.join(second, "where.txt"), "this is the second project\n");
+  git("init", "-q", "-b", "main");
+  git("add", ".");
+  git("commit", "-q", "-m", "second");
+
+  let page = await Page.open();
+  const reset = `window.wovra.m1Overview().then((o) => {
+    const p = o.layout_presets.find((x) => x.preset_id === "default") ?? o.layout_presets[0];
+    document.querySelector('[data-preset="' + p.preset_id + '"]').click();
+  })`;
+  await page.js(reset);
+  await page.click('[data-left-tab="buddies"]');
+  const item = (sid: string) => `[data-session-id="${sid}"]`;
+  const open = async (sid: string) => {
+    await page.click('[data-left-tab="buddies"]');
+    await page.click(item(sid));
+    await page.until(`document.querySelector('${item(sid)}').getAttribute("aria-current") === "true"`, `session ${sid}`);
+    await showComposer(page);
+  };
+  const shown = (text: string) =>
+    page.until(`document.querySelector('${COMPOSER}')?.value === ${JSON.stringify(text)}`, `composer shows "${text}"`);
+  const typeDraft = async (text: string) => {
+    await page.click(COMPOSER);
+    await page.js(`document.querySelector('${COMPOSER}').select()`);
+    await page.type(text);
+  };
+  /** Chooses in a menu the way a user does: value first, then the change event React listens to. */
+  const choose = (name: string, value: string) =>
+    page.js(`(() => {
+      const el = document.querySelector('[data-select="${name}"]');
+      if (![...el.options].some((o) => o.value === ${JSON.stringify(value)})) {
+        el.add(new Option("e2e", ${JSON.stringify(value)}));
+      }
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, ${JSON.stringify(value)});
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const runtime = () => Promise.all([page.value('[data-select="harness"]'), page.value('[data-select="model"]')]);
+
+  // ---- a second project, added and opened through the sidebar
+  const pick = dialog.showOpenDialog;
+  dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [second] })) as typeof dialog.showOpenDialog;
+  try {
+    await showComposer(page);
+    await typeDraft("只属于 main 的草稿");
+    await page.click('[data-action="v2-add-project"]');
+    await page.until(`document.querySelectorAll("[data-project-id]").length === 2 &&
+      document.querySelector('.v2-session-item[aria-current="true"]')?.dataset.sessionId !== "main"`, "second project opened");
+  } finally {
+    dialog.showOpenDialog = pick;
+  }
+  const { projectId, sid } = await page.js<{ projectId: string; sid: string }>(
+    `({ projectId: [...document.querySelectorAll("[data-project-id]")].map((e) => e.dataset.projectId)
+          .find((id) => id !== "proj-default"),
+        sid: document.querySelector('.v2-session-item[aria-current="true"]').dataset.sessionId })`
+  );
+  check("sidebar: adding a project opens its own session", sid !== "main", sid);
+  equal("sessions: the new one shows no message of main", await page.count(".timeline [data-bubble]"), 0);
+
+  // ---- drafts per session, also while switching quickly and after a restart
+  const DRAFT_2 = "第二个项目里还没发出的草稿";
+  await shown("");
+  await typeDraft(DRAFT_2);
+  for (const id of ["main", sid, "main", sid, "main"]) await page.js(`document.querySelector('${item(id)}').click()`);
+  await shown("只属于 main 的草稿");
+  await page.click(item(sid));
+  await shown(DRAFT_2);
+  check("drafts: each session gets its own back after quick switching", true);
+  await eventually(
+    "second draft on disk",
+    async () => (await withDaemon((s) => s.data.draft(sid))).text === DRAFT_2
+  );
+  equal("drafts: main keeps its own on disk", await storedDraft(), "只属于 main 的草稿");
+
+  await page.close();
+  disconnect();
+  page = await Page.open();
+  await page.until(
+    `document.querySelector('${item(sid)}')?.getAttribute("aria-current") === "true"`,
+    "last session after a restart"
+  );
+  await showComposer(page);
+  await shown(DRAFT_2);
+  check("restart: the last session and its draft are back", true);
+  await page.js(`window.__events = []; window.wovra.onV2Event((e) => window.__events.push(e)); 0`);
+
+  // ---- messages are answered by the chosen engine
+  const answered = async (n: number) => {
+    const over = `document.querySelectorAll('[data-turn-status="completed"], [data-turn-status="failed"]').length`;
+    await page.until(`${over} === ${n}`, `answer ${n}`, 30_000);
+    const turns = await page.js<string[]>(`[...document.querySelectorAll("[data-turn]")].map((e) => e.innerText)`);
+    if (await page.count('[data-turn-status="failed"]')) throw new Error(`a turn failed: ${turns.join(" | ")}`);
+  };
+  const lastTurn = () => page.js<string>(`[...document.querySelectorAll("[data-turn]")].at(-1).querySelector(".card-body")?.innerText ?? ""`);
+  equal("engines: a new session starts with an available one", await runtime(), ["antigravity", "gemini-4-neon-high"]);
+  await page.click(COMPOSER);
+  await page.enter();
+  await answered(1);
+  equal("engines: Antigravity got the chosen model and effort", await lastTurn(), "agy gemini-4-neon-high high");
+  await shown("");
+
+  await choose("model", "gemini-of-tomorrow");
+  await page.until(`document.querySelector("[data-runtime-error]")`, "refusal of an unknown model");
+  check(
+    "engines: a refusal says why",
+    (await page.text("[data-runtime-error]")).includes("ERR_MODEL_NOT_IN_CATALOG"),
+    await page.text("[data-runtime-error]")
+  );
+  equal("engines: after a refusal the menus show what is still used", await runtime(), ["antigravity", "gemini-4-neon-high"]);
+  equal(
+    "engines: a signed-out one cannot be chosen",
+    await page.js(`document.querySelector('[data-select="harness"] option[value="claude"]').disabled`),
+    true
+  );
+  await choose("harness", "claude");
+  await page.until(`/没有可用的模型/.test(document.querySelector("[data-runtime-error]")?.innerText)`, "refusal of claude");
+  equal("engines: nothing was switched instead", await runtime(), ["antigravity", "gemini-4-neon-high"]);
+
+  const handoffs = () =>
+    page.js<string[]>(`[...document.querySelectorAll("[data-handoff-state]")].map((e) => e.dataset.handoffState + ":" + e.innerText)`);
+  await choose("harness", "codex");
+  await page.until(`document.querySelector('[data-handoff-state="pending"]')`, "handoff waiting");
+  equal("handoff: it waits for the next message", await handoffs(), ["pending:待下一轮承接"]);
+  await typeDraft("现在由谁回答？");
+  await page.enter();
+  await answered(2);
+  check("handoff: Codex was started with it", /^codex gpt-e2e-listed medium with-handoff$/.test(await lastTurn()), await lastTurn());
+  await page.until(`document.querySelector('[data-handoff-state="consumed"]')`, "handoff taken over");
+  equal("handoff: shown as taken over only now", await handoffs(), ["consumed:已自动承接"]);
+  equal(
+    "timeline: the switch stands between the messages before and after it",
+    await page.js(`[...document.querySelectorAll("[data-turn], [data-switch-kind]")].map((e) => e.dataset.switchKind ?? "turn")`),
+    ["turn", "harness_handoff", "turn"]
+  );
+  const chosenModel = `document.querySelector('[data-select="model"]').selectedOptions[0].innerText`;
+  equal("engines: a list that may be of another account proves nothing", await page.js(chosenModel), "GPT Listed（未核实）");
+
+  // ---- signing in: cancel, open the page, finish
+  const claude = '[data-provider="claude"]';
+  await page.click('[data-left-tab="accounts"]');
+  await page.click(`${claude} [data-action="login-start"]`);
+  await page.click(`${claude} [data-action="login-cancel"]`);
+  await page.until(`document.querySelector('${claude}').dataset.loginState === "cancelled"`, "cancelled sign-in");
+  equal("sign-in: after cancelling it can be started again", await page.count(`${claude} [data-action="login-start"]`), 1);
+  await page.click(`${claude} [data-action="login-start"]`);
+  const opened: string[] = [];
+  testHooks.openLoginPage = (url) => void opened.push(url);
+  await page.click(`${claude} [data-action="login-open"]`);
+  await eventually("sign-in page", async () => opened.length === 1);
+  testHooks.openLoginPage = undefined;
+  equal("sign-in: the main process opens the provider's page", opened, [
+    "https://claude.ai/oauth/authorize?state=e2e-login-state",
+  ]);
+  fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR!, "approve"), "");
+  await page.until(`document.querySelector('${claude} [data-action="login-start"]') === null &&
+    document.querySelector('${claude}').dataset.loginState === "succeeded"`, "signed in to Claude");
+  check(
+    "sign-in: its address is in no event and nowhere on the page",
+    !(await page.js<string>(`JSON.stringify(window.__events) + document.body.innerHTML`)).includes("e2e-login-state")
+  );
+  // Codex writes its list again while the same account stays signed in.
+  const listFile = path.join(process.env.CODEX_HOME!, "models_cache.json");
+  const list = JSON.parse(fs.readFileSync(listFile, "utf8")) as object;
+  fs.writeFileSync(listFile, JSON.stringify({ ...list, fetched_at: new Date().toISOString() }));
+  await page.click('[data-action="refresh-quota"]');
+  await page.until(`${chosenModel} === "GPT Listed（缓存）"`, "the list of this account");
+  check("engines: a list written since then is marked as saved", true);
+  await page.until(`document.querySelector('[data-provider="antigravity"]').dataset.quotaStatus === "known"`, "known quota");
+  const quota = await page.js<string[]>(
+    `["antigravity", "codex", "claude"].map((p) => document.querySelector('[data-provider="' + p + '"]').dataset.quotaStatus)`
+  );
+  equal("quota: known where the program tells, unknown where it does not", quota, ["known", "unknown", "unknown"]);
+  equal("quota: the unknown ones say why", await page.count("[data-quota-reason='cli_does_not_expose_quota']"), 2);
+  await shot(page, "accounts");
+
+  // ---- aliases: long targets can be read in full, buttons keep to one line
+  const target = (alias: string) => `button.v2-alias-target[aria-label^="${alias} "]`;
+  await page.js(`document.querySelector('${target("neon-xhigh")}').scrollIntoView({ block: "center" })`);
+  await page.js(`document.querySelector('${target("neon-xhigh")}').focus()`);
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await page.until(`document.querySelector('${target("neon-xhigh")}').ariaExpanded === "true"`, "alias opened by keyboard");
+  equal(
+    "aliases: the opened one is shown in full, its name in one line",
+    await page.js(`(() => {
+      const el = document.querySelector('${target("neon-xhigh")}');
+      const name = el.parentElement.querySelector("code");
+      return [el.scrollWidth <= el.clientWidth, name.getClientRects().length, getComputedStyle(name).whiteSpace];
+    })()`),
+    [true, 1, "nowrap"]
+  );
+  await page.js(`document.querySelector('[aria-label="校验别名解析"]').select()`);
+  await page.click('[aria-label="校验别名解析"]');
+  await page.js(`document.querySelector('[aria-label="校验别名解析"]').select()`);
+  await page.type("opus");
+  await page.click('[data-action="resolve-alias"]');
+  await page.until(`document.querySelector("[data-resolve-result]")`, "resolved alias");
+  check(
+    "aliases: a model nobody can list is called unverified, not available",
+    (await page.text("[data-resolve-result]")).startsWith("未核实（按原样请求）"),
+    await page.text("[data-resolve-result]")
+  );
+  await page.until(`(() => {
+    const el = document.querySelector("[data-resolve-result]").getBoundingClientRect();
+    const pane = document.querySelector('[data-panel="v2-accounts"]').getBoundingClientRect();
+    return el.height > 0 && el.top >= pane.top && el.bottom <= pane.bottom + 1;
+  })()`, "the whole result in view");
+  check("aliases: the result is scrolled into view", true);
+  await shot(page, "aliases");
+
+  await open(sid);
+  await page.until(`!document.querySelector('[data-select="harness"] option[value="claude"]').disabled`, "claude available");
+  equal(
+    "engines: nothing can be sent while the engine is being switched",
+    await page.js(`(async () => {
+      const el = document.querySelector('[data-select="harness"]');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "claude");
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+      const send = document.querySelector('[data-action="send"]');
+      return [send.disabled, send.innerText.trim()];
+    })()`),
+    [true, "切换中…"]
+  );
+  await page.until(`document.querySelector('[data-select="harness"]').value === "claude" &&
+    !document.querySelector('[data-select="harness"]').disabled`, "claude chosen");
+  await typeDraft("第三个引擎");
+  await page.enter();
+  await answered(3);
+  check("engines: Claude Code answers after signing in", /^claude claude-\S+ \w+ with-handoff$/.test(await lastTurn()), await lastTurn());
+  await shot(page, "session");
+
+  // ---- where things run
+  await page.click('[data-tab="workers"]');
+  equal("workers: the form names the directory of the project", await page.text("[data-task-dir]"), fs.realpathSync(second));
+  const run = (cmd: string) =>
+    page.js<string>(`window.wovra.m1ExecTerminal(${JSON.stringify(cmd)}, ${JSON.stringify(projectId)}).then((r) => r.stdout)`);
+  equal("read-only commands run in the project", await run("cat where.txt"), "this is the second project\n");
+
+  // ---- a sensitive project: every task is approved here, or not run
+  const project = async (label: string, id = projectId) => {
+    const sens = `[data-project-id="${id}"] .v2-sens-chip`;
+    await page.click('[data-left-tab="buddies"]');
+    await page.click(sens);
+    await page.until(`document.querySelector('${sens}').innerText === "${label}"`, `project is ${label}`);
+  };
+  const bar = '[data-host="strict-approval"]';
+  const asks = (what: string) =>
+    page.until(`document.querySelector('${bar} [data-host="strict-approve"]:not(:disabled)') &&
+      document.querySelector('${bar} .host-approval-title').innerText.includes(${JSON.stringify(what)})`, `question about ${what}`);
+  // Chosen while the project is standard, and still in the form when it is not any more.
+  const taskEngine = '[data-form="task"] [aria-label="执行引擎"]';
+  const agyOption = `document.querySelector('${taskEngine} option[value="antigravity"]')`;
+  await page.click('[data-tab="workers"]');
+  await page.js(`(() => {
+    const el = document.querySelector('${taskEngine}');
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "antigravity");
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await page.until(`document.querySelector('[data-form="task"] [aria-label="任务模型"]').value.startsWith("gemini")`, "Antigravity in the form");
+  equal("workers: a standard project offers every engine", await page.js(`${agyOption}.disabled`), false);
+  await project("高敏");
+  await page.click('[data-tab="workers"]');
+  await page.until(`document.querySelector('${taskEngine}').value === "codex"`, "another engine in the form");
+  equal(
+    "workers: a sensitive project offers and keeps no engine it cannot use, and says so",
+    [
+      await page.js(`${agyOption}.disabled`),
+      await page.js(`${agyOption}.innerText`),
+      await page.text('[data-engine-replaced="antigravity"]'),
+      await page.value('[data-form="task"] [aria-label="任务模型"]'),
+    ],
+    [true, "Antigravity（不支持高敏）", "高敏项目不能使用 Antigravity，执行引擎已改为 Codex。", "gpt-e2e-listed"]
+  );
+  await shot(page, "worker-strict");
+  await open(sid);
+  await typeDraft("高敏项目里的问题");
+  await page.enter();
+  await asks("高敏项目里的问题");
+  const barText = await page.text(bar);
+  await shot(page, "approval");
+  equal("approval: the message waits", await page.count('[data-turn-status="awaiting_approval"]'), 1);
+  check(
+    "approval: it names project, engine, model and budget",
+    ["second project", "claude · ", "$20.00"].every((t) => barText.includes(t)),
+    barText
+  );
+  equal(
+    "approval: it names the directory and what may be changed",
+    [await page.text(`${bar} [data-binding="work_dir"]`), await page.text(`${bar} [data-binding="allowed_paths"]`)],
+    [fs.realpathSync(second), "工作目录里的所有文件"]
+  );
+  equal("approval: a short message is shown whole", await page.count(`${bar} [data-approval-abridged]`), 0);
+  await page.click(`${bar} [data-host="strict-approve"]`);
+  await answered(4);
+  equal("approval: once approved it is answered", await page.count(bar), 0);
+  const long = `这条不要执行${"很长的说明，".repeat(60)}最后一句`;
+  await typeDraft(long);
+  await page.enter();
+  await asks("这条不要执行");
+  check(
+    "approval: a long message is said to be cut off",
+    !(await page.text(bar)).includes("最后一句") &&
+      (await page.text(`${bar} [data-approval-abridged="true"]`)).includes(`${long.length} 字`),
+    await page.text(bar)
+  );
+  await page.click(`${bar} [data-host="strict-read"]`);
+  await page.until(`document.querySelector('${bar} [data-approval-body]')`, "the whole text");
+  equal("approval: all of it can be read before deciding", await page.text(`${bar} [data-approval-body]`), long);
+  await shot(page, "approval-full");
+  await page.click(`${bar} [data-host="strict-reject"]`);
+  await page.until(`document.querySelector('[data-turn-status="cancelled"]')`, "refused message");
+  equal("approval: a refused one is not answered", await page.count('[data-turn-status="completed"]'), 4);
+
+  // The oldest question first, and taking a message back takes its question back.
+  await page.until(`!document.querySelector('${bar}')`, "no question left");
+  await typeDraft("会被撤回的问题");
+  await page.enter();
+  await asks("会被撤回的问题");
+
+  await page.click('[data-tab="workers"]');
+  const field = (label: string) => `[data-form="task"] [aria-label="${label}"]`;
+  for (const [label, text] of [["任务标题", "高敏任务"], ["任务描述", "什么都不做"], ["允许修改的路径", "where.txt"]]) {
+    await page.click(field(label));
+    await page.type(text);
+  }
+  equal(
+    "workers: the form names the model it will use",
+    [await page.value(field("执行引擎")), await page.value(field("任务模型")), await page.value(field("任务预算上限"))],
+    ["codex", "gpt-e2e-listed", "20"]
+  );
+  equal(
+    "workers: how certain the model is stands beside the menu, not in it",
+    [
+      await page.text('[data-form="task"] [data-model-verification]'),
+      await page.js(`document.querySelector('${field("任务模型")}').selectedOptions[0].innerText`),
+    ],
+    ["缓存", "GPT Listed"]
+  );
+  await shot(page, "worker-form");
+  await page.click('[data-form="task"] [type="submit"]');
+  await page.until(`document.querySelector('${bar}').innerText.includes("之后还有 1 个")`, "a second question");
+  await asks("会被撤回的问题");
+  check("approval: the oldest question comes first", true);
+  await open(sid);
+  await page.click('[data-turn-status="awaiting_approval"] [data-action="cancel-turn"]');
+  await asks("高敏任务");
+  check("approval: a message cancelled on its card is not asked about any more", !(await page.text(bar)).includes("会被撤回的问题"));
+  equal(
+    "approval: a task names the paths it may change, and its text can be read",
+    [await page.text(`${bar} [data-binding="allowed_paths"]`), await page.count(`${bar} [data-host="strict-read"]`)],
+    ["where.txt", 1]
+  );
+  check("workers: approval is asked for exactly that model", (await page.text(bar)).includes("codex · gpt-e2e-listed"));
+  const task = () => page.js<[boolean, string]>(`window.wovra.m1Overview().then(async (o) => {
+    const g = await window.wovra.m1GetGraph(o.graphs.find((g) => g.title === "高敏任务").id);
+    return [g.started, g.nodes[0].status];
+  })`);
+  equal("workers: it has not started", await task(), [false, "pending"]);
+  await page.click(`${bar} [data-host="strict-reject"]`);
+  await eventually("refused task", async () => (await task())[1] === "discarded");
+  equal("workers: a refused task never ran", (await task())[0], false);
+
+  // The policy changes while something waits: the question disappears, and nothing runs by itself.
+  /** Everything an engine was ever given, started or not. */
+  const engineRuns = () => page.js<number>(`window.wovra.m1Overview().then((o) => o.graphs.length)`);
+  await open("main");
+  const mainBubbles = await page.count(".timeline [data-bubble]");
+  await open(sid);
+  const runs = await engineRuns();
+  await typeDraft("策略变化前的问题");
+  await page.enter();
+  await asks("策略变化前的问题");
+  await project("标准");
+  await page.until(`!document.querySelector('${bar}')`, "question withdrawn");
+  await open(sid);
+  const resend = '[data-turn-status="cancelled"] [data-action="resend-turn"]';
+  await page.until(`document.querySelector('${resend}')`, "message ended by the change");
+  await new Promise((r) => setTimeout(r, 1500));
+  equal("approval: a change of policy executes nothing", await engineRuns(), runs);
+  await answered(4);
+  await shot(page, "policy-changed");
+  await page.click(resend);
+  await shown("策略变化前的问题");
+  equal("approval: putting it back does not send it either", await engineRuns(), runs);
+  await page.click(COMPOSER);
+  await page.enter();
+  await answered(5);
+  check("approval: sent again by the user it is answered", true);
+
+  // Cancelling the only question empties the bar.
+  await project("高敏");
+  await open(sid);
+  await typeDraft("只有这一条");
+  await page.enter();
+  await asks("只有这一条");
+  await page.click('[data-turn-status="awaiting_approval"] [data-action="cancel-turn"]');
+  await page.until(`!document.querySelector('${bar}')`, "bar gone with the message");
+  check("approval: cancelling on the card closes the bar at once", true);
+  await project("标准");
+
+  // A sensitive project whose conversation has no engine yet cannot send at all.
+  await project("高敏", "proj-default");
+  await open("main");
+  await shown("只属于 main 的草稿");
+  await page.until(`document.querySelector("[data-needs-runtime]")`, "guidance");
+  check("no engine: it says what to do", (await page.text("[data-needs-runtime]")).includes("选择引擎和模型"));
+  equal("no engine: the button is off", await page.js(`document.querySelector('[data-action="send"]').disabled`), true);
+  equal(
+    "no engine: the menu asks for one, and offers none that cannot be used",
+    await page.js(`(() => {
+      const el = document.querySelector('[data-select="harness"]');
+      return [el.value, el.selectedOptions[0].innerText, el.querySelector('[value="antigravity"]').disabled, el.querySelector('[value="codex"]').disabled];
+    })()`),
+    ["", "选择引擎…", true, false]
+  );
+  const runsBefore = await engineRuns();
+  await page.click(COMPOSER);
+  await page.enter();
+  await new Promise((r) => setTimeout(r, 800));
+  equal("no engine: Enter sends nothing", [await page.value(COMPOSER), await page.count(".timeline [data-bubble]"), await page.count("[data-turn]"), await page.count(bar)],
+    ["只属于 main 的草稿", mainBubbles, 0, 0]);
+  equal("no engine: nothing was handed to anyone", await engineRuns(), runsBefore);
+  await shot(page, "needs-runtime");
+  await project("标准", "proj-default");
+  await open(sid);
+
+  // ---- a terminal per project
+  const PTY = ".v2-pty-pre";
+  const line = async (text: string) => {
+    await page.click('[data-input="pty-terminal"]');
+    await page.type(text);
+    await page.click('[data-action="pty-send"]');
+  };
+  await page.click('[data-action="terminal-pty-tab"]');
+  equal(
+    "terminal: which mode is on is marked",
+    await page.js(`[...document.querySelectorAll('.v2-term-modes [role="tab"]')].map((e) => e.innerText + ":" + e.ariaSelected)`),
+    ["只读命令:false", "交互式终端 (PTY):true"]
+  );
+  await page.click('[data-action="pty-spawn"]');
+  // The typed line does not contain the text it prints, so an echo cannot pass for output.
+  await line(`printf '%s%s\\n' WOVRA_ E2E_OK; pwd | sed 's/^/AT=/'`);
+  await page.until(`document.querySelector("${PTY}").innerText.includes("WOVRA_E2E_OK")`, "output of the shell");
+  await page.until(`document.querySelector("${PTY}").innerText.match(/AT=\\/.*second project/)`, "directory of the shell");
+  check("pty: runs commands in the directory of its project", true);
+  await shot(page, "terminal");
+  const ptyId = await page.js<string>(`window.wovra.v2PtyList().then((r) => r.ptys[0].pty_id)`);
+
+  await open("main");
+  await shown("只属于 main 的草稿");
+  equal("pty: another project does not show it", (await page.text(PTY)).includes("WOVRA_E2E_OK"), false);
+  equal("workers: the form follows the project", await page.js(`(async () => {
+    document.querySelector('[data-tab="workers"]').click();
+    await new Promise((r) => setTimeout(r, 100));
+    return document.querySelector("[data-task-dir]").innerText;
+  })()`), workspace);
+  for (const call of [
+    `v2PtyWrite("${ptyId}", "proj-default", btoa("echo no\\n"))`,
+    `v2PtyAttach("${ptyId}", "proj-default")`,
+    `v2PtyKill("${ptyId}", "proj-default")`,
+  ]) {
+    const code = await page.code(call);
+    check(`pty: refused from another project: ${call.split("(")[0]}`, code.startsWith("ERR_"), code);
+  }
+
+  // ---- an interrupted event stream
+  await open(sid);
+  check("pty: it is still there on coming back", (await page.text(PTY)).includes("WOVRA_E2E_OK"));
+  await page.js(`window.__events.length = 0`);
+  await line(`sleep 0.4; printf '%s%s\\n' AFTER_ THE_CUT`);
+  dropEventConnection();
+  await withDaemon((s) => s.m1.m1Call("v2.session.update", { session_id: sid, title: "断线期间改名" }));
+  await page.until(`window.__events.some((e) => e.kind === "stream.ready")`, "event stream back");
+  await page.until(`document.querySelector("${PTY}").innerText.includes("AFTER_THE_CUT")`, "output after the cut");
+  await page.until(`document.querySelector('${item(sid)}').innerText.includes("断线期间改名")`, "missed change");
+  equal("events: a cut is announced once and the stream continues", await page.js(
+    `window.__events.filter((e) => e.kind.startsWith("stream.")).map((e) => e.kind)`), ["stream.interrupted", "stream.ready"]);
+  const text = await page.text(PTY);
+  check("events: the terminal says so and shows the output once",
+    text.includes("输出流已中断") && text.split("AFTER_THE_CUT").length === 2, text);
+
+  await line("exit");
+  await page.until(`document.querySelector("${PTY}").dataset.ptyAlive === "false"`, "shell ended");
+  equal("pty: a shell that ended gives its slot back", await page.js(`window.wovra.v2PtyList().then((r) => r.ptys.length)`), 0);
+
+  // ---- presence
+  const present = () => page.js<{ active: boolean; locked: boolean; online: boolean }>(
+    `window.wovra.v2PresenceStatus().then((p) => ({ active: p.active, locked: p.screen_locked, online: p.online }))`);
+  const becomes = async (name: string, want: { active: boolean; locked: boolean; online: boolean }) => {
+    await eventually(name, async () => JSON.stringify(await present()) === JSON.stringify(want)).catch(() => undefined);
+    equal(`presence: ${name}`, await present(), want);
+  };
+  equal("presence: nobody is there until the window says so", (await present()).active, false);
+  presence.windowOpened();
+  powerMonitor.emit("unlock-screen");
+  presence.focusChanged(true);
+  await becomes("with a focused window it is active", { active: true, locked: false, online: true });
+  powerMonitor.emit("lock-screen");
+  await becomes("locking ends it", { active: false, locked: true, online: true });
+  powerMonitor.emit("suspend");
+  await becomes("asleep it is offline", { active: false, locked: true, online: false });
+  powerMonitor.emit("resume");
+  await becomes("waking up does not unlock", { active: false, locked: true, online: true });
+  powerMonitor.emit("unlock-screen");
+  await becomes("unlocking does", { active: true, locked: false, online: true });
+  presence.focusChanged(false);
+  await presence.windowsClosed();
+  await becomes("closing the window ends it", { active: false, locked: false, online: false });
+
+  // ---- archived sessions: another one that exists is shown, or that there is none
+  await open("main");
+  await clearDraft();
+  const archive = (id: string, archived: boolean) =>
+    withDaemon((s) => s.m1.m1Call("v2.session.update", { session_id: id, archived }));
+  await archive("main", true);
+  await page.until(`document.querySelector("[data-active-session]")?.dataset.activeSession === "${sid}"`, "the other session");
+  await archive(sid, true);
+  await page.until(`document.querySelector("[data-no-session]")`, "empty state");
+  equal("sessions: without any there is nothing to write into", await page.count(COMPOSER), 0);
+  await shot(page, "no-session");
+  await archive("main", false);
+  await page.until(`document.querySelector("[data-active-session]")?.dataset.activeSession === "main"`, "main again");
+  check("sessions: only one that exists is ever shown", true);
+  // Nor one of a project that was archived.
+  await archive(sid, false);
+  await page.until(`document.querySelector('${item(sid)}')`, "the second session again");
+  await open(sid);
+  await withDaemon((s) => s.m1.m1Call("v2.project.update", { project_id: projectId, archived: true }));
+  await page.until(`document.querySelector("[data-active-session]")?.dataset.activeSession === "main"`, "a session of a visible project");
+  equal("sessions: those of an archived project are gone with it", await page.count(item(sid)), 0);
+  await showComposer(page);
+  await page.close();
+}
+
+/** Keeps a picture for a person to look at, when asked to. */
+async function shot(page: Page, name: string): Promise<void> {
+  const dir = process.env.WOVRA_DESKTOP_E2E_SHOTS;
+  if (!dir) return;
+  const { data } = (await page.cdp("Page.captureScreenshot", { format: "png" })) as { data: string };
+  fs.writeFileSync(path.join(dir, `${name}.png`), Buffer.from(data, "base64"));
+}
+
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
+  if (process.env.WOVRA_DESKTOP_E2E_SESSIONS_ONLY === "1") {
+    await first.close();
+    await checkWorkbenchSessions();
+    return pid;
+  }
   equal(
     "trusted preload ping reports the live daemon role",
     await first.js(`window.wovra.ping().then((p) => p.daemonRoleMode)`),
     "embedded-home"
   );
   await checkSecurity(first);
+  await checkV2Workbench(first);
   await checkDaemonBinding(pid);
   checkDefaultPaths();
   await checkReplicaOwnership();
@@ -4375,6 +5005,7 @@ async function scenario(): Promise<number> {
   await checkM3FleetAndBackup();
   await checkCrossPlatformIpcAndPaths();
   await checkAutoUpdater();
+  await checkWorkbenchSessions();
   return pid;
 }
 

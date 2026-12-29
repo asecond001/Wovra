@@ -714,6 +714,7 @@ impl M3Manager {
                 let kind = match info.engine {
                     AgentEngineKind::Codex => "cli_exec_json",
                     AgentEngineKind::ClaudeCode => "cli_stream_json",
+                    AgentEngineKind::Antigravity => "cli_stream_json",
                     AgentEngineKind::AcpStdio => "acp_stdio_jsonrpc",
                     AgentEngineKind::Scripted => "scripted",
                 };

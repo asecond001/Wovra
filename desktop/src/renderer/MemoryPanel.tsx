@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { M1Overview, MemoryEntry, MemoryScopeInput } from "../shared/types";
+import type { M1Overview, MemoryEntry, MemoryScopeInput, V2Project } from "../shared/types";
 import { errorText } from "./errors";
 import { usePages } from "./pages";
 import "./panels.css";
@@ -108,6 +108,7 @@ function useMemoryRevision(overview: M1Overview, refresh: () => Promise<unknown>
 export function MemoryPanel({
   overview,
   buddyId,
+  project,
   form,
   onForm,
   refresh,
@@ -115,6 +116,8 @@ export function MemoryPanel({
 }: {
   overview: M1Overview;
   buddyId: string;
+  /** Whose notes the project scope means. */
+  project: V2Project | null;
   form: MemoryForm;
   onForm: (form: MemoryForm) => void;
   refresh: () => Promise<unknown>;
@@ -126,7 +129,7 @@ export function MemoryPanel({
   // Cached text is shown only under the exact revision it was read in, so any change hides
   // it in the same render. The effect then frees it.
   const { owner, revision, isCurrent } = useMemoryRevision(overview, refresh);
-  const view = JSON.stringify([owner, form.scope, buddyId]);
+  const view = JSON.stringify([owner, form.scope, buddyId, project?.project_id]);
   const keyAt = (rev: number) => `${rev}:${view}`;
   const cacheKey = keyAt(revision);
   const [cache, setCache] = useState<Cache>(() => emptyCache(cacheKey));
@@ -248,7 +251,9 @@ export function MemoryPanel({
   const scope = (): MemoryScopeInput =>
     form.scope === "buddy_private"
       ? { kind: "buddy_private", buddy_id: buddyId }
-      : { kind: form.scope };
+      : form.scope === "project" && project
+        ? { kind: "project", project_id: project.project_id }
+        : { kind: form.scope };
 
   const run = async (label: string, action: () => Promise<string>) => {
     if (busy) return;
@@ -300,7 +305,7 @@ export function MemoryPanel({
             value={form.scope}
             onChange={(e) => onForm({ ...form, scope: e.target.value as ScopeKind })}
           >
-            <option value="project">项目域 ({overview.workspace_id})</option>
+            <option value="project">项目域 ({project?.name ?? overview.workspace_id})</option>
             <option value="buddy_private">伙伴私密域 ({buddyId})</option>
             <option value="user">用户域</option>
           </select>

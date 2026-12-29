@@ -1541,6 +1541,13 @@ impl WovraClient {
         Ok(intents.into_iter().map(PendingBubble::from).collect())
     }
 
+    /// A command of this device by its ID, in whatever state it is (read-only). `None` if it was
+    /// never queued here.
+    pub fn command(&self, session: &str, command_id: &str) -> Result<Option<PendingBubble>> {
+        let intent = self.read_checked(Some(session), |t| Ok(t.intent(command_id)?))?;
+        Ok(intent.filter(|i| i.session == session).map(PendingBubble::from))
+    }
+
     /// Current unsent draft text for `session` (read-only).
     pub fn draft(&self, session: &str) -> Result<Option<String>> {
         self.read_checked(Some(session), |t| Ok(t.draft(session)?))

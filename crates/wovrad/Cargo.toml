@@ -14,15 +14,22 @@ wovra-core.workspace = true
 wovra-m1.workspace = true
 wovra-net.workspace = true
 wovra-protocol.workspace = true
+wovra-proxy = { path = "../wovra-proxy" }
 wovra-runner.workspace = true
 wovra-sim.workspace = true
 wovra-store.workspace = true
+base64 = "0.22"
+portable-pty = "0.9"
 prost.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.45", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "sync", "time"] }
+tokio = { version = "1.45", features = ["rt-multi-thread", "net", "io-util", "macros", "process", "signal", "sync", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-native-certs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["fs", "process"] }

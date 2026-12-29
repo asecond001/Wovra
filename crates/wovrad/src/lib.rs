@@ -9,12 +9,25 @@ pub mod local_v1 {
     include!(concat!(env!("OUT_DIR"), "/wovra.local.v1.rs"));
 }
 
+mod cli;
+mod egress;
+mod events;
+mod handoff;
 mod m1_rpc;
 mod m2_rpc;
 mod m3_rpc;
+mod model_catalog;
+mod presence;
+mod provider_auth;
+mod pty_manager;
+mod redaction;
 mod role;
 mod transport;
+mod turns;
+mod v2_rpc;
+mod v2_store;
 
+pub use events::EventBus;
 pub use role::{DaemonRoleMode, RoleBinding, RoleGuard};
 pub use transport::{
     LocalConnection, LocalListener, constant_time_token_eq, is_valid_windows_pipe_name,
@@ -41,7 +54,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot},
+    sync::{Mutex as AsyncMutex, Semaphore, broadcast, mpsc, oneshot},
 };
 use wovra_client::{
     BlockAuthor as CAuthor, BlockChangeKind as CChangeKind, BubbleState as CBubbleState,
@@ -49,7 +62,8 @@ use wovra_client::{
     PendingBubble as CPendingBubble, Queued, SendRequest, WovraClient,
 };
 use wovra_m1::{
-    AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error, RunLimits, WorkspaceGuard,
+    AdapterSettings, AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error,
+    RunLimits, WorkspaceGuard,
     util::{sha256_hex, validate_id},
 };
 use wovra_store::{StoreError, replica_origin};
@@ -148,6 +162,19 @@ pub struct DaemonConfig {
     pub remote_home_identity: Option<PathBuf>,
     pub codex: CodexConfig,
     pub limits: RunLimits,
+    /// The other agents and the provider programs. Default: what this computer has.
+    pub agents: Option<AgentHost>,
+}
+
+/// Agents and logins that are named instead of looked for, e.g. in tests.
+#[derive(Debug, Clone)]
+pub struct AgentHost {
+    pub settings: AdapterSettings,
+    /// Provider programs by provider (`antigravity`, `codex`, `claude`).
+    pub binaries: Vec<(&'static str, PathBuf)>,
+    /// Directory with `codex/auth.json`, `claude/.credentials.json` and API keys as files in
+    /// `api-keys`.
+    pub logins: PathBuf,
 }
 
 impl DaemonConfig {
@@ -171,6 +198,7 @@ impl DaemonConfig {
                 .map(PathBuf::from),
             codex: CodexConfig::default(),
             limits: RunLimits::default(),
+            agents: None,
         }
     }
 }
@@ -223,6 +251,8 @@ pub struct DaemonState {
     workspace_dir: Option<PathBuf>,
     m2: Arc<m2_rpc::M2HomeManager>,
     m3: Arc<m3_rpc::M3Manager>,
+    v2: Arc<v2_rpc::V2Manager>,
+    events: Arc<EventBus>,
     socket_path: PathBuf,
     state_root: PathBuf,
     daemon_instance_id: String,
@@ -270,11 +300,12 @@ impl DaemonState {
         validate_id("workspace", &config.workspace)?;
         validate_id("account", &config.account)?;
         let state_root = config.state_dir.clone().unwrap_or_else(|| parent.join("wovra-state"));
+        let remote_identity = config.remote_home_identity.clone();
         let binding = RoleBinding {
             account: &config.account,
             workspace: &config.workspace,
             replica_path: &db_path,
-            remote_identity: config.remote_home_identity.as_deref(),
+            remote_identity: remote_identity.as_deref(),
         };
         let home_dir = binding.home_dir(&state_root);
         let home_id = binding.home_id();
@@ -334,22 +365,64 @@ impl DaemonState {
             ),
             None => None,
         };
+        let events = Arc::new(EventBus::with_instance(daemon_instance_id.clone()));
+        let v2_store =
+            Arc::new(v2_store::V2Store::open_bound(&state_root, &binding, workspace_dir.as_deref())?);
+        let presence = Arc::new(presence::SessionPresenceLeaseManager::new(Arc::clone(&events)));
+        let (mut settings, credentials, providers) = match config.agents {
+            Some(host) => {
+                let credentials = egress::HostCredentials::in_dir(&host.logins);
+                let providers = provider_auth::ProviderAuthManager::with_programs(
+                    Arc::clone(&events),
+                    host.binaries,
+                    credentials.clone(),
+                );
+                (host.settings, credentials, providers)
+            }
+            None => (
+                AdapterSettings::from_env(),
+                egress::HostCredentials::of_user(),
+                provider_auth::ProviderAuthManager::new(Arc::clone(&events)),
+            ),
+        };
+        let providers = Arc::new(providers);
         // Whoever holds this engine decides about graphs, memory and policy, and finishes what
         // was accepted before a restart. A replica leaves both to its Home.
-        let m1 = if mode.may_run_home() {
-            Some(Arc::new(M1Engine::open(EngineConfig {
-                state_root: state_root.clone(),
-                account_id: config.account.clone(),
-                workspace_id: config.workspace,
-                replica_path: db_path,
-                workspace_dir: config.workspace_dir,
-                rebind: config.rebind_workspace,
-                codex: config.codex,
-                limits: config.limits,
-            })?))
+        let (m1, egress) = if mode.may_run_home() {
+            // Ready before the engine, which may go on with earlier work as soon as it is open.
+            let egress =
+                egress::EgressManager::new(Arc::clone(&v2_store), Arc::clone(&presence), credentials)?
+                    .renewed_by(Arc::clone(&providers))
+                    .install(&mut settings);
+            let engine = M1Engine::open_with(
+                EngineConfig {
+                    state_root: state_root.clone(),
+                    account_id: config.account.clone(),
+                    workspace_id: config.workspace,
+                    replica_path: db_path,
+                    workspace_dir: config.workspace_dir,
+                    rebind: config.rebind_workspace,
+                    codex: config.codex,
+                    limits: config.limits,
+                },
+                settings,
+            )?;
+            (Some(Arc::new(engine)), Some(egress))
         } else {
-            None
+            (None, None)
         };
+        let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
+            store: v2_store,
+            events: Arc::clone(&events),
+            client: Arc::clone(&client),
+            m1: m1.clone(),
+            providers,
+            presence,
+            egress,
+            role_mode: mode,
+            account: config.account.clone(),
+            workspace_dir: workspace_dir.clone(),
+        }));
         role.keep();
         Ok(Arc::new(Self {
             client,
@@ -358,6 +431,8 @@ impl DaemonState {
             workspace_dir,
             m2,
             m3,
+            v2,
+            events,
             socket_path: config.socket_path,
             state_root,
             daemon_instance_id,
@@ -720,6 +795,20 @@ impl DaemonState {
         self.m2.stop_if_running().await;
     }
 
+    /// Goes on with messages that were waiting for an engine when the daemon stopped. Call it
+    /// after the engine has taken up its accepted graphs.
+    pub fn resume_turns(&self) -> Result<(), M1Error> {
+        self.v2.resume_turns()
+    }
+
+    pub fn shutdown_v2(&self) {
+        self.v2.shutdown();
+    }
+
+    pub fn events(&self) -> &Arc<EventBus> {
+        &self.events
+    }
+
     /// Test-only helper exposing the desktop replica client (e.g. for controllable clock tests).
     pub fn desktop_client_for_test(&self) -> Arc<WovraClient> {
         Arc::clone(&self.client)
@@ -791,6 +880,15 @@ impl DaemonState {
                 Err(e) => m1_error(&e),
             };
         }
+        if method.starts_with("v2.") {
+            return match self.v2.call(&session, conn_id, &method, &params).await {
+                Ok(value) => match serde_json::to_string(&value) {
+                    Ok(result_json) => ResBody::M1Call(M1CallResponse { result_json }),
+                    Err(e) => m1_error(&M1Error::from(e)),
+                },
+                Err(e) => m1_error(&e),
+            };
+        }
         if method.starts_with("m2.") {
             return match self.m2.call(&session, &method, &params).await {
                 Ok(value) => match serde_json::to_string(&value) {
@@ -799,6 +897,17 @@ impl DaemonState {
                 },
                 Err(e) => m1_error(&e),
             };
+        }
+        // A task for the fleet is another way around the approval, see `route_message`.
+        if method == "m3.task.submit"
+            && let Ok(asked) = serde_json::from_str::<serde_json::Value>(&params)
+        {
+            let to = asked["session"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("main");
+            if let Err(e) = self.v2.route_message(to, "fleet")
+                && e.code() == ErrorCode::PolicyDenied
+            {
+                return m1_error(&e);
+            }
         }
         if method.starts_with("m3.") {
             return match self.m3.call(&session, &method, &params).await {
@@ -815,9 +924,23 @@ impl DaemonState {
             let e = self.role_mode().check_local_home(&method).err();
             return m1_error(&e.unwrap_or_else(|| M1Error::new(ErrorCode::Internal, "no workspace engine")));
         };
+        let v2 = Arc::clone(&self.v2);
         let done = tokio::task::spawn_blocking(move || {
-            let value = m1_rpc::call(&m1, &session, &method, &params)?;
-            Ok::<_, M1Error>(serde_json::to_string(&value)?)
+            let value =
+                m1_rpc::call(&m1, &session, &method, &params, &|graph| v2.check_start(&m1, graph), &|| {
+                    v2.workspace_owner()
+                });
+            // Also after an error: part of it may have been done.
+            if method.starts_with("m1.memory.") {
+                v2.memory_changed(&session);
+            }
+            if method == "m1.graph.discard_node"
+                && let Ok(graph) = &value
+                && let Some(id) = graph["id"].as_str()
+            {
+                v2.graph_dropped(id);
+            }
+            Ok::<_, M1Error>(serde_json::to_string(&value?)?)
         })
         .await;
         match done {
@@ -870,6 +993,7 @@ impl DaemonState {
                             ord: b.ord,
                             rev: b.rev,
                             text: b.text,
+                            submit_command_id: b.submit_command_id.unwrap_or_default(),
                             sealed: b.sealed,
                             deleted: b.deleted,
                             author: match b.author {
@@ -923,50 +1047,79 @@ impl DaemonState {
             ReqBody::Send(r) => {
                 let c = self.current_client();
                 let sess = r.session.clone();
+                // A session with an engine of its own is answered here. Its message is still
+                // recorded at the Home, pinned so that no runner of the fleet answers it too.
+                let v2 = Arc::clone(&self.v2);
+                let local = route(&v2, &r.session, &r.pinned_runner)?;
+                let pinned_runner = if local { turns::LOCAL_ENGINE.to_owned() } else { r.pinned_runner };
                 let queued = tokio::task::spawn_blocking(move || {
-                    c.send(SendRequest {
-                        command_id: r.command_id,
-                        session: r.session,
-                        task: r.task,
-                        text: r.text,
-                        budget_units: r.budget_units,
-                        pinned_runner: r.pinned_runner,
-                        retry_safe: r.retry_safe,
-                        expected_draft_version: r.expected_draft_version,
-                        supersede_command_id: r.supersede_command_id,
-                    })
+                    let turn = local.then(|| (r.session.clone(), r.command_id.clone(), r.text.clone()));
+                    v2.with_turn(
+                        turn,
+                        |e| ClientError::Storage(e.to_string()),
+                        || {
+                            c.send(SendRequest {
+                                command_id: r.command_id,
+                                session: r.session,
+                                task: r.task,
+                                text: r.text,
+                                budget_units: r.budget_units,
+                                pinned_runner,
+                                retry_safe: r.retry_safe,
+                                expected_draft_version: r.expected_draft_version,
+                                supersede_command_id: r.supersede_command_id,
+                            })
+                        },
+                    )
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
                 self.m2.pump_local_sync(Some(&sess)).await;
+                self.events
+                    .emit("timeline.updated", serde_json::json!({ "session": sess, "action": "send" }));
                 Ok(ResBody::Bubble(bubble_response(queued)))
             }
             ReqBody::FollowUp(r) => {
                 let c = self.current_client();
                 let sess = r.session.clone();
+                let v2 = Arc::clone(&self.v2);
                 let queued = tokio::task::spawn_blocking(move || {
-                    c.follow_up(FollowUpRequest {
-                        command_id: r.command_id,
-                        session: r.session,
-                        task: r.task,
-                        expected_rev: r.has_expected_rev.then_some(r.expected_rev),
-                        text: r.text,
-                        expected_draft_version: r.expected_draft_version,
-                        supersede_command_id: r.supersede_command_id,
-                    })
+                    let local = route(&v2, &r.session, "")?;
+                    let turn = local.then(|| (r.session.clone(), r.command_id.clone(), r.text.clone()));
+                    v2.with_turn(
+                        turn,
+                        |e| ClientError::Storage(e.to_string()),
+                        || {
+                            c.follow_up(FollowUpRequest {
+                                command_id: r.command_id,
+                                session: r.session,
+                                task: r.task,
+                                expected_rev: r.has_expected_rev.then_some(r.expected_rev),
+                                text: r.text,
+                                expected_draft_version: r.expected_draft_version,
+                                supersede_command_id: r.supersede_command_id,
+                            })
+                        },
+                    )
                 })
                 .await
                 .map_err(|e| ClientError::Storage(e.to_string()))??;
                 self.m2.pump_local_sync(Some(&sess)).await;
+                self.events
+                    .emit("timeline.updated", serde_json::json!({ "session": sess, "action": "follow_up" }));
                 Ok(ResBody::Bubble(bubble_response(queued)))
             }
             ReqBody::Cancel(r) => {
                 let c = self.current_client();
-                let outcome =
-                    tokio::task::spawn_blocking(move || c.cancel(&r.submit_command_id, &r.cancel_command_id))
-                        .await
-                        .map_err(|e| ClientError::Storage(e.to_string()))??;
+                let v2 = Arc::clone(&self.v2);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    v2.cancel_turn(&r.submit_command_id);
+                    c.cancel(&r.submit_command_id, &r.cancel_command_id)
+                })
+                .await
+                .map_err(|e| ClientError::Storage(e.to_string()))??;
                 self.m2.pump_local_sync(None).await;
+                self.events.emit("timeline.updated", serde_json::json!({ "action": "cancel" }));
                 Ok(ResBody::Cancel(CancelResponse {
                     outcome: match outcome {
                         CCancelOutcome::Withdrawn => CancelOutcome::Withdrawn as i32,
@@ -1041,9 +1194,19 @@ impl DaemonState {
                 }))
             }
             // Routed by `serve_connection` before it gets here.
-            ReqBody::M1Call(_) => Err(ClientError::Invalid("unexpected m1 call".into())),
+            ReqBody::M1Call(_) | ReqBody::SubscribeEvents(_) => {
+                Err(ClientError::Invalid("unexpected routed call".into()))
+            }
         }
     }
+}
+
+/// Who answers a session. If that cannot be told, the message is refused, not sent elsewhere.
+fn route(v2: &v2_rpc::V2Manager, session: &str, runner: &str) -> Result<bool, ClientError> {
+    v2.route_message(session, runner).map_err(|e| match e.code() {
+        ErrorCode::NotFound | ErrorCode::PolicyDenied => ClientError::Invalid(e.to_string()),
+        _ => ClientError::Storage(e.to_string()),
+    })
 }
 
 fn m1_error(e: &M1Error) -> ResBody {
@@ -1102,6 +1265,8 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
         })
     };
 
+    let mut event_sub_task: Option<tokio::task::JoinHandle<()>> = None;
+
     let read = loop {
         let LocalRequest { request_id, auth_token, body } =
             match read_frame::<_, LocalRequest>(&mut reader).await {
@@ -1122,7 +1287,48 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
             continue;
         }
         let body = match body {
-            Some(ReqBody::M1Call(call)) if m1_rpc::is_slow(&call.method) => {
+            Some(ReqBody::SubscribeEvents(sub_req)) => {
+                if let Some(prev) = event_sub_task.take() {
+                    prev.abort();
+                }
+                let events = Arc::clone(&state.events);
+                let start = events.subscribe_from(&sub_req.instance_id, sub_req.since_seq);
+                if replies
+                    .send(LocalResponse { request_id, body: Some(ResBody::Ok(OkResponse {})) })
+                    .await
+                    .is_err()
+                {
+                    break Ok(());
+                }
+                let out_tx = replies.clone();
+                event_sub_task = Some(tokio::spawn(async move {
+                    let send = |ev| {
+                        let reply = LocalResponse { request_id: 0, body: Some(ResBody::Event(ev)) };
+                        out_tx.send(reply)
+                    };
+                    let mut last_seq = 0;
+                    let events::Subscription { mut first, mut rx } = start;
+                    loop {
+                        for ev in first.drain(..) {
+                            last_seq = last_seq.max(ev.seq);
+                            if send(ev).await.is_err() {
+                                return;
+                            }
+                        }
+                        match rx.recv().await {
+                            Ok(ev) if ev.seq <= last_seq => {}
+                            Ok(ev) => first.push(ev),
+                            // Too slow for the live channel: continue from what the bus kept.
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                events::Subscription { first, rx } = events.resume(last_seq);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return,
+                        }
+                    }
+                }));
+                continue;
+            }
+            Some(ReqBody::M1Call(call)) if m1_rpc::is_slow(&call.method) || v2_rpc::is_slow(&call.method) => {
                 match Arc::clone(&state.slow_calls).try_acquire_owned() {
                     Ok(permit) => {
                         let (state, session, replies) =
@@ -1154,8 +1360,13 @@ pub async fn serve_connection(connection: LocalConnection, state: Arc<DaemonStat
         }
     };
     // Finish outstanding replies: the client may have closed only its sending side.
+    if let Some(sub) = event_sub_task.take() {
+        sub.abort();
+    }
     drop((quick, replies));
     let _ = quick_task.await;
+    // Whoever vouched for the user's presence over this connection no longer does.
+    state.v2.connection_closed(conn_id);
     // P0-2: Auto-release any update-pause lease held by this connection if it disconnected
     // without completing `daemon.shutdown`.
     state.release_drain_for_connection(conn_id).await;

@@ -17,6 +17,7 @@ import type {
   ReplicaStats,
   SendInput,
   StoredDraft,
+  V2PushEvent,
 } from "../shared/types";
 
 const MAX_LOCAL_FRAME = 4 * 1024 * 1024;
@@ -208,6 +209,11 @@ export class LocalIpcClient {
   private connecting: Promise<Connection> | null = null;
   private connectionGen = 0;
   private nextId = 1;
+  private eventListener: ((ev: V2PushEvent) => void) | null = null;
+  private eventsClosed: { conn: Connection; notify: () => void } | null = null;
+  /** Called for every connection after the first one, e.g. after a timeout reset it. */
+  onReconnected: (() => void) | null = null;
+  private connectedOnce = false;
 
   constructor(
     private readonly socketPath: string,
@@ -291,6 +297,8 @@ export class LocalIpcClient {
       throw err;
     }
     this.current = conn;
+    if (this.connectedOnce) queueMicrotask(() => this.onReconnected?.());
+    this.connectedOnce = true;
     return conn;
   }
 
@@ -313,6 +321,11 @@ export class LocalIpcClient {
     for (const p of pending) {
       clearTimeout(p.timer);
       p.reject(err);
+    }
+    if (this.eventsClosed?.conn === conn) {
+      const { notify } = this.eventsClosed;
+      this.eventsClosed = null;
+      notify();
     }
   }
 
@@ -338,6 +351,28 @@ export class LocalIpcClient {
           oneofs: true,
         }) as Record<string, unknown>;
         const reqId = toNum(obj.requestId);
+        if (reqId === 0 && obj.body === "event") {
+          const raw = obj.event as Record<string, unknown> | undefined;
+          if (raw && this.eventListener) {
+            let parsedPayload: Record<string, unknown> = {};
+            try {
+              const dec = JSON.parse(String(raw.payloadJson ?? "{}"));
+              if (dec && typeof dec === "object" && !Array.isArray(dec)) {
+                parsedPayload = dec as Record<string, unknown>;
+              }
+            } catch {
+              parsedPayload = {};
+            }
+            this.eventListener({
+              seq: toNum(raw.seq),
+              kind: String(raw.kind ?? ""),
+              payload: parsedPayload,
+              at_ms: toNum(raw.atMs),
+              instance_id: String(raw.instanceId ?? ""),
+            });
+          }
+          continue;
+        }
         const pending = conn.inflight.get(reqId);
         if (!pending) continue;
         conn.inflight.delete(reqId);
@@ -449,6 +484,7 @@ export class LocalIpcClient {
       sealed: Boolean(b.sealed),
       deleted: Boolean(b.deleted),
       author: mapAuthor(toNum(b.author)),
+      submitCommandId: b.submitCommandId ? String(b.submitCommandId) : null,
     }));
     return {
       blocks,
@@ -569,6 +605,23 @@ export class LocalIpcClient {
   ): Promise<unknown> {
     return m1Result(await this.call(m1Request(method, params), timeoutMs));
   }
+
+  /**
+   * Subscribes this dedicated connection to wovrad's events, continuing after `sinceSeq` of
+   * `instanceId`. `onClose` is called once when the connection ends after that.
+   */
+  async subscribeEvents(
+    instanceId: string,
+    sinceSeq: number,
+    onEvent: (ev: V2PushEvent) => void,
+    onClose: () => void
+  ): Promise<void> {
+    const conn = await this.acquire();
+    this.eventListener = onEvent;
+    await this.request(conn, { subscribeEvents: { instanceId, sinceSeq } }, DEFAULT_TIMEOUT_MS);
+    if (conn.closed) throw new LocalIpcError("ERR_IPC_CLOSED", "wovrad socket closed");
+    this.eventsClosed = { conn, notify: onClose };
+  }
 }
 
 /** Select the role explicitly when starting a daemon, including on installs with an existing Home. */
@@ -620,10 +673,12 @@ export interface DaemonIdentity {
 export interface DaemonSession {
   /** Replica reads, drafts, outbox. */
   data: LocalIpcClient;
-  /** Short M1 reads and writes. */
+  /** Short M1/V2 reads and writes. */
   m1: LocalIpcClient;
   /** Integration and terminal commands, which may run for minutes. */
   exec: LocalIpcClient;
+  /** Dedicated push-event stream connection (`SubscribeEventsRequest`). */
+  events: LocalIpcClient;
   identity(): DaemonIdentity;
   /**
    * PID of `wovrad` if this Electron process spawned it AND it has not yet exited;
@@ -895,6 +950,7 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
     data: lane(),
     m1: lane(),
     exec: lane(),
+    events: lane(),
     identity: () => {
       if (!identity) throw new LocalIpcError("ERR_DAEMON_UNAVAILABLE", "handshake not completed");
       return identity;
@@ -906,6 +962,7 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
       session.data.close();
       session.m1.close();
       session.exec.close();
+      session.events.close();
     },
   };
 

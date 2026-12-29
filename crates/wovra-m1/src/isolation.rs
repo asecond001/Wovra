@@ -107,6 +107,32 @@ pub(crate) fn minimal_path() -> String {
     }
 }
 
+/// Git by its full path, the first one in [`minimal_path`].
+///
+/// The standard library starts a bare name with a `PATH` of its own through `fork`. On macOS the
+/// child then aborts, before it is Git, if another thread is just setting up `libnotify`: the
+/// command ends without a word. With a full path it uses `posix_spawn`, which has no such moment.
+///
+/// So there is no falling back to the bare name: without an executable Git this is an error.
+pub(crate) fn git_program() -> Result<PathBuf> {
+    if cfg!(windows) {
+        return Ok("git".into());
+    }
+    git_in(&minimal_path())
+}
+
+fn git_in(path: &str) -> Result<PathBuf> {
+    match find_program(Path::new("git"), path) {
+        Some(git) => Ok(git),
+        None => fail(ErrorCode::Git, format!("no executable git in {path}")),
+    }
+}
+
+/// The first file called `name` in `path` that can be run, like a shell looks for it.
+fn find_program(name: &Path, path: &str) -> Option<PathBuf> {
+    std::env::split_paths(path).map(|dir| dir.join(name)).find(|p| crate::adapter::is_executable(p))
+}
+
 pub fn available() -> bool {
     cfg!(target_os = "macos") && Path::new(SANDBOX_EXEC).is_file()
 }
@@ -139,7 +165,7 @@ pub(crate) fn git_query(root: &Path, git_dir: &Path, common: &Path) -> Result<Co
         }
         // The real program, because the `xcrun` shim needs files this profile hides.
         let git = dev.join("usr/bin/git");
-        cmd.arg(if git.is_file() { git } else { "/usr/bin/git".into() });
+        cmd.arg(if crate::adapter::is_executable(&git) { git } else { "/usr/bin/git".into() });
         Ok(cmd)
     }
 }
@@ -337,12 +363,8 @@ pub(crate) fn resolve_tool_program(program: &Path) -> Result<PathBuf> {
             )
         });
     }
-    let path_env = minimal_path();
-    for dir in std::env::split_paths(&path_env) {
-        let candidate = dir.join(program);
-        if candidate.is_file() {
-            return fs::canonicalize(&candidate).map_err(Into::into);
-        }
+    if let Some(found) = find_program(program, &minimal_path()) {
+        return fs::canonicalize(&found).map_err(Into::into);
     }
     fail(ErrorCode::InvalidArgument, format!("tool program {:?} not found in minimal PATH", program))
 }
@@ -483,6 +505,32 @@ impl<'a> Isolated<'a> {
 mod tests {
     use super::*;
     use std::{net::TcpListener, time::Duration};
+
+    #[test]
+    fn git_is_started_by_its_full_path() {
+        let git = git_program().unwrap();
+        assert!(git.is_absolute() && git.is_file(), "{}", git.display());
+    }
+
+    #[test]
+    fn a_git_that_cannot_be_run_is_passed_over_and_none_at_all_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |dir: &str, mode: u32| {
+            let dir = tmp.path().join(dir);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("git"), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(mode)).unwrap();
+            dir.display().to_string()
+        };
+        let (plain, good) = (at("plain", 0o644), at("good", 0o755));
+        let folder = tmp.path().join("folder");
+        fs::create_dir_all(folder.join("git")).unwrap();
+        let unusable = format!("{}:{plain}:{}", folder.display(), tmp.path().join("missing").display());
+        assert_eq!(git_in(&format!("{unusable}:{good}")).unwrap(), Path::new(&good).join("git"));
+        let e = git_in(&unusable).unwrap_err();
+        assert!(e.code() == ErrorCode::Git && e.message().contains("no executable git"), "{e}");
+    }
 
     #[test]
     fn commands_cannot_leave_the_attempt_directory() {

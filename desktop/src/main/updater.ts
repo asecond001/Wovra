@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -393,13 +394,20 @@ export const updaterTestHooks: {
   onConfigureGuard?: () => void;
 } = {};
 
+/** The version of this package, next to the compiled code both in a checkout and in the app. */
+function packageVersion(): string {
+  const file = path.resolve(__dirname, "../../../package.json");
+  return String((JSON.parse(fs.readFileSync(file, "utf8")) as { version: unknown }).version);
+}
+
 class UpdaterService {
   private configured = false;
   private cachedSignature: { signed: boolean; reason: string | null } | null = null;
   private pendingFeedManifest: { baseUrl: string; manifest: ParsedFeedManifest } | null = null;
   private installRollback: ((reason: string) => Promise<void>) | null = null;
   private state: UpdaterState = {
-    currentVersion: "0.1.4",
+    currentVersion: packageVersion(),
+    electronVersion: process.versions.electron ?? "",
     phase: "idle",
     supported: false,
     unsupportedReason: null,
@@ -420,9 +428,10 @@ class UpdaterService {
   private currentVersion(): string {
     if (this.isE2e() && updaterTestHooks.currentVersion) return updaterTestHooks.currentVersion;
     try {
-      return app?.getVersion() || "0.1.4";
+      // `app.getVersion()` is Electron's own version when started without our package.
+      return packageVersion();
     } catch {
-      return "0.1.4";
+      return "0.2.0";
     }
   }
 
@@ -586,6 +595,7 @@ class UpdaterService {
     onQuitCancelled(null);
     this.state = {
       currentVersion: this.currentVersion(),
+      electronVersion: process.versions.electron ?? "",
       phase: "idle",
       supported: false,
       unsupportedReason: null,

@@ -27,7 +27,8 @@ pub mod subscription_proxy;
 pub use error::{ProxyError, Result};
 pub use policy::{
     EgressProfile, McpToolAccess, McpToolId, McpToolPolicy, PresenceLease, ResumeBoundaryKey,
-    SubscriptionAuthGate, TaskOperatorConfirmation, WorkspaceSensitivity, can_access_private_memory,
+    SubscriptionAuthGate, SubscriptionMode, TaskOperatorConfirmation, WorkspaceSensitivity,
+    can_access_private_memory,
 };
 pub use probe::{
     BridgeProbeReport, BwrapBridgeConfig, SeatbeltReadOnlyUdsConfig, build_linux_bwrap_args,

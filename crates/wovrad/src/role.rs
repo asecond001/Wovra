@@ -120,6 +120,16 @@ impl RoleBinding<'_> {
         state_root.join("home").join(&self.home_key()[..24])
     }
 
+    /// Where the projects, sessions and handoffs of this binding are kept.
+    pub(crate) fn workbench_dir(&self, state_root: &Path) -> PathBuf {
+        state_root.join("workbench").join(&self.home_key()[..24])
+    }
+
+    /// Where the role of this binding is recorded.
+    pub(crate) fn role_record(&self, state_root: &Path) -> PathBuf {
+        state_root.join("roles").join(format!("{}.role.json", self.file_stem()))
+    }
+
     pub fn home_id(&self) -> String {
         format!("home-{}", &self.home_key()[..12])
     }
@@ -198,7 +208,7 @@ impl RoleGuard {
             .truncate(false)
             .write(true)
             .open(dir.join(format!("{}.lock", binding.file_stem())))?;
-        match live.try_lock() {
+        match try_lock_briefly(&live) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 agrees(read_record(&record)?)?;
@@ -293,6 +303,18 @@ pub(crate) fn load_remote_identity(path: &Path, workspace: &str) -> Result<Paire
 }
 
 /// A launch that failed does not leave a role behind.
+/// A child process holds copies of all locks between its fork and its exec. That is no daemon,
+/// so a lock counts as taken only if it stays so for a moment.
+fn try_lock_briefly(file: &File) -> Result<(), TryLockError> {
+    for _ in 0..20 {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            other => return other,
+        }
+    }
+    file.try_lock()
+}
+
 impl Drop for RoleGuard {
     fn drop(&mut self) {
         if let Some(record) = &self.written {

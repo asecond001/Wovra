@@ -153,7 +153,7 @@ impl Git {
         let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut cmd = match &self.confined {
             Some((root, git_dir, common)) => isolation::git_query(root, git_dir, common)?,
-            None => Command::new("git"),
+            None => Command::new(isolation::git_program()?),
         };
         cmd.arg("-c")
             .arg(format!("{OWNER_CONFIG}{}", self.cwd.display()))
@@ -277,7 +277,8 @@ impl Git {
         let out = self.try_run(args, stdin)?;
         if out.exit_code != Some(0) {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return fail(ErrorCode::Git, format!("git {} failed: {}", args[0], clip(stderr.trim(), 600)));
+            let why = if out.exit_code.is_none() { "ended by a signal" } else { stderr.trim() };
+            return fail(ErrorCode::Git, format!("git {} failed: {}", args[0], clip(why, 600)));
         }
         Ok(out.stdout)
     }

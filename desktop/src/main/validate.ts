@@ -17,6 +17,19 @@ import type {
   M3TaskSubmitInput,
   MemoryScopeInput,
   SendInput,
+  V2AddProjectInput,
+  V2ApprovalDecision,
+  V2CreateSessionInput,
+  V2EffortLevel,
+  V2HarnessId,
+  V2ProviderId,
+  V2SessionStatus,
+  V2SetAliasInput,
+  V2SubscriptionMode,
+  V2SwitchRuntimeInput,
+  V2UpdateProjectInput,
+  V2UpdateSessionInput,
+  V2WorkspaceSensitivity,
 } from "../shared/types";
 
 /**
@@ -151,7 +164,10 @@ export function memoryScope(v: unknown): MemoryScopeInput {
     return { kind, buddy_id: id(o.buddy_id, "scope.buddy_id") };
   }
   if (kind === "user" || kind === "project") {
-    record(v, "scope", ["kind"]);
+    const o = record(v, "scope", ["kind"], kind === "project" ? ["project_id"] : []);
+    if (kind === "project" && o.project_id !== undefined) {
+      return { kind, project_id: id(o.project_id, "scope.project_id") };
+    }
     return { kind };
   }
   throw new InvalidArgError("scope.kind is unknown");
@@ -200,12 +216,31 @@ export function relativePath(v: unknown, name: string): string {
   return p;
 }
 
+/** The same limit as in wovrad. */
+const MAX_TASK_BUDGET_USD = 100;
+
+function budgetUsd(v: unknown): number {
+  if (typeof v !== "number" || !(v > 0 && v <= MAX_TASK_BUDGET_USD)) {
+    throw new InvalidArgError(`budget_usd must be more than 0 and at most ${MAX_TASK_BUDGET_USD}`);
+  }
+  return v;
+}
+
 export function createTask(v: unknown): CreateTaskInput {
   const o = record(
     v,
     "task",
     ["title", "prompt", "allowed_paths", "engine"],
-    ["buddy_id", "target_branch", "verify_cmd", "combo_test_cmd"]
+    [
+      "project_id",
+      "model",
+      "effort",
+      "buddy_id",
+      "target_branch",
+      "verify_cmd",
+      "combo_test_cmd",
+      "budget_usd",
+    ]
   );
   const paths = o.allowed_paths;
   if (!Array.isArray(paths) || paths.length === 0 || paths.length > 64) {
@@ -217,7 +252,11 @@ export function createTask(v: unknown): CreateTaskInput {
     allowed_paths: paths.map((p, i) => relativePath(p, `allowed_paths[${i}]`)),
     engine: matching(o.engine, "engine", ENGINE),
   };
+  if (o.project_id !== undefined) out.project_id = id(o.project_id, "project_id");
+  if (o.model !== undefined) out.model = text(o.model, "model", 160);
+  if (o.effort !== undefined) out.effort = v2Effort(o.effort);
   if (o.buddy_id !== undefined) out.buddy_id = id(o.buddy_id, "buddy_id");
+  if (o.budget_usd !== undefined) out.budget_usd = budgetUsd(o.budget_usd);
   if (o.target_branch !== undefined) {
     const b = matching(o.target_branch, "target_branch", BRANCH);
     if (b.includes("..") || b.includes("//") || b.endsWith("/") || b.endsWith(".lock")) {
@@ -604,4 +643,224 @@ export function updaterInstallOptions(v: unknown): InstallUpdateOptions {
   return o.forceWithActiveTasks === undefined
     ? {}
     : { forceWithActiveTasks: bool(o.forceWithActiveTasks, "forceWithActiveTasks") };
+}
+
+// ------------------------------------------------------------------ V2 validators
+
+const V2_HARNESSES: readonly V2HarnessId[] = ["antigravity", "codex", "claude", "acp"];
+const V2_PROVIDERS: readonly V2ProviderId[] = ["antigravity", "codex", "claude"];
+const V2_EFFORTS: readonly V2EffortLevel[] = ["none", "low", "medium", "high", "xhigh", "max"];
+const V2_SENSITIVITIES: readonly V2WorkspaceSensitivity[] = ["standard", "high_sensitivity"];
+const V2_SUB_MODES: readonly V2SubscriptionMode[] = ["smooth_attended", "strict_per_task"];
+const V2_STATUSES: readonly V2SessionStatus[] = ["idle", "running", "waiting_approval", "error"];
+const V2_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function v2Harness(v: unknown, name = "harness"): V2HarnessId {
+  if (typeof v !== "string" || !(V2_HARNESSES as readonly string[]).includes(v)) {
+    throw new InvalidArgError(`${name} must be one of ${V2_HARNESSES.join(", ")}`);
+  }
+  return v as V2HarnessId;
+}
+
+export function v2Provider(v: unknown, name = "provider"): V2ProviderId {
+  if (typeof v !== "string" || !(V2_PROVIDERS as readonly string[]).includes(v)) {
+    throw new InvalidArgError(`${name} must be one of ${V2_PROVIDERS.join(", ")}`);
+  }
+  return v as V2ProviderId;
+}
+
+export function v2Effort(v: unknown, name = "effort"): V2EffortLevel {
+  if (typeof v !== "string" || !(V2_EFFORTS as readonly string[]).includes(v)) {
+    throw new InvalidArgError(`${name} must be one of ${V2_EFFORTS.join(", ")}`);
+  }
+  return v as V2EffortLevel;
+}
+
+function v2Sensitivity(v: unknown, name = "sensitivity"): V2WorkspaceSensitivity {
+  if (typeof v !== "string" || !(V2_SENSITIVITIES as readonly string[]).includes(v)) {
+    throw new InvalidArgError(`${name} must be standard or high_sensitivity`);
+  }
+  return v as V2WorkspaceSensitivity;
+}
+
+function v2SubMode(v: unknown, name = "subscription_mode"): V2SubscriptionMode {
+  if (typeof v !== "string" || !(V2_SUB_MODES as readonly string[]).includes(v)) {
+    throw new InvalidArgError(`${name} must be smooth_attended or strict_per_task`);
+  }
+  return v as V2SubscriptionMode;
+}
+
+function v2Status(v: unknown, name = "status"): V2SessionStatus {
+  if (typeof v !== "string" || !(V2_STATUSES as readonly string[]).includes(v)) {
+    throw new InvalidArgError(`${name} is not a valid session status`);
+  }
+  return v as V2SessionStatus;
+}
+
+function v2DirPath(v: unknown, name = "repo_path"): string {
+  const p = text(v, name, 2048).trim();
+  if (p.includes("\0") || hasControlChar(p)) {
+    throw new InvalidArgError(`${name} contains invalid control characters`);
+  }
+  return p;
+}
+
+export function v2AddProject(v: unknown): V2AddProjectInput {
+  const o = record(
+    v,
+    "project",
+    ["repo_path"],
+    [
+      "name",
+      "sensitivity",
+      "subscription_mode",
+      "default_harness",
+      "default_model",
+      "default_effort",
+    ]
+  );
+  const out: V2AddProjectInput = { repo_path: v2DirPath(o.repo_path, "repo_path") };
+  if (o.name !== undefined) out.name = text(o.name, "name", 200);
+  if (o.sensitivity !== undefined) out.sensitivity = v2Sensitivity(o.sensitivity);
+  if (o.subscription_mode !== undefined) out.subscription_mode = v2SubMode(o.subscription_mode);
+  if (o.default_harness !== undefined) out.default_harness = v2Harness(o.default_harness);
+  if (o.default_model !== undefined) out.default_model = text(o.default_model, "default_model", 160);
+  if (o.default_effort !== undefined) out.default_effort = v2Effort(o.default_effort);
+  return out;
+}
+
+export function v2UpdateProject(v: unknown): V2UpdateProjectInput {
+  const o = record(
+    v,
+    "projectUpdate",
+    ["project_id"],
+    [
+      "name",
+      "sensitivity",
+      "subscription_mode",
+      "default_harness",
+      "default_model",
+      "default_effort",
+      "sort_order",
+      "collapsed",
+      "archived",
+      "expected_version",
+    ]
+  );
+  const out: V2UpdateProjectInput = { project_id: id(o.project_id, "project_id") };
+  if (o.name !== undefined) out.name = text(o.name, "name", 200);
+  if (o.sensitivity !== undefined) out.sensitivity = v2Sensitivity(o.sensitivity);
+  if (o.subscription_mode !== undefined) out.subscription_mode = v2SubMode(o.subscription_mode);
+  if (o.default_harness !== undefined) out.default_harness = v2Harness(o.default_harness);
+  if (o.default_model !== undefined) {
+    out.default_model = o.default_model === null ? null : text(o.default_model, "default_model", 160);
+  }
+  if (o.default_effort !== undefined) {
+    out.default_effort = o.default_effort === null ? null : v2Effort(o.default_effort);
+  }
+  if (o.sort_order !== undefined) out.sort_order = int(o.sort_order, "sort_order", -100_000, 100_000);
+  if (o.collapsed !== undefined) out.collapsed = bool(o.collapsed, "collapsed");
+  if (o.expected_version !== undefined) {
+    out.expected_version = version(o.expected_version, "expected_version");
+  }
+  if (o.archived !== undefined) out.archived = bool(o.archived, "archived");
+  return out;
+}
+
+export function v2CreateSession(v: unknown): V2CreateSessionInput {
+  const o = record(
+    v,
+    "session",
+    ["project_id"],
+    ["session_id", "title", "harness", "model", "effort", "branch_name"]
+  );
+  const out: V2CreateSessionInput = { project_id: id(o.project_id, "project_id") };
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  if (o.title !== undefined) out.title = text(o.title, "title", 240);
+  if (o.harness !== undefined) out.harness = v2Harness(o.harness);
+  if (o.model !== undefined) out.model = text(o.model, "model", 160);
+  if (o.effort !== undefined) out.effort = v2Effort(o.effort);
+  if (o.branch_name !== undefined) out.branch_name = matching(o.branch_name, "branch_name", BRANCH);
+  return out;
+}
+
+export function v2UpdateSession(v: unknown): V2UpdateSessionInput {
+  const o = record(
+    v,
+    "sessionUpdate",
+    ["session_id"],
+    ["title", "status", "branch_name", "worktree_path", "archived", "touch_turn", "expected_version"]
+  );
+  const out: V2UpdateSessionInput = { session_id: id(o.session_id, "session_id") };
+  if (o.title !== undefined) out.title = text(o.title, "title", 240);
+  if (o.status !== undefined) out.status = v2Status(o.status);
+  if (o.branch_name !== undefined) {
+    out.branch_name = o.branch_name === null ? null : matching(o.branch_name, "branch_name", BRANCH);
+  }
+  if (o.archived !== undefined) out.archived = bool(o.archived, "archived");
+  if (o.touch_turn !== undefined) out.touch_turn = bool(o.touch_turn, "touch_turn");
+  if (o.worktree_path !== undefined) {
+    out.worktree_path = o.worktree_path === null ? null : v2DirPath(o.worktree_path, "worktree_path");
+  }
+  if (o.expected_version !== undefined) {
+    out.expected_version = version(o.expected_version, "expected_version");
+  }
+  return out;
+}
+
+export function v2SwitchRuntime(v: unknown): V2SwitchRuntimeInput {
+  const o = record(
+    v,
+    "switchRuntime",
+    ["session_id"],
+    ["alias", "harness", "model", "effort"]
+  );
+  const out: V2SwitchRuntimeInput = { session_id: id(o.session_id, "session_id") };
+  if (o.alias !== undefined) out.alias = text(o.alias, "alias", 160);
+  if (o.harness !== undefined) out.harness = v2Harness(o.harness);
+  if (o.model !== undefined) out.model = text(o.model, "model", 160);
+  if (o.effort !== undefined) out.effort = v2Effort(o.effort);
+  return out;
+}
+
+export function v2ApprovalDecision(v: unknown): V2ApprovalDecision {
+  const o = record(v, "decision", [
+    "approval_id",
+    "approve",
+    "policy_version",
+    "model",
+    "budget_usd",
+  ]);
+  return {
+    approval_id: id(o.approval_id, "approval_id"),
+    approve: bool(o.approve, "approve"),
+    policy_version: int(o.policy_version, "policy_version", 0, Number.MAX_SAFE_INTEGER),
+    model: text(o.model, "model", 160),
+    budget_usd: budgetUsd(o.budget_usd),
+  };
+}
+
+export function v2SetAlias(v: unknown): V2SetAliasInput {
+  const o = record(v, "alias", ["alias", "harness", "model_id"], ["effort", "description"]);
+  const out: V2SetAliasInput = {
+    alias: matching(o.alias, "alias", V2_ALIAS),
+    harness: v2Harness(o.harness),
+    model_id: text(o.model_id, "model_id", 160),
+  };
+  if (o.effort !== undefined) out.effort = v2Effort(o.effort);
+  if (o.description !== undefined) out.description = text(o.description, "description", 300, true);
+  return out;
+}
+
+export function v2AliasName(v: unknown, name = "alias"): string {
+  return matching(v, name, V2_ALIAS);
+}
+
+export function v2PtySpawn(v: unknown): { project_id?: string; cols?: number; rows?: number } {
+  const o = record(v ?? {}, "ptySpawn", [], ["project_id", "cols", "rows"]);
+  return {
+    ...(o.project_id === undefined ? {} : { project_id: id(o.project_id, "project_id") }),
+    ...(o.cols === undefined ? {} : { cols: int(o.cols, "cols", 20, 400) }),
+    ...(o.rows === undefined ? {} : { rows: int(o.rows, "rows", 5, 200) }),
+  };
 }

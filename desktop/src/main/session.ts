@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app } from "electron";
+import { app, powerMonitor } from "electron";
 import {
   connectOrLaunchDaemon,
   DaemonInstanceChangedError,
@@ -12,6 +12,9 @@ import {
   type DaemonSession,
 } from "./localIpc";
 import * as contract from "./contract";
+import { EventStream } from "./eventStream";
+import { PresenceMonitor } from "./presence";
+import { broadcastToTrustedWindows } from "./windows";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
 const RETRY_COOLDOWN_MS = 3_000;
@@ -174,6 +177,35 @@ let opening: Promise<DaemonSession> | null = null;
 let lastFailure: { at: number; err: unknown } | null = null;
 let reconnectPaused = false;
 
+/** Whether the user is here. Fed by `main.ts`; tells wovrad over the current connection only. */
+export const presence = new PresenceMonitor({
+  report: async (update) => {
+    await session?.m1.m1Call("v2.presence.update", { ...update }, 2_000);
+  },
+  screenIsLocked: () => powerMonitor.getSystemIdleState(60) === "locked",
+  every: (ms, fn) => {
+    const timer = setInterval(fn, ms);
+    timer.unref();
+    return () => clearInterval(timer);
+  },
+});
+
+const events = new EventStream({
+  subscribe: (instanceId, lastSeq, onEvent, onClose) =>
+    withDaemon((s) => s.events.subscribeEvents(instanceId, lastSeq, onEvent, onClose)),
+  deliver: (ev) => broadcastToTrustedWindows("wovra:v2:event", ev),
+  after: (ms, fn) => {
+    const timer = setTimeout(fn, ms);
+    timer.unref();
+    return () => clearTimeout(timer);
+  },
+});
+
+/** Breaks the event connection as a network fault would (E2E only). */
+export function dropEventConnection(): void {
+  session?.events.close();
+}
+
 /** Pauses automatic reconnection/spawning of `wovrad` during an in-app update install. */
 export function setDaemonReconnectPaused(paused: boolean): void {
   reconnectPaused = paused;
@@ -212,6 +244,12 @@ function openSession(): Promise<DaemonSession> {
         }
         session = s;
         lastFailure = null;
+        // wovrad starts from "nobody is here", for every connection anew.
+        s.m1.onReconnected = () => {
+          if (session === s) presence.connected();
+        };
+        presence.connected();
+        events.start();
         return s;
       },
       (err: unknown) => {
@@ -234,8 +272,9 @@ export async function withDaemon<T>(fn: (s: DaemonSession) => Promise<T>): Promi
     const code = (err as NodeJS.ErrnoException)?.code;
     // The request never reached a verified connection. Re-open on the next call.
     if ((code === "ECONNREFUSED" || code === "ENOENT" || err instanceof DaemonInstanceChangedError) && session === s) {
-      s.close();
       session = null;
+      presence.disconnected();
+      s.close();
     }
     throw err;
   }
@@ -243,6 +282,8 @@ export async function withDaemon<T>(fn: (s: DaemonSession) => Promise<T>): Promi
 
 /** Drops the sockets. wovrad itself keeps running. */
 export function disconnect(): void {
+  events.stop();
+  presence.disconnected();
   session?.close();
   session = null;
 }

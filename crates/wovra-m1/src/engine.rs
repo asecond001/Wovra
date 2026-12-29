@@ -12,7 +12,8 @@ use crate::{
     error::{ErrorCode, M1Error, Result, fail},
     git_iso::{BranchState, MANAGED_PREFIX, MAX_DIFF_BYTES, RepoIdentity, SourceRepo},
     graph::{
-        self, EffectivePolicy, GraphStatus, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode, TaskNodeSpec,
+        self, EffectivePolicy, GraphOwner, GraphStatus, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode,
+        TaskNodeSpec,
     },
     isolation::CommandOutput,
     memory::{self, AuditEvent, MemoryDeletion, MemoryEntry, MemoryProposal, MemoryScope, NewProposal},
@@ -47,6 +48,20 @@ CREATE TABLE m1_buddy (id TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE m1_persona (id TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE m1_config (key TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 ";
+
+/// Repositories of projects besides the bound workspace, each as it was at first use.
+const PROJECT_REPO_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS m1_project_repo (
+  root TEXT PRIMARY KEY, repo TEXT NOT NULL, bound_at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
+fn project_repo(conn: &Connection, root: &str) -> Result<Option<RepoIdentity>> {
+    let body: Option<String> = conn
+        .query_row("SELECT repo FROM m1_project_repo WHERE root = ?1", [root], |r| r.get(0))
+        .optional()?;
+    Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RunLimits {
@@ -131,6 +146,8 @@ pub struct M1Engine {
     pub(crate) attempt_usage: Mutex<HashMap<String, NormalizedUsageSummary>>,
     /// Honest ADR-002 §2.4 stop-line exit proof keyed by `attempt_id` (P0 #3).
     pub(crate) attempt_exit_proof: Mutex<HashMap<String, crate::process::ProcessExitProof>>,
+    /// Attempts whose agent finished its turn, whatever became of the result afterwards.
+    pub(crate) completed_turns: Mutex<HashSet<String>>,
     /// Graphs being accepted or coordinated.
     pub(crate) coordinators: Mutex<HashMap<String, Coordinator>>,
     pub(crate) controls: Mutex<HashMap<String, Arc<AttemptControl>>>,
@@ -162,10 +179,14 @@ pub struct NewTask {
     pub allowed_paths: Vec<String>,
     /// `None` uses the engine's own default model.
     pub model: Option<String>,
+    /// Reasoning effort. `None` uses the engine's own default.
+    pub effort: Option<String>,
     pub buddy_id: Option<String>,
     pub target_branch: Option<String>,
     pub verify_cmd: Option<String>,
     pub combo_test_cmd: Option<String>,
+    /// Whose task this is, for a host with projects.
+    pub owner: Option<GraphOwner>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,6 +259,7 @@ impl M1Engine {
             session_registry,
             attempt_usage: Mutex::default(),
             attempt_exit_proof: Mutex::new(initial_exit_proofs),
+            completed_turns: Mutex::default(),
             config,
             workspace,
             binding: Mutex::new(binding),
@@ -317,6 +339,12 @@ impl M1Engine {
     /// Returns the honest ADR-002 §2.4 stop-line exit proof recorded for a specific `attempt_id`.
     pub fn attempt_exit_proof(&self, attempt_id: &str) -> Option<crate::process::ProcessExitProof> {
         self.attempt_exit_proof.lock().unwrap_or_else(PoisonError::into_inner).get(attempt_id).cloned()
+    }
+
+    /// Whether the agent of this attempt took its whole prompt and finished its turn. Known for
+    /// attempts of this run of the engine; a later failing check does not change it.
+    pub fn attempt_turn_completed(&self, attempt_id: &str) -> bool {
+        self.completed_turns.lock().unwrap_or_else(PoisonError::into_inner).contains(attempt_id)
     }
 
     /// Explicit operator resolution for an unresolved `m1_pending_stop` record after verifying
@@ -606,6 +634,9 @@ impl M1Engine {
         let path = Path::new(&g.repo_path);
         match self.workspace.as_ref().filter(|w| w.root() == path) {
             Some(w) => w.verify_root()?,
+            None if project_repo(&self.db(), &g.repo_path)?.is_some() => {
+                WorkspaceGuard::read_only(path)?;
+            }
             None => self.require_demo_repo(&g.id, path)?,
         }
         SourceRepo::open_bound(path, &g.repo)
@@ -951,17 +982,26 @@ impl M1Engine {
             );
         }
         let source = SourceRepo::open_bound(workspace.root(), &self.bound_repo(workspace)?)?;
-        self.store_graph(plan, source)
+        self.store_graph(plan, source, &[], None)
     }
 
-    /// The only way to a graph outside the workspace: a repository this engine made itself.
+    /// The only way to a graph outside the workspace and the user's registered projects: a
+    /// repository this engine made itself.
     pub(crate) fn create_demo_task(&self, plan: TaskGraphPlan) -> Result<TaskGraph> {
         let path = PathBuf::from(&plan.repo_path);
         self.require_demo_repo(&plan.id, &path)?;
-        self.store_graph(plan, SourceRepo::identify(&path)?)
+        self.store_graph(plan, SourceRepo::identify(&path)?, &[], None)
     }
 
-    fn store_graph(&self, plan: TaskGraphPlan, source: SourceRepo) -> Result<TaskGraph> {
+    /// `chosen_models` are models the user picked for this very graph. The persona's list does
+    /// not have to repeat them; a plan can never name them itself.
+    fn store_graph(
+        &self,
+        plan: TaskGraphPlan,
+        source: SourceRepo,
+        chosen_models: &[String],
+        owner: Option<GraphOwner>,
+    ) -> Result<TaskGraph> {
         let checked = graph::validate_plan(&plan)?;
         if plan.budget_total > MAX_GRAPH_BUDGET {
             return fail(
@@ -1007,7 +1047,7 @@ impl M1Engine {
             .nodes
             .into_iter()
             .map(|n| {
-                let policy = effective_policy(&worker, &n)?;
+                let policy = effective_policy(&worker, &n, chosen_models)?;
                 Ok(TaskNode {
                     depth: checked.depths[&n.id],
                     id: n.id,
@@ -1043,6 +1083,7 @@ impl M1Engine {
             project_id: self.config.workspace_id.clone(),
             title: plan.title,
             goal: plan.goal,
+            owner,
             repo_path: source.root().display().to_string(),
             repo: source.identity().clone(),
             binding_id: self.binding().id,
@@ -1078,9 +1119,43 @@ impl M1Engine {
 
     /// Like [`M1Engine::create_task`], for the agent of the user's choice.
     pub fn create_task_for(&self, agent: AgentEngineKind, task: NewTask) -> Result<TaskGraph> {
+        self.create_task_on(agent, None, &[], task)
+    }
+
+    /// Like [`M1Engine::create_task_for`], but on the project the user is working in and with
+    /// the model picked for it. The caller has checked that both are the user's own choice.
+    ///
+    /// `project_dir` is the workspace itself or the top of another Git repository. The latter
+    /// is remembered with its identity at first use; a different repository that later appears
+    /// at the same path is refused until [`M1Engine::forget_project`].
+    pub fn create_project_task(
+        &self,
+        agent: AgentEngineKind,
+        project_dir: &Path,
+        task: NewTask,
+    ) -> Result<TaskGraph> {
+        let chosen: Vec<String> = task.model.iter().cloned().collect();
+        self.create_task_on(agent, Some(project_dir), &chosen, task)
+    }
+
+    fn create_task_on(
+        &self,
+        agent: AgentEngineKind,
+        project_dir: Option<&Path>,
+        chosen_models: &[String],
+        task: NewTask,
+    ) -> Result<TaskGraph> {
         self.check_not_draining()?;
-        let workspace = self.require_workspace()?;
-        workspace.verify_root()?;
+        let (workspace, source) = match project_dir {
+            Some(dir) => self.open_project(dir)?,
+            None => {
+                let workspace = self.require_workspace()?.clone();
+                workspace.verify_root()?;
+                let source = SourceRepo::open_bound(workspace.root(), &self.bound_repo(&workspace)?)?;
+                (workspace, source)
+            }
+        };
+        let workspace = &workspace;
         let checks = project_checks(workspace)?;
         let title = task.title.trim();
         let prompt = task.prompt.trim();
@@ -1097,8 +1172,18 @@ impl M1Engine {
             task.allowed_paths.join(", ")
         );
         let engine = match (agent, task.model) {
-            (AgentEngineKind::Codex, model) => EngineSpec::Codex { prompt: instructions, model },
-            (AgentEngineKind::ClaudeCode, model) => EngineSpec::ClaudeCode { prompt: instructions, model },
+            (AgentEngineKind::Codex, model) => {
+                EngineSpec::Codex { prompt: instructions, model, effort: task.effort }
+            }
+            (AgentEngineKind::ClaudeCode, model) => {
+                EngineSpec::ClaudeCode { prompt: instructions, model, effort: task.effort }
+            }
+            (AgentEngineKind::Antigravity, model) => {
+                EngineSpec::Antigravity { prompt: instructions, model, effort: task.effort }
+            }
+            (AgentEngineKind::AcpStdio, _) if task.effort.is_some() => {
+                return Err(M1Error::capability_unsupported("effort"));
+            }
             (AgentEngineKind::AcpStdio, None) => {
                 EngineSpec::AcpStdio { prompt: instructions, resume_session: None }
             }
@@ -1108,7 +1193,7 @@ impl M1Engine {
             }
         };
         let id = self.new_graph_id()?;
-        self.create_graph(TaskGraphPlan {
+        let plan = TaskGraphPlan {
             id,
             buddy_id: task.buddy_id.unwrap_or_else(|| "buddy-lead".into()),
             title: title.into(),
@@ -1132,7 +1217,67 @@ impl M1Engine {
                 budget_units: worker.max_budget_units,
                 engine,
             }],
+        };
+        self.store_graph(plan, source, chosen_models, task.owner)
+    }
+
+    /// Notes under which policy of its project a graph may run from now on. Call it when the user
+    /// starts or approves the graph. It never moves to another project, and what is running
+    /// keeps the policy it was started under.
+    pub fn set_graph_owner(&self, graph_id: &str, owner: &GraphOwner) -> Result<()> {
+        store::mutate(&mut self.db(), graph_id, |_, g| {
+            if g.owner.as_ref().is_some_and(|o| o.project_id != owner.project_id) {
+                return fail(
+                    ErrorCode::PolicyDenied,
+                    "ERR_PROJECT_MISMATCH: this task is of another project",
+                );
+            }
+            if g.nodes.iter().all(|n| n.status != NodeStatus::Running) {
+                g.owner = Some(owner.clone());
+            }
+            Ok(())
         })
+        .map(drop)
+    }
+
+    /// Opens the user's project at `dir`: the bound workspace, or another repository under the
+    /// identity it had when it was first used.
+    fn open_project(&self, dir: &Path) -> Result<(WorkspaceGuard, SourceRepo)> {
+        if let Some(w) = &self.workspace
+            && fs::canonicalize(dir).ok().as_deref() == Some(w.root())
+        {
+            w.verify_root()?;
+            return Ok((w.clone(), SourceRepo::open_bound(w.root(), &self.bound_repo(w)?)?));
+        }
+        let guard = WorkspaceGuard::read_only(dir)?;
+        let found = SourceRepo::identify(guard.root())?;
+        if found.root() != guard.root() {
+            return fail(
+                ErrorCode::Git,
+                format!("{} is not the top level of a Git repository", guard.root().display()),
+            );
+        }
+        let root = guard.root().display().to_string();
+        let conn = self.db();
+        if let Some(known) = project_repo(&conn, &root)? {
+            let same = SourceRepo::open_bound(guard.root(), &known)?;
+            if known.initial_commit.is_some() {
+                return Ok((guard, same));
+            }
+        }
+        // First use, or the first commit of a repository that had none.
+        conn.execute(
+            "INSERT OR REPLACE INTO m1_project_repo (root, repo, bound_at_ms) VALUES (?1, ?2, ?3)",
+            params![root, serde_json::to_string(found.identity())?, now_wall_ms() as i64],
+        )?;
+        drop(conn);
+        Ok((guard, found))
+    }
+
+    /// Drops the remembered identity of a project the user removed. Its graphs stay readable.
+    pub fn forget_project(&self, dir: &Path) -> Result<()> {
+        self.db().execute("DELETE FROM m1_project_repo WHERE root = ?1", [dir.display().to_string()])?;
+        Ok(())
     }
 
     pub(crate) fn new_graph_id(&self) -> Result<String> {
@@ -1143,11 +1288,31 @@ impl M1Engine {
 
     /// Runs one read-only tool in the workspace. Audit rows keep a digest, not the command.
     pub fn run_terminal(&self, line: &str) -> Result<CommandOutput> {
+        self.run_terminal_on(None, line)
+    }
+
+    /// Like [`M1Engine::run_terminal`], in the directory of the project the user works in.
+    pub fn run_project_terminal(&self, project_dir: &Path, line: &str) -> Result<CommandOutput> {
+        self.run_terminal_on(Some(project_dir), line)
+    }
+
+    fn run_terminal_on(&self, project_dir: Option<&Path>, line: &str) -> Result<CommandOutput> {
         let command = CommandLine::parse(line);
         let label = command.as_ref().map_or("(other)", CommandLine::label).to_owned();
         let result = command.and_then(|command| {
-            let workspace = self.require_workspace()?;
-            terminal::exec(workspace, &|| self.bound_repo(workspace), &command)
+            let bound = self.workspace.as_ref().filter(|w| {
+                project_dir.is_none_or(|d| fs::canonicalize(d).ok().as_deref() == Some(w.root()))
+            });
+            match (project_dir, bound) {
+                (Some(dir), None) => {
+                    let guard = WorkspaceGuard::read_only(dir)?;
+                    terminal::exec(&guard, &|| Ok(self.open_project(dir)?.1.identity().clone()), &command)
+                }
+                _ => {
+                    let workspace = self.require_workspace()?;
+                    terminal::exec(workspace, &|| self.bound_repo(workspace), &command)
+                }
+            }
         });
         if let Err(e) = &result {
             let target = format!("{label} sha256:{}", &sha256_hex(line.as_bytes())[..16]);
@@ -1198,7 +1363,11 @@ fn require_tool(persona: &Persona, tool: &str) -> Result<()> {
 }
 
 /// Intersects what a node asks for with what its persona permits.
-fn effective_policy(persona: &Persona, node: &TaskNodeSpec) -> Result<EffectivePolicy> {
+fn effective_policy(
+    persona: &Persona,
+    node: &TaskNodeSpec,
+    chosen_models: &[String],
+) -> Result<EffectivePolicy> {
     let mut tools = vec!["read_workspace".to_owned(), "write_workspace".to_owned()];
     if node.verify_cmd.is_some() {
         tools.push("run_verify".into());
@@ -1216,8 +1385,10 @@ fn effective_policy(persona: &Persona, node: &TaskNodeSpec) -> Result<EffectiveP
         );
     }
     let model = match &node.engine {
-        EngineSpec::Codex { model: Some(m), .. } | EngineSpec::ClaudeCode { model: Some(m), .. } => {
-            if !persona.allowed_models.contains(m) {
+        EngineSpec::Codex { model: Some(m), .. }
+        | EngineSpec::ClaudeCode { model: Some(m), .. }
+        | EngineSpec::Antigravity { model: Some(m), .. } => {
+            if !persona.allowed_models.contains(m) && !chosen_models.contains(m) {
                 return fail(ErrorCode::PolicyDenied, format!("{} may not use model {m:?}", persona.id));
             }
             m.clone()
@@ -1304,6 +1475,7 @@ fn open_database(path: &Path) -> Result<Connection> {
         3 => [&revisions, store::ARTIFACT_SCHEMA, store::MIGRATE_BLOBS, store::REVOKE_APPROVALS].concat(),
         SCHEMA_VERSION => {
             store::ensure_resume_sessions_table(&conn)?;
+            conn.execute_batch(PROJECT_REPO_SCHEMA)?;
             store::ensure_pending_stop_table(&conn)?;
             return Ok(conn);
         }
@@ -1318,6 +1490,7 @@ fn open_database(path: &Path) -> Result<Connection> {
         "BEGIN IMMEDIATE; {change} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
     store::ensure_resume_sessions_table(&conn)?;
+    conn.execute_batch(PROJECT_REPO_SCHEMA)?;
     store::ensure_pending_stop_table(&conn)?;
     Ok(conn)
 }

@@ -9,6 +9,8 @@ export interface BlockView {
   sealed: boolean;
   deleted: boolean;
   author: BlockAuthor;
+  /** The command that sent this message, if that is known on this computer. */
+  submitCommandId: string | null;
 }
 
 export interface OrdRange {
@@ -256,7 +258,8 @@ export type MemoryScope =
 export type MemoryScopeInput =
   | { kind: "user" }
   | { kind: "buddy_private"; buddy_id: string }
-  | { kind: "project" };
+  /** Without a project: the workspace wovrad is bound to. */
+  | { kind: "project"; project_id?: string };
 
 export interface MemoryEntry {
   id: string;
@@ -460,12 +463,24 @@ export interface CreateTaskInput {
   prompt: string;
   allowed_paths: string[];
   engine: string;
+  /** Runs in this project's repository. Without it, in the workspace wovrad is bound to. */
+  project_id?: string;
+  model?: string;
+  effort?: V2EffortLevel;
   buddy_id?: string;
   target_branch?: string;
   /** Checked against each worker result. */
   verify_cmd?: string;
   /** Checked against the integrated candidate. Without it the candidate cannot be approved. */
   combo_test_cmd?: string;
+  /** The most the task may cost, for a project whose tasks need approval. */
+  budget_usd?: number;
+}
+
+export interface CreatedTask {
+  graph_id: string;
+  /** It runs once the user has approved it, not by starting it. */
+  needs_approval: boolean;
 }
 
 export interface M1Overview {
@@ -834,7 +849,10 @@ export interface DaemonShutdownResult {
 }
 
 export interface UpdaterState {
+  /** Version of Wovra. */
   currentVersion: string;
+  /** Version of the runtime it is built on. */
+  electronVersion: string;
   phase: UpdatePhase;
   supported: boolean;
   unsupportedReason: string | null;
@@ -862,6 +880,379 @@ export interface InstallUpdateResult {
   activeTasks: ActiveTaskRef[];
   daemonStopped: boolean;
   message: string;
+}
+
+// ------------------------------------------------------------------ V2 Workbench Types (v0.2.0)
+
+export type V2HarnessId = "antigravity" | "codex" | "claude" | "acp";
+export type V2ProviderId = "antigravity" | "codex" | "claude";
+export type V2EffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+export type V2WorkspaceSensitivity = "standard" | "high_sensitivity";
+export type V2SubscriptionMode = "smooth_attended" | "strict_per_task";
+export type V2SessionStatus = "idle" | "running" | "waiting_approval" | "error";
+
+export interface V2Project {
+  project_id: string;
+  name: string;
+  repo_path: string;
+  git_root: string | null;
+  default_branch: string | null;
+  repo_identity: string | null;
+  sensitivity: V2WorkspaceSensitivity;
+  subscription_mode: V2SubscriptionMode;
+  default_harness: V2HarnessId;
+  default_model: string | null;
+  default_effort: V2EffortLevel | null;
+  sort_order: number;
+  collapsed: boolean;
+  archived: boolean;
+  /** Raised by every change. */
+  version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface V2GitSnapshot {
+  is_git_repo: boolean;
+  git_root: string | null;
+  branch: string | null;
+  head_sha: string | null;
+  repo_identity: string | null;
+  status_short: string[];
+  diff_stat: string;
+  changed_files: string[];
+}
+
+export interface V2Session {
+  session_id: string;
+  project_id: string;
+  title: string;
+  harness: V2HarnessId;
+  model: string | null;
+  effort: V2EffortLevel | null;
+  branch_name: string | null;
+  worktree_path: string | null;
+  status: V2SessionStatus;
+  imported_from: string | null;
+  external_session_id: string | null;
+  archived: boolean;
+  version: number;
+  /** 0: no engine has been chosen, so messages go to the Home's runners. */
+  runtime_version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  last_turn_at_ms: number | null;
+}
+
+export interface V2SessionSwitch {
+  id: number;
+  session_id: string;
+  from_harness: string;
+  from_model: string | null;
+  from_effort: string | null;
+  to_harness: string;
+  to_model: string | null;
+  to_effort: string | null;
+  switch_kind: "model_change" | "harness_handoff";
+  fresh_session_required: boolean;
+  handoff_id: string | null;
+  changed_files_count: number;
+  summary: string;
+  created_at_ms: number;
+  handoff_state: V2HandoffState | null;
+}
+
+/** `consumed` only after the new engine finished a turn that began with the handoff. */
+export type V2HandoffState = "pending" | "delivering" | "consumed" | "superseded";
+
+/** A message answered by the engine of its session on this computer. */
+export interface V2Turn {
+  /** The command that sent the message. */
+  turn_id: string;
+  session_id: string;
+  /** Its place among the turns. */
+  ord: number;
+  prompt: string;
+  status: "queued" | "awaiting_approval" | "running" | "completed" | "failed" | "cancelled";
+  cancel_requested: boolean;
+  harness: string | null;
+  model: string | null;
+  effort: string | null;
+  handoff_id: string | null;
+  resume_decision: string | null;
+  graph_id: string | null;
+  summary: string;
+  created_at_ms: number;
+  finished_at_ms: number | null;
+}
+
+export interface V2TurnList {
+  session_id: string;
+  turns: V2Turn[];
+  has_more: boolean;
+  runs_locally: boolean;
+  handoff_pending: boolean;
+}
+
+/** One task of a sensitive project the user is asked about, and what exactly it may do. */
+export interface V2Approval {
+  approval_id: string;
+  project_id: string;
+  session_id: string | null;
+  /** The message, or null for a worker task. */
+  turn_id: string | null;
+  graph_id: string | null;
+  title: string;
+  harness: string;
+  model: string;
+  effort: string | null;
+  budget_usd: number;
+  /** The project's policy it is asked under. Another policy makes it void. */
+  policy_version: number;
+  state: "pending" | "approved" | "rejected" | "invalidated" | "used";
+  created_at_ms: number;
+  /** `title` is not all of it; `v2GetApproval` has the rest. */
+  abridged: boolean;
+  body_chars: number;
+  work_dir: string;
+  allowed_paths: string[];
+}
+
+/** Repeats what was on screen, so that nothing else can be approved. */
+export interface V2ApprovalDecision {
+  approval_id: string;
+  approve: boolean;
+  policy_version: number;
+  model: string;
+  budget_usd: number;
+}
+
+export interface V2HandoffTurn {
+  author: string;
+  ord: number;
+  text: string;
+}
+
+export interface V2HandoffPacket {
+  schema_version: number;
+  handoff_id: string;
+  session_id: string;
+  project_id: string;
+  project_name: string;
+  project_path: string;
+  from_harness: string;
+  from_model: string | null;
+  to_harness: string;
+  to_model: string | null;
+  to_effort: string | null;
+  fresh_session_required: boolean;
+  boundary_reason: string;
+  created_at_ms: number;
+  rolling_summary: string;
+  confirmed_messages: number;
+  recent_turns: V2HandoffTurn[];
+  unconfirmed_inputs: { state: string; text: string }[];
+  /** Sources that could not be read, with the reason. */
+  incomplete_sources: string[];
+  workspace: V2GitSnapshot;
+  project_memories: string[];
+  excluded_private_memory: boolean;
+  rendered_prompt: string;
+  digest: string;
+}
+
+export interface V2QuotaBucket {
+  id: string;
+  group: string;
+  name: string;
+  window: string;
+  remaining_fraction: number | null;
+  reset_time: string | null;
+  description: string | null;
+}
+
+export interface V2ProviderQuota {
+  updated_at_ms: number;
+  summary_text: string | null;
+  buckets: V2QuotaBucket[];
+}
+
+export interface V2ProviderStatus {
+  provider: V2ProviderId;
+  display_name: string;
+  installed: boolean;
+  binary_path: string | null;
+  version: string | null;
+  authenticated: boolean;
+  auth_method: string | null;
+  account_label: string | null;
+  plan_tier: string | null;
+  token_expires_at_ms: number | null;
+  needs_refresh: boolean;
+  auth_in_progress: boolean;
+  /** The latest sign-in run. Its page is opened by the main process, never shown here. */
+  login_attempt_id: string | null;
+  login_state: "idle" | "in_progress" | "succeeded" | "failed" | "cancelled";
+  login_error: string | null;
+  login_page_ready: boolean;
+  quota: V2ProviderQuota | null;
+  quota_status: "known" | "unknown";
+  quota_reason: string | null;
+  error: string | null;
+  checked_at_ms: number;
+}
+
+export type V2ModelVerification = "live" | "cached" | "unverified" | "unavailable";
+
+export interface V2ModelDescriptor {
+  harness: V2HarnessId;
+  model_id: string;
+  display_name: string;
+  supports_thinking: boolean;
+  effort_levels: V2EffortLevel[];
+  default_effort: V2EffortLevel | null;
+  context_window: number | null;
+  supports_vision: boolean;
+  supports_steer: boolean;
+  available: boolean;
+  unavailable_reason: string | null;
+  verification: V2ModelVerification;
+}
+
+export interface V2HarnessDescriptor {
+  id: V2HarnessId;
+  display_name: string;
+  installed: boolean;
+  authenticated: boolean;
+  supports_steer: boolean;
+  supports_streaming: boolean;
+  default_model: string | null;
+}
+
+export interface V2ModelAlias {
+  alias: string;
+  harness: V2HarnessId;
+  model_id: string;
+  effort: V2EffortLevel | null;
+  description: string;
+  builtin: boolean;
+  updated_at_ms: number;
+}
+
+export interface V2RuntimeCatalog {
+  harnesses: V2HarnessDescriptor[];
+  models: V2ModelDescriptor[];
+  aliases: V2ModelAlias[];
+}
+
+export interface V2AliasResolution {
+  query: string;
+  matched_alias: string | null;
+  harness: V2HarnessId;
+  model_id: string;
+  effort: V2EffortLevel | null;
+  available: boolean;
+  verification: V2ModelVerification;
+  unavailable_reason: string | null;
+  required_action: string | null;
+}
+
+export interface V2PresenceStatus {
+  lease_id: string;
+  online: boolean;
+  screen_locked: boolean;
+  window_focused: boolean;
+  expires_in_ms: number;
+  active: boolean;
+  last_heartbeat_wall_ms: number;
+}
+
+export interface V2PtyInfo {
+  pty_id: string;
+  project_id: string | null;
+  cwd: string;
+  shell: string;
+  cols: number;
+  rows: number;
+  alive: boolean;
+}
+
+export interface V2PushEvent {
+  seq: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  at_ms: number;
+  /** The daemon process that numbered the event. */
+  instance_id: string;
+}
+
+export interface V2PtyAttachment {
+  pty: V2PtyInfo;
+  scrollback_b64: string;
+  /** Bytes printed so far. Output events up to here are part of the scrollback. */
+  end_offset: number;
+}
+
+export interface V2AddProjectInput {
+  repo_path: string;
+  name?: string;
+  sensitivity?: V2WorkspaceSensitivity;
+  subscription_mode?: V2SubscriptionMode;
+  default_harness?: V2HarnessId;
+  default_model?: string;
+  default_effort?: V2EffortLevel;
+}
+
+export interface V2UpdateProjectInput {
+  project_id: string;
+  name?: string;
+  sensitivity?: V2WorkspaceSensitivity;
+  subscription_mode?: V2SubscriptionMode;
+  default_harness?: V2HarnessId;
+  default_model?: string | null;
+  default_effort?: V2EffortLevel | null;
+  sort_order?: number;
+  collapsed?: boolean;
+  archived?: boolean;
+  /** Refuses the change if the project is no longer at this version. */
+  expected_version?: number;
+}
+
+export interface V2CreateSessionInput {
+  project_id: string;
+  session_id?: string;
+  title?: string;
+  harness?: V2HarnessId;
+  model?: string;
+  effort?: V2EffortLevel;
+  branch_name?: string;
+}
+
+export interface V2UpdateSessionInput {
+  session_id: string;
+  title?: string;
+  status?: V2SessionStatus;
+  branch_name?: string | null;
+  worktree_path?: string | null;
+  archived?: boolean;
+  touch_turn?: boolean;
+  expected_version?: number;
+}
+
+export interface V2SwitchRuntimeInput {
+  session_id: string;
+  alias?: string;
+  harness?: V2HarnessId;
+  model?: string;
+  effort?: V2EffortLevel;
+}
+
+export interface V2SetAliasInput {
+  alias: string;
+  harness: V2HarnessId;
+  model_id: string;
+  effort?: V2EffortLevel;
+  description?: string;
 }
 
 /** Fixed bridge exposed via Electron contextBridge (preload). */
@@ -907,8 +1298,8 @@ export interface WovraBridge {
   /** Newest first. `cursor === null` starts at the newest entry. */
   m1ListMemories(cursor: string | null): Promise<MemoryPage>;
   m1ListGraphs(cursor: string | null, pendingOnly: boolean): Promise<GraphPage>;
-  m1CreateTask(input: CreateTaskInput): Promise<{ graph_id: string }>;
-  m1SetupDemoGraph(mode: DemoMode): Promise<{ graph_id: string }>;
+  m1CreateTask(input: CreateTaskInput): Promise<CreatedTask>;
+  m1SetupDemoGraph(mode: DemoMode): Promise<CreatedTask>;
   m1StartGraph(graphId: string): Promise<void>;
   m1GetGraph(graphId: string): Promise<GraphDetail>;
   /** `attemptId` null: the worker has not run yet. */
@@ -929,7 +1320,8 @@ export interface WovraBridge {
     approvalBinding?: ApprovalBinding
   ): Promise<IntegrationDetail>;
   m1SampleLargeDiff(lines?: number): Promise<LargeDiffSample>;
-  m1ExecTerminal(command: string): Promise<TerminalOutput>;
+  /** Runs in the directory of `projectId`, or in the workspace without one. */
+  m1ExecTerminal(command: string, projectId?: string): Promise<TerminalOutput>;
 
   // Fixed M2 mobile follow-up methods (Home pairing, device revocation, online approvals)
   m2HomeStatus(): Promise<M2HomeStatus>;
@@ -964,6 +1356,88 @@ export interface WovraBridge {
   updaterCheck(): Promise<UpdaterState>;
   updaterDownload(): Promise<UpdaterState>;
   updaterInstall(options?: InstallUpdateOptions): Promise<InstallUpdateResult>;
+
+  // Unified WovraBridgeV2 methods (v0.2.0: multi-project/session, provider OAuth/quota, model hot-switch, local PTY)
+  v2PickProjectFolder(): Promise<{ path: string | null }>;
+  v2ListProjects(includeArchived?: boolean): Promise<{ projects: V2Project[] }>;
+  v2AddProject(input: V2AddProjectInput): Promise<{ project: V2Project; sessions: V2Session[] }>;
+  v2UpdateProject(input: V2UpdateProjectInput): Promise<{ project: V2Project; cancelled_messages: number }>;
+  v2RemoveProject(projectId: string): Promise<{ project_id: string; removed: boolean }>;
+  v2ProjectGitStatus(projectId: string): Promise<{ project_id: string; git: V2GitSnapshot }>;
+
+  v2ListSessions(projectId?: string, includeArchived?: boolean): Promise<{ sessions: V2Session[] }>;
+  v2CreateSession(input: V2CreateSessionInput): Promise<{ session: V2Session }>;
+  v2UpdateSession(input: V2UpdateSessionInput): Promise<{ session: V2Session }>;
+  v2DeleteSession(sessionId: string): Promise<{ session_id: string; deleted: boolean }>;
+  v2SwitchRuntime(
+    input: V2SwitchRuntimeInput
+  ): Promise<{ session: V2Session; switch: V2SessionSwitch; handoff: V2HandoffPacket | null }>;
+  /** The latest ones, or those before the switch `beforeId`. */
+  v2SessionSwitches(
+    sessionId: string,
+    limit?: number,
+    beforeId?: number
+  ): Promise<{ switches: V2SessionSwitch[]; has_more: boolean }>;
+  v2GetHandoff(handoffId: string): Promise<{ handoff: V2HandoffPacket; state: V2HandoffState | null }>;
+  /** The latest ones, or those before the turn at `beforeOrd`. */
+  v2ListTurns(sessionId: string, limit?: number, beforeOrd?: number): Promise<V2TurnList>;
+  v2CancelTurn(turnId: string): Promise<{ turn_id: string; cancelled: boolean }>;
+  v2ListApprovals(pendingOnly: boolean): Promise<{ approvals: V2Approval[] }>;
+  /** One approval with all of the text it is about. */
+  v2GetApproval(approvalId: string): Promise<{ approval: V2Approval; body: string }>;
+  v2DecideApproval(decision: V2ApprovalDecision): Promise<{ approval: V2Approval }>;
+
+  v2ProviderStatusAll(options?: {
+    refresh?: boolean;
+    include_quota?: boolean;
+  }): Promise<{ providers: V2ProviderStatus[] }>;
+  v2ProviderLoginStart(
+    provider: V2ProviderId,
+    deviceAuth?: boolean
+  ): Promise<{ provider: V2ProviderStatus }>;
+  /** Has the main process open the sign-in page in the browser. */
+  v2ProviderLoginOpen(
+    provider: V2ProviderId,
+    attemptId: string
+  ): Promise<{ opened: boolean; user_code: string | null }>;
+  v2ProviderLoginCancel(
+    provider: V2ProviderId,
+    attemptId?: string
+  ): Promise<{ provider: V2ProviderStatus; cancelled: boolean }>;
+  v2ProviderLogout(provider: V2ProviderId): Promise<{ provider: V2ProviderStatus }>;
+  v2ProviderRefreshQuota(provider?: V2ProviderId): Promise<{ providers: V2ProviderStatus[] }>;
+
+  v2CatalogList(): Promise<V2RuntimeCatalog>;
+  v2CatalogRefresh(): Promise<V2RuntimeCatalog>;
+  v2AliasesList(): Promise<{ aliases: V2ModelAlias[] }>;
+  v2AliasesSet(input: V2SetAliasInput): Promise<{ alias: V2ModelAlias }>;
+  v2AliasesDelete(alias: string): Promise<{ alias: string; deleted: boolean }>;
+  v2AliasesResolve(query: string): Promise<V2AliasResolution>;
+
+  v2PresenceStatus(): Promise<V2PresenceStatus>;
+  v2PtySpawn(input: {
+    project_id?: string;
+    cols?: number;
+    rows?: number;
+  }): Promise<{ pty: V2PtyInfo }>;
+  /** All calls on a terminal name the project they are made for. wovrad refuses a mismatch. */
+  v2PtyAttach(ptyId: string, projectId: string): Promise<V2PtyAttachment>;
+  v2PtyWrite(
+    ptyId: string,
+    projectId: string,
+    dataB64: string
+  ): Promise<{ pty_id: string; written: number }>;
+  v2PtyResize(
+    ptyId: string,
+    projectId: string,
+    cols: number,
+    rows: number
+  ): Promise<{ pty: V2PtyInfo }>;
+  v2PtyKill(ptyId: string, projectId: string): Promise<{ pty_id: string; killed: boolean }>;
+  v2PtyList(): Promise<{ ptys: V2PtyInfo[] }>;
+
+  /** Subscribes to live push events emitted by wovrad (timeline, projects, sessions, auth, quota, PTY). */
+  onV2Event(listener: (event: V2PushEvent) => void): () => void;
 
   /**
    * Registers the draft flush the main process awaits before closing the window.

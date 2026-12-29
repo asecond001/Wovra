@@ -7,7 +7,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 sample="${WOVRA_DESKTOP_E2E_SAMPLE:-$root/ios/WovraApp/Resources/wovra-sample-100k.db}"
 wovrad="${WOVRA_DAEMON_BIN:-$root/target/release/wovrad}"
-time_limit=330
+time_limit=450
 
 tmp_dir=$(mktemp -d /tmp/wovra-desktop-e2e.XXXXXX)
 pids="$tmp_dir/wovrad.pids"
@@ -60,15 +60,17 @@ mkdir -p "$tmp_dir/data" "$tmp_dir/workspace"
 cp "$sample" "$tmp_dir/data/replica-100k.db"
 
 # Scratch workspace: the terminal and task checks never touch a real repository.
-# Includes trusted `.wovra/verify.json` (verify_cmd only, no combo_test_cmd) so local
-# production Home satisfies P0-1 while M1 untested-combo-test checks remain unverified.
+# Includes trusted `.wovra/verify.json` (verify_cmd only, no combo_test_cmd) and
+# `.wovra/m3-policy.json` (explicit non-empty write subset) so local production Home
+# satisfies P0-1/P0-3 while M1 untested-combo-test checks remain unverified.
 (
   cd "$tmp_dir/workspace"
   git init -q -b main
   printf 'def calc(x):\n    return x + 1\n' >lib.py
   mkdir -p .wovra
   printf '{"verify_cmd":"true"}\n' >.wovra/verify.json
-  git add lib.py .wovra/verify.json
+  printf '{"allowed_paths":["lib.py"]}\n' >.wovra/m3-policy.json
+  git add lib.py .wovra/verify.json .wovra/m3-policy.json
   git -c user.name=wovra-e2e -c user.email=e2e@wovra.invalid -c commit.gpgsign=false \
     commit -q -m "e2e workspace"
 )
@@ -98,11 +100,25 @@ exec "$wovrad" "\$@"
 LAUNCHER
 chmod 700 "$launcher"
 
-# Tasks run through the real daemon with a scripted engine and a login that is not one.
-mkdir -p "$tmp_dir/codex-login"
-printf '{"OPENAI_API_KEY":"e2e-not-a-credential"}\n' >"$tmp_dir/codex-login/auth.json"
+# Tasks and chats run through the real daemon with scripted engines and logins that are none.
+# Without these settings the programs and accounts of whoever runs this would be used.
+mkdir -p "$tmp_dir/codex-login" "$tmp_dir/claude-login"
+# Names an account and holds nothing else: the middle part is {"email":"e2e@wovra.invalid"}.
+printf '{"tokens":{"id_token":"e2e.eyJlbWFpbCI6ImUyZUB3b3ZyYS5pbnZhbGlkIn0.e2e"}}\n' >"$tmp_dir/codex-login/auth.json"
+# What Codex keeps of the models of an account; the menus must offer exactly these. It is written
+# before the daemon first sees who is signed in, so at first nobody can say whose list it is.
+cat >"$tmp_dir/codex-login/models_cache.json" <<MODELS
+{"identity":"e2e-account","fetched_at":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","models":[{"slug":"gpt-e2e-listed","display_name":"GPT Listed","visibility":"list","context_window":1000,
+ "default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]}]}
+MODELS
 export WOVRA_CODEX_BIN="$root/desktop/scripts/e2e-codex.sh"
 export CODEX_HOME="$tmp_dir/codex-login"
+export WOVRA_CLAUDE_BIN="$root/desktop/scripts/e2e-claude.sh"
+export CLAUDE_CONFIG_DIR="$tmp_dir/claude-login"
+export WOVRA_AGY_BIN="$root/desktop/scripts/e2e-agy.sh"
+# Only a daemon built with `test-fixtures` listens to these. Such engines get no network at all.
+export WOVRA_TEST_FAKE_CODEX_EGRESS=1 WOVRA_TEST_FAKE_CLAUDE_EGRESS=1 WOVRA_TEST_FAKE_AGY_EGRESS=1
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY
 
 export PATH="$root/.tools/node/bin:$PATH"
 export WOVRA_E2E_VERIFY=1

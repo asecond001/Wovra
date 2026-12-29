@@ -11,6 +11,7 @@ extern crate self as wovra_m1;
 
 pub mod acp;
 pub mod adapter;
+pub mod antigravity;
 mod binding;
 pub mod buddy;
 pub mod claude;
@@ -50,14 +51,16 @@ pub use acp::{
 pub use adapter::{
     AdapterInfo, AdapterSet, AdapterSettings, AgentAdapter, AgentEngineKind, AgentStreamEvent,
     AgentTurnRequest, AgentTurnResult, AttemptChannelToken, AttemptIdentity, AuthoritativeResumeLaunchState,
-    BrokerEndpoint, BudgetCertainty, ClaudeUsageScope, CutoffGuard, EgressLaunchConfig, EgressProfile,
-    EgressProvider, EngineCapabilities, MonotonicClock, NormalizedUsageRecord, NormalizedUsageSummary,
-    PersistedSessionRecord, PersistedSessionRegistry, ProxyCutoffHook, ResumeAuthRecheck, ResumeBoundaryKey,
-    ResumeDecision, SanitizedToolEnv, SessionResumeGate, StrictBrokerHandle, StrippedAccessToken,
-    SubscriptionAuthGate, SubscriptionProxyHandle, SystemMonotonicClock, TurnControl, UpstreamUsageSource,
-    UsageAccumulator, UsageReportMode, VerifiedSubscriptionGrant, can_access_private_memory,
-    discover_all_adapters, ensure_unattended_hard_budget_allowed, normalize_upstream_usage,
+    BrokerEndpoint, BudgetCertainty, ClaudeUsageScope, CutoffGuard, EgressLaunchConfig, EgressLaunchRequest,
+    EgressProfile, EgressProvider, EngineCapabilities, MonotonicClock, NormalizedUsageRecord,
+    NormalizedUsageSummary, PersistedSessionRecord, PersistedSessionRegistry, ProxyCutoffHook,
+    ResumeAuthRecheck, ResumeBoundaryKey, ResumeDecision, SanitizedToolEnv, SessionResumeGate,
+    StrictBrokerHandle, StrippedAccessToken, SubscriptionAuthGate, SubscriptionProxyHandle,
+    SystemMonotonicClock, TurnControl, UpstreamUsageSource, UsageAccumulator, UsageReportMode,
+    VerifiedSubscriptionGrant, can_access_private_memory, discover_all_adapters,
+    ensure_unattended_hard_budget_allowed, normalize_upstream_usage,
 };
+pub use antigravity::{AntigravityAdapter, AntigravityConfig, PreparedAntigravityEnv};
 pub use buddy::{Buddy, Persona};
 pub use claude::{ClaudeAdapter, ClaudeConfig, PreparedClaudeEnv};
 pub use codex::{
@@ -69,8 +72,8 @@ pub use engine::{ActiveUpdateBlocker, EngineConfig, M1Engine, NewTask, PluginVie
 pub use error::{ErrorCode, M1Error, Result};
 pub use git_iso::{IntegrationOutcome, RepoIdentity};
 pub use graph::{
-    ApprovalBinding, GraphStatus, IntegrationRecord, NodeStatus, TaskGraph, TaskGraphPlan, TaskNode,
-    TaskNodeSpec,
+    ApprovalBinding, GraphOwner, GraphStatus, IntegrationRecord, NodeStatus, TaskGraph, TaskGraphPlan,
+    TaskNode, TaskNodeSpec,
 };
 pub use isolation::CommandOutput;
 pub use memory::{

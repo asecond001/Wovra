@@ -64,12 +64,26 @@ pub enum EngineSpec {
         prompt: String,
         #[serde(default)]
         model: Option<String>,
+        /// Reasoning effort, written to the attempt's private `config.toml`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     #[serde(rename = "claude", alias = "claude_code")]
     ClaudeCode {
         prompt: String,
         #[serde(default)]
         model: Option<String>,
+        /// Reasoning effort, passed as `--effort`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    #[serde(rename = "antigravity", alias = "agy")]
+    Antigravity {
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
     },
     /// The configured agent that speaks the Agent Client Protocol over stdio.
     #[serde(rename = "acp", alias = "acp_stdio")]
@@ -129,6 +143,7 @@ pub struct CodexAdapter {
     binary: Option<PathBuf>,
     auth_home: Option<PathBuf>,
     egress: Option<EgressLaunchConfig>,
+    attempt_egress: bool,
     version: OnceLock<Option<String>>,
 }
 
@@ -139,6 +154,7 @@ pub struct CodexLaunchSpec<'a> {
     pub private: &'a Path,
     pub allowed_write: &'a [String],
     pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
     pub timeout: Duration,
     pub attempt: Option<&'a AttemptIdentity>,
     pub egress_override: Option<&'a EgressLaunchConfig>,
@@ -155,7 +171,7 @@ impl CodexAdapter {
             .auth_home
             .or_else(|| env::var_os("CODEX_HOME").map(PathBuf::from))
             .or_else(|| home.map(|h| h.join(".codex")));
-        Self { binary, auth_home, egress: None, version: OnceLock::new() }
+        Self { binary, auth_home, egress: None, attempt_egress: false, version: OnceLock::new() }
     }
 
     /// Creates a [`CodexAdapter`] bound to an ADR-002 §2.3 [`EgressLaunchConfig`].
@@ -167,6 +183,11 @@ impl CodexAdapter {
 
     pub fn set_egress(&mut self, egress: Option<EgressLaunchConfig>) {
         self.egress = egress;
+    }
+
+    /// Every attempt will bring its own egress; none is needed to be ready.
+    pub(crate) fn expect_attempt_egress(&mut self) {
+        self.attempt_egress = true;
     }
 
     pub fn egress(&self) -> Option<&EgressLaunchConfig> {
@@ -228,6 +249,19 @@ impl CodexAdapter {
         args
     }
 
+    /// The reasoning effort as Codex reads it from `config.toml`; empty without a choice.
+    pub fn effort_config(effort: Option<&str>) -> Result<String> {
+        match effort.map(str::trim).filter(|e| !e.is_empty()) {
+            None => Ok(String::new()),
+            Some(e) if e.bytes().all(|b| b.is_ascii_lowercase()) && e.len() <= 16 => {
+                Ok(format!("model_reasoning_effort = \"{e}\"\n"))
+            }
+            Some(e) => {
+                fail(ErrorCode::InvalidArgument, format!("invalid reasoning effort {:?}", clip(e, 40)))
+            }
+        }
+    }
+
     /// Configuration written to the attempt's private `CODEX_HOME`.
     pub fn exec_config(work: &Path, tmp: &Path, allowed_write: &[String]) -> Result<String> {
         let quote = |p: &Path| Ok::<_, M1Error>(serde_json::to_string(&p.display().to_string())?);
@@ -259,10 +293,10 @@ impl CodexAdapter {
     pub fn run(&self, spec: &EngineSpec, ctx: &mut RunContext<'_>) -> Result<String> {
         match spec {
             EngineSpec::Scripted { edits, delay_ms } => run_scripted(edits, *delay_ms, ctx),
-            EngineSpec::Codex { prompt, model } => {
-                self.run_codex(prompt, model.as_deref(), &TurnControl::default(), ctx)
+            EngineSpec::Codex { prompt, model, effort } => {
+                self.run_codex(prompt, model.as_deref(), effort.as_deref(), &TurnControl::default(), ctx)
             }
-            EngineSpec::ClaudeCode { .. } | EngineSpec::AcpStdio { .. } => {
+            EngineSpec::ClaudeCode { .. } | EngineSpec::Antigravity { .. } | EngineSpec::AcpStdio { .. } => {
                 fail(ErrorCode::InvalidArgument, "this adapter runs Codex only")
             }
         }
@@ -278,6 +312,9 @@ impl CodexAdapter {
         }
         if let Some(egress) = &self.egress {
             return egress.validate_static_readiness();
+        }
+        if self.attempt_egress {
+            return Ok(());
         }
         #[cfg(not(any(test, feature = "test-fixtures")))]
         {
@@ -388,7 +425,9 @@ impl CodexAdapter {
                 c
             }
         };
-        let mut config_toml = Self::exec_config(spec.work, &tmp, spec.allowed_write)?;
+        // Top-level keys have to come before the first table.
+        let mut config_toml = Self::effort_config(spec.effort)?;
+        config_toml.push_str(&Self::exec_config(spec.work, &tmp, spec.allowed_write)?);
         config_toml.push_str(
             "exclude = [\"WOVRA_ATTEMPT_TOKEN\", \"WOVRA_PROXY_TOKEN\", \"WOVRA_PROXY_URL\", \
              \"WOVRA_PROXY_SOCKET\", \"WOVRA_SANITIZED_TOOL_WRAPPER\", \"OPENAI_API_KEY\", \
@@ -448,10 +487,11 @@ impl CodexAdapter {
         &self,
         prompt: &str,
         model: Option<&str>,
+        effort: Option<&str>,
         control: &TurnControl,
         ctx: &mut RunContext<'_>,
     ) -> Result<String> {
-        Ok(self.run_codex_with_egress(prompt, model, control, None, None, None, None, false, ctx)?.0)
+        Ok(self.run_codex_with_egress(prompt, model, effort, control, None, None, None, None, false, ctx)?.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,6 +499,7 @@ impl CodexAdapter {
         &self,
         prompt: &str,
         model: Option<&str>,
+        effort: Option<&str>,
         control: &TurnControl,
         attempt: Option<&AttemptIdentity>,
         egress_override: Option<&EgressLaunchConfig>,
@@ -492,6 +533,7 @@ impl CodexAdapter {
             private: ctx.private,
             allowed_write: ctx.allowed_write,
             model,
+            effort,
             timeout: stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout),
             attempt,
             egress_override: Some(effective_egress),
@@ -1190,6 +1232,7 @@ mod tests {
                 private: &private.join("unbrokered"),
                 allowed_write: &["a.txt".into()],
                 model: Some("gpt-5.4"),
+                effort: None,
                 timeout: Duration::from_secs(30),
                 attempt: Some(&good_attempt),
                 egress_override: None,
@@ -1211,6 +1254,7 @@ mod tests {
                 private: &private.join("bad-fence"),
                 allowed_write: &["a.txt".into()],
                 model: Some("gpt-5.4"),
+                effort: None,
                 timeout: Duration::from_secs(30),
                 attempt: Some(&wrong_fence),
                 egress_override: None,
@@ -1225,6 +1269,7 @@ mod tests {
             private: &private,
             allowed_write: &["a.txt".into()],
             model: Some("gpt-5.4"),
+            effort: None,
             timeout: Duration::from_secs(30),
             attempt: Some(&good_attempt),
             egress_override: None,
@@ -1265,6 +1310,7 @@ mod tests {
                 private: &private.join("p2"),
                 allowed_write: &["a.txt".into()],
                 model: Some("gpt-unlisted"),
+                effort: None,
                 timeout: Duration::from_secs(30),
                 attempt: Some(&good_attempt),
                 egress_override: None,
@@ -1389,6 +1435,7 @@ mod tests {
                     private: &private.join("swapped"),
                     allowed_write: &["a.txt".into()],
                     model: None,
+                    effort: None,
                     timeout: Duration::from_secs(30),
                     attempt: Some(&attempt),
                     egress_override: Some(&swapped),
@@ -1407,6 +1454,7 @@ mod tests {
                     private: &private.join("wrong-att"),
                     allowed_write: &["a.txt".into()],
                     model: None,
+                    effort: None,
                     timeout: Duration::from_secs(30),
                     attempt: Some(&other_attempt),
                     egress_override: None,
@@ -1425,6 +1473,7 @@ mod tests {
                 private: &private,
                 allowed_write: &["a.txt".into()],
                 model: None,
+                effort: None,
                 timeout: Duration::from_secs(30),
                 attempt: Some(&attempt),
                 egress_override: None,
@@ -1442,6 +1491,7 @@ mod tests {
                     private: &private.join("auth-priv"),
                     allowed_write: &["a.txt".into()],
                     model: None,
+                    effort: None,
                     timeout: Duration::from_secs(30),
                     attempt: Some(&attempt),
                     egress_override: None,
@@ -1460,6 +1510,7 @@ mod tests {
             private: &private,
             allowed_write: &["a.txt".into()],
             model: None,
+            effort: None,
             timeout: Duration::from_secs(30),
             attempt: Some(&attempt),
             egress_override: None,
@@ -1498,6 +1549,7 @@ mod tests {
                 private: &private.join("after-lock"),
                 allowed_write: &["a.txt".into()],
                 model: None,
+                effort: None,
                 timeout: Duration::from_secs(30),
                 attempt: Some(&attempt),
                 egress_override: None,
@@ -1515,6 +1567,7 @@ mod tests {
                 private: &private.join("after-expiry"),
                 allowed_write: &["a.txt".into()],
                 model: None,
+                effort: None,
                 timeout: Duration::from_secs(30),
                 attempt: Some(&attempt),
                 egress_override: None,

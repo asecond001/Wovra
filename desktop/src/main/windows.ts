@@ -1,18 +1,133 @@
+import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
+  protocol,
   type IpcMainInvokeEvent,
   type WebContents,
 } from "electron";
 
-const RENDERER_INDEX = path.resolve(__dirname, "../../renderer/index.html");
+const RENDERER_DIR = path.resolve(__dirname, "../../renderer");
 const PRELOAD = path.join(__dirname, "preload.js");
 const FLUSH_TIMEOUT_MS = 5_000;
+
+export const WOVRA_SCHEME = "wovra";
+export const WOVRA_HOST = "app";
+export const ENTRY_URL = `${WOVRA_SCHEME}://${WOVRA_HOST}/index.html`;
+
+const STRICT_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'";
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
+  ".ico": "image/x-icon",
+};
+
+/** Registers the custom `wovra://` app scheme before `app.whenReady()`. */
+export function registerPrivilegedSchemes(): void {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: WOVRA_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: false,
+        bypassCSP: false,
+      },
+    },
+  ]);
+}
+
+let protocolRegistered = false;
+
+/** Serves packaged renderer assets strictly from `RENDERER_DIR` over `wovra://app/` with strict CSP headers. */
+export function registerWovraProtocol(): void {
+  if (protocolRegistered) return;
+  protocolRegistered = true;
+  const rendererRoot = fs.realpathSync(RENDERER_DIR);
+  const rootPrefix = rendererRoot.endsWith(path.sep) ? rendererRoot : rendererRoot + path.sep;
+
+  protocol.handle(WOVRA_SCHEME, (request) => {
+    const baseHeaders = {
+      "Content-Security-Policy": STRICT_CSP,
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    };
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", { status: 405, headers: baseHeaders });
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(request.url);
+    } catch {
+      return new Response("Bad Request", { status: 400, headers: baseHeaders });
+    }
+    if (parsed.protocol !== `${WOVRA_SCHEME}:` || parsed.hostname !== WOVRA_HOST) {
+      return new Response("Forbidden", { status: 403, headers: baseHeaders });
+    }
+    let relPath: string;
+    try {
+      relPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return new Response("Bad Request", { status: 400, headers: baseHeaders });
+    }
+    if (relPath.includes("\0") || relPath.includes("\\")) {
+      return new Response("Forbidden", { status: 403, headers: baseHeaders });
+    }
+    if (relPath === "/" || relPath === "") relPath = "/index.html";
+    const candidate = path.resolve(rendererRoot, `.${relPath}`);
+    if (candidate !== rendererRoot && !candidate.startsWith(rootPrefix)) {
+      return new Response("Forbidden", { status: 403, headers: baseHeaders });
+    }
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(candidate);
+    } catch {
+      return new Response("Not Found", { status: 404, headers: baseHeaders });
+    }
+    if (!realTarget.startsWith(rootPrefix)) {
+      return new Response("Forbidden", { status: 403, headers: baseHeaders });
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(realTarget);
+    } catch {
+      return new Response("Not Found", { status: 404, headers: baseHeaders });
+    }
+    if (!stat.isFile()) {
+      return new Response("Not Found", { status: 404, headers: baseHeaders });
+    }
+    const ext = path.extname(realTarget).toLowerCase();
+    const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+    const body = request.method === "HEAD" ? null : fs.readFileSync(realTarget);
+    return new Response(body, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "Content-Type": contentType,
+        "Cache-Control": "no-store",
+      },
+    });
+  });
+}
 
 /** Windows this app created itself, by `webContents.id`. Nothing else may use the bridge. */
 const trustedWindows = new Map<number, BrowserWindow>();
@@ -20,21 +135,31 @@ const pendingFlushes = new Map<string, (ok: boolean) => void>();
 let quitting = false;
 let quitCancelledListener: (() => void) | null = null;
 
+/** Broadcasts an event payload to all live trusted workbench windows. */
+export function broadcastToTrustedWindows(channel: string, payload: unknown): void {
+  for (const win of trustedWindows.values()) {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  }
+}
+
 /** Registers a callback invoked if a user cancels an in-progress app quit (e.g. update restart). */
 export function onQuitCancelled(cb: (() => void) | null): void {
   quitCancelledListener = cb;
 }
 
-/** True only for the packaged entry document: exact file, no query, no fragment. */
+/** True only for the packaged entry document: exact `wovra://app/index.html`, no query, no fragment. */
 function isEntryUrl(url: string): boolean {
   try {
     const u = new URL(url);
     return (
-      u.protocol === "file:" &&
-      u.host === "" &&
+      u.protocol === `${WOVRA_SCHEME}:` &&
+      u.hostname === WOVRA_HOST &&
+      u.port === "" &&
+      u.pathname === "/index.html" &&
       u.search === "" &&
-      u.hash === "" &&
-      fileURLToPath(u) === RENDERER_INDEX
+      u.hash === ""
     );
   } catch {
     return false;
@@ -200,7 +325,7 @@ export function createWindow(show = true): BrowserWindow {
   });
   harden(win.webContents);
   coordinateClose(win);
-  void win.loadFile(RENDERER_INDEX);
+  void win.loadURL(ENTRY_URL);
   return win;
 }
 
@@ -208,7 +333,7 @@ export function createWindow(show = true): BrowserWindow {
 export async function openUnregisteredWindow(): Promise<BrowserWindow> {
   const win = new BrowserWindow(windowOptions(false));
   harden(win.webContents);
-  await win.loadFile(RENDERER_INDEX);
+  await win.loadURL(ENTRY_URL);
   return win;
 }
 

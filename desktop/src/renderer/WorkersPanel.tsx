@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   CreateTaskInput,
   DemoMode,
@@ -6,11 +6,22 @@ import type {
   GraphNodeDetail,
   GraphSummary,
   M1Overview,
+  V2Project,
+  V2RuntimeCatalog,
 } from "../shared/types";
 import { errorText } from "./errors";
 import { pendingBinding } from "./HostBar";
 import "./panels.css";
 import { nodeDiff, notReady, type DiffSource } from "./plugins";
+import {
+  canChoose,
+  canUse,
+  harnessNote,
+  isStrict,
+  strictReplacement,
+  taskRuntime,
+  VERIFICATIONS,
+} from "./runtime";
 
 const LOG_CHUNK = 64 * 1024;
 
@@ -19,6 +30,10 @@ export interface TaskForm {
   prompt: string;
   paths: string;
   engine: string;
+  /** Empty: the engine's default, which is then shown and sent by name. */
+  model: string;
+  effort: string;
+  budget: string;
   branch: string;
   verify: string;
   combo: string;
@@ -29,6 +44,9 @@ export const EMPTY_TASK_FORM: TaskForm = {
   prompt: "",
   paths: "",
   engine: "codex",
+  model: "",
+  effort: "",
+  budget: "20",
   branch: "",
   verify: "",
   combo: "",
@@ -97,6 +115,8 @@ export function WorkersPanel({
   summary,
   detail,
   busy,
+  project,
+  catalog,
   form,
   onForm,
   onSelect,
@@ -119,6 +139,10 @@ export function WorkersPanel({
   summary: GraphSummary | null;
   detail: GraphDetail | null;
   busy: boolean;
+  /** Where a new task will run: the project on screen. */
+  project: V2Project | null;
+  /** The engines and models a new task can use. */
+  catalog: V2RuntimeCatalog | null;
   form: TaskForm;
   onForm: (form: TaskForm) => void;
   onSelect: (graphId: string) => void;
@@ -140,6 +164,8 @@ export function WorkersPanel({
         form={form}
         onForm={onForm}
         busy={busy}
+        project={project}
+        catalog={catalog}
         onCreate={onCreate}
       />
 
@@ -513,16 +539,49 @@ function TaskSubmit({
   form,
   onForm,
   busy,
+  project,
   onCreate,
+  catalog,
 }: {
   overview: M1Overview;
   buddyId: string;
+  project: V2Project | null;
+  catalog: V2RuntimeCatalog | null;
   form: TaskForm;
   onForm: (form: TaskForm) => void;
   busy: boolean;
   onCreate: (input: CreateTaskInput) => Promise<boolean>;
 }) {
-  const engineReady = form.engine === overview.codex.engine && overview.codex.available;
+  const engines = (catalog?.harnesses ?? []).filter((h) => h.id !== "acp");
+  const strict = isStrict(project);
+  const runtime = taskRuntime(catalog, form, strict);
+  const models = (catalog?.models ?? []).filter((m) => m.harness === form.engine);
+  const engine = engines.find((h) => h.id === form.engine);
+  const budget = Number(form.budget);
+  // The form outlives a change of project, and of its security level. An engine this one cannot use
+  // does not stay chosen, and the user is told.
+  const replacement = strictReplacement(catalog, form.engine, strict);
+  const [replaced, setReplaced] = useState<{ from: string; to: string } | null>(null);
+  const nameOf = (id: string) => engines.find((h) => h.id === id)?.display_name ?? id;
+  useEffect(() => {
+    if (!replacement) return;
+    setReplaced({ from: form.engine, to: replacement });
+    onForm({ ...form, engine: replacement, model: "", effort: "" });
+  }, [replacement, form, onForm]);
+  useEffect(() => {
+    if (!strict) setReplaced(null);
+  }, [strict]);
+  const problem = !catalog
+    ? "还没有读到可用的模型，暂时不能提交任务"
+    : !engine?.installed
+      ? `引擎 ${form.engine} 没有安装，暂时不能提交任务`
+      : !engine.authenticated && !strict
+        ? `引擎 ${engine.display_name} 还没有登录，请先在「账号」中登录`
+        : !runtime.model
+          ? "需要先选择一个可用的模型"
+          : strict && !(budget > 0 && budget <= 100)
+            ? "预算上限要大于 0，最多 100 美元"
+            : null;
   const paths = form.paths
     .split("\n")
     .map((p) => p.trim())
@@ -535,19 +594,27 @@ function TaskSubmit({
       data-form="task"
       onSubmit={(e) => {
         e.preventDefault();
-        if (busy || !complete || !engineReady) return;
+        if (busy || !complete || problem || !runtime.model) return;
         const [branch, verify, combo] = [form.branch, form.verify, form.combo].map((s) => s.trim());
         void onCreate({
           title: form.title.trim(),
           prompt: form.prompt.trim(),
           allowed_paths: paths,
           engine: form.engine,
+          model: runtime.model.model_id,
+          ...(runtime.effort ? { effort: runtime.effort } : {}),
+          ...(strict ? { budget_usd: budget } : {}),
+          // What the note below the form says. It is not looked up again later.
+          ...(project ? { project_id: project.project_id } : {}),
           buddy_id: buddyId,
           ...(branch ? { target_branch: branch } : {}),
           ...(verify ? { verify_cmd: verify } : {}),
           ...(combo ? { combo_test_cmd: combo } : {}),
         }).then((ok) => {
-          if (ok) onForm({ ...EMPTY_TASK_FORM, engine: form.engine });
+          if (ok) {
+            const { engine, model, effort, budget } = form;
+            onForm({ ...EMPTY_TASK_FORM, engine, model, effort, budget });
+          }
         });
       }}
     >
@@ -621,14 +688,87 @@ function TaskSubmit({
             className="wv-input"
             aria-label="执行引擎"
             value={form.engine}
-            onChange={(e) => onForm({ ...form, engine: e.target.value })}
+            onChange={(e) => onForm({ ...form, engine: e.target.value, model: "", effort: "" })}
           >
-            <option value={overview.codex.engine} disabled={!overview.codex.available}>
-              {overview.codex.engine}
-              {overview.codex.available ? "" : "（未安装）"}
-            </option>
+            {!engine && <option value={form.engine}>{form.engine}</option>}
+            {engines.map((h) => (
+              <option key={h.id} value={h.id} disabled={!canChoose(h, strict)}>
+                {h.display_name}
+                {harnessNote(h, strict)}
+              </option>
+            ))}
           </select>
         </label>
+        <label className="wv-field" title={runtime.model ? VERIFICATIONS[runtime.model.verification].explain : undefined}>
+          <span className="wv-label-row">
+            模型
+            {runtime.model && (
+              <span
+                className={`state-pill ${runtime.model.verification === "live" ? "ok" : ""}`}
+                data-model-verification={runtime.model.verification}
+              >
+                {VERIFICATIONS[runtime.model.verification].label}
+              </span>
+            )}
+          </span>
+          <select
+            className="wv-input"
+            aria-label="任务模型"
+            value={runtime.model?.model_id ?? ""}
+            onChange={(e) => onForm({ ...form, model: e.target.value, effort: "" })}
+          >
+            {!runtime.model && (
+              <option value="" disabled>
+                {form.model ? `${form.model}（已不可用）` : "没有可用的模型"}
+              </option>
+            )}
+            {models.map((m) => (
+              <option key={m.model_id} value={m.model_id} disabled={!canUse(catalog, m, strict)}>
+                {m.display_name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {strict && replaced?.to === form.engine && (
+          <div className="wv-note wv-across" role="status" data-engine-replaced={replaced.from}>
+            高敏项目不能使用 {nameOf(replaced.from)}，执行引擎已改为 {nameOf(replaced.to)}。
+          </div>
+        )}
+        {runtime.model && runtime.model.effort_levels.length > 0 && (
+          <label className="wv-field">
+            <span>思考深度</span>
+            <select
+              className="wv-input"
+              aria-label="任务思考深度"
+              value={runtime.effort ?? ""}
+              onChange={(e) => onForm({ ...form, effort: e.target.value })}
+            >
+              {!runtime.effort && <option value="">默认</option>}
+              {runtime.model.effort_levels.map((e) => (
+                <option key={e} value={e}>
+                  {e}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {strict && (
+          <label className="wv-field" title="批准时会再次显示。按 API 用量估算，达到后任务停止">
+            <span>
+              预算上限 <i>美元</i>
+            </span>
+            <input
+              className="wv-input"
+              type="number"
+              min="0.01"
+              max="100"
+              step="0.01"
+              aria-label="任务预算上限"
+              value={form.budget}
+              onChange={(e) => onForm({ ...form, budget: e.target.value })}
+            />
+          </label>
+        )}
         <label className="wv-field" title="只作为基线，不会移动这个分支">
           <span>
             基于的分支 <i>可选</i>
@@ -646,20 +786,26 @@ function TaskSubmit({
       {!form.combo.trim() && (
         <div className="wv-note">没有组合测试命令时，候选只能查看，不能批准合并。</div>
       )}
-      {!engineReady && (
-        <div className="wv-note" data-tone="err">
-          引擎 {form.engine} 当前不可用，暂时不能提交任务
+      {problem && (
+        <div className="wv-note" data-tone="err" data-task-problem="true">
+          {problem}
         </div>
+      )}
+      {strict && !problem && (
+        <div className="wv-note">这是高敏项目：提交后要在窗口上方批准，任务才会执行。</div>
       )}
       <button
         type="submit"
         className="wv-btn wv-primary wv-wide"
-        disabled={busy || !complete || !engineReady}
+        disabled={busy || !complete || problem !== null}
       >
-        {busy ? "处理中…" : "提交并启动"}
+        {busy ? "处理中…" : strict ? "提交，等待批准" : "提交并启动"}
       </button>
       <div className="wv-note">
-        工作区 <span className="wv-mono">{overview.workspace_dir}</span>
+        {project ? `在项目「${project.name}」中执行：` : "在工作区中执行："}
+        <span className="wv-mono" data-task-dir="true">
+          {project?.repo_path ?? overview.workspace_dir}
+        </span>
       </div>
     </form>
   );

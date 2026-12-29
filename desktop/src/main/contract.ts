@@ -1,5 +1,6 @@
 import type {
   ActiveTaskRef,
+  CreatedTask,
   DaemonShutdownResult,
   DaemonUpdatePreflight,
   DiffChunk,
@@ -274,9 +275,12 @@ export function overview(v: unknown): M1Overview {
   };
 }
 
-export function createdGraphId(v: unknown): { graph_id: string } {
+export function createdGraphId(v: unknown): CreatedTask {
   const g = obj(v);
-  return { graph_id: required(g.graph_id ?? g.id, "graph id") };
+  return {
+    graph_id: required(g.graph_id ?? g.id, "graph id"),
+    needs_approval: typeof g.approval === "object" && g.approval !== null,
+  };
 }
 
 export function graphPage(v: unknown): GraphPage {

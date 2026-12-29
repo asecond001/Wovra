@@ -132,6 +132,7 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         Some(engine) => engine.resume_accepted_graphs().map_err(|e| e.to_string())?,
         None => Default::default(),
     };
+    state.resume_turns().map_err(|e| e.to_string())?;
     let mut ready = serde_json::json!({
         "status": "ready",
         "pid": std::process::id(),
@@ -176,6 +177,7 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     });
     let engine = state.engine().cloned();
     serve_listener(listener, Arc::clone(&state), stopped).await;
+    state.shutdown_v2();
     state.stop_m2_home().await;
     if let Some(engine) = engine {
         let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;

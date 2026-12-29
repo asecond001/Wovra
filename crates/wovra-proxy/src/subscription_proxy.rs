@@ -45,12 +45,21 @@ pub const ALLOWED_CONNECT_PORT: u16 = 443;
 
 /// Default official subscription domains allowed by `ScopedEgressSubscription`.
 pub const DEFAULT_SUBSCRIPTION_ALLOWLIST: &[&str] = &[
+    // OpenAI / Codex
     "api.openai.com",
     "chatgpt.com",
     "auth.openai.com",
+    // Anthropic / Claude Code
     "api.anthropic.com",
     "claude.ai",
     "console.anthropic.com",
+    // Google Antigravity / Gemini
+    "antigravity.google",
+    "oauth2.googleapis.com",
+    "accounts.google.com",
+    "cloudcode-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
 ];
 
 // ---------------------------------------------------------------------------
@@ -149,6 +158,12 @@ impl StrippedAccessToken {
             .and_then(Value::as_u64)
             .ok_or_else(|| ProxyError::InvalidAccessToken("missing claudeAiOauth.expiresAt".into()))?;
         Self::new("CLAUDE_CODE_OAUTH_TOKEN", access, expires_at_ms, now_ms)
+    }
+
+    /// Constructs a stripped short-lived Antigravity (`agy`) access token carrying ONLY the
+    /// ephemeral bearer token (`AGY_ACCESS_TOKEN`), never a refresh token or client secret.
+    pub fn from_antigravity_token(access_token: &str, expires_at_ms: u64, now_ms: u64) -> Result<Self> {
+        Self::new("AGY_ACCESS_TOKEN", access_token, expires_at_ms, now_ms)
     }
 
     /// Returns the single `(ENV_VAR, stripped_access_token)` pair suitable for the sandboxed
@@ -560,6 +575,8 @@ struct SubscriptionProxyInner {
     gate_version_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     active_tunnels: AtomicUsize,
+    /// Accepted connections in any phase, also those still resolving or dialling.
+    connections: AtomicUsize,
 }
 
 impl SubscriptionProxyInner {
@@ -665,9 +682,24 @@ impl SubscriptionProxyHandle {
         self.inner.notify_gate_changed();
     }
 
+    /// Whether no tunnel can be opened any more: shut down, revoked or stopped.
+    pub fn is_closed(&self) -> bool {
+        *self.inner.shutdown_tx.borrow()
+            || self.inner.gate.read().map_or(true, |g| g.revoked || g.stop_line_triggered)
+    }
+
+    /// Whether the proxy is closed and nothing that ever went through it is still open, not even
+    /// a connection that was only being set up.
+    pub fn is_drained(&self) -> bool {
+        self.is_closed()
+            && self.inner.connections.load(Ordering::SeqCst) == 0
+            && self.active_tunnel_count() == 0
+    }
+
     /// Shuts down the proxy listener and tears down all active tunnels.
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown_tx.send(true);
+        // Also when nobody listens at this moment, so that `is_closed` and later tunnels see it.
+        self.inner.shutdown_tx.send_replace(true);
         self.inner.notify_gate_changed();
     }
 }
@@ -692,6 +724,7 @@ impl SubscriptionConnectProxy {
             gate_version_tx,
             shutdown_tx,
             active_tunnels: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
         }))
     }
 
@@ -717,8 +750,17 @@ impl SubscriptionConnectProxy {
                             Ok((stream, _addr)) => {
                                 let _ = stream.set_nodelay(true);
                                 let inner_conn = Arc::clone(&inner_bg);
+                                // Counted before the next one is accepted, so that none is
+                                // overlooked between its acceptance and its first step.
+                                inner_conn.connections.fetch_add(1, Ordering::SeqCst);
                                 tokio::spawn(async move {
-                                    handle_connect_client(stream, inner_conn).await;
+                                    let _open = CountGuard(&inner_conn.connections);
+                                    let mut closed = inner_conn.shutdown_tx.subscribe();
+                                    tokio::select! {
+                                        // The relay ends by itself and closes both sides in order.
+                                        () = handle_connect_client(stream, Arc::clone(&inner_conn)) => {}
+                                        () = closed_before_relay(&mut closed) => {}
+                                    }
                                 });
                             }
                             Err(_) => break,
@@ -765,8 +807,17 @@ impl SubscriptionConnectProxy {
                         match accepted {
                             Ok((stream, _addr)) => {
                                 let inner_conn = Arc::clone(&inner_bg);
+                                // Counted before the next one is accepted, so that none is
+                                // overlooked between its acceptance and its first step.
+                                inner_conn.connections.fetch_add(1, Ordering::SeqCst);
                                 tokio::spawn(async move {
-                                    handle_connect_client(stream, inner_conn).await;
+                                    let _open = CountGuard(&inner_conn.connections);
+                                    let mut closed = inner_conn.shutdown_tx.subscribe();
+                                    tokio::select! {
+                                        // The relay ends by itself and closes both sides in order.
+                                        () = handle_connect_client(stream, Arc::clone(&inner_conn)) => {}
+                                        () = closed_before_relay(&mut closed) => {}
+                                    }
                                 });
                             }
                             Err(_) => break,
@@ -1037,6 +1088,22 @@ fn gate_error_code(err: &ProxyError) -> &'static str {
         ProxyError::OperatorOffline => "operator_offline",
         ProxyError::RevokedOrStopped(_) => "revoked_or_stopped",
         _ => "subscription_gate_denied",
+    }
+}
+
+/// Ends a connection that is still being set up when the proxy shuts down. One that already
+/// relays is left to its own monitor.
+async fn closed_before_relay(closed: &mut watch::Receiver<bool>) {
+    let _ = closed.wait_for(|c| *c).await;
+    // Gives a relay the moment it needs to close both sides.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+}
+
+struct CountGuard<'a>(&'a AtomicUsize);
+
+impl Drop for CountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

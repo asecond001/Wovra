@@ -652,6 +652,23 @@ fn m2_home_rpc_pairing_concurrent_approval_and_revocation() {
         phone_blocks.iter().any(|b| b.text == "Hello from real desktop timeline"),
         "desktop IPC send must reach mobile mTLS client, got: {phone_blocks:?}"
     );
+    // The desktop itself is told which of its commands a confirmed message came from.
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let page = desk.request(Req::Page(wovrad::local_v1::PageRequest {
+            session: "main".into(),
+            has_before: false,
+            before_ord: 0,
+            limit: 20,
+        }));
+        let Res::Page(page) = page else { panic!("{page:?}") };
+        if let Some(b) = page.blocks.iter().find(|b| b.text == "Hello from real desktop timeline") {
+            assert_eq!(b.submit_command_id, "desk-live-cmd-1");
+            break;
+        }
+        assert!(Instant::now() < until, "the desktop never sees its own message confirmed");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
 
     // Mobile follow_up must sync back into Home and appear in desktop's replica Page!
     phone_client
@@ -774,13 +791,13 @@ fn m3_all_nine_rpcs_fleet_backup_drills_and_adapters_contract() {
     let adapters = c.ok("m3.adapters.list", json!({}));
     let list = adapters["adapters"].as_array().unwrap();
     let ids: Vec<&str> = list.iter().filter_map(|a| a["id"].as_str()).collect();
-    assert_eq!(ids, vec!["codex", "claude", "acp"]);
+    assert_eq!(ids, vec!["codex", "claude", "antigravity", "acp"]);
     // In Env's isolated environment with fake_codex installed, codex is available while claude/acp are not.
     assert_eq!(list[0]["available"], true);
     assert_eq!(list[1]["available"], false);
-    assert_eq!(list[2]["available"], false);
+    assert_eq!(list[3]["available"], false);
     assert!(list[1]["error_code"].as_str().is_some());
-    assert!(list[2]["error_code"].as_str().is_some());
+    assert!(list[3]["error_code"].as_str().is_some());
     for (got, exp) in list.iter().zip(expected_adapters.iter()) {
         assert_eq!(got["id"].as_str(), Some(exp.engine.as_str()));
         assert_eq!(got["capabilities"]["resume"].as_bool(), Some(exp.capabilities.resume));

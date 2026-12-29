@@ -1,0 +1,257 @@
+import type { V2PtyAttachment, V2PtyInfo, V2PushEvent } from "../shared/types";
+
+const MAX_CHARS = 64 * 1024;
+
+export interface PtyView {
+  pty: V2PtyInfo;
+  text: string;
+}
+
+interface Entry {
+  view: PtyView;
+  /** When it was put here, see `PtyStore.clock`. */
+  since: number;
+  /** Said once the output that is still being read is there. */
+  farewell: string | null;
+  /** Bytes shown so far. Every output event says where it begins. */
+  end: number;
+  decoder: TextDecoder;
+  /** Output that arrives while the scrollback is being read. */
+  waiting: { offset: number; bytes: Uint8Array }[] | null;
+}
+
+export interface PtyDeps {
+  list(): Promise<{ ptys: V2PtyInfo[] }>;
+  attach(ptyId: string, projectId: string): Promise<V2PtyAttachment>;
+}
+
+export function decodeBase64(b64: string): Uint8Array {
+  const bin = atob(b64);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+export function encodeBase64(text: string): string {
+  let bin = "";
+  for (const b of new TextEncoder().encode(text)) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+/**
+ * What a plain text view can show of terminal output: without colours, cursor movement and
+ * titles, and with the last version of a line that a program wrote over.
+ */
+export function plainText(raw: string): string {
+  return raw
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "") // window titles and links
+    .replace(/\u001b\[[0-?]*[ -/]*(?:[@-~]|$)/g, "") // colours, cursor, modes
+    .replace(/\u001b[ -/]*[0-~]?/g, "")
+    .split("\n")
+    .map((line) => {
+      const last = line.replace(/\r+$/, "").split("\r").pop()!;
+      let out = "";
+      for (const c of last) out = c === "\b" ? out.slice(0, -1) : out + c;
+      return out;
+    })
+    .join("\n");
+}
+
+/**
+ * The terminal of every project, with its output. It lives outside the panel: a terminal keeps
+ * running and collecting output while another project or tab is on screen, and coming back
+ * shows it again. Output is placed by its byte offset, so nothing is shown twice, and a hole
+ * makes it read the scrollback again instead of passing unnoticed.
+ *
+ * Answers may arrive late and in any order. One that a later one overtook, or whose terminal
+ * was replaced meanwhile, changes nothing. A terminal that has ended never comes back.
+ */
+export class PtyStore {
+  private readonly byProject = new Map<string, Entry>();
+  private readonly listeners = new Set<() => void>();
+  /** Terminals known to have ended. IDs are not used twice. */
+  private readonly ended = new Set<string>();
+  /** Counts requests and new entries, to tell which came first. */
+  private clock = 0;
+  private lastSync = 0;
+
+  constructor(private readonly deps: PtyDeps) {}
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  view(projectId: string | null): PtyView | null {
+    return (projectId !== null && this.byProject.get(projectId)?.view) || null;
+  }
+
+  /** Takes over a terminal that was just started for `projectId`. */
+  async opened(projectId: string, pty: V2PtyInfo): Promise<void> {
+    const entry = this.add(projectId, pty, `[已启动 ${pty.shell} · ${pty.cwd}]\n`);
+    this.emit();
+    await this.reload(projectId, entry);
+  }
+
+  /** Forgets a terminal the user closed. */
+  closed(projectId: string): void {
+    const entry = this.byProject.get(projectId);
+    if (entry) this.ended.add(entry.view.pty.pty_id);
+    if (this.byProject.delete(projectId)) this.emit();
+  }
+
+  clear(projectId: string): void {
+    const entry = this.byProject.get(projectId);
+    if (entry) this.show(entry, { text: "" });
+  }
+
+  note(projectId: string, text: string): void {
+    const entry = this.byProject.get(projectId);
+    if (entry) this.append(entry, `\n[${text}]\n`);
+  }
+
+  /** Compares with what wovrad has: after a (re)connection or lost events. */
+  async sync(): Promise<void> {
+    const asked = ++this.clock;
+    const { ptys } = await this.deps.list();
+    if (asked < this.lastSync) return;
+    this.lastSync = asked;
+    for (const entry of this.alive()) {
+      // One that was started after the question cannot be in the answer.
+      if (entry.since > asked) continue;
+      if (!ptys.some((p) => p.alive && p.pty_id === entry.view.pty.pty_id)) {
+        this.end(entry, "终端已结束：它不再由 wovrad 运行");
+      }
+    }
+    await Promise.all(
+      ptys
+        .filter((p) => p.alive && p.project_id !== null && !this.ended.has(p.pty_id))
+        .map(async (pty) => {
+          const projectId = pty.project_id!;
+          let entry = this.byProject.get(projectId);
+          if (entry?.view.pty.alive && entry.view.pty.pty_id !== pty.pty_id) return;
+          if (!entry?.view.pty.alive) {
+            entry = this.add(projectId, pty, "");
+          }
+          await this.reload(projectId, entry);
+        })
+    );
+  }
+
+  handle(ev: V2PushEvent): void {
+    if (ev.kind === "stream.interrupted") {
+      for (const e of this.alive()) this.append(e, "\n[输出流已中断，正在重新连接…]\n");
+    } else if (ev.kind === "stream.gap") {
+      const why =
+        ev.payload.reason === "instance_changed" ? "wovrad 已重启" : "有一段输出没有收到";
+      for (const e of this.alive()) this.append(e, `\n[${why}，正在重新读取]\n`);
+      void this.sync().catch(() => undefined);
+    } else if (ev.kind === "pty.output" || ev.kind === "pty.exit") {
+      // Also one that is not known here yet: its start or the list may still be on the way.
+      if (ev.kind === "pty.exit") this.ended.add(String(ev.payload.pty_id));
+      const projectId = String(ev.payload.project_id ?? "");
+      const entry = this.byProject.get(projectId);
+      if (!entry || entry.view.pty.pty_id !== ev.payload.pty_id) return;
+      if (ev.kind === "pty.output") {
+        this.output(projectId, entry, Number(ev.payload.offset), decodeBase64(String(ev.payload.data_b64)));
+      } else {
+        this.end(entry, `终端已退出，代码 ${String(ev.payload.exit_code ?? "未知")}`);
+      }
+    }
+  }
+
+  private alive(): Entry[] {
+    return [...this.byProject.values()].filter((e) => e.view.pty.alive);
+  }
+
+  private add(projectId: string, pty: V2PtyInfo, text: string): Entry {
+    const entry: Entry = {
+      view: { pty: this.current(pty), text },
+      since: ++this.clock,
+      farewell: null,
+      end: 0,
+      decoder: new TextDecoder(),
+      waiting: null,
+    };
+    this.byProject.set(projectId, entry);
+    return entry;
+  }
+
+  /** What is known about a terminal, whatever an answer from earlier says. */
+  private current(pty: V2PtyInfo): V2PtyInfo {
+    return this.ended.has(pty.pty_id) ? { ...pty, alive: false } : pty;
+  }
+
+  private end(entry: Entry, why: string): void {
+    this.ended.add(entry.view.pty.pty_id);
+    this.show(entry, { pty: { ...entry.view.pty, alive: false } });
+    // Its last output may still be on the way and belongs before this.
+    if (entry.waiting) entry.farewell = why;
+    else this.append(entry, `\n[${why}]\n`);
+  }
+
+  private output(projectId: string, entry: Entry, offset: number, bytes: Uint8Array): void {
+    if (entry.waiting) {
+      entry.waiting.push({ offset, bytes });
+      return;
+    }
+    if (offset > entry.end) {
+      void this.reload(projectId, entry, { offset, bytes });
+      return;
+    }
+    const fresh = bytes.subarray(entry.end - offset);
+    if (fresh.length === 0) return;
+    entry.end += fresh.length;
+    this.append(entry, entry.decoder.decode(fresh, { stream: true }));
+  }
+
+  private async reload(
+    projectId: string,
+    entry: Entry,
+    first?: { offset: number; bytes: Uint8Array }
+  ): Promise<void> {
+    if (entry.waiting) return;
+    const waiting = (entry.waiting = first ? [first] : []);
+    try {
+      const got = await this.deps.attach(entry.view.pty.pty_id, projectId);
+      if (this.byProject.get(projectId) !== entry) return;
+      const scrollback = decodeBase64(got.scrollback_b64);
+      const from = got.end_offset - scrollback.length;
+      const missing = from > entry.end;
+      if (got.end_offset > entry.end) {
+        if (missing) {
+          entry.decoder = new TextDecoder();
+          this.append(entry, "\n[更早的输出已不可用]\n");
+        }
+        const fresh = scrollback.subarray(Math.max(0, entry.end - from));
+        entry.end = got.end_offset;
+        this.append(entry, entry.decoder.decode(fresh, { stream: true }));
+      }
+      if (!got.pty.alive) this.ended.add(got.pty.pty_id);
+      this.show(entry, { pty: this.current(got.pty) });
+    } catch {
+      // It ended meanwhile, which its exit event or the next sync says.
+    }
+    entry.waiting = null;
+    for (const w of waiting) {
+      // Still a hole: show what there is rather than ask forever.
+      if (w.offset > entry.end) entry.end = w.offset;
+      this.output(projectId, entry, w.offset, w.bytes);
+    }
+    if (entry.farewell !== null) {
+      this.append(entry, `\n[${entry.farewell}]\n`);
+      entry.farewell = null;
+    }
+  }
+
+  private append(entry: Entry, text: string): void {
+    if (text) this.show(entry, { text: (entry.view.text + text).slice(-MAX_CHARS) });
+  }
+
+  private show(entry: Entry, change: Partial<PtyView>): void {
+    entry.view = { ...entry.view, ...change };
+    this.emit();
+  }
+
+  private emit(): void {
+    for (const l of this.listeners) l();
+  }
+}

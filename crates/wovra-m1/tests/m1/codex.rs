@@ -3,8 +3,8 @@
 use crate::support::*;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc};
 use wovra_m1::{
-    AdapterSettings, CodexConfig, EgressLaunchConfig, EgressProfile, EngineConfig, EngineSpec, ErrorCode,
-    GraphStatus, M1Engine, NodeStatus, TaskGraph,
+    AdapterSettings, AgentEngineKind, CodexConfig, EgressLaunchConfig, EgressProfile, EngineConfig,
+    EngineSpec, ErrorCode, GraphStatus, M1Engine, NewTask, NodeStatus, TaskGraph,
 };
 
 const KEY: &str = "sk-test-0123456789abcdefghijklmnop";
@@ -41,7 +41,7 @@ fn with_codex(f: &Fixture, body: &str) -> Arc<M1Engine> {
 
 fn run(f: &Fixture, e: &M1Engine, verify: Option<&str>) -> TaskGraph {
     let mut n = node("w", &[], &[("a.txt", "")]);
-    n.engine = EngineSpec::Codex { prompt: "PROMPT-TEXT-42".into(), model: None };
+    n.engine = EngineSpec::Codex { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None };
     n.verify_cmd = verify.map(str::to_owned);
     e.create_graph(plan(f, "g", vec![n])).unwrap();
     e.run_graph("g").unwrap()
@@ -166,7 +166,7 @@ fn discarding_kills_the_codex_process_tree() {
     let pids = f.dir.join("pids");
     let e = with_codex(&f, &format!("sleep 300 &\necho \"$$ $!\" > '{}'\nwait", pids.display()));
     let mut n = node("w", &[], &[("a.txt", "")]);
-    n.engine = EngineSpec::Codex { prompt: "p".into(), model: None };
+    n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None };
     e.create_graph(plan(&f, "g", vec![n])).unwrap();
     e.start_graph("g").unwrap();
     let text = wait_for("the child", || fs::read_to_string(&pids).ok().filter(|t| t.ends_with('\n')));
@@ -238,7 +238,7 @@ fn a_login_printed_in_any_form_reaches_neither_events_nor_the_store() {
         let e = with_codex(&f, &format!("{show}\n{}", body.replace("OK", OK)));
         fs::write(f.dir.join("auth/auth.json"), format!("{{\"OPENAI_API_KEY\":\"{FAKE}\"}}")).unwrap();
         let mut n = node("w", &[], &[("a.txt", "")]);
-        n.engine = EngineSpec::Codex { prompt: "p".into(), model: None };
+        n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None };
         e.create_graph(plan(&f, "g", vec![n])).unwrap();
         let events = std::sync::Mutex::new(String::new());
         let g = e
@@ -338,4 +338,81 @@ fn scheduler_refuses_unbrokered_codex_launch_without_egress_config() {
         g.nodes[0].summary
     );
     assert_eq!(g.budget.consumed, 0, "unbrokered launch refused before spawn costs nothing");
+}
+
+/// The user's choice of project, model and effort reaches the agent, on the right repository.
+#[test]
+fn a_project_task_runs_on_its_own_repository_with_the_chosen_model_and_effort() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let other = other_repo(&f, "other");
+    fs::write(other.join("b.txt"), "b\n").unwrap();
+    git_in(&other, &["add", "."]);
+    git_in(&other, &["commit", "-q", "-m", "b"]);
+    let e = with_codex(
+        &f,
+        &format!(
+            "echo \"[args] $args\" >&2; head -1 \"$CODEX_HOME/config.toml\" >&2; ls >&2\necho \"$prompt\" > b.txt\n{OK}"
+        ),
+    );
+    let task = || NewTask {
+        title: "t".into(),
+        prompt: "CONTEXT-77".into(),
+        allowed_paths: vec!["b.txt".into()],
+        model: Some("gpt-chosen".into()),
+        effort: Some("high".into()),
+        buddy_id: None,
+        target_branch: None,
+        verify_cmd: None,
+        combo_test_cmd: None,
+        owner: None,
+    };
+    // A plan cannot name a model on its own; only the user's choice for this task can.
+    assert_eq!(code(e.create_task(task())), ErrorCode::PolicyDenied);
+
+    let g = e.create_project_task(AgentEngineKind::Codex, &other, task()).unwrap();
+    assert_eq!(g.repo_path, fs::canonicalize(&other).unwrap().display().to_string());
+    assert_eq!(g.nodes[0].policy.models, ["gpt-chosen"]);
+    let g = e.run_graph(&g.id).unwrap();
+    let log = e.node_log(&g.id, "worker-1").unwrap();
+    assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{} {log}", g.nodes[0].summary);
+    assert!(log.contains("-m gpt-chosen"), "{log}");
+    assert!(log.contains("model_reasoning_effort = \"high\""), "{log}");
+    assert!(log.lines().any(|l| l == "b.txt"), "{log}");
+    assert!(e.attempt_turn_completed(g.nodes[0].attempt_id.as_deref().unwrap()));
+    assert_eq!(git_in(&other, &["status", "--porcelain"]), "", "nothing is merged unasked");
+
+    // Read-only commands look at the project they are asked for.
+    assert_eq!(e.run_project_terminal(&other, "cat b.txt").unwrap().stdout, "b\n");
+    assert_eq!(e.run_terminal("cat a.txt").unwrap().stdout, "a\n");
+    assert_eq!(e.run_project_terminal(&other, "cat a.txt").unwrap().stdout, "other\n");
+
+    // Another repository at the same path is not the project any more, until it is added anew.
+    fs::remove_dir_all(&other).unwrap();
+    assert_eq!(other_repo(&f, "other"), other);
+    assert_eq!(
+        code(e.create_project_task(AgentEngineKind::Codex, &other, task())),
+        ErrorCode::RepoIdentityMismatch
+    );
+    e.forget_project(&fs::canonicalize(&other).unwrap()).unwrap();
+    e.create_project_task(AgentEngineKind::Codex, &other, task()).unwrap();
+}
+
+#[test]
+fn a_directory_below_a_repository_is_no_project() {
+    let f = fixture(&[("src/a.txt", "a\n")]);
+    let e = with_codex(&f, OK);
+    let sub = f.repo.join("src");
+    let task = NewTask {
+        title: "t".into(),
+        prompt: "p".into(),
+        allowed_paths: vec!["a.txt".into()],
+        model: None,
+        effort: None,
+        buddy_id: None,
+        target_branch: None,
+        verify_cmd: None,
+        combo_test_cmd: None,
+        owner: None,
+    };
+    assert!(e.create_project_task(AgentEngineKind::Codex, &sub, task).is_err());
 }

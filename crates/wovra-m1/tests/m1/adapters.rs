@@ -826,8 +826,7 @@ fn with_claude(f: &Fixture, claude: ClaudeConfig) -> Arc<M1Engine> {
                 claude,
                 acp: AcpConfig::default(),
                 claude_egress: Some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
-                codex_egress: None,
-                egress_provider: None,
+                ..AdapterSettings::default()
             },
         )
         .unwrap(),
@@ -835,7 +834,7 @@ fn with_claude(f: &Fixture, claude: ClaudeConfig) -> Arc<M1Engine> {
 }
 
 fn claude_spec() -> EngineSpec {
-    EngineSpec::ClaudeCode { prompt: "PROMPT-TEXT-42".into(), model: None }
+    EngineSpec::ClaudeCode { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None }
 }
 
 #[test]
@@ -1121,6 +1120,7 @@ fn a_task_can_be_given_to_any_agent() {
     let f = fixture(&[("a.txt", "a\n")]);
     let e = with_claude(&f, claude(&f, &format!("printf '%s' \"$prompt\" > a.txt\n{DONE}")));
     let task = |model: Option<&str>| NewTask {
+        effort: None,
         title: "t".into(),
         prompt: "do it".into(),
         allowed_paths: vec!["a.txt".into()],
@@ -1129,6 +1129,7 @@ fn a_task_can_be_given_to_any_agent() {
         target_branch: None,
         verify_cmd: Some("grep -q 'do it' a.txt".into()),
         combo_test_cmd: None,
+        owner: None,
     };
     let g = e.create_task_for(AgentEngineKind::ClaudeCode, task(None)).unwrap();
     assert_eq!(g.nodes[0].policy.models, ["claude"]);
@@ -1186,20 +1187,26 @@ fn discovery_follows_the_environment() {
 
     let found = discover(&home, &[]);
     let names: Vec<&str> = found.iter().map(|a| a.engine.as_str()).collect();
-    assert_eq!(names, ["codex", "claude", "acp"]);
+    assert_eq!(names, ["codex", "claude", "antigravity", "acp"]);
     assert_eq!(
         (found[1].available, found[1].version.as_deref()),
         (true, Some("1.0.0 (usual place)")),
         "{found:?}"
     );
-    assert_eq!((found[2].available, found[2].error_code.as_deref()), (false, Some("ERR_ACP_UNAVAILABLE")));
-    let acp = &found[2].capabilities;
-    assert!(!found[2].capabilities_known && !acp.resume && !acp.cancel && !acp.steer && !acp.streaming);
+    assert_eq!((found[3].available, found[3].error_code.as_deref()), (false, Some("ERR_ACP_UNAVAILABLE")));
+    let acp = &found[3].capabilities;
+    assert!(!found[3].capabilities_known && !acp.resume && !acp.cancel && !acp.steer && !acp.streaming);
 
+    let fake_agy = f.dir.join("agy-fake");
+    script(&fake_agy, "#!/bin/sh\necho '1.6.5 (Fake Agy)'\n");
     let agent = agent(&f, ALL, "done()").binary.unwrap();
-    let found = discover(&home, &[("WOVRA_CLAUDE_BIN", &explicit), ("WOVRA_ACP_BIN", &agent)]);
+    let found = discover(
+        &home,
+        &[("WOVRA_CLAUDE_BIN", &explicit), ("WOVRA_AGY_BIN", &fake_agy), ("WOVRA_ACP_BIN", &agent)],
+    );
     assert_eq!(found[1].version.as_deref(), Some("9.9.9 (Fake Claude)"));
-    assert_eq!((found[1].binary_path.as_deref(), found[2].available), (explicit.to_str(), true));
+    assert_eq!(found[2].version.as_deref(), Some("1.6.5 (Fake Agy)"));
+    assert_eq!((found[1].binary_path.as_deref(), found[3].available), (explicit.to_str(), true));
 
     // The explicit choice stays in place even if it cannot be used.
     fs::set_permissions(&explicit, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2450,7 +2457,8 @@ fn indeterminate_exit_proof_blocks_completed_preserves_process_and_blocks_retry(
         StrictBrokerProxy::start_uds(&sock_path, StrictBrokerConfig::new(vault, upstream)).unwrap()
     });
     let handle_prov = handle.clone();
-    let provider: wovra_m1::EgressProvider = Arc::new(move |attempt, _| {
+    let provider: wovra_m1::EgressProvider = Arc::new(move |request| {
+        let attempt = &request.attempt;
         let allowed_models: BTreeSet<String> = ["claude-sonnet-4-5".to_owned()].into_iter().collect();
         let token = handle_prov
             .register_attempt(AttemptRegistration {
@@ -2463,13 +2471,13 @@ fn indeterminate_exit_proof_blocks_completed_preserves_process_and_blocks_retry(
                 sub_allowance: BudgetSubAllowance::new(10_000, 2_000, "pricing-v1").unwrap(),
             })
             .unwrap();
-        Ok(EgressLaunchConfig::BrokeredStrict {
+        Ok(Some(EgressLaunchConfig::BrokeredStrict {
             proxy_endpoint: handle_prov.endpoint().clone(),
             ephemeral_channel_token: token,
             allowed_models,
             // Force proxy cutoff failure -> ProcessExitProof::Indeterminate!
             cutoff_hook: Some(ProxyCutoffHook::new(|| Err("broker tunnel still open".into()))),
-        })
+        }))
     });
 
     let acp = agent(&f, ALL, "write('a.txt', 'changed')\nsay('all done')\ndone()");
@@ -3079,4 +3087,38 @@ done()",
         |_, _| {},
     );
     assert_eq!(res.unwrap().summary, "node-modules-pinned-ok", "{log}");
+}
+
+#[test]
+fn claude_gets_the_chosen_effort_or_says_that_it_cannot() {
+    let f = fixture(&[("a.txt", "a\n")]);
+    let task = || NewTask {
+        title: "t".into(),
+        prompt: "p".into(),
+        allowed_paths: vec!["a.txt".into()],
+        model: Some("m1".into()),
+        effort: Some("high".into()),
+        buddy_id: None,
+        target_branch: None,
+        verify_cmd: None,
+        combo_test_cmd: None,
+        owner: None,
+    };
+    let config = claude(&f, &format!("echo \"[args] $args\" >&2\n{DONE}"));
+    let e = with_claude(&f, config.clone());
+    let g = e.create_project_task(AgentEngineKind::ClaudeCode, &f.repo, task()).unwrap();
+    let g = e.run_graph(&g.id).unwrap();
+    assert_eq!(g.nodes[0].status, NodeStatus::Failed);
+    assert!(g.nodes[0].summary.starts_with("ERR_CAPABILITY_UNSUPPORTED"), "{}", g.nodes[0].summary);
+    close(e);
+
+    let bin = config.binary.clone().unwrap();
+    let newer = fs::read_to_string(&bin).unwrap().replace("--restricted ", "--effort <level> ");
+    script(&bin, &newer);
+    let e = with_claude(&f, config);
+    let g = e.create_project_task(AgentEngineKind::ClaudeCode, &f.repo, task()).unwrap();
+    let g = e.run_graph(&g.id).unwrap();
+    let log = e.node_log(&g.id, "worker-1").unwrap();
+    assert_eq!(g.nodes[0].status, NodeStatus::Completed, "{} {log}", g.nodes[0].summary);
+    assert!(log.contains("--model=m1") && log.contains("--effort=high"), "{log}");
 }

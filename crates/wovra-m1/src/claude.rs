@@ -95,15 +95,22 @@ pub struct ClaudeAdapter {
     #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
     config: ClaudeConfig,
     egress: Option<EgressLaunchConfig>,
+    attempt_egress: bool,
     probe: OnceLock<Probe>,
 }
 
 /// Prepared environment & secret redaction set for a Claude launch.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PreparedClaudeEnv {
     pub env_vars: Vec<(String, String)>,
     pub local_ports: Vec<u16>,
     pub secrets: Vec<String>,
+}
+
+impl fmt::Debug for PreparedClaudeEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        adapter::debug_prepared_env(f, "PreparedClaudeEnv", &self.env_vars, &self.local_ports, &self.secrets)
+    }
 }
 
 /// One login, passed on through the variable `name` (test-fixture mode only).
@@ -122,7 +129,7 @@ impl ClaudeAdapter {
         let home = crate::util::user_home_dir();
         let binary = config.binary.clone().or_else(|| discover(home.as_deref()));
         config.auth_home = config.auth_home.or_else(|| home.map(|h| h.join(".claude")));
-        Self { binary, config, egress: None, probe: OnceLock::new() }
+        Self { binary, config, egress: None, attempt_egress: false, probe: OnceLock::new() }
     }
 
     /// Creates a [`ClaudeAdapter`] bound to an ADR-002 §2.3 [`EgressLaunchConfig`].
@@ -134,6 +141,11 @@ impl ClaudeAdapter {
 
     pub fn set_egress(&mut self, egress: Option<EgressLaunchConfig>) {
         self.egress = egress;
+    }
+
+    /// Every attempt will bring its own egress; none is needed to be ready.
+    pub(crate) fn expect_attempt_egress(&mut self) {
+        self.attempt_egress = true;
     }
 
     pub fn egress(&self) -> Option<&EgressLaunchConfig> {
@@ -266,6 +278,7 @@ impl ClaudeAdapter {
                 }
                 egress.validate_static_readiness()
             }
+            None if self.attempt_egress => Ok(()),
             None => {
                 #[cfg(any(test, feature = "test-fixtures"))]
                 {
@@ -280,7 +293,7 @@ impl ClaudeAdapter {
     }
 
     /// The command line. The prompt is not part of it.
-    fn args(&self, model: Option<&str>) -> Vec<String> {
+    fn args(&self, model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>> {
         let mut args: Vec<String> = [
             "--print",
             "--output-format",
@@ -307,7 +320,14 @@ impl ClaudeAdapter {
         if let Some(m) = model {
             args.push(format!("--model={m}"));
         }
-        args
+        if let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty()) {
+            // Dropping the choice would run another effort than the one shown to the user.
+            if !self.probe().help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == "--effort") {
+                return Err(M1Error::capability_unsupported("effort"));
+            }
+            args.push(format!("--effort={e}"));
+        }
+        Ok(args)
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -419,7 +439,7 @@ impl AgentAdapter for ClaudeAdapter {
             home_override: None,
             network: network_mode,
         }
-        .command(self.args(request.model.as_deref()))?;
+        .command(self.args(request.model.as_deref(), request.effort.as_deref())?)?;
         for (k, v) in &prepared.env_vars {
             cmd.env(k, v);
         }
@@ -797,7 +817,7 @@ mod tests {
             binary: Some("/nonexistent/claude".into()),
             ..Default::default()
         });
-        let args = adapter.args(Some("m1"));
+        let args = adapter.args(Some("m1"), None).unwrap();
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]), "{args:?}");
         assert!(
             args.windows(2).any(|w| w == ["--tools", TOOLS])

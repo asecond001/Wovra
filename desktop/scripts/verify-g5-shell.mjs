@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import fuses from "./fuses.cjs";
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const printer = ts.createPrinter({ removeComments: true });
@@ -41,19 +43,31 @@ check("electron-manifest", Boolean(manifest.devDependencies?.electron && electro
   `Lockfile pins Electron ${electron}; updater, ASAR, hardened runtime, DMG/ZIP and NSIS configured.`,
   "Electron/updater dependency, ASAR, hardened runtime or required release target is missing.");
 
-const requiredFuses = {
-  runAsNode: false,
-  enableNodeOptionsEnvironmentVariable: false,
-  enableNodeCliInspectArguments: false,
-  enableEmbeddedAsarIntegrityValidation: true,
-  onlyLoadAppFromAsar: true,
-  grantFileProtocolExtraPrivileges: false,
-};
-const missingFuses = Object.entries(requiredFuses)
-  .filter(([name, value]) => build.electronFuses?.[name] !== value)
-  .map(([name, value]) => `${name}=${value}`);
-check("electron-fuse-config", missingFuses.length === 0, "Required fuses declared in package.json.",
-  `package.json is missing these fuse settings: ${missingFuses.join(", ")}.`);
+const hook = read("scripts/after-pack-fuses.cjs");
+check("electron-fuse-config", Object.keys(fuses.REQUIRED_FUSES).length === 6 &&
+    build.electronFuses === undefined && build.afterPack === "scripts/after-pack-fuses.cjs" &&
+    Boolean(manifest.devDependencies?.["@electron/fuses"]) &&
+    ordered(hook, ["await writeFuses(binaryPath)", "codesign", "await fuseProblems(binaryPath)", "throw new Error("]),
+  "The afterPack hook is the only writer of the fuses and reads all 6 back after signing; a mismatch fails the build.",
+  "build.electronFuses writes the fuses a second time, or the afterPack hook, its read-back or @electron/fuses is missing.");
+
+// Reads the programs themselves. `WOVRA_APP_DIST` points at another output directory.
+const apps = fuses.packagedApps(process.env.WOVRA_APP_DIST || fileURLToPath(new URL("../dist", import.meta.url)));
+const readBack = [];
+for (const app of apps) {
+  const problems = await fuses.fuseProblems(app).catch((err) => [err.message]);
+  readBack.push(...problems.map((problem) => `${app}: ${problem}`));
+}
+if (apps.length > 0) {
+  check("electron-fuse-readback", readBack.length === 0,
+    `All 6 fuses read back as required from: ${apps.join(", ")}.`, readBack.join("; "));
+}
+
+const unit = spawnSync(process.execPath, [fileURLToPath(new URL("unit-tests.mjs", import.meta.url))],
+  { encoding: "utf8", timeout: 120_000 });
+check("desktop-unit-tests", unit.status === 0,
+  `${/^\S+ pass (\d+)$/m.exec(unit.stdout)?.[1] ?? "All"} unit tests passed (presence, event stream, terminals, sign-in pages, fuses).`,
+  `scripts/unit-tests.mjs failed: ${unit.stdout.slice(-2000)}${unit.stderr.slice(-1000)}`);
 
 const preferences = /webPreferences:\s*\{([^}]*)\}/s.exec(windows)?.[1] ?? "";
 check("renderer-isolation", [
@@ -78,12 +92,16 @@ check("renderer-csp", cspTags.length === 1 && directives.length === expectedDire
 const navHooks = ["will-navigate", "will-frame-navigate", "will-redirect", "will-attach-webview"];
 const harden = windows.slice(windows.indexOf("function harden("), windows.indexOf("function registerFlushHandler("));
 const createWindow = windows.slice(windows.indexOf("function createWindow("));
+const loadsHardenedEntry =
+  ordered(createWindow, ["harden(win.webContents)", "win.loadURL(ENTRY_URL)"]) &&
+  windows.includes('WOVRA_SCHEME = "wovra"') &&
+  windows.includes("protocol.handle(WOVRA_SCHEME");
 check("navigation-refusal", harden.includes("=> event.preventDefault()") &&
     navHooks.every((hook) => new RegExp(`wc\\.on\\(["']${hook}["'],\\s*deny\\)`).test(harden)) &&
     /setWindowOpenHandler\(\(\) => \(\{ action: ["']deny["'] \}\)\)/.test(harden) &&
-    ordered(createWindow, ["harden(win.webContents)", "win.loadFile(RENDERER_INDEX)"]),
-  "Workbench hardens the window before loading the entry, denying navigation, redirects, webviews and new windows.",
-  "Navigation or popup refusal is missing from the workbench window setup.");
+    loadsHardenedEntry,
+  "Workbench hardens the window before loading the wovra://app/ entry, denying navigation, redirects, webviews and new windows.",
+  "Navigation refusal, popup refusal, or hardened wovra:// protocol entry loading is missing from the workbench window setup.");
 
 const install = updater.slice(updater.indexOf("async installUpdate("));
 check("updater-owned-daemon-drain", /\.m1Call\(["']daemon\.update\.preflight["']/.test(updater) &&
@@ -186,9 +204,14 @@ console.log(JSON.stringify({
   totals,
   checks,
   pendingPackagedEvidence: [
-    "Electron fuses and utilityProcess/MessagePortMain isolation in a release build",
+    ...(apps.length > 0 ? [] : ["Electron fuse read-back: no packaged app in dist"]),
+    "utilityProcess/MessagePortMain isolation in a release build",
     "macOS notarization, Windows installer signature, and update package signature validation",
     "Update metadata integrity, version floor, daemon/adapter compatibility and interrupted-update recovery",
     "Separate Tauri 2 G5 validation on both operating systems",
   ],
 }, null, 2));
+
+// Signing identities depend on the machine. These depend on the source and must hold everywhere.
+const own = ["electron-fuse-config", "electron-fuse-readback", "desktop-unit-tests"];
+if (checks.some(({ id, status }) => own.includes(id) && status !== "PASS")) process.exitCode = 1;

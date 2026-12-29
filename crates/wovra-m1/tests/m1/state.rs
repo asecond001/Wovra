@@ -180,6 +180,7 @@ fn overview_stays_small_with_a_lot_of_stored_text() {
 
 fn task() -> NewTask {
     NewTask {
+        effort: None,
         title: "t".into(),
         prompt: "p".into(),
         allowed_paths: vec!["a.txt".into()],
@@ -188,6 +189,7 @@ fn task() -> NewTask {
         target_branch: None,
         verify_cmd: None,
         combo_test_cmd: None,
+        owner: None,
     }
 }
 

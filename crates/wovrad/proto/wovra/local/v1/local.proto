@@ -28,6 +28,7 @@ message LocalRequest {
     ScrubRequest scrub = 15;
     StatsRequest stats = 16;
     M1CallRequest m1_call = 17;
+    SubscribeEventsRequest subscribe_events = 18;
   }
 }
 
@@ -49,6 +50,7 @@ message LocalResponse {
     StatsResponse stats = 14;
     M1CallResponse m1_call = 15;
     SaveDraftResponse save_draft = 16;
+    LocalEvent event = 17;
   }
 }
 
@@ -117,6 +119,8 @@ message Block {
   bool sealed = 6;
   bool deleted = 7;
   BlockAuthor author = 8;
+  // The command that sent this message, if that is known here. Empty otherwise.
+  string submit_command_id = 9;
 }
 
 message OrdRange {
@@ -360,4 +364,21 @@ message M1CallRequest {
 
 message M1CallResponse {
   string result_json = 1;
+}
+
+// Continues an event stream. A client that knows nothing sends neither field.
+message SubscribeEventsRequest {
+  // Last event the client has seen.
+  uint64 since_seq = 1;
+  // `LocalEvent.instance_id` of that event. Numbers of another instance mean nothing.
+  string instance_id = 2;
+}
+
+message LocalEvent {
+  uint64 seq = 1;
+  string kind = 2;
+  string payload_json = 3;
+  uint64 at_ms = 4;
+  // The run of the daemon that numbered this event.
+  string instance_id = 5;
 }

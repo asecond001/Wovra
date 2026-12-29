@@ -7,8 +7,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use wovra_m1::{
-    ApprovalBinding, AuthenticatedSession, DemoMode, ErrorCode, LayoutConfig, M1Engine, M1Error, MemoryScope,
-    MemorySource, NewProposal, NewTask, PluginManifest, Result,
+    ApprovalBinding, AuthenticatedSession, DemoMode, ErrorCode, GraphOwner, LayoutConfig, M1Engine, M1Error,
+    MemoryScope, MemorySource, NewProposal, NewTask, PluginManifest, Result,
     views::{DiffQuery, memory_views},
 };
 
@@ -105,6 +105,8 @@ struct EngineChoice {
     kind: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -237,12 +239,15 @@ struct Exec {
     command: String,
 }
 
-/// Runs one method. Blocking; call it from a blocking thread.
+/// Runs one method. Blocking; call it from a blocking thread. `may_start` is asked before a
+/// graph is started, `owner` whose tasks of the workspace are.
 pub fn call(
     engine: &Arc<M1Engine>,
     session: &AuthenticatedSession,
     method: &str,
     params: &str,
+    may_start: &dyn Fn(&str) -> Result<()>,
+    owner: &dyn Fn() -> Result<Option<GraphOwner>>,
 ) -> Result<Value> {
     // Every method here is a user action. Workers have no transport to reach it.
     session.require_user()?;
@@ -327,9 +332,9 @@ pub fn call(
 
         "m1.graph.create" => {
             let a: CreateGraph = args(params)?;
-            let (kind, model) = match a.engine {
-                EngineArg::Name(kind) => (kind, None),
-                EngineArg::Spec(s) => (s.kind, s.model),
+            let (kind, model, effort) = match a.engine {
+                EngineArg::Name(kind) => (kind, None, None),
+                EngineArg::Spec(s) => (s.kind, s.model, s.effort),
             };
             if kind != "codex" {
                 return invalid(format!("engine {kind:?} is not available"));
@@ -339,14 +344,20 @@ pub fn call(
                 prompt: a.prompt,
                 allowed_paths: a.allowed_paths,
                 model,
+                effort,
                 buddy_id: a.buddy_id,
                 target_branch: a.target_branch,
                 verify_cmd: a.verify_cmd,
                 combo_test_cmd: a.combo_test_cmd,
+                owner: owner()?,
             })?;
             engine.detail_of(&g)
         }
-        "m1.graph.start" => json(engine.start_graph(&args::<GraphId>(params)?.graph_id)?),
+        "m1.graph.start" => {
+            let a: GraphId = args(params)?;
+            may_start(&a.graph_id)?;
+            json(engine.start_graph(&a.graph_id)?)
+        }
         "m1.graph.get" => engine.graph_detail(&args::<GraphId>(params)?.graph_id),
         "m1.graph.list" => {
             let a: ListGraphs = args(params)?;
@@ -364,6 +375,7 @@ pub fn call(
         "m1.graph.retry_node" => {
             let a: NodeId = args(params)?;
             engine.retry_node(&a.graph_id, &a.node_id)?;
+            may_start(&a.graph_id)?;
             json(engine.start_graph(&a.graph_id)?)
         }
         "m1.graph.integrate" => {

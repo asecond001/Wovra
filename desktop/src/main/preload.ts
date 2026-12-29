@@ -1,11 +1,22 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { WovraBridge } from "../shared/types";
+import type { V2PushEvent, WovraBridge } from "../shared/types";
 
 // Strict preload: exposes only the fixed workbench methods below. Raw sync frames and
 // plugin installation are deliberately not reachable from the page.
 // Runs with sandbox=true, contextIsolation=true, nodeIntegration=false.
 
 let flushDraft: (() => Promise<void>) | null = null;
+const v2EventListeners = new Set<(ev: V2PushEvent) => void>();
+
+ipcRenderer.on("wovra:v2:event", (_event, payload: V2PushEvent) => {
+  for (const fn of v2EventListeners) {
+    try {
+      fn(payload);
+    } catch {
+      // Isolate individual renderer listener exceptions.
+    }
+  }
+});
 
 ipcRenderer.on("wovra:flushRequest", async (_event, token: string) => {
   let ok = true;
@@ -60,7 +71,8 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   m1IntegrateGraph: (graphId, approveMerge, approvalBinding) =>
     ipcRenderer.invoke("wovra:m1:integrateGraph", graphId, approveMerge, approvalBinding),
   m1SampleLargeDiff: (lines) => ipcRenderer.invoke("wovra:m1:sampleLargeDiff", lines),
-  m1ExecTerminal: (command) => ipcRenderer.invoke("wovra:m1:execTerminal", command),
+  m1ExecTerminal: (command, projectId) =>
+    ipcRenderer.invoke("wovra:m1:execTerminal", command, projectId),
 
   m2HomeStatus: () => ipcRenderer.invoke("wovra:m2:homeStatus"),
   m2HomeStart: (input) => ipcRenderer.invoke("wovra:m2:homeStart", input),
@@ -91,6 +103,65 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   updaterCheck: () => ipcRenderer.invoke("wovra:updater:check"),
   updaterDownload: () => ipcRenderer.invoke("wovra:updater:download"),
   updaterInstall: (options) => ipcRenderer.invoke("wovra:updater:install", options),
+
+  v2PickProjectFolder: () => ipcRenderer.invoke("wovra:v2:pickProjectFolder"),
+  v2ListProjects: (includeArchived) => ipcRenderer.invoke("wovra:v2:listProjects", includeArchived),
+  v2AddProject: (input) => ipcRenderer.invoke("wovra:v2:addProject", input),
+  v2UpdateProject: (input) => ipcRenderer.invoke("wovra:v2:updateProject", input),
+  v2RemoveProject: (projectId) => ipcRenderer.invoke("wovra:v2:removeProject", projectId),
+  v2ProjectGitStatus: (projectId) => ipcRenderer.invoke("wovra:v2:projectGitStatus", projectId),
+
+  v2ListSessions: (projectId, includeArchived) =>
+    ipcRenderer.invoke("wovra:v2:listSessions", projectId, includeArchived),
+  v2CreateSession: (input) => ipcRenderer.invoke("wovra:v2:createSession", input),
+  v2UpdateSession: (input) => ipcRenderer.invoke("wovra:v2:updateSession", input),
+  v2DeleteSession: (sessionId) => ipcRenderer.invoke("wovra:v2:deleteSession", sessionId),
+  v2SwitchRuntime: (input) => ipcRenderer.invoke("wovra:v2:switchRuntime", input),
+  v2SessionSwitches: (sessionId, limit, beforeId) =>
+    ipcRenderer.invoke("wovra:v2:sessionSwitches", sessionId, limit, beforeId),
+  v2GetHandoff: (handoffId) => ipcRenderer.invoke("wovra:v2:getHandoff", handoffId),
+  v2ListTurns: (sessionId, limit, beforeOrd) =>
+    ipcRenderer.invoke("wovra:v2:listTurns", sessionId, limit, beforeOrd),
+  v2CancelTurn: (turnId) => ipcRenderer.invoke("wovra:v2:cancelTurn", turnId),
+  v2ListApprovals: (pendingOnly) => ipcRenderer.invoke("wovra:v2:listApprovals", pendingOnly),
+  // Forwarded untouched: the main process type-checks the decision and what it is bound to.
+  v2GetApproval: (approvalId) => ipcRenderer.invoke("wovra:v2:getApproval", approvalId),
+  v2DecideApproval: (decision) => ipcRenderer.invoke("wovra:v2:decideApproval", decision),
+
+  v2ProviderStatusAll: (options) => ipcRenderer.invoke("wovra:v2:providerStatusAll", options),
+  v2ProviderLoginStart: (provider, deviceAuth) =>
+    ipcRenderer.invoke("wovra:v2:providerLoginStart", provider, deviceAuth),
+  v2ProviderLoginOpen: (provider, attemptId) =>
+    ipcRenderer.invoke("wovra:v2:providerLoginOpen", provider, attemptId),
+  v2ProviderLoginCancel: (provider, attemptId) =>
+    ipcRenderer.invoke("wovra:v2:providerLoginCancel", provider, attemptId),
+  v2ProviderLogout: (provider) => ipcRenderer.invoke("wovra:v2:providerLogout", provider),
+  v2ProviderRefreshQuota: (provider) =>
+    ipcRenderer.invoke("wovra:v2:providerRefreshQuota", provider),
+
+  v2CatalogList: () => ipcRenderer.invoke("wovra:v2:catalogList"),
+  v2CatalogRefresh: () => ipcRenderer.invoke("wovra:v2:catalogRefresh"),
+  v2AliasesList: () => ipcRenderer.invoke("wovra:v2:aliasesList"),
+  v2AliasesSet: (input) => ipcRenderer.invoke("wovra:v2:aliasesSet", input),
+  v2AliasesDelete: (alias) => ipcRenderer.invoke("wovra:v2:aliasesDelete", alias),
+  v2AliasesResolve: (query) => ipcRenderer.invoke("wovra:v2:aliasesResolve", query),
+
+  v2PresenceStatus: () => ipcRenderer.invoke("wovra:v2:presenceStatus"),
+  v2PtySpawn: (input) => ipcRenderer.invoke("wovra:v2:ptySpawn", input),
+  v2PtyAttach: (ptyId, projectId) => ipcRenderer.invoke("wovra:v2:ptyAttach", ptyId, projectId),
+  v2PtyWrite: (ptyId, projectId, dataB64) =>
+    ipcRenderer.invoke("wovra:v2:ptyWrite", ptyId, projectId, dataB64),
+  v2PtyResize: (ptyId, projectId, cols, rows) =>
+    ipcRenderer.invoke("wovra:v2:ptyResize", ptyId, projectId, cols, rows),
+  v2PtyKill: (ptyId, projectId) => ipcRenderer.invoke("wovra:v2:ptyKill", ptyId, projectId),
+  v2PtyList: () => ipcRenderer.invoke("wovra:v2:ptyList"),
+
+  onV2Event: (listener) => {
+    v2EventListeners.add(listener);
+    return () => {
+      v2EventListeners.delete(listener);
+    };
+  },
 
   onFlushRequest: (flush) => {
     flushDraft = flush;

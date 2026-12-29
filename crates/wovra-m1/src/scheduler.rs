@@ -8,7 +8,7 @@
 use crate::{
     adapter::{
         AgentEngineKind, AttemptIdentity, AuthoritativeResumeLaunchState, CutoffGuard, EgressLaunchConfig,
-        EgressProfile, NormalizedUsageSummary, TurnControl, can_access_private_memory,
+        EgressLaunchRequest, EgressProfile, NormalizedUsageSummary, TurnControl, can_access_private_memory,
     },
     binding,
     codex::{self, RunContext, StreamEvent},
@@ -645,7 +645,7 @@ impl M1Engine {
             .path;
         let own = match node.engine.kind() {
             AgentEngineKind::Codex | AgentEngineKind::Scripted => "codex",
-            AgentEngineKind::ClaudeCode | AgentEngineKind::AcpStdio => "agent",
+            AgentEngineKind::ClaudeCode | AgentEngineKind::Antigravity | AgentEngineKind::AcpStdio => "agent",
         };
         let (work, private, index) = (dir.join("work"), dir.join(own), dir.join("index"));
         for d in [&work, &private, &index] {
@@ -670,11 +670,15 @@ impl M1Engine {
             attempt_id: claim.attempt_id.clone(),
             fence: claim.token,
         };
-        let resolved_egress = match self.adapters.resolve_egress(&attempt, node.engine.kind()) {
-            Some(Ok(e)) => Some(e),
-            Some(Err(e)) => return Err(e),
-            None => None,
-        };
+        let asked_model = node.engine.model().map(str::to_owned);
+        let resolved_egress = self.adapters.resolve_egress(&EgressLaunchRequest {
+            attempt: attempt.clone(),
+            engine: node.engine.kind(),
+            graph_id: graph_id.to_owned(),
+            owner: g.owner.clone(),
+            repo_path: std::path::PathBuf::from(&g.repo_path),
+            model: asked_model.clone(),
+        })?;
         let cutoff_guard =
             resolved_egress.as_ref().map(CutoffGuard::from_egress).unwrap_or_else(CutoffGuard::noop);
         claim.control.set_cutoff_guard(cutoff_guard.clone());
@@ -684,10 +688,8 @@ impl M1Engine {
         // and adapter/egress authority — NEVER substitute `provider_id` for `provider_account_id`,
         // NEVER fabricate `policy_generation = 1`, and NEVER hardcode `accesses_buddy_private = false`!
         let resolved_model: Option<String> = match &node.engine {
-            codex::EngineSpec::Codex { model: Some(m), .. }
-            | codex::EngineSpec::ClaudeCode { model: Some(m), .. } => Some(m.clone()),
             codex::EngineSpec::AcpStdio { .. } => self.adapters.acp.resolved_model().map(str::to_owned),
-            _ => None,
+            _ => asked_model,
         }
         .or_else(|| match resolved_egress.as_ref() {
             Some(EgressLaunchConfig::BrokeredStrict { allowed_models, .. }) if allowed_models.len() == 1 => {
@@ -856,6 +858,7 @@ impl M1Engine {
         // was just deleted by `remove_private`! Only explicitly preserved `$HOME` sessions may be
         // stored in `m1_resume_sessions`.
         let turn_result = ran?;
+        self.completed_turns.lock().unwrap_or_else(PoisonError::into_inner).insert(claim.attempt_id.clone());
         report.summary = turn_result.summary;
 
         // The file tree is checked before any command from the repository may run.

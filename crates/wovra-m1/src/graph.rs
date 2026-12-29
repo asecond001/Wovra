@@ -209,6 +209,14 @@ impl BudgetView {
     }
 }
 
+/// The user's project a graph works for and the policy it may run under. The host says so when
+/// it creates or starts the graph; a plan cannot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphOwner {
+    pub project_id: String,
+    pub policy_version: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskGraph {
     pub id: String,
@@ -217,6 +225,9 @@ pub struct TaskGraph {
     pub project_id: String,
     pub title: String,
     pub goal: String,
+    /// `None` for graphs from before there were projects, until the user starts them again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<GraphOwner>,
     pub repo_path: String,
     /// Repository the graph was created on; checked before every use of `repo_path`.
     pub repo: RepoIdentity,
@@ -529,6 +540,7 @@ mod tests {
     fn graph(nodes: Vec<TaskNodeSpec>, max_concurrency: usize) -> TaskGraph {
         let checked = validate_plan(&plan(nodes.clone())).unwrap();
         TaskGraph {
+            owner: None,
             id: "g".into(),
             version: 1,
             buddy_id: "b".into(),

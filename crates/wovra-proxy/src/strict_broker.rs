@@ -419,7 +419,32 @@ impl PricingSchedule {
             max_allowed_output_tokens: 16_384,
             default_max_output_tokens: 1_024,
         };
-        for model in ["gpt-5.4", "gpt-4.1", "claude-sonnet-4-5", "claude-opus-4-1"] {
+        for model in [
+            "gpt-5.4",
+            "gpt-6.3-astra",
+            "gpt-4.1",
+            "claude-sonnet-4-5",
+            "claude-opus-4-1",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-high",
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+        ] {
             models.insert(model.to_owned(), standard.clone());
         }
         Self { pricing_version: "pricing-v1".into(), models }

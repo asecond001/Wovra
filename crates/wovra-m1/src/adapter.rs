@@ -5,9 +5,11 @@
 
 use crate::{
     acp::{AcpAdapter, AcpConfig, SteerOutcome},
+    antigravity::{AntigravityAdapter, AntigravityConfig},
     claude::{ClaudeAdapter, ClaudeConfig},
     codex::{self, CodexAdapter, CodexConfig, EngineSpec, RunContext, StreamEvent},
     error::{ErrorCode, M1Error, Result, fail},
+    graph::GraphOwner,
     process::ProcessExitProof,
     supervisor::{Supervised, SupervisionError},
     util::{clip, now_wall_ms},
@@ -41,6 +43,8 @@ pub enum AgentEngineKind {
     Codex,
     #[serde(rename = "claude", alias = "claude_code")]
     ClaudeCode,
+    #[serde(rename = "antigravity", alias = "agy")]
+    Antigravity,
     #[serde(rename = "acp", alias = "acp_stdio")]
     AcpStdio,
     #[serde(rename = "scripted")]
@@ -53,6 +57,7 @@ impl AgentEngineKind {
         match self {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude",
+            Self::Antigravity => "antigravity",
             Self::AcpStdio => "acp",
             Self::Scripted => "scripted",
         }
@@ -60,10 +65,30 @@ impl AgentEngineKind {
 }
 
 impl EngineSpec {
+    /// The model that was asked for, if any.
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Self::Codex { model, .. } | Self::ClaudeCode { model, .. } | Self::Antigravity { model, .. } => {
+                model.as_deref()
+            }
+            Self::AcpStdio { .. } | Self::Scripted { .. } => None,
+        }
+    }
+
+    pub fn effort(&self) -> Option<&str> {
+        match self {
+            Self::Codex { effort, .. }
+            | Self::ClaudeCode { effort, .. }
+            | Self::Antigravity { effort, .. } => effort.as_deref(),
+            Self::AcpStdio { .. } | Self::Scripted { .. } => None,
+        }
+    }
+
     pub fn kind(&self) -> AgentEngineKind {
         match self {
             Self::Codex { .. } => AgentEngineKind::Codex,
             Self::ClaudeCode { .. } => AgentEngineKind::ClaudeCode,
+            Self::Antigravity { .. } => AgentEngineKind::Antigravity,
             Self::AcpStdio { .. } => AgentEngineKind::AcpStdio,
             Self::Scripted { .. } => AgentEngineKind::Scripted,
         }
@@ -386,6 +411,8 @@ pub enum UpstreamUsageSource {
     /// `acp-extension-claude@97bf87944c39`: differs between turn delta, cumulative session, and
     /// subagent-scoped usage reports.
     ClaudeAcp { session_id: String, scope_kind: ClaudeUsageScope },
+    /// Google Antigravity CLI (`agy --output-format stream-json`).
+    AntigravityCli { session_id: String },
     /// Generic/unspecified ACP adapter whose provider semantics are unknown.
     /// NEVER guesses Codex vs Claude; ALWAYS yields `ApproximateNoHardBudget` or `MissingUnknown`.
     GenericAcp { session_id: String },
@@ -666,6 +693,24 @@ pub fn normalize_upstream_usage(
                 certainty,
             }
         }
+        UpstreamUsageSource::AntigravityCli { session_id } => {
+            // The CLI documents neither whether a report is a step or a total nor whether agents
+            // it starts are included, so its numbers never count as exact.
+            let certainty = if missing {
+                BudgetCertainty::MissingUnknown
+            } else {
+                BudgetCertainty::ApproximateNoHardBudget
+            };
+            NormalizedUsageRecord {
+                usage_scope_id: format!("antigravity:session:{session_id}"),
+                mode: UsageReportMode::Delta,
+                input_tokens: (!missing).then_some(input_tokens).flatten(),
+                output_tokens: (!missing).then_some(output_tokens).flatten(),
+                missing_report: missing,
+                late_report,
+                certainty,
+            }
+        }
         UpstreamUsageSource::GenericAcp { session_id } => {
             let certainty = if missing {
                 BudgetCertainty::MissingUnknown
@@ -752,6 +797,8 @@ impl ProxyCutoffHook {
         Self::new(move || {
             handle.trigger_stop_line();
             handle.revoke();
+            // The endpoint belongs to one attempt, which is over.
+            handle.shutdown();
             Ok(())
         })
     }
@@ -1354,6 +1401,8 @@ pub struct AgentTurnRequest {
     pub prompt: String,
     /// `None` leaves the choice to the agent.
     pub model: Option<String>,
+    /// Optional reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`).
+    pub effort: Option<String>,
     /// Session of an earlier turn that this one continues.
     pub resume_session: Option<String>,
     /// Keep a clone to reach the turn while it runs.
@@ -1702,6 +1751,7 @@ impl AgentAdapter for CodexAdapter {
         let (summary, exit_proof) = self.run_codex_with_egress(
             &request.prompt,
             request.model.as_deref(),
+            request.effort.as_deref(),
             &request.control,
             request.attempt.as_ref(),
             request.egress.as_ref(),
@@ -1716,20 +1766,39 @@ impl AgentAdapter for CodexAdapter {
 
 // ----------------------------------------------------------------------- all adapters
 
+/// Everything the host needs to decide how one claimed attempt may reach the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressLaunchRequest {
+    pub attempt: AttemptIdentity,
+    pub engine: AgentEngineKind,
+    pub graph_id: String,
+    /// The project the graph was created for, and the policy it may run under. A directory does
+    /// not tell: several projects can share one.
+    pub owner: Option<GraphOwner>,
+    /// Canonical root of the repository the graph runs on.
+    pub repo_path: PathBuf,
+    /// The model the turn asks for; `None` leaves the choice to the agent.
+    pub model: Option<String>,
+}
+
 /// Attempt-bound egress factory invoked by the scheduler per `(task_id, attempt_id, fence)` so
 /// each claimed attempt gets its own fresh `AttemptChannelToken` or `VerifiedSubscriptionGrant`.
+/// `Ok(None)` means the host has no opinion; then only a statically configured egress counts.
 pub type EgressProvider =
-    Arc<dyn Fn(&AttemptIdentity, AgentEngineKind) -> Result<EgressLaunchConfig> + Send + Sync>;
+    Arc<dyn Fn(&EgressLaunchRequest) -> Result<Option<EgressLaunchConfig>> + Send + Sync>;
 
 /// Configuration of the adapters besides Codex, which has [`CodexConfig`].
 #[derive(Clone, Default)]
 pub struct AdapterSettings {
     pub claude: ClaudeConfig,
+    pub antigravity: AntigravityConfig,
     pub acp: AcpConfig,
     /// Mandatory egress launch configuration for Codex turns (fail-closed if `None` and no provider).
     pub codex_egress: Option<EgressLaunchConfig>,
     /// Mandatory egress launch configuration for Claude turns (fail-closed if `None` and no provider).
     pub claude_egress: Option<EgressLaunchConfig>,
+    /// Mandatory egress launch configuration for Antigravity turns (fail-closed if `None` and no provider).
+    pub antigravity_egress: Option<EgressLaunchConfig>,
     /// Attempt-bound egress provider invoked by the scheduler on every attempt dispatch.
     pub egress_provider: Option<EgressProvider>,
 }
@@ -1738,9 +1807,11 @@ impl fmt::Debug for AdapterSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AdapterSettings")
             .field("claude", &self.claude)
+            .field("antigravity", &self.antigravity)
             .field("acp", &self.acp)
             .field("codex_egress", &self.codex_egress)
             .field("claude_egress", &self.claude_egress)
+            .field("antigravity_egress", &self.antigravity_egress)
             .field("egress_provider", &self.egress_provider.as_ref().map(|_| "<fn>"))
             .finish()
     }
@@ -1749,15 +1820,21 @@ impl fmt::Debug for AdapterSettings {
 impl AdapterSettings {
     pub fn from_env() -> Self {
         let var = |name: &str| env::var_os(name).filter(|v| !v.is_empty());
+        // Test builds only: every agent may then run as an offline fake with the network off.
+        #[cfg(feature = "test-fixtures")]
+        let fake = |name: &str| {
+            (var(name).as_deref() == Some(std::ffi::OsStr::new("1")))
+                .then_some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict })
+        };
+        #[cfg(not(feature = "test-fixtures"))]
+        let fake = |_: &str| None;
         Self {
             claude: ClaudeConfig::from_vars(var),
+            antigravity: AntigravityConfig::from_vars(var),
             acp: AcpConfig::from_vars(var),
-            #[cfg(feature = "test-fixtures")]
-            codex_egress: (var("WOVRA_TEST_FAKE_CODEX_EGRESS").as_deref() == Some(std::ffi::OsStr::new("1")))
-                .then_some(EgressLaunchConfig::TestFake { profile: EgressProfile::BrokeredStrict }),
-            #[cfg(not(feature = "test-fixtures"))]
-            codex_egress: None,
-            claude_egress: None,
+            codex_egress: fake("WOVRA_TEST_FAKE_CODEX_EGRESS"),
+            claude_egress: fake("WOVRA_TEST_FAKE_CLAUDE_EGRESS"),
+            antigravity_egress: fake("WOVRA_TEST_FAKE_AGY_EGRESS"),
             egress_provider: None,
         }
     }
@@ -1766,6 +1843,7 @@ impl AdapterSettings {
 pub struct AdapterSet {
     pub codex: CodexAdapter,
     pub claude: ClaudeAdapter,
+    pub antigravity: AntigravityAdapter,
     pub acp: AcpAdapter,
     egress_provider: Option<EgressProvider>,
 }
@@ -1776,7 +1854,20 @@ impl AdapterSet {
         codex.set_egress(settings.codex_egress);
         let mut claude = ClaudeAdapter::new(settings.claude);
         claude.set_egress(settings.claude_egress);
-        Self { codex, claude, acp: AcpAdapter::new(settings.acp), egress_provider: settings.egress_provider }
+        let mut antigravity = AntigravityAdapter::new(settings.antigravity);
+        antigravity.set_egress(settings.antigravity_egress);
+        if settings.egress_provider.is_some() {
+            codex.expect_attempt_egress();
+            claude.expect_attempt_egress();
+            antigravity.expect_attempt_egress();
+        }
+        Self {
+            codex,
+            claude,
+            antigravity,
+            acp: AcpAdapter::new(settings.acp),
+            egress_provider: settings.egress_provider,
+        }
     }
 
     pub fn from_env() -> Self {
@@ -1789,25 +1880,24 @@ impl AdapterSet {
         match kind {
             AgentEngineKind::Codex => self.codex.egress(),
             AgentEngineKind::ClaudeCode => self.claude.egress(),
+            AgentEngineKind::Antigravity => self.antigravity.egress(),
             AgentEngineKind::AcpStdio => self.acp.egress(),
             AgentEngineKind::Scripted => None,
         }
     }
 
-    /// Resolves the attempt-bound [`EgressLaunchConfig`] for `(attempt, kind)`, preferring the
-    /// dynamic [`EgressProvider`] so each `(attempt_id, fence)` receives its own bound token.
-    pub fn resolve_egress(
-        &self,
-        attempt: &AttemptIdentity,
-        kind: AgentEngineKind,
-    ) -> Option<Result<EgressLaunchConfig>> {
-        if kind == AgentEngineKind::Scripted {
-            return None;
+    /// Resolves the attempt-bound [`EgressLaunchConfig`] for `request`, preferring the dynamic
+    /// [`EgressProvider`] so each `(attempt_id, fence)` receives its own bound token.
+    pub fn resolve_egress(&self, request: &EgressLaunchRequest) -> Result<Option<EgressLaunchConfig>> {
+        if request.engine == AgentEngineKind::Scripted {
+            return Ok(None);
         }
-        if let Some(provider) = &self.egress_provider {
-            return Some(provider(attempt, kind));
+        if let Some(provider) = &self.egress_provider
+            && let Some(egress) = provider(request)?
+        {
+            return Ok(Some(egress));
         }
-        self.egress_for(kind).cloned().map(Ok)
+        Ok(self.egress_for(request.engine).cloned())
     }
 
     /// `None` for scripted edits, which need no agent.
@@ -1815,13 +1905,16 @@ impl AdapterSet {
         match kind {
             AgentEngineKind::Codex => Some(&self.codex),
             AgentEngineKind::ClaudeCode => Some(&self.claude),
+            AgentEngineKind::Antigravity => Some(&self.antigravity),
             AgentEngineKind::AcpStdio => Some(&self.acp),
             AgentEngineKind::Scripted => None,
         }
     }
 
     pub fn infos(&self) -> Vec<AdapterInfo> {
-        [&self.codex as &dyn AgentAdapter, &self.claude, &self.acp].map(AgentAdapter::info).into()
+        [&self.codex as &dyn AgentAdapter, &self.claude, &self.antigravity, &self.acp]
+            .map(AgentAdapter::info)
+            .into()
     }
 
     /// Runs what a task node asks for with full attempt-bound egress, authoritative resume state,
@@ -1858,9 +1951,12 @@ impl AdapterSet {
             ..AgentTurnRequest::default()
         };
         match spec {
-            EngineSpec::Codex { prompt, model } | EngineSpec::ClaudeCode { prompt, model } => {
+            EngineSpec::Codex { prompt, model, effort }
+            | EngineSpec::ClaudeCode { prompt, model, effort }
+            | EngineSpec::Antigravity { prompt, model, effort } => {
                 request.prompt.clone_from(prompt);
                 request.model.clone_from(model);
+                request.effort.clone_from(effort);
             }
             EngineSpec::AcpStdio { prompt, resume_session } => {
                 request.prompt.clone_from(prompt);
@@ -1876,9 +1972,12 @@ impl AdapterSet {
         let Some(adapter) = self.get(spec.kind()) else { return self.codex.run(spec, ctx) };
         let mut request = AgentTurnRequest { control: control.clone(), ..AgentTurnRequest::default() };
         match spec {
-            EngineSpec::Codex { prompt, model } | EngineSpec::ClaudeCode { prompt, model } => {
+            EngineSpec::Codex { prompt, model, effort }
+            | EngineSpec::ClaudeCode { prompt, model, effort }
+            | EngineSpec::Antigravity { prompt, model, effort } => {
                 request.prompt.clone_from(prompt);
                 request.model.clone_from(model);
+                request.effort.clone_from(effort);
             }
             EngineSpec::AcpStdio { prompt, resume_session } => {
                 request.prompt.clone_from(prompt);
@@ -1897,6 +1996,22 @@ pub fn discover_all_adapters() -> Vec<AdapterInfo> {
 }
 
 // ------------------------------------------------------------------- shared by adapters
+
+/// Names what an agent gets without the values, which include live tokens.
+pub(crate) fn debug_prepared_env(
+    f: &mut fmt::Formatter<'_>,
+    name: &str,
+    env_vars: &[(String, String)],
+    local_ports: &[u16],
+    secrets: &[String],
+) -> fmt::Result {
+    let names: Vec<&str> = env_vars.iter().map(|(k, _)| k.as_str()).collect();
+    f.debug_struct(name)
+        .field("env_var_names", &names)
+        .field("local_ports", &local_ports)
+        .field("secrets", &format_args!("[{} redacted]", secrets.len()))
+        .finish()
+}
 
 pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else { return false };

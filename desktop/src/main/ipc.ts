@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { ipcMain } from "electron";
+import { BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { layoutProblem } from "../shared/layout";
 import type {
   DiffChunk,
@@ -11,7 +11,8 @@ import type {
   TextChunk,
 } from "../shared/types";
 import * as contract from "./contract";
-import type { DaemonIdentity } from "./localIpc";
+import type { DaemonSession } from "./localIpc";
+import { checkedLoginUrl } from "./loginPage";
 import { withDaemon } from "./session";
 import { updater } from "./updater";
 import * as v from "./validate";
@@ -49,6 +50,8 @@ export const testHooks: {
   m2Call?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
   /** Optional override for M3 RPC calls after IPC validation, for E2E verification. */
   m3Call?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  /** Gets the checked sign-in address instead of the browser. */
+  openLoginPage?: (url: string) => void;
 } = {};
 
 /** Every channel checks its sender and argument count before the handler sees anything. */
@@ -61,8 +64,18 @@ function handle(channel: string, arity: number, fn: (...args: unknown[]) => unkn
 }
 
 /** Completes a scope with the identity the daemon proved, never with page-supplied IDs. */
-function resolveScope(scope: MemoryScopeInput, who: DaemonIdentity): MemoryScope {
-  if (scope.kind === "project") return { kind: "project", project_id: who.workspaceId };
+async function resolveScope(scope: MemoryScopeInput, s: DaemonSession): Promise<MemoryScope> {
+  const who = s.identity();
+  if (scope.kind === "project") {
+    if (scope.project_id === undefined) return { kind: "project", project_id: who.workspaceId };
+    // wovrad knows under which name a project's notes are kept; handoffs read the same ones.
+    const found = v.record(
+      await s.m1.m1Call("v2.project.memory_scope", { project_id: scope.project_id }),
+      "memoryScope",
+      ["project_id", "memory_project_id"]
+    );
+    return { kind: "project", project_id: v.id(found.memory_project_id, "memory_project_id") };
+  }
   if (scope.kind === "buddy_private") {
     if (!who.localDeviceId) throw new Error("ERR_ROLE_MODE_FORBIDDEN: local M1 memory is unavailable in paired-remote mode");
     return { ...scope, device_id: who.localDeviceId };
@@ -153,10 +166,10 @@ export function registerIpcHandlers(): void {
   handle("wovra:m1:proposeMemory", 1, async (input) => {
     const p = v.memoryProposal(input);
     return contract.proposal(
-      await withDaemon((s) =>
+      await withDaemon(async (s) =>
         s.m1.m1Call("m1.memory.propose", {
           id: `prop-${randomUUID()}`,
-          scope: resolveScope(p.scope, s.identity()),
+          scope: await resolveScope(p.scope, s),
           title: p.title,
           content: p.content,
           source: "user_direct",
@@ -196,8 +209,8 @@ export function registerIpcHandlers(): void {
   handle("wovra:m1:queryMemory", 1, async (input) => {
     const q = v.memoryQuery(input);
     const found = contract.memoryResults(
-      await withDaemon((s) => {
-        const scope = resolveScope(q.scope, s.identity());
+      await withDaemon(async (s) => {
+        const scope = await resolveScope(q.scope, s);
         return s.m1.m1Call("m1.memory.query", {
           scope,
           ...(scope.kind === "project" ? { project_id: scope.project_id } : {}),
@@ -223,10 +236,13 @@ export function registerIpcHandlers(): void {
   });
 
   handle("wovra:m1:createTask", 1, async (input) => {
-    const params = { ...v.createTask(input) };
-    return contract.createdGraphId(
-      await withDaemon((s) => s.m1.m1Call("m1.graph.create", params, MINUTE))
-    );
+    const { project_id, engine, budget_usd, ...task } = v.createTask(input);
+    // With a project the task runs in its repository, else in the workspace of the daemon.
+    const [method, params] =
+      project_id === undefined
+        ? ["m1.graph.create", { ...task, engine }]
+        : ["v2.worker.create", { ...task, project_id, harness: engine, ...(budget_usd === undefined ? {} : { budget_usd }) }];
+    return contract.createdGraphId(await withDaemon((s) => s.m1.m1Call(method, params, MINUTE)));
   });
   handle("wovra:m1:setupDemoGraph", 1, async (mode) => {
     const m = v.demoMode(mode);
@@ -309,9 +325,15 @@ export function registerIpcHandlers(): void {
     const params = lines === undefined ? {} : { lines: v.int(lines, "lines", 1, 20_000) };
     return withDaemon((s) => s.m1.m1Call("m1.diff.sample_large", params));
   });
-  handle("wovra:m1:execTerminal", 1, (command) => {
+  handle("wovra:m1:execTerminal", 2, (command, projectId) => {
     const params = { command: v.terminalCommand(command) };
-    return withDaemon((s) => s.exec.m1Call("m1.terminal.exec", params, 2 * MINUTE));
+    if (projectId === undefined) {
+      return withDaemon((s) => s.exec.m1Call("m1.terminal.exec", params, 2 * MINUTE));
+    }
+    const project_id = v.id(projectId, "projectId");
+    return withDaemon((s) =>
+      s.exec.m1Call("v2.terminal.exec", { ...params, project_id }, 2 * MINUTE)
+    );
   });
 
   // -------------------------------------------------------------- M2 mobile follow-up
@@ -438,4 +460,193 @@ export function registerIpcHandlers(): void {
   handle("wovra:updater:install", 1, async (options) =>
     updater.installUpdate(v.updaterInstallOptions(options))
   );
+
+  // -------------------------------------------------------------- WovraBridgeV2 (v0.2.0)
+  const callV2 = (method: string, params: Record<string, unknown> = {}, timeoutMs = MINUTE) =>
+    withDaemon((s) => s.m1.m1Call(method, params, timeoutMs));
+
+  handle("wovra:v2:pickProjectFolder", 0, async () => {
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const res = await dialog.showOpenDialog(win, {
+      title: "选择项目目录",
+      properties: ["openDirectory"],
+    });
+    return { path: res.canceled ? null : (res.filePaths[0] ?? null) };
+  });
+
+  handle("wovra:v2:listProjects", 1, (includeArchived) => {
+    const inc = includeArchived === undefined ? false : v.bool(includeArchived, "includeArchived");
+    return callV2("v2.project.list", { include_archived: inc });
+  });
+  handle("wovra:v2:addProject", 1, (input) =>
+    callV2("v2.project.add", { ...v.v2AddProject(input) })
+  );
+  handle("wovra:v2:updateProject", 1, (input) =>
+    callV2("v2.project.update", { ...v.v2UpdateProject(input) })
+  );
+  handle("wovra:v2:removeProject", 1, (projectId) =>
+    callV2("v2.project.remove", { project_id: v.id(projectId, "projectId") })
+  );
+  handle("wovra:v2:projectGitStatus", 1, (projectId) =>
+    callV2("v2.project.git_status", { project_id: v.id(projectId, "projectId") })
+  );
+
+  handle("wovra:v2:listSessions", 2, (projectId, includeArchived) => {
+    const params: Record<string, unknown> = {};
+    if (projectId !== undefined && projectId !== null) {
+      params.project_id = v.id(projectId, "projectId");
+    }
+    if (includeArchived !== undefined) {
+      params.include_archived = v.bool(includeArchived, "includeArchived");
+    }
+    return callV2("v2.session.list", params);
+  });
+  handle("wovra:v2:createSession", 1, (input) =>
+    callV2("v2.session.create", { ...v.v2CreateSession(input) })
+  );
+  handle("wovra:v2:updateSession", 1, (input) =>
+    callV2("v2.session.update", { ...v.v2UpdateSession(input) })
+  );
+  handle("wovra:v2:deleteSession", 1, (sessionId) =>
+    callV2("v2.session.delete", { session_id: v.id(sessionId, "sessionId") })
+  );
+  handle("wovra:v2:switchRuntime", 1, (input) =>
+    callV2("v2.session.switch_runtime", { ...v.v2SwitchRuntime(input) })
+  );
+  handle("wovra:v2:sessionSwitches", 3, (sessionId, limit, beforeId) => {
+    const sid = v.id(sessionId, "sessionId");
+    const params: Record<string, unknown> = { session_id: sid };
+    if (limit !== undefined) params.limit = v.int(limit, "limit", 1, 200);
+    if (beforeId !== undefined) {
+      params.before_id = v.int(beforeId, "beforeId", 1, Number.MAX_SAFE_INTEGER);
+    }
+    return callV2("v2.session.switches", params);
+  });
+  handle("wovra:v2:getHandoff", 1, (handoffId) =>
+    callV2("v2.handoff.get", { handoff_id: v.id(handoffId, "handoffId") })
+  );
+  handle("wovra:v2:listTurns", 3, (sessionId, limit, beforeOrd) =>
+    callV2("v2.turn.list", {
+      session_id: v.id(sessionId, "sessionId"),
+      ...(limit === undefined ? {} : { limit: v.int(limit, "limit", 1, 200) }),
+      ...(beforeOrd === undefined
+        ? {}
+        : { before_ord: v.int(beforeOrd, "beforeOrd", 1, Number.MAX_SAFE_INTEGER) }),
+    })
+  );
+  handle("wovra:v2:cancelTurn", 1, (turnId) =>
+    callV2("v2.turn.cancel", { turn_id: v.id(turnId, "turnId") })
+  );
+
+  handle("wovra:v2:listApprovals", 1, (pendingOnly) =>
+    callV2("v2.approval.list", { pending_only: v.bool(pendingOnly, "pendingOnly") })
+  );
+  handle("wovra:v2:getApproval", 1, (approvalId) =>
+    callV2("v2.approval.get", { approval_id: v.id(approvalId, "approvalId") })
+  );
+  handle("wovra:v2:decideApproval", 1, (decision) =>
+    callV2("v2.approval.decide", { ...v.v2ApprovalDecision(decision) })
+  );
+
+  handle("wovra:v2:providerStatusAll", 1, (options) => {
+    const params: Record<string, unknown> = {};
+    if (options !== undefined) {
+      const o = v.record(options, "providerStatusOptions", [], ["refresh", "include_quota"]);
+      if (o.refresh !== undefined) params.refresh = v.bool(o.refresh, "refresh");
+      if (o.include_quota !== undefined) params.include_quota = v.bool(o.include_quota, "include_quota");
+    }
+    return callV2("v2.provider.status_all", params);
+  });
+  handle("wovra:v2:providerLoginStart", 2, (provider, deviceAuth) =>
+    callV2("v2.provider.login_start", {
+      provider: v.v2Provider(provider),
+      device_auth: deviceAuth === undefined ? false : v.bool(deviceAuth, "deviceAuth"),
+    })
+  );
+  handle("wovra:v2:providerLoginOpen", 2, async (provider, attemptId) => {
+    const who = v.v2Provider(provider);
+    const attempt_id = v.id(attemptId, "attemptId");
+    const page = v.record(
+      await callV2("v2.provider.login_page", { provider: who, attempt_id }),
+      "loginPage",
+      ["provider", "attempt_id"],
+      ["url", "user_code"]
+    );
+    const user_code = typeof page.user_code === "string" ? page.user_code : null;
+    if (page.url === null || page.url === undefined) return { opened: false, user_code };
+    // The address holds the state of the sign-in. It goes to the browser and nowhere else.
+    const url = checkedLoginUrl(who, page.url);
+    if (testHooks.openLoginPage) testHooks.openLoginPage(url);
+    else await shell.openExternal(url);
+    return { opened: true, user_code };
+  });
+  handle("wovra:v2:providerLoginCancel", 2, (provider, attemptId) =>
+    callV2("v2.provider.login_cancel", {
+      provider: v.v2Provider(provider),
+      ...(attemptId === undefined ? {} : { attempt_id: v.id(attemptId, "attemptId") }),
+    })
+  );
+  handle("wovra:v2:providerLogout", 1, (provider) =>
+    callV2("v2.provider.logout", { provider: v.v2Provider(provider) })
+  );
+  handle("wovra:v2:providerRefreshQuota", 1, (provider) =>
+    callV2(
+      "v2.provider.refresh_quota",
+      provider === undefined ? {} : { provider: v.v2Provider(provider) }
+    )
+  );
+
+  handle("wovra:v2:catalogList", 0, () => callV2("v2.catalog.list"));
+  handle("wovra:v2:catalogRefresh", 0, () => callV2("v2.catalog.refresh"));
+  handle("wovra:v2:aliasesList", 0, () => callV2("v2.aliases.list"));
+  handle("wovra:v2:aliasesSet", 1, (input) =>
+    callV2("v2.aliases.set", { ...v.v2SetAlias(input) })
+  );
+  handle("wovra:v2:aliasesDelete", 1, (alias) =>
+    callV2("v2.aliases.delete", { alias: v.v2AliasName(alias) })
+  );
+  handle("wovra:v2:aliasesResolve", 1, (query) =>
+    callV2("v2.aliases.resolve", { query: v.text(query, "query", 160) })
+  );
+
+  handle("wovra:v2:presenceStatus", 0, () => callV2("v2.presence.status"));
+  handle("wovra:v2:ptySpawn", 1, (input) =>
+    withDaemon((s) => s.exec.m1Call("v2.pty.spawn", v.v2PtySpawn(input), MINUTE))
+  );
+  handle("wovra:v2:ptyAttach", 2, (ptyId, projectId) =>
+    withDaemon((s) =>
+      s.exec.m1Call("v2.pty.attach", {
+        pty_id: v.id(ptyId, "ptyId"),
+        project_id: v.id(projectId, "projectId"),
+      })
+    )
+  );
+  handle("wovra:v2:ptyWrite", 3, (ptyId, projectId, dataB64) =>
+    withDaemon((s) =>
+      s.exec.m1Call("v2.pty.write", {
+        pty_id: v.id(ptyId, "ptyId"),
+        project_id: v.id(projectId, "projectId"),
+        data_b64: v.text(dataB64, "dataB64", 512 * 1024),
+      })
+    )
+  );
+  handle("wovra:v2:ptyResize", 4, (ptyId, projectId, cols, rows) =>
+    withDaemon((s) =>
+      s.exec.m1Call("v2.pty.resize", {
+        pty_id: v.id(ptyId, "ptyId"),
+        project_id: v.id(projectId, "projectId"),
+        cols: v.int(cols, "cols", 20, 400),
+        rows: v.int(rows, "rows", 5, 200),
+      })
+    )
+  );
+  handle("wovra:v2:ptyKill", 2, (ptyId, projectId) =>
+    withDaemon((s) =>
+      s.exec.m1Call("v2.pty.kill", {
+        pty_id: v.id(ptyId, "ptyId"),
+        project_id: v.id(projectId, "projectId"),
+      })
+    )
+  );
+  handle("wovra:v2:ptyList", 0, () => withDaemon((s) => s.exec.m1Call("v2.pty.list")));
 }

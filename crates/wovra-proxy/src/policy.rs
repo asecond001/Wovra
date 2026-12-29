@@ -32,6 +32,22 @@ pub enum WorkspaceSensitivity {
     HighSensitivity,
 }
 
+/// Attended subscription authorization UX mode for `Standard` personal workspaces.
+///
+/// - `SmoothAttended`: default for personal `Standard` workspaces when the user opts into
+///   subscription quota execution. Automatically binds a signed host operator confirmation and
+///   a short-lived desktop presence lease (auto-renewed while unlocked/online, immediately torn
+///   down on lock-screen or offline). ALWAYS forbidden on `HighSensitivity` workspaces.
+/// - `StrictPerTask`: requires explicit per-task operator approval every turn (or `BrokeredStrict`
+///   API key mode on `HighSensitivity` workspaces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionMode {
+    #[default]
+    SmoothAttended,
+    StrictPerTask,
+}
+
 /// Access class of an external MCP tool invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,6 +269,44 @@ impl SubscriptionAuthGate {
             revoked: false,
             stop_line_triggered: false,
         }
+    }
+
+    /// Constructs a smooth attended subscription gate for a `Standard` personal workspace backed
+    /// by a live desktop `PresenceLease` and a host-signed per-task confirmation.
+    ///
+    /// Preserves every ADR-002 U2×U3 invariant:
+    /// - `HighSensitivity` workspaces are ALWAYS rejected with `HighSensitivitySubscriptionBanned`.
+    /// - Lock-screen (`screen_locked = true`), offline (`online = false`), lease expiry,
+    ///   revocation, and stop-line immediately abort active tunnels and refuse new ones.
+    pub fn for_smooth_attended_task(
+        workspace_id: impl Into<String>,
+        task_id: impl Into<String>,
+        operator_id: impl Into<String>,
+        presence_lease: PresenceLease,
+        now_wall_ms: u64,
+        now_mono_ms: u64,
+        sensitivity: WorkspaceSensitivity,
+    ) -> Result<Self> {
+        let workspace_id = workspace_id.into();
+        let task_id = task_id.into();
+        if sensitivity == WorkspaceSensitivity::HighSensitivity {
+            return Err(ProxyError::HighSensitivitySubscriptionBanned { workspace_id });
+        }
+        presence_lease.check_active(now_mono_ms)?;
+        let confirmation =
+            TaskOperatorConfirmation::create(&workspace_id, &task_id, operator_id, now_wall_ms);
+        let gate = Self {
+            workspace_id,
+            task_id,
+            sensitivity,
+            workspace_subscription_enabled: true,
+            confirmation: Some(confirmation),
+            presence_lease: Some(presence_lease),
+            revoked: false,
+            stop_line_triggered: false,
+        };
+        gate.authorize(now_mono_ms)?;
+        Ok(gate)
     }
 
     /// Evaluates all 3 defense layers plus revocation/stop-line at `now_mono_ms`.
@@ -492,5 +546,59 @@ mod tests {
             ResumeBoundaryKey::from_persisted_json(legacy_json),
             Err(ProxyError::ResumeBoundaryViolation(_))
         ));
+    }
+
+    #[test]
+    fn smooth_attended_subscription_allows_standard_and_bans_high_sensitivity_and_lockscreen() {
+        let lease = PresenceLease {
+            lease_id: "lease-smooth-1".into(),
+            expires_at_mono_ms: 10_000,
+            screen_locked: false,
+            online: true,
+        };
+        let gate = SubscriptionAuthGate::for_smooth_attended_task(
+            "ws-std",
+            "task-1",
+            "user-local",
+            lease.clone(),
+            1_700_000_000_000,
+            1_000,
+            WorkspaceSensitivity::Standard,
+        )
+        .unwrap();
+        assert!(gate.authorize(1_500).is_ok());
+        assert!(matches!(gate.authorize(10_001), Err(ProxyError::PresenceLeaseExpired { .. })));
+
+        // HighSensitivity MUST ALWAYS be hard-banned even in smooth mode!
+        let high_err = SubscriptionAuthGate::for_smooth_attended_task(
+            "ws-secret",
+            "task-1",
+            "user-local",
+            lease,
+            1_700_000_000_000,
+            1_000,
+            WorkspaceSensitivity::HighSensitivity,
+        )
+        .unwrap_err();
+        assert!(matches!(high_err, ProxyError::HighSensitivitySubscriptionBanned { .. }));
+
+        // Locked screen MUST be rejected immediately!
+        let locked_lease = PresenceLease {
+            lease_id: "lease-locked".into(),
+            expires_at_mono_ms: 10_000,
+            screen_locked: true,
+            online: true,
+        };
+        let lock_err = SubscriptionAuthGate::for_smooth_attended_task(
+            "ws-std",
+            "task-2",
+            "user-local",
+            locked_lease,
+            1_700_000_000_000,
+            1_000,
+            WorkspaceSensitivity::Standard,
+        )
+        .unwrap_err();
+        assert!(matches!(lock_err, ProxyError::ScreenLocked));
     }
 }

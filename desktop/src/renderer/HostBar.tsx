@@ -1,9 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { errorText } from "./errors";
 import type {
   ApprovalBinding,
   GraphDetail,
   GraphSummary,
   UpdaterState,
+  V2Approval,
+  V2ApprovalDecision,
+  V2Project,
 } from "../shared/types";
 
 /**
@@ -254,6 +258,134 @@ export function HostApprovalBar({
         </div>
       </HostAlert>
     </>
+  );
+}
+
+/** What approving allows: exactly what is on screen. */
+export function approvalDecision(a: V2Approval, approve: boolean): V2ApprovalDecision {
+  return {
+    approval_id: a.approval_id,
+    approve,
+    policy_version: a.policy_version,
+    model: a.model,
+    budget_usd: a.budget_usd,
+  };
+}
+
+const READING_TIME_MS = 700;
+
+/** The next task of a sensitive project that needs the user's approval, oldest first. */
+export function HostStrictApprovalBar({
+  approvals,
+  projects,
+  busy,
+  onRead,
+  onDecide,
+}: {
+  approvals: V2Approval[];
+  projects: V2Project[];
+  busy: boolean;
+  /** All of the text an approval is about. */
+  onRead: (approvalId: string) => Promise<string>;
+  onDecide: (decision: V2ApprovalDecision) => void;
+}) {
+  const a = approvals[0];
+  const id = a?.approval_id ?? null;
+  // The next one appears where the last one was. A click meant for that must not decide it.
+  const [readable, setReadable] = useState<string | null>(null);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setReadable(id), READING_TIME_MS);
+    return () => window.clearTimeout(timer);
+  }, [id]);
+  // The text belongs to its approval, so the next one never shows this one's.
+  const [read, setRead] = useState<{ id: string; text: string; failed: boolean } | null>(null);
+  if (!a) return null;
+  const full = read?.id === a.approval_id ? read : null;
+  const toggle = async () => {
+    if (full && !full.failed) return setRead(null);
+    const asked = a.approval_id;
+    try {
+      setRead({ id: asked, text: await onRead(asked), failed: false });
+    } catch (err) {
+      setRead({ id: asked, text: `没有读到全文：${errorText(err)}`, failed: true });
+    }
+  };
+  const locked = busy || readable !== a.approval_id;
+  const project = projects.find((p) => p.project_id === a.project_id);
+  return (
+    <HostAlert tone="pending" name="strict-approval">
+      <div className="host-approval-head">
+        <strong>高敏项目待批准：{a.turn_id ? "回答一条消息" : "执行 Worker 任务"}</strong>
+        <span className="host-dim">
+          只对下面这一次执行有效{a.turn_id && "，引擎还会读到这个对话里已完成的内容"}{approvals.length > 1 && `，之后还有 ${approvals.length - 1} 个`}
+        </span>
+      </div>
+      <dl className="host-binding" data-strict-approval={a.approval_id}>
+        <dt>内容</dt>
+        <dd>
+          {(!full || full.failed || !a.turn_id) && <div className="host-approval-title">{a.title}</div>}
+          {a.abridged && (
+            <div className="host-approval-more">
+              <span className="host-dim" data-approval-abridged={full && !full.failed ? "false" : "true"}>
+                {full && !full.failed
+                  ? `全文，共 ${a.body_chars} 字`
+                  : a.turn_id
+                    ? `内容过长，上面只显示了开头，全文共 ${a.body_chars} 字`
+                    : `上面只是标题，任务正文共 ${a.body_chars} 字`}
+              </span>
+              <button
+                className="host-link"
+                data-host="strict-read"
+                aria-expanded={full !== null && !full.failed}
+                onClick={() => void toggle()}
+              >
+                {full && !full.failed ? "收起全文" : "查看全文"}
+              </button>
+            </div>
+          )}
+          {full && (
+            <pre className="host-pre host-approval-body" data-approval-body={full.id} tabIndex={0}>
+              {full.text}
+            </pre>
+          )}
+        </dd>
+        <dt>项目</dt>
+        <dd>{project ? project.name : a.project_id}</dd>
+        <dt>工作目录</dt>
+        <dd data-binding="work_dir">{a.work_dir}</dd>
+        <dt>允许修改</dt>
+        <dd data-binding="allowed_paths">
+          {a.allowed_paths.includes(".") ? "工作目录里的所有文件" : a.allowed_paths.join("、")}
+        </dd>
+        <dt>引擎 · 模型</dt>
+        <dd data-binding="model">
+          {a.harness} · {a.model}
+          {a.effort ? ` (${a.effort})` : ""}
+        </dd>
+        <dt>预算上限</dt>
+        <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}（按 API 用量估算）</dd>
+        <dt>项目策略</dt>
+        <dd data-binding="policy_version">第 {a.policy_version} 版，策略变化后此次审批失效</dd>
+      </dl>
+      <div className="host-actions">
+        <button
+          className="host-secondary"
+          data-host="strict-reject"
+          disabled={locked}
+          onClick={() => onDecide(approvalDecision(a, false))}
+        >
+          拒绝
+        </button>
+        <button
+          className="host-approve"
+          data-host="strict-approve"
+          disabled={locked}
+          onClick={() => onDecide(approvalDecision(a, true))}
+        >
+          {busy ? "处理中…" : "批准并执行"}
+        </button>
+      </div>
+    </HostAlert>
   );
 }
 
