@@ -1171,11 +1171,69 @@ export function App() {
 
   const [fullDiff, setFullDiff] = useState<{ candidateId: string; complete: boolean } | null>(null);
   const diffRead = useRef(0);
+  const diffOriginRef = useRef<"empty" | "workspace" | "explicit">("empty");
+  const [loadingWorkspaceDiff, setLoadingWorkspaceDiff] = useState(false);
+
   const openDiff = (source: DiffSource) => {
+    diffOriginRef.current = "explicit";
     diffRead.current++;
     setDiff(source);
     showPanel("diff");
   };
+
+  const loadWorkspaceDiff = useCallback(
+    async (force = false) => {
+      if (pairedRef.current || !activeProjectId) return;
+      if (!force && diffOriginRef.current === "explicit") return;
+      const read = ++diffRead.current;
+      const projName = activeProjectMeta?.name ?? "当前项目";
+      setLoadingWorkspaceDiff(true);
+      try {
+        const [unstaged, staged, gitRes] = await Promise.all([
+          window.wovra.m1ExecTerminal("git diff", activeProjectId).catch(() => null),
+          window.wovra.m1ExecTerminal("git diff --staged", activeProjectId).catch(() => null),
+          window.wovra.v2ProjectGitStatus(activeProjectId).catch(() => null),
+        ]);
+        if (read !== diffRead.current) return;
+        if (gitRes) setProjectGit(gitRes.git);
+        const parts = [unstaged?.stdout ?? "", staged?.stdout ?? ""]
+          .map((s) => s.trimEnd())
+          .filter(Boolean);
+        const combined = parts.length > 0 ? `${parts.join("\n")}\n` : "";
+        if (combined) {
+          diffOriginRef.current = "workspace";
+          setDiff({
+            title: `工作区变更 · ${projName}`,
+            text: combined,
+            state: "complete",
+            totalBytes: new TextEncoder().encode(combined).length,
+          });
+        } else if (force || diffOriginRef.current !== "explicit") {
+          diffOriginRef.current = "empty";
+          setDiff(EMPTY_DIFF);
+        }
+      } finally {
+        if (read === diffRead.current) setLoadingWorkspaceDiff(false);
+      }
+    },
+    [activeProjectId, activeProjectMeta?.name]
+  );
+
+  // Auto-load real workspace git diff when opening Diff drawer without an explicit candidate/sample diff.
+  useEffect(() => {
+    if (!drawerOpen || drawerTab !== "diff" || !activeProjectId || pairedRemote) return;
+    if (diffOriginRef.current === "explicit") return;
+    void loadWorkspaceDiff(false);
+  }, [drawerOpen, drawerTab, activeProjectId, pairedRemote, loadWorkspaceDiff]);
+
+  // Clear previous project's workspace diff when switching projects.
+  useEffect(() => {
+    if (diffOriginRef.current === "workspace") {
+      diffRead.current++;
+      diffOriginRef.current = "empty";
+      setDiff(EMPTY_DIFF);
+    }
+  }, [activeProjectId]);
   const loadFullDiff = async (source: DiffSource) => {
     const { target } = source;
     if (!target) return;
@@ -1281,7 +1339,10 @@ export function App() {
         switching={switchingIn[activeSessionId] ?? false}
         onSend={() => void send()}
         onSwitchRuntime={switchSessionRuntime}
-        onOpenDiff={() => openDrawerTo("diff")}
+        onOpenDiff={() => {
+          openDrawerTo("diff");
+          void loadWorkspaceDiff(true);
+        }}
         onOpenGraph={(graphId) => {
           setSelectedGraphId(graphId);
           openDrawerTo("workers");
@@ -1303,6 +1364,10 @@ export function App() {
             totalBytes={diff.totalBytes}
             outdated={diffOutdated}
             onLoadFull={diff.target ? () => void loadFullDiff(diff) : undefined}
+            onRefreshWorkspaceDiff={
+              activeProjectId ? () => void loadWorkspaceDiff(true) : undefined
+            }
+            loadingWorkspaceDiff={loadingWorkspaceDiff}
             onLoadSample={() =>
               void window.wovra.m1SampleLargeDiff(4000).then(
                 (s) =>

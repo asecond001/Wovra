@@ -28,6 +28,8 @@ export interface CodeMirrorDiffViewerProps {
   outdated?: string | null;
   onLoadFull?: () => void;
   onLoadSample?: () => void;
+  onRefreshWorkspaceDiff?: () => void;
+  loadingWorkspaceDiff?: boolean;
 }
 
 interface SearchOverlayState {
@@ -170,6 +172,8 @@ export function CodeMirrorDiffViewer({
   outdated = null,
   onLoadFull,
   onLoadSample,
+  onRefreshWorkspaceDiff,
+  loadingWorkspaceDiff = false,
 }: CodeMirrorDiffViewerProps) {
   const effectiveText = outdated || state === "not_ready" ? "" : diffText;
   const index = useMemo(() => buildDiffIndex(effectiveText), [effectiveText]);
@@ -375,16 +379,29 @@ export function CodeMirrorDiffViewer({
             </>
           )}
         </div>
-        {onLoadSample && (
-          <button
-            type="button"
-            className="wv-btn wv-sm"
-            data-action="load-sample-diff"
-            onClick={onLoadSample}
-          >
-            加载 4,000 行长 Diff 样本
-          </button>
-        )}
+        <div className="wv-actions">
+          {onRefreshWorkspaceDiff && (
+            <button
+              type="button"
+              className="wv-btn wv-sm"
+              data-action="refresh-workspace-diff"
+              disabled={loadingWorkspaceDiff}
+              onClick={onRefreshWorkspaceDiff}
+            >
+              {loadingWorkspaceDiff ? "读取中…" : "工作区 Diff"}
+            </button>
+          )}
+          {onLoadSample && (
+            <button
+              type="button"
+              className="wv-btn wv-sm"
+              data-action="load-sample-diff"
+              onClick={onLoadSample}
+            >
+              加载 4,000 行长 Diff 样本
+            </button>
+          )}
+        </div>
       </div>
 
       {index.lineCount > 0 && (

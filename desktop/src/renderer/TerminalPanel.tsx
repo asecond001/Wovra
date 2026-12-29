@@ -358,95 +358,99 @@ export function TerminalPanel({
     <div className="wv terminal-pane" data-terminal-engine="xterm">
       <div className="terminal-bar">
         <div className="wv-term-title">
-          {projectName ?? "工作区"}
+          <span className="wv-term-name" title={projectName ?? "工作区"}>
+            {projectName ?? "工作区"}
+          </span>
           <span className="wv-tag wv-code" title={workspaceDir}>
             {workspaceDir}
           </span>
         </div>
-        <div className="v2-term-modes motion-segmented" role="tablist" aria-label="终端模式" ref={tabsRef}>
-          <span className="motion-indicator" style={tabIndicator} aria-hidden="true" />
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "safe"}
-            data-action="terminal-safe-tab"
-            onClick={() => setMode("safe")}
-          >
-            只读命令
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "pty"}
-            data-action="terminal-pty-tab"
-            onClick={() => setMode("pty")}
-          >
-            交互式终端 (PTY)
-          </button>
-        </div>
-        <div className="wv-actions">
-          {mode === "safe" ? (
-            <>
-              <button
-                type="button"
-                className="wv-btn wv-sm"
-                disabled={terminal.running}
-                onClick={() => void terminal.run("git status")}
-              >
-                git status
-              </button>
-              <button
-                type="button"
-                className="wv-btn wv-sm wv-danger"
-                disabled={terminal.running}
-                onClick={() => void terminal.run("cat /etc/passwd")}
-              >
-                测越权拒绝
-              </button>
-              <button type="button" className="wv-btn wv-sm" onClick={terminal.clear}>
-                清空
-              </button>
-            </>
-          ) : (
-            <>
-              {!pty || !pty.alive ? (
+        <div className="terminal-bar-controls">
+          <div className="v2-term-modes motion-segmented" role="tablist" aria-label="终端模式" ref={tabsRef}>
+            <span className="motion-indicator" style={tabIndicator} aria-hidden="true" />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "safe"}
+              data-action="terminal-safe-tab"
+              onClick={() => setMode("safe")}
+            >
+              只读命令
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "pty"}
+              data-action="terminal-pty-tab"
+              onClick={() => setMode("pty")}
+            >
+              交互式终端 (PTY)
+            </button>
+          </div>
+          <div className="wv-actions">
+            {mode === "safe" ? (
+              <>
                 <button
                   type="button"
-                  className="wv-btn wv-sm wv-primary"
-                  data-action="pty-spawn"
-                  disabled={ptyBusy || projectId === null}
-                  onClick={() => void spawnPty()}
+                  className="wv-btn wv-sm"
+                  disabled={terminal.running}
+                  onClick={() => void terminal.run("git status")}
                 >
-                  {ptyBusy ? "启动中…" : "启动 Shell"}
+                  git status
                 </button>
-              ) : (
                 <button
                   type="button"
                   className="wv-btn wv-sm wv-danger"
-                  data-action="pty-kill"
-                  onClick={() => void killPty()}
+                  disabled={terminal.running}
+                  onClick={() => void terminal.run("cat /etc/passwd")}
                 >
-                  关闭终端
+                  测越权拒绝
                 </button>
-              )}
-              <button
-                type="button"
-                className="wv-btn wv-sm"
-                data-action="pty-copy"
-                disabled={!raw}
-                onClick={copyAllPty}
-              >
-                {copied ? "已复制" : "全选复制"}
-              </button>
-              <button
-                type="button"
-                className="wv-btn wv-sm"
-                onClick={() => projectId !== null && ptys.clear(projectId)}
-              >
-                清空
-              </button>
-            </>
-          )}
+                <button type="button" className="wv-btn wv-sm" onClick={terminal.clear}>
+                  清空
+                </button>
+              </>
+            ) : (
+              <>
+                {!pty || !pty.alive ? (
+                  <button
+                    type="button"
+                    className="wv-btn wv-sm wv-primary"
+                    data-action="pty-spawn"
+                    disabled={ptyBusy || projectId === null}
+                    onClick={() => void spawnPty()}
+                  >
+                    {ptyBusy ? "启动中…" : "启动 Shell"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="wv-btn wv-sm wv-danger"
+                    data-action="pty-kill"
+                    onClick={() => void killPty()}
+                  >
+                    关闭终端
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="wv-btn wv-sm"
+                  data-action="pty-copy"
+                  disabled={!raw}
+                  onClick={copyAllPty}
+                >
+                  {copied ? "已复制" : "全选复制"}
+                </button>
+                <button
+                  type="button"
+                  className="wv-btn wv-sm"
+                  onClick={() => projectId !== null && ptys.clear(projectId)}
+                >
+                  清空
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

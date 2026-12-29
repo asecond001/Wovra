@@ -779,6 +779,15 @@ async function checkComposer(page: Page): Promise<void> {
 
 async function checkTerminal(page: Page): Promise<void> {
   await openDrawer(page, "terminal");
+  const overlap = await page.js<boolean>(`(() => {
+    const t = document.querySelector(".wv-term-title")?.getBoundingClientRect();
+    const m = document.querySelector(".v2-term-modes")?.getBoundingClientRect();
+    if (!t || !m) return true;
+    const xOverlap = t.left < m.right && m.left < t.right;
+    const yOverlap = t.top < m.bottom && m.top < t.bottom;
+    return xOverlap && yOverlap;
+  })()`);
+  equal("terminal: toolbar title and mode tabs never overlap in narrow drawer", overlap, false);
   const lines = () => page.count(".terminal-out > div");
   const ime = await page.composeThenCommit(TERMINAL, "ls", "ls", lines);
   equal("terminal: Enter really arrived during composition", ime.composing, [true, true]);
@@ -800,7 +809,24 @@ async function checkTerminal(page: Page): Promise<void> {
 }
 
 async function checkDiff(page: Page): Promise<void> {
-  await openDrawer(page, "diff");
+  // Verify opening the Diff drawer automatically loads real workspace `git diff` in CM6.
+  const libFile = path.join(process.env.WOVRA_WORKSPACE_DIR!, "lib.py");
+  const origLib = fs.readFileSync(libFile, "utf8");
+  try {
+    fs.writeFileSync(libFile, `${origLib}\n# phase3 workspace diff auto-load check\n`);
+    await openDrawer(page, "diff");
+    await page.until(
+      `document.querySelector(".diff-shell")?.innerText.includes("phase3 workspace diff auto-load check")`,
+      "auto-loaded real workspace git diff"
+    );
+    check(
+      "diff: opening Diff drawer auto-loads real workspace git diff in CodeMirror 6",
+      (await page.text(".diff-shell")).includes("diff --git a/lib.py b/lib.py") &&
+        (await page.count(".diff-line.diff-add")) > 0
+    );
+  } finally {
+    fs.writeFileSync(libFile, origLib);
+  }
   await page.click('[data-action="load-sample-diff"]');
   await page.until(`document.querySelectorAll(".diff-files .chip").length > 1`, "sample diff");
   const sample = await page.js<{ lines: number; bytes: number; diff: string }>(

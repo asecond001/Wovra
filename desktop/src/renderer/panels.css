@@ -1203,10 +1203,12 @@
 .wv .terminal-bar {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 6px 12px;
+  row-gap: 6px;
+  column-gap: 10px;
+  padding: 7px 12px;
   border-bottom: 1px solid var(--wv-line-soft);
   background: var(--wv-panel);
   color: var(--wv-fg);
@@ -1214,23 +1216,47 @@
 }
 
 .wv .wv-term-title {
+  flex: 1 1 220px;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.wv .wv-term-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .wv .wv-term-title > .wv-tag {
+  flex: 1 1 auto;
+  min-width: 0;
   display: block;
   overflow: hidden;
   font-weight: 400;
   text-overflow: ellipsis;
 }
 
-.wv .terminal-bar > .wv-actions {
-  flex: none;
-  flex-wrap: nowrap;
+.wv .terminal-bar-controls {
+  flex: 1 1 280px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.wv .terminal-bar-controls > .wv-actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .wv .terminal-out {
