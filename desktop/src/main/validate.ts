@@ -48,6 +48,7 @@ import type {
   V2TeamLoopPolicy,
   V2TeamPlanParseInput,
   V2TeamResumeInput,
+  V2TeamRunStatus,
   V2TeamTemplateSaveInput,
   V2TeamUserDecisionInput,
   V2TeamUserDecisionKind,
@@ -1457,16 +1458,52 @@ export function v2TeamCreate(v: unknown): V2TeamCreateInput {
   return out;
 }
 
+const V2_TEAM_RUN_STATUSES = [
+  "planning",
+  "awaiting_auth",
+  "awaiting_approval",
+  "running",
+  "stopping",
+  "awaiting_user",
+  "awaiting_integration",
+  "completed",
+  "paused",
+  "failed",
+  "cancelled",
+] as const;
+
 export function v2TeamListArgs(v: unknown): {
   project_id?: string;
   session_id?: string;
+  statuses?: V2TeamRunStatus[];
+  offset?: number;
   limit?: number;
 } {
   if (v === undefined || v === null) return {};
-  const o = record(v, "teamList", [], ["project_id", "session_id", "limit"]);
-  const out: { project_id?: string; session_id?: string; limit?: number } = {};
+  const o = record(v, "teamList", [], ["project_id", "session_id", "statuses", "offset", "limit"]);
+  const out: {
+    project_id?: string;
+    session_id?: string;
+    statuses?: V2TeamRunStatus[];
+    offset?: number;
+    limit?: number;
+  } = {};
   if (o.project_id !== undefined) out.project_id = id(o.project_id, "project_id");
   if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  if (o.statuses !== undefined) {
+    if (!Array.isArray(o.statuses) || o.statuses.length === 0 || o.statuses.length > 16) {
+      throw new InvalidArgError("teamList.statuses must be a non-empty array of at most 16 statuses");
+    }
+    const parsed: V2TeamRunStatus[] = [];
+    for (const item of o.statuses) {
+      if (typeof item !== "string" || !(V2_TEAM_RUN_STATUSES as readonly string[]).includes(item)) {
+        throw new InvalidArgError(`teamList.statuses contains unsupported status ${String(item)}`);
+      }
+      parsed.push(item as V2TeamRunStatus);
+    }
+    out.statuses = parsed;
+  }
+  if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, 1_000_000);
   if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 200);
   return out;
 }

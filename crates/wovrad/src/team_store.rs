@@ -1816,51 +1816,86 @@ impl TeamStore {
         exec_tid.map(|tid| load_team_in(&conn, &tid)).transpose()
     }
 
+    #[allow(dead_code)]
     pub fn list_teams(
         &self,
         project_id: Option<&str>,
         session_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TeamRun>, M1Error> {
+        let (teams, _) = self.list_teams_filtered(project_id, session_id, None, 0, limit)?;
+        Ok(teams)
+    }
+
+    /// Paginated, optionally status-filtered team listing with deterministic
+    /// `(created_at_ms DESC, team_id ASC)` ordering so paging across same-millisecond rows never
+    /// skips or duplicates teams. Returns `(teams, has_more)`.
+    pub fn list_teams_filtered(
+        &self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        statuses: Option<&[TeamRunStatus]>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<TeamRun>, bool), M1Error> {
+        if matches!(statuses, Some([])) {
+            return Ok((Vec::new(), false));
+        }
         let conn = self.db();
-        let limit = limit.clamp(1, 200) as i64;
-        let ids: Vec<String> = match (project_id, session_id) {
-            (Some(pid), Some(sid)) => {
-                let mut st = conn.prepare(
-                    "SELECT team_id FROM team_runs WHERE project_id = ?1 AND session_id = ?2
-                     ORDER BY created_at_ms DESC LIMIT ?3",
-                )?;
-                let rows = st.query_map(params![pid, sid, limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
+        let limit = limit.clamp(1, 200);
+        let limit_plus_one = (limit + 1) as i64;
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX / 2);
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(pid) = project_id {
+            bind_vals.push(rusqlite::types::Value::from(pid.to_string()));
+            clauses.push(format!("project_id = ?{}", bind_vals.len()));
+        }
+        if let Some(sid) = session_id {
+            bind_vals.push(rusqlite::types::Value::from(sid.to_string()));
+            clauses.push(format!("session_id = ?{}", bind_vals.len()));
+        }
+        if let Some(st_slice) = statuses {
+            let mut seen = HashSet::new();
+            let mut placeholders = Vec::new();
+            for st in st_slice {
+                let s = st.as_str();
+                if seen.insert(s) {
+                    bind_vals.push(rusqlite::types::Value::from(s.to_string()));
+                    placeholders.push(format!("?{}", bind_vals.len()));
+                }
             }
-            (Some(pid), None) => {
-                let mut st = conn.prepare(
-                    "SELECT team_id FROM team_runs WHERE project_id = ?1
-                     ORDER BY created_at_ms DESC LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![pid, limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
+            if !placeholders.is_empty() {
+                clauses.push(format!("status IN ({})", placeholders.join(", ")));
             }
-            (None, Some(sid)) => {
-                let mut st = conn.prepare(
-                    "SELECT team_id FROM team_runs WHERE session_id = ?1
-                     ORDER BY created_at_ms DESC LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![sid, limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            }
-            (None, None) => {
-                let mut st =
-                    conn.prepare("SELECT team_id FROM team_runs ORDER BY created_at_ms DESC LIMIT ?1")?;
-                let rows = st.query_map([limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            }
-        };
+        }
+
+        bind_vals.push(rusqlite::types::Value::from(limit_plus_one));
+        let limit_idx = bind_vals.len();
+        bind_vals.push(rusqlite::types::Value::from(offset_i64));
+        let offset_idx = bind_vals.len();
+
+        let where_sql =
+            if clauses.is_empty() { String::new() } else { format!("WHERE {} ", clauses.join(" AND ")) };
+        let sql = format!(
+            "SELECT team_id FROM team_runs {where_sql}ORDER BY created_at_ms DESC, team_id ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(bind_vals), |r| r.get(0))?;
+        let mut ids: Vec<String> = rows.collect::<Result<_, _>>()?;
+        let has_more = ids.len() > limit;
+        if has_more {
+            ids.truncate(limit);
+        }
+
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             out.push(load_team_in(&conn, &id)?);
         }
-        Ok(out)
+        Ok((out, has_more))
     }
 
     /// Teams needing orchestration, approval reconciliation, worker stop reconciliation, or pending merge reconciliation on startup.
@@ -8760,5 +8795,86 @@ mod tests {
             drained.iter().any(|m| m.content.contains("LEGACY_V6_STEER")),
             "migrated v6 staged input MUST be drained into replacement worker: {drained:?}"
         );
+    }
+
+    #[test]
+    fn list_teams_filtered_supports_status_filter_and_stable_pagination_past_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TeamStore::open(dir.path()).unwrap();
+
+        // Insert 205 teams into ONE single session (`sess-single`) where the oldest (index 0, 205th
+        // newest) is `awaiting_integration`, plus 13 sibling sessions where the 13th sibling also
+        // holds an `awaiting_integration` team, plus same-millisecond ties to verify deterministic
+        // `(created_at_ms DESC, team_id ASC)` paging across boundaries.
+        {
+            let conn = store.db();
+            let insert_row = |tid: &str, sess: &str, status: &str, ts: i64| {
+                conn.execute(
+                    "INSERT INTO team_runs (
+                        team_id, project_id, policy_version, session_id, goal, template_id,
+                        loop_policy, combo_test_cmd, selected_feature_id, role_bindings_json,
+                        max_review_rounds, budget_cap_usd, target_branch, status,
+                        missing_providers_json, integration_proposal_json, pending_merge_json,
+                        approval_id, needs_resume, error, version, created_at_ms, updated_at_ms,
+                        finished_at_ms
+                    ) VALUES (
+                        ?1, 'proj-1', 1, ?2, ?1, NULL,
+                        'per_feature_review', NULL, NULL, '{}',
+                        3, 20.0, 'main', ?3,
+                        '[]', NULL, NULL,
+                        NULL, 0, NULL, 1, ?4, ?4, NULL
+                    )",
+                    params![tid, sess, status, ts],
+                )
+                .unwrap();
+            };
+
+            // Oldest team in sess-single (#205 newest) is awaiting_integration
+            insert_row("team-single-000", "sess-single", "awaiting_integration", 1000);
+            for i in 1..205 {
+                let tid = format!("team-single-{i:03}");
+                // Give indices 100..105 identical timestamps to test deterministic tie-breaking across page boundary
+                let ts = if (100..=105).contains(&i) { 5000 } else { 1000 + i as i64 * 10 };
+                insert_row(&tid, "sess-single", "completed", ts);
+            }
+            for s in 1..=13 {
+                let sess = format!("sess-sib-{s:02}");
+                let tid = format!("team-sib-{s:02}");
+                let st = if s == 13 { "awaiting_integration" } else { "completed" };
+                insert_row(&tid, &sess, st, 500 - s as i64);
+            }
+        }
+
+        // 1) Status filter MUST immediately surface BOTH the 205th team in `sess-single` AND
+        // the 13th sibling session's `awaiting_integration` team!
+        let (awaiting, awaiting_more) = store
+            .list_teams_filtered(Some("proj-1"), None, Some(&[TeamRunStatus::AwaitingIntegration]), 0, 200)
+            .unwrap();
+        assert!(!awaiting_more);
+        let awaiting_ids: Vec<&str> = awaiting.iter().map(|t| t.team_id.as_str()).collect();
+        assert_eq!(awaiting_ids, vec!["team-single-000", "team-sib-13"]);
+
+        // 2) Full offset pagination over `sess-single` MUST return all 205 rows with zero duplicates
+        // or skips across the identical-timestamp boundary.
+        let mut collected = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let (page, has_more) =
+                store.list_teams_filtered(Some("proj-1"), Some("sess-single"), None, offset, 100).unwrap();
+            assert!(!page.is_empty());
+            offset += page.len();
+            collected.extend(page.into_iter().map(|t| t.team_id));
+            if !has_more {
+                break;
+            }
+        }
+        assert_eq!(collected.len(), 205);
+        let unique: HashSet<&str> = collected.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 205, "pagination across >200 rows & ties must not duplicate or skip");
+        assert_eq!(collected.last().map(String::as_str), Some("team-single-000"));
+
+        // 3) Empty statuses filter returns empty cleanly.
+        let (empty, empty_more) = store.list_teams_filtered(Some("proj-1"), None, Some(&[]), 0, 50).unwrap();
+        assert!(empty.is_empty() && !empty_more);
     }
 }

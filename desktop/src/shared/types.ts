@@ -2493,8 +2493,10 @@ export interface WovraBridge {
   v2TeamList(options?: {
     project_id?: string;
     session_id?: string;
+    statuses?: V2TeamRunStatus[];
+    offset?: number;
     limit?: number;
-  }): Promise<{ teams: V2TeamRun[] }>;
+  }): Promise<{ teams: V2TeamRun[]; has_more?: boolean; next_offset?: number | null }>;
   v2TeamWorkerMessages(
     workerId: string,
     options?: { after_id?: number; limit?: number }

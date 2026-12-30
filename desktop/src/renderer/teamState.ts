@@ -118,6 +118,17 @@ export function loopPolicyLabel(policy: string): string {
   return LOOP_POLICY_META[policy as V2TeamLoopPolicy]?.shortLabel ?? policy;
 }
 
+export const NON_TERMINAL_TEAM_STATUSES: readonly V2TeamRunStatus[] = [
+  "planning",
+  "awaiting_auth",
+  "awaiting_approval",
+  "running",
+  "stopping",
+  "awaiting_user",
+  "awaiting_integration",
+  "paused",
+];
+
 export function isTeamActiveStatus(status: V2TeamRunStatus): boolean {
   return (
     status === "planning" ||
@@ -282,13 +293,19 @@ export function mergeTeamsSnapshot(
 }
 
 /**
- * Monotonically merges a `V2TeamWorker` into a worker list, preventing stale snapshots from
- * reverting a newer `stop_gen`, terminal state, or `updated_at_ms`.
+ * Monotonically merges a `V2TeamWorker` into a worker list, preventing stale snapshots or late
+ * command responses from reverting a newer `stop_gen`, terminal state, or `updated_at_ms`.
+ * On exact ties `(stop_gen, terminal, updated_at_ms, current_round, non-pending)`,
+ * `preferExistingOnTie` keeps the existing live worker intact.
  */
-export function upsertWorkerInList(list: V2TeamWorker[], incoming: V2TeamWorker): V2TeamWorker[] {
+export function upsertWorkerInList(
+  list: V2TeamWorker[],
+  incoming: V2TeamWorker,
+  preferExistingOnTie = false
+): V2TeamWorker[] {
   const idx = list.findIndex((w) => w.worker_id === incoming.worker_id);
   if (idx >= 0) {
-    if (!shouldReplaceWorker(list[idx], incoming)) return list;
+    if (!shouldReplaceWorker(list[idx], incoming, preferExistingOnTie)) return list;
     const next = [...list];
     next[idx] = incoming;
     return next;
@@ -325,9 +342,13 @@ export function mergeWorkersAdditive(
 }
 
 /**
- * Monotonically merges a `v2.team.get` worker snapshot against live worker updates so a late
- * detail response can never overwrite newer `team.worker.updated` events (including same-ms
- * `waiting` vs `running` cycles) or drop workers created after the detail request was issued.
+ * Monotonically merges a `v2.team.get` worker snapshot against live worker updates:
+ * - Preserves workers created after the detail request was issued (`seenSinceReqStart`).
+ * - On exact ties `(stop_gen, terminal, updated_at_ms, current_round, non-pending)`, ONLY defers
+ *   to existing memory when that worker received a live update AFTER this `team.get` started
+ *   (`seenSinceReqStart.has(worker_id)`). If NO live update arrived during the request (e.g. a
+ *   missed `paused` event after `stopping`, or reconciling after a stale command), this fresh
+ *   authoritative read wins!
  */
 export function mergeWorkersSnapshot(
   current: V2TeamWorker[],
@@ -346,8 +367,8 @@ export function mergeWorkersSnapshot(
     if (w.team_id !== opts.teamId) continue;
     incomingIds.add(w.worker_id);
     const cur = byId.get(w.worker_id);
-    // Snapshot merges ALWAYS prefer existing live state on ties (including waiting vs running).
-    if (!cur || shouldReplaceWorker(cur, w, true)) {
+    const sawUpdateDuringReq = Boolean(opts.seenSinceReqStart?.has(w.worker_id));
+    if (!cur || shouldReplaceWorker(cur, w, sawUpdateDuringReq)) {
       byId.set(w.worker_id, w);
     }
   }
@@ -369,6 +390,7 @@ export interface TeamStoreState {
   workersByTeam: Record<string, V2TeamWorker[]>;
   selection: { teamId: string | null; workerId: string | null };
   teamsTruncated: boolean;
+  teamsNextOffset: number | null;
 }
 
 export function initialTeamStoreState(projectId: string | null = null): TeamStoreState {
@@ -378,6 +400,7 @@ export function initialTeamStoreState(projectId: string | null = null): TeamStor
     workersByTeam: {},
     selection: { teamId: null, workerId: null },
     teamsTruncated: false,
+    teamsNextOffset: null,
   };
 }
 
@@ -391,6 +414,14 @@ export type TeamStoreAction =
       preserveIds?: ReadonlySet<string>;
       activeSessionId: string;
       truncated: boolean;
+      nextOffset?: number | null;
+    }
+  | {
+      type: "TEAMS_APPEND_PAGE";
+      projectId: string;
+      incoming: V2TeamRun[];
+      hasMore: boolean;
+      nextOffset: number | null;
     }
   | {
       type: "TEAM_UPSERT";
@@ -408,9 +439,16 @@ export type TeamStoreAction =
       seenSinceReqStart?: ReadonlySet<string>;
     }
   | {
-      type: "WORKER_UPSERT";
+      type: "WORKER_PUSH";
       projectId: string;
       worker: V2TeamWorker;
+      payloadProjectId?: string | null;
+    }
+  | {
+      type: "WORKER_CMD_RESPONSE";
+      projectId: string;
+      worker: V2TeamWorker;
+      seenSinceReqStart?: ReadonlySet<string>;
       payloadProjectId?: string | null;
     }
   | { type: "SELECT_TEAM"; teamId: string | null }
@@ -420,9 +458,9 @@ export type TeamStoreAction =
 
 /**
  * Single queue-ordered pure reducer for Team runs, Workers, and atomic `(teamId, workerId)`
- * selection (P1 #2 / orig P1 #6): eliminates stale render-time `teamsRef` reads so live pushes
- * arriving in the same batch as snapshots or immediately before worker events are NEVER dropped
- * or overwritten.
+ * selection: separates live pushes (`WORKER_PUSH`), command responses (`WORKER_CMD_RESPONSE`),
+ * and authoritative detail snapshots (`TEAM_DETAIL_SNAPSHOT`) so late responses never regress
+ * live pushes while fresh authoritative reads always reconcile missed events.
  */
 export function teamStoreReducer(
   state: TeamStoreState,
@@ -456,6 +494,31 @@ export function teamStoreReducer(
         teams: nextTeams,
         selection: nextSelection,
         teamsTruncated: action.truncated,
+        teamsNextOffset: action.nextOffset !== undefined ? action.nextOffset : null,
+      };
+    }
+
+    case "TEAMS_APPEND_PAGE": {
+      if (state.projectId !== action.projectId) return state;
+      const byId = new Map<string, V2TeamRun>();
+      for (const t of state.teams) {
+        if (t.project_id === action.projectId) byId.set(t.team_id, t);
+      }
+      for (const t of action.incoming) {
+        if (t.project_id !== action.projectId) continue;
+        const cur = byId.get(t.team_id);
+        if (!cur || shouldReplaceTeam(cur, t, true)) {
+          byId.set(t.team_id, t);
+        }
+      }
+      const nextTeams = [...byId.values()].sort(
+        (a, b) => b.created_at_ms - a.created_at_ms || a.team_id.localeCompare(b.team_id)
+      );
+      return {
+        ...state,
+        teams: nextTeams,
+        teamsTruncated: action.hasMore,
+        teamsNextOffset: action.hasMore ? action.nextOffset : null,
       };
     }
 
@@ -528,7 +591,7 @@ export function teamStoreReducer(
       };
     }
 
-    case "WORKER_UPSERT": {
+    case "WORKER_PUSH": {
       if (state.projectId !== action.projectId) return state;
       if (
         !isWorkerEventForActiveProject({
@@ -541,7 +604,43 @@ export function teamStoreReducer(
         return state;
       }
       const tid = action.worker.team_id;
-      const nextList = upsertWorkerInList(state.workersByTeam[tid] ?? [], action.worker);
+      // Live event stream pushes arrive in order, so same-ms transitions (e.g. waiting->running,
+      // stopping->paused) advance immediately.
+      const nextList = upsertWorkerInList(state.workersByTeam[tid] ?? [], action.worker, false);
+      const nextSelection =
+        state.selection.teamId === tid && !state.selection.workerId
+          ? { teamId: tid, workerId: action.worker.worker_id }
+          : state.selection;
+      return {
+        ...state,
+        workersByTeam: { ...state.workersByTeam, [tid]: nextList },
+        selection: nextSelection,
+      };
+    }
+
+    case "WORKER_CMD_RESPONSE": {
+      if (state.projectId !== action.projectId) return state;
+      if (
+        !isWorkerEventForActiveProject({
+          activeProjectId: state.projectId,
+          teams: state.teams,
+          workerTeamId: action.worker.team_id,
+          payloadProjectId: action.payloadProjectId ?? null,
+        })
+      ) {
+        return state;
+      }
+      const tid = action.worker.team_id;
+      // A command RPC response MUST NOT overwrite a same-order live update that arrived while the
+      // command was in-flight (or when `seenSinceReqStart` is not provided, fail closed on ties).
+      const sawNewerDuringCmd = action.seenSinceReqStart
+        ? action.seenSinceReqStart.has(action.worker.worker_id)
+        : true;
+      const nextList = upsertWorkerInList(
+        state.workersByTeam[tid] ?? [],
+        action.worker,
+        sawNewerDuringCmd
+      );
       const nextSelection =
         state.selection.teamId === tid && !state.selection.workerId
           ? { teamId: tid, workerId: action.worker.worker_id }
@@ -594,6 +693,137 @@ export function teamStoreReducer(
       };
     }
   }
+}
+
+export interface ProjectTeamsFetchResult {
+  teams: V2TeamRun[];
+  hasMore: boolean;
+  nextOffset: number | null;
+  supplementFailures: string[];
+}
+
+/**
+ * Loads the newest project team page AND, whenever the project has more than one page (>200 teams),
+ * pages through ALL non-terminal / actionable teams across the entire project (including
+ * `awaiting_integration`, `awaiting_auth`, `awaiting_approval`, `awaiting_user`, `running`,
+ * `planning`, `stopping`, `paused`), plus active-session history and approval-referenced teams.
+ * Guarantees that even the 201st+ team in a single session or a team in the 13th+ sibling session
+ * without any `v2_approvals` record is NEVER missed on cold start or session switch!
+ */
+export async function fetchProjectTeamsWithSupplement(opts: {
+  projectId: string;
+  activeSessionId?: string | null;
+  pendingApprovalTeamIds?: readonly string[];
+  listTeams: (args: {
+    project_id?: string;
+    session_id?: string;
+    statuses?: V2TeamRunStatus[];
+    offset?: number;
+    limit?: number;
+  }) => Promise<{ teams: V2TeamRun[]; has_more?: boolean; next_offset?: number | null }>;
+  getTeam: (teamId: string) => Promise<{ team: V2TeamRun }>;
+  pageSize?: number;
+  maxActionablePages?: number;
+}): Promise<ProjectTeamsFetchResult> {
+  const pageSize = Math.max(1, Math.min(200, opts.pageSize ?? 200));
+  const maxActionablePages = Math.max(1, opts.maxActionablePages ?? 50);
+
+  const page0 = await opts.listTeams({
+    project_id: opts.projectId,
+    offset: 0,
+    limit: pageSize,
+  });
+  const hasMore = Boolean(page0.has_more ?? page0.teams.length >= pageSize);
+  const nextOffset =
+    page0.next_offset !== undefined
+      ? page0.next_offset
+      : hasMore
+        ? page0.teams.length
+        : null;
+
+  const incoming: V2TeamRun[] = [];
+  const loadedIds = new Set<string>();
+  const addTeam = (t: V2TeamRun) => {
+    if (t.project_id === opts.projectId && !loadedIds.has(t.team_id)) {
+      loadedIds.add(t.team_id);
+      incoming.push(t);
+    }
+  };
+  for (const t of page0.teams) addTeam(t);
+
+  const supplementFailures: string[] = [];
+  const extraTasks: Promise<void>[] = [];
+
+  if (hasMore) {
+    // 1) Page through ALL non-terminal / actionable teams project-wide by status filter!
+    extraTasks.push(
+      (async () => {
+        let offset = 0;
+        let pages = 0;
+        while (pages < maxActionablePages) {
+          pages += 1;
+          const res = await opts.listTeams({
+            project_id: opts.projectId,
+            statuses: [...NON_TERMINAL_TEAM_STATUSES],
+            offset,
+            limit: pageSize,
+          });
+          for (const t of res.teams) addTeam(t);
+          const more = Boolean(res.has_more ?? res.teams.length >= pageSize);
+          if (!more || res.teams.length === 0) return;
+          const next = res.next_offset ?? offset + res.teams.length;
+          if (next <= offset) return;
+          offset = next;
+        }
+        supplementFailures.push(
+          `活跃/待处理团队超过 ${maxActionablePages * pageSize} 条自动补查上限`
+        );
+      })().catch((err) => {
+        supplementFailures.push(`全项目待处理/待发布团队补查失败：${describeTeamError(err)}`);
+      })
+    );
+
+    // 2) Supplement active session's newest page so session-local history is also ready.
+    if (opts.activeSessionId) {
+      const sid = opts.activeSessionId;
+      extraTasks.push(
+        opts
+          .listTeams({
+            project_id: opts.projectId,
+            session_id: sid,
+            offset: 0,
+            limit: pageSize,
+          })
+          .then((sessRes) => {
+            for (const t of sessRes.teams) addTeam(t);
+          })
+          .catch((err) => {
+            supplementFailures.push(`当前会话(${sid})补查失败：${describeTeamError(err)}`);
+          })
+      );
+    }
+  }
+
+  // 3) Defense-in-depth: fetch any approval-referenced team not yet loaded.
+  const pendingIds = new Set(opts.pendingApprovalTeamIds ?? []);
+  for (const tid of pendingIds) {
+    if (!loadedIds.has(tid)) {
+      extraTasks.push(
+        opts
+          .getTeam(tid)
+          .then((d) => addTeam(d.team))
+          .catch((err) => {
+            supplementFailures.push(`待审批团队(${tid})补查失败：${describeTeamError(err)}`);
+          })
+      );
+    }
+  }
+
+  if (extraTasks.length > 0) {
+    await Promise.all(extraTasks);
+  }
+
+  return { teams: incoming, hasMore, nextOffset, supplementFailures };
 }
 
 /**

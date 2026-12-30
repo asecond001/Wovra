@@ -2272,6 +2272,7 @@ impl TeamOrchestrator {
         }))
     }
 
+    #[allow(dead_code)]
     pub fn list_teams(
         &self,
         project_id: Option<&str>,
@@ -2279,6 +2280,20 @@ impl TeamOrchestrator {
         limit: usize,
     ) -> Result<Vec<TeamRun>, M1Error> {
         self.team_store.list_teams(project_id, session_id, limit)
+    }
+
+    pub fn list_teams_page(
+        &self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        statuses: Option<&[TeamRunStatus]>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<TeamRun>, bool, Option<usize>), M1Error> {
+        let (teams, has_more) =
+            self.team_store.list_teams_filtered(project_id, session_id, statuses, offset, limit)?;
+        let next_offset = has_more.then(|| offset.saturating_add(teams.len()));
+        Ok((teams, has_more, next_offset))
     }
 
     // ------------------------------------------------------------------ Worker Intervention

@@ -26,6 +26,7 @@ import {
   countReviewFindings,
   defaultTemplateEditorDraft,
   describeTeamError,
+  fetchProjectTeamsWithSupplement,
   filterMessagesForWorker,
   formatResolvedTargetKey,
   initialTeamStoreState,
@@ -323,7 +324,7 @@ test("P1 #6 & P2 #2: monotonic snapshot merging, live-event preservation, reconn
   });
   // Worker event has NO project_id, arriving in the exact same batch right after TEAM_UPSERT
   store = teamStoreReducer(store, {
-    type: "WORKER_UPSERT",
+    type: "WORKER_PUSH",
     projectId: "proj-1",
     worker: batchWorkerRunning,
     payloadProjectId: null,
@@ -365,8 +366,8 @@ test("P1 #6 & P2 #2: monotonic snapshot merging, live-event preservation, reconn
   const w1 = mockWorker({ worker_id: "w-1", team_id: "team-r3", status: "running", active_graph_id: "g-live", stop_gen: 0, current_round: 1, updated_at_ms: 8000, created_at_ms: 100 });
   const w2 = mockWorker({ worker_id: "w-2", team_id: "team-r3", status: "running", stop_gen: 0, current_round: 1, updated_at_ms: 8000, created_at_ms: 200 });
   r3Store = teamStoreReducer(r3Store, { type: "TEAM_UPSERT", projectId: "proj-1", team: tV5, selectTeam: true, selectWorkerId: "w-2" });
-  r3Store = teamStoreReducer(r3Store, { type: "WORKER_UPSERT", projectId: "proj-1", worker: w1 });
-  r3Store = teamStoreReducer(r3Store, { type: "WORKER_UPSERT", projectId: "proj-1", worker: w2 });
+  r3Store = teamStoreReducer(r3Store, { type: "WORKER_PUSH", projectId: "proj-1", worker: w1 });
+  r3Store = teamStoreReducer(r3Store, { type: "WORKER_PUSH", projectId: "proj-1", worker: w2 });
   // Late v4 create response containing ONLY [w1]
   r3Store = teamStoreReducer(r3Store, {
     type: "TEAM_UPSERT",
@@ -405,6 +406,113 @@ test("P1 #6 & P2 #2: monotonic snapshot merging, live-event preservation, reconn
   const w1After = r3Store.workersByTeam["team-r3"]?.find((w) => w.worker_id === "w-1");
   assert.equal(w1After?.status, "running");
   assert.equal(w1After?.active_graph_id, "g-live");
+
+  // Round 4 P1 #1a: Live push (`running/g-live`) -> late RPC command response (`waiting/null` at
+  // same stop_gen/ms/round, where live push arrived while cmd was in-flight) MUST NOT regress
+  // live state; AND a subsequent fresh authoritative `TEAM_DETAIL_SNAPSHOT` (with no live updates
+  // during the fresh read) MUST always reconcile same-order state!
+  let r4Store = initialTeamStoreState("proj-1");
+  r4Store = teamStoreReducer(r4Store, { type: "TEAM_UPSERT", projectId: "proj-1", team: tV5 });
+  const wRunningLive = mockWorker({
+    worker_id: "w-1",
+    team_id: "team-r3",
+    status: "running",
+    active_graph_id: "g-live",
+    stop_gen: 1,
+    current_round: 1,
+    updated_at_ms: 9000,
+  });
+  const wLateWaitingCmd = mockWorker({
+    worker_id: "w-1",
+    team_id: "team-r3",
+    status: "waiting",
+    active_graph_id: null,
+    stop_gen: 1,
+    current_round: 1,
+    updated_at_ms: 9000,
+  });
+  r4Store = teamStoreReducer(r4Store, {
+    type: "WORKER_PUSH",
+    projectId: "proj-1",
+    worker: wRunningLive,
+  });
+  // Late steer/pause RPC response whose `seenSinceReqStart` recorded the live push
+  r4Store = teamStoreReducer(r4Store, {
+    type: "WORKER_CMD_RESPONSE",
+    projectId: "proj-1",
+    worker: wLateWaitingCmd,
+    seenSinceReqStart: new Set(["w-1"]),
+  });
+  assert.equal(r4Store.workersByTeam["team-r3"]?.[0]?.status, "running");
+  assert.equal(r4Store.workersByTeam["team-r3"]?.[0]?.active_graph_id, "g-live");
+  // Even without `seenSinceReqStart`, untracked WORKER_CMD_RESPONSE fails closed on ties
+  r4Store = teamStoreReducer(r4Store, {
+    type: "WORKER_CMD_RESPONSE",
+    projectId: "proj-1",
+    worker: wLateWaitingCmd,
+  });
+  assert.equal(r4Store.workersByTeam["team-r3"]?.[0]?.status, "running");
+  assert.equal(r4Store.workersByTeam["team-r3"]?.[0]?.active_graph_id, "g-live");
+  // Fresh authoritative detail read (empty seenSinceReqStart) corrects same-order `waiting/null` back to `running/g-live`
+  let r4Reconcile = initialTeamStoreState("proj-1");
+  r4Reconcile = teamStoreReducer(r4Reconcile, { type: "TEAM_UPSERT", projectId: "proj-1", team: tV5 });
+  r4Reconcile = teamStoreReducer(r4Reconcile, {
+    type: "WORKER_CMD_RESPONSE",
+    projectId: "proj-1",
+    worker: wLateWaitingCmd,
+    seenSinceReqStart: new Set(),
+  });
+  assert.equal(r4Reconcile.workersByTeam["team-r3"]?.[0]?.status, "waiting");
+  r4Reconcile = teamStoreReducer(r4Reconcile, {
+    type: "TEAM_DETAIL_SNAPSHOT",
+    projectId: "proj-1",
+    team: tV5,
+    workers: [wRunningLive],
+    seenSinceReqStart: new Set(),
+  });
+  assert.equal(r4Reconcile.workersByTeam["team-r3"]?.[0]?.status, "running");
+  assert.equal(r4Reconcile.workersByTeam["team-r3"]?.[0]?.active_graph_id, "g-live");
+
+  // Round 4 P1 #1b: Received `stopping` -> dropped `paused` push -> fresh authoritative same-ms
+  // `TEAM_DETAIL_SNAPSHOT` (`paused`, same `stop_gen` & `updated_at_ms`, empty `seenSinceReqStart`)
+  // MUST advance state from `stopping` to `paused` so "继续 Worker" becomes available!
+  const wStopping = mockWorker({
+    worker_id: "w-1",
+    team_id: "team-r3",
+    status: "stopping",
+    active_graph_id: "g-live",
+    stop_gen: 2,
+    current_round: 1,
+    updated_at_ms: 9500,
+  });
+  const wPausedSameMs = mockWorker({
+    worker_id: "w-1",
+    team_id: "team-r3",
+    status: "paused",
+    active_graph_id: null,
+    stop_gen: 2,
+    current_round: 1,
+    updated_at_ms: 9500,
+  });
+  r4Store = teamStoreReducer(r4Store, {
+    type: "WORKER_PUSH",
+    projectId: "proj-1",
+    worker: wStopping,
+  });
+  assert.equal(r4Store.workersByTeam["team-r3"]?.[0]?.status, "stopping");
+  r4Store = teamStoreReducer(r4Store, {
+    type: "TEAM_DETAIL_SNAPSHOT",
+    projectId: "proj-1",
+    team: tV5,
+    workers: [wPausedSameMs],
+    seenSinceReqStart: new Set(),
+  });
+  assert.equal(
+    r4Store.workersByTeam["team-r3"]?.[0]?.status,
+    "paused",
+    "fresh authoritative detail snapshot with no concurrent live push MUST reconcile stopping -> paused at same ms/stop_gen"
+  );
+  assert.equal(r4Store.workersByTeam["team-r3"]?.[0]?.active_graph_id, null);
 
   // Round 3 P2 #1: Live message #6001 arriving during paginated history (at #5000 with hasMoreHistory=true)
   // MUST NOT advance historyCursorId past 5000, and unconsumed steer #12 still triggers incremental re-read!
@@ -454,12 +562,146 @@ test("P1 #6 & P2 #2: monotonic snapshot merging, live-event preservation, reconn
 
   // Foreign project worker event with no project_id is still rejected
   store = teamStoreReducer(store, {
-    type: "WORKER_UPSERT",
+    type: "WORKER_PUSH",
     projectId: "proj-1",
     worker: mockWorker({ worker_id: "w-foreign", team_id: "team-unknown-proj" }),
     payloadProjectId: null,
   });
   assert.equal(store.workersByTeam["team-unknown-proj"], undefined);
+});
+
+test("Round 4 P2 #2: status-filtered pagination discovers 201st single-session & 13th sibling awaiting_integration teams with zero approvals", async () => {
+  // Build 201 teams in ONE session (`sess-single`) where the oldest (#201) is `awaiting_integration`
+  // with NO `v2_approvals` record, PLUS 13 sibling sessions where the 13th sibling also holds an
+  // `awaiting_integration` team!
+  const allTeams: V2TeamRun[] = [];
+  allTeams.push(
+    mockTeam({
+      team_id: "team-single-201-awaiting",
+      project_id: "proj-1",
+      session_id: "sess-single",
+      status: "awaiting_integration",
+      approval_id: null,
+      created_at_ms: 1000,
+    })
+  );
+  for (let i = 1; i <= 200; i++) {
+    allTeams.push(
+      mockTeam({
+        team_id: `team-single-${String(i).padStart(3, "0")}`,
+        project_id: "proj-1",
+        session_id: "sess-single",
+        status: "completed",
+        created_at_ms: 2000 + i * 10,
+      })
+    );
+  }
+  for (let s = 1; s <= 13; s++) {
+    allTeams.push(
+      mockTeam({
+        team_id: `team-sib-${String(s).padStart(2, "0")}`,
+        project_id: "proj-1",
+        session_id: `sess-sib-${String(s).padStart(2, "0")}`,
+        status: s === 13 ? "awaiting_integration" : "completed",
+        approval_id: null,
+        created_at_ms: 500 - s,
+      })
+    );
+  }
+  const sortedDb = [...allTeams].sort(
+    (a, b) => b.created_at_ms - a.created_at_ms || a.team_id.localeCompare(b.team_id)
+  );
+
+  const fakeListTeams = async (args: {
+    project_id?: string;
+    session_id?: string;
+    statuses?: V2TeamRun["status"][];
+    offset?: number;
+    limit?: number;
+  }) => {
+    const filtered = sortedDb.filter((t) => {
+      if (args.project_id && t.project_id !== args.project_id) return false;
+      if (args.session_id && t.session_id !== args.session_id) return false;
+      if (args.statuses && !args.statuses.includes(t.status)) return false;
+      return true;
+    });
+    const offset = args.offset ?? 0;
+    const limit = Math.min(200, Math.max(1, args.limit ?? 50));
+    const slice = filtered.slice(offset, offset + limit);
+    const has_more = offset + slice.length < filtered.length;
+    return {
+      teams: slice,
+      has_more,
+      next_offset: has_more ? offset + slice.length : null,
+    };
+  };
+
+  const fetched = await fetchProjectTeamsWithSupplement({
+    projectId: "proj-1",
+    activeSessionId: "sess-single",
+    pendingApprovalTeamIds: [],
+    listTeams: fakeListTeams,
+    getTeam: async () => {
+      throw new Error("should not be needed when no pending approvals exist");
+    },
+    pageSize: 200,
+  });
+
+  assert.equal(fetched.supplementFailures.length, 0);
+  assert.equal(fetched.hasMore, true);
+  assert.equal(fetched.nextOffset, 200);
+  const fetchedIds = new Set(fetched.teams.map((t) => t.team_id));
+  assert.ok(
+    fetchedIds.has("team-single-201-awaiting"),
+    "201st single-session awaiting_integration team without v2_approvals MUST be discovered on cold start"
+  );
+  assert.ok(
+    fetchedIds.has("team-sib-13"),
+    "13th sibling session awaiting_integration team MUST be discovered on cold start"
+  );
+
+  // Reducer stores nextOffset and supports TEAMS_APPEND_PAGE all the way to the end of history
+  let store = initialTeamStoreState("proj-1");
+  store = teamStoreReducer(store, {
+    type: "TEAMS_SNAPSHOT",
+    projectId: "proj-1",
+    incoming: fetched.teams,
+    activeSessionId: "sess-single",
+    truncated: fetched.hasMore,
+    nextOffset: fetched.nextOffset,
+  });
+  assert.equal(store.teamsTruncated, true);
+  assert.equal(store.teamsNextOffset, 200);
+  const page2 = await fakeListTeams({ project_id: "proj-1", offset: store.teamsNextOffset!, limit: 200 });
+  store = teamStoreReducer(store, {
+    type: "TEAMS_APPEND_PAGE",
+    projectId: "proj-1",
+    incoming: page2.teams,
+    hasMore: page2.has_more,
+    nextOffset: page2.next_offset,
+  });
+  assert.equal(store.teamsTruncated, false);
+  assert.equal(store.teamsNextOffset, null);
+  assert.equal(store.teams.length, allTeams.length);
+
+  // IPC validator accepts statuses & offset and rejects invalid inputs
+  assert.deepEqual(
+    validate.v2TeamListArgs({
+      project_id: "proj-1",
+      statuses: ["awaiting_integration", "running"],
+      offset: 200,
+      limit: 200,
+    }),
+    {
+      project_id: "proj-1",
+      statuses: ["awaiting_integration", "running"],
+      offset: 200,
+      limit: 200,
+    }
+  );
+  assert.throws(() => validate.v2TeamListArgs({ statuses: [] }));
+  assert.throws(() => validate.v2TeamListArgs({ statuses: ["bogus_status"] }));
+  assert.throws(() => validate.v2TeamListArgs({ offset: -1 }));
 });
 
 test("P1 #7 & P1 #8: preserves manual old-team selection and isolates worker steer drafts & messages", () => {

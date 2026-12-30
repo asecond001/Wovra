@@ -40,6 +40,7 @@ export interface TeamWorkersDrawerProps {
   pairedRemote: boolean;
   teams: V2TeamRun[];
   teamsTruncated: boolean;
+  loadingMoreTeams: boolean;
   teamsError: string | null;
   teamsSupplementError: string | null;
   selectedTeamId: string | null;
@@ -57,6 +58,7 @@ export interface TeamWorkersDrawerProps {
   onSelectWorker: (workerId: string) => void;
   onRefreshTeam: (teamId: string) => Promise<void>;
   onRetryTeams: () => void;
+  onLoadMoreTeams: () => void;
   onRetryMessages: (workerId: string) => void;
   onLoadMoreMessages: (workerId: string) => void;
   onSteerWorker: (workerId: string, message: string) => Promise<boolean>;
@@ -74,6 +76,7 @@ export function TeamWorkersDrawer({
   pairedRemote,
   teams,
   teamsTruncated,
+  loadingMoreTeams,
   teamsError,
   teamsSupplementError,
   selectedTeamId,
@@ -91,6 +94,7 @@ export function TeamWorkersDrawer({
   onSelectWorker,
   onRefreshTeam,
   onRetryTeams,
+  onLoadMoreTeams,
   onRetryMessages,
   onLoadMoreMessages,
   onSteerWorker,
@@ -380,7 +384,18 @@ export function TeamWorkersDrawer({
 
         {teamsTruncated && (
           <div className="v2-muted-note" data-team-list-truncated="true">
-            项目协同记录超过 200 条上限：当前已加载项目最新 200 条、当前及近期会话补充记录与待审批引用团队；切换到更早历史会话时将自动补查该会话团队。
+            <span>
+              已加载最新历史及全项目全部进行中 / 待处理（含待批准发布）团队，仍有更早的已结束历史记录。
+            </span>{" "}
+            <button
+              type="button"
+              className="ghost v2-xs-btn"
+              data-action="team-load-more-history"
+              disabled={loadingMoreTeams}
+              onClick={onLoadMoreTeams}
+            >
+              {loadingMoreTeams ? "加载中…" : "加载更多历史"}
+            </button>
           </div>
         )}
 
