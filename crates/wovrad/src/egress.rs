@@ -408,6 +408,7 @@ impl EgressManager {
             r.engine.as_str(),
             &model,
             &r.attempt.attempt_id,
+            r.owner.as_ref().and_then(|o| o.team_id.as_deref()),
         )?;
         let units = budget_units(&model, approval.budget_usd);
         let version = PricingSchedule::default_frozen().pricing_version;
@@ -609,7 +610,7 @@ mod tests {
             attempt: AttemptIdentity { task_id: "worker-1".into(), attempt_id: attempt.into(), fence: 3 },
             engine,
             graph_id: "g".into(),
-            owner: Some(GraphOwner { project_id: "proj-default".into(), policy_version: 1 }),
+            owner: Some(GraphOwner { project_id: "proj-default".into(), policy_version: 1, team_id: None }),
             repo_path: repo.to_owned(),
             model: Some(
                 if engine == AgentEngineKind::Codex { "gpt-5.4" } else { "claude-sonnet-4-5" }.into(),
@@ -620,7 +621,11 @@ mod tests {
     /// The same for a project as it is now.
     fn request_of(p: &ProjectRecord, engine: AgentEngineKind, attempt: &str) -> EgressLaunchRequest {
         EgressLaunchRequest {
-            owner: Some(GraphOwner { project_id: p.project_id.clone(), policy_version: p.policy_version }),
+            owner: Some(GraphOwner {
+                project_id: p.project_id.clone(),
+                policy_version: p.policy_version,
+                team_id: None,
+            }),
             ..request(Path::new(&p.repo_path), engine, attempt)
         }
     }

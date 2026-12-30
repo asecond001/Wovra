@@ -220,7 +220,7 @@ pub struct AdoptedSessions {
 }
 
 /// The tables that make up the projects and conversations, each after those it refers to.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "v2_projects",
     "v2_sessions",
     "v2_session_switches",
@@ -231,6 +231,7 @@ const TABLES: [&str; 10] = [
     "v2_imported_turns",
     "v2_imported_blocks",
     "v2_imported_history",
+    "v2_team_worktrees",
 ];
 
 /// A database nobody else has open, until this is dropped.

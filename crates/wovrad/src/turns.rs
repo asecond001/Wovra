@@ -122,6 +122,13 @@ impl Drop for Closed<'_> {
     }
 }
 
+/// Outcome of [`TurnRunner::decide_detailed`]: separates pre-decision validation failures (which
+/// return `Err` and leave all state untouched) from post-decision graph start failures (#4).
+pub enum DecideOutcome {
+    Decided(ApprovalRecord),
+    StartFailed { approval: ApprovalRecord, error: M1Error },
+}
+
 impl TurnRunner {
     pub fn new(p: RunnerParts) -> Self {
         Self {
@@ -398,29 +405,56 @@ impl TurnRunner {
         done
     }
 
-    /// Stores the user's decision about a message or worker task and acts on it.
-    pub fn decide(self: &Arc<Self>, d: &ApprovalDecision) -> Result<ApprovalRecord, M1Error> {
+    /// Distinguishes pre-decision validation/staleness errors (`Err`) from post-decision M1 graph
+    /// start failures (`Ok(DecideOutcome::StartFailed)`) so team orchestration ONLY notifies
+    /// `on_approval_start_failed` when an actual committed approval failed to launch (#4).
+    /// For team-originated approvals (`approval.team_id.is_some()`), graph launch is coordinated
+    /// by `TeamOrchestrator` so unbound `intent` graphs can NEVER be started prematurely (#2).
+    pub fn decide_detailed(self: &Arc<Self>, d: &ApprovalDecision) -> Result<DecideOutcome, M1Error> {
         let approval = self.store.decide_approval(d)?;
         self.announce_approval(&approval);
+        if approval.team_id.is_some() || approval.team_execution_id.is_some() {
+            return Ok(DecideOutcome::Decided(approval));
+        }
         if let Some(id) = &approval.turn_id {
             if let Some(turn) = self.store.find_turn(id)? {
                 self.announce(&turn);
                 self.pump(&turn.session_id);
             }
         } else if let Some(graph) = &approval.graph_id {
+            // Round-9 #1: Defense-in-depth — NEVER route a team-owned M1 graph through the ordinary
+            // non-team `start_graph`/`discard_node` path even if `v2_approvals.team_id` was cleared!
+            match self.m1.get_graph(graph) {
+                Ok(g) if g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_some() => {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_APPROVAL_BINDING_MISMATCH: approval {} targets team-owned graph {graph:?} without valid team binding",
+                            approval.approval_id
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.code() == ErrorCode::NotFound => {}
+                Err(e) => return Err(e),
+            }
             if d.approve {
                 // Approved under this policy. If it changes before the start, that is refused.
                 let owner = GraphOwner {
                     project_id: approval.project_id.clone(),
                     policy_version: approval.policy_version,
+                    team_id: approval.team_id.clone(),
                 };
-                self.m1.set_graph_owner(graph, &owner)?;
-                self.m1.start_graph(graph)?;
+                if let Err(error) =
+                    self.m1.set_graph_owner(graph, &owner).and_then(|()| self.m1.start_graph(graph))
+                {
+                    return Ok(DecideOutcome::StartFailed { approval, error });
+                }
             } else {
                 self.m1.discard_node(graph, NODE)?;
             }
         }
-        Ok(approval)
+        Ok(DecideOutcome::Decided(approval))
     }
 
     /// Changes the policy of a project with `change` and looks again at its messages. Also says
@@ -519,6 +553,7 @@ impl TurnRunner {
                 owner: Some(GraphOwner {
                     project_id: l.project.project_id.clone(),
                     policy_version: l.project.policy_version,
+                    team_id: None,
                 }),
             },
         )?;

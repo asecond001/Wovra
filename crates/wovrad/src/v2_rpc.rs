@@ -24,7 +24,12 @@ use crate::{
     provider_auth::ProviderAuthManager,
     pty_manager::PtyManager,
     role::DaemonRoleMode,
-    turns::{RunnerParts, TurnRunner},
+    team_orchestrator::{
+        CreateTeamInput, PlanParseInput, RoleBindingInput, SaveTemplateRequest, TeamOrchestrator,
+        TeamOrchestratorParts, UserDecisionKind,
+    },
+    team_store::{PendingInputAction, TeamStore},
+    turns::{DecideOutcome, RunnerParts, TurnRunner},
     v2_store::{
         ApprovalDecision, ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, NewHandoff,
         NewProjectInput, NewSessionInput, PatchField, ProjectRecord, RuntimeSwitch, SessionRecord,
@@ -75,6 +80,21 @@ pub fn is_slow(method: &str) -> bool {
                 | "v2.import.scan"
                 | "v2.import.preview"
                 | "v2.import.execute"
+                | "v2.team.templates.list"
+                | "v2.team.templates.save"
+                | "v2.team.templates.delete"
+                | "v2.team.plan.parse"
+                | "v2.team.create"
+                | "v2.team.get"
+                | "v2.team.list"
+                | "v2.team.worker.messages"
+                | "v2.team.worker.steer"
+                | "v2.team.worker.pause"
+                | "v2.team.worker.discard"
+                | "v2.team.user_decision"
+                | "v2.team.approve_integration"
+                | "v2.team.cancel"
+                | "v2.team.resume"
         )
 }
 
@@ -84,6 +104,8 @@ const SWITCH_ATTEMPTS: usize = 4;
 /// What the manager works with, made by the daemon.
 pub struct Parts {
     pub store: Arc<V2Store>,
+    pub team_store: Arc<TeamStore>,
+    pub team_worktree_root: PathBuf,
     pub events: Arc<EventBus>,
     pub client: Arc<WovraClient>,
     pub m1: Option<Arc<M1Engine>>,
@@ -92,6 +114,7 @@ pub struct Parts {
     pub egress: Option<Arc<EgressManager>>,
     pub role_mode: DaemonRoleMode,
     pub account: String,
+    pub publisher_id: String,
     pub workspace_dir: Option<PathBuf>,
     pub onboarding: Arc<OnboardingManager>,
 }
@@ -108,6 +131,8 @@ pub struct V2Manager {
     m1: Option<Arc<M1Engine>>,
     /// Answers messages here. `None` where the Home is another computer.
     turns: Option<Arc<TurnRunner>>,
+    /// Multi-agent team orchestrator. `None` where the Home is another computer.
+    teams: Option<Arc<TeamOrchestrator>>,
     /// Opens tunnels and brokers, and keeps them open for as long as the daemon runs.
     egress: Option<Arc<EgressManager>>,
     /// The memory revision waiting handoffs were last compared with.
@@ -132,6 +157,19 @@ impl V2Manager {
                 workspace_dir: p.workspace_dir.clone(),
             }))
         });
+        let teams = p.m1.as_ref().map(|m1| {
+            Arc::new(TeamOrchestrator::new(TeamOrchestratorParts {
+                team_store: Arc::clone(&p.team_store),
+                v2_store: Arc::clone(&p.store),
+                events: Arc::clone(&p.events),
+                m1: Arc::clone(m1),
+                providers: Arc::clone(&p.providers),
+                catalog: Arc::clone(&catalog),
+                egress: p.egress.clone(),
+                worktree_root: p.team_worktree_root,
+                publisher_id: p.publisher_id,
+            }))
+        });
         Self {
             onboarding: p.onboarding,
             pty: Arc::new(PtyManager::new(Arc::clone(&p.events))),
@@ -143,6 +181,7 @@ impl V2Manager {
             client: p.client,
             m1: p.m1,
             turns,
+            teams,
             egress: p.egress,
             memory_seen: std::sync::Mutex::default(),
             role_mode: p.role_mode,
@@ -154,15 +193,105 @@ impl V2Manager {
         &self.onboarding
     }
 
-    /// Goes on with messages from before a restart, once the engine has done the same.
+    /// Returns ALL graph IDs owned by multi-agent teams so startup recovery isolates them from
+    /// generic `M1Engine::resume_accepted_graphs` until team stopping/approval reconciliation finishes (#2, #9).
+    pub fn team_graph_ids(&self) -> Result<std::collections::HashSet<String>, M1Error> {
+        let mut ids = self.store.list_all_team_approval_graph_ids()?;
+        if let Some(t) = &self.teams {
+            ids.extend(t.all_known_graph_ids()?);
+        }
+        Ok(ids)
+    }
+
+    /// Rejects direct `m1.graph.*` write RPCs targeting any persistently team-owned graph (#2, #3):
+    /// 1. Checks `m1_graph.owner.team_id` (stamped atomically inside M1's insert tx — zero window!).
+    /// 2. Checks `v2_approvals` team ownership AND `TeamStore` (`team_graphs` / `team_executions` /
+    ///    `team_workers`), FAILING CLOSED by propagating ANY database read error (never `.unwrap_or(false)`!).
+    pub fn ensure_not_team_graph_for_direct_write(
+        &self,
+        engine: &M1Engine,
+        graph_id: &str,
+    ) -> Result<(), M1Error> {
+        match engine.get_graph(graph_id) {
+            Ok(g) if g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_some() => {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "ERR_TEAM_GRAPH_MANAGED: graph {graph_id:?} is managed by TeamOrchestrator; use v2.team.* RPCs instead of direct m1.graph.* write methods"
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.code() == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let approval_team = self.store.is_team_approval_graph(graph_id)?;
+        let store_team = match &self.teams {
+            Some(t) => t.is_team_graph(graph_id)?,
+            None => false,
+        };
+        if approval_team || store_team {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_TEAM_GRAPH_MANAGED: graph {graph_id:?} is managed by TeamOrchestrator; use v2.team.* RPCs instead of direct m1.graph.* write methods"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Goes on with messages and multi-agent teams from before a restart, once non-team graphs have resumed.
     pub fn resume_turns(&self) -> Result<(), M1Error> {
+        let _ = self.resume_turns_and_teams()?;
+        Ok(())
+    }
+
+    /// Resumes turns and reconciles/resumes multi-agent teams, returning accepted team graph IDs started (#2).
+    pub fn resume_turns_and_teams(&self) -> Result<Vec<String>, M1Error> {
         self.onboarding.start();
-        self.turns.as_ref().map_or(Ok(()), TurnRunner::resume)
+        self.turns.as_ref().map_or(Ok(()), TurnRunner::resume)?;
+        self.teams.as_ref().map_or(Ok(Vec::new()), TeamOrchestrator::resume)
+    }
+
+    pub fn active_team_blockers(&self) -> Result<Vec<Value>, M1Error> {
+        self.teams.as_ref().map_or(Ok(Vec::new()), |t| t.active_update_blockers())
+    }
+
+    pub fn set_team_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
+        if let Some(t) = &self.teams {
+            t.set_stage_hook_for_test(hook);
+        }
+    }
+
+    pub fn inject_team_stop_timeout_once_for_test(&self, enabled: bool) {
+        if let Some(t) = &self.teams {
+            t.inject_stop_timeout_once_for_test(enabled);
+        }
+    }
+
+    pub fn inject_team_publish_git_signal_once_for_test(&self, enabled: bool) {
+        if let Some(t) = &self.teams {
+            t.inject_publish_git_signal_once_for_test(enabled);
+        }
+    }
+
+    pub fn enable_team_start_graph_tracking_for_test(&self, enabled: bool) {
+        if let Some(t) = &self.teams {
+            t.enable_start_graph_tracking_for_test(enabled);
+        }
+    }
+
+    pub fn team_start_graph_count_for_test(&self, graph_id: &str) -> u64 {
+        self.teams.as_ref().map_or(0, |t| t.start_graph_call_count_for_test(graph_id))
     }
 
     pub fn shutdown(&self) {
         self.onboarding.shutdown();
         if let Some(t) = &self.turns {
+            t.close();
+        }
+        if let Some(t) = &self.teams {
             t.close();
         }
         self.pty.shutdown_all();
@@ -410,6 +539,11 @@ impl V2Manager {
         self.m1.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no workspace engine"))
     }
 
+    fn team_orchestrator(&self, method: &str) -> Result<&Arc<TeamOrchestrator>, M1Error> {
+        self.role_mode.check_local_home(method)?;
+        self.teams.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no team orchestrator"))
+    }
+
     /// Changes what a session runs with. The handoff is written for exactly the state that is
     /// replaced; if that changes meanwhile, everything is prepared again.
     fn switch_runtime(
@@ -603,6 +737,24 @@ impl V2Manager {
             }
             "v2.project.update" => {
                 let a: UpdateProjectArgs = parse_args(params)?;
+                // #13: Hold project pre-lock (`project_lock -> team_lock -> repo_lock`) across
+                // policy update write AND team freeze so `approve_integration` can NEVER interleave
+                // between its final policy check and `git update-ref --stdin`!
+                let proj_lock = self.teams.as_ref().map(|t| t.project_lock(&a.project_id));
+                let _proj_guard = proj_lock.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+
+                let before_proj = self.store.get_project(&a.project_id)?;
+                let before = before_proj.policy_version;
+                let policy_would_change = a.sensitivity.is_some_and(|s| s != before_proj.sensitivity)
+                    || a.subscription_mode.is_some_and(|m| m != before_proj.subscription_mode)
+                    || a.archived.is_some_and(|ar| ar != before_proj.archived);
+                // #11: Refuse policy changes while ANY team under this project holds an unresolved
+                // `pending_merge` (including dirty-tree frozen state) so reconciliation can NEVER
+                // deadlock on a policy_version mismatch!
+                if policy_would_change && let Some(teams) = &self.teams {
+                    teams.ensure_no_pending_publish_for_policy_change(&a.project_id)?;
+                }
+
                 let patch = UpdateProjectInput {
                     name: a.name,
                     sensitivity: a.sensitivity,
@@ -624,7 +776,6 @@ impl V2Manager {
                     Some(e) if restricts => Some(e.close_project(&a.project_id)?),
                     _ => None,
                 };
-                let before = self.store.get_project(&a.project_id)?.policy_version;
                 let change = || {
                     let project = self.store.update_project(&a.project_id, patch)?;
                     drop(closed);
@@ -635,6 +786,13 @@ impl V2Manager {
                     None => (change()?, 0),
                 };
                 if before != project.policy_version {
+                    if let Some(teams) = &self.teams {
+                        teams.on_project_policy_changed(
+                            &project.project_id,
+                            project.policy_version,
+                            project.is_strict(),
+                        );
+                    }
                     self.events.emit("approval.changed", json!({ "project_id": project.project_id }));
                 }
                 self.events.emit(
@@ -645,7 +803,14 @@ impl V2Manager {
             }
             "v2.project.remove" => {
                 let a: ProjectIdArgs = parse_args(params)?;
+                // #14: Hold project pre-lock and REFUSE deleting a project while any team holds an
+                // unreconciled `pending_merge` publish intent so restart reconciliation never loses repo binding!
+                let proj_lock = self.teams.as_ref().map(|t| t.project_lock(&a.project_id));
+                let _proj_guard = proj_lock.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
                 let project = self.store.get_project(&a.project_id)?;
+                if let Some(teams) = &self.teams {
+                    teams.on_project_removed(&a.project_id)?;
+                }
                 let sessions = self.store.list_sessions(Some(&a.project_id), true)?;
                 // Both stay closed until the project is gone.
                 let _stopped = self.turns.as_ref().map(|t| t.close_sessions(&sessions)).transpose()?;
@@ -863,10 +1028,62 @@ impl V2Manager {
             // Only a person at this computer gets here: `call` has checked for a user session.
             "v2.approval.decide" => {
                 let d: ApprovalDecision = parse_args(params)?;
-                self.engine(method)?;
+                let engine = self.engine(method)?;
                 let turns =
                     self.turns.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no engine"))?;
-                Ok(json!({ "approval": turns.decide(&d)? }))
+
+                // Round-9 #1: Cross-check M1 graph owner, TeamStore registration, and approval
+                // execution binding BEFORE mutating `v2_approvals` or touching M1! Any mismatched
+                // team approval (including tampered `team_id = NULL`, wrong `team_id`, or wrong
+                // `team_execution_id`) is hard-rejected BEFORE `decide_approval` and can NEVER fall
+                // through into ordinary non-team `start_graph`/`discard_node`!
+                let (existing_approval, _) = self.store.approval_body(&d.approval_id)?;
+                let graph_team_owned = if let Some(gid) = existing_approval.graph_id.as_deref() {
+                    let m1_team = match engine.get_graph(gid) {
+                        Ok(g) => g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_some(),
+                        Err(e) if e.code() == ErrorCode::NotFound => false,
+                        Err(e) => return Err(e),
+                    };
+                    let store_team = match &self.teams {
+                        Some(t) => t.is_team_graph(gid)?,
+                        None => false,
+                    };
+                    m1_team || store_team
+                } else {
+                    false
+                };
+                let is_team_related = existing_approval.team_id.is_some()
+                    || existing_approval.team_execution_id.is_some()
+                    || graph_team_owned;
+                if is_team_related {
+                    let teams = self.teams.as_ref().ok_or_else(|| {
+                        M1Error::new(
+                            ErrorCode::PolicyDenied,
+                            "ERR_APPROVAL_BINDING_MISMATCH: team orchestrator unavailable for team approval",
+                        )
+                    })?;
+                    teams.validate_team_approval_before_decide(&d.approval_id)?;
+                }
+
+                // #2 & #4: Pre-decision validation/staleness errors return `Err` without touching
+                // any team; team-originated approvals hand off coordinated graph launch to
+                // `TeamOrchestrator::on_approval_decided` so unbound `intent` graphs NEVER start early!
+                match turns.decide_detailed(&d)? {
+                    DecideOutcome::Decided(approval) => {
+                        if (is_team_related || approval.team_id.is_some())
+                            && let Some(teams) = &self.teams
+                        {
+                            teams.on_approval_decided(&approval, d.approve)?;
+                        }
+                        Ok(json!({ "approval": approval }))
+                    }
+                    DecideOutcome::StartFailed { approval, error } => {
+                        if let Some(teams) = &self.teams {
+                            teams.on_approval_start_failed(&approval, &error.to_string());
+                        }
+                        Err(error)
+                    }
+                }
             }
 
             // ---------------------------------------------------------- Work in a project
@@ -1097,13 +1314,127 @@ impl V2Manager {
                 done
             }
 
+            // ---------------------------------------------------------- Multi-Agent Teams
+            "v2.team.templates.list" => {
+                let a: TeamTemplatesListArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                Ok(json!({ "templates": orch.list_templates(a.project_id.as_deref())? }))
+            }
+            "v2.team.templates.save" => {
+                let a: TeamTemplateSaveArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let tpl = orch.save_template(SaveTemplateRequest {
+                    template_id: a.template_id,
+                    project_id: a.project_id,
+                    name: a.name,
+                    description: a.description.unwrap_or_default(),
+                    role_bindings: a.role_bindings,
+                    loop_policy: a.loop_policy,
+                    max_review_rounds: a.max_review_rounds,
+                })?;
+                Ok(json!({ "template": tpl }))
+            }
+            "v2.team.templates.delete" => {
+                let a: TeamTemplateDeleteArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let deleted = orch.delete_template(&a.template_id, &a.project_id)?;
+                Ok(json!({ "template_id": a.template_id, "deleted": deleted }))
+            }
+            "v2.team.plan.parse" => {
+                let a: PlanParseInput = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                Ok(serde_json::to_value(orch.parse_plan(&a)?)?)
+            }
+            "v2.team.create" => {
+                let a: CreateTeamInput = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.create_team(a)
+            }
+            "v2.team.get" => {
+                let a: TeamIdArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.get_team(&a.team_id)
+            }
+            "v2.team.list" => {
+                let a: TeamListArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let teams =
+                    orch.list_teams(a.project_id.as_deref(), a.session_id.as_deref(), a.limit.unwrap_or(50))?;
+                Ok(json!({ "teams": teams }))
+            }
+            "v2.team.worker.messages" => {
+                let a: TeamWorkerMessagesArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let messages = orch.list_worker_messages(&a.worker_id, a.after_id, a.limit.unwrap_or(200))?;
+                Ok(json!({ "worker_id": a.worker_id, "messages": messages }))
+            }
+            "v2.team.worker.steer" => {
+                let a: TeamWorkerSteerArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.steer_worker(&a.worker_id, &a.message)
+            }
+            "v2.team.worker.pause" => {
+                let a: TeamWorkerPauseArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let worker = orch.pause_worker(&a.worker_id, a.resume)?;
+                Ok(json!({ "worker": worker }))
+            }
+            "v2.team.worker.discard" => {
+                let a: TeamWorkerDiscardArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.discard_worker(&a.worker_id, a.reason.as_deref())
+            }
+            "v2.team.user_decision" => {
+                let a: TeamUserDecisionArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let team =
+                    orch.user_decision(&a.team_id, a.decision, a.feature_id.as_deref(), a.note.as_deref())?;
+                Ok(json!({ "team": team }))
+            }
+            "v2.team.integration.diff" => {
+                let a: TeamIntegrationDiffArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.get_integration_diff(
+                    &a.team_id,
+                    &a.candidate_sha,
+                    a.offset.unwrap_or(0),
+                    a.limit.unwrap_or(64 * 1024),
+                )
+            }
+            "v2.team.approve_integration" => {
+                let a: TeamApproveIntegrationArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.approve_integration(
+                    &a.team_id,
+                    &a.candidate_sha,
+                    &a.expected_target_sha,
+                    &a.test_digest,
+                    a.policy_version,
+                )
+            }
+            "v2.team.cancel" => {
+                let a: TeamCancelArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                let team = orch.cancel_team(&a.team_id, a.reason.as_deref())?;
+                Ok(json!({ "team": team }))
+            }
+            "v2.team.resume" => {
+                let a: TeamResumeArgs = parse_args(params)?;
+                let orch = self.team_orchestrator(method)?;
+                orch.resume_team(&a.team_id, a.role_bindings, a.pending_input_action)
+            }
+
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
         }
     }
 }
 
 fn owner_of(project: &ProjectRecord) -> GraphOwner {
-    GraphOwner { project_id: project.project_id.clone(), policy_version: project.policy_version }
+    GraphOwner {
+        project_id: project.project_id.clone(),
+        policy_version: project.policy_version,
+        team_id: None,
+    }
 }
 
 pub(crate) fn parse_args<T: DeserializeOwned>(params: &str) -> Result<T, M1Error> {
@@ -1470,4 +1801,134 @@ struct PtyIdArgs {
     pty_id: String,
     #[serde(default)]
     project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamTemplatesListArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamTemplateSaveArgs {
+    #[serde(default)]
+    template_id: Option<String>,
+    project_id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    role_bindings: std::collections::BTreeMap<String, RoleBindingInput>,
+    #[serde(default)]
+    loop_policy: Option<String>,
+    #[serde(default)]
+    max_review_rounds: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamTemplateDeleteArgs {
+    template_id: String,
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamIdArgs {
+    team_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamListArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerMessagesArgs {
+    worker_id: String,
+    #[serde(default)]
+    after_id: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerSteerArgs {
+    worker_id: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerPauseArgs {
+    worker_id: String,
+    #[serde(default)]
+    resume: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamWorkerDiscardArgs {
+    worker_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamUserDecisionArgs {
+    team_id: String,
+    decision: UserDecisionKind,
+    #[serde(default)]
+    feature_id: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamIntegrationDiffArgs {
+    team_id: String,
+    candidate_sha: String,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamApproveIntegrationArgs {
+    team_id: String,
+    candidate_sha: String,
+    expected_target_sha: String,
+    test_digest: String,
+    policy_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamResumeArgs {
+    team_id: String,
+    #[serde(default)]
+    role_bindings: Option<std::collections::BTreeMap<String, RoleBindingInput>>,
+    #[serde(default)]
+    pending_input_action: Option<PendingInputAction>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamCancelArgs {
+    team_id: String,
+    #[serde(default)]
+    reason: Option<String>,
 }

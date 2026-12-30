@@ -2484,7 +2484,10 @@ mod tests {
         w.talk("s1", &app, 0..5);
         w.import_all();
         assert!(s.ask_again_after_import("t1").unwrap().is_none());
-        assert_eq!(s.use_approval(&d.project_id, "g1", &d.harness, &d.model, "x").unwrap().state, "used");
+        assert_eq!(
+            s.use_approval(&d.project_id, "g1", &d.harness, &d.model, "x", None).unwrap().state,
+            "used"
+        );
     }
 
     #[test]

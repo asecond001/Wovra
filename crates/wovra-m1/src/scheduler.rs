@@ -241,11 +241,20 @@ impl M1Engine {
     /// Continues every graph whose start was accepted before a restart. One that cannot
     /// continue says so in its `last_error` and holds up neither the others nor the daemon.
     pub fn resume_accepted_graphs(self: &Arc<Self>) -> Result<Vec<String>> {
+        self.resume_accepted_graphs_where(|_| true)
+    }
+
+    /// Continues accepted graphs matching `allow`, letting higher-level orchestrators isolate
+    /// team-owned graphs until their own stopping/approval state has been reconciled (#2).
+    pub fn resume_accepted_graphs_where<F>(self: &Arc<Self>, mut allow: F) -> Result<Vec<String>>
+    where
+        F: FnMut(&TaskGraph) -> bool,
+    {
         let ids = store::resumable_ids(&self.db())?;
         let mut resumed = Vec::new();
         for id in ids {
             let g = self.get_graph(&id)?;
-            if !self.is_bound(&g) || graph::select_ready(&g).is_empty() {
+            if !allow(&g) || !self.is_bound(&g) || graph::select_ready(&g).is_empty() {
                 continue;
             }
             match self.start_graph(&id) {

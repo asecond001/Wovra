@@ -27,6 +27,8 @@ mod redaction;
 mod role;
 mod shared_sessions;
 mod task_gate;
+mod team_orchestrator;
+mod team_store;
 mod transport;
 mod turns;
 mod v2_rpc;
@@ -72,7 +74,7 @@ use wovra_client::{
 use wovra_m1::{
     AdapterSettings, AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error,
     RunLimits, WorkspaceGuard,
-    util::{sha256_hex, validate_id},
+    util::{ensure_private_dir, sha256_hex, validate_id},
 };
 use wovra_store::{StoreError, replica_origin};
 
@@ -401,6 +403,8 @@ impl DaemonState {
         let v2_store =
             Arc::new(v2_store::V2Store::open_bound(&state_root, &binding, workspace_dir.as_deref())?);
         let private_dir = binding.workbench_dir(&state_root);
+        let team_store = Arc::new(team_store::TeamStore::open_bound(&state_root, &binding)?);
+        let team_worktree_root = private_dir.join("team-worktrees");
         let remote_home = Arc::new(home_relay::RemoteHome::new(
             Arc::clone(&v2_store),
             config.remote_home_identity,
@@ -477,8 +481,13 @@ impl DaemonState {
             secret_key: onboarding::secret_key(&private_dir),
             default_directory: private_dir.join("account-directory"),
         }));
+        let publisher_id =
+            load_or_create_publisher_id(&private_dir, role.home_id().unwrap_or("paired-remote"))?;
         let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
             store: Arc::clone(&v2_store),
+            team_store,
+            team_worktree_root,
+            publisher_id,
             events: Arc::clone(&events),
             client: Arc::clone(&client),
             m1: m1.clone(),
@@ -560,6 +569,22 @@ impl DaemonState {
     /// Test-only helper to inject a pause hook inside `v2.home.revoke_device` right before the initial CAS transaction.
     pub fn set_onboarding_revoke_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
         self.v2.onboarding().set_revoke_stage_hook_for_test(hook);
+    }
+
+    /// Test-only helper to inject a deterministic stage hook in `TeamOrchestrator` (`before_git_cas`,
+    /// `after_git_cas`, `after_bundle_landed`, `after_model_completed`, `during_combo_test`).
+    pub fn set_team_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
+        self.v2.set_team_stage_hook_for_test(hook);
+    }
+
+    /// Test-only helper to inject a one-shot `StopTimeout` during two-phase worker stop (#2).
+    pub fn inject_team_stop_timeout_once_for_test(&self, enabled: bool) {
+        self.v2.inject_team_stop_timeout_once_for_test(enabled);
+    }
+
+    /// Test-only helper to simulate abnormal signal exit (`code=None`) on `git update-ref --stdin` (Round-8 #5).
+    pub fn inject_team_publish_git_signal_once_for_test(&self, enabled: bool) {
+        self.v2.inject_team_publish_git_signal_once_for_test(enabled);
     }
 
     fn next_conn_id(&self) -> u64 {
@@ -681,6 +706,7 @@ impl DaemonState {
             })
             .collect();
         active.extend(m3_blockers);
+        active.extend(self.v2.active_team_blockers()?);
         Ok(active)
     }
 
@@ -863,10 +889,35 @@ impl DaemonState {
         self.m2.stop_if_running().await;
     }
 
+    /// Unified daemon startup recovery (#2, #9):
+    /// 1. Resumes ONLY non-team accepted graphs in `M1Engine` using PERSISTENT ownership
+    ///    (`TeamStore` + `V2Store` IDs, NEVER title prefix!) so ordinary user graphs titled `team:...`
+    ///    still resume normally while genuine team graphs wait for team reconciliation!
+    /// 2. Resumes single-turn runners and reconciles/resumes multi-agent teams via the single team gate.
+    pub fn resume_on_startup(&self) -> Result<Vec<String>, M1Error> {
+        let mut resumed = Vec::new();
+        if let Some(engine) = self.engine() {
+            let team_gids = self.v2.team_graph_ids()?;
+            resumed.extend(engine.resume_accepted_graphs_where(|g| {
+                g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_none() && !team_gids.contains(&g.id)
+            })?);
+        }
+        resumed.extend(self.v2.resume_turns_and_teams()?);
+        Ok(resumed)
+    }
+
     /// Goes on with messages that were waiting for an engine when the daemon stopped. Call it
     /// after the engine has taken up its accepted graphs.
     pub fn resume_turns(&self) -> Result<(), M1Error> {
         self.v2.resume_turns()
+    }
+
+    pub fn enable_team_start_graph_tracking_for_test(&self, enabled: bool) {
+        self.v2.enable_team_start_graph_tracking_for_test(enabled);
+    }
+
+    pub fn team_start_graph_count_for_test(&self, graph_id: &str) -> u64 {
+        self.v2.team_start_graph_count_for_test(graph_id)
     }
 
     pub fn shutdown_v2(&self) {
@@ -994,10 +1045,15 @@ impl DaemonState {
         };
         let v2 = Arc::clone(&self.v2);
         let done = tokio::task::spawn_blocking(move || {
-            let value =
-                m1_rpc::call(&m1, &session, &method, &params, &|graph| v2.check_start(&m1, graph), &|| {
-                    v2.workspace_owner()
-                });
+            let value = m1_rpc::call(
+                &m1,
+                &session,
+                &method,
+                &params,
+                &|graph| v2.check_start(&m1, graph),
+                &|graph| v2.ensure_not_team_graph_for_direct_write(&m1, graph),
+                &|| v2.workspace_owner(),
+            );
             // Also after an error: part of it may have been done.
             if method.starts_with("m1.memory.") {
                 v2.memory_changed(&session);
@@ -1548,6 +1604,46 @@ fn to_proto_next(next: ClientNext) -> NextResponse {
             NextResponse { kind: NextKind::OutdatedHome as i32, ..Default::default() }
         }
     }
+}
+
+/// Loads or atomically creates a persistent per-device identity under the workbench directory so
+/// `publisher_id` binds to a real device identity (`device-<hex>@home-<home_id>`) rather than a
+/// deterministic hash of `(account, workspace)` alone (ADR-002 §1.6).
+fn load_or_create_publisher_id(workbench_dir: &Path, home_id: &str) -> Result<String, M1Error> {
+    ensure_private_dir(workbench_dir)?;
+    let path = workbench_dir.join("publisher_device_id");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(format!("device-{}@{home_id}", trimmed.to_ascii_lowercase()));
+        }
+    }
+    let bytes = wovra_net::pki::random_bytes(16).map_err(|e| {
+        M1Error::new(ErrorCode::Internal, format!("cannot generate publisher device id: {e}"))
+    })?;
+    let hex_id = wovra_protocol::hex(&bytes);
+    let tmp = workbench_dir.join(format!("publisher_device_id.tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| {
+            M1Error::new(ErrorCode::Internal, format!("cannot create {}: {e}", tmp.display()))
+        })?;
+        f.write_all(hex_id.as_bytes())
+            .map_err(|e| M1Error::new(ErrorCode::Internal, format!("cannot write {}: {e}", tmp.display())))?;
+        let _ = f.sync_all();
+    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        M1Error::new(ErrorCode::Internal, format!("cannot persist {}: {e}", path.display()))
+    })?;
+    Ok(format!("device-{hex_id}@{home_id}"))
 }
 
 fn map_error(err: ClientError) -> ResBody {

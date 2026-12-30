@@ -247,6 +247,7 @@ pub fn call(
     method: &str,
     params: &str,
     may_start: &dyn Fn(&str) -> Result<()>,
+    deny_team_write: &dyn Fn(&str) -> Result<()>,
     owner: &dyn Fn() -> Result<Option<GraphOwner>>,
 ) -> Result<Value> {
     // Every method here is a user action. Workers have no transport to reach it.
@@ -355,6 +356,7 @@ pub fn call(
         }
         "m1.graph.start" => {
             let a: GraphId = args(params)?;
+            deny_team_write(&a.graph_id)?;
             may_start(&a.graph_id)?;
             json(engine.start_graph(&a.graph_id)?)
         }
@@ -370,16 +372,19 @@ pub fn call(
         "m1.graph.diff" => engine.diff_chunk(&args::<DiffQuery>(params)?),
         "m1.graph.discard_node" => {
             let a: NodeId = args(params)?;
+            deny_team_write(&a.graph_id)?;
             engine.detail_of(&engine.discard_node(&a.graph_id, &a.node_id)?)
         }
         "m1.graph.retry_node" => {
             let a: NodeId = args(params)?;
+            deny_team_write(&a.graph_id)?;
             engine.retry_node(&a.graph_id, &a.node_id)?;
             may_start(&a.graph_id)?;
             json(engine.start_graph(&a.graph_id)?)
         }
         "m1.graph.integrate" => {
             let a: Integrate = args(params)?;
+            deny_team_write(&a.graph_id)?;
             if !a.approve_merge && a.approval_binding.is_some() {
                 return invalid("approval_binding is only valid with approve_merge=true");
             }

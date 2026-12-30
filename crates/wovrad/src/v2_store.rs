@@ -8,7 +8,7 @@
 //! Every change reads what it depends on inside its own `IMMEDIATE` transaction. Projects and
 //! sessions carry versions; a decision made on an older version is refused as a conflict.
 
-use crate::role::RoleBinding;
+use crate::{redaction::scrub, role::RoleBinding};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -29,7 +29,18 @@ use wovra_m1::{
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 pub(crate) const FILE_NAME: &str = "workbench_v2.db";
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 7;
+
+const TEAM_WORKTREES_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS v2_team_worktrees (
+    worktree_path TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES v2_projects(project_id) ON DELETE CASCADE,
+    team_id TEXT NOT NULL DEFAULT '',
+    worker_id TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_project ON v2_team_worktrees(project_id);
+";
 
 const HANDOFF_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS v2_handoff_packets (
@@ -161,7 +172,10 @@ CREATE TABLE IF NOT EXISTS v2_approvals (
     -- All of what is approved, and where it may work.
     body TEXT NOT NULL DEFAULT '',
     work_dir TEXT NOT NULL DEFAULT '',
-    allowed_paths TEXT NOT NULL DEFAULT '[]'
+    allowed_paths TEXT NOT NULL DEFAULT '[]',
+    -- Team origin binding (NULL for non-team tasks so team reconciliation never touches non-team graphs).
+    team_id TEXT,
+    team_execution_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_v2_approvals_state ON v2_approvals(state, project_id);
 CREATE INDEX IF NOT EXISTS idx_v2_approvals_turn ON v2_approvals(turn_id);
@@ -360,6 +374,10 @@ pub struct ApprovalRecord {
     /// How far the imported part of the conversation went when this was asked. An engine is told
     /// that part, too, so this is valid for no other.
     pub import_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_execution_id: Option<String>,
 }
 
 /// What an approval is asked for.
@@ -693,7 +711,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
             format!("{FILE_NAME} has schema {version}, expected {SCHEMA_VERSION}"),
         ));
     }
-    if version < SCHEMA_VERSION {
+    if version < 4 {
         // Whoever was signed in first used to count as the owner of a list. That proves nothing.
         tx.execute_batch("DROP TABLE IF EXISTS v2_model_list_owner;")?;
         tx.execute_batch(SCHEMA_SQL)?;
@@ -774,6 +792,23 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
                (SELECT turn_id FROM v2_approvals WHERE state = 'pending' AND turn_id IS NOT NULL);
              DELETE FROM v2_session_history;",
         )?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.execute_batch(TEAM_WORKTREES_TABLE)?;
+        for (table, column, ty) in [
+            ("v2_team_worktrees", "team_id", "TEXT NOT NULL DEFAULT ''"),
+            ("v2_team_worktrees", "worker_id", "TEXT NOT NULL DEFAULT ''"),
+            ("v2_approvals", "team_id", "TEXT"),
+            ("v2_approvals", "team_execution_id", "TEXT"),
+        ] {
+            if !has_column(&tx, table, column)? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_owner ON v2_team_worktrees(project_id, team_id, worker_id);
+             CREATE INDEX IF NOT EXISTS idx_v2_approvals_team ON v2_approvals(team_id, state);",
+        )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     crate::import_rpc::ensure_schema(&tx)?;
@@ -805,6 +840,7 @@ impl V2Store {
                 AND NOT EXISTS (SELECT 1 FROM main.v2_imported_turns)
                 AND NOT EXISTS (SELECT 1 FROM main.v2_imported_blocks)
                 AND NOT EXISTS (SELECT 1 FROM main.v2_imported_history)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_team_worktrees)
                 AND (SELECT COUNT(*) FROM main.v2_projects) = (SELECT COUNT(*) FROM main.v2_sessions)
                 AND (SELECT COUNT(*) FROM main.v2_projects) <= 1
                 AND NOT EXISTS (SELECT 1 FROM main.v2_projects WHERE NOT (
@@ -1113,16 +1149,141 @@ impl V2Store {
         Ok(v.map(|v| v.max(0) as u64))
     }
 
-    /// The projects in use that work in `path`: it is their directory, or the worktree of one of
-    /// their sessions.
+    /// The projects in use that work in `path`: it is their directory, the worktree of one of
+    /// their sessions, or an isolated team worker worktree.
     fn projects_at(&self, path: &Path) -> Result<Vec<ProjectRecord>, M1Error> {
         let conn = self.db();
         let mut stmt = conn.prepare(&format!(
             "SELECT {PROJECT_COLUMNS} FROM v2_projects WHERE archived = 0 AND (repo_path = ?1 OR project_id IN
-               (SELECT project_id FROM v2_sessions WHERE worktree_path = ?1))"
+               (SELECT project_id FROM v2_sessions WHERE worktree_path = ?1) OR project_id IN
+               (SELECT project_id FROM v2_team_worktrees WHERE worktree_path = ?1))"
         ))?;
         let rows = stmt.query_map([path.display().to_string()], map_project_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Registers an isolated git worktree strictly owned by `(project_id, team_id, worker_id)`.
+    /// Refuses ownership conflicts instead of blindly overwriting via `INSERT OR REPLACE` (#13).
+    pub fn register_team_worktree(
+        &self,
+        project_id: &str,
+        team_id: &str,
+        worker_id: &str,
+        worktree_path: &Path,
+    ) -> Result<(), M1Error> {
+        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let path_str = canon.display().to_string();
+        let now = now_wall_ms() as i64;
+        self.write(|tx| {
+            let _ = project_in(tx, project_id)?;
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT project_id, team_id, worker_id FROM v2_team_worktrees WHERE worktree_path = ?1",
+                    [&path_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((ep, et, ew)) = existing {
+                if ep == project_id && et == team_id && ew == worker_id {
+                    return Ok(());
+                }
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "ERR_WORKTREE_OWNERSHIP_CONFLICT: worktree {} is owned by ({ep}, {et}, {ew}), not ({project_id}, {team_id}, {worker_id})",
+                        canon.display()
+                    ),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO v2_team_worktrees (worktree_path, project_id, team_id, worker_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![path_str, project_id, team_id, worker_id, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Returns true iff `worktree_path` is registered under the exact `(project_id, team_id, worker_id)`.
+    pub fn verify_team_worktree_owner(
+        &self,
+        project_id: &str,
+        team_id: &str,
+        worker_id: &str,
+        worktree_path: &Path,
+    ) -> Result<bool, M1Error> {
+        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let exists: bool = self.db().query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM v2_team_worktrees
+                WHERE (worktree_path = ?1 OR worktree_path = ?2)
+                  AND project_id = ?3 AND team_id = ?4 AND worker_id = ?5
+            )",
+            params![
+                worktree_path.display().to_string(),
+                canon.display().to_string(),
+                project_id,
+                team_id,
+                worker_id,
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// Lists distinct `(project_id, team_id)` pairs that still have rows in `v2_team_worktrees`
+    /// so startup recovery can reclaim cleaned unbound worktrees of terminal teams (Round-8 #7).
+    pub fn list_all_team_worktree_owners(&self) -> Result<Vec<(String, String)>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT project_id, team_id FROM v2_team_worktrees
+             WHERE team_id <> ''",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(M1Error::from)
+    }
+
+    /// Lists all `(worker_id, worktree_path)` registrations owned by `(project_id, team_id)` so
+    /// cancel/cleanup can reclaim unbound worktrees left after a failed bind rollback (Round-8 #7).
+    pub fn list_team_worktrees(
+        &self,
+        project_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<(String, String)>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT worker_id, worktree_path FROM v2_team_worktrees
+             WHERE project_id = ?1 AND team_id = ?2
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = st.query_map(params![project_id, team_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(M1Error::from)
+    }
+
+    /// Unregisters an isolated team worktree ONLY if it belongs to `(project_id, team_id, worker_id)`.
+    pub fn unregister_team_worktree(
+        &self,
+        project_id: &str,
+        team_id: &str,
+        worker_id: &str,
+        worktree_path: &Path,
+    ) -> Result<bool, M1Error> {
+        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        self.write(|tx| {
+            let n = tx.execute(
+                "DELETE FROM v2_team_worktrees
+                 WHERE (worktree_path = ?1 OR worktree_path = ?2)
+                   AND project_id = ?3 AND team_id = ?4 AND worker_id = ?5",
+                params![
+                    worktree_path.display().to_string(),
+                    canon.display().to_string(),
+                    project_id,
+                    team_id,
+                    worker_id,
+                ],
+            )?;
+            Ok(n > 0)
+        })
     }
 
     /// The one project at `path`. Only for finding out whose a new task is; afterwards the task
@@ -1270,7 +1431,7 @@ impl V2Store {
         };
         let title = input
             .title
-            .map(|s| s.trim().to_owned())
+            .map(|s| scrub(s.trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "新对话".to_owned());
         self.write(|tx| {
@@ -1611,6 +1772,8 @@ impl V2Store {
                             session_id: Some(session_id),
                             turn_id: Some(turn_id),
                             graph_id: None,
+                            team_id: None,
+                            team_execution_id: None,
                             title: &title,
                             body: turn.prompt.trim(),
                             work_dir: &dir.display().to_string(),
@@ -1835,6 +1998,26 @@ impl V2Store {
 
     /// Asks the user about a worker task of a sensitive project.
     pub fn request_approval(&self, r: &ApprovalRequest<'_>) -> Result<ApprovalRecord, M1Error> {
+        self.request_approval_with_team(r, None, None)
+    }
+
+    /// Asks the user about a multi-agent team worker task, explicitly tagging `(team_id, team_execution_id)`
+    /// at insert time so startup reconciliation strictly isolates team approvals from non-team graphs (#3).
+    pub fn request_team_approval(
+        &self,
+        r: &ApprovalRequest<'_>,
+        team_id: &str,
+        team_execution_id: &str,
+    ) -> Result<ApprovalRecord, M1Error> {
+        self.request_approval_with_team(r, Some(team_id), Some(team_execution_id))
+    }
+
+    fn request_approval_with_team(
+        &self,
+        r: &ApprovalRequest<'_>,
+        team_id: Option<&str>,
+        team_execution_id: Option<&str>,
+    ) -> Result<ApprovalRecord, M1Error> {
         self.write(|tx| {
             let project = project_in(tx, r.project_id)?;
             ask_approval(
@@ -1844,6 +2027,8 @@ impl V2Store {
                     session_id: None,
                     turn_id: None,
                     graph_id: Some(r.graph_id),
+                    team_id,
+                    team_execution_id,
                     title: r.title,
                     body: r.body,
                     work_dir: r.work_dir,
@@ -1930,6 +2115,66 @@ impl V2Store {
         Ok(n > 0)
     }
 
+    /// Lists ONLY currently open team-origin graph approvals (`team_id IS NOT NULL`) so team startup
+    /// reconciliation cleans up orphan team approvals without EVER touching ordinary non-team graphs (#3).
+    pub fn list_open_team_approvals(&self) -> Result<Vec<ApprovalRecord>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(&format!(
+            "SELECT {APPROVAL_COLUMNS} FROM v2_approvals
+             WHERE team_id IS NOT NULL AND graph_id IS NOT NULL AND state IN ('pending', 'approved')
+             ORDER BY created_at_ms ASC"
+        ))?;
+        let rows = st.query_map([], map_approval_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Returns ALL distinct `graph_id`s ever linked to a team approval (`team_id IS NOT NULL`),
+    /// used on startup to isolate team graphs from generic `M1Engine::resume_accepted_graphs` (#2).
+    pub fn list_all_team_approval_graph_ids(&self) -> Result<std::collections::HashSet<String>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT graph_id FROM v2_approvals
+             WHERE team_id IS NOT NULL AND graph_id IS NOT NULL",
+        )?;
+        let mut out = std::collections::HashSet::new();
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` iff `graph_id` has a persisted team-origin approval (`team_id IS NOT NULL`) (#2, #9).
+    pub fn is_team_approval_graph(&self, graph_id: &str) -> Result<bool, M1Error> {
+        let conn = self.db();
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM v2_approvals WHERE graph_id = ?1 AND team_id IS NOT NULL)",
+            [graph_id],
+            |r| r.get(0),
+        )?;
+        Ok(owned)
+    }
+
+    /// Invalidates a specific approval by `approval_id` if still `pending` or `approved` (#4).
+    pub fn drop_approval_by_id(&self, approval_id: &str) -> Result<bool, M1Error> {
+        let n = self.db().execute(
+            "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
+             WHERE approval_id = ?1 AND state IN ('pending', 'approved')",
+            params![approval_id, now_wall_ms() as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Conditionally invalidates a specific approval ONLY if its current state is still `pending`
+    /// (Round-10 #1). NEVER touches an already `approved`, `rejected`, `used`, or `invalidated` row!
+    pub fn drop_pending_approval_by_id(&self, approval_id: &str) -> Result<bool, M1Error> {
+        let n = self.db().execute(
+            "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
+             WHERE approval_id = ?1 AND state = 'pending'",
+            params![approval_id, now_wall_ms() as i64],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Stores what the user decided, if everything they saw is still so. A message that was
     /// waiting for it is queued again or ends.
     pub fn decide_approval(&self, d: &ApprovalDecision) -> Result<ApprovalRecord, M1Error> {
@@ -1983,7 +2228,7 @@ impl V2Store {
     }
 
     /// Spends the approval of a task on one attempt. Refused unless the user approved exactly
-    /// this engine and model for it, under the policy the project has at this moment.
+    /// this engine, model, and team ownership (`team_id`) for it, under the policy the project has at this moment.
     pub fn use_approval(
         &self,
         project_id: &str,
@@ -1991,14 +2236,23 @@ impl V2Store {
         harness: &str,
         model: &str,
         attempt_id: &str,
+        expected_team_id: Option<&str>,
     ) -> Result<ApprovalRecord, M1Error> {
         self.write(|tx| {
             let project = project_in(tx, project_id)?;
             let id: Option<String> = tx
                 .query_row(
                     "SELECT approval_id FROM v2_approvals WHERE graph_id = ?1 AND project_id = ?2
-                       AND state = 'approved' AND policy_version = ?3 AND harness = ?4 AND model = ?5",
-                    params![graph_id, project_id, project.policy_version as i64, harness, model],
+                       AND state = 'approved' AND policy_version = ?3 AND harness = ?4 AND model = ?5
+                       AND ((?6 IS NULL AND team_id IS NULL) OR team_id = ?6)",
+                    params![
+                        graph_id,
+                        project_id,
+                        project.policy_version as i64,
+                        harness,
+                        model,
+                        expected_team_id,
+                    ],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -2380,7 +2634,7 @@ const TURN_COLUMNS: &str = "turn_id, session_id, prompt, status, harness, model,
 
 const APPROVAL_COLUMNS: &str = "approval_id, project_id, session_id, turn_id, graph_id, title,
     policy_version, harness, model, effort, budget_usd, state, attempt_id, created_at_ms, decided_at_ms,
-     title <> body, length(body), work_dir, allowed_paths, import_revision";
+     title <> body, length(body), work_dir, allowed_paths, import_revision, team_id, team_execution_id";
 
 const HANDOFF_COLUMNS: &str = "handoff_id, packet_json, from_harness, from_model, to_harness, to_model,
     runtime_version, work_dir, memory_revision";
@@ -3261,6 +3515,8 @@ fn map_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
         work_dir: r.get(17)?,
         allowed_paths: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
         import_revision: r.get::<_, i64>(19)?.max(0) as u64,
+        team_id: r.get(20)?,
+        team_execution_id: r.get(21)?,
     })
 }
 
@@ -3333,6 +3589,8 @@ struct Ask<'a> {
     session_id: Option<&'a str>,
     turn_id: Option<&'a str>,
     graph_id: Option<&'a str>,
+    team_id: Option<&'a str>,
+    team_execution_id: Option<&'a str>,
     title: &'a str,
     body: &'a str,
     work_dir: &'a str,
@@ -3360,8 +3618,8 @@ fn ask_approval(tx: &Transaction<'_>, a: &Ask<'_>) -> Result<ApprovalRecord, M1E
     tx.execute(
         "INSERT INTO v2_approvals (approval_id, project_id, session_id, turn_id, graph_id, title,
            policy_version, harness, model, effort, budget_usd, state, created_at_ms,
-           body, work_dir, allowed_paths, import_revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15,
+           body, work_dir, allowed_paths, team_id, team_execution_id, import_revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15, ?16, ?17,
            COALESCE((SELECT import_revision FROM v2_sessions WHERE session_id = ?3), 0))",
         params![
             id,
@@ -3379,6 +3637,8 @@ fn ask_approval(tx: &Transaction<'_>, a: &Ask<'_>) -> Result<ApprovalRecord, M1E
             a.body,
             a.work_dir,
             serde_json::to_string(a.allowed_paths)?,
+            a.team_id,
+            a.team_execution_id,
         ],
     )?;
     approval_in(tx, &id)
@@ -4040,9 +4300,57 @@ mod tests {
         let l = launch(&s, "main");
         assert_eq!(l.turn.turn_id, "t1");
         assert!(s.bind_turn_graph("t1", "g1", "{}").unwrap());
-        let used = s.use_approval("proj-default", "g1", &a.harness, &a.model, "at1").unwrap();
+        let used = s.use_approval("proj-default", "g1", &a.harness, &a.model, "at1", None).unwrap();
         assert_eq!((used.state.as_str(), used.attempt_id.as_deref()), ("used", Some("at1")));
-        assert!(s.use_approval("proj-default", "g1", &a.harness, &a.model, "at2").is_err());
+        assert!(s.use_approval("proj-default", "g1", &a.harness, &a.model, "at2", None).is_err());
+
+        // Round-8 #1: SQL approval consumption enforces exact `team_id` match!
+        let ta = s
+            .request_team_approval(
+                &ApprovalRequest {
+                    project_id: "proj-default",
+                    graph_id: "g-team-sql",
+                    title: "team sql check",
+                    body: "prompt",
+                    work_dir: &a.work_dir,
+                    allowed_paths: &[".".into()],
+                    harness: &a.harness,
+                    model: &a.model,
+                    effort: None,
+                    budget_usd: 10.0,
+                },
+                "team-real",
+                "exec-real",
+            )
+            .unwrap();
+        s.decide_approval(&decision(&ta, true)).unwrap();
+        assert!(
+            s.use_approval(
+                "proj-default",
+                "g-team-sql",
+                &a.harness,
+                &a.model,
+                "at-wrong-team",
+                Some("team-other")
+            )
+            .is_err(),
+            "mismatched team_id MUST NOT consume team approval"
+        );
+        assert!(
+            s.use_approval("proj-default", "g-team-sql", &a.harness, &a.model, "at-no-team", None).is_err(),
+            "non-team graph MUST NOT consume team approval"
+        );
+        let team_used = s
+            .use_approval(
+                "proj-default",
+                "g-team-sql",
+                &a.harness,
+                &a.model,
+                "at-right-team",
+                Some("team-real"),
+            )
+            .unwrap();
+        assert_eq!(team_used.state, "used");
         s.finish_turn("t1", "completed", true, "done").unwrap();
 
         // Refusing ends the message; the engine never starts.
@@ -4354,5 +4662,27 @@ mod tests {
         assert_eq!(dirty_sub.total_changed_count, 1);
         assert_eq!(dirty_sub.total_untracked_count, 0);
         assert!(dirty_sub.status_short.iter().any(|l| l.contains("libs/sub")));
+    }
+
+    #[test]
+    fn team_worktree_registration_forbids_ownership_overwrite_and_scoped_unregister() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = repo(&tmp.path().join("p"));
+        let wt = tmp.path().join("wt-1");
+        fs::create_dir_all(&wt).unwrap();
+        let s = V2Store::open(tmp.path(), Some(&dir)).unwrap();
+        s.register_team_worktree("proj-default", "team-1", "wrk-1", &wt).unwrap();
+        // Idempotent re-register by same owner succeeds:
+        s.register_team_worktree("proj-default", "team-1", "wrk-1", &wt).unwrap();
+        assert!(s.verify_team_worktree_owner("proj-default", "team-1", "wrk-1", &wt).unwrap());
+        // Different worker or team MUST be rejected instead of `INSERT OR REPLACE` overwriting (#13)!
+        let conflict = s.register_team_worktree("proj-default", "team-1", "wrk-2", &wt).unwrap_err();
+        assert!(conflict.message().contains("ERR_WORKTREE_OWNERSHIP_CONFLICT"), "{conflict}");
+        // Scoped unregister by wrong owner MUST NOT delete the row!
+        assert!(!s.unregister_team_worktree("proj-default", "team-1", "wrk-2", &wt).unwrap());
+        assert!(s.verify_team_worktree_owner("proj-default", "team-1", "wrk-1", &wt).unwrap());
+        // Scoped unregister by real owner deletes cleanly:
+        assert!(s.unregister_team_worktree("proj-default", "team-1", "wrk-1", &wt).unwrap());
+        assert!(!s.verify_team_worktree_owner("proj-default", "team-1", "wrk-1", &wt).unwrap());
     }
 }
