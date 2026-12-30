@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
@@ -196,16 +197,53 @@ fn strict_around<'p>(projects: &'p [ProjectRecord], dir: &Path) -> Option<&'p Pr
     around.min_by_key(|(n, _)| *n).map(|(_, p)| p)
 }
 
-fn repository_of(dir: &Path) -> Option<Repository> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
-        .current_dir(dir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let out = String::from_utf8(out.stdout).ok()?;
-    let mut lines = out.lines().map(|l| canonical_path(l).ok());
-    Some(Repository { top: lines.next()??, common: lines.next()?? })
+/// What repository a directory is part of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Probe {
+    In(Repository),
+    /// Of none, or only of one that says nothing about it.
+    Outside,
+    /// Of some, but Git does not say of which: it may refuse to, or not start in a directory with
+    /// a long name. What the worktrees share is known if this is the one it began with.
+    Unclear(Option<PathBuf>),
+}
+
+impl Probe {
+    /// Asks Git, once.
+    fn new(dir: &Path, home: Option<&Path>) -> Self {
+        // Some keep all of their home directory in one. That says nothing about what is in it.
+        // What may not be looked at may be there, but not what cannot have such a name.
+        let may_exist = |git: &Path| match git.try_exists() {
+            Ok(there) => there,
+            Err(e) => e.kind() != ErrorKind::InvalidFilename,
+        };
+        let is_ignored = |top: &Path| home == Some(top) && dir != top;
+        let out = Command::new("git")
+            .args(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
+            .current_dir(dir)
+            .output();
+        let found = out.ok().filter(|o| o.status.success()).map(|o| {
+            let out = String::from_utf8(o.stdout).ok()?;
+            let mut lines = out.lines().map(|l| canonical_path(l).ok());
+            Some(Repository { top: lines.next()??, common: lines.next()?? })
+        });
+        match found {
+            Some(Some(r)) if is_ignored(&r.top) => Self::Outside,
+            Some(Some(r)) => Self::In(r),
+            Some(None) => Self::Unclear(None),
+            None => match dir.ancestors().find(|a| may_exist(&a.join(".git"))) {
+                Some(top) if !is_ignored(top) => {
+                    let git = top.join(".git");
+                    Self::Unclear(canonical_path(&git).ok().filter(|_| git.is_dir()))
+                }
+                _ => Self::Outside,
+            },
+        }
+    }
+
+    fn found(self) -> Option<Repository> {
+        if let Self::In(r) = self { Some(r) } else { None }
+    }
 }
 
 pub struct Targets<'a> {
@@ -214,7 +252,7 @@ pub struct Targets<'a> {
     projects: Vec<ProjectRecord>,
     known: Rc<Projects>,
     /// Git is asked once for each directory, and never while the database is locked.
-    repositories: HashMap<PathBuf, Option<Repository>>,
+    repositories: HashMap<PathBuf, Probe>,
     snapshots: HashMap<PathBuf, GitWorkspaceSnapshot>,
 }
 
@@ -248,12 +286,8 @@ impl<'a> Targets<'a> {
         self.snapshots.entry(dir.to_owned()).or_insert_with(make).clone()
     }
 
-    fn repository(&mut self, dir: &Path) -> Option<Repository> {
-        let home = self.home.clone();
-        let find = || {
-            // Some keep all of their home directory in one. That says nothing about what is in it.
-            repository_of(dir).filter(|r| home.as_ref() != Some(&r.top) || dir == r.top)
-        };
+    fn repository(&mut self, dir: &Path) -> Probe {
+        let find = || Probe::new(dir, self.home.as_deref());
         self.repositories.entry(dir.to_owned()).or_insert_with(find).clone()
     }
 
@@ -338,8 +372,8 @@ impl<'a> Targets<'a> {
             return refuse("needs_project", "this project does not exist any more");
         };
         // One of its worktrees is still known as such.
-        let worked_in = named.ok().and_then(|(dir, _)| self.repository(&dir));
-        let own = self.repository(Path::new(&project.repo_path));
+        let worked_in = named.ok().and_then(|(dir, _)| self.repository(&dir).found());
+        let own = self.repository(Path::new(&project.repo_path)).found();
         let worktree = match (worked_in, own) {
             (Some(w), Some(o)) if w.common == o.common && w.top != o.top => Some(w.top),
             _ => None,
@@ -408,8 +442,11 @@ impl<'a> Targets<'a> {
 
     /// The project `dir` belongs to, or the one to be made for it.
     fn owner(&mut self, dir: &Path, note: Option<String>) -> Result<Target, Refusal> {
-        let repository = self.repository(dir);
+        let probe = self.repository(dir);
         let projects = self.projects.clone();
+        // Whether it may be of the same repository as a strict project, for all that Git says.
+        let mut is_unclear = matches!(probe, Probe::Unclear(_)) && projects.iter().any(|p| p.is_strict());
+        let repository = probe.found();
         // Those of the same repository, and those around the directory, the nearest first.
         let mut same = vec![];
         let mut around = vec![];
@@ -417,7 +454,11 @@ impl<'a> Targets<'a> {
             let place = &*place(p);
             let below = names_below(dir, place).map(|names| names.len());
             // Git is not asked about each project for a directory outside of any repository.
-            let of = if repository.is_some() { self.repository(place) } else { None };
+            let of = if repository.is_some() { self.repository(place) } else { Probe::Outside };
+            if let (Probe::Unclear(common), Some(r)) = (&of, &repository) {
+                is_unclear |= p.is_strict() && common.as_ref().is_none_or(|c| *c == r.common);
+            }
+            let of = of.found();
             if let (Some(a), Some(b)) = (&repository, &of)
                 && a.common == b.common
             {
@@ -435,6 +476,13 @@ impl<'a> Targets<'a> {
         let around: Vec<_> = around.into_iter().map(|(_, p)| p).collect();
 
         let shown = scrub_path(&dir.display().to_string()).0;
+        let unclear = || {
+            let why = format!(
+                "Git does not say whether {shown} is in the same repository as a project with a stricter \
+                 security level; say with project_id which project it belongs to"
+            );
+            refuse(CONFLICT, why)
+        };
         // The one that is just this directory, or else that of its part of the repository.
         let mut here = projects.iter().filter(|p| names_below(dir, &place(p)).is_some_and(|n| n.is_empty()));
         let own = here.next().map(|p| (p, None));
@@ -454,6 +502,7 @@ impl<'a> Targets<'a> {
             let strict = within.chain(around.iter().copied()).find(|p| p.is_strict());
             return match strict.filter(|_| !p.is_strict()) {
                 Some(strict) => conflict(&shown, strict),
+                None if is_unclear && !p.is_strict() => unclear(),
                 None => Ok(self.existing(p.clone(), worktree, note)),
             };
         }
@@ -464,17 +513,8 @@ impl<'a> Targets<'a> {
             }
             return conflict(&shown, p);
         }
-        // Git may refuse to say what it is part of, or not start in a directory with a long name.
-        if repository.is_none()
-            && projects.iter().any(|p| p.is_strict())
-            && repository_of(dir).is_none()
-            && dir.ancestors().any(|a| a.join(".git").exists())
-        {
-            let why = format!(
-                "Git does not say which repository {shown} is part of, and it may be that of a project with a \
-                 stricter security level; say with project_id which project it belongs to"
-            );
-            return refuse(CONFLICT, why);
+        if is_unclear {
+            return unclear();
         }
         let (dir, worktree) = match &repository {
             Some(r) => (r.main(), (r.main() != r.top).then(|| r.top.clone())),

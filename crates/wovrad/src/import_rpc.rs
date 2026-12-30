@@ -2516,7 +2516,43 @@ mod tests {
         w.add(&vault, true);
         assert_eq!(w.place("s1", json!({})).unwrap_err(), "project_conflict");
         let open = w.add(&app, false);
+        assert_eq!(w.place("s1", json!({})).unwrap_err(), "project_conflict");
         assert_eq!(w.place("s1", json!({ "project_id": open })).unwrap().0, open);
+    }
+
+    /// An open project that is a worktree of a strict one gets nothing on its own, whether Git can
+    /// say that or not.
+    #[test]
+    fn a_worktree_of_a_strict_project_is_not_taken_for_its_own_if_git_fails() {
+        let w = world();
+        let (main, tree, other) = (w.path("main"), w.path("tree"), w.path("other"));
+        for dir in [&main, &other] {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q"]);
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        }
+        git(&main, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        w.add(&main, true);
+        let (open, unrelated) = (w.add(&tree, false), w.add(&other, false));
+        w.talk("other", &other, 0..1);
+        let refused = |id: &str| {
+            w.talk(id, &tree, 0..1);
+            assert_eq!(w.place(id, json!({})).unwrap_err(), "project_conflict", "{id}");
+            assert_eq!(w.place(id, json!({ "project_dir": tree })).unwrap_err(), "project_conflict", "{id}");
+        };
+        refused("healthy");
+        // Git does not find what the worktree belongs to.
+        let link = fs::read(tree.join(".git")).unwrap();
+        fs::write(tree.join(".git"), "gitdir: /no/such/place\n").unwrap();
+        refused("worktree");
+        assert_eq!(w.place("worktree", json!({ "project_id": open })).unwrap().0, open);
+        fs::write(tree.join(".git"), link).unwrap();
+        // Nor what the strict one is. That is no reason to refuse what cannot be of it.
+        let head = fs::read(main.join(".git/HEAD")).unwrap();
+        fs::write(main.join(".git/HEAD"), "broken").unwrap();
+        refused("main");
+        assert_eq!(w.place("other", json!({})).unwrap().0, unrelated);
+        fs::write(main.join(".git/HEAD"), head).unwrap();
     }
 
     #[test]

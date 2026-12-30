@@ -9505,3 +9505,145 @@ async fn a_publication_waits_until_its_repository_is_certainly_the_same_director
     assert_eq!(done["team"]["publish_receipt"]["publish_auth_id"], "pub-identity-1");
     d.stop().await;
 }
+
+/// The worktrees of `repo` whose directory begins with `prefix`.
+fn worktrees(repo: &Path, prefix: &str) -> Vec<PathBuf> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]);
+    let all = list.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from);
+    all.filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix)).collect()
+}
+
+/// Being at the expected commit does not make it the expected branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_that_was_changed_meanwhile_is_left_alone() {
+    type Change = fn(&Path);
+    const SWITCH: Change = |tree| {
+        git(tree, &["switch", "-q", "-c", &format!("mine-{}", now_wall_ms())]);
+    };
+    const COMMIT: Change = |tree| {
+        git(tree, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    };
+    const BREAK: Change = |tree| {
+        let index = git(tree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        fs::write(index, "broken").unwrap();
+    };
+    let w = World::new();
+    let mut d = w.start().await;
+    let main = git(&w.alpha, &["rev-parse", "main"]);
+    for (stage, prefix, change, error) in [
+        ("after_model_completed", "wrk-", SWITCH, "ERR_WORKTREE_OWNERSHIP_MISMATCH"),
+        ("after_model_completed", "wrk-", BREAK, "ERR_GIT_READ_FAILED"),
+        ("before_candidate_pick", "candidate-", SWITCH, "ERR_WORKTREE_OWNERSHIP_MISMATCH"),
+        ("before_candidate_pick", "candidate-", COMMIT, "ERR_WORKTREE_OWNERSHIP_MISMATCH"),
+        ("before_candidate_pick", "candidate-", BREAK, "ERR_GIT_READ_FAILED"),
+        ("before_candidate_removal", "candidate-", SWITCH, "ERR_WORKTREE_OWNERSHIP_MISMATCH"),
+        ("before_candidate_removal", "candidate-", COMMIT, "ERR_WORKTREE_OWNERSHIP_MISMATCH"),
+    ] {
+        type Seen = (PathBuf, String, String);
+        let seen: Arc<std::sync::Mutex<Option<Seen>>> = Arc::default();
+        let (out, repo, before) = (Arc::clone(&seen), w.alpha.clone(), worktrees(&w.alpha, prefix));
+        d.state.set_team_stage_hook_for_test(Some(Arc::new(move |at: &str| {
+            let mut out = out.lock().unwrap();
+            let new = || worktrees(&repo, prefix).into_iter().find(|t| !before.contains(t));
+            if at == stage
+                && out.is_none()
+                && let Some(tree) = new()
+            {
+                let branch = git(&tree, &["symbolic-ref", "HEAD"]);
+                change(&tree);
+                let refs = git(&repo, &["for-each-ref", "refs/heads"]);
+                *out = Some((tree, branch, refs));
+            }
+        })));
+        let create = json!({
+            "project_id": "proj-default",
+            "goal": "用 neon 实现 one，用 astra 审查",
+            "features": [{ "feature_id": "one", "title": "One" }],
+            "combo_test_cmd": "true"
+        });
+        let team = d.ok("v2.team.create", create).await;
+        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+        let failed = d.wait_team_status(&id, &["failed", "awaiting_integration"]).await;
+        assert_eq!(failed["team"]["status"], "failed", "{stage}: {failed}");
+        assert!(failed["team"]["error"].as_str().unwrap().contains(error), "{stage}: {failed}");
+        assert!(failed["team"]["integration_proposal"].is_null(), "{stage}: {failed}");
+        let (tree, branch, refs) = seen.lock().unwrap().clone().unwrap();
+        // Nothing has moved since, neither the branch nor what is checked out instead of it.
+        assert!(tree.join("where.txt").is_file(), "{stage}");
+        assert_eq!(git(&w.alpha, &["for-each-ref", "refs/heads"]), refs, "{stage}");
+        assert!(refs.contains(&branch), "{stage}");
+        if change as usize != BREAK as usize {
+            assert_eq!(git(&tree, &["status", "--porcelain"]), "", "{stage}");
+        }
+        if prefix == "wrk-" {
+            assert_eq!(failed["team"]["features"][0]["commit_sha"], Value::Null, "{failed}");
+            assert_eq!(git(&w.alpha, &["rev-parse", &branch]), main);
+            assert!(!tree.join("one.txt").exists());
+        }
+    }
+    d.stop().await;
+}
+
+/// An entry says that a branch is of a team. It is believed only if the team, its project and the
+/// repository of that say the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_for_the_branch_of_another_project_does_not_delete_it() {
+    let w = World::new();
+    let mut d = w.start().await;
+    let beta = d.ok("v2.project.add", json!({ "repo_path": w.beta, "name": "Beta" })).await;
+    let beta = beta["project"]["project_id"].as_str().unwrap().to_owned();
+    let create = json!({
+        "project_id": "proj-default",
+        "goal": "用 neon 实现 one，用 astra 审查",
+        "features": [{ "feature_id": "one", "title": "One" }],
+        "combo_test_cmd": "true"
+    });
+    let team = d.ok("v2.team.create", create).await;
+    let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+    let ready = d.wait_team_status(&id, &["awaiting_integration"]).await;
+    let workers = ready["workers"].as_array().unwrap();
+    let reviewer = workers.iter().find(|x| x["role"] == "reviewer").unwrap()["worker_id"].as_str().unwrap();
+    let implementer =
+        workers.iter().find(|x| x["role"] == "implementer").unwrap()["worker_id"].as_str().unwrap();
+
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let of_worker = format!("refs/heads/wovra-team/{id}/{reviewer}");
+    let candidate = format!("refs/heads/wovra-team/{id}/candidate");
+    let entries: [(&Path, &str, &str, Option<&str>); 6] = [
+        (&w.beta, &of_worker, &beta, Some(reviewer)),
+        (&w.beta, &candidate, "proj-default", None),
+        (&w.beta, "refs/heads/precious", &beta, None),
+        (&w.alpha, "refs/heads/precious", "proj-default", None),
+        (&w.alpha, "refs/heads/wovra-team/precious", "proj-default", Some(reviewer)),
+        (&w.alpha, &of_worker, &beta, Some(reviewer)),
+    ];
+    let conn = rusqlite::Connection::open(&teams_db).unwrap();
+    for (repo, branch, project, worker) in &entries {
+        let sha = git(repo, &["rev-parse", "main"]);
+        git(repo, &["update-ref", branch, &sha]);
+        let sql = "INSERT INTO team_owned_branches
+              (repo_path, branch_ref, project_id, team_id, worker_id, expected_sha, created_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)";
+        let repo = repo.display().to_string();
+        conn.execute(sql, rusqlite::params![repo, branch, project, id, worker, sha]).unwrap();
+    }
+    let all_kept = || {
+        for (repo, branch, project, _) in &entries {
+            assert_eq!(git(repo, &["rev-parse", branch]), git(repo, &["rev-parse", "main"]), "{branch}");
+            let sql = "SELECT project_id FROM team_owned_branches WHERE repo_path = ?1 AND branch_ref = ?2";
+            let of: String =
+                conn.query_row(sql, [&repo.display().to_string(), *branch], |r| r.get(0)).unwrap();
+            assert_eq!(of, *project);
+        }
+    };
+    d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+    all_kept();
+    // What is its own has gone all the same.
+    assert_eq!(git(&w.alpha, &["for-each-ref", &candidate]), "");
+    assert_eq!(registered(&teams_db, &format!("refs/heads/wovra-team/{id}/{implementer}")).len(), 0);
+    d.stop().await;
+    for _ in 0..2 {
+        w.start().await.stop().await;
+        all_kept();
+    }
+}
