@@ -24,7 +24,7 @@ use crate::{
         CreateTeamInput, PlanParseInput, RoleBindingInput, SaveTemplateRequest, TeamOrchestrator,
         TeamOrchestratorParts, UserDecisionKind,
     },
-    team_store::TeamStore,
+    team_store::{PendingInputAction, TeamStore},
     turns::{DecideOutcome, RunnerParts, TurnRunner},
     v2_store::{
         ApprovalDecision, ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, NewHandoff,
@@ -617,6 +617,18 @@ impl V2Manager {
                 let proj_lock = self.teams.as_ref().map(|t| t.project_lock(&a.project_id));
                 let _proj_guard = proj_lock.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
 
+                let before_proj = self.store.get_project(&a.project_id)?;
+                let before = before_proj.policy_version;
+                let policy_would_change = a.sensitivity.is_some_and(|s| s != before_proj.sensitivity)
+                    || a.subscription_mode.is_some_and(|m| m != before_proj.subscription_mode)
+                    || a.archived.is_some_and(|ar| ar != before_proj.archived);
+                // #11: Refuse policy changes while ANY team under this project holds an unresolved
+                // `pending_merge` (including dirty-tree frozen state) so reconciliation can NEVER
+                // deadlock on a policy_version mismatch!
+                if policy_would_change && let Some(teams) = &self.teams {
+                    teams.ensure_no_pending_publish_for_policy_change(&a.project_id)?;
+                }
+
                 let patch = UpdateProjectInput {
                     name: a.name,
                     sensitivity: a.sensitivity,
@@ -638,7 +650,6 @@ impl V2Manager {
                     Some(e) if restricts => Some(e.close_project(&a.project_id)?),
                     _ => None,
                 };
-                let before = self.store.get_project(&a.project_id)?.policy_version;
                 let change = || {
                     let project = self.store.update_project(&a.project_id, patch)?;
                     drop(closed);
@@ -1199,7 +1210,7 @@ impl V2Manager {
             "v2.team.resume" => {
                 let a: TeamResumeArgs = parse_args(params)?;
                 let orch = self.team_orchestrator(method)?;
-                orch.resume_team(&a.team_id, a.role_bindings)
+                orch.resume_team(&a.team_id, a.role_bindings, a.pending_input_action)
             }
 
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
@@ -1667,6 +1678,8 @@ struct TeamResumeArgs {
     team_id: String,
     #[serde(default)]
     role_bindings: Option<std::collections::BTreeMap<String, RoleBindingInput>>,
+    #[serde(default)]
+    pending_input_action: Option<PendingInputAction>,
 }
 
 #[derive(Deserialize)]

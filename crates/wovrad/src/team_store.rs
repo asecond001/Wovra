@@ -28,10 +28,12 @@ use wovra_m1::{
 };
 
 const FILE_NAME: &str = "teams_v2.db";
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 pub const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 3;
 pub const HARD_MAX_REVIEW_ROUNDS: u32 = 5;
+pub const DEFAULT_ORCHESTRATE_SUB_ROUND_CAP: u32 = 4;
+pub const HARD_MAX_ORCHESTRATE_SUB_ROUND_CAP: u32 = 12;
 
 pub const SUPPORTED_LOOP_POLICIES: &[&str] =
     &["per_feature_review", "compete_and_select", "parallel_and_verify"];
@@ -107,6 +109,7 @@ CREATE TABLE IF NOT EXISTS team_runs (
     planning_round INTEGER NOT NULL DEFAULT 0,
     planning_completed INTEGER NOT NULL DEFAULT 0,
     orchestrate_sub_round INTEGER NOT NULL DEFAULT 0,
+    orchestrate_sub_round_cap INTEGER NOT NULL DEFAULT 4,
     lead_step_pending INTEGER NOT NULL DEFAULT 0,
     lead_trigger TEXT,
     pending_lead_tool_results_json TEXT NOT NULL DEFAULT '[]',
@@ -172,6 +175,7 @@ CREATE TABLE IF NOT EXISTS team_workers (
     current_round INTEGER NOT NULL DEFAULT 0,
     active_graph_id TEXT,
     active_approval_id TEXT,
+    superseded_by_rebind INTEGER NOT NULL DEFAULT 0,
     report_json TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
@@ -262,6 +266,22 @@ CREATE TABLE IF NOT EXISTS team_owned_branches (
     PRIMARY KEY (repo_path, branch_ref)
 );
 
+-- Explicitly migrated pending inputs (`lead_brief`, `lead_to_worker`, `user_steer`) carried across
+-- a role rebind ONLY when the user opts into `pending_input_action = "migrate"` (#5).
+CREATE TABLE IF NOT EXISTS team_role_pending_inputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id TEXT NOT NULL REFERENCES team_runs(team_id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    feature_id TEXT,
+    direction TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_team_role_pending_inputs_lookup
+    ON team_role_pending_inputs(team_id, role, feature_id, id ASC);
+
 CREATE INDEX IF NOT EXISTS idx_team_owned_branches_team
     ON team_owned_branches(team_id);
 
@@ -323,11 +343,19 @@ impl WorkspaceMode {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum PendingInputAction {
+    Migrate,
+    Discard,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum TeamRunStatus {
     Planning,
     AwaitingAuth,
     AwaitingApproval,
     Running,
+    Stopping,
     AwaitingUser,
     AwaitingIntegration,
     Completed,
@@ -343,6 +371,7 @@ impl TeamRunStatus {
             Self::AwaitingAuth => "awaiting_auth",
             Self::AwaitingApproval => "awaiting_approval",
             Self::Running => "running",
+            Self::Stopping => "stopping",
             Self::AwaitingUser => "awaiting_user",
             Self::AwaitingIntegration => "awaiting_integration",
             Self::Completed => "completed",
@@ -358,6 +387,7 @@ impl TeamRunStatus {
             "awaiting_auth" => Self::AwaitingAuth,
             "awaiting_approval" => Self::AwaitingApproval,
             "running" => Self::Running,
+            "stopping" => Self::Stopping,
             "awaiting_user" => Self::AwaitingUser,
             "awaiting_integration" => Self::AwaitingIntegration,
             "completed" => Self::Completed,
@@ -603,6 +633,8 @@ pub struct PendingTeamMerge {
     pub expires_at_ms: u64,
     pub consumed_at_ms: u64,
     pub recorded_at_ms: u64,
+    #[serde(default)]
+    pub publish_ref_absent_verified: bool,
 }
 
 /// Permanent post-publish receipt retained on `TeamRun` after completion (ADR-002 §1.6, #12).
@@ -673,6 +705,10 @@ pub struct TeamFeature {
     pub updated_at_ms: u64,
 }
 
+fn default_orchestrate_sub_round_cap() -> u32 {
+    DEFAULT_ORCHESTRATE_SUB_ROUND_CAP
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamRun {
     pub team_id: String,
@@ -702,11 +738,15 @@ pub struct TeamRun {
     #[serde(default)]
     pub legacy_merge_evidence: Option<Value>,
     #[serde(default)]
+    pub publish_send_gen: u64,
+    #[serde(default)]
     pub planning_round: u32,
     #[serde(default)]
     pub planning_completed: bool,
     #[serde(default)]
     pub orchestrate_sub_round: u32,
+    #[serde(default = "default_orchestrate_sub_round_cap")]
+    pub orchestrate_sub_round_cap: u32,
     #[serde(default)]
     pub lead_step_pending: bool,
     #[serde(default)]
@@ -742,6 +782,8 @@ pub struct TeamWorker {
     pub current_round: u32,
     pub active_graph_id: Option<String>,
     pub active_approval_id: Option<String>,
+    #[serde(default)]
+    pub superseded_by_rebind: bool,
     pub report_json: Option<Value>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -923,6 +965,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
             ("team_runs", "planning_round", "INTEGER NOT NULL DEFAULT 0"),
             ("team_runs", "planning_completed", "INTEGER NOT NULL DEFAULT 0"),
             ("team_runs", "orchestrate_sub_round", "INTEGER NOT NULL DEFAULT 0"),
+            ("team_runs", "orchestrate_sub_round_cap", "INTEGER NOT NULL DEFAULT 4"),
             ("team_runs", "lead_step_pending", "INTEGER NOT NULL DEFAULT 0"),
             ("team_runs", "lead_trigger", "TEXT"),
             ("team_runs", "pending_lead_tool_results_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -932,6 +975,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
             ("team_workers", "worktree_base_sha", "TEXT"),
             ("team_workers", "worktree_expected_head", "TEXT"),
             ("team_workers", "active_approval_id", "TEXT"),
+            ("team_workers", "superseded_by_rebind", "INTEGER NOT NULL DEFAULT 0"),
             ("team_tool_calls", "execution_id", "TEXT"),
             ("team_tool_calls", "call_seq", "INTEGER"),
         ] {
@@ -1648,12 +1692,16 @@ impl TeamStore {
         let conn = self.db();
         let mut st = conn.prepare(
             "SELECT team_id FROM team_runs
-             WHERE status IN ('planning', 'running', 'awaiting_approval')
+             WHERE status IN ('planning', 'running', 'awaiting_approval', 'stopping')
                 OR pending_merge_json IS NOT NULL
                 OR needs_resume = 1
                 OR EXISTS (
                     SELECT 1 FROM team_workers w
                     WHERE w.team_id = team_runs.team_id AND w.status = 'stopping'
+                )
+                OR EXISTS (
+                    SELECT 1 FROM team_executions e
+                    WHERE e.team_id = team_runs.team_id AND e.status = 'starting'
                 )
              ORDER BY created_at_ms ASC",
         )?;
@@ -1766,10 +1814,13 @@ impl TeamStore {
     }
 
     /// Resumes a team from `awaiting_auth` / `paused` after re-passing preflight under the
-    /// project's current `policy_version`, optionally updating resolved role bindings (#7, #9, #10).
-    /// When a role binding changes, refuses if open/stopping executions exist and safely retires
-    /// superseded workers (preserving completed history & clearing non-passed feature worker slots
-    /// so replacement models spawn fresh workers cleanly without `ERR_WORKER_BINDING_MISMATCH`).
+    /// project's current `policy_version`, optionally updating resolved role bindings (#4, #5, #10).
+    /// - Refuses if open/starting/stopping executions exist.
+    /// - Sets dedicated `superseded_by_rebind = 1` column on retired workers (never relying on
+    ///   `COALESCE(report_json, ...)`!).
+    /// - If a retired worker has undelivered `lead_brief`/`lead_to_worker`/`user_steer` messages,
+    ///   requires explicit `pending_input_action` (`migrate` -> stage into `team_role_pending_inputs`
+    ///   and mark old consumed; `discard` -> mark old consumed without copying; `None` -> reject!).
     pub fn resume_after_preflight_cas(
         &self,
         team_id: &str,
@@ -1777,6 +1828,7 @@ impl TeamStore {
         new_policy_version: u64,
         updated_bindings: &BTreeMap<String, RoleRuntimeBinding>,
         next_status: TeamRunStatus,
+        pending_input_action: Option<PendingInputAction>,
     ) -> Result<(TeamRun, Vec<TeamWorker>), M1Error> {
         let now = now_wall_ms() as i64;
         let bindings_json = serde_json::to_string(updated_bindings)?;
@@ -1804,7 +1856,7 @@ impl TeamStore {
             if !changed_roles.is_empty() {
                 let open_count: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM team_executions
-                     WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                     WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                     [team_id],
                     |r| r.get(0),
                 )?;
@@ -1830,44 +1882,116 @@ impl TeamStore {
                     st.query_map([team_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
                 drop(st);
 
+                let mut to_retire: Vec<TeamWorker> = Vec::new();
                 for wid in worker_ids {
                     let w = load_worker_in(tx, &wid)?;
                     let matches_new = updated_bindings.get(&w.role).is_some_and(|b| {
                         b.harness == w.harness && b.model == w.model && b.effort == w.effort
                     });
                     if !matches_new {
-                        let note_json = serde_json::to_string(&serde_json::json!({
-                            "superseded_by_rebind": true,
-                            "previous_harness": w.harness,
-                            "previous_model": w.model,
-                            "previous_effort": w.effort,
-                        }))?;
-                        tx.execute(
-                            "UPDATE team_workers
-                             SET status = 'cancelled', active_graph_id = NULL, active_approval_id = NULL,
-                                 report_json = COALESCE(report_json, ?2), updated_at_ms = ?3
-                             WHERE worker_id = ?1",
-                            params![wid, note_json, now],
-                        )?;
-                        // Clear superseded implementer slot ONLY on pending/implementing/fixing features:
-                        // NEVER clear `implementer_worker_id` on `reviewing` features so the Reviewer
-                        // can still inspect the retired implementer's worktree snapshot (#10)!
-                        tx.execute(
-                            "UPDATE team_features
-                             SET implementer_worker_id = NULL, updated_at_ms = ?3
-                             WHERE team_id = ?1 AND implementer_worker_id = ?2
-                               AND status IN ('pending', 'implementing', 'fixing')",
-                            params![team_id, wid, now],
-                        )?;
-                        tx.execute(
-                            "UPDATE team_features
-                             SET reviewer_worker_id = NULL, updated_at_ms = ?3
-                             WHERE team_id = ?1 AND reviewer_worker_id = ?2
-                               AND status NOT IN ('passed', 'cancelled')",
-                            params![team_id, wid, now],
-                        )?;
-                        retired_workers.push(load_worker_in(tx, &wid)?);
+                        to_retire.push(w);
                     }
+                }
+
+                // #5: Inspect ALL undelivered inputs (`lead_brief`, unconsumed `lead_to_worker`,
+                // unconsumed `user_steer`) on retiring workers BEFORE modifying any row!
+                let mut pending_by_worker: Vec<(TeamWorker, Vec<TeamWorkerMessage>)> = Vec::new();
+                let mut total_pending_inputs = 0usize;
+                for w in &to_retire {
+                    let mut mst = tx.prepare(
+                        "SELECT id, worker_id, team_id, direction, sender, content, consumed, created_at_ms
+                         FROM team_worker_messages
+                         WHERE worker_id = ?1
+                           AND (direction = 'lead_brief'
+                                OR (direction IN ('user_steer', 'lead_to_worker') AND consumed = 0))
+                         ORDER BY id ASC",
+                    )?;
+                    let msgs: Vec<TeamWorkerMessage> =
+                        mst.query_map([&w.worker_id], map_message_row)?.collect::<Result<_, _>>()?;
+                    drop(mst);
+                    total_pending_inputs += msgs.len();
+                    pending_by_worker.push((w.clone(), msgs));
+                }
+                if total_pending_inputs > 0 && pending_input_action.is_none() {
+                    let wids: Vec<&str> = pending_by_worker
+                        .iter()
+                        .filter(|(_, m)| !m.is_empty())
+                        .map(|(w, _)| w.worker_id.as_str())
+                        .collect();
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_REBIND_PENDING_INPUTS_ACTION_REQUIRED: retiring worker(s) {wids:?} have {total_pending_inputs} undelivered brief/directive/steer message(s); pass pending_input_action=\"migrate\" or \"discard\" explicitly"
+                        ),
+                    ));
+                }
+
+                for (w, msgs) in pending_by_worker {
+                    let wid = &w.worker_id;
+                    if !msgs.is_empty() {
+                        match pending_input_action {
+                            Some(PendingInputAction::Migrate) => {
+                                for m in &msgs {
+                                    tx.execute(
+                                        "INSERT INTO team_role_pending_inputs
+                                         (team_id, role, feature_id, direction, sender, content, created_at_ms)
+                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                        params![
+                                            team_id,
+                                            w.role,
+                                            w.feature_id,
+                                            m.direction,
+                                            m.sender,
+                                            m.content,
+                                            now,
+                                        ],
+                                    )?;
+                                }
+                                tx.execute(
+                                    "UPDATE team_worker_messages SET consumed = 1
+                                     WHERE worker_id = ?1
+                                       AND direction IN ('user_steer', 'lead_to_worker', 'lead_brief')",
+                                    [wid],
+                                )?;
+                            }
+                            Some(PendingInputAction::Discard) => {
+                                tx.execute(
+                                    "UPDATE team_worker_messages SET consumed = 1
+                                     WHERE worker_id = ?1
+                                       AND direction IN ('user_steer', 'lead_to_worker', 'lead_brief')",
+                                    [wid],
+                                )?;
+                            }
+                            None => unreachable!("checked above"),
+                        }
+                    }
+
+                    // #4: Dedicated `superseded_by_rebind = 1` column (NEVER depends on `report_json` being NULL!).
+                    tx.execute(
+                        "UPDATE team_workers
+                         SET status = 'cancelled', superseded_by_rebind = 1,
+                             active_graph_id = NULL, active_approval_id = NULL, updated_at_ms = ?2
+                         WHERE worker_id = ?1",
+                        params![wid, now],
+                    )?;
+                    // Clear superseded implementer slot ONLY on pending/implementing/fixing features:
+                    // NEVER clear `implementer_worker_id` on `reviewing` features so the Reviewer
+                    // can still inspect the retired implementer's worktree snapshot (#4, #10)!
+                    tx.execute(
+                        "UPDATE team_features
+                         SET implementer_worker_id = NULL, updated_at_ms = ?3
+                         WHERE team_id = ?1 AND implementer_worker_id = ?2
+                           AND status IN ('pending', 'implementing', 'fixing')",
+                        params![team_id, wid, now],
+                    )?;
+                    tx.execute(
+                        "UPDATE team_features
+                         SET reviewer_worker_id = NULL, updated_at_ms = ?3
+                         WHERE team_id = ?1 AND reviewer_worker_id = ?2
+                           AND status NOT IN ('passed', 'cancelled')",
+                        params![team_id, wid, now],
+                    )?;
+                    retired_workers.push(load_worker_in(tx, wid)?);
                 }
             }
 
@@ -1888,6 +2012,98 @@ impl TeamStore {
                 params![team_id, next_status.as_str(), new_policy_version as i64, bindings_json, now],
             )?;
             Ok((load_team_in(tx, team_id)?, retired_workers))
+        })
+    }
+
+    /// Explicitly extends `orchestrate_sub_round_cap` by `extra_turns` (up to `HARD_MAX_ORCHESTRATE_SUB_ROUND_CAP`)
+    /// when a team is paused at `ERR_LEAD_MAX_TURNS`, resuming the team into `running` (#6)!
+    pub fn extend_orchestrate_sub_round_cap_cas(
+        &self,
+        team_id: &str,
+        expected_version: u64,
+        extra_turns: u32,
+        note: Option<&str>,
+    ) -> Result<(TeamRun, Option<TeamWorkerMessage>), M1Error> {
+        let now = now_wall_ms() as i64;
+        self.write(|tx| {
+            let cur = load_team_in(tx, team_id)?;
+            require_cas_and_non_terminal(
+                &cur,
+                Some(expected_version),
+                &[TeamRunStatus::AwaitingUser, TeamRunStatus::Paused],
+            )?;
+            let next_cap = cur.orchestrate_sub_round_cap.saturating_add(extra_turns);
+            if next_cap > HARD_MAX_ORCHESTRATE_SUB_ROUND_CAP {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "ERR_LEAD_MAX_TURNS_HARD_CAP: orchestrate sub-round cap already at hard limit ({HARD_MAX_ORCHESTRATE_SUB_ROUND_CAP})"
+                    ),
+                ));
+            }
+            let mut steer_msg = None;
+            if let Some(text) = note.map(str::trim).filter(|s| !s.is_empty())
+                && let Some(lead_wid) = tx
+                    .query_row(
+                        "SELECT worker_id FROM team_workers
+                         WHERE team_id = ?1 AND role = 'lead'
+                           AND status NOT IN ('completed', 'failed', 'cancelled', 'discarded')
+                         ORDER BY created_at_ms DESC LIMIT 1",
+                        [team_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                let clean = scrub(text);
+                tx.execute(
+                    "INSERT INTO team_worker_messages
+                     (worker_id, team_id, direction, sender, content, consumed, created_at_ms)
+                     VALUES (?1, ?2, 'user_steer', 'user', ?3, 0, ?4)",
+                    params![lead_wid, team_id, clean, now],
+                )?;
+                let mid = tx.last_insert_rowid();
+                steer_msg = Some(tx.query_row(
+                    "SELECT id, worker_id, team_id, direction, sender, content, consumed, created_at_ms
+                     FROM team_worker_messages WHERE id = ?1",
+                    [mid],
+                    map_message_row,
+                )?);
+            }
+            tx.execute(
+                "UPDATE team_runs
+                 SET status = 'running', orchestrate_sub_round_cap = ?2, error = NULL,
+                     needs_resume = 1, version = version + 1, updated_at_ms = ?3
+                 WHERE team_id = ?1",
+                params![team_id, next_cap as i64, now],
+            )?;
+            Ok((load_team_in(tx, team_id)?, steer_msg))
+        })
+    }
+
+    /// Explicitly finishes a capped Lead orchestration turn (`lead_step_pending = 0`, resets
+    /// `orchestrate_sub_round`/`cap`) and resumes the team into `running` (#6)!
+    pub fn finish_lead_orchestration_cas(
+        &self,
+        team_id: &str,
+        expected_version: u64,
+    ) -> Result<TeamRun, M1Error> {
+        let now = now_wall_ms() as i64;
+        self.write(|tx| {
+            let cur = load_team_in(tx, team_id)?;
+            require_cas_and_non_terminal(
+                &cur,
+                Some(expected_version),
+                &[TeamRunStatus::AwaitingUser, TeamRunStatus::Paused],
+            )?;
+            tx.execute(
+                "UPDATE team_runs
+                 SET status = 'running', lead_step_pending = 0, lead_trigger = NULL,
+                     orchestrate_sub_round = 0, orchestrate_sub_round_cap = ?2,
+                     error = NULL, needs_resume = 1, version = version + 1, updated_at_ms = ?3
+                 WHERE team_id = ?1",
+                params![team_id, DEFAULT_ORCHESTRATE_SUB_ROUND_CAP as i64, now],
+            )?;
+            load_team_in(tx, team_id)
         })
     }
 
@@ -2072,15 +2288,30 @@ impl TeamStore {
         })
     }
 
+    /// Returns the next monotonic `send_gen` (`publish_send_gen + 1`) so callers can prove
+    /// `refs/heads/wovra/<team_id>-g<send_gen>` does NOT pre-exist in Git BEFORE persisting
+    /// `PendingTeamMerge` (#10).
+    pub fn peek_next_publish_send_gen(&self, team_id: &str) -> Result<u64, M1Error> {
+        let conn = self.db();
+        let prev_gen: i64 =
+            conn.query_row("SELECT publish_send_gen FROM team_runs WHERE team_id = ?1", [team_id], |r| {
+                r.get(0)
+            })?;
+        Ok(prev_gen.max(0) as u64 + 1)
+    }
+
     /// Freezes a single-publisher `PendingTeamMerge` intent with unique `publish_auth_id`,
-    /// real publisher identity, monotonic `send_gen`, trust level, expiry, and independent
-    /// `publish_ref` BEFORE mutating Git (ADR-002 §1.6, #12).
+    /// real publisher identity, monotonic `send_gen` (verified against `expected_send_gen`),
+    /// trust level, expiry, pre-absence verification bit, and independent `publish_ref`
+    /// BEFORE mutating Git (ADR-002 §1.6, #10, #12).
     #[allow(clippy::too_many_arguments)]
     pub fn begin_pending_merge(
         &self,
         team_id: &str,
         expected_version: u64,
         expected_policy_version: u64,
+        expected_send_gen: u64,
+        publish_ref_absent_verified: bool,
         publisher_id: &str,
         project_id: &str,
         repo_path: &str,
@@ -2130,6 +2361,14 @@ impl TeamStore {
                     r.get(0)
                 })?;
             let send_gen = prev_gen.max(0) as u64 + 1;
+            if send_gen != expected_send_gen {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_PUBLISH_GEN_CONFLICT: expected send_gen {expected_send_gen}, computed {send_gen}"
+                    ),
+                ));
+            }
             let publish_auth_id = next_unique_id(tx, "publish_auth", "pub")?;
             let publish_ref = format!("refs/heads/wovra/{team_id}-g{send_gen}");
             if publish_ref == target_ref {
@@ -2156,6 +2395,7 @@ impl TeamStore {
                 expires_at_ms: now.saturating_add(ttl_ms),
                 consumed_at_ms: now,
                 recorded_at_ms: now,
+                publish_ref_absent_verified,
             };
             let intent_json = serde_json::to_string(&intent)?;
             tx.execute(
@@ -2286,10 +2526,9 @@ impl TeamStore {
     }
 
     /// Phase 1 of two-phase team cancel (#1, #13):
-    /// Atomically freezes active workers into `stopping` (preserving `active_graph_id` and open
-    /// `team_executions` until M1 confirms stop) and bumps `team.version` / clears `needs_resume`.
-    /// Refuses if terminal (`Completed`/`Failed`) or if a `pending_merge` publish transaction is active!
-    /// Returns `Ok(None)` if already `Cancelled`.
+    /// Atomically persists team-wide `status = 'stopping'` and marks ALL non-terminal workers
+    /// `stopping` (blocking any concurrent worker creation / `intent` / bind / start while
+    /// preserving `active_graph_id` and open `team_executions` until M1 confirms stop!).
     pub fn begin_cancel_team_stop_cas(&self, team_id: &str) -> Result<Option<PolicyFreezeOutcome>, M1Error> {
         let now = now_wall_ms() as i64;
         self.write(|tx| {
@@ -2314,13 +2553,12 @@ impl TeamStore {
                 "UPDATE team_workers
                  SET status = 'stopping', updated_at_ms = ?2
                  WHERE team_id = ?1
-                   AND status NOT IN ('completed', 'failed', 'cancelled', 'discarded')
-                   AND (status IN ('running', 'pending', 'stopping') OR active_graph_id IS NOT NULL)",
+                   AND status NOT IN ('completed', 'failed', 'cancelled', 'discarded')",
                 params![team_id, now],
             )?;
             let n = tx.execute(
                 "UPDATE team_runs
-                 SET needs_resume = 0, version = version + 1, updated_at_ms = ?2
+                 SET status = 'stopping', needs_resume = 0, version = version + 1, updated_at_ms = ?2
                  WHERE team_id = ?1 AND version = ?3 AND pending_merge_json IS NULL
                    AND status NOT IN ('completed', 'failed', 'cancelled')",
                 params![team_id, now, cur.version as i64],
@@ -2336,9 +2574,15 @@ impl TeamStore {
     }
 
     /// Phase 2 of two-phase team cancel AFTER M1 confirmed all graphs stopped (#1, #13):
-    /// Atomically cancels open executions, marks non-terminal workers `cancelled`, cancels
-    /// non-passed features, and transitions team into `cancelled`.
-    pub fn finish_cancel_team_cas(&self, team_id: &str, reason: &str) -> Result<TeamRun, M1Error> {
+    /// Verifies `cur.status == Stopping`, exact Phase-1 `expected_stop_version`, AND that NO new
+    /// graph appeared outside `stopped_graphs` before cancelling executions and finalizing `cancelled`!
+    pub fn finish_cancel_team_cas(
+        &self,
+        team_id: &str,
+        expected_stop_version: u64,
+        stopped_graphs: &[String],
+        reason: &str,
+    ) -> Result<TeamRun, M1Error> {
         let now = now_wall_ms() as i64;
         let scrubbed = scrub(reason);
         self.write(|tx| {
@@ -2358,9 +2602,25 @@ impl TeamStore {
                     "ERR_MERGE_IN_PROGRESS: cannot cancel while publish transaction is active",
                 ));
             }
+            if cur.status != TeamRunStatus::Stopping || cur.version != expected_stop_version {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_TEAM_STOP_VERSION_CONFLICT: expected stopping@{expected_stop_version}, got {:?}@{}",
+                        cur.status, cur.version
+                    ),
+                ));
+            }
+            let (live_graphs, _) = collect_team_open_handles(tx, &cur)?;
+            if live_graphs.iter().any(|g| !stopped_graphs.iter().any(|sg| sg == g)) {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    "ERR_STOP_HANDLES_CHANGED: unstopped graph appeared during cancel phase 2; refusing cleanup",
+                ));
+            }
             tx.execute(
                 "UPDATE team_executions SET status = 'cancelled', updated_at_ms = ?2
-                 WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                 WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                 params![team_id, now],
             )?;
             tx.execute(
@@ -2384,9 +2644,8 @@ impl TeamStore {
                  SET status = 'cancelled', approval_id = NULL, integration_proposal_json = NULL,
                      lead_step_pending = 0, lead_trigger = NULL, needs_resume = 0,
                      error = ?2, version = version + 1, updated_at_ms = ?3, finished_at_ms = ?3
-                 WHERE team_id = ?1 AND version = ?4 AND pending_merge_json IS NULL
-                   AND status NOT IN ('completed', 'failed', 'cancelled')",
-                params![team_id, scrubbed, now, cur.version as i64],
+                 WHERE team_id = ?1 AND version = ?4 AND status = 'stopping' AND pending_merge_json IS NULL",
+                params![team_id, scrubbed, now, expected_stop_version as i64],
             )?;
             if n != 1 {
                 return Err(M1Error::new(
@@ -2399,7 +2658,7 @@ impl TeamStore {
     }
 
     /// Freezes a team when M1 stop timed out or failed during cancel or policy freeze (#1):
-    /// marks open executions `reconciling`, preserves `stopping` status & `active_graph_id` on
+    /// marks open/starting executions `reconciling`, preserves `stopping` status & `active_graph_id` on
     /// affected workers (NEVER deletes worktrees or resets them to `paused`), and freezes the team
     /// in `awaiting_user` for manual reconciliation!
     pub fn mark_team_stop_failed_reconciling(
@@ -2417,7 +2676,7 @@ impl TeamStore {
             }
             tx.execute(
                 "UPDATE team_executions SET status = 'reconciling', updated_at_ms = ?2
-                 WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                 WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                 params![team_id, now],
             )?;
             tx.execute(
@@ -2456,8 +2715,9 @@ impl TeamStore {
     }
 
     /// Phase 1 of two-phase policy-change freeze (#1, #13):
-    /// Marks active workers `stopping` (keeping `active_graph_id` and open executions intact until
-    /// M1 confirms stop) and bumps `team.version` / clears `needs_resume`.
+    /// Persists team-wide `status = 'stopping'` and marks ALL non-terminal workers `stopping`
+    /// (blocking concurrent dispatch/bind/start while keeping `active_graph_id` and open executions
+    /// intact until M1 confirms stop!).
     pub fn begin_policy_freeze_stop_cas(
         &self,
         team_id: &str,
@@ -2477,13 +2737,12 @@ impl TeamStore {
                 "UPDATE team_workers
                  SET status = 'stopping', updated_at_ms = ?2
                  WHERE team_id = ?1
-                   AND status NOT IN ('completed', 'failed', 'cancelled', 'discarded')
-                   AND (status IN ('running', 'pending', 'stopping') OR active_graph_id IS NOT NULL)",
+                   AND status NOT IN ('completed', 'failed', 'cancelled', 'discarded')",
                 params![team_id, now],
             )?;
             tx.execute(
                 "UPDATE team_runs
-                 SET needs_resume = 0, version = version + 1, updated_at_ms = ?2
+                 SET status = 'stopping', needs_resume = 0, version = version + 1, updated_at_ms = ?2
                  WHERE team_id = ?1 AND pending_merge_json IS NULL
                    AND status NOT IN ('completed', 'failed', 'cancelled')",
                 params![team_id, now],
@@ -2493,13 +2752,15 @@ impl TeamStore {
     }
 
     /// Phase 2 of two-phase policy-change freeze AFTER M1 confirmed all graphs stopped (#1, #13):
-    /// Updates `policy_version`, invalidates stale proposals, restores pending inputs from unstarted
-    /// executions, and transitions non-reconciling workers to `paused`.
-    /// NEVER resets any worker with a `reconciling` execution out of `stopping` — if any exist,
-    /// keeps the team frozen in `awaiting_user`!
+    /// Verifies `cur.status == Stopping`, exact Phase-1 `expected_stop_version`, and that NO new
+    /// graph appeared outside `stopped_graphs`. Updates `policy_version`, invalidates stale proposals,
+    /// restores pending inputs from unstarted executions, and transitions non-reconciling workers to `paused`.
+    /// NEVER resets any worker with a `reconciling` execution out of `stopping`!
     pub fn finish_policy_freeze_cas(
         &self,
         team_id: &str,
+        expected_stop_version: u64,
+        stopped_graphs: &[String],
         new_policy_version: u64,
         reason: &str,
     ) -> Result<Option<TeamRun>, M1Error> {
@@ -2509,6 +2770,22 @@ impl TeamStore {
             let cur = load_team_in(tx, team_id)?;
             if cur.status.is_terminal() || cur.pending_merge.is_some() {
                 return Ok(None);
+            }
+            if cur.status != TeamRunStatus::Stopping || cur.version != expected_stop_version {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_TEAM_STOP_VERSION_CONFLICT: expected stopping@{expected_stop_version}, got {:?}@{}",
+                        cur.status, cur.version
+                    ),
+                ));
+            }
+            let (live_graphs, _) = collect_team_open_handles(tx, &cur)?;
+            if live_graphs.iter().any(|g| !stopped_graphs.iter().any(|sg| sg == g)) {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    "ERR_STOP_HANDLES_CHANGED: unstopped graph appeared during policy freeze phase 2",
+                ));
             }
             // Restore pending inputs (`user_steer` + `lead_to_worker`) from unstarted executions (#6).
             let input_rows: Vec<(String, String)> = {
@@ -2533,7 +2810,7 @@ impl TeamStore {
             }
             tx.execute(
                 "UPDATE team_executions SET status = 'cancelled', updated_at_ms = ?2
-                 WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                 WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                 params![team_id, now],
             )?;
             // #1: NEVER reset any worker that has a `reconciling` execution out of `stopping`!
@@ -2577,9 +2854,8 @@ impl TeamStore {
                  SET status = ?2, policy_version = ?3, approval_id = NULL,
                      integration_proposal_json = NULL, needs_resume = 0,
                      error = ?4, version = version + 1, updated_at_ms = ?5
-                 WHERE team_id = ?1 AND pending_merge_json IS NULL
-                   AND status NOT IN ('completed', 'failed', 'cancelled')",
-                params![team_id, next_st, new_policy_version as i64, next_err, now],
+                 WHERE team_id = ?1 AND version = ?6 AND status = 'stopping' AND pending_merge_json IS NULL",
+                params![team_id, next_st, new_policy_version as i64, next_err, now, expected_stop_version as i64],
             )?;
             Ok(Some(load_team_in(tx, team_id)?))
         })
@@ -2664,7 +2940,11 @@ impl TeamStore {
 
     pub fn create_worker(&self, input: NewTeamWorkerInput) -> Result<TeamWorker, M1Error> {
         let now = now_wall_ms() as i64;
-        self.write(|tx| insert_worker_in(tx, &input, now))
+        self.write(|tx| {
+            let cur = load_team_in(tx, &input.team_id)?;
+            require_cas_and_non_terminal(&cur, None, &[])?;
+            insert_worker_in(tx, &input, now)
+        })
     }
 
     /// Atomically returns the existing worker bound to `(team_id, feature_id, slot)` OR creates one
@@ -2740,14 +3020,7 @@ impl TeamStore {
             };
             if let Some(wid) = existing_id {
                 let existing = load_worker_in(tx, wid)?;
-                let superseded = existing.status == TeamWorkerStatus::Cancelled
-                    && existing
-                        .report_json
-                        .as_ref()
-                        .and_then(|v| v.get("superseded_by_rebind"))
-                        .and_then(|b| b.as_bool())
-                        == Some(true);
-                if !superseded {
+                if !existing.superseded_by_rebind {
                     if existing.role != input.role
                         || existing.harness != input.harness
                         || existing.model != input.model
@@ -2802,7 +3075,8 @@ impl TeamStore {
             "SELECT worker_id, team_id, feature_id, name, role, harness, model, effort,
                     workspace_mode, worktree_path, branch_name, worktree_repo_path,
                     worktree_base_sha, worktree_expected_head, status, current_round,
-                    active_graph_id, active_approval_id, report_json, created_at_ms, updated_at_ms
+                    active_graph_id, active_approval_id, superseded_by_rebind,
+                    report_json, created_at_ms, updated_at_ms
              FROM team_workers WHERE team_id = ?1 ORDER BY created_at_ms ASC, worker_id ASC",
         )?;
         let rows = st.query_map([team_id], map_worker_row)?;
@@ -2974,7 +3248,7 @@ impl TeamStore {
                 let mut st = tx.prepare(
                     "SELECT graph_id, approval_id FROM team_executions
                      WHERE team_id = ?1 AND (worker_id = ?2 OR feature_id = ?3)
-                       AND status IN ('intent', 'pending_approval', 'running')",
+                       AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                 )?;
                 let rows: Vec<(String, Option<String>)> = st
                     .query_map(params![team.team_id, worker_id, fid], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -3007,7 +3281,7 @@ impl TeamStore {
             } else {
                 let mut st = tx.prepare(
                     "SELECT graph_id, approval_id FROM team_executions
-                     WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                     WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                 )?;
                 let rows: Vec<(String, Option<String>)> = st
                     .query_map([worker_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -3060,7 +3334,7 @@ impl TeamStore {
             let mut st = tx.prepare(
                 "SELECT execution_id, approval_id, steer_ids_json
                  FROM team_executions
-                 WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                 WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
             )?;
             let open_rows: Vec<(String, Option<String>, String)> = st
                 .query_map([worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -3229,7 +3503,7 @@ impl TeamStore {
                 tx.execute(
                     "UPDATE team_executions SET status = 'cancelled', updated_at_ms = ?3
                      WHERE team_id = ?1 AND (worker_id = ?2 OR feature_id = ?4)
-                       AND status IN ('intent', 'pending_approval', 'running')",
+                       AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                     params![team.team_id, worker_id, now, fid],
                 )?;
                 tx.execute(
@@ -3248,7 +3522,7 @@ impl TeamStore {
             } else {
                 tx.execute(
                     "UPDATE team_executions SET status = 'cancelled', updated_at_ms = ?2
-                     WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                     WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                     params![worker_id, now],
                 )?;
             }
@@ -3259,6 +3533,26 @@ impl TeamStore {
                  WHERE worker_id = ?1",
                 params![worker_id, now],
             )?;
+
+            // #7: Shared `parallel_and_verify` convergence check across ALL discard branches
+            // (including `awaiting_approval && owned_team_approval`)!
+            let parallel_converged = if team.loop_policy == "parallel_and_verify" && !team.lead_step_pending {
+                let rem_impl: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM team_features
+                     WHERE team_id = ?1 AND status IN ('pending', 'implementing', 'fixing')",
+                    [&team.team_id],
+                    |r| r.get(0),
+                )?;
+                let any_ready: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM team_features
+                     WHERE team_id = ?1 AND status IN ('reviewing', 'passed')",
+                    [&team.team_id],
+                    |r| r.get(0),
+                )?;
+                rem_impl == 0 && any_ready > 0
+            } else {
+                false
+            };
 
             let had_proposal = team.integration_proposal.is_some();
             if had_proposal {
@@ -3277,47 +3571,44 @@ impl TeamStore {
                 )?;
             } else if team.status == TeamRunStatus::AwaitingApproval && owned_team_approval {
                 let next_st = if team.planning_completed { "running" } else { "planning" };
-                tx.execute(
-                    "UPDATE team_runs
-                     SET approval_id = NULL, status = ?2, needs_resume = 1,
-                         version = version + 1, updated_at_ms = ?3
-                     WHERE team_id = ?1",
-                    params![team.team_id, next_st, now],
-                )?;
-            } else {
-                // #8: In `parallel_and_verify`, discarding the last remaining implementing feature
-                // when other features are already reviewing/passed must also trigger Lead convergence!
-                let parallel_converged = if team.loop_policy == "parallel_and_verify" && !team.lead_step_pending {
-                    let rem_impl: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM team_features
-                         WHERE team_id = ?1 AND status IN ('pending', 'implementing', 'fixing')",
-                        [&team.team_id],
-                        |r| r.get(0),
-                    )?;
-                    let any_ready: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM team_features
-                         WHERE team_id = ?1 AND status IN ('reviewing', 'passed')",
-                        [&team.team_id],
-                        |r| r.get(0),
-                    )?;
-                    rem_impl == 0 && any_ready > 0
-                } else {
-                    false
-                };
                 if parallel_converged {
                     tx.execute(
                         "UPDATE team_runs
-                         SET lead_step_pending = 1, lead_trigger = 'parallel_implementers_done',
-                             orchestrate_sub_round = 0, version = version + 1, updated_at_ms = ?2
+                         SET approval_id = NULL, status = ?2, needs_resume = 1,
+                             lead_step_pending = 1, lead_trigger = 'parallel_implementers_done',
+                             orchestrate_sub_round = 0, orchestrate_sub_round_cap = ?3,
+                             version = version + 1, updated_at_ms = ?4
                          WHERE team_id = ?1",
-                        params![team.team_id, now],
+                        params![
+                            team.team_id,
+                            next_st,
+                            DEFAULT_ORCHESTRATE_SUB_ROUND_CAP as i64,
+                            now,
+                        ],
                     )?;
                 } else {
                     tx.execute(
-                        "UPDATE team_runs SET version = version + 1, updated_at_ms = ?2 WHERE team_id = ?1",
-                        params![team.team_id, now],
+                        "UPDATE team_runs
+                         SET approval_id = NULL, status = ?2, needs_resume = 1,
+                             version = version + 1, updated_at_ms = ?3
+                         WHERE team_id = ?1",
+                        params![team.team_id, next_st, now],
                     )?;
                 }
+            } else if parallel_converged {
+                tx.execute(
+                    "UPDATE team_runs
+                     SET lead_step_pending = 1, lead_trigger = 'parallel_implementers_done',
+                         orchestrate_sub_round = 0, orchestrate_sub_round_cap = ?2,
+                         version = version + 1, updated_at_ms = ?3
+                     WHERE team_id = ?1",
+                    params![team.team_id, DEFAULT_ORCHESTRATE_SUB_ROUND_CAP as i64, now],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE team_runs SET version = version + 1, updated_at_ms = ?2 WHERE team_id = ?1",
+                    params![team.team_id, now],
+                )?;
             }
             Ok((load_worker_in(tx, worker_id)?, load_team_in(tx, &team.team_id)?, had_proposal))
         })
@@ -3337,7 +3628,7 @@ impl TeamStore {
             let worker = load_worker_in(tx, worker_id)?;
             tx.execute(
                 "UPDATE team_executions SET status = 'reconciling', updated_at_ms = ?2
-                 WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                 WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                 params![worker_id, now],
             )?;
             tx.execute(
@@ -3368,7 +3659,8 @@ impl TeamStore {
             "SELECT worker_id, team_id, feature_id, name, role, harness, model, effort,
                     workspace_mode, worktree_path, branch_name, worktree_repo_path,
                     worktree_base_sha, worktree_expected_head, status, current_round,
-                    active_graph_id, active_approval_id, report_json, created_at_ms, updated_at_ms
+                    active_graph_id, active_approval_id, superseded_by_rebind,
+                    report_json, created_at_ms, updated_at_ms
              FROM team_workers WHERE team_id = ?1 AND status = 'stopping' ORDER BY updated_at_ms ASC",
         )?;
         let rows = st.query_map([team_id], map_worker_row)?;
@@ -3387,13 +3679,28 @@ impl TeamStore {
             "SELECT worker_id, team_id, feature_id, name, role, harness, model, effort,
                     workspace_mode, worktree_path, branch_name, worktree_repo_path,
                     worktree_base_sha, worktree_expected_head, status, current_round,
-                    active_graph_id, active_approval_id, report_json, created_at_ms, updated_at_ms
+                    active_graph_id, active_approval_id, superseded_by_rebind,
+                    report_json, created_at_ms, updated_at_ms
              FROM team_workers WHERE status = 'stopping' ORDER BY updated_at_ms ASC",
         )?;
         let rows = st.query_map([], map_worker_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Lists all teams currently in persisted team-wide `stopping` state so startup recovery
+    /// freezes interrupted team stops before any dispatch (#1).
+    pub fn list_stopping_teams(&self) -> Result<Vec<TeamRun>, M1Error> {
+        let conn = self.db();
+        let mut st = conn
+            .prepare("SELECT team_id FROM team_runs WHERE status = 'stopping' ORDER BY updated_at_ms ASC")?;
+        let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(load_team_in(&conn, &id)?);
         }
         Ok(out)
     }
@@ -3452,7 +3759,7 @@ impl TeamStore {
             let open_exec: Option<TeamExecutionRecord> = tx
                 .query_row(
                     "SELECT execution_id FROM team_executions
-                     WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'running')
+                     WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')
                      ORDER BY created_at_ms DESC LIMIT 1",
                     [worker_id],
                     |r| r.get::<_, String>(0),
@@ -3476,10 +3783,9 @@ impl TeamStore {
                     Some(e) if e.status == "pending_approval" || e.status == "intent" => {
                         // Deliverable: revoking unstarted approval/intent rebuilds prompt with steer!
                     }
-                    Some(e) if e.status == "running" => {
-                        // #6: If Lead's final model call is already running (e.g. orchestrate turn
-                        // when all features are already done, OR planning already completed),
-                        // refuse steer instead of silently queuing a message nobody will ever read!
+                    Some(e) if e.status == "running" || e.status == "starting" => {
+                        // #3 & #6: `starting` is already claimed for launch (treat identically to `running`!):
+                        // If Lead's final model call is already running/starting, refuse steer!
                         let final_turn_running = (e.phase == "orchestrate" && all_active_features_done)
                             || (e.phase == "planning" && team.planning_completed);
                         if final_turn_running {
@@ -3517,10 +3823,9 @@ impl TeamStore {
                     ));
                 }
                 if let Some(e) = open_exec.as_ref()
-                    && e.status == "running"
+                    && (e.status == "running" || e.status == "starting")
                 {
-                    // #4: Use the running execution's actual `e.round` (not stale `feat.current_round`)
-                    // so a single-round reviewer (`max_rounds = 1`, `e.round = 1`) rejects steer!
+                    // #3 & #4: Treat `starting` identically to `running` AND use `e.round >= feat.max_rounds`!
                     let no_next_round = (worker.role == "reviewer" && e.round >= feat.max_rounds)
                         || (worker.role != "reviewer" && !team.role_bindings.contains_key("reviewer"));
                     if no_next_round {
@@ -3734,7 +4039,9 @@ impl TeamStore {
         team_status_if_approval: bool,
     ) -> Result<(TeamExecutionRecord, TeamRun), M1Error> {
         let now = now_wall_ms() as i64;
-        let exec_status = if approval_id.is_some() { "pending_approval" } else { "running" };
+        // #3: For standard (no approval), enter `starting` until `m1.start_graph` completes and
+        // `mark_execution_running` promotes `starting -> running`!
+        let exec_status = if approval_id.is_some() { "pending_approval" } else { "starting" };
         self.write(|tx| {
             let exec = load_execution_in(tx, execution_id)?;
             if exec.status == "cancelled_by_steer" {
@@ -3823,6 +4130,116 @@ impl TeamStore {
         })
     }
 
+    /// Single-transaction atomic claim `pending_approval -> starting` (#3):
+    /// Verifies team is `AwaitingApproval` with matching `(approval_id, policy_version)` (independent
+    /// of unrelated worker pauses that may have bumped `team.version`!), worker is not stopping/paused/terminal,
+    /// and execution matches `(execution_id, approval_id, graph_id, status == 'pending_approval')`.
+    /// ONLY the caller that wins this CAS may call `m1.set_graph_owner` + `m1.start_graph`!
+    pub fn claim_approval_for_start_cas(
+        &self,
+        execution_id: &str,
+        approval_id: &str,
+        expected_graph_id: &str,
+        expected_policy_version: u64,
+    ) -> Result<(TeamExecutionRecord, TeamRun), M1Error> {
+        let now = now_wall_ms() as i64;
+        self.write(|tx| {
+            let exec = load_execution_in(tx, execution_id)?;
+            if exec.status != "pending_approval" {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_APPROVAL_ALREADY_CLAIMED: execution {execution_id:?} is {:?}, not pending_approval",
+                        exec.status
+                    ),
+                ));
+            }
+            if exec.approval_id.as_deref() != Some(approval_id) || exec.graph_id != expected_graph_id {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_APPROVAL_BINDING_MISMATCH: execution {execution_id:?} does not match approval {approval_id:?} / graph {expected_graph_id:?}"
+                    ),
+                ));
+            }
+            let cur = load_team_in(tx, &exec.team_id)?;
+            require_cas_and_non_terminal(&cur, None, &[TeamRunStatus::AwaitingApproval])?;
+            if cur.approval_id.as_deref() != Some(approval_id) {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_APPROVAL_STALE: team {:?} current approval is {:?}, not {approval_id:?}",
+                        cur.team_id, cur.approval_id
+                    ),
+                ));
+            }
+            if cur.policy_version != expected_policy_version {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_POLICY_CHANGED: team policy_version is {}, expected {expected_policy_version}",
+                        cur.policy_version
+                    ),
+                ));
+            }
+            let worker = load_worker_in(tx, &exec.worker_id)?;
+            if worker.status.is_terminal()
+                || matches!(worker.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
+            {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_WORKER_NOT_ELIGIBLE: worker {:?} is {:?} and cannot start approved graph",
+                        worker.worker_id, worker.status
+                    ),
+                ));
+            }
+            let n_exec = tx.execute(
+                "UPDATE team_executions SET status = 'starting', updated_at_ms = ?2
+                 WHERE execution_id = ?1 AND status = 'pending_approval'",
+                params![execution_id, now],
+            )?;
+            if n_exec != 1 {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!("ERR_APPROVAL_ALREADY_CLAIMED: CAS failed for {execution_id:?}"),
+                ));
+            }
+            let resume_status = if exec.phase == "planning" && !cur.planning_completed {
+                "planning"
+            } else {
+                "running"
+            };
+            let n_team = tx.execute(
+                "UPDATE team_runs
+                 SET status = ?2, approval_id = NULL, needs_resume = 1,
+                     version = version + 1, updated_at_ms = ?3
+                 WHERE team_id = ?1 AND status = 'awaiting_approval' AND approval_id = ?4",
+                params![cur.team_id, resume_status, now, approval_id],
+            )?;
+            if n_team != 1 {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    "ERR_APPROVAL_ALREADY_CLAIMED: team approval claim CAS failed",
+                ));
+            }
+            Ok((load_execution_in(tx, execution_id)?, load_team_in(tx, &cur.team_id)?))
+        })
+    }
+
+    pub fn list_starting_executions(&self) -> Result<Vec<TeamExecutionRecord>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT execution_id FROM team_executions WHERE status = 'starting' ORDER BY created_at_ms ASC",
+        )?;
+        let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(load_execution_in(&conn, &id)?);
+        }
+        Ok(out)
+    }
+
     pub fn list_intent_executions(&self) -> Result<Vec<TeamExecutionRecord>, M1Error> {
         let conn = self.db();
         let mut st = conn.prepare(
@@ -3856,7 +4273,7 @@ impl TeamStore {
         let id: Option<String> = conn
             .query_row(
                 "SELECT execution_id FROM team_executions
-                 WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'running')
+                 WHERE worker_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')
                  ORDER BY created_at_ms DESC LIMIT 1",
                 [worker_id],
                 |r| r.get(0),
@@ -3869,7 +4286,7 @@ impl TeamStore {
         let conn = self.db();
         let mut st = conn.prepare(
             "SELECT execution_id FROM team_executions
-             WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'running')
+             WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')
              ORDER BY created_at_ms ASC",
         )?;
         let ids: Vec<String> = st.query_map([team_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
@@ -3883,17 +4300,17 @@ impl TeamStore {
     pub fn mark_execution_running(&self, execution_id: &str) -> Result<TeamExecutionRecord, M1Error> {
         let now = now_wall_ms() as i64;
         self.write(|tx| {
-            // #2: Strictly refuse `intent -> running` bypass! Must be bound (`pending_approval` or `running`).
+            // #2 & #3: Strictly refuse `intent -> running` bypass! Must be bound (`pending_approval`, `starting`, or `running`).
             let n = tx.execute(
                 "UPDATE team_executions SET status = 'running', updated_at_ms = ?2
-                 WHERE execution_id = ?1 AND status IN ('pending_approval', 'running')",
+                 WHERE execution_id = ?1 AND status IN ('pending_approval', 'starting', 'running')",
                 params![execution_id, now],
             )?;
             if n != 1 {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
                     format!(
-                        "ERR_EXECUTION_NOT_BOUND: cannot mark execution {execution_id:?} running (not in pending_approval/running)"
+                        "ERR_EXECUTION_NOT_BOUND: cannot mark execution {execution_id:?} running (not in pending_approval/starting/running)"
                     ),
                 ));
             }
@@ -3905,11 +4322,16 @@ impl TeamStore {
         let now = now_wall_ms() as i64;
         self.write(|tx| {
             let exec = load_execution_in(tx, execution_id)?;
-            tx.execute(
+            // #2: If 0 rows updated (e.g. execution already moved to `reconciling`/`settled`/`cancelled`),
+            // return IMMEDIATELY without clearing worker/feature pointers or restoring messages!
+            let n = tx.execute(
                 "UPDATE team_executions SET status = 'cancelled', updated_at_ms = ?2
-                 WHERE execution_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+                 WHERE execution_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
                 params![execution_id, now],
             )?;
+            if n == 0 {
+                return Ok(());
+            }
             tx.execute(
                 "UPDATE team_workers SET active_graph_id = NULL, active_approval_id = NULL, updated_at_ms = ?2
                  WHERE worker_id = ?1 AND active_graph_id = ?3",
@@ -3994,7 +4416,7 @@ impl TeamStore {
         let exec_target_status = if auth_suspend.is_some() { "auth_suspended" } else { "failed" };
         self.write(|tx| {
             let exec = load_execution_in(tx, execution_id)?;
-            if !matches!(exec.status.as_str(), "intent" | "pending_approval" | "running") {
+            if !matches!(exec.status.as_str(), "intent" | "pending_approval" | "starting" | "running") {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
                     format!("ERR_EXECUTION_STALE: execution {execution_id:?} is already {:?}", exec.status),
@@ -4136,7 +4558,7 @@ impl TeamStore {
             .transpose()?;
         self.write(|tx| {
             let exec = load_execution_in(tx, execution_id)?;
-            if !matches!(exec.status.as_str(), "pending_approval" | "running") {
+            if !matches!(exec.status.as_str(), "pending_approval" | "starting" | "running") {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
                     format!("ERR_EXECUTION_STALE: execution {execution_id:?} is in status {:?}", exec.status),
@@ -4276,6 +4698,22 @@ impl TeamStore {
                         now,
                     ],
                 )?;
+                // #4: When a Reviewer bounces a feature to `Fixing`, atomically release any
+                // superseded implementer worker slot (`superseded_by_rebind = 1`) so the replacement
+                // model spawns cleanly from the prior `commit_sha`!
+                if f.status == TeamFeatureStatus::Fixing {
+                    tx.execute(
+                        "UPDATE team_features SET implementer_worker_id = NULL, updated_at_ms = ?3
+                         WHERE team_id = ?1 AND feature_id = ?2
+                           AND implementer_worker_id IS NOT NULL
+                           AND EXISTS (
+                               SELECT 1 FROM team_workers w
+                               WHERE w.worker_id = team_features.implementer_worker_id
+                                 AND w.superseded_by_rebind = 1
+                           )",
+                        params![exec.team_id, f.feature_id, now],
+                    )?;
+                }
             }
 
             // #8: Atomic `parallel_and_verify` convergence inside the same SQLite transaction!
@@ -4291,12 +4729,13 @@ impl TeamStore {
 
             let effective_trigger: Option<&str> =
                 lead_trigger.or_else(|| parallel_converged.then_some("parallel_implementers_done"));
-            let (set_lead_pending, lead_trig, next_sub_round) = match effective_trigger {
-                Some(t) => (1i64, Some(t), 0i64),
+            let (set_lead_pending, lead_trig, next_sub_round, next_sub_cap) = match effective_trigger {
+                Some(t) => (1i64, Some(t), 0i64, DEFAULT_ORCHESTRATE_SUB_ROUND_CAP as i64),
                 None => (
                     i64::from(cur.lead_step_pending),
                     cur.lead_trigger.as_deref(),
                     cur.orchestrate_sub_round as i64,
+                    cur.orchestrate_sub_round_cap as i64,
                 ),
             };
             if let Some((st, err)) = next_team_status {
@@ -4308,9 +4747,10 @@ impl TeamStore {
                 tx.execute(
                     "UPDATE team_runs
                      SET status = ?2, approval_id = NULL, error = ?3, needs_resume = ?4,
-                         lead_step_pending = ?5, lead_trigger = ?6, orchestrate_sub_round = ?7,
-                         version = version + 1, updated_at_ms = ?8,
-                         finished_at_ms = COALESCE(?9, finished_at_ms)
+                         lead_step_pending = ?5, lead_trigger = ?6,
+                         orchestrate_sub_round = ?7, orchestrate_sub_round_cap = ?8,
+                         version = version + 1, updated_at_ms = ?9,
+                         finished_at_ms = COALESCE(?10, finished_at_ms)
                      WHERE team_id = ?1",
                     params![
                         exec.team_id,
@@ -4320,6 +4760,7 @@ impl TeamStore {
                         lp,
                         lt,
                         next_sub_round,
+                        next_sub_cap,
                         now,
                         finished,
                     ],
@@ -4328,10 +4769,10 @@ impl TeamStore {
                 tx.execute(
                     "UPDATE team_runs
                      SET approval_id = NULL, lead_step_pending = ?2, lead_trigger = ?3,
-                         orchestrate_sub_round = ?4,
-                         version = version + 1, updated_at_ms = ?5
+                         orchestrate_sub_round = ?4, orchestrate_sub_round_cap = ?5,
+                         version = version + 1, updated_at_ms = ?6
                      WHERE team_id = ?1",
-                    params![exec.team_id, set_lead_pending, lead_trig, next_sub_round, now],
+                    params![exec.team_id, set_lead_pending, lead_trig, next_sub_round, next_sub_cap, now],
                 )?;
             }
             Ok((load_worker_in(tx, &exec.worker_id)?, load_team_in(tx, &exec.team_id)?, emitted_bounce))
@@ -4365,7 +4806,7 @@ impl TeamStore {
         let results_str = serde_json::to_string(&clean_results)?;
         self.write(|tx| {
             let exec = load_execution_in(tx, execution_id)?;
-            if !matches!(exec.status.as_str(), "pending_approval" | "running") {
+            if !matches!(exec.status.as_str(), "pending_approval" | "starting" | "running") {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
                     format!("ERR_EXECUTION_STALE: lead execution {execution_id:?} is {:?}", exec.status),
@@ -4399,6 +4840,11 @@ impl TeamStore {
                  WHERE worker_id = ?1",
                 params![exec.worker_id, report_str, now],
             )?;
+            let next_sub_cap = if lead_step_pending {
+                cur.orchestrate_sub_round_cap as i64
+            } else {
+                DEFAULT_ORCHESTRATE_SUB_ROUND_CAP as i64
+            };
             if let Some((st, err)) = next_team_status {
                 let finished = st.is_terminal().then_some(now);
                 let scrubbed_err = err.map(scrub);
@@ -4407,11 +4853,11 @@ impl TeamStore {
                     "UPDATE team_runs
                      SET status = ?2, approval_id = NULL, error = ?3, needs_resume = ?4,
                          planning_round = ?5, planning_completed = ?6,
-                         orchestrate_sub_round = ?7,
-                         lead_step_pending = ?8, lead_trigger = ?9,
-                         pending_lead_tool_results_json = ?10,
-                         version = version + 1, updated_at_ms = ?11,
-                         finished_at_ms = COALESCE(?12, finished_at_ms)
+                         orchestrate_sub_round = ?7, orchestrate_sub_round_cap = ?8,
+                         lead_step_pending = ?9, lead_trigger = ?10,
+                         pending_lead_tool_results_json = ?11,
+                         version = version + 1, updated_at_ms = ?12,
+                         finished_at_ms = COALESCE(?13, finished_at_ms)
                      WHERE team_id = ?1",
                     params![
                         exec.team_id,
@@ -4421,6 +4867,7 @@ impl TeamStore {
                         planning_round as i64,
                         i64::from(planning_completed),
                         orchestrate_sub_round as i64,
+                        next_sub_cap,
                         i64::from(lead_step_pending),
                         lead_trigger,
                         results_str,
@@ -4433,16 +4880,17 @@ impl TeamStore {
                     "UPDATE team_runs
                      SET approval_id = NULL,
                          planning_round = ?2, planning_completed = ?3,
-                         orchestrate_sub_round = ?4,
-                         lead_step_pending = ?5, lead_trigger = ?6,
-                         pending_lead_tool_results_json = ?7,
-                         version = version + 1, updated_at_ms = ?8
+                         orchestrate_sub_round = ?4, orchestrate_sub_round_cap = ?5,
+                         lead_step_pending = ?6, lead_trigger = ?7,
+                         pending_lead_tool_results_json = ?8,
+                         version = version + 1, updated_at_ms = ?9
                      WHERE team_id = ?1",
                     params![
                         exec.team_id,
                         planning_round as i64,
                         i64::from(planning_completed),
                         orchestrate_sub_round as i64,
+                        next_sub_cap,
                         i64::from(lead_step_pending),
                         lead_trigger,
                         results_str,
@@ -4774,14 +5222,7 @@ impl TeamStore {
                 };
                 if let Some(wid) = existing_id {
                     let existing = load_worker_in(tx, wid)?;
-                    let superseded = existing.status == TeamWorkerStatus::Cancelled
-                        && existing
-                            .report_json
-                            .as_ref()
-                            .and_then(|v| v.get("superseded_by_rebind"))
-                            .and_then(|b| b.as_bool())
-                            == Some(true);
-                    if !superseded {
+                    if !existing.superseded_by_rebind {
                         if existing.role != input.role
                             || existing.harness != input.harness
                             || existing.model != input.model
@@ -5106,6 +5547,15 @@ fn require_cas_and_non_terminal(
             ),
         ));
     }
+    if cur.status == TeamRunStatus::Stopping && !allowed_from.contains(&TeamRunStatus::Stopping) {
+        return Err(M1Error::new(
+            ErrorCode::VersionConflict,
+            format!(
+                "ERR_TEAM_STOPPING: team {:?} is in team-wide stopping state; refusing concurrent mutation/dispatch",
+                cur.team_id
+            ),
+        ));
+    }
     if let Some(ev) = expected_version
         && cur.version != ev
     {
@@ -5157,6 +5607,29 @@ fn insert_worker_in(
             now,
         ],
     )?;
+    // #5: Atomically deliver any user-approved migrated pending inputs (`lead_brief`,
+    // `lead_to_worker`, `user_steer`) for this `(team_id, role, feature_id)` slot ONCE!
+    let migrated: Vec<(i64, String, String, String)> = {
+        let mut st = tx.prepare(
+            "SELECT id, direction, sender, content FROM team_role_pending_inputs
+             WHERE team_id = ?1 AND role = ?2
+               AND ((?3 IS NULL AND feature_id IS NULL) OR feature_id = ?3)
+             ORDER BY id ASC",
+        )?;
+        let rows = st.query_map(params![input.team_id, input.role, input.feature_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (pid, direction, sender, content) in migrated {
+        tx.execute(
+            "INSERT INTO team_worker_messages
+             (worker_id, team_id, direction, sender, content, consumed, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![worker_id, input.team_id, direction, sender, content, now],
+        )?;
+        tx.execute("DELETE FROM team_role_pending_inputs WHERE id = ?1", [pid])?;
+    }
     load_worker_in(tx, &worker_id)
 }
 
@@ -5211,7 +5684,7 @@ fn collect_team_open_handles(
     {
         let mut st = tx.prepare(
             "SELECT graph_id, approval_id FROM team_executions
-             WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'running')",
+             WHERE team_id = ?1 AND status IN ('intent', 'pending_approval', 'starting', 'running')",
         )?;
         let rows: Vec<(String, Option<String>)> =
             st.query_map([&cur.team_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
@@ -5307,9 +5780,9 @@ fn load_team_in(conn: &Connection, team_id: &str) -> Result<TeamRun, M1Error> {
                     role_bindings_json, required_roles_json, unresolved_roles_json,
                     max_review_rounds, budget_cap_usd, target_branch,
                     status, missing_providers_json, integration_proposal_json, pending_merge_json,
-                    publish_receipt_json, legacy_merge_evidence_json,
-                    planning_round, planning_completed, orchestrate_sub_round, lead_step_pending, lead_trigger,
-                    pending_lead_tool_results_json,
+                    publish_receipt_json, legacy_merge_evidence_json, publish_send_gen,
+                    planning_round, planning_completed, orchestrate_sub_round, orchestrate_sub_round_cap,
+                    lead_step_pending, lead_trigger, pending_lead_tool_results_json,
                     approval_id, needs_resume, error, version, created_at_ms, updated_at_ms, finished_at_ms
              FROM team_runs WHERE team_id = ?1",
             [team_id],
@@ -5338,7 +5811,8 @@ fn load_worker_in(conn: &Connection, worker_id: &str) -> Result<TeamWorker, M1Er
         "SELECT worker_id, team_id, feature_id, name, role, harness, model, effort,
                 workspace_mode, worktree_path, branch_name, worktree_repo_path,
                 worktree_base_sha, worktree_expected_head, status, current_round,
-                active_graph_id, active_approval_id, report_json, created_at_ms, updated_at_ms
+                active_graph_id, active_approval_id, superseded_by_rebind,
+                report_json, created_at_ms, updated_at_ms
          FROM team_workers WHERE worker_id = ?1",
         [worker_id],
         map_worker_row,
@@ -5369,7 +5843,7 @@ fn map_team_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TeamRun, M1Err
     let merge_raw: Option<String> = r.get(18)?;
     let receipt_raw: Option<String> = r.get(19)?;
     let legacy_merge_raw: Option<String> = r.get(20)?;
-    let pending_tool_results_raw: String = r.get(26)?;
+    let pending_tool_results_raw: String = r.get(28)?;
     let role_bindings: BTreeMap<String, RoleRuntimeBinding> = match serde_json::from_str(&bindings_raw) {
         Ok(v) => v,
         Err(e) => return Ok(Err(M1Error::from(e))),
@@ -5439,19 +5913,21 @@ fn map_team_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TeamRun, M1Err
         pending_merge,
         publish_receipt,
         legacy_merge_evidence,
-        planning_round: r.get::<_, i64>(21)?.max(0) as u32,
-        planning_completed: r.get::<_, i64>(22)? != 0,
-        orchestrate_sub_round: r.get::<_, i64>(23)?.max(0) as u32,
-        lead_step_pending: r.get::<_, i64>(24)? != 0,
-        lead_trigger: r.get(25)?,
+        publish_send_gen: r.get::<_, i64>(21)?.max(0) as u64,
+        planning_round: r.get::<_, i64>(22)?.max(0) as u32,
+        planning_completed: r.get::<_, i64>(23)? != 0,
+        orchestrate_sub_round: r.get::<_, i64>(24)?.max(0) as u32,
+        orchestrate_sub_round_cap: r.get::<_, i64>(25)?.max(1) as u32,
+        lead_step_pending: r.get::<_, i64>(26)? != 0,
+        lead_trigger: r.get(27)?,
         pending_lead_tool_results,
-        approval_id: r.get(27)?,
-        needs_resume: r.get::<_, i64>(28)? != 0,
-        error: r.get(29)?,
-        version: r.get::<_, i64>(30)?.max(0) as u64,
-        created_at_ms: r.get::<_, i64>(31)?.max(0) as u64,
-        updated_at_ms: r.get::<_, i64>(32)?.max(0) as u64,
-        finished_at_ms: r.get::<_, Option<i64>>(33)?.map(|v| v.max(0) as u64),
+        approval_id: r.get(29)?,
+        needs_resume: r.get::<_, i64>(30)? != 0,
+        error: r.get(31)?,
+        version: r.get::<_, i64>(32)?.max(0) as u64,
+        created_at_ms: r.get::<_, i64>(33)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(34)?.max(0) as u64,
+        finished_at_ms: r.get::<_, Option<i64>>(35)?.map(|v| v.max(0) as u64),
     }))
 }
 
@@ -5486,7 +5962,7 @@ fn map_feature_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TeamFeature
 }
 
 fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TeamWorker, M1Error>> {
-    let report_raw: Option<String> = r.get(18)?;
+    let report_raw: Option<String> = r.get(19)?;
     let report_json: Option<Value> = match report_raw.as_deref().map(serde_json::from_str).transpose() {
         Ok(v) => v,
         Err(e) => return Ok(Err(M1Error::from(e))),
@@ -5510,9 +5986,10 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TeamWorker, 
         current_round: r.get::<_, i64>(15)?.max(0) as u32,
         active_graph_id: r.get(16)?,
         active_approval_id: r.get(17)?,
+        superseded_by_rebind: r.get::<_, i64>(18)? != 0,
         report_json,
-        created_at_ms: r.get::<_, i64>(19)?.max(0) as u64,
-        updated_at_ms: r.get::<_, i64>(20)?.max(0) as u64,
+        created_at_ms: r.get::<_, i64>(20)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(21)?.max(0) as u64,
     }))
 }
 
@@ -6501,5 +6978,143 @@ mod tests {
             .collect();
         assert_eq!(bounce_calls.len(), 1);
         assert_eq!(bounce_calls[0].tool_name, "send_to_worker");
+    }
+
+    #[test]
+    fn round5_store_stopping_blocks_writes_cancel_cas_preserves_pointers_and_claim_mutex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = TeamStore::open(tmp.path()).unwrap();
+        let neon = RoleRuntimeBinding {
+            alias: Some("neon".into()),
+            harness: "antigravity".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: Some("high".into()),
+        };
+        let team = store
+            .create_team(NewTeamRunInput {
+                project_id: "proj-1".into(),
+                policy_version: 1,
+                session_id: "sess-1".into(),
+                goal: "Round 5 store invariants".into(),
+                template_id: None,
+                loop_policy: "per_feature_review".into(),
+                combo_test_cmd: None,
+                role_bindings: BTreeMap::from([("implementer".into(), neon.clone())]),
+                required_roles: vec!["implementer".into()],
+                unresolved_roles: vec![],
+                features: vec![NewTeamFeatureInput {
+                    feature_id: "f1".into(),
+                    title: "F1".into(),
+                    description: "Desc".into(),
+                    role: "implementer".into(),
+                }],
+                max_review_rounds: 3,
+                budget_cap_usd: 20.0,
+                target_branch: "main".into(),
+                status: TeamRunStatus::Running,
+                missing_providers: vec![],
+                approval_id: None,
+            })
+            .unwrap();
+        let (w1, _) = store
+            .spawn_or_get_feature_worker(
+                &team.team_id,
+                "f1",
+                FeatureWorkerSlot::Implementer,
+                NewTeamWorkerInput {
+                    team_id: team.team_id.clone(),
+                    feature_id: Some("f1".into()),
+                    name: "Neon 1".into(),
+                    role: "implementer".into(),
+                    harness: neon.harness.clone(),
+                    model: neon.model.clone(),
+                    effort: neon.effort.clone(),
+                    workspace_mode: WorkspaceMode::WriteSubset,
+                    worktree_path: None,
+                    branch_name: None,
+                    status: TeamWorkerStatus::Pending,
+                },
+            )
+            .unwrap();
+
+        // #3: `claim_approval_for_start_cas` single-winner mutual exclusion
+        let ex1 = store
+            .begin_execution_intent(&NewExecutionIntentInput {
+                team_id: team.team_id.clone(),
+                worker_id: w1.worker_id.clone(),
+                feature_id: Some("f1".into()),
+                phase: "implement".into(),
+                round: 1,
+                graph_id: "g-claim-1".into(),
+                prompt_digest: "d1".into(),
+                steer_ids: vec![],
+                expected_max_steer_id: 0,
+            })
+            .unwrap();
+        let _ = store.finalize_execution_intent(&ex1.execution_id, Some("app-1"), 0, true).unwrap();
+        let (claimed, t_claimed) =
+            store.claim_approval_for_start_cas(&ex1.execution_id, "app-1", "g-claim-1", 1).unwrap();
+        assert_eq!(claimed.status, "starting");
+        assert_eq!(t_claimed.status, TeamRunStatus::Running);
+        let second_claim =
+            store.claim_approval_for_start_cas(&ex1.execution_id, "app-1", "g-claim-1", 1).unwrap_err();
+        assert!(second_claim.message().contains("ERR_APPROVAL_ALREADY_CLAIMED"), "{second_claim}");
+
+        // #2: `cancel_execution` on an already-`reconciling` execution MUST NOT wipe `active_graph_id` or `active_execution_id`!
+        let _ = store.mark_execution_running(&ex1.execution_id).unwrap();
+        let _ = store.begin_cancel_team_stop_cas(&team.team_id).unwrap();
+        let _ =
+            store.mark_team_stop_failed_reconciling(&team.team_id, None, "ERR_STOP_TIMEOUT: test").unwrap();
+        store.cancel_execution(&ex1.execution_id).unwrap();
+        let w1_after = store.get_worker(&w1.worker_id).unwrap();
+        assert_eq!(w1_after.active_graph_id.as_deref(), Some("g-claim-1"));
+        let f1_after = store.get_team(&team.team_id).unwrap().features.into_iter().next().unwrap();
+        assert_eq!(f1_after.active_execution_id.as_deref(), Some(ex1.execution_id.as_str()));
+
+        // #1: Team-wide `stopping` blocks concurrent worker creation and execution intent creation!
+        let team2 = store
+            .create_team(NewTeamRunInput {
+                project_id: "proj-1".into(),
+                policy_version: 1,
+                session_id: "sess-1".into(),
+                goal: "Round 5 stopping fence".into(),
+                template_id: None,
+                loop_policy: "per_feature_review".into(),
+                combo_test_cmd: None,
+                role_bindings: BTreeMap::from([("implementer".into(), neon.clone())]),
+                required_roles: vec!["implementer".into()],
+                unresolved_roles: vec![],
+                features: vec![NewTeamFeatureInput {
+                    feature_id: "f2".into(),
+                    title: "F2".into(),
+                    description: "Desc".into(),
+                    role: "implementer".into(),
+                }],
+                max_review_rounds: 3,
+                budget_cap_usd: 20.0,
+                target_branch: "main".into(),
+                status: TeamRunStatus::Running,
+                missing_providers: vec![],
+                approval_id: None,
+            })
+            .unwrap();
+        let (t2_stopping, _, _) = store.begin_cancel_team_stop_cas(&team2.team_id).unwrap().unwrap();
+        assert_eq!(t2_stopping.status, TeamRunStatus::Stopping);
+        let cw_err = store
+            .create_worker(NewTeamWorkerInput {
+                team_id: team2.team_id.clone(),
+                feature_id: Some("f2".into()),
+                name: "Late Worker".into(),
+                role: "implementer".into(),
+                harness: neon.harness,
+                model: neon.model,
+                effort: neon.effort,
+                workspace_mode: WorkspaceMode::WriteSubset,
+                worktree_path: None,
+                branch_name: None,
+                status: TeamWorkerStatus::Pending,
+            })
+            .unwrap_err();
+        assert!(cw_err.message().contains("ERR_TEAM_STOPPING"), "{cw_err}");
     }
 }
