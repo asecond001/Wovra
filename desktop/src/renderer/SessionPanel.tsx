@@ -22,14 +22,25 @@ import type {
   V2SessionSwitch,
   V2Turn,
 } from "../shared/types";
+import {
+  applyMention,
+  buildMentionCandidates,
+  detectMentionTrigger,
+  parseSlashModelCommand,
+  stripSlashModelPrefix,
+  type MentionCandidate,
+  type MentionTrigger,
+} from "./composerMentions";
 import type { DraftStore } from "./draft";
 import { errorText } from "./errors";
+import { ExecutionSteps, InlineDiffCard } from "./ExecutionSteps";
 import { useIme } from "./ime";
+import { MarkdownView } from "./MarkdownView";
+import { useSlidingIndicator } from "./motion";
 import {
   canChoose,
   canUse,
   harnessNote,
-  modelLabel,
   NEEDS_RUNTIME,
   NO_SESSION,
   refusalText,
@@ -37,10 +48,10 @@ import {
   VERIFICATIONS,
 } from "./runtime";
 import { buildRows, type Paged, type RowItem } from "./timeline";
+import { computeVirtualWindow, rowOffsetOf } from "./virtualList";
 
-const ROW_ESTIMATE_PX = 94;
-const OVERSCAN = 12;
-const MAX_BLOCK_CHARS = 500;
+const ROW_ESTIMATE_PX = 104;
+const OVERSCAN = 10;
 
 const AUTHORS: Record<BlockAuthor, string> = { user: "你", agent: "Agent", unspecified: "未标注" };
 
@@ -52,6 +63,34 @@ const BUBBLE_STATES: Record<BubbleState, { label: string; tone: string }> = {
   withdrawn: { label: "已撤回", tone: "" },
   needsReview: { label: "待复核", tone: "warn" },
 };
+
+export type WorkMode = "chat" | "auto_code" | "team";
+
+const WORK_MODES: {
+  id: WorkMode;
+  label: string;
+  title: string;
+  supported: boolean;
+}[] = [
+  {
+    id: "chat",
+    label: "直聊",
+    title: "当前阶段后端尚未提供独立只读直聊通道，已禁选以避免误导",
+    supported: false,
+  },
+  {
+    id: "auto_code",
+    label: "自动编码",
+    title: "当前会话直连所选引擎并在项目工作区执行",
+    supported: true,
+  },
+  {
+    id: "team",
+    label: "协同",
+    title: "动态多 Agent 协同将于 Phase 6 接入，当前请使用右侧 Worker 协同抽屉",
+    supported: false,
+  },
+];
 
 export interface Timeline {
   sessionId: string;
@@ -85,16 +124,9 @@ const emptyTimeline = (sessionId: string): TimelineData => ({
   hasMore: true,
 });
 
-/**
- * Timeline data lives above the layout tree, so switching tabs does not reload it.
- *
- * All of it belongs to one session. Reads carry the visit they were made for and a number: an
- * answer for a session that was left, or one overtaken by a later answer, changes nothing.
- */
 export function useTimeline(sessionId: string, onStatus: (text: string) => void): Timeline {
   const [stored, setStored] = useState<TimelineData>(() => emptyTimeline(sessionId));
   const [loading, setLoading] = useState(false);
-  // Never the messages of the session before, not even for one frame.
   const data = stored.sessionId === sessionId ? stored : emptyTimeline(sessionId);
   const visit = useRef({ sessionId, number: 0 });
   if (visit.current.sessionId !== sessionId) {
@@ -106,7 +138,6 @@ export function useTimeline(sessionId: string, onStatus: (text: string) => void)
   const older = useRef<number | null>(null);
   const tail = useRef<{ visit: number; done: Promise<void> } | null>(null);
 
-  /** Whether an answer may still be shown; remembers it as the latest one of its kind. */
   const accept = useCallback((of: number, request: number, kind: "aux" | "page"): boolean => {
     if (of !== visit.current.number) return false;
     if (applied.current.visit !== of) {
@@ -142,7 +173,6 @@ export function useTimeline(sessionId: string, onStatus: (text: string) => void)
     update(sid, () => ({ blocks: page.blocks, gaps: page.gaps, hasMore: page.hasMore }));
   }, [accept, refreshAux, update]);
 
-  /** Merges newly synced tail blocks (e.g. from Home / phone follow-up); resets if replica generation moved. */
   const refreshTail = useCallback((): Promise<void> => {
     const { sessionId: sid, number } = visit.current;
     if (sid === NO_SESSION) return Promise.resolve();
@@ -209,7 +239,6 @@ export function useTimeline(sessionId: string, onStatus: (text: string) => void)
 
   return useMemo(
     () => ({ ...data, loading, load, loadOlder, refreshAux, refreshTail }),
-    // `data` is a new object for every render of a session that has nothing stored yet.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [stored, sessionId, loading, load, loadOlder, refreshAux, refreshTail]
   );
@@ -222,7 +251,6 @@ function mergeBy<T>(first: T[], second: T[], key: (v: T) => number): T[] {
   return [...map.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
 }
 
-/** Which runtime the user asks for. What is left out stays as it is. */
 export interface RuntimeChoice {
   harness?: V2HarnessId;
   model?: string;
@@ -246,7 +274,6 @@ const TURN_STATES: Record<V2Turn["status"], { label: string; tone: string }> = {
   cancelled: { label: "已取消", tone: "" },
 };
 
-/** Where the reader was, kept across tab switches. `null` means "follow the tail". */
 export type ScrollMemory = { current: number | null };
 
 export function SessionPanel({
@@ -258,8 +285,15 @@ export function SessionPanel({
   onLoadOlder,
   catalog,
   strict,
+  projectPolicyVersion,
   needsRuntime,
   runtimeError,
+  workspaceFiles = [],
+  workspaceFilesTruncated = false,
+  changedFiles = [],
+  workMode = "auto_code",
+  onWorkModeChange,
+  modalOpen = false,
   scrollMemory,
   draft,
   followUpTask,
@@ -268,39 +302,65 @@ export function SessionPanel({
   switching,
   onSend,
   onSwitchRuntime,
+  onOpenDiff,
+  onOpenGraph,
   onStatus,
 }: {
   timeline: Timeline;
   sessionMeta?: V2Session | null;
   switches: V2SessionSwitch[];
   turns: Paged<V2Turn>;
-  /** Whether anything before what is loaded can still be read. */
   hasMore: boolean;
   onLoadOlder: () => void;
   catalog?: V2RuntimeCatalog | null;
-  /** Tasks of this project use an API key instead of a sign-in. */
   strict: boolean;
-  /** Nothing can be sent before an engine is chosen, see `needsRuntime`. */
+  projectPolicyVersion?: number | null;
   needsRuntime: boolean;
-  /** Why the last choice of a runtime was refused. The session keeps what it had. */
   runtimeError: string | null;
+  /** Controlled workspace file index for `@file` completion (P1 #12). */
+  workspaceFiles?: string[];
+  /** True when workspace file scan was capped at 500 entries / depth 4 (P1 #6). */
+  workspaceFilesTruncated?: boolean;
+  /** Currently changed Git files for inline diff summary cards. */
+  changedFiles?: string[];
+  workMode?: WorkMode;
+  onWorkModeChange?: (mode: WorkMode) => void;
+  /** True while a top-level modal is open; suppresses background shortcuts like ⌘⇧M (P1 #9). */
+  modalOpen?: boolean;
   scrollMemory: ScrollMemory;
   draft: DraftStore;
   followUpTask: string | null;
   onFollowUp: (task: string | null) => void;
   sending: boolean;
-  /** The runtime is being switched. Until that is decided nothing is sent. */
   switching: boolean;
   onSend: () => void;
-  onSwitchRuntime?: (next: RuntimeChoice) => Promise<void>;
+  onSwitchRuntime?: (next: RuntimeChoice) => Promise<boolean>;
+  onOpenDiff?: () => void;
+  onOpenGraph?: (graphId: string) => void;
   onStatus: (text: string) => void;
 }) {
   const scrollerRef = useRef<HTMLElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const modelSelectRef = useRef<HTMLSelectElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(480);
+  const [isScrolling, setIsScrolling] = useState(false);
+  const scrollIdleTimer = useRef(0);
   const [openHandoff, setOpenHandoff] = useState<V2HandoffPacket | null>(null);
-  // A preview belongs to its session.
+  const [pendingRetryPrompt, setPendingRetryPrompt] = useState<string | null>(null);
   const handoff = openHandoff?.session_id === timeline.sessionId ? openHandoff : null;
+
+  // Measured per-row heights for true dynamic-height virtualization (P1 #10).
+  const heightsRef = useRef<Map<string, number>>(new Map());
+  const [heightsVersion, setHeightsVersion] = useState(0);
+
+  // Clear measured heights and pending retry confirmation when changing sessions.
+  useEffect(() => {
+    heightsRef.current.clear();
+    setHeightsVersion((v) => v + 1);
+    setPendingRetryPrompt(null);
+  }, [timeline.sessionId]);
+
   const rows = useMemo(
     () =>
       buildRows({
@@ -314,49 +374,146 @@ export function SessionPanel({
     [timeline.blocks, timeline.gaps, timeline.bubbles, timeline.hasMore, turns, switches]
   );
 
-  // Pages prepended above keep the row under the reader in place; otherwise follow the tail.
-  const anchor = useRef<{ first: string | null; height: number } | null>(null);
+  const rowKeys = useMemo(() => rows.map((r) => r.key), [rows]);
+
+  // Tail-only entrance tracking; consumed/cleared immediately on scroll or paging so it never replays (P2 #15).
+  const seenRef = useRef<{
+    sessionId: string;
+    initialized: boolean;
+    keys: Set<string>;
+    lastKey: string | null;
+    entering: Set<string>;
+  }>({
+    sessionId: timeline.sessionId,
+    initialized: false,
+    keys: new Set(),
+    lastKey: null,
+    entering: new Set(),
+  });
+
+  const enteringKeys = useMemo(() => {
+    const tracker = seenRef.current;
+    if (tracker.sessionId !== timeline.sessionId) {
+      tracker.sessionId = timeline.sessionId;
+      tracker.initialized = false;
+      tracker.keys = new Set();
+      tracker.lastKey = null;
+      tracker.entering = new Set();
+    }
+    if (isScrolling || timeline.loading) {
+      // Consume any pending entrance flags while scrolling/paging so they never replay after stop.
+      tracker.entering.clear();
+      for (const k of rowKeys) tracker.keys.add(k);
+      tracker.lastKey = rowKeys[rowKeys.length - 1] ?? null;
+      return new Set<string>();
+    }
+    if (!tracker.initialized) {
+      if (rowKeys.length > 0) {
+        tracker.initialized = true;
+        for (const k of rowKeys) tracker.keys.add(k);
+        tracker.lastKey = rowKeys[rowKeys.length - 1] ?? null;
+      }
+      return new Set<string>();
+    }
+    const prevTailIdx = tracker.lastKey ? rowKeys.indexOf(tracker.lastKey) : -1;
+    const fresh = new Set<string>();
+    for (let i = 0; i < rowKeys.length; i++) {
+      const k = rowKeys[i];
+      if (!tracker.keys.has(k)) {
+        tracker.keys.add(k);
+        if (i > prevTailIdx) fresh.add(k);
+      }
+    }
+    tracker.lastKey = rowKeys[rowKeys.length - 1] ?? null;
+    tracker.entering = fresh;
+    return fresh;
+  }, [rowKeys, timeline.sessionId, timeline.loading, isScrolling]);
+
+  const vwin = useMemo(
+    () =>
+      computeVirtualWindow(
+        rowKeys,
+        heightsRef.current,
+        ROW_ESTIMATE_PX,
+        scrollTop,
+        viewportH,
+        OVERSCAN
+      ),
+    // `heightsVersion` invalidates prefix offsets whenever any row's measured height changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rowKeys, heightsVersion, scrollTop, viewportH]
+  );
+
+  // Scroll anchor: keeps the exact first visible row key & offset locked during prepends,
+  // height changes (e.g. expanding ExecutionSteps), or window resizes.
+  const anchorRef = useRef<{
+    firstRowKey: string | null;
+    visibleKey: string | null;
+    visibleDelta: number;
+  } | null>(null);
+
   useLayoutEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const first = rows[0]?.key ?? null;
-    const prev = anchor.current;
+    const prev = anchorRef.current;
     if (scrollMemory.current === null) {
       el.scrollTop = el.scrollHeight;
     } else if (!prev) {
       el.scrollTop = scrollMemory.current;
-    } else if (prev.first !== first && rows.some((r) => r.key === prev.first)) {
-      el.scrollTop = scrollMemory.current + Math.max(0, el.scrollHeight - prev.height);
+    } else if (prev.visibleKey) {
+      const newTop = rowOffsetOf(rowKeys, heightsRef.current, ROW_ESTIMATE_PX, prev.visibleKey);
+      if (newTop !== null) {
+        const target = Math.max(0, newTop + prev.visibleDelta);
+        if (Math.abs(el.scrollTop - target) > 1) {
+          el.scrollTop = target;
+          scrollMemory.current = target;
+        }
+      }
     }
-    anchor.current = { first, height: el.scrollHeight };
     setScrollTop(el.scrollTop);
     setViewportH(el.clientHeight);
-  }, [rows, scrollMemory]);
+    const updated = computeVirtualWindow(
+      rowKeys,
+      heightsRef.current,
+      ROW_ESTIMATE_PX,
+      el.scrollTop,
+      el.clientHeight,
+      OVERSCAN
+    );
+    anchorRef.current = {
+      firstRowKey: rowKeys[0] ?? null,
+      visibleKey: updated.firstVisibleKey,
+      visibleDelta: updated.firstVisibleOffset,
+    };
+  }, [rowKeys, heightsVersion, scrollMemory]);
 
-  // The composer grows with its text and takes that height from the timeline.
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
     const observer = new ResizeObserver(() => {
-      if (scrollMemory.current === null) el.scrollTop = el.scrollHeight;
+      if (scrollMemory.current === null) {
+        el.scrollTop = el.scrollHeight;
+      }
       setViewportH(el.clientHeight);
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    // P2 #9: Also observe `.timeline-inner` so async tail cards (InlineDiffCard / handoff preview)
+    // scroll fully into view while pinned at tail, without disturbing scrolled-up history.
+    const inner = innerRef.current;
+    if (inner) observer.observe(inner);
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(scrollIdleTimer.current);
+    };
   }, [scrollMemory]);
 
-  const visibleCount = Math.ceil(viewportH / ROW_ESTIMATE_PX) + OVERSCAN * 2;
-  const startIdx = Math.min(
-    Math.max(0, rows.length - visibleCount),
-    Math.max(0, Math.floor(scrollTop / ROW_ESTIMATE_PX) - OVERSCAN)
-  );
-  const endIdx = Math.min(rows.length, startIdx + visibleCount);
-
-  // Real rows replace estimated heights, which moves the tail; stay on it while following.
-  useLayoutEffect(() => {
-    const el = scrollerRef.current;
-    if (el && scrollMemory.current === null) el.scrollTop = el.scrollHeight;
-  }, [startIdx, endIdx, scrollMemory]);
+  const measureRow = useCallback((key: string, height: number) => {
+    if (height <= 0) return;
+    const prev = heightsRef.current.get(key);
+    if (prev !== undefined && Math.abs(prev - height) < 1) return;
+    heightsRef.current.set(key, height);
+    setHeightsVersion((v) => v + 1);
+  }, []);
 
   const cancel = async (b: PendingBubble) => {
     try {
@@ -378,25 +535,53 @@ export function SessionPanel({
     }
   };
 
+  // P1 #7: Never silently overwrite an existing non-empty draft when clicking "换模型重试".
+  const retryWithAnotherModel = (promptText: string) => {
+    const existing = draft.getText().trim();
+    if (existing && existing !== promptText.trim()) {
+      setPendingRetryPrompt(promptText);
+      onStatus("输入框已有未发送草稿，请确认是否替换或保留草稿");
+      return;
+    }
+    setPendingRetryPrompt(null);
+    draft.set(promptText);
+    modelSelectRef.current?.focus();
+    onStatus("已将问题放回输入框并聚焦模型选择器，切换模型后按回车重试");
+  };
+
   return (
     <div className="session-col">
       <div className="session-toolbar">
         <div className="session-heading">
-          <strong data-active-session={timeline.sessionId}>
+          <strong
+            data-active-session={timeline.sessionId}
+            title={sessionMeta?.title || timeline.sessionId}
+          >
             {sessionMeta?.title || timeline.sessionId}
           </strong>
           {sessionMeta && (
-            <span className="v2-runtime-pill" title="当前会话引擎与模型">
-              {sessionMeta.harness}
-              {sessionMeta.model ? ` · ${sessionMeta.model}` : ""}
-              {sessionMeta.effort ? ` (${sessionMeta.effort})` : ""}
+            <span
+              className="v2-runtime-pill"
+              title={`${sessionMeta.harness}${sessionMeta.model ? ` · ${sessionMeta.model}` : ""}${sessionMeta.effort ? ` (${sessionMeta.effort})` : ""}`}
+            >
+              <span className="v2-runtime-main">
+                {sessionMeta.harness}
+                {sessionMeta.model ? ` · ${sessionMeta.model}` : ""}
+              </span>
+              {sessionMeta.effort && (
+                <span className="v2-runtime-effort"> ({sessionMeta.effort})</span>
+              )}
             </span>
           )}
-          <span className="session-count">
-            已载 {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} 块
+          <span
+            className="session-count"
+            title={`已加载 ${timeline.blocks.length} / ${timeline.stats?.presentBlocks ?? 0} 块`}
+          >
+            {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0} 块
           </span>
         </div>
         <button
+          type="button"
           className="ghost"
           title="向上翻页，载入更早的消息和回答"
           data-action="load-older"
@@ -412,95 +597,181 @@ export function SessionPanel({
       <main
         className="timeline"
         ref={scrollerRef}
+        data-scrolling={isScrolling ? "true" : "false"}
+        data-paging={timeline.loading ? "true" : "false"}
         onScroll={(e) => {
           const el = e.currentTarget;
           const atTail = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
           scrollMemory.current = atTail ? null : el.scrollTop;
           setScrollTop(el.scrollTop);
           setViewportH(el.clientHeight);
+          const curWin = computeVirtualWindow(
+            rowKeys,
+            heightsRef.current,
+            ROW_ESTIMATE_PX,
+            el.scrollTop,
+            el.clientHeight,
+            OVERSCAN
+          );
+          anchorRef.current = {
+            firstRowKey: rowKeys[0] ?? null,
+            visibleKey: curWin.firstVisibleKey,
+            visibleDelta: curWin.firstVisibleOffset,
+          };
+          if (!isScrolling) {
+            seenRef.current.entering.clear();
+            setIsScrolling(true);
+          }
+          window.clearTimeout(scrollIdleTimer.current);
+          scrollIdleTimer.current = window.setTimeout(() => setIsScrolling(false), 160);
           if (el.scrollTop < 240 && hasMore) onLoadOlder();
         }}
       >
-        <div style={{ height: startIdx * ROW_ESTIMATE_PX }} />
-        {rows.slice(startIdx, endIdx).map((row) => (
-          <Row
-            key={row.key}
-            row={row}
-            onFollowUp={onFollowUp}
-            onCancel={(b) => void cancel(b)}
-            onHandoff={(id) => void inspectHandoff(id)}
-            onResend={(text) => {
-              const written = draft.getText();
-              draft.set(written.trim() ? `${written}\n${text}` : text);
-              onStatus("已放回输入框，确认后再发送");
-            }}
-            onStatus={onStatus}
-          />
-        ))}
-        <div style={{ height: Math.max(0, (rows.length - endIdx) * ROW_ESTIMATE_PX) }} />
-        {handoff && (
-          <div className="v2-handoff-preview" data-handoff-id={handoff.handoff_id}>
-            <div className="v2-handoff-head">
-              <strong>
-                引擎交接内容 · {handoff.from_harness} → {handoff.to_harness}
-              </strong>
-              <button className="ghost v2-xs-btn" onClick={() => setOpenHandoff(null)}>
-                收起
-              </button>
-            </div>
-            <div className="v2-muted-note">
-              {handoff.boundary_reason} · 摘要 {handoff.digest.slice(0, 20)}…
-              {handoff.excluded_private_memory ? " · 不含伙伴私密记忆" : ""}
-            </div>
-            {handoff.incomplete_sources.length > 0 && (
-              <div className="v2-warn-line" data-incomplete-sources="true">
-                没有读到的内容：{handoff.incomplete_sources.join("；")}
+        <div className="timeline-inner" ref={innerRef}>
+          <div style={{ height: vwin.topSpacer }} />
+          {rows.slice(vwin.startIdx, vwin.endIdx).map((row) => (
+            <MeasuredRow key={row.key} rowKey={row.key} onMeasure={measureRow}>
+              <Row
+                row={row}
+                entering={enteringKeys.has(row.key)}
+                changedFiles={changedFiles}
+                onFollowUp={onFollowUp}
+                onCancel={(b) => void cancel(b)}
+                onHandoff={(id) => void inspectHandoff(id)}
+                onOpenDiff={onOpenDiff}
+                onOpenGraph={onOpenGraph}
+                onRetryWithModel={retryWithAnotherModel}
+                onResend={(text) => {
+                  const written = draft.getText();
+                  draft.set(written.trim() ? `${written}\n${text}` : text);
+                  onStatus("已放回输入框，确认后再发送");
+                }}
+                onStatus={onStatus}
+              />
+            </MeasuredRow>
+          ))}
+          <div style={{ height: vwin.bottomSpacer }} />
+          {changedFiles.length > 0 && onOpenDiff && rows.length > 0 && (
+            <InlineDiffCard files={changedFiles} onOpenDiff={onOpenDiff} />
+          )}
+          {handoff && (
+            <div className="v2-handoff-preview motion-disclosure-panel" data-handoff-id={handoff.handoff_id}>
+              <div className="v2-handoff-head">
+                <strong>
+                  引擎交接内容 · {handoff.from_harness} → {handoff.to_harness}
+                </strong>
+                <button type="button" className="ghost v2-xs-btn" onClick={() => setOpenHandoff(null)}>
+                  收起
+                </button>
               </div>
-            )}
-            <pre className="v2-handoff-pre">{handoff.rendered_prompt}</pre>
-            {handoff.unconfirmed_inputs.length > 0 && (
-              <div className="v2-muted-note" data-unconfirmed-inputs="true">
-                还没有回答的消息，只在这里显示，不会交给引擎：
-                {handoff.unconfirmed_inputs.map((u, i) => (
-                  <div key={i}>· {u.text}</div>
-                ))}
+              <div className="v2-muted-note">
+                {handoff.boundary_reason} · 摘要 {handoff.digest.slice(0, 20)}…
+                {handoff.excluded_private_memory ? " · 不含伙伴私密记忆" : ""}
               </div>
-            )}
-          </div>
-        )}
-        {rows.length === 0 && timeline.stats && (
-          <div className="empty-state">还没有消息，在下方写下第一条。</div>
-        )}
+              {handoff.incomplete_sources.length > 0 && (
+                <div className="v2-warn-line" data-incomplete-sources="true">
+                  没有读到的内容：{handoff.incomplete_sources.join("；")}
+                </div>
+              )}
+              <pre className="v2-handoff-pre">{handoff.rendered_prompt}</pre>
+              {handoff.unconfirmed_inputs.length > 0 && (
+                <div className="v2-muted-note" data-unconfirmed-inputs="true">
+                  还没有回答的消息，只在这里显示，不会交给引擎：
+                  {handoff.unconfirmed_inputs.map((u, i) => (
+                    <div key={i}>· {u.text}</div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {rows.length === 0 && timeline.stats && (
+            <div className="empty-state timeline-welcome">
+              <div className="welcome-badge">对话即工作流</div>
+              <h2>直接写下你的需求，回车开始</h2>
+              <p>支持 `@别名` / `@文件` 补全、`/model` 秒切引擎与模型，无需前置表单。</p>
+            </div>
+          )}
+        </div>
       </main>
       <Composer
         draft={draft}
         sessionMeta={sessionMeta}
         catalog={catalog}
         strict={strict}
+        projectPolicyVersion={projectPolicyVersion}
         needsRuntime={needsRuntime}
         runtimeError={runtimeError}
+        workspaceFiles={workspaceFiles}
+        workspaceFilesTruncated={workspaceFilesTruncated}
+        workMode={workMode}
+        onWorkModeChange={onWorkModeChange}
+        modalOpen={modalOpen}
+        pendingRetryPrompt={pendingRetryPrompt}
+        onConfirmRetryReplace={() => {
+          if (pendingRetryPrompt !== null) {
+            draft.set(pendingRetryPrompt);
+            setPendingRetryPrompt(null);
+            modelSelectRef.current?.focus();
+            onStatus("已替换为目标消息并聚焦模型选择器");
+          }
+        }}
+        onDismissRetry={() => setPendingRetryPrompt(null)}
         followUpTask={followUpTask}
         onFollowUp={onFollowUp}
         sending={sending}
         switching={switching}
+        modelSelectRef={modelSelectRef}
         onSend={onSend}
         onSwitchRuntime={onSwitchRuntime}
+        onStatus={onStatus}
       />
     </div>
   );
 }
 
-/** A change of the runtime, between the messages before and after it. */
+/** Measures each rendered timeline row with ResizeObserver for true dynamic virtualization. */
+function MeasuredRow({
+  rowKey,
+  onMeasure,
+  children,
+}: {
+  rowKey: string;
+  onMeasure: (key: string, height: number) => void;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const report = () => {
+      const h = el.getBoundingClientRect().height;
+      if (h > 0) onMeasure(rowKey, Math.ceil(h));
+    };
+    report();
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [rowKey, onMeasure]);
+
+  return (
+    <div ref={ref} className="timeline-measured-row" data-measured-row={rowKey}>
+      {children}
+    </div>
+  );
+}
+
 function SwitchRow({
   change: sw,
+  entering,
   onHandoff,
 }: {
   change: V2SessionSwitch;
+  entering: boolean;
   onHandoff: (id: string) => void;
 }) {
   return (
     <div
-      className={`v2-switch-divider ${sw.switch_kind === "harness_handoff" ? "handoff" : ""}`}
+      className={`v2-switch-divider ${sw.switch_kind === "harness_handoff" ? "handoff" : ""}${entering ? " tl-enter" : ""}`}
       data-switch-kind={sw.switch_kind}
     >
       <span className="v2-switch-dot" aria-hidden="true" />
@@ -514,7 +785,7 @@ function SwitchRow({
         </span>
       )}
       {sw.handoff_id && (
-        <button className="ghost v2-xs-btn" onClick={() => onHandoff(sw.handoff_id!)}>
+        <button type="button" className="ghost v2-xs-btn" onClick={() => onHandoff(sw.handoff_id!)}>
           查看交接包
         </button>
       )}
@@ -522,18 +793,31 @@ function SwitchRow({
   );
 }
 
-/** One message and what the engine of this session made of it. */
 function TurnCard({
   turn,
+  entering,
+  changedFiles,
+  onHandoff,
+  onOpenGraph,
+  onOpenDiff,
+  onRetryWithModel,
   onResend,
   onStatus,
 }: {
   turn: V2Turn;
+  entering: boolean;
+  changedFiles: string[];
+  onHandoff: (id: string) => void;
+  onOpenGraph?: (graphId: string) => void;
+  onOpenDiff?: () => void;
+  onRetryWithModel: (prompt: string) => void;
   onResend: (text: string) => void;
   onStatus: (text: string) => void;
 }) {
+  const [copied, setCopied] = useState(false);
   const state = TURN_STATES[turn.status];
   const open = ["queued", "awaiting_approval", "running"].includes(turn.status);
+
   const cancel = async () => {
     try {
       const { cancelled } = await window.wovra.v2CancelTurn(turn.turn_id);
@@ -542,11 +826,25 @@ function TurnCard({
       onStatus(`取消失败: ${errorText(err)}`);
     }
   };
+
+  const copySummary = () => {
+    if (!turn.summary) return;
+    void navigator.clipboard?.writeText(turn.summary).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1400);
+      },
+      () => undefined
+    );
+  };
+
   return (
-    <div className="v2-turn">
+    <div className={`v2-turn${entering ? " tl-enter" : ""}`}>
       <div className="tl-row tl-own">
         <div className="card block-card user">
-          <div className="card-body">{turn.prompt}</div>
+          <div className="card-body">
+            <MarkdownView text={turn.prompt} />
+          </div>
         </div>
       </div>
       <div className="card v2-turn-card" data-turn={turn.turn_id} data-turn-status={turn.status}>
@@ -558,12 +856,13 @@ function TurnCard({
             {open && turn.cancel_requested ? "正在停止" : state.label}
           </span>
           {open && !turn.cancel_requested && (
-            <button className="ghost v2-xs-btn" data-action="cancel-turn" onClick={() => void cancel()}>
+            <button type="button" className="ghost v2-xs-btn" data-action="cancel-turn" onClick={() => void cancel()}>
               取消
             </button>
           )}
           {turn.status === "cancelled" && turn.summary.includes("ERR_POLICY_CHANGED") && (
             <button
+              type="button"
               className="ghost v2-xs-btn"
               data-action="resend-turn"
               onClick={() => onResend(turn.prompt)}
@@ -572,12 +871,57 @@ function TurnCard({
             </button>
           )}
         </div>
+
+        <ExecutionSteps
+          turn={turn}
+          changedFiles={changedFiles}
+          onOpenHandoff={onHandoff}
+          onOpenGraph={onOpenGraph}
+          onOpenDiff={onOpenDiff}
+        />
+
         {turn.status === "awaiting_approval" && (
-          <div className="card-body">高敏项目的每个任务都要先批准。请在窗口上方核对后批准或拒绝。</div>
+          <div className="host-note" role="status" data-host="turn-approval-hint">
+            高敏项目的每个任务都要先批准。请在窗口上方 Host 审批条核对后批准或拒绝。
+          </div>
         )}
+
         {turn.summary && (
           <div className="card-body">
-            {turn.status === "completed" ? turn.summary : refusalText(turn.summary)}
+            {turn.status === "completed" ? (
+              <MarkdownView text={turn.summary} />
+            ) : (
+              refusalText(turn.summary)
+            )}
+          </div>
+        )}
+
+        {turn.status === "completed" && (
+          <div className="response-footer">
+            <span className="response-badge">
+              {turn.harness ?? "engine"}
+              {turn.model ? ` · ${turn.model}` : ""}
+            </span>
+            <div className="response-actions">
+              {turn.summary && (
+                <button
+                  type="button"
+                  className="ghost v2-xs-btn"
+                  data-action="copy-turn"
+                  onClick={copySummary}
+                >
+                  {copied ? "已复制" : "复制"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="ghost v2-xs-btn"
+                data-action="retry-with-model"
+                onClick={() => onRetryWithModel(turn.prompt)}
+              >
+                换模型重试
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -587,23 +931,49 @@ function TurnCard({
 
 function Row({
   row,
+  entering,
+  changedFiles,
   onFollowUp,
   onCancel,
   onHandoff,
+  onOpenDiff,
+  onOpenGraph,
+  onRetryWithModel,
   onResend,
   onStatus,
 }: {
   row: RowItem;
+  entering: boolean;
+  changedFiles: string[];
   onFollowUp: (task: string) => void;
   onCancel: (b: PendingBubble) => void;
   onHandoff: (id: string) => void;
+  onOpenDiff?: () => void;
+  onOpenGraph?: (graphId: string) => void;
+  onRetryWithModel: (prompt: string) => void;
   onResend: (text: string) => void;
   onStatus: (text: string) => void;
 }) {
+  const [copied, setCopied] = useState(false);
+
   if (row.kind === "turn") {
-    return <TurnCard turn={row.turn} onResend={onResend} onStatus={onStatus} />;
+    return (
+      <TurnCard
+        turn={row.turn}
+        entering={entering}
+        changedFiles={changedFiles}
+        onHandoff={onHandoff}
+        onOpenGraph={onOpenGraph}
+        onOpenDiff={onOpenDiff}
+        onRetryWithModel={onRetryWithModel}
+        onResend={onResend}
+        onStatus={onStatus}
+      />
+    );
   }
-  if (row.kind === "switch") return <SwitchRow change={row.change} onHandoff={onHandoff} />;
+  if (row.kind === "switch") {
+    return <SwitchRow change={row.change} entering={entering} onHandoff={onHandoff} />;
+  }
   if (row.kind === "gap") {
     const { start, end } = row.range;
     return (
@@ -623,7 +993,7 @@ function Row({
   if (row.kind === "bubble") {
     const b = row.bubble;
     return (
-      <div className="tl-row tl-own">
+      <div className={`tl-row tl-own${entering ? " tl-enter" : ""}`}>
         <div className="card bubble-card" data-bubble={b.commandId}>
           <div className="card-meta">
             <strong>待发</strong>
@@ -634,10 +1004,14 @@ function Row({
               {b.task}
             </span>
           </div>
-          <div className="card-body">{b.text}</div>
+          <div className="card-body">
+            <MarkdownView text={b.text} />
+          </div>
           <div className="bubble-actions">
-            <button onClick={() => onFollowUp(b.task)}>追问</button>
-            <button className="danger" onClick={() => onCancel(b)}>
+            <button type="button" onClick={() => onFollowUp(b.task)}>
+              追问
+            </button>
+            <button type="button" className="danger" onClick={() => onCancel(b)}>
               取消
             </button>
           </div>
@@ -647,8 +1021,18 @@ function Row({
   }
   const b = row.block;
   const state = b.deleted ? "deleted" : b.sealed ? "sealed" : "live";
+  const copyBlock = () => {
+    void navigator.clipboard?.writeText(b.text).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1400);
+      },
+      () => undefined
+    );
+  };
+
   return (
-    <div className={`tl-row ${b.author === "user" ? "tl-own" : ""}`}>
+    <div className={`tl-row ${b.author === "user" ? "tl-own" : ""}${entering ? " tl-enter" : ""}`}>
       <div className={`card block-card ${b.author}`}>
         <div className="card-meta">
           <strong>{AUTHORS[b.author]}</strong>
@@ -657,12 +1041,18 @@ function Row({
           <span className={`block-state ${state}`}>{state.toUpperCase()}</span>
         </div>
         <div className="card-body">
-          {b.deleted
-            ? "此块已删除，仅保留墓碑"
-            : b.text.length > MAX_BLOCK_CHARS
-              ? `${b.text.slice(0, MAX_BLOCK_CHARS)}…`
-              : b.text}
+          {b.deleted ? "此块已删除，仅保留墓碑" : <MarkdownView text={b.text} />}
         </div>
+        {!b.deleted && b.author === "agent" && (
+          <div className="response-footer">
+            <span className="response-badge">Agent · #{b.ord}</span>
+            <div className="response-actions">
+              <button type="button" className="ghost v2-xs-btn" onClick={copyBlock}>
+                {copied ? "已复制" : "复制"}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -673,39 +1063,69 @@ function Composer({
   sessionMeta,
   catalog,
   strict,
+  projectPolicyVersion,
   needsRuntime,
   runtimeError,
+  workspaceFiles,
+  workspaceFilesTruncated,
+  workMode,
+  onWorkModeChange,
+  modalOpen,
+  pendingRetryPrompt,
+  onConfirmRetryReplace,
+  onDismissRetry,
   followUpTask,
   onFollowUp,
   sending,
   switching,
+  modelSelectRef,
   onSend,
   onSwitchRuntime,
+  onStatus,
 }: {
   draft: DraftStore;
   sessionMeta?: V2Session | null;
   catalog?: V2RuntimeCatalog | null;
-  /** Tasks of this project use an API key instead of a sign-in. */
   strict: boolean;
+  projectPolicyVersion?: number | null;
   needsRuntime: boolean;
   runtimeError: string | null;
+  workspaceFiles: string[];
+  workspaceFilesTruncated: boolean;
+  workMode: WorkMode;
+  onWorkModeChange?: (mode: WorkMode) => void;
+  modalOpen: boolean;
+  pendingRetryPrompt: string | null;
+  onConfirmRetryReplace: () => void;
+  onDismissRetry: () => void;
   followUpTask: string | null;
   onFollowUp: (task: string | null) => void;
   sending: boolean;
   switching: boolean;
+  modelSelectRef: React.RefObject<HTMLSelectElement | null>;
   onSend: () => void;
-  onSwitchRuntime?: (next: RuntimeChoice) => Promise<void>;
+  onSwitchRuntime?: (next: RuntimeChoice) => Promise<boolean>;
+  onStatus: (text: string) => void;
 }) {
   const text = useSyncExternalStore(draft.subscribe, draft.getText);
   const ime = useIme(() => draft.setComposing(false));
   const beforeEdit = useRef<{ value: string; start: number; end: number } | null>(null);
-  const modelSelectRef = useRef<HTMLSelectElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mentionListRef = useRef<HTMLDivElement | null>(null);
+  const modeWrapRef = useRef<HTMLDivElement | null>(null);
+  const modeIndicator = useSlidingIndicator(modeWrapRef, workMode);
 
-  // Switching tabs mid-composition removes the textarea without a compositionend.
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  // Tracks whether the user explicitly moved selection in the mention/slash popover (P1 #7).
+  const [explicitSelection, setExplicitSelection] = useState(false);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<string | null>(null);
+
   useEffect(() => () => draft.setComposing(false), [draft]);
 
-  // ⌘⇧M / Ctrl+Shift+M focuses the model switcher directly.
+  // ⌘⇧M / Ctrl+Shift+M focuses the model switcher ONLY when no modal is open (P1 #9).
   useEffect(() => {
+    if (modalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
@@ -714,7 +1134,7 @@ function Composer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [modelSelectRef, modalOpen]);
 
   const captureSelection = (el: HTMLTextAreaElement) => {
     beforeEdit.current = {
@@ -731,19 +1151,21 @@ function Composer({
     () => (catalog?.models ?? []).filter((m) => m.harness === curHarness),
     [catalog, curHarness]
   );
-  // Unknown stays unknown: another model's abilities say nothing about this one.
   const activeModelMeta = modelsForHarness.find((m) => m.model_id === curModel) ?? null;
+
   const [localError, setLocalError] = useState<string | null>(null);
-  useEffect(() => setLocalError(null), [sessionMeta?.session_id, sessionMeta?.runtime_version]);
+  useEffect(
+    () => setLocalError(null),
+    [sessionMeta?.session_id, sessionMeta?.runtime_version, projectPolicyVersion]
+  );
   const refusal = localError ?? runtimeError;
   const chosen = (sessionMeta?.runtime_version ?? 0) > 0;
-
-  // A message goes to one runtime for certain, so sending and switching exclude each other.
   const locked = switching || sending;
-  const runSwitch = async (next: RuntimeChoice) => {
-    if (!onSwitchRuntime || locked) return;
+
+  const runSwitch = async (next: RuntimeChoice): Promise<boolean> => {
+    if (!onSwitchRuntime || locked) return false;
     setLocalError(null);
-    await onSwitchRuntime(next);
+    return onSwitchRuntime(next);
   };
 
   const chooseHarness = (harness: V2HarnessId) => {
@@ -760,29 +1182,193 @@ function Composer({
     });
   };
 
+  const mentionTrigger: MentionTrigger | null = useMemo(() => {
+    const t = detectMentionTrigger(text, cursorPos);
+    if (!t) return null;
+    if (mentionDismissedAt === `${t.start}:${t.query}`) return null;
+    return t;
+  }, [text, cursorPos, mentionDismissedAt]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!mentionTrigger) return [];
+    return buildMentionCandidates(
+      mentionTrigger.query,
+      catalog?.aliases ?? [],
+      workspaceFiles,
+      mentionTrigger.kind
+    );
+  }, [mentionTrigger, catalog?.aliases, workspaceFiles]);
+
+  // Clamp mentionIdx whenever candidates shrink so selection never goes out of bounds (P2 #17).
+  const safeMentionIdx =
+    mentionCandidates.length === 0 ? 0 : Math.min(mentionIdx, mentionCandidates.length - 1);
+
+  useEffect(() => {
+    setMentionIdx(0);
+    setExplicitSelection(false);
+  }, [mentionTrigger?.query, mentionTrigger?.kind]);
+
+  // Keep active mention candidate scrolled into view on keyboard navigation (P2 #17).
+  useEffect(() => {
+    if (!mentionTrigger || mentionCandidates.length === 0) return;
+    const activeEl = mentionListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    activeEl?.scrollIntoView({ block: "nearest", behavior: "auto" });
+  }, [safeMentionIdx, mentionTrigger, mentionCandidates.length]);
+
+  const acceptMention = async (cand: MentionCandidate | undefined) => {
+    if (!mentionTrigger || !cand) return;
+    if (mentionTrigger.kind === "slash-model" && cand.alias) {
+      if (locked) return;
+      const beforeText = draft.getText();
+      const ok = await runSwitch({
+        alias: cand.alias.alias,
+        harness: cand.alias.harness,
+        model: cand.alias.model_id,
+        ...(cand.alias.effort ? { effort: cand.alias.effort } : {}),
+      });
+      // P1 #5: Strip ONLY the `/model <token>` command prefix up to trigger end so trailing inline
+      // text on line 1 and subsequent lines are preserved intact.
+      if (ok && draft.getText() === beforeText) {
+        const rest = stripSlashModelPrefix(beforeText, mentionTrigger.end);
+        draft.set(rest);
+        setCursorPos(0);
+      }
+      return;
+    }
+    const applied = applyMention(text, mentionTrigger, cand.insertText);
+    draft.set(applied.text);
+    setCursorPos(applied.cursor);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(applied.cursor, applied.cursor);
+      }
+    });
+  };
+
+  const handleSubmit = async () => {
+    if (locked) return;
+    const slash = parseSlashModelCommand(text, catalog);
+    if (slash) {
+      if (!slash.query) {
+        // Empty `/model`: focus model selector, strip only the `/model` command line and keep restText.
+        draft.set(slash.restText);
+        setCursorPos(0);
+        modelSelectRef.current?.focus();
+        onStatus("已聚焦模型选择器，可选择要切换的模型");
+        return;
+      }
+      if (slash.matchedModel && onSwitchRuntime) {
+        const beforeText = draft.getText();
+        const ok = await runSwitch({
+          ...(slash.matchedAlias ? { alias: slash.matchedAlias.alias } : {}),
+          harness: slash.matchedModel.harness,
+          model: slash.matchedModel.model_id,
+          ...(slash.matchedModel.effort ? { effort: slash.matchedModel.effort } : {}),
+        });
+        if (ok && draft.getText() === beforeText) {
+          draft.set(slash.restText);
+          setCursorPos(0);
+        }
+        return;
+      }
+      // Unmatched `/model <unknown>`: keep draft intact and report clear refusal!
+      setLocalError(`未找到匹配的模型或别名「${slash.query}」，草稿已保留`);
+      return;
+    }
+    if (!needsRuntime) onSend();
+  };
+
   return (
     <footer className="composer">
       <div className="composer-dock">
+        {mentionTrigger && mentionCandidates.length > 0 && (
+          <div
+            ref={mentionListRef}
+            className="mention-popover motion-popover"
+            role="listbox"
+            aria-label="提及补全"
+            data-mention-popover="true"
+          >
+            <div className="mention-popover-head">
+              {mentionTrigger.kind === "slash-model"
+                ? "快捷切换模型 (/model · ↑↓ 选中后回车或点击)"
+                : `补全模型别名 (@alias) 或工作区文件 (@file · 深度≤4${workspaceFilesTruncated ? "，已截断至前 500 项" : "，最多 500 项"})`}
+            </div>
+            {mentionCandidates.map((cand, idx) => (
+              <button
+                type="button"
+                key={cand.id}
+                role="option"
+                aria-selected={idx === safeMentionIdx}
+                className={`mention-item ${idx === safeMentionIdx ? "active" : ""}`}
+                data-mention-kind={cand.kind}
+                // P2 #7: Mouse hover uses CSS `:hover` visual highlight only and NEVER mutates
+                // keyboard-selected `mentionIdx`, so ArrowDown -> hover other -> Enter executes
+                // the keyboard-selected item deterministically.
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void acceptMention(cand);
+                }}
+              >
+                <span className={`mention-badge ${cand.kind}`}>
+                  {cand.kind === "alias" ? "模型" : "文件"}
+                </span>
+                <span className="mention-label">{cand.label}</span>
+                <span className="mention-detail">{cand.detail}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {pendingRetryPrompt !== null && (
+          <div className="retry-confirm-bar motion-disclosure-panel" data-retry-confirm="true">
+            <span>输入框已有未发送草稿，换模型重试将替换当前内容：</span>
+            <div className="retry-confirm-actions">
+              <button
+                type="button"
+                className="primary v2-xs-btn"
+                data-action="confirm-retry-replace"
+                onClick={onConfirmRetryReplace}
+              >
+                替换草稿并聚焦模型
+              </button>
+              <button
+                type="button"
+                className="ghost v2-xs-btn"
+                data-action="cancel-retry-replace"
+                onClick={onDismissRetry}
+              >
+                保留草稿
+              </button>
+            </div>
+          </div>
+        )}
+
         {followUpTask && (
-          <div className="follow-up">
+          <div className="follow-up motion-disclosure-panel">
             <span className="follow-up-label">追问</span>
             <span className="follow-up-task" title={followUpTask}>
               {followUpTask}
             </span>
-            <button aria-label="取消追问" title="取消追问" onClick={() => onFollowUp(null)}>
+            <button type="button" aria-label="取消追问" title="取消追问" onClick={() => onFollowUp(null)}>
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="m4.75 4.75 6.5 6.5m0-6.5-6.5 6.5" />
               </svg>
             </button>
           </div>
         )}
+
         <textarea
+          ref={textareaRef}
           aria-label="消息内容"
           data-input="composer"
           value={text}
           onBeforeInput={(e) => captureSelection(e.currentTarget)}
           onPaste={(e) => captureSelection(e.currentTarget)}
           onCut={(e) => captureSelection(e.currentTarget)}
+          onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
           onChange={(e) => {
             const snap = beforeEdit.current;
             beforeEdit.current = null;
@@ -790,6 +1376,8 @@ function Composer({
               snap && snap.value === draft.getText() && snap.start !== snap.end
                 ? { start: snap.start, end: snap.end }
                 : undefined;
+            setMentionDismissedAt(null);
+            setCursorPos(e.target.selectionStart ?? e.target.value.length);
             draft.set(e.target.value, range);
           }}
           onCompositionStart={(e) => {
@@ -799,13 +1387,56 @@ function Composer({
           }}
           onCompositionEnd={ime.handlers.onCompositionEnd}
           onKeyDown={(e) => {
+            // P1 #8: Unified IME composition guard before ALL keyboard actions!
+            if (ime.isComposing(e)) return;
+
+            if (mentionTrigger && mentionCandidates.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setMentionIdx((i) => (i + 1) % mentionCandidates.length);
+                setExplicitSelection(true);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setMentionIdx((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+                setExplicitSelection(true);
+                return;
+              }
+              if (e.key === "Tab") {
+                e.preventDefault();
+                void acceptMention(mentionCandidates[safeMentionIdx]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setMentionDismissedAt(`${mentionTrigger.start}:${mentionTrigger.query}`);
+                return;
+              }
+              // For `/model`, only let Enter adopt a fuzzy candidate if user explicitly selected it;
+              // otherwise let `handleSubmit` perform exact `/model` parsing!
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                (mentionTrigger.kind === "mention" || explicitSelection)
+              ) {
+                e.preventDefault();
+                void acceptMention(mentionCandidates[safeMentionIdx]);
+                return;
+              }
+            }
             if (!ime.isSubmit(e)) return;
             e.preventDefault();
-            if (!switching && !needsRuntime) onSend();
+            void handleSubmit();
           }}
-          placeholder={followUpTask ? "继续追问…" : "给伙伴发消息，或写下要做的事…"}
+          placeholder={
+            followUpTask
+              ? "继续追问…"
+              : "输入需求直接开始，@ 提及文件或模型别名，/model 快捷切模型…"
+          }
           rows={2}
         />
+
         {needsRuntime && (
           <div className="v2-warn-line" role="status" data-needs-runtime="true">
             {NEEDS_RUNTIME}
@@ -816,6 +1447,7 @@ function Composer({
             {refusal}
           </div>
         )}
+
         <div className="composer-row">
           {catalog && onSwitchRuntime ? (
             <div className="v2-runtime-dock" data-runtime-dock="true">
@@ -835,16 +1467,13 @@ function Composer({
                 {catalog.harnesses
                   .filter((h) => h.id !== "acp" || h.id === curHarness)
                   .map((h) => (
-                    <option
-                      key={h.id}
-                      value={h.id}
-                      disabled={!canChoose(h, strict)}
-                    >
+                    <option key={h.id} value={h.id} disabled={!canChoose(h, strict)}>
                       {h.display_name}
                       {harnessNote(h, strict)}
                     </option>
                   ))}
               </select>
+
               {!needsRuntime && (
                 <select
                   ref={modelSelectRef}
@@ -869,13 +1498,33 @@ function Composer({
                       {curModel ? `${curModel}（不在当前目录中）` : "未选择模型"}
                     </option>
                   )}
+                  {/* P2 #17: Clean model name without duplicate verification suffix (badge sits beside select). */}
                   {modelsForHarness.map((m) => (
                     <option key={m.model_id} value={m.model_id} disabled={!canUse(catalog, m, strict)}>
-                      {modelLabel(m)}
+                      {m.display_name}
                     </option>
                   ))}
                 </select>
               )}
+
+              {!needsRuntime && activeModelMeta && (
+                <span
+                  className={`state-pill v2-verify-pill ${
+                    activeModelMeta.verification === "live"
+                      ? "ok"
+                      : activeModelMeta.verification === "unavailable"
+                        ? "danger"
+                        : activeModelMeta.verification === "unverified"
+                          ? "warn"
+                          : "info"
+                  }`}
+                  data-verification-badge={activeModelMeta.verification}
+                  title={VERIFICATIONS[activeModelMeta.verification].explain}
+                >
+                  {VERIFICATIONS[activeModelMeta.verification].label}
+                </span>
+              )}
+
               {!needsRuntime && activeModelMeta && activeModelMeta.effort_levels.length > 0 && (
                 <select
                   aria-label="思考深度"
@@ -903,8 +1552,10 @@ function Composer({
                   ))}
                 </select>
               )}
+
               {sessionMeta && !chosen && !needsRuntime && (
                 <button
+                  type="button"
                   className="ghost v2-xs-btn"
                   data-action="use-local-engine"
                   disabled={locked || !activeModelMeta || !canUse(catalog, activeModelMeta, strict)}
@@ -924,18 +1575,49 @@ function Composer({
           ) : (
             <span className="composer-hint">回车发送，Shift + 回车换行</span>
           )}
-          <button
-            className="primary send-button"
-            data-action="send"
-            disabled={locked || needsRuntime}
-            title={needsRuntime ? NEEDS_RUNTIME : undefined}
-            onClick={onSend}
-          >
-            {sending ? "发送中…" : switching ? "切换中…" : "发送"}
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M8 12.5v-9M4.25 7.25 8 3.5l3.75 3.75" />
-            </svg>
-          </button>
+
+          <div className="composer-right-controls">
+            {onWorkModeChange && (
+              <div
+                className="mode-pill-group motion-segmented"
+                role="radiogroup"
+                aria-label="工作模式"
+                ref={modeWrapRef}
+              >
+                <span className="motion-indicator" style={modeIndicator} aria-hidden="true" />
+                {WORK_MODES.map((m) => (
+                  <button
+                    type="button"
+                    key={m.id}
+                    role="radio"
+                    aria-checked={workMode === m.id}
+                    aria-pressed={workMode === m.id}
+                    data-work-mode={m.id}
+                    disabled={!m.supported}
+                    title={m.title}
+                    className={workMode === m.id ? "active" : ""}
+                    onClick={() => m.supported && onWorkModeChange(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="primary send-button"
+              data-action="send"
+              disabled={locked || needsRuntime}
+              title={needsRuntime ? NEEDS_RUNTIME : undefined}
+              onClick={() => void handleSubmit()}
+            >
+              {sending ? "发送中…" : switching ? "切换中…" : "发送"}
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 12.5v-9M4.25 7.25 8 3.5l3.75 3.75" />
+              </svg>
+            </button>
+          </div>
         </div>
       </div>
     </footer>

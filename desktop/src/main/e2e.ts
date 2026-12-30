@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { app, dialog, powerMonitor, type BrowserWindow } from "electron";
+import { app, clipboard, dialog, powerMonitor, type BrowserWindow } from "electron";
 import protobuf from "protobufjs";
 import type { DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
@@ -87,18 +87,41 @@ async function codeOf(p: Promise<unknown>): Promise<string> {
 }
 
 class Page {
+  readonly cspViolations: string[] = [];
   private constructor(readonly win: BrowserWindow) {}
 
   static async open(role?: DaemonRoleMode): Promise<Page> {
     const win = createWindow(false);
     win.webContents.setBackgroundThrottling(false);
     const page = new Page(win);
+    win.webContents.on("console-message", (ev) => {
+      const message = typeof ev?.message === "string" ? ev.message : "";
+      if (/Content Security Policy|Refused to apply inline style|Refused to execute/i.test(message)) {
+        page.cspViolations.push(message);
+      }
+    });
     await new Promise<void>((r) => win.webContents.once("did-finish-load", () => r()));
     win.webContents.debugger.attach("1.3");
     await page.cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await page.js(`(() => {
+      window.__cspViolations = window.__cspViolations || [];
+      if (!window.__cspBound) {
+        window.__cspBound = true;
+        window.addEventListener("securitypolicyviolation", (e) => {
+          window.__cspViolations.push(String(e.violatedDirective) + ":" + String(e.effectiveDirective));
+        });
+      }
+    })()`);
     try {
-      const ready = role ? `[data-daemon-role="${role}"]` : "[data-preset]";
-      await page.until(`document.querySelector(${JSON.stringify(ready)})`, "workbench connected");
+      const ready = role
+        ? `[data-daemon-role="${role}"]`
+        : '[data-daemon-role]';
+      await page.until(
+        role
+          ? `document.querySelector(${JSON.stringify(ready)})`
+          : `document.querySelector(${JSON.stringify(ready)}) && (document.querySelector('[data-action="toggle-drawer-diff"]') || document.querySelector('[data-node="custom-root"]') || document.querySelector('[data-host="safe-mode"]'))`,
+        "workbench connected"
+      );
       return page;
     } catch (err) {
       win.destroy();
@@ -108,6 +131,11 @@ class Page {
 
   js<T>(code: string): Promise<T> {
     return this.win.webContents.executeJavaScript(code) as Promise<T>;
+  }
+
+  async getCspViolations(): Promise<string[]> {
+    const domViolations = await this.js<string[]>(`window.__cspViolations ? [...window.__cspViolations] : []`);
+    return [...this.cspViolations, ...domViolations];
   }
 
   /** Error code of a bridge call, "RESOLVED" when it succeeded. */
@@ -273,13 +301,15 @@ async function checkSecurity(page: Page): Promise<void> {
     noProcess: typeof window.process === "undefined",
     noRawSync: ["connected", "receive", "outgoing", "setViewport", "m1InstallPlugin"]
       .every((k) => !(k in window.wovra)),
-    frozen: Object.isFrozen(window.wovra)
+    frozen: Object.isFrozen(window.wovra),
+    nonceMetaStripped: document.querySelector('meta[name="wovra-style-nonce"]') === null
   })`);
   equal("renderer surface", surface, {
     noRequire: true,
     noProcess: true,
     noRawSync: true,
     frozen: true,
+    nonceMetaStripped: true,
   });
 
   const foreign = await openUnregisteredWindow();
@@ -771,6 +801,16 @@ async function checkComposer(page: Page): Promise<void> {
 }
 
 async function checkTerminal(page: Page): Promise<void> {
+  await openDrawer(page, "terminal");
+  const overlap = await page.js<boolean>(`(() => {
+    const t = document.querySelector(".wv-term-title")?.getBoundingClientRect();
+    const m = document.querySelector(".v2-term-modes")?.getBoundingClientRect();
+    if (!t || !m) return true;
+    const xOverlap = t.left < m.right && m.left < t.right;
+    const yOverlap = t.top < m.bottom && m.top < t.bottom;
+    return xOverlap && yOverlap;
+  })()`);
+  equal("terminal: toolbar title and mode tabs never overlap in narrow drawer", overlap, false);
   const lines = () => page.count(".terminal-out > div");
   const ime = await page.composeThenCommit(TERMINAL, "ls", "ls", lines);
   equal("terminal: Enter really arrived during composition", ime.composing, [true, true]);
@@ -792,23 +832,151 @@ async function checkTerminal(page: Page): Promise<void> {
 }
 
 async function checkDiff(page: Page): Promise<void> {
-  await page.click('[data-tab="diff"]');
-  await page.js(`[...document.querySelectorAll(".diff-header button")].at(-1).click()`);
-  await page.until(`document.querySelectorAll(".diff-files .chip").length > 1`, "sample diff");
+  // P1 #1 & P1 #2: Verify opening Diff drawer auto-loads real workspace git diff in CM6
+  // with staged + unstaged segmentation, >200 untracked truncation warning + expand toggle,
+  // and ZERO blocked `git rev-parse HEAD` sandbox denials!
+  const wsDir = process.env.WOVRA_WORKSPACE_DIR!;
+  const libFile = path.join(wsDir, "lib.py");
+  const origLib = fs.readFileSync(libFile, "utf8");
+  const manyDir = path.join(wsDir, "__e2e_many_untracked__");
+  try {
+    // 1. Stage one change AND leave an unstaged change on the SAME file `lib.py` + 205 untracked files
+    fs.writeFileSync(libFile, `${origLib}\n# phase3 staged change\n`);
+    execFileSync("/usr/bin/git", ["add", "lib.py"], { cwd: wsDir });
+    fs.writeFileSync(libFile, `${origLib}\n# phase3 staged change\n# phase3 workspace diff auto-load check\n`);
+    fs.mkdirSync(manyDir, { recursive: true });
+    for (let i = 0; i < 205; i++) {
+      fs.writeFileSync(path.join(manyDir, `u_${String(i).padStart(3, "0")}.txt`), "x");
+    }
+
+    await openDrawer(page, "diff");
+    await page.until(
+      `document.querySelector(".diff-shell")?.innerText.includes("phase3 workspace diff auto-load check")`,
+      "auto-loaded real workspace git diff"
+    );
+    const wsDiffState = await page.js<{
+      text: string;
+      sections: string[];
+      state: string;
+      warning: string;
+      hasExpandBtn: boolean;
+    }>(`({
+      text: document.querySelector(".diff-shell")?.innerText ?? "",
+      sections: [...document.querySelectorAll(".diff-files .chip")].map((e) => e.dataset.diffSection || ""),
+      state: document.querySelector(".diff-shell")?.dataset.diffState ?? "",
+      warning: document.querySelector('[data-diff-warning="true"]')?.innerText ?? "",
+      hasExpandBtn: !!document.querySelector('[data-action="toggle-untracked-all"]')
+    })`);
+    check(
+      "diff: opening Diff drawer auto-loads real workspace git diff in CodeMirror 6",
+      wsDiffState.text.includes("diff --git a/lib.py b/lib.py") &&
+        (await page.count(".diff-line.diff-add")) > 0
+    );
+    check(
+      "diff: same file staged + unstaged are segmented separately with provenance",
+      wsDiffState.sections.includes("unstaged") && wsDiffState.sections.includes("staged"),
+      wsDiffState.sections
+    );
+    check(
+      "diff: >200 untracked files mark incomplete, show remaining count, and offer expand toggle",
+      wsDiffState.state === "incomplete" &&
+        wsDiffState.warning.includes("205") &&
+        wsDiffState.hasExpandBtn,
+      { state: wsDiffState.state, warning: wsDiffState.warning, hasExpandBtn: wsDiffState.hasExpandBtn }
+    );
+    await page.click('[data-action="toggle-untracked-all"]');
+    await page.until(
+      `document.querySelectorAll(".diff-untracked-chips code").length === 200`,
+      "untracked list expanded to all 200 returned entries"
+    );
+    check("diff: expand toggle reveals all returned untracked entries cleanly", true);
+
+    // Round 4 P2 #3: At narrow 900x560 viewport, expanded 200 untracked items stay in an
+    // independently scrollable box (can scroll to last item & collapse) while CM6 stays visible!
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for diff scroll check");
+    const untrackedLayout = await page.js<{
+      scrollable: boolean;
+      scrolledToLast: boolean;
+      cmVisible: boolean;
+      cmHeight: number;
+    }>(`(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const box = document.querySelector(".diff-untracked-chips");
+      const cm = document.querySelector(".cm-diff-host");
+      if (!box || !cm) return { scrollable: false, scrolledToLast: false, cmVisible: false, cmHeight: 0 };
+      const scrollable = box.scrollHeight > box.clientHeight + 20;
+      box.scrollTop = box.scrollHeight;
+      await new Promise((r) => requestAnimationFrame(r));
+      const chips = box.querySelectorAll("code");
+      const last = chips[chips.length - 1];
+      const br = box.getBoundingClientRect();
+      const lr = last ? last.getBoundingClientRect() : null;
+      const scrolledToLast = !!lr && lr.bottom <= br.bottom + 4 && lr.top >= br.top - 4;
+      const cr = cm.getBoundingClientRect();
+      const cmVisible = cr.height >= 100 && cr.top < window.innerHeight && cr.bottom <= window.innerHeight + 4;
+      return {
+        scrollable,
+        scrolledToLast,
+        cmVisible,
+        cmHeight: Math.round(cr.height),
+        cmTop: Math.round(cr.top),
+        cmBottom: Math.round(cr.bottom),
+        winH: window.innerHeight,
+      };
+    })()`);
+    check(
+      "diff (900x560): expanded 200 untracked list scrolls to last item while CM6 stays visible",
+      untrackedLayout.scrollable && untrackedLayout.scrolledToLast && untrackedLayout.cmVisible,
+      untrackedLayout
+    );
+    await page.click('[data-action="toggle-untracked-all"]');
+    await page.until(
+      `document.querySelectorAll(".diff-untracked-chips code").length === 12`,
+      "untracked list collapsed cleanly back to 12 items"
+    );
+    check("diff (900x560): untracked list collapses cleanly", true);
+    page.win.setContentSize(1360, 860);
+    await page.until(`window.innerWidth >= 1300`, "restored window size after 900x560 diff check");
+  } finally {
+    fs.rmSync(manyDir, { recursive: true, force: true });
+    fs.writeFileSync(libFile, origLib);
+    try {
+      execFileSync("/usr/bin/git", ["reset", "-q", "HEAD", "--", "lib.py"], { cwd: wsDir });
+    } catch {
+      // ignore
+    }
+  }
+  await page.click('[data-action="load-sample-diff"]');
+  await page.until(
+    `Number(document.querySelector(".diff-shell")?.dataset.lines ?? 0) >= 4000 && document.querySelectorAll(".diff-files .chip").length > 1`,
+    "sample diff"
+  );
   const sample = await page.js<{ lines: number; bytes: number; diff: string }>(
     `window.wovra.m1SampleLargeDiff(4000)`
   );
-  const shell = await page.js<{ lines: string; bytes: string; rows: number }>(`(() => {
+  const shell = await page.js<{ lines: string; bytes: string; engine: string; rows: number }>(`(() => {
     const s = document.querySelector(".diff-shell");
-    return { lines: s.dataset.lines, bytes: s.dataset.bytes,
+    return { lines: s.dataset.lines, bytes: s.dataset.bytes, engine: s.dataset.diffEngine,
              rows: document.querySelectorAll(".diff-line").length };
   })()`);
+  equal("diff: powered by CodeMirror 6", shell.engine, "codemirror6");
   equal(
     "diff: line and UTF-8 byte counts match wovrad",
     [Number(shell.lines), Number(shell.bytes)],
     [sample.lines, sample.bytes]
   );
   check("diff: only a window of rows is mounted", shell.rows > 0 && shell.rows < 250, shell.rows);
+
+  // Flat-string index search inside CM6 diff viewer
+  await page.click('[data-input="diff-search"]');
+  await page.type("App.tsx");
+  await page.until(`Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0) > 0`, "diff search matches");
+  const searchMs = await page.js<number>(`Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999)`);
+  check("diff: flat-string index search finishes well within 100ms", searchMs <= 100, searchMs);
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.js(`document.querySelector(".diff-scroller").scrollTop = 0`);
 
   const box = await page.js<{ x: number; y: number }>(`(() => {
     const r = document.querySelector(".diff-scroller").getBoundingClientRect();
@@ -817,7 +985,7 @@ async function checkDiff(page: Page): Promise<void> {
   await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", ...box, deltaX: 0, deltaY: 6000 });
   await page.until(
     `document.querySelector(".diff-scroller").scrollTop > 3000 &&
-     Number(document.querySelector(".diff-line .diff-ln").innerText) > 100`,
+     [...document.querySelectorAll(".cm-lineNumbers .cm-gutterElement")].some((e) => Number(e.innerText) > 100)`,
     "diff scrolled by wheel"
   );
   check("diff: wheel scrolling renders later lines", true);
@@ -831,6 +999,179 @@ async function checkDiff(page: Page): Promise<void> {
     return row ? row.innerText : "";
   })()`);
   check("diff: file chip jumps to its header", /diff --git .*App\.tsx/.test(anchor), anchor);
+
+  // P2 #18: Per-file filter toggle shows only the selected file and restores all files cleanly.
+  await page.click('[data-action="diff-filter-file"]');
+  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file diff filter");
+  const filteredLines = await page.js<number>(`Number(document.querySelector(".diff-shell")?.dataset.visibleLines ?? 0)`);
+  check("diff: per-file filter narrows view to selected file", filteredLines > 0 && filteredLines < sample.lines, {
+    filteredLines,
+    total: sample.lines,
+  });
+  await page.click('[data-action="diff-filter-file"]');
+  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files diff filter restored");
+
+  // P1 #4 / P2 #13 / P2 #14: Real 10 MiB / 100k-line Unicode (İ + 𐐀) CM6 end-to-end
+  // input-event -> index -> CM6 DOM highlight visible -> paint wall-clock p95 <= 100ms & file filter tracking.
+  const build10MiBDiff = () => {
+    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+-=*/0123456789abcdefghijklmnopqrstuvwxyz";
+    const chunkA: string[] = [
+      "diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts",
+      "@@ -1,50000 +1,50000 @@",
+      `+const unicode_head = "İ𐐀_${pad}";`,
+    ];
+    for (let i = 1; i < 50_000; i++) {
+      chunkA.push(`+const alpha_${i} = "${pad}_${i}";`);
+    }
+    const chunkB: string[] = ["diff --git a/src/engine_beta.ts b/src/engine_beta.ts", "@@ -1,50000 +1,50000 @@"];
+    for (let i = 0; i < 50_000; i++) {
+      if (i === 35_000) {
+        chunkB.push(`+const wovra_G2_Needle_10MiB = "${pad}_TARGET";`);
+      } else {
+        chunkB.push(`+const beta_${i} = "${pad}_${i}";`);
+      }
+    }
+    const diff = [...chunkA, ...chunkB].join("\n");
+    return { lines: chunkA.length + chunkB.length, bytes: Buffer.byteLength(diff, "utf8"), diff };
+  };
+  const huge = build10MiBDiff();
+  testHooks.sampleDiff = () => huge;
+  try {
+    await page.click('[data-action="load-sample-diff"]');
+    await page.until(
+      `Number(document.querySelector(".diff-shell")?.dataset.bytes ?? 0) >= 10485760`,
+      "10 MiB diff loaded in CM6",
+      30_000
+    );
+
+    const measureSearchToPaint = (q: string, expectedText: string) =>
+      page.js<{ wallMs: number; indexMs: number; count: number; hitText: string; inView: boolean }>(`(async () => {
+        const shell = document.querySelector(".diff-shell");
+        const inp = document.querySelector('[data-input="diff-search"]');
+        const scroller = document.querySelector(".diff-scroller");
+        const prevSeq = Number(shell.dataset.matchSeq || 0);
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        const t0 = performance.now();
+        setter.call(inp, ${JSON.stringify(q)});
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        const deadline = t0 + 15000;
+        let hit = null;
+        while (performance.now() < deadline) {
+          if (shell.dataset.searchQuery === ${JSON.stringify(q)} && Number(shell.dataset.matchSeq || 0) > prevSeq) {
+            const cur = document.querySelector(".cm-search-current");
+            if (cur && (cur.textContent || "").toLowerCase().includes(${JSON.stringify(expectedText.toLowerCase())})) {
+              hit = cur;
+              break;
+            }
+          }
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        await new Promise((r) => requestAnimationFrame(r));
+        const wallMs = performance.now() - t0;
+        const sr = scroller.getBoundingClientRect();
+        const hr = hit ? hit.getBoundingClientRect() : null;
+        // P2 #8: Verify BOTH vertical and horizontal visibility inside .diff-scroller.
+        const inView =
+          !!hr &&
+          hr.height > 0 &&
+          hr.width > 0 &&
+          hr.bottom > sr.top &&
+          hr.top < sr.bottom &&
+          hr.right > sr.left &&
+          hr.left < sr.right;
+        return {
+          wallMs: Number(wallMs.toFixed(2)),
+          indexMs: Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999),
+          count: Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0),
+          hitText: hit ? hit.textContent || "" : "",
+          inView,
+        };
+      })()`);
+
+    // 1. Cold 10 MiB Unicode search (`𐐨` -> highlights astral `𐐀` right after `İ`) strictly <= 100ms!
+    const coldUnicode = await measureSearchToPaint("𐐨", "𐐀");
+    check(
+      "diff: 10 MiB Unicode cold search highlights astral 𐐀 in view (<= 100ms)",
+      coldUnicode.count >= 1 && coldUnicode.hitText === "𐐀" && coldUnicode.inView && coldUnicode.wallMs <= 100,
+      coldUnicode
+    );
+
+    // 1b. Zero-hit query cleanly clears highlight and reports 0 matches
+    const zeroHit = await page.js<{ wallMs: number; count: number; hasCurrent: boolean }>(`(async () => {
+      const shell = document.querySelector(".diff-shell");
+      const inp = document.querySelector('[data-input="diff-search"]');
+      const prevSeq = Number(shell.dataset.matchSeq || 0);
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      const t0 = performance.now();
+      setter.call(inp, "wovra_zero_match_xyz_999");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      while (Number(shell.dataset.matchSeq || 0) <= prevSeq) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      await new Promise((r) => requestAnimationFrame(r));
+      return {
+        wallMs: Number((performance.now() - t0).toFixed(2)),
+        count: Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? -1),
+        hasCurrent: !!document.querySelector(".cm-search-current"),
+      };
+    })()`);
+    check(
+      "diff: 10 MiB zero-hit query reports 0 matches with no stale highlight (<= 100ms)",
+      zeroHit.count === 0 && !zeroHit.hasCurrent && zeroHit.wallMs <= 100,
+      zeroHit
+    );
+
+    // 2. End-to-end input-to-paint wall-clock p95 <= 100ms across diverse queries & high-frequency hits
+    const e2eSamples: { q: string; wallMs: number; indexMs: number; count: number; inView: boolean }[] = [];
+    for (const [q, expected] of [
+      ["ALPHA_49999", "alpha_49999"],
+      ["wovra_g2_needle_10mib", "wovra_G2_Needle_10MiB"],
+      ["const", "const"],
+      ["beta_42000", "beta_42000"],
+      ["engine_beta.ts", "engine_beta.ts"],
+    ] as const) {
+      const m = await measureSearchToPaint(q, expected);
+      e2eSamples.push({ q, wallMs: m.wallMs, indexMs: m.indexMs, count: m.count, inView: m.inView });
+    }
+    const wallSorted = e2eSamples.map((s) => s.wallMs).sort((a, b) => a - b);
+    const wallP95 = wallSorted[Math.min(wallSorted.length - 1, Math.floor(wallSorted.length * 0.95))];
+    check(
+      "diff: 10 MiB / 100k-line real input-to-paint wall-clock p95 <= 100ms",
+      wallP95 <= 100 && e2eSamples.every((s) => s.inView && s.count > 0),
+      { bytes: huge.bytes, lines: huge.lines, wallP95, e2eSamples }
+    );
+    check(
+      "diff: high-frequency 10 MiB query reports >= 50,000 matches cleanly",
+      (e2eSamples.find((s) => s.q === "const")?.count ?? 0) >= 50_000,
+      e2eSamples.find((s) => s.q === "const")
+    );
+
+    // 3. P2 #14: Search already jumped into `engine_beta.ts` WITHOUT clicking any file chip;
+    // clicking "仅看当前文件" MUST lock onto `engine_beta.ts` (NOT stale `engine_alpha.ts`)!
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file filter after search");
+    const filteredText = await page.js<string>(`document.querySelector(".diff-scroller")?.innerText ?? ""`);
+    check(
+      "diff: per-file filter locks onto scroll/search-highlighted file (engine_beta.ts)",
+      filteredText.includes("engine_beta.ts") && !filteredText.includes("engine_alpha.ts"),
+      filteredText.slice(0, 160)
+    );
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files restored");
+
+    await page.click(".diff-files .chip:last-child");
+    const hugeAnchor = await page.js<string>(`(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const s = document.querySelector(".diff-scroller"), top = s.getBoundingClientRect().top;
+      const row = [...document.querySelectorAll(".diff-line")]
+        .find((e) => e.getBoundingClientRect().bottom > top + 1);
+      return row ? row.innerText : "";
+    })()`);
+    check("diff: 10 MiB file chip switches cleanly to second file", /engine_beta\.ts/.test(hugeAnchor), hugeAnchor);
+  } finally {
+    testHooks.sampleDiff = undefined;
+  }
+  equal("security: zero CSP violations after CM6 10 MiB diff", await page.getCspViolations(), []);
 }
 
 async function checkThemeAndLayout(page: Page): Promise<void> {
@@ -841,7 +1182,13 @@ async function checkThemeAndLayout(page: Page): Promise<void> {
   })()`);
   equal("low-contrast theme falls back", fellBack, true);
 
+  await openSettings(page, "appearance");
   await page.click('[data-preset="code-review"]');
+  await page.click('[data-action="toggle-reduce-motion"]');
+  await page.until(`document.querySelector(".workbench")?.dataset.reduceMotion === "true"`, "reduce motion on");
+  check("motion: reduce_motion toggle binds to workbench token state", true);
+  await page.click('[data-action="toggle-reduce-motion"]');
+  await closeSettings(page);
   await page.until(`document.querySelector('[data-panel="diff"]')`, "code-review shows the diff panel");
   const stored = await withDaemon((s) => s.m1.m1Call("m1.overview"));
   const saved = (stored as M1Overview).layout;
@@ -849,7 +1196,7 @@ async function checkThemeAndLayout(page: Page): Promise<void> {
 }
 
 async function checkMemory(page: Page): Promise<void> {
-  await page.click('[data-tab="memory"]');
+  await openSettings(page, "memory");
   const p = await page.js<{ id: string; version: number; content_digest: string }>(
     `window.wovra.m1ProposeMemory({ scope: { kind: "project" }, title: "合入规则", content: "合入前必须跑组合测试" })`
   );
@@ -876,6 +1223,7 @@ async function checkMemory(page: Page): Promise<void> {
     chips.length === 2 && chips[0] === "逻辑已删" && chips[1].startsWith("WAL 物理擦除"),
     chips
   );
+  await closeSettings(page);
 }
 
 type Combo = "missing" | "failing" | "passing" | "handoff";
@@ -1019,19 +1367,21 @@ async function checkRetry(page: Page): Promise<void> {
   await page.click('[data-action="node-diff"]');
   await page.until(`document.querySelectorAll(".diff-line").length > 0`, "diff of the first attempt");
 
+  await openDrawer(page, "workers");
   await page.click('[data-action="retry"]');
   let second = first;
   await eventually("the second attempt", async () => {
     second = await node();
     return second.status === "running" && second.attempt_id !== first.attempt_id;
   });
+  await openDrawer(page, "diff");
   await page.until(`document.querySelector('[data-diff-state="outdated"]')`, "old diff dropped");
   check(
     "retry: the open diff says the new attempt has none yet",
     (await page.text(".diff-shell .host-note")).includes("当前尝试尚未产出 Diff") && (await page.count(".diff-line")) === 0,
     await page.text(".diff-shell")
   );
-  await page.click('[data-tab="workers"]');
+  await openDrawer(page, "workers");
   equal(
     "retry: neither the old log nor the old diff is offered",
     [await page.count(".node-card .mini-pre"), await page.count('[data-action="node-diff"]')],
@@ -1051,11 +1401,11 @@ async function checkRetry(page: Page): Promise<void> {
   await page.click('[data-action="node-diff"]');
   await page.until(`document.querySelectorAll(".diff-line").length > 0`, "new diff shown");
   check("retry: the finished attempt shows its own diff", (await node()).attempt_id === second.attempt_id);
-  await page.click('[data-tab="workers"]');
+  await openDrawer(page, "workers");
 }
 
 async function checkPlugins(page: Page, graphNodes: string[]): Promise<void> {
-  await page.click('[data-tab="plugin"]');
+  await openDrawer(page, "plugin");
   await page.until(`document.querySelector("[data-plugin-task]")`, "plugin task list");
   check("plugin: granted subscribe shows tasks", true);
 
@@ -1165,7 +1515,7 @@ async function checkCandidateDiff(page: Page, g: GraphDetail): Promise<void> {
   testHooks.graph = undefined;
   testHooks.overview = undefined;
   await page.until(`!document.querySelector('[data-diff-state="outdated"]')`, "real candidate");
-  await page.click('[data-tab="workers"]');
+  await openDrawer(page, "workers");
 }
 
 /** Pretends the integration ended in `outcome`, with a new version so the page refetches. */
@@ -1339,7 +1689,43 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
   await showOutcome(page, null);
 }
 
+async function closeSettings(page: Page): Promise<void> {
+  if ((await page.count('[data-modal="settings"]')) > 0) {
+    await page.click('[data-action="close-settings"]');
+    await page.until(`!document.querySelector('[data-modal="settings"]')`, "settings closed");
+  }
+}
+
+async function openSettings(
+  page: Page,
+  tab: "accounts" | "devices" | "fleet" | "memory" | "appearance"
+): Promise<void> {
+  if ((await page.count('[data-modal="settings"]')) === 0) {
+    await page.click('[data-action="topbar-settings"]');
+    await page.until(`document.querySelector('[data-modal="settings"]')`, "settings modal open");
+  }
+  await page.click(`[data-settings-tab="${tab}"]`);
+}
+
+async function openDrawer(
+  page: Page,
+  tab: "diff" | "workers" | "terminal" | "plugin"
+): Promise<void> {
+  await closeSettings(page);
+  if ((await page.count(`[data-tab="${tab}"]`)) > 0) {
+    await page.click(`[data-tab="${tab}"]`);
+  } else if (tab === "plugin") {
+    await page.click('[data-action="toggle-drawer-workers"]');
+    await page.until(`document.querySelector('[data-tab="plugin"]')`, "drawer plugin tab");
+    await page.click('[data-tab="plugin"]');
+  } else {
+    await page.click(`[data-action="toggle-drawer-${tab}"]`);
+  }
+  await page.until(`document.querySelector('[data-panel="${tab}"]')`, `drawer ${tab} open`);
+}
+
 async function showComposer(page: Page): Promise<void> {
+  await closeSettings(page);
   await page.until(`document.querySelector('[data-tab="session"], ${COMPOSER}')`, "session panel");
   if ((await page.count(COMPOSER)) === 0) await page.click('[data-tab="session"]');
 }
@@ -2023,7 +2409,7 @@ async function checkMemoryPrivacy(): Promise<void> {
   const search = () => reader.js(`[...document.querySelectorAll("button")].find((b) => b.innerText === "检索").click()`);
   const results = "[data-memory-results]";
 
-  await reader.click('[data-tab="memory"]');
+  await openSettings(reader, "memory");
   await approve(await add("检索后删除", secret));
   await reader.until(`document.querySelector(".status-strip") && document.body.innerText.includes("检索后删除")`, "memory listed");
   await search();
@@ -2149,7 +2535,7 @@ async function checkMemoryExpiry(): Promise<void> {
   const secret = "到期正文标记-4417";
   const tail = "到期长文末尾-6093";
   const reader = await Page.open();
-  await reader.click('[data-tab="memory"]');
+  await openSettings(reader, "memory");
   const visible = (text: string) => reader.js<boolean>(`document.body.innerText.includes("${text}")`);
   const searching = `[...document.querySelectorAll("button")].find((b) => b.innerText === "检索")`;
   const search = () => reader.js(`${searching}.click()`);
@@ -2332,7 +2718,7 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
   check("m2 live: wovrad implements m2.home.status", daemonSupportsM2);
 
   const page = await Page.open();
-  await page.click('[data-left-tab="devices"]');
+  await openSettings(page, "devices");
   await page.until(`document.querySelector('[data-panel="devices-pairing"]')`, "M2 panel open");
 
   if (daemonSupportsM2) {
@@ -2485,7 +2871,7 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
       check("m2 sync: desktop SessionPanel renders synced block live", true);
     }
 
-    await page.click('[data-left-tab="devices"]');
+    await openSettings(page, "devices");
     await page.click('[data-action="m2-home-stop"]');
     await page.until(
       `document.querySelector('[data-m2="home-running"]')?.innerText.includes("已停止")`,
@@ -2856,7 +3242,7 @@ async function checkM3FleetAndBackup(): Promise<void> {
   check("m3 live: wovrad implements m3.fleet.status", daemonSupportsM3);
 
   const page = await Page.open();
-  await page.click('[data-left-tab="fleet"]');
+  await openSettings(page, "fleet");
   await page.until(`document.querySelector('[data-panel="fleet"]')`, "M3 fleet panel open");
 
   if (daemonSupportsM3) {
@@ -3144,7 +3530,7 @@ async function checkM3FleetAndBackup(): Promise<void> {
       ],
       [0, 1]
     );
-    await globalRo.click('[data-left-tab="devices"]');
+    await openSettings(globalRo, "devices");
     await globalRo.until(`document.querySelector('[data-panel="devices-pairing"]')`, "devices tab open");
     equal(
       "m3 global: restored_read_only banner stays visible on devices tab",
@@ -4392,15 +4778,176 @@ async function checkWorkbenchSessions(): Promise<void> {
   git("commit", "-q", "-m", "second");
 
   let page = await Page.open();
+  await openSettings(page, "appearance");
   const reset = `window.wovra.m1Overview().then((o) => {
     const p = o.layout_presets.find((x) => x.preset_id === "default") ?? o.layout_presets[0];
     document.querySelector('[data-preset="' + p.preset_id + '"]').click();
   })`;
   await page.js(reset);
-  await page.click('[data-left-tab="buddies"]');
+  await closeSettings(page);
+  equal(
+    "phase3: default workbench runs in Cindy 3-pane mode",
+    await page.js<string>(`document.querySelector(".workbench")?.dataset.workbenchMode`),
+    "cindy-3pane"
+  );
+  // Sidebar collapse, Modal Stack + inert + HostBar reachability + CommandPalette IME guard (P1 #8, #9)
+  await page.click('[data-action="toggle-sidebar"]');
+  await page.until(`!document.querySelector('[data-sidebar="true"]')`, "sidebar collapsed");
+  await page.click('[data-action="toggle-sidebar"]');
+  await page.until(`document.querySelector('[data-sidebar="true"]')`, "sidebar restored");
+
+  // Single top-level modal stack: opening Settings sets inert on workspace background while keeping .host-stack outside inert.
+  await openSettings(page, "appearance");
+  const modalInert = await page.js<{ bgInert: boolean; hostInert: boolean; onlySettings: boolean }>(`({
+    bgInert: !!document.querySelector(".workbench-stage-bg")?.inert,
+    hostInert: !!document.querySelector(".host-stack")?.closest("[inert]"),
+    onlySettings: !!document.querySelector('[data-modal="settings"]') && !document.querySelector('[data-modal="command-palette"]')
+  })`);
+  equal("modal: settings applies inert to background while keeping HostBar interactive", modalInert, {
+    bgInert: true,
+    hostInert: false,
+    onlySettings: true,
+  });
+  // Opening Command Palette via shortcut replaces Settings (never stacked simultaneously).
+  await page.cdp("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "k",
+    code: "KeyK",
+    windowsVirtualKeyCode: 75,
+    modifiers: process.platform === "darwin" ? 4 : 2,
+  });
+  await page.cdp("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "k",
+    code: "KeyK",
+    windowsVirtualKeyCode: 75,
+    modifiers: process.platform === "darwin" ? 4 : 2,
+  });
+  await page.until(
+    `!!document.querySelector('[data-modal="command-palette"]') && !document.querySelector('[data-modal="settings"]')`,
+    "command palette replaced settings modal"
+  );
+  // P1 #8: IME Enter inside Command Palette must NOT execute or close the palette.
+  await page.cdp("Input.imeSetComposition", { text: "diff", selectionStart: 4, selectionEnd: 4 });
+  await page.enter(229);
+  await page.enter(13);
+  await sleep(150);
+  equal(
+    "ime: Enter during composition in CommandPalette does not execute or close it",
+    await page.count('[data-modal="command-palette"]'),
+    1
+  );
+  await page.type("diff");
+  await page.until(`document.querySelector('[data-palette-item="cmd:drawer-diff"]')`, "palette filters commands");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.until(`!document.querySelector('[data-modal="command-palette"]')`, "command palette closed");
+  equal("modal: closing modal clears background inert", await page.js(`!!document.querySelector(".workbench-stage-bg")?.inert`), false);
+
+  // P1 #6: Honest work mode selector — unimplemented modes are disabled, auto_code mode active.
+  const workModes = await page.js<Record<string, { disabled: boolean; pressed: string | null }>>(`Object.fromEntries(
+    ["chat", "auto_code", "team"].map((m) => {
+      const el = document.querySelector('[data-work-mode="' + m + '"]');
+      return [m, { disabled: !!el?.disabled, pressed: el?.getAttribute("aria-pressed") ?? null }];
+    })
+  )`);
+  equal("phase3: work mode exposes honest semantics (only active auto_code mode enabled)", workModes, {
+    chat: { disabled: true, pressed: "false" },
+    auto_code: { disabled: false, pressed: "true" },
+    team: { disabled: true, pressed: "false" },
+  });
+
+  // P1 #12: @file completion works even on a clean workspace via controlled file index.
+  await page.click(COMPOSER);
+  await page.type("@lib");
+  await page.until(
+    `document.querySelector('[data-mention-popover="true"]')?.innerText.includes("lib.py")`,
+    "@file autocomplete lists lib.py on clean workspace"
+  );
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  check("phase3: @file autocomplete resolves clean workspace files", true);
+
+  // P1 #11 & P2 #10: Narrow window (900x560) keeps center canvas >= 380px, Send + Close Drawer clickable,
+  // "加载更早" single-line (no wrap), and reopening RightDrawer on a different tab aligns the sliding pill.
+  page.win.setSize(900, 560);
+  await page.until(`window.innerWidth <= 920`, "narrow window resize");
+  await openDrawer(page, "diff");
+  const narrow = await page.js<{
+    centerW: number;
+    sendHit: boolean;
+    closeHit: boolean;
+    loadOlderH: number;
+    titleTruncated: boolean;
+  }>(`(() => {
+    const c = document.querySelector(".cindy-canvas")?.getBoundingClientRect();
+    const s = document.querySelector('[data-action="send"]');
+    const x = document.querySelector('[data-action="close-right-drawer"]');
+    const lo = document.querySelector('[data-action="load-older"]')?.getBoundingClientRect();
+    const titleEl = document.querySelector('[data-active-session]');
+    const hit = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 16 || r.height < 16 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1) return false;
+      const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return !!top && (el === top || el.contains(top));
+    };
+    return {
+      centerW: Math.round(c?.width ?? 0),
+      sendHit: hit(s),
+      closeHit: hit(x),
+      loadOlderH: Math.round(lo?.height ?? 0),
+      titleTruncated: !!titleEl && titleEl.scrollWidth > titleEl.clientWidth + 1,
+    };
+  })()`);
+  check(
+    "layout: 900x560 narrow window keeps center >= 380px, send/close clickable, load-older single-line, short title intact",
+    narrow.centerW >= 380 &&
+      narrow.sendHit &&
+      narrow.closeHit &&
+      narrow.loadOlderH > 0 &&
+      narrow.loadOlderH <= 36 &&
+      !narrow.titleTruncated,
+    narrow
+  );
+  await page.click('[data-action="close-right-drawer"]');
+  await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "right drawer closed at 900x560");
+  // P2 #10: Reopen drawer on a DIFFERENT tab ("workers") and verify sliding indicator center falls inside active tab!
+  await page.click('[data-action="toggle-drawer-workers"]');
+  await page.until(`document.querySelector('[data-right-drawer="true"] [data-tab="workers"][aria-selected="true"]')`, "reopened drawer on workers");
+  const sliderAlign = await page.js<{ ok: boolean; indCenter: number; tabLeft: number; tabRight: number }>(`(async () => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const ind = document.querySelector('.drawer-tabs .motion-indicator')?.getBoundingClientRect();
+    const tab = document.querySelector('.drawer-tabs [data-tab="workers"][aria-selected="true"]')?.getBoundingClientRect();
+    if (!ind || !tab || ind.width <= 0 || tab.width <= 0) return { ok: false, indCenter: 0, tabLeft: 0, tabRight: 0 };
+    const indCenter = ind.left + ind.width / 2;
+    return {
+      ok: indCenter >= tab.left - 2 && indCenter <= tab.right + 2,
+      indCenter: Number(indCenter.toFixed(1)),
+      tabLeft: Number(tab.left.toFixed(1)),
+      tabRight: Number(tab.right.toFixed(1)),
+    };
+  })()`);
+  check("motion: reopening RightDrawer on a different tab aligns sliding pill inside active tab", sliderAlign.ok, sliderAlign);
+  await page.click('[data-action="close-right-drawer"]');
+  await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "right drawer closed after slider check");
+  page.win.setSize(1360, 860);
+  await page.until(`window.innerWidth >= 1300`, "window restored to 1360x860");
+  if ((await page.count('[data-sidebar="true"]')) === 0) {
+    await page.click('[data-action="toggle-sidebar"]');
+    await page.until(`document.querySelector('[data-sidebar="true"]')`, "sidebar restored after narrow test");
+  }
+  check("phase3: sidebar collapse and command palette work cleanly", true);
+
   const item = (sid: string) => `[data-session-id="${sid}"]`;
   const open = async (sid: string) => {
-    await page.click('[data-left-tab="buddies"]');
+    await closeSettings(page);
     await page.click(item(sid));
     await page.until(`document.querySelector('${item(sid)}').getAttribute("aria-current") === "true"`, `session ${sid}`);
     await showComposer(page);
@@ -4444,6 +4991,124 @@ async function checkWorkbenchSessions(): Promise<void> {
   check("sidebar: adding a project opens its own session", sid !== "main", sid);
   equal("sessions: the new one shows no message of main", await page.count(".timeline [data-bubble]"), 0);
 
+  // P1 #4: Dual worktrees inside the SAME project (different branch, files, `@file`, and workspace Diff)
+  const sideWt = path.join(path.dirname(second), "second-side-wt");
+  git("worktree", "add", "-q", "-b", "feat/side-wt", sideWt);
+  fs.writeFileSync(path.join(sideWt, "side_only.py"), "def side(): return 42\n");
+  fs.writeFileSync(path.join(sideWt, "where.txt"), "edited inside side worktree\n");
+  const { session: sideSess } = await page.js<{ session: { session_id: string } }>(
+    `window.wovra.v2CreateSession({ project_id: ${JSON.stringify(projectId)}, title: "侧分支会话" })`
+  );
+  const sideSid = sideSess.session_id;
+  await page.js(
+    `window.wovra.v2UpdateSession({ session_id: ${JSON.stringify(sideSid)}, worktree_path: ${JSON.stringify(sideWt)} })`
+  );
+  // Host rejects cross-project session_id spoofing on both git_status and execTerminal!
+  const mismatchMsg = (call: string) =>
+    page.js<string>(`window.wovra.${call}.then(() => "RESOLVED", (e) => String(e && e.message || e))`);
+  check(
+    "worktree: git_status refuses session_id belonging to another project",
+    (await mismatchMsg(`v2ProjectGitStatus("proj-default", ${JSON.stringify(sideSid)})`)).includes(
+      "ERR_SESSION_PROJECT_MISMATCH"
+    )
+  );
+  check(
+    "worktree: execTerminal refuses session_id belonging to another project",
+    (await mismatchMsg(`m1ExecTerminal("ls", "proj-default", ${JSON.stringify(sideSid)})`)).includes(
+      "ERR_SESSION_PROJECT_MISMATCH"
+    )
+  );
+  // Switch to `sideSid` inside the SAME project -> branch, @file, and Diff all follow `sideWt`!
+  await page.until(`document.querySelector('${item(sideSid)}')`, "side worktree session visible");
+  await open(sideSid);
+  await page.until(
+    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "feat/side-wt"`,
+    "topbar branch switched to feat/side-wt"
+  );
+  await page.click(COMPOSER);
+  await page.type("@side_only");
+  await page.until(
+    `document.querySelector('[data-mention-popover="true"]')?.innerText.includes("side_only.py")`,
+    "@file lists side_only.py in side worktree"
+  );
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await openDrawer(page, "diff");
+  await page.until(
+    `document.querySelector(".diff-shell")?.innerText.includes("edited inside side worktree")`,
+    "diff drawer shows side worktree's own diff"
+  );
+  check("worktree: same-project dual worktrees isolate branch, @file, and workspace Diff", true);
+
+  // Round 4 P2 #5: Read-only terminal isolates title/cwd and output history per worktree!
+  const canonicalSideWt = fs.realpathSync(sideWt);
+  const canonicalSecond = fs.realpathSync(second);
+  await openDrawer(page, "terminal");
+  await page.click('[data-action="terminal-safe-tab"]');
+  await page.until(
+    `document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSideWt)}`,
+    "safe terminal shows side worktree cwd"
+  );
+  await page.click('[data-input="terminal"]');
+  await page.type("ls");
+  await page.enter();
+  await page.until(
+    `document.querySelector(".terminal-out")?.innerText.includes("side_only.py")`,
+    "safe terminal ran ls inside side worktree"
+  );
+
+  // Switch back to main worktree session `sid` -> safe terminal cwd & history isolate cleanly,
+  // branch returns to `main`, and side-wt diff is gone!
+  await open(sid);
+  await page.until(
+    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
+    "topbar branch returned to main worktree"
+  );
+  await page.until(
+    `document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)} &&
+     !(document.querySelector(".terminal-out")?.innerText ?? "").includes("side_only.py")`,
+    "safe terminal cwd & history isolated on returning to main worktree"
+  );
+  check("worktree: safe terminal isolates cwd and command history per worktree", true);
+  // Round 5 P2 #4: Verify `v2.terminal.exec` returns real `work_dir` and rebinding the SAME session
+  // to another worktree updates `work_dir`, branch, safe terminal cwd, and Diff cleanly!
+  const execBeforeRebind = await page.js<{ exit_code: number; work_dir?: string }>(
+    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
+  );
+  equal("worktree: v2.terminal.exec returns canonical side work_dir", execBeforeRebind.work_dir, canonicalSideWt);
+  await page.js(
+    `window.wovra.v2UpdateSession({ session_id: ${JSON.stringify(sideSid)}, worktree_path: ${JSON.stringify(canonicalSecond)} })`
+  );
+  const execAfterRebind = await page.js<{ exit_code: number; work_dir?: string }>(
+    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
+  );
+  equal("worktree: rebinding same session updates v2.terminal.exec work_dir", execAfterRebind.work_dir, canonicalSecond);
+  await open(sideSid);
+  await page.until(
+    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main" &&
+     document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)}`,
+    "rebound session switched branch and safe terminal cwd to canonicalSecond"
+  );
+  check("worktree: rebinding same session updates UI branch, terminal cwd, and exec work_dir", true);
+  await open(sid);
+
+  await openDrawer(page, "diff");
+  await page.until(
+    `!(document.querySelector(".diff-shell")?.innerText ?? "").includes("edited inside side worktree")`,
+    "side worktree diff cleared on returning to main worktree"
+  );
+  await page.click('[data-action="close-right-drawer"]');
+  await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "closed drawer after worktree check");
+  await page.js(`window.wovra.v2DeleteSession(${JSON.stringify(sideSid)})`);
+  await page.until(`!document.querySelector('${item(sideSid)}')`, "removed temporary side worktree session");
+  git("worktree", "remove", "--force", sideWt);
+
   // ---- drafts per session, also while switching quickly and after a restart
   const DRAFT_2 = "第二个项目里还没发出的草稿";
   await shown("");
@@ -4484,6 +5149,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.enter();
   await answered(1);
   equal("engines: Antigravity got the chosen model and effort", await lastTurn(), "agy gemini-4-neon-high high");
+  check("phase3: rich markdown renderer renders timeline turns", (await page.count('[data-turn] [data-markdown="true"]')) >= 1);
   await shown("");
 
   await choose("model", "gemini-of-tomorrow");
@@ -4519,12 +5185,16 @@ async function checkWorkbenchSessions(): Promise<void> {
     await page.js(`[...document.querySelectorAll("[data-turn], [data-switch-kind]")].map((e) => e.dataset.switchKind ?? "turn")`),
     ["turn", "harness_handoff", "turn"]
   );
-  const chosenModel = `document.querySelector('[data-select="model"]').selectedOptions[0].innerText`;
-  equal("engines: a list that may be of another account proves nothing", await page.js(chosenModel), "GPT Listed（未核实）");
+  const chosenModel = `[document.querySelector('[data-select="model"]')?.selectedOptions[0]?.innerText ?? "", document.querySelector("[data-verification-badge]")?.innerText ?? ""]`;
+  equal(
+    "engines: a list that may be of another account proves nothing (and badge is not duplicated in select)",
+    await page.js(chosenModel),
+    ["GPT Listed", "未核实"]
+  );
 
   // ---- signing in: cancel, open the page, finish
   const claude = '[data-provider="claude"]';
-  await page.click('[data-left-tab="accounts"]');
+  await openSettings(page, "accounts");
   await page.click(`${claude} [data-action="login-start"]`);
   await page.click(`${claude} [data-action="login-cancel"]`);
   await page.until(`document.querySelector('${claude}').dataset.loginState === "cancelled"`, "cancelled sign-in");
@@ -4550,8 +5220,6 @@ async function checkWorkbenchSessions(): Promise<void> {
   const list = JSON.parse(fs.readFileSync(listFile, "utf8")) as object;
   fs.writeFileSync(listFile, JSON.stringify({ ...list, fetched_at: new Date().toISOString() }));
   await page.click('[data-action="refresh-quota"]');
-  await page.until(`${chosenModel} === "GPT Listed（缓存）"`, "the list of this account");
-  check("engines: a list written since then is marked as saved", true);
   await page.until(`document.querySelector('[data-provider="antigravity"]').dataset.quotaStatus === "known"`, "known quota");
   const quota = await page.js<string[]>(
     `["antigravity", "codex", "claude"].map((p) => document.querySelector('[data-provider="' + p + '"]').dataset.quotaStatus)`
@@ -4596,6 +5264,8 @@ async function checkWorkbenchSessions(): Promise<void> {
   await shot(page, "aliases");
 
   await open(sid);
+  await page.until(`JSON.stringify(${chosenModel}) === JSON.stringify(["GPT Listed", "缓存"])`, "the list of this account");
+  check("engines: a list written since then is marked as saved", true);
   await page.until(`!document.querySelector('[data-select="harness"] option[value="claude"]').disabled`, "claude available");
   equal(
     "engines: nothing can be sent while the engine is being switched",
@@ -4618,7 +5288,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   await shot(page, "session");
 
   // ---- where things run
-  await page.click('[data-tab="workers"]');
+  await openDrawer(page, "workers");
   equal("workers: the form names the directory of the project", await page.text("[data-task-dir]"), fs.realpathSync(second));
   const run = (cmd: string) =>
     page.js<string>(`window.wovra.m1ExecTerminal(${JSON.stringify(cmd)}, ${JSON.stringify(projectId)}).then((r) => r.stdout)`);
@@ -4627,7 +5297,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   // ---- a sensitive project: every task is approved here, or not run
   const project = async (label: string, id = projectId) => {
     const sens = `[data-project-id="${id}"] .v2-sens-chip`;
-    await page.click('[data-left-tab="buddies"]');
+    await closeSettings(page);
     await page.click(sens);
     await page.until(`document.querySelector('${sens}').innerText === "${label}"`, `project is ${label}`);
   };
@@ -4635,10 +5305,13 @@ async function checkWorkbenchSessions(): Promise<void> {
   const asks = (what: string) =>
     page.until(`document.querySelector('${bar} [data-host="strict-approve"]:not(:disabled)') &&
       document.querySelector('${bar} .host-approval-title').innerText.includes(${JSON.stringify(what)})`, `question about ${what}`);
+  // P2 fix: a runtime refusal under standard policy must vanish immediately when policy_version moves.
+  await choose("model", "nonexistent-before-policy-change");
+  await page.until(`document.querySelector("[data-runtime-error]")`, "refusal shown under standard policy");
   // Chosen while the project is standard, and still in the form when it is not any more.
   const taskEngine = '[data-form="task"] [aria-label="执行引擎"]';
   const agyOption = `document.querySelector('${taskEngine} option[value="antigravity"]')`;
-  await page.click('[data-tab="workers"]');
+  await openDrawer(page, "workers");
   await page.js(`(() => {
     const el = document.querySelector('${taskEngine}');
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "antigravity");
@@ -4647,7 +5320,12 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.until(`document.querySelector('[data-form="task"] [aria-label="任务模型"]').value.startsWith("gemini")`, "Antigravity in the form");
   equal("workers: a standard project offers every engine", await page.js(`${agyOption}.disabled`), false);
   await project("高敏");
-  await page.click('[data-tab="workers"]');
+  equal(
+    "policy change: stale runtime error from previous policy_version clears immediately",
+    await page.count("[data-runtime-error]"),
+    0
+  );
+  await openDrawer(page, "workers");
   await page.until(`document.querySelector('${taskEngine}').value === "codex"`, "another engine in the form");
   equal(
     "workers: a sensitive project offers and keeps no engine it cannot use, and says so",
@@ -4678,6 +5356,19 @@ async function checkWorkbenchSessions(): Promise<void> {
     [fs.realpathSync(second), "工作目录里的所有文件"]
   );
   equal("approval: a short message is shown whole", await page.count(`${bar} [data-approval-abridged]`), 0);
+  // P2 #8: Keyboard reachability from an open Settings modal directly to HostBar strict-approve button and back!
+  await openSettings(page, "appearance");
+  await page.until(`document.querySelector('[data-modal="settings"] [data-action="jump-to-hostbar"]')`, "hostbar jump button visible");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.until(`!!document.activeElement?.closest(".host-stack")`, "F6 focused HostBar approval button");
+  const hostFocused = await page.js<string | null>(`document.activeElement?.getAttribute("data-host") ?? null`);
+  equal("modal: F6 jumps keyboard focus directly to HostBar strict-approve button", hostFocused, "strict-approve");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.until(`!!document.activeElement?.closest('[data-modal="settings"]')`, "F6 returned focus to settings modal");
+  check("modal: F6 returns keyboard focus back into open modal", true);
+  await closeSettings(page);
   await page.click(`${bar} [data-host="strict-approve"]`);
   await answered(4);
   equal("approval: once approved it is answered", await page.count(bar), 0);
@@ -4705,7 +5396,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.enter();
   await asks("会被撤回的问题");
 
-  await page.click('[data-tab="workers"]');
+  await openDrawer(page, "workers");
   const field = (label: string) => `[data-form="task"] [aria-label="${label}"]`;
   for (const [label, text] of [["任务标题", "高敏任务"], ["任务描述", "什么都不做"], ["允许修改的路径", "where.txt"]]) {
     await page.click(field(label));
@@ -4812,14 +5503,20 @@ async function checkWorkbenchSessions(): Promise<void> {
   await project("标准", "proj-default");
   await open(sid);
 
-  // ---- a terminal per project
-  const PTY = ".v2-pty-pre";
+  // ---- a terminal per project (real xterm.js interactive PTY, strict CSP & per-project isolation)
+  await openDrawer(page, "terminal");
+  const PTY_STAGE = '[data-pty-engine="xterm"]';
+  const readXtermText = () =>
+    page.js<string>(`document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? ""`);
   const line = async (text: string) => {
     await page.click('[data-input="pty-terminal"]');
     await page.type(text);
     await page.click('[data-action="pty-send"]');
   };
   await page.click('[data-action="terminal-pty-tab"]');
+  await page.until(`document.querySelector('[data-pty-engine="xterm"] .xterm')`, "xterm.js canvas mounted");
+  equal("pty: hidden mirror pre is removed; only real xterm DOM exists", await page.count(".v2-pty-pre"), 0);
+  check("pty: powered by real xterm.js canvas", true);
   equal(
     "terminal: which mode is on is marked",
     await page.js(`[...document.querySelectorAll('.v2-term-modes [role="tab"]')].map((e) => e.innerText + ":" + e.ariaSelected)`),
@@ -4827,21 +5524,55 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   await page.click('[data-action="pty-spawn"]');
   // The typed line does not contain the text it prints, so an echo cannot pass for output.
-  await line(`printf '%s%s\\n' WOVRA_ E2E_OK; pwd | sed 's/^/AT=/'`);
-  await page.until(`document.querySelector("${PTY}").innerText.includes("WOVRA_E2E_OK")`, "output of the shell");
-  await page.until(`document.querySelector("${PTY}").innerText.match(/AT=\\/.*second project/)`, "directory of the shell");
+  await line(`printf '%s%s\\n' WOVRA_ E2E_OK; printf '\\033[32m%s%s\\033[0m\\n' WOVRA_ XTERM_LIVE; pwd | sed 's/^/AT=/'`);
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("WOVRA_E2E_OK")`,
+    "output of the shell in real xterm buffer"
+  );
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("WOVRA_XTERM_LIVE")`,
+    "ANSI colored output in real xterm buffer"
+  );
+  await page.until(
+    `/(AT=\\/.*second project)/.test(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "")`,
+    "directory of the shell in real xterm buffer"
+  );
   check("pty: runs commands in the directory of its project", true);
+
+  // P1 #2: Real ANSI green escape sequence must render green under strict nonced CSP!
+  const ansiColor = await page.js<string | null>(`(() => {
+    const spans = [...document.querySelectorAll('[data-pty-engine="xterm"] .xterm-rows span')];
+    const hit = spans.find((s) => (s.textContent || "").includes("WOVRA_XTERM_LIVE"));
+    return hit ? getComputedStyle(hit).color : null;
+  })()`);
+  equal("pty: ANSI green escape renders real green color under strict CSP", ansiColor, "rgb(52, 211, 153)");
+
+  // P1 #1: Copy reads directly from xterm.js active buffer.
+  await clipboard.writeText("");
+  await page.click('[data-action="pty-copy"]');
+  await eventually(
+    "clipboard populated from xterm buffer",
+    async () => (await clipboard.readText()).includes("WOVRA_XTERM_LIVE")
+  );
+  const copiedText = await clipboard.readText();
+  check("pty: copy button exports real xterm buffer text", copiedText.includes("WOVRA_E2E_OK"), copiedText);
+
   await shot(page, "terminal");
   const ptyId = await page.js<string>(`window.wovra.v2PtyList().then((r) => r.ptys[0].pty_id)`);
 
   await open("main");
   await shown("只属于 main 的草稿");
-  equal("pty: another project does not show it", (await page.text(PTY)).includes("WOVRA_E2E_OK"), false);
-  equal("workers: the form follows the project", await page.js(`(async () => {
-    document.querySelector('[data-tab="workers"]').click();
-    await new Promise((r) => setTimeout(r, 100));
-    return document.querySelector("[data-task-dir]").innerText;
-  })()`), workspace);
+  const mainPtyText = await readXtermText();
+  const mainPtyProject = await page.js<string>(`document.querySelector('${PTY_STAGE}')?.dataset.ptyProject ?? ""`);
+  equal("pty: another project gets a fresh xterm instance with zero bleed", [
+    mainPtyText.includes("WOVRA_E2E_OK"),
+    mainPtyText.includes("WOVRA_XTERM_LIVE"),
+    mainPtyProject,
+  ], [false, false, ""]);
+  await openDrawer(page, "workers");
+  equal("workers: the form follows the project", await page.text("[data-task-dir]"), workspace);
+  await openDrawer(page, "terminal");
+  await page.click('[data-action="terminal-pty-tab"]');
   for (const call of [
     `v2PtyWrite("${ptyId}", "proj-default", btoa("echo no\\n"))`,
     `v2PtyAttach("${ptyId}", "proj-default")`,
@@ -4853,23 +5584,31 @@ async function checkWorkbenchSessions(): Promise<void> {
 
   // ---- an interrupted event stream
   await open(sid);
-  check("pty: it is still there on coming back", (await page.text(PTY)).includes("WOVRA_E2E_OK"));
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("WOVRA_E2E_OK")`,
+    "xterm replayed scrollback on returning to project"
+  );
+  check("pty: it is still there on coming back", true);
   await page.js(`window.__events.length = 0`);
   await line(`sleep 0.4; printf '%s%s\\n' AFTER_ THE_CUT`);
   dropEventConnection();
   await withDaemon((s) => s.m1.m1Call("v2.session.update", { session_id: sid, title: "断线期间改名" }));
   await page.until(`window.__events.some((e) => e.kind === "stream.ready")`, "event stream back");
-  await page.until(`document.querySelector("${PTY}").innerText.includes("AFTER_THE_CUT")`, "output after the cut");
+  await page.until(
+    `(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").includes("AFTER_THE_CUT")`,
+    "output after the cut"
+  );
   await page.until(`document.querySelector('${item(sid)}').innerText.includes("断线期间改名")`, "missed change");
   equal("events: a cut is announced once and the stream continues", await page.js(
     `window.__events.filter((e) => e.kind.startsWith("stream.")).map((e) => e.kind)`), ["stream.interrupted", "stream.ready"]);
-  const text = await page.text(PTY);
+  const text = await readXtermText();
   check("events: the terminal says so and shows the output once",
     text.includes("输出流已中断") && text.split("AFTER_THE_CUT").length === 2, text);
 
   await line("exit");
-  await page.until(`document.querySelector("${PTY}").dataset.ptyAlive === "false"`, "shell ended");
+  await page.until(`document.querySelector('${PTY_STAGE}')?.dataset.ptyAlive === "false"`, "shell ended");
   equal("pty: a shell that ended gives its slot back", await page.js(`window.wovra.v2PtyList().then((r) => r.ptys.length)`), 0);
+  equal("security: zero CSP violations across full workbench, CM6 diff & xterm.js PTY", await page.getCspViolations(), []);
 
   // ---- presence
   const present = () => page.js<{ active: boolean; locked: boolean; online: boolean }>(
@@ -4961,7 +5700,7 @@ async function scenario(): Promise<number> {
   );
 
   // Close within the 200 ms draft debounce, while the graph is still running.
-  await first.click('[data-tab="session"]');
+  await showComposer(first);
   await first.js(`document.querySelector('${COMPOSER}').select()`);
   await first.click(COMPOSER);
   await first.js(`document.querySelector('${COMPOSER}').select()`);
@@ -4982,7 +5721,7 @@ async function scenario(): Promise<number> {
   if ((await second.count(COMPOSER)) === 0) await second.click('[data-tab="session"]');
   await second.until(`document.querySelector('${COMPOSER}')?.value`, "restored draft");
   equal("draft is back in the composer", await second.value(COMPOSER), DRAFT);
-  await second.click('[data-tab="workers"]');
+  await openDrawer(second, "workers");
   await checkTaskChain(second);
   const nodes = await second.js<string[]>(
     `window.wovra.m1GetGraph("${graph_id}").then((g) => g.nodes.map((n) => n.title))`

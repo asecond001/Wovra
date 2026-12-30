@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { plainText, PtyStore } from "../src/renderer/ptyStore";
+import { clampPtySize } from "../src/renderer/TerminalPanel";
 import type { V2PtyInfo, V2PushEvent } from "../src/shared/types";
 
 const settle = () => new Promise((r) => setImmediate(r));
@@ -212,4 +213,173 @@ test("control sequences are not shown as text", () => {
   assert.equal(plainText("10%\r50%\r100%\r\ndone\r\n"), "100%\ndone\n");
   assert.equal(plainText("lx\bs"), "ls");
   assert.equal(plainText("cut off \u001b[3"), "cut off ");
+});
+
+test("gap banner stays until resync succeeds and clampPtySize matches IPC bounds (P2 #14)", async () => {
+  let failAttach = false;
+  const pty = { pty_id: "p1", project_id: "alpha", alive: true, shell: "sh", cwd: "/a", cols: 80, rows: 24 } as V2PtyInfo;
+  const store = new PtyStore({
+    list: async () => ({ ptys: [pty] }),
+    attach: async () => {
+      if (failAttach) throw new Error("transient attach failure");
+      return { pty, scrollback_b64: b64("ok\n"), end_offset: 3 };
+    },
+  });
+  await store.opened("alpha", pty);
+  store.handle(event("stream.interrupted", {}));
+  assert.ok(store.view("alpha")?.gapBanner);
+
+  // stream.ready with failing attach MUST keep an explicit gap banner
+  failAttach = true;
+  store.handle(event("stream.ready", {}));
+  await settle();
+  await settle();
+  assert.ok(store.view("alpha")?.gapBanner);
+
+  // Once sync/attach succeeds cleanly, gap banner clears
+  failAttach = false;
+  await store.sync();
+  assert.equal(store.view("alpha")?.gapBanner, null);
+
+  // P2 #12: stream.gap MUST NOT prematurely claim "已自动重同步" before attach succeeds,
+  // and a byte hole while attach fails preserves gap + contiguous offset until next sync backfills!
+  let rejectNextAttach = false;
+  const ptyB = { pty_id: "p2", project_id: "beta", alive: true, shell: "sh", cwd: "/beta" } as unknown as V2PtyInfo;
+  let scrollbackB = "0123456789";
+  const store2 = new PtyStore({
+    list: async () => ({ ptys: [ptyB] }),
+    attach: async () => {
+      if (rejectNextAttach) throw new Error("ERR_TEMP_ATTACH");
+      return { pty: ptyB, scrollback_b64: b64(scrollbackB), end_offset: scrollbackB.length };
+    },
+  });
+  await store2.opened("beta", ptyB);
+  assert.equal(store2.view("beta")?.gapBanner, null);
+
+  // Emit stream.gap while attach fails -> banner MUST say syncing/failed, NEVER "已自动重同步"
+  rejectNextAttach = true;
+  store2.handle(event("stream.gap", { reason: "lagged" }));
+  assert.doesNotMatch(store2.view("beta")?.gapBanner ?? "", /已自动重同步/);
+  await settle();
+  await settle();
+  assert.ok(store2.view("beta")?.gapBanner);
+
+  // Emit an out-of-order byte hole while attach fails -> MUST NOT render `c` prematurely (`acbc` bug, P2 #6)!
+  // Receive `a` (0..1), miss `b` (1..2), receive `c` (2..3) while attach fails, then resync `abc` -> exact `"abc"`.
+  const ptyC = { pty_id: "p3", project_id: "gamma", alive: true, shell: "sh", cwd: "/gamma" } as unknown as V2PtyInfo;
+  let scrollbackC = "a";
+  let failC = false;
+  const store3 = new PtyStore({
+    list: async () => ({ ptys: [ptyC] }),
+    attach: async () => {
+      if (failC) throw new Error("ERR_TEMP_ATTACH_C");
+      return { pty: ptyC, scrollback_b64: b64(scrollbackC), end_offset: scrollbackC.length };
+    },
+  });
+  await store3.opened("gamma", ptyC);
+  store3.clear("gamma");
+  assert.equal(store3.view("gamma")?.text, "");
+
+  // Now miss `b` (offset 1) and deliver `c` (offset 2) while attach fails
+  failC = true;
+  scrollbackC = "abc";
+  store3.handle(event("pty.output", { pty_id: "p3", project_id: "gamma", offset: 2, data_b64: b64("c") }));
+  await settle();
+  await settle();
+  // Out-of-order `c` was NOT prematurely appended and gapBanner stays set
+  assert.equal(store3.view("gamma")?.text, "");
+  assert.ok(store3.view("gamma")?.gapBanner);
+
+  // Subsequent sync succeeds -> backfills `bc` cleanly with ZERO `acbc` duplication!
+  failC = false;
+  await store3.sync();
+  assert.equal(store3.view("gamma")?.gapBanner, null);
+  assert.equal(store3.view("gamma")?.text, "bc");
+
+  // Also test full `a` -> miss `b` -> `c` (attach fail) -> sync `abc` === exact `"abc"`!
+  const ptyD = { pty_id: "p4", project_id: "delta", alive: true, shell: "sh", cwd: "/delta" } as unknown as V2PtyInfo;
+  let scrollbackD = "";
+  let failD = false;
+  const store4 = new PtyStore({
+    list: async () => ({ ptys: [ptyD] }),
+    attach: async () => {
+      if (failD) throw new Error("ERR_TEMP_ATTACH_D");
+      return { pty: ptyD, scrollback_b64: b64(scrollbackD), end_offset: scrollbackD.length };
+    },
+  });
+  await store4.opened("delta", ptyD);
+  store4.clear("delta");
+  scrollbackD = "a";
+  store4.handle(event("pty.output", { pty_id: "p4", project_id: "delta", offset: 0, data_b64: b64("a") }));
+  assert.equal(store4.view("delta")?.text, "a");
+  failD = true;
+  scrollbackD = "abc";
+  store4.handle(event("pty.output", { pty_id: "p4", project_id: "delta", offset: 2, data_b64: b64("c") }));
+  await settle();
+  await settle();
+  assert.equal(store4.view("delta")?.text, "a");
+  assert.ok(store4.view("delta")?.gapBanner);
+  failD = false;
+  await store4.sync();
+  assert.equal(store4.view("delta")?.gapBanner, null);
+  assert.equal(store4.view("delta")?.text, "abc");
+
+  assert.deepEqual(clampPtySize(5, 1), { cols: 20, rows: 5 });
+  assert.deepEqual(clampPtySize(999, 500), { cols: 400, rows: 200 });
+  assert.deepEqual(clampPtySize(120, 32), { cols: 120, rows: 32 });
+});
+
+test("ptyStore preserves contiguous prefix TextDecoder across multi-byte UTF-8 gap recovery (Round 4 P2 #6)", async () => {
+  // `"你x"` in UTF-8 is 4 bytes: [0xE4, 0xBD, 0xA0, 0x78].
+  // Byte 0 arrives -> bytes 1..2 are missed -> byte 3 arrives while attach fails ->
+  // subsequent sync returns full bytes -> exact `"你x"` with ZERO U+FFFD replacement char!
+  const fullBytes = Buffer.from("你x", "utf8");
+  assert.equal(fullBytes.length, 4);
+  const ptyU = { pty_id: "p-utf8", project_id: "utf8proj", alive: true, shell: "sh", cwd: "/u" } as unknown as V2PtyInfo;
+  let scrollback = Buffer.alloc(0);
+  let failAttach = false;
+  const store = new PtyStore({
+    list: async () => ({ ptys: [ptyU] }),
+    attach: async () => {
+      if (failAttach) throw new Error("ERR_TEMP_UTF8_ATTACH");
+      return { pty: ptyU, scrollback_b64: scrollback.toString("base64"), end_offset: scrollback.length };
+    },
+  });
+  await store.opened("utf8proj", ptyU);
+  store.clear("utf8proj");
+
+  // Deliver byte 0 (`0xE4`, incomplete leading byte of `你`)
+  scrollback = fullBytes.subarray(0, 1);
+  store.handle(
+    event("pty.output", {
+      pty_id: "p-utf8",
+      project_id: "utf8proj",
+      offset: 0,
+      data_b64: fullBytes.subarray(0, 1).toString("base64"),
+    })
+  );
+  assert.equal(store.view("utf8proj")?.text, "");
+
+  // Miss bytes 1..2, deliver byte 3 (`0x78` = `'x'`) at offset 3 while attach fails
+  failAttach = true;
+  scrollback = fullBytes;
+  store.handle(
+    event("pty.output", {
+      pty_id: "p-utf8",
+      project_id: "utf8proj",
+      offset: 3,
+      data_b64: fullBytes.subarray(3, 4).toString("base64"),
+    })
+  );
+  await settle();
+  await settle();
+  assert.ok(store.view("utf8proj")?.gapBanner);
+  assert.equal(store.view("utf8proj")?.text.includes("\uFFFD"), false);
+
+  // Now sync succeeds -> appends bytes 1..3 onto the preserved decoder state -> exact `"你x"`!
+  failAttach = false;
+  await store.sync();
+  assert.equal(store.view("utf8proj")?.gapBanner, null);
+  assert.equal(store.view("utf8proj")?.text, "你x");
+  assert.equal(store.view("utf8proj")?.text.includes("\uFFFD"), false);
 });

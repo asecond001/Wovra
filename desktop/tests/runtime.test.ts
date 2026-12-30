@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  bindRuntimeError,
   canChoose,
   describeResolution,
   harnessNote,
@@ -11,6 +12,7 @@ import {
   refusalText,
   strictReplacement,
   taskRuntime,
+  visibleRuntimeError,
   visibleSessions,
 } from "../src/renderer/runtime";
 import type {
@@ -128,4 +130,21 @@ test("how certain a model is has four names", () => {
 test("refusals are explained with their code", () => {
   assert.match(refusalText("ERR_POLICY_DENIED: ERR_STRICT_UNSUPPORTED: x"), /严格代理通道（ERR_STRICT_UNSUPPORTED）/);
   assert.equal(refusalText("something else"), "something else");
+});
+
+test("runtime switch error clears immediately when project policy_version or session runtime_version changes", () => {
+  const stdProject = { project_id: "p1", version: 1, policy_version: 1 } as V2Project;
+  const highProject = { project_id: "p1", version: 2, policy_version: 2 } as V2Project;
+  const s1 = { session_id: "s1", runtime_version: 3 } as V2Session;
+  const s2 = { session_id: "s1", runtime_version: 4 } as V2Session;
+
+  const err = bindRuntimeError("没有切换：未知模型", stdProject, s1);
+  assert.equal(visibleRuntimeError(err, stdProject, s1), "没有切换：未知模型");
+  // Policy switched (standard -> high_sensitivity): stale error immediately disappears
+  assert.equal(visibleRuntimeError(err, highProject, s1), null);
+  // Session runtime switched: stale error immediately disappears
+  assert.equal(visibleRuntimeError(err, stdProject, s2), null);
+  // Non-policy project edit (policy_version unchanged): error still shown
+  const renamedProject = { project_id: "p1", version: 2, policy_version: 1 } as V2Project;
+  assert.equal(visibleRuntimeError(err, renamedProject, s1), "没有切换：未知模型");
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { activatePanel, layoutProblem, presetToLayout, SAFE_LAYOUT } from "../shared/layout";
 import type {
   ApprovalBinding,
@@ -18,22 +18,43 @@ import type {
   PingInfo,
   ThemeConfig,
   UpdaterState,
+  V2Approval,
+  V2ApprovalDecision,
+  V2ModelAlias,
   V2PresenceStatus,
   V2Project,
   V2ProviderStatus,
   V2RuntimeCatalog,
   V2Session,
   V2SessionSwitch,
-  V2Approval,
-  V2ApprovalDecision,
   V2Turn,
 } from "../shared/types";
-import { AccountsProvidersPanel } from "./AccountsProvidersPanel";
+import { CodeMirrorDiffViewer } from "./CodeMirrorDiffViewer";
+import { CommandPalette } from "./CommandPalette";
 import { DeclarativePluginPane } from "./DeclarativePluginPane";
-import { DevicesPairingPanel } from "./DevicesPairingPanel";
-import { FleetPanel } from "./FleetPanel";
+import {
+  beginDiffRequestState,
+  beginWorkspaceDiffState,
+  cancelWorkspaceDiffState,
+  EMPTY_DIFF,
+  initialDiffState,
+  resolveExplicitDiffState,
+  resolveWorkspaceDiffState,
+  setExplicitDiffState,
+  switchDiffProjectState,
+  type DiffDrawerState,
+} from "./diffState";
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
+import { FleetPanel } from "./FleetPanel";
+import {
+  beginProjectGitRefresh,
+  initialProjectGitState,
+  matchesExpectedWorkDir,
+  resolveProjectGitRefresh,
+  verifyV2ResponseWorkDir,
+  type ProjectGitState,
+} from "./gitState";
 import {
   describeOutcome,
   HostAlert,
@@ -43,28 +64,38 @@ import {
   pendingBinding,
   type DiffReview,
 } from "./HostBar";
+import { useIme } from "./ime";
 import { LayoutTree } from "./LayoutTree";
 import { EMPTY_MEMORY_FORM, MemoryPanel, type MemoryForm } from "./MemoryPanel";
+import { useReducedMotion } from "./motion";
 import { usePages } from "./pages";
 import { outdatedReason, type DiffSource } from "./plugins";
 import { PtyStore } from "./ptyStore";
+import { RightDrawer, type DrawerTab } from "./RightDrawer";
 import {
+  bindRuntimeError,
   isStrict,
   NEEDS_RUNTIME,
   needsRuntime,
   NO_SESSION,
   pickSession,
+  projectPolicyVersion,
   refusalText,
   SESSION,
+  visibleRuntimeError,
   visibleSessions,
+  type BoundRuntimeError,
 } from "./runtime";
 import {
   SessionPanel,
   useTimeline,
   type RuntimeChoice,
-  type Timeline,
+  type WorkMode,
 } from "./SessionPanel";
+import { SettingsModal, type SettingsTab } from "./SettingsModal";
+import { Sidebar } from "./Sidebar";
 import { TerminalPanel, useTerminal } from "./TerminalPanel";
+import { themeProblem, themeStyle } from "./theme";
 import {
   mergeOlder,
   mergeRecent,
@@ -73,8 +104,6 @@ import {
   type Paged,
   type PageSource,
 } from "./timeline";
-import { themeProblem, themeStyle } from "./theme";
-import { VirtualDiffViewer } from "./VirtualDiffViewer";
 import { EMPTY_TASK_FORM, isActive, WorkersPanel, type TaskForm } from "./WorkersPanel";
 
 const POLL_ACTIVE_MS = 1_000;
@@ -82,12 +111,20 @@ const POLL_IDLE_MS = 5_000;
 const DIFF_CHUNK_BYTES = 256 * 1024;
 const MAX_DIFF_BYTES = 64 * 1024 * 1024;
 const DIFF_ATTEMPTS = 3;
-const EMPTY_DIFF: DiffSource = {
-  title: "长 Diff 查看器",
-  text: "",
-  state: "complete",
-  totalBytes: 0,
-};
+const MIN_CANVAS_PX = 380;
+
+type ActiveModal =
+  | { kind: "settings"; tab: SettingsTab }
+  | { kind: "palette" }
+  | null;
+
+interface StatusNotice {
+  text: string;
+  /** Optional session & policy binding so stale runtime errors vanish on session/policy change (P2 #16). */
+  sessionId?: string;
+  policyVersion?: number | null;
+  runtimeVersion?: number | null;
+}
 
 const PAIRED_LAYOUT: LayoutConfig = {
   ...SAFE_LAYOUT,
@@ -105,9 +142,9 @@ const PAIRED_LAYOUT: LayoutConfig = {
 };
 
 /** Survives a restart. One entry per account and workspace, so none opens another's session. */
-const lastSessionKey = (p: PingInfo) => `wovra.last-session/${JSON.stringify([p.accountId, p.workspace])}`;
+const lastSessionKey = (p: PingInfo) =>
+  `wovra.last-session/${JSON.stringify([p.accountId, p.workspace])}`;
 
-/** What is known about one session besides its messages, read from the end backwards. */
 interface SessionRecords {
   switches: Paged<V2SessionSwitch>;
   turns: Paged<V2Turn>;
@@ -141,7 +178,8 @@ const listGraphs = readGraphs(false);
 const listPendingGraphs = readGraphs(true);
 
 export function App() {
-  const [status, setStatus] = useState("正在连接 wovrad (M1 工作台)…");
+  const [statusNotice, setStatusNotice] = useState<StatusNotice>({ text: "正在连接 wovrad…" });
+  const setStatus = useCallback((text: string) => setStatusNotice({ text }), []);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [ping, setPing] = useState<PingInfo | null>(null);
   const [overview, setOverview] = useState<M1Overview | null>(null);
@@ -149,25 +187,50 @@ export function App() {
   const [fleetError, setFleetError] = useState<string | null>(null);
   const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
   const [updaterBusy, setUpdaterBusy] = useState(false);
-  const [leftTab, setLeftTab] = useState<"buddies" | "accounts" | "devices" | "fleet">("buddies");
   const [selectedGraphId, setSelectedGraphId] = useState<string | null>(null);
   const [buddyId, setBuddyId] = useState<string | null>(null);
+
+  // Cindy PC 3-pane workbench state
+  const [windowWidth, setWindowWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1360
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>("diff");
+  const [drawerWidth, setDrawerWidth] = useState(460);
+  // Single top-level modal stack: Settings and Command Palette can never overlap (P1 #9).
+  const [activeModal, setActiveModal] = useState<ActiveModal>(null);
+  const settingsOpen = activeModal?.kind === "settings";
+  const settingsTab: SettingsTab = activeModal?.kind === "settings" ? activeModal.tab : "accounts";
+  const paletteOpen = activeModal?.kind === "palette";
+  const modalOpen = activeModal !== null;
+  const lastFocusRef = useRef<HTMLElement | null>(null);
+  const modalReturnFocusRef = useRef<HTMLElement | null>(null);
+  const hostStackRef = useRef<HTMLDivElement | null>(null);
+  const topbarBgRef = useRef<HTMLElement | null>(null);
+  const workspaceBgRef = useRef<HTMLDivElement | null>(null);
+  // Per-session work mode map (P1 #6).
+  const [workModes, setWorkModes] = useState<Record<string, WorkMode>>({});
+  const [renamingSession, setRenamingSession] = useState(false);
+  const [renameText, setRenameText] = useState("");
+  const renameIme = useIme();
+  // Unified `(projectId, worktreeDir, generation)` Git snapshot & `@file` index (P1 #6).
+  const gitGenRef = useRef(0);
+  const [gitState, setGitState] = useState<ProjectGitState>(() => initialProjectGitState());
 
   // V2 multi-project / multi-session / accounts / runtime catalog state
   const [activeSessionId, setActiveSessionId] = useState<string>(SESSION);
   const [v2Projects, setV2Projects] = useState<V2Project[]>([]);
   const [v2Sessions, setV2Sessions] = useState<V2Session[]>([]);
-  /** The list above was read, so an empty one means that there is none. */
   const [workspaceKnown, setWorkspaceKnown] = useState(false);
   const [approvals, setApprovals] = useState<V2Approval[]>([]);
   const [approvalBusy, setApprovalBusy] = useState(false);
-  // Everything below is kept per session, so nothing of one shows up in another.
   const [records, setRecords] = useState<Record<string, SessionRecords>>({});
   const [followUps, setFollowUps] = useState<Record<string, string | null>>({});
-  const [runtimeErrors, setRuntimeErrors] = useState<Record<string, string | null>>({});
+  // Bound to project.policy_version & session.runtime_version so policy switches clear stale notices (P2 fix).
+  const [runtimeErrors, setRuntimeErrors] = useState<Record<string, BoundRuntimeError | null>>({});
   const [sendingIn, setSendingIn] = useState<Record<string, boolean>>({});
   const [switchingIn, setSwitchingIn] = useState<Record<string, boolean>>({});
-  // Sending and switching the runtime of one session exclude each other.
   const sendLock = useRef(new Set<string>());
   const switchLock = useRef(new Set<string>());
   const activeSessionRef = useRef(activeSessionId);
@@ -183,7 +246,6 @@ export function App() {
       store = new DraftStore(
         (stored, expectedVersion, supersede) =>
           window.wovra.saveDraft(sid, stored, expectedVersion, supersede),
-        // Repeating a known command changes nothing and tells its state.
         async (known) => (await transmit(sid, known, 0)).state === "withdrawn",
         setStatus
       );
@@ -200,7 +262,10 @@ export function App() {
   );
   const [graphBusy, setGraphBusy] = useState(false);
 
-  const [diff, setDiff] = useState<DiffSource>(EMPTY_DIFF);
+  const [diffState, setDiffState] = useState<DiffDrawerState>(() => initialDiffState(null));
+  const diffStateRef = useRef(diffState);
+  diffStateRef.current = diffState;
+  const diff = diffState.source;
   const [memoryForm, setMemoryForm] = useState<MemoryForm>(EMPTY_MEMORY_FORM);
   const [taskForm, setTaskForm] = useState<TaskForm>(EMPTY_TASK_FORM);
 
@@ -220,11 +285,244 @@ export function App() {
     [v2Sessions, activeSessionId]
   );
   const activeProjectMeta = useMemo(
-    () =>
-      v2Projects.find((p) => p.project_id === activeSessionMeta?.project_id) ?? null,
+    () => v2Projects.find((p) => p.project_id === activeSessionMeta?.project_id) ?? null,
     [v2Projects, activeSessionMeta]
   );
   const activeProjectId = activeProjectMeta?.project_id ?? null;
+  const activeWorktreeDir = activeSessionMeta?.worktree_path ?? activeProjectMeta?.repo_path ?? null;
+  const activeSessionIdForProject =
+    activeSessionMeta && activeProjectId && activeSessionMeta.project_id === activeProjectId
+      ? activeSessionMeta.session_id
+      : undefined;
+  const activeGitScopeRef = useRef<{
+    projectId: string | null;
+    worktreeDir: string | null;
+    sessionId: string | undefined;
+  }>({
+    projectId: activeProjectId,
+    worktreeDir: activeWorktreeDir,
+    sessionId: activeSessionIdForProject,
+  });
+  activeGitScopeRef.current = {
+    projectId: activeProjectId,
+    worktreeDir: activeWorktreeDir,
+    sessionId: activeSessionIdForProject,
+  };
+
+  // Responsive width tracking (P1 #11: keep center canvas >= MIN_CANVAS_PX even at 900x560).
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // P2 #4 / Round 6 P2 #3: Strictly verify backend-resolved `work_dir` on every v2 response;
+  // missing, empty, or mismatched `work_dir` discards stale snapshots and triggers metadata resync.
+  const loadV2WorkspaceRef = useRef<(() => Promise<void>) | null>(null);
+  const workDirSyncRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
+  const resyncOnWorkDirMismatch = useCallback((key: string) => {
+    const now = Date.now();
+    if (workDirSyncRef.current.key === key && now - workDirSyncRef.current.at < 1500) return;
+    workDirSyncRef.current = { key, at: now };
+    void loadV2WorkspaceRef.current?.();
+  }, []);
+
+  // Fetch atomic `(projectId, worktreeDir, seq)` Git snapshot + controlled `@file` index (P1 #4 & P1 #5).
+  // Passes `sessionId` so the host validates ownership and runs inside the session's `worktree_path`.
+  const refreshProjectGit = useCallback(
+    async (
+      projectId: string | null,
+      worktreeDir: string | null = null,
+      sessionId?: string
+    ) => {
+      const seq = ++gitGenRef.current;
+      if (!projectId || pairedRef.current) {
+        setGitState((prev) => beginProjectGitRefresh(prev, null, null, seq));
+        return;
+      }
+      setGitState((prev) => beginProjectGitRefresh(prev, projectId, worktreeDir, seq));
+      let statusError: string | null = null;
+      const [gitRes, findRes] = await Promise.all([
+        window.wovra.v2ProjectGitStatus(projectId, sessionId).catch((err: unknown) => {
+          statusError = errorText(err);
+          return null;
+        }),
+        window.wovra
+          .m1ExecTerminal("find . -type f -maxdepth 4", projectId, sessionId)
+          .catch(() => null),
+      ]);
+      // Round 6 P2 #3: Require non-empty matching `work_dir` on BOTH `gitRes` and `findRes`.
+      const gitDirCheck = verifyV2ResponseWorkDir(gitRes, worktreeDir);
+      if (!gitDirCheck.ok) {
+        resyncOnWorkDirMismatch(`${projectId}:${worktreeDir ?? ""}->${gitDirCheck.returned}`);
+        return;
+      }
+      const findDirCheck = verifyV2ResponseWorkDir(findRes, worktreeDir);
+      if (!findDirCheck.ok) {
+        resyncOnWorkDirMismatch(`${projectId}:find:${worktreeDir ?? ""}->${findDirCheck.returned}`);
+        return;
+      }
+      setGitState((prev) =>
+        resolveProjectGitRefresh(prev, {
+          projectId,
+          worktreeDir,
+          seq,
+          git: gitRes?.git ?? null,
+          findStdout: findRes && findRes.exit_code === 0 ? findRes.stdout : null,
+          statusError,
+        })
+      );
+    },
+    [resyncOnWorkDirMismatch]
+  );
+
+  useEffect(() => {
+    if (!ping || ping.daemonRoleMode === "paired-remote") {
+      const seq = ++gitGenRef.current;
+      setGitState((prev) => beginProjectGitRefresh(prev, null, null, seq));
+      return;
+    }
+    void refreshProjectGit(activeProjectId, activeWorktreeDir, activeSessionIdForProject);
+  }, [activeProjectId, activeWorktreeDir, activeSessionIdForProject, ping, refreshProjectGit]);
+
+  const gitScopeMatches =
+    gitState.projectId === activeProjectId && gitState.worktreeDir === activeWorktreeDir;
+  const projectGit = gitScopeMatches ? gitState.git : null;
+  const changedFiles = useMemo(() => {
+    if (!projectGit) return [];
+    const fromStatus = projectGit.status_short
+      .map((line) => line.slice(3).trim())
+      .filter(Boolean);
+    return [...new Set([...projectGit.changed_files, ...fromStatus])];
+  }, [projectGit]);
+  const workspaceFiles = gitScopeMatches ? gitState.files : [];
+  const workspaceFilesTruncated = gitScopeMatches ? gitState.filesTruncated : false;
+
+  const openModal = useCallback((next: ActiveModal) => {
+    setActiveModal((prev) => {
+      if (prev === null && next !== null) {
+        lastFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+      return next;
+    });
+  }, []);
+
+  const closeModal = useCallback(() => {
+    setActiveModal(null);
+    const prevEl = lastFocusRef.current;
+    lastFocusRef.current = null;
+    if (prevEl && prevEl.isConnected) {
+      requestAnimationFrame(() => prevEl.focus());
+    }
+  }, []);
+
+  // P1 #9: Apply `inert` to background topbar & workspace while modal is open; `.host-stack` stays OUTSIDE `inert`!
+  useEffect(() => {
+    const topEl = topbarBgRef.current as (HTMLElement & { inert: boolean }) | null;
+    const wsEl = workspaceBgRef.current as (HTMLElement & { inert: boolean }) | null;
+    if (topEl) topEl.inert = modalOpen;
+    if (wsEl) wsEl.inert = modalOpen;
+  }, [modalOpen]);
+
+  const openDrawerTo = useCallback(
+    (tab: DrawerTab) => {
+      if (windowWidth < 1100) setSidebarCollapsed(true);
+      setDrawerTab(tab);
+      setDrawerOpen(true);
+    },
+    [windowWidth]
+  );
+
+  const toggleDrawerTab = useCallback(
+    (tab: DrawerTab) => {
+      if (drawerOpen && drawerTab === tab) {
+        setDrawerOpen(false);
+        return;
+      }
+      if (windowWidth < 1100) setSidebarCollapsed(true);
+      setDrawerTab(tab);
+      setDrawerOpen(true);
+    },
+    [drawerOpen, drawerTab, windowWidth]
+  );
+
+  const openSettingsTo = useCallback(
+    (tab: SettingsTab) => openModal({ kind: "settings", tab }),
+    [openModal]
+  );
+
+  // P2 #8: Keyboard bridge allowing users inside a modal to jump into `.host-stack` approvals
+  // via `F6` (or the modal's jump button) and return focus cleanly back to the modal via `F6`/`Escape`.
+  const jumpToHostBar = useCallback(() => {
+    const stack = hostStackRef.current;
+    if (!stack) return;
+    const target =
+      stack.querySelector<HTMLElement>('[data-host="strict-approve"]:not(:disabled)') ??
+      stack.querySelector<HTMLElement>('[data-host="approve"]:not(:disabled)') ??
+      stack.querySelector<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      );
+    if (!target) return;
+    const cur = document.activeElement;
+    if (cur instanceof HTMLElement && !stack.contains(cur)) {
+      modalReturnFocusRef.current = cur;
+    }
+    target.focus();
+  }, []);
+
+  // Global keyboard shortcuts: ⌘K (Command Palette), ⌘B (Toggle Sidebar), ⌘, (Settings), F6 (HostBar bridge)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "F6" && activeModal !== null) {
+        const stack = hostStackRef.current;
+        if (stack && stack.contains(document.activeElement)) {
+          e.preventDefault();
+          const back = modalReturnFocusRef.current;
+          if (back && back.isConnected) back.focus();
+          else {
+            const modalEl = document.querySelector<HTMLElement>(
+              '[data-modal] button:not(:disabled), [data-modal] input:not(:disabled)'
+            );
+            modalEl?.focus();
+          }
+          return;
+        }
+        if (stack?.querySelector('button:not(:disabled), input:not(:disabled)')) {
+          e.preventDefault();
+          jumpToHostBar();
+          return;
+        }
+      }
+      if (e.key === "Escape" && activeModal !== null) {
+        const stack = hostStackRef.current;
+        if (stack && stack.contains(document.activeElement)) {
+          e.preventDefault();
+          const back = modalReturnFocusRef.current;
+          if (back && back.isConnected) back.focus();
+          return;
+        }
+      }
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "k" && !e.shiftKey) {
+        e.preventDefault();
+        if (activeModal?.kind === "palette") closeModal();
+        else openModal({ kind: "palette" });
+      } else if (key === "b" && !e.shiftKey) {
+        if (activeModal !== null) return; // never leak background shortcuts through open modal
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
+      } else if (key === ",") {
+        e.preventDefault();
+        if (activeModal?.kind === "settings") closeModal();
+        else openModal({ kind: "settings", tab: "appearance" });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeModal, closeModal, openModal, jumpToHostBar]);
 
   /** The copy of another Home: projects, sessions, turns and approvals are only over there. */
   const pairedRef = useRef(false);
@@ -241,7 +539,6 @@ export function App() {
   }, []);
 
   const workspaceReads = useRef(0);
-  /** Projects, sessions and presence. The answer to an older request never replaces a newer one. */
   const readV2Workspace = useCallback(async (): Promise<V2Session[]> => {
     const read = ++workspaceReads.current;
     const [projRes, sessRes, presRes] = await Promise.all([
@@ -259,7 +556,7 @@ export function App() {
     }
     return sessions;
   }, [loadApprovals]);
-  /** The same after something changed. What is on screen stays if it cannot be read. */
+
   const loadV2Workspace = useCallback(async (): Promise<void> => {
     if (pairedRef.current) return;
     try {
@@ -268,11 +565,11 @@ export function App() {
       setStatus(`读取项目与对话失败: ${errorText(err)}`);
     }
   }, [readV2Workspace]);
+  loadV2WorkspaceRef.current = loadV2Workspace;
 
   const recordsRef = useRef(records);
   recordsRef.current = records;
   const recordReads = useRef(new Map<string, number>());
-  /** Switches and turns of one session, stored under that session whichever is on screen. */
   const loadRecords = useCallback(async (sid: string) => {
     if (sid === NO_SESSION || pairedRef.current) return;
     const read = (recordReads.current.get(sid) ?? 0) + 1;
@@ -298,7 +595,6 @@ export function App() {
   }, []);
 
   const olderReads = useRef(new Set<string>());
-  /** One more page of turns and of switches before those that are loaded. */
   const loadOlderRecords = useCallback(async (sid: string) => {
     const known = recordsRef.current[sid];
     if (!known || olderReads.current.has(sid)) return;
@@ -328,7 +624,6 @@ export function App() {
     }
   }, []);
 
-  /** One read of the stored draft per session. It is finished whichever session is on screen. */
   const draftReads = useRef(new Map<string, Promise<string | null>>());
   const loadDraft = useCallback(
     (sid: string): Promise<string | null> => {
@@ -336,7 +631,6 @@ export function App() {
       if (!read) {
         read = (async () => {
           const saved = await window.wovra.draft(sid);
-          // Asked only after the draft was read: a message queued in between is then found here.
           const doc = decodeDraft(saved.text);
           const queued = doc.sends.length > 0 ? await queuedCommands(sid) : new Set<string>();
           const store = getOrCreateDraft(sid);
@@ -349,7 +643,6 @@ export function App() {
           return doc.sends.length > 0 ? "上次发送已确认入队，未重复发送" : null;
         })();
         draftReads.current.set(sid, read);
-        // A failed read is tried again the next time.
         read.catch(() => draftReads.current.delete(sid));
       }
       return read;
@@ -373,7 +666,7 @@ export function App() {
     }
   }, []);
   const mergeProviders = useCallback((changed: V2ProviderStatus[]) => {
-    catalogReads.current++; // a read already under way may predate this
+    catalogReads.current++;
     setV2Providers((prev) => {
       const known = prev.map((p) => changed.find((c) => c.provider === p.provider) ?? p);
       return [...known, ...changed.filter((c) => !prev.some((p) => p.provider === c.provider))];
@@ -397,7 +690,6 @@ export function App() {
       .m1Overview()
       .then((ov) => {
         setOverview(ov);
-        // Keeps whichever graph the user chose, even if they chose it during this call.
         setSelectedGraphId((prev) => prev ?? ov.graphs[0]?.id ?? ov.pending_graphs[0]?.id ?? null);
         return ov;
       })
@@ -407,7 +699,6 @@ export function App() {
     return overviewInFlight.current;
   }, []);
 
-  /** After a write: a poll that was already running may predate it, so fetch once more. */
   const refresh = useCallback(async () => {
     await overviewInFlight.current?.catch(() => undefined);
     await pollOverview();
@@ -502,17 +793,27 @@ export function App() {
   const anyActive = overview?.graphs.some(isActive) ?? false;
   const refreshTail = timeline.refreshTail;
 
-  /** Reads everything again that events would otherwise have kept current. */
   const reloadAll = useCallback(() => {
     void loadV2Workspace();
     void loadV2ProvidersAndCatalog();
     void loadRecords(activeSessionRef.current);
     void refreshTail().catch(() => undefined);
     void pollOverview().catch(() => undefined);
-  }, [loadV2Workspace, loadV2ProvidersAndCatalog, loadRecords, refreshTail, pollOverview]);
+    void refreshProjectGit(
+      activeGitScopeRef.current.projectId,
+      activeGitScopeRef.current.worktreeDir,
+      activeGitScopeRef.current.sessionId
+    );
+  }, [
+    loadV2Workspace,
+    loadV2ProvidersAndCatalog,
+    loadRecords,
+    refreshTail,
+    pollOverview,
+    refreshProjectGit,
+  ]);
 
   const [streamLost, setStreamLost] = useState(false);
-  // Real-time push event listener from wovrad (replaces pure polling latency).
   useEffect(() => {
     if (!connected) return;
     return window.wovra.onV2Event((ev) => {
@@ -547,7 +848,14 @@ export function App() {
           break;
         case "session.turn_changed":
           void loadRecords(String(ev.payload.session_id ?? active));
-          if (ev.payload.session_id === active) void refreshTail().catch(() => undefined);
+          if (ev.payload.session_id === active) {
+            void refreshTail().catch(() => undefined);
+            void refreshProjectGit(
+              activeGitScopeRef.current.projectId,
+              activeGitScopeRef.current.worktreeDir,
+              activeGitScopeRef.current.sessionId
+            );
+          }
           break;
         case "provider.auth_changed":
         case "provider.quota_updated":
@@ -598,7 +906,6 @@ export function App() {
 
   // ------------------------------------------------------------ first connection
 
-  // Runs until it succeeds once. Nothing in it depends on the session that is on screen later.
   const loadTimeline = timeline.load;
   useEffect(() => {
     let stopped = false;
@@ -610,8 +917,6 @@ export function App() {
         const isPaired = p.daemonRoleMode === "paired-remote";
         pairedRef.current = isPaired;
         const [sessions, ov] = await Promise.all([
-          // The copy of another Home has no projects here, only the Home's conversation. On any
-          // other computer an error is one: nothing is guessed about what exists.
           isPaired ? null : readV2Workspace(),
           isPaired ? null : pollOverview(),
           isPaired ? null : pollFleet(),
@@ -648,20 +953,16 @@ export function App() {
     };
   }, [loadDraft, loadTimeline, pollOverview, pollFleet, readV2Workspace, loadV2ProvidersAndCatalog, ptys]);
 
-  // Whatever session comes on screen: its messages, its draft and its records.
   useEffect(() => {
     if (!ping || activeSessionId === NO_SESSION) return;
     const sid = activeSessionId;
     window.localStorage.setItem(lastSessionKey(ping), sid);
+    setRenamingSession(false);
     let left = false;
     let timer = 0;
     const open = async () => {
       try {
-        await Promise.all([
-          loadTimeline(),
-          loadDraft(sid),
-          loadRecords(sid),
-        ]);
+        await Promise.all([loadTimeline(), loadDraft(sid), loadRecords(sid)]);
       } catch (err) {
         if (left) return;
         setStatus(`打开对话失败，稍后重试: ${errorText(err)}`);
@@ -675,14 +976,12 @@ export function App() {
     };
   }, [ping, activeSessionId, loadTimeline, loadDraft, loadRecords]);
 
-  // The session on screen was deleted or archived elsewhere, or there was none and now is.
   useEffect(() => {
     if (!connected || pairedRemote || !workspaceKnown) return;
     const next = pickSession(v2Sessions, activeSessionId);
     if (next !== activeSessionId) setActiveSessionId(next);
   }, [connected, pairedRemote, workspaceKnown, v2Sessions, activeSessionId]);
 
-  // Messages on screen whose answers are on an earlier page of turns.
   const activeRecords = records[activeSessionId] ?? NO_RECORDS;
   const missingTurns = needsOlderTurns(timeline.blocks, activeRecords.turns);
   useEffect(() => {
@@ -735,13 +1034,10 @@ export function App() {
     const t0 = performance.now();
     let sent: string | null = null;
     try {
-      // Until the stored draft is known, nothing may be written over it.
       await loadDraft(sid);
       const earlier = activeDraft.pending;
       const isRetry = earlier?.text === activeDraft.getText() && earlier.followUp === followUpTask;
       if (earlier && !isRetry) {
-        // The text was changed after an attempt with an unknown outcome. If that attempt did
-        // arrive, only what was added since is still to be sent.
         if ((await queuedCommands(sid)).has(earlier.commandId)) {
           activeDraft.confirmSend(earlier.commandId);
           await timeline.refreshAux();
@@ -753,7 +1049,6 @@ export function App() {
           return;
         }
       }
-      // An unconfirmed attempt keeps its ID, so wovrad recognises the repeat.
       const attempt = await activeDraft.beginSend(
         activeDraft.pending ?? {
           commandId: `desk-cmd-${crypto.randomUUID()}`,
@@ -784,7 +1079,6 @@ export function App() {
       );
     } catch (err) {
       if (sent !== null && errorText(err).includes("ERR_COMMAND_SUPERSEDED")) {
-        // Another window took this message over, changed it and sends it under its own ID.
         activeDraft.confirmSend(sent);
         activeDraft.flush().catch((e: unknown) => setStatus(`草稿保存失败: ${errorText(e)}`));
         setStatus("另一窗口已接管并改写这条消息，本窗口没有重复发送");
@@ -798,7 +1092,7 @@ export function App() {
   };
 
   // V2 project & session actions
-  /** Shows a session that was just created, whichever read of the list finishes first. */
+
   const openNewSession = (session: V2Session) => {
     setV2Sessions((prev) =>
       prev.some((s) => s.session_id === session.session_id) ? prev : [...prev, session]
@@ -832,6 +1126,23 @@ export function App() {
     }
   };
 
+  const commitRenameSession = async () => {
+    const title = renameText.trim();
+    setRenamingSession(false);
+    if (!activeSessionMeta || !title || title === activeSessionMeta.title) return;
+    try {
+      await window.wovra.v2UpdateSession({
+        session_id: activeSessionMeta.session_id,
+        title,
+        expected_version: activeSessionMeta.version,
+      });
+      await loadV2Workspace();
+      setStatus(`已重命名对话为「${title}」`);
+    } catch (err) {
+      setStatus(`重命名失败: ${refusalText(errorText(err))}`);
+    }
+  };
+
   const toggleProjectSensitivity = async (project: V2Project) => {
     const next = project.sensitivity === "standard" ? "high_sensitivity" : "standard";
     try {
@@ -839,7 +1150,6 @@ export function App() {
         project_id: project.project_id,
         sensitivity: next,
         ...(next === "standard" ? { subscription_mode: "smooth_attended" } : {}),
-        // What the user saw. If it changed meanwhile, they decide again.
         expected_version: project.version,
       });
       await loadV2Workspace();
@@ -856,26 +1166,47 @@ export function App() {
     }
   };
 
-  const switchSessionRuntime = async (next: RuntimeChoice) => {
+  const switchSessionRuntime = async (next: RuntimeChoice): Promise<boolean> => {
     const sid = activeSessionId;
-    if (sendLock.current.has(sid) || switchLock.current.has(sid)) return;
+    if (sendLock.current.has(sid) || switchLock.current.has(sid)) return false;
     switchLock.current.add(sid);
     setSwitchingIn((prev) => ({ ...prev, [sid]: true }));
     setRuntimeErrors((prev) => ({ ...prev, [sid]: null }));
+    const projectBefore = activeProjectMeta;
+    const sessionBefore = activeSessionMeta;
     try {
       const res = await window.wovra.v2SwitchRuntime({ session_id: sid, ...next });
       await Promise.all([loadV2Workspace(), loadRecords(sid)]);
       setStatus(res.switch.summary);
+      return true;
     } catch (err) {
-      // The session keeps what it had, and the menus show that.
       const why = `没有切换，仍使用原来的设置：${refusalText(errorText(err))}`;
-      setRuntimeErrors((prev) => ({ ...prev, [sid]: why }));
-      setStatus(why);
+      const bound = bindRuntimeError(why, projectBefore, sessionBefore);
+      setRuntimeErrors((prev) => ({ ...prev, [sid]: bound }));
+      // P2 #16: Scope status-strip runtime refusal to `(sessionId, policyVersion, runtimeVersion)`.
+      if (activeSessionRef.current === sid) {
+        setStatusNotice({
+          text: why,
+          sessionId: sid,
+          policyVersion: bound.policyVersion,
+          runtimeVersion: bound.runtimeVersion,
+        });
+      }
       await Promise.all([loadV2Workspace(), loadV2ProvidersAndCatalog()]);
+      return false;
     } finally {
       switchLock.current.delete(sid);
       setSwitchingIn((prev) => ({ ...prev, [sid]: false }));
     }
+  };
+
+  const switchByAlias = (alias: V2ModelAlias) => {
+    void switchSessionRuntime({
+      alias: alias.alias,
+      harness: alias.harness,
+      model: alias.model_id,
+      ...(alias.effort ? { effort: alias.effort } : {}),
+    });
   };
 
   const approvalLock = useRef(false);
@@ -906,8 +1237,16 @@ export function App() {
     layoutLoaded.current = true;
     const problem = layoutProblem(overview.layout);
     setLayoutError(problem);
-    if (!problem) setLayout(overview.layout);
+    if (!problem) {
+      setLayout(overview.layout);
+      if (overview.layout.preset_id === "code-review") {
+        setDrawerTab("diff");
+        setDrawerOpen(true);
+      }
+    }
   }, [overview]);
+
+  const isCustomLayoutTree = !pairedRemote && !layoutError && layout.root.id !== "root";
 
   const saveLayout = (next: LayoutConfig, done?: string) => {
     setLayout(next);
@@ -916,7 +1255,6 @@ export function App() {
       (err: unknown) => setStatus(`布局未保存: ${errorText(err)}`)
     );
   };
-  /** In safe mode the stored layout is left untouched until the user picks a replacement. */
   const adjustLayout = (next: LayoutConfig) => (layoutError ? setLayout(next) : saveLayout(next));
   const chooseLayout = (preset: LayoutConfig) => {
     const next = presetToLayout(preset);
@@ -926,20 +1264,54 @@ export function App() {
       return;
     }
     setLayoutError(null);
+    // Sync 3-pane workbench drawer/sidebar with the chosen layout preset.
+    setSidebarCollapsed(!next.show_left);
+    if (next.preset_id === "code-review" || next.active_center_tab === "diff") {
+      setDrawerTab("diff");
+      setDrawerOpen(true);
+    } else if (next.show_terminal) {
+      setDrawerTab("terminal");
+      setDrawerOpen(true);
+    } else if (next.show_right && next.preset_id !== "buddy-chat" && next.preset_id !== "default") {
+      setDrawerTab("workers");
+      setDrawerOpen(true);
+    } else {
+      setDrawerOpen(false);
+    }
     saveLayout(next, `已切换并保存布局：${next.name}`);
   };
-  const showPanel = (type: PanelType, tabId?: string) =>
-    adjustLayout(activatePanel(layout, type, tabId));
+  const showPanel = (type: PanelType, tabId?: string) => {
+    if (isCustomLayoutTree) {
+      adjustLayout(activatePanel(layout, type, tabId));
+      return;
+    }
+    if (type === "diff" || type === "workers" || type === "terminal" || type === "plugin") {
+      openDrawerTo(type);
+    } else if (type === "memory") {
+      openSettingsTo("memory");
+    } else if (type === "buddies") {
+      setSidebarCollapsed(false);
+    }
+  };
 
-  // ------------------------------------------------------------ theme
+  // ------------------------------------------------------------ theme & motion
 
   const theme = overview?.theme;
   const themeError = useMemo(() => (theme ? themeProblem(theme) : null), [theme]);
+  const [localReduceMotion, setLocalReduceMotion] = useState<boolean | null>(null);
+  const effectiveTheme = useMemo(() => {
+    const base = theme && !themeError ? theme : null;
+    if (!base) return null;
+    return localReduceMotion === null ? base : { ...base, reduce_motion: localReduceMotion };
+  }, [theme, themeError, localReduceMotion]);
+  const reduceMotion = useReducedMotion(effectiveTheme?.reduce_motion ?? localReduceMotion ?? false);
   const style = useMemo(
-    () => themeStyle(theme && !themeError ? theme : null),
-    [theme, themeError]
+    () => themeStyle(effectiveTheme, reduceMotion),
+    [effectiveTheme, reduceMotion]
   );
+
   const switchTheme = async (next: ThemeConfig) => {
+    setLocalReduceMotion(null);
     try {
       const res = await window.wovra.m1SetTheme(JSON.stringify(next));
       await refresh();
@@ -953,10 +1325,19 @@ export function App() {
     }
   };
 
+  const toggleReduceMotion = (next: boolean) => {
+    setLocalReduceMotion(next);
+    if (theme && !themeError) {
+      void window.wovra
+        .m1SetTheme(JSON.stringify({ ...theme, reduce_motion: next }))
+        .then(() => refresh(), () => undefined);
+    }
+    setStatus(next ? "已开启减少动效（0ms 位移）" : "已恢复统一动效");
+  };
+
   // ------------------------------------------------------------ task graphs
 
   const olderGraphs = usePages("graphs", listGraphs, setStatus);
-  // Read again whenever the waiting graphs change, so a settled one does not linger.
   const pendingKey = useMemo(
     () =>
       JSON.stringify([
@@ -976,7 +1357,6 @@ export function App() {
   }, [overview]);
   const selectedLive = selectedGraphId ? live.get(selectedGraphId) : undefined;
   const detail = useGraphDetail(selectedGraphId, selectedLive, overview, setStatus);
-  // Newest report wins: the overview, then the loaded detail, then the page it was listed on.
   const graphs = useMemo(() => {
     const rows = new Map<string, GraphSummary>(
       [...olderGraphs.items, ...olderPending.items].map((g) => [g.id, g])
@@ -1031,31 +1411,269 @@ export function App() {
       return `集成结果: ${describeOutcome(outcome.status).text}`;
     });
 
-  /** The one candidate whose whole diff was asked for, and whether all of it arrived. */
   const [fullDiff, setFullDiff] = useState<{ candidateId: string; complete: boolean } | null>(null);
-  const diffRead = useRef(0);
-  const openDiff = (source: DiffSource) => {
-    diffRead.current++; // pieces still arriving belong to the diff that was open before
-    setDiff(source);
+  const diffGenRef = useRef(0);
+
+  const openDiff = (source: DiffSource, origin: "explicit" | "sample" = "explicit") => {
+    const generation = ++diffGenRef.current;
+    setDiffState((prev) => {
+      const next = setExplicitDiffState(
+        prev,
+        source,
+        activeProjectId,
+        generation,
+        origin,
+        activeWorktreeDir
+      );
+      diffStateRef.current = next;
+      return next;
+    });
     showPanel("diff");
   };
+
+  const loadSampleDiff = useCallback(async () => {
+    const projId = activeProjectId;
+    const worktreeDir = activeWorktreeDir;
+    const generation = ++diffGenRef.current;
+    setDiffState((prev) => {
+      const next = beginDiffRequestState(prev, projId, generation, worktreeDir);
+      diffStateRef.current = next;
+      return next;
+    });
+    showPanel("diff");
+    try {
+      const s = await window.wovra.m1SampleLargeDiff(4000);
+      if (generation !== diffGenRef.current) return;
+      setDiffState((prev) =>
+        resolveExplicitDiffState(prev, {
+          projectId: projId,
+          worktreeDir,
+          generation,
+          origin: "sample",
+          source: {
+            ...EMPTY_DIFF,
+            title: "长 Diff 样本",
+            text: s.diff,
+            totalBytes: s.bytes,
+          },
+        })
+      );
+    } catch (err) {
+      if (generation !== diffGenRef.current) return;
+      setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
+      setStatus(`加载样本失败: ${errorText(err)}`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProjectId, activeWorktreeDir]);
+
+  const loadWorkspaceDiff = useCallback(
+    async (force = false) => {
+      if (pairedRef.current || !activeProjectId) return;
+      const cur = diffStateRef.current;
+      if (!force && (cur.origin === "explicit" || cur.origin === "sample")) return;
+
+      const projId = activeProjectId;
+      const worktreeDir = activeGitScopeRef.current.worktreeDir;
+      const sessId = activeGitScopeRef.current.sessionId;
+      const projName = activeProjectMeta?.name ?? "当前项目";
+      const generation = ++diffGenRef.current;
+      // P1 #5: Independent monotonic sequence number for atomic `(git, files)` update so a slower
+      // earlier `refreshProjectGit` can never revert newer branch or resurrect deleted files.
+      const gitSeq = ++gitGenRef.current;
+
+      setDiffState((prev) => {
+        const next = beginWorkspaceDiffState(prev, projId, generation, worktreeDir);
+        diffStateRef.current = next;
+        return next;
+      });
+
+      // P1 #1: Structured before-snapshot via `v2.project.git_status` (zero blocked `git rev-parse HEAD`!).
+      let beforeStatusError: string | null = null;
+      const beforeRes = await window.wovra
+        .v2ProjectGitStatus(projId, sessId)
+        .catch((err: unknown) => {
+          beforeStatusError = errorText(err);
+          return null;
+        });
+      if (generation !== diffGenRef.current) return;
+      // Round 6 P2 #3: Require non-empty matching `work_dir` on `beforeRes` when succeeded.
+      const beforeDirCheck = verifyV2ResponseWorkDir(beforeRes, worktreeDir);
+      if (!beforeDirCheck.ok) {
+        setDiffState((prev) => {
+          const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
+          diffStateRef.current = next;
+          return next;
+        });
+        resyncOnWorkDirMismatch(`${projId}:${worktreeDir ?? ""}->${beforeDirCheck.returned}`);
+        return;
+      }
+
+      const [unstaged, staged, findRes] = await Promise.all([
+        window.wovra
+          .m1ExecTerminal("git diff", projId, sessId)
+          .catch((err: unknown) => ({ error: errorText(err) })),
+        window.wovra
+          .m1ExecTerminal("git diff --staged", projId, sessId)
+          .catch((err: unknown) => ({ error: errorText(err) })),
+        window.wovra
+          .m1ExecTerminal("find . -type f -maxdepth 4", projId, sessId)
+          .catch(() => null),
+      ]);
+      if (generation !== diffGenRef.current) return;
+
+      // Round 6 P2 #3: Require non-empty matching `work_dir` on unstaged diff, staged diff, and `find`.
+      const execChecks = [
+        !("error" in unstaged) ? verifyV2ResponseWorkDir(unstaged, worktreeDir) : { ok: true as const },
+        !("error" in staged) ? verifyV2ResponseWorkDir(staged, worktreeDir) : { ok: true as const },
+        verifyV2ResponseWorkDir(findRes, worktreeDir),
+      ];
+      const execFailed = execChecks.find((c) => !c.ok);
+      if (execFailed && !execFailed.ok) {
+        setDiffState((prev) => {
+          const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
+          diffStateRef.current = next;
+          return next;
+        });
+        resyncOnWorkDirMismatch(`${projId}:diff:${worktreeDir ?? ""}->${execFailed.returned}`);
+        return;
+      }
+
+      // P1 #1: Structured after-snapshot verifies both HEAD & `status_digest` (in-place staging/edits).
+      let afterStatusError: string | null = null;
+      const afterRes = await window.wovra
+        .v2ProjectGitStatus(projId, sessId)
+        .catch((err: unknown) => {
+          afterStatusError = errorText(err);
+          return null;
+        });
+      if (generation !== diffGenRef.current) return;
+      const afterDirCheck = verifyV2ResponseWorkDir(afterRes, worktreeDir);
+      const crossDirMismatch =
+        beforeRes && afterRes && !matchesExpectedWorkDir(afterRes.work_dir, beforeRes.work_dir);
+      if (!afterDirCheck.ok || crossDirMismatch) {
+        setDiffState((prev) => {
+          const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
+          diffStateRef.current = next;
+          return next;
+        });
+        resyncOnWorkDirMismatch(
+          `${projId}:${worktreeDir ?? ""}->${!afterDirCheck.ok ? afterDirCheck.returned : (afterRes?.work_dir ?? "<missing>")}`
+        );
+        return;
+      }
+
+      setGitState((prev) =>
+        resolveProjectGitRefresh(prev, {
+          projectId: projId,
+          worktreeDir,
+          seq: gitSeq,
+          git: afterRes?.git ?? null,
+          findStdout: findRes && findRes.exit_code === 0 ? findRes.stdout : null,
+          statusError: afterStatusError,
+        })
+      );
+
+      setDiffState((prev) =>
+        resolveWorkspaceDiffState(prev, {
+          projectId: projId,
+          worktreeDir,
+          generation,
+          projectName: projName,
+          unstaged,
+          staged,
+          beforeStatus: beforeRes?.git ?? null,
+          beforeStatusError,
+          afterStatus: afterRes?.git ?? null,
+          afterStatusError,
+        })
+      );
+    },
+    [activeProjectId, activeProjectMeta?.name, resyncOnWorkDirMismatch]
+  );
+
+  // P1 #1 / #3 / #4: Single coordinated project & worktree switch + drawer lifecycle effect.
+  // Switching project OR worktree ALWAYS clears old Diff (including target explicit diffs) BEFORE auto-loading!
+  const prevDiffScopeRef = useRef<{ projectId: string | null; worktreeDir: string | null }>({
+    projectId: activeProjectId,
+    worktreeDir: activeWorktreeDir,
+  });
+  useEffect(() => {
+    const scopeChanged =
+      prevDiffScopeRef.current.projectId !== activeProjectId ||
+      prevDiffScopeRef.current.worktreeDir !== activeWorktreeDir;
+    prevDiffScopeRef.current = { projectId: activeProjectId, worktreeDir: activeWorktreeDir };
+
+    if (scopeChanged) {
+      const nextGen = ++diffGenRef.current;
+      const reset = switchDiffProjectState(
+        diffStateRef.current,
+        activeProjectId,
+        nextGen,
+        activeWorktreeDir
+      );
+      diffStateRef.current = reset;
+      setDiffState(reset);
+      setFullDiff(null);
+    }
+
+    if (!drawerOpen || drawerTab !== "diff" || pairedRemote) {
+      const nextGen = ++diffGenRef.current;
+      const cancelled = cancelWorkspaceDiffState(diffStateRef.current, nextGen);
+      diffStateRef.current = cancelled;
+      setDiffState(cancelled);
+      return;
+    }
+    if (!activeProjectId) return;
+    if (diffStateRef.current.origin === "explicit" || diffStateRef.current.origin === "sample") {
+      return;
+    }
+    void loadWorkspaceDiff(false);
+  }, [drawerOpen, drawerTab, activeProjectId, activeWorktreeDir, pairedRemote, loadWorkspaceDiff]);
+
   const loadFullDiff = async (source: DiffSource) => {
     const { target } = source;
     if (!target) return;
-    const read = ++diffRead.current;
-    const superseded = () => read !== diffRead.current;
+    // P1 #3: Bind full candidate load strictly to the originating `(projectId, worktreeDir)`.
+    const originProjectId = diffStateRef.current.projectId ?? activeProjectId;
+    const originWorktreeDir = diffStateRef.current.worktreeDir ?? activeWorktreeDir;
+    const generation = ++diffGenRef.current;
+    const superseded = () => generation !== diffGenRef.current;
+    setDiffState((prev) => {
+      const next = beginDiffRequestState(prev, originProjectId, generation, originWorktreeDir);
+      diffStateRef.current = next;
+      return next;
+    });
     try {
       const whole = await readWholeDiff(target, superseded);
       if (superseded()) return;
       if (!whole) {
-        setDiff({ ...source, text: "", totalBytes: 0, state: "not_ready" });
+        setDiffState((prev) =>
+          resolveExplicitDiffState(prev, {
+            projectId: originProjectId,
+            worktreeDir: originWorktreeDir,
+            generation,
+            origin: "explicit",
+            source: { ...source, text: "", totalBytes: 0, state: "not_ready" },
+          })
+        );
         return;
       }
       const { text, totalBytes, complete } = whole;
-      setDiff({ ...source, text, totalBytes, state: complete ? "complete" : "incomplete" });
+      setDiffState((prev) =>
+        resolveExplicitDiffState(prev, {
+          projectId: originProjectId,
+          worktreeDir: originWorktreeDir,
+          generation,
+          origin: "explicit",
+          source: { ...source, text, totalBytes, state: complete ? "complete" : "incomplete" },
+        })
+      );
       if ("candidateId" in target) setFullDiff({ candidateId: target.candidateId, complete });
     } catch (err) {
-      if (!superseded()) setStatus(`加载完整 Diff 失败: ${errorText(err)}`);
+      if (!superseded()) {
+        setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
+        setStatus(`加载完整 Diff 失败: ${errorText(err)}`);
+      }
     }
   };
   const candidate = detail?.integration ?? null;
@@ -1069,9 +1687,26 @@ export function App() {
         : "preview";
   const diffOutdated = outdatedReason(diff, detail);
 
-  const terminal = useTerminal(activeProjectId, () => void refresh().catch(() => undefined));
+  const terminal = useTerminal(
+    activeProjectId,
+    activeSessionIdForProject ?? null,
+    activeWorktreeDir,
+    () => void refresh().catch(() => undefined),
+    (returnedDir) =>
+      resyncOnWorkDirMismatch(`term:${activeProjectId ?? ""}:${activeWorktreeDir ?? ""}->${returnedDir}`)
+  );
 
-  // ------------------------------------------------------------ rendering
+  const scrubWal = async () => {
+    try {
+      const clean = await window.wovra.scrub();
+      await timeline.refreshAux();
+      setStatus(`Replica WAL 清理: ${clean ? "已截断归零" : "仍有读占用，尚未完成"}`);
+    } catch (err) {
+      setStatus(`Replica WAL 清理失败: ${errorText(err)}`);
+    }
+  };
+
+  // ------------------------------------------------------------ rendering helpers
 
   const buddy = buddyId ?? overview?.buddies[0]?.id ?? "";
   const pendingProposals = overview?.pending_proposal_total ?? 0;
@@ -1079,114 +1714,163 @@ export function App() {
   const waitingTotal =
     (overview?.pending_graph_total ?? 0) - (pending.length - waitingElsewhere.length);
   const toApprove = waitingElsewhere.filter((g) => pendingBinding(g)).length;
+  const activeRuntimeError = visibleRuntimeError(
+    runtimeErrors[activeSessionId],
+    activeProjectMeta,
+    activeSessionMeta
+  );
+  const activePolicyVersion = projectPolicyVersion(activeProjectMeta);
+  // P2 #16: Hide status-strip runtime refusal if session, policy_version, or runtime_version changed.
+  const visibleStatusText = useMemo(() => {
+    if (statusNotice.sessionId === undefined) return statusNotice.text;
+    if (statusNotice.sessionId !== activeSessionId) return "就绪";
+    if (
+      statusNotice.policyVersion !== undefined &&
+      statusNotice.policyVersion !== null &&
+      activePolicyVersion !== null &&
+      statusNotice.policyVersion !== activePolicyVersion
+    ) {
+      return "就绪";
+    }
+    if (
+      statusNotice.runtimeVersion !== undefined &&
+      statusNotice.runtimeVersion !== null &&
+      activeSessionMeta &&
+      statusNotice.runtimeVersion !== activeSessionMeta.runtime_version
+    ) {
+      return "就绪";
+    }
+    return statusNotice.text;
+  }, [statusNotice, activeSessionId, activePolicyVersion, activeSessionMeta]);
 
-  const tabBadge = (tab: PanelRef) => (tab.panel_type === "memory" ? pendingProposals : 0);
+  // P2 #15: Sidebar mounted exit lifecycle (immediate unmount under narrow viewport so docked drawer fits side-by-side).
+  const [sidebarRendered, setSidebarRendered] = useState(!sidebarCollapsed);
+  const [sidebarClosing, setSidebarClosing] = useState(false);
+  useEffect(() => {
+    if (!sidebarCollapsed) {
+      setSidebarRendered(true);
+      setSidebarClosing(false);
+      return;
+    }
+    if (!sidebarRendered) return;
+    if (reduceMotion || windowWidth < 1100) {
+      setSidebarRendered(false);
+      setSidebarClosing(false);
+      return;
+    }
+    setSidebarClosing(true);
+    const timer = window.setTimeout(() => {
+      setSidebarRendered(false);
+      setSidebarClosing(false);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [sidebarCollapsed, reduceMotion, sidebarRendered, windowWidth]);
 
-  const renderPanel = (type: PanelType, pluginId: string | null) => {
-    if (type === "session" && activeSessionId === NO_SESSION) {
+  // P1 #11: Auto-collapse sidebar when shrinking below 1100px while the right drawer is open.
+  useEffect(() => {
+    if (drawerOpen && windowWidth < 1100 && !sidebarCollapsed) {
+      setSidebarCollapsed(true);
+    }
+  }, [drawerOpen, windowWidth, sidebarCollapsed]);
+
+  // P1 #11: Responsive width calculation guaranteeing Center Canvas >= MIN_CANVAS_PX.
+  const sidebarWidthPx = windowWidth < 1080 ? 228 : 264;
+  const effectiveSidebarPx = sidebarRendered && !sidebarCollapsed ? sidebarWidthPx : 0;
+  const drawerOverlay = windowWidth - effectiveSidebarPx - 300 < MIN_CANVAS_PX;
+  const drawerMaxWidthPx = drawerOverlay
+    ? Math.max(300, Math.min(520, windowWidth - 40))
+    : Math.max(300, windowWidth - effectiveSidebarPx - MIN_CANVAS_PX);
+  const activeWorkMode: WorkMode = workModes[activeSessionId] ?? "auto_code";
+
+  const renderSessionContent = () => {
+    if (activeSessionId === NO_SESSION) {
       return (
         <div className="empty-state" data-no-session="true">
           <p>这里还没有对话。</p>
           {v2Projects.length > 0 ? (
-            <button className="primary" onClick={() => void createSessionInProject(v2Projects[0].project_id)}>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void createSessionInProject(v2Projects[0].project_id)}
+            >
               在 {v2Projects[0].name} 中新建对话
             </button>
           ) : (
-            <button className="primary" onClick={() => void addProjectFolder()}>
+            <button type="button" className="primary" onClick={() => void addProjectFolder()}>
               添加项目
             </button>
           )}
         </div>
       );
     }
-    if (type === "session") {
-      return (
-        <SessionPanel
-          timeline={timeline}
-          sessionMeta={activeSessionMeta}
-          switches={activeRecords.switches.items}
-          turns={activeRecords.turns}
-          hasMore={hasOlder}
-          onLoadOlder={loadOlder}
-          strict={isStrict(activeProjectMeta)}
-          needsRuntime={needsRuntime(activeProjectMeta, activeSessionMeta)}
-          runtimeError={runtimeErrors[activeSessionId] ?? null}
-          catalog={v2Catalog}
-          scrollMemory={scrollMemory}
-          draft={draft}
-          followUpTask={followUpTask}
-          onFollowUp={setFollowUpTask}
-          sending={sendingIn[activeSessionId] ?? false}
-          switching={switchingIn[activeSessionId] ?? false}
-          onSend={() => void send()}
-          onSwitchRuntime={switchSessionRuntime}
-          onStatus={setStatus}
-        />
-      );
-    }
-    if (pairedRemote && type === "buddies") {
-      return (
-        <FleetPanel fleet={fleet} fleetError={fleetError} onRefreshFleet={pollFleet} onStatus={setStatus} />
-      );
-    }
+    return (
+      <SessionPanel
+        timeline={timeline}
+        sessionMeta={activeSessionMeta}
+        switches={activeRecords.switches.items}
+        turns={activeRecords.turns}
+        hasMore={hasOlder}
+        onLoadOlder={loadOlder}
+        strict={isStrict(activeProjectMeta)}
+        projectPolicyVersion={activePolicyVersion}
+        needsRuntime={needsRuntime(activeProjectMeta, activeSessionMeta)}
+        runtimeError={activeRuntimeError}
+        catalog={v2Catalog}
+        workspaceFiles={workspaceFiles}
+        workspaceFilesTruncated={workspaceFilesTruncated}
+        changedFiles={changedFiles}
+        workMode={activeWorkMode}
+        onWorkModeChange={(mode) => {
+          setWorkModes((prev) => ({ ...prev, [activeSessionId]: mode }));
+        }}
+        modalOpen={modalOpen}
+        scrollMemory={scrollMemory}
+        draft={draft}
+        followUpTask={followUpTask}
+        onFollowUp={setFollowUpTask}
+        sending={sendingIn[activeSessionId] ?? false}
+        switching={switchingIn[activeSessionId] ?? false}
+        onSend={() => void send()}
+        onSwitchRuntime={switchSessionRuntime}
+        onOpenDiff={() => {
+          openDrawerTo("diff");
+          void loadWorkspaceDiff(true);
+        }}
+        onOpenGraph={(graphId) => {
+          setSelectedGraphId(graphId);
+          openDrawerTo("workers");
+        }}
+        onStatus={setStatus}
+      />
+    );
+  };
+
+  const renderDrawerTab = (tab: DrawerTab) => {
     if (!overview) return <div className="empty-state">等待连接 wovrad…</div>;
-    switch (type) {
-      case "buddies":
-        return (
-          <BuddiesPanel
-            overview={overview}
-            buddyId={buddy}
-            onSelect={setBuddyId}
-            timeline={timeline}
-            pendingProposals={pendingProposals}
-            leftTab={leftTab}
-            onLeftTab={setLeftTab}
-            fleet={fleet}
-            fleetError={fleetError}
-            onRefreshFleet={pollFleet}
-            projects={v2Projects}
-            sessions={v2Sessions}
-            activeSessionId={activeSessionId}
-            onSelectSession={setActiveSessionId}
-            onAddProject={() => void addProjectFolder()}
-            onCreateSession={(pid) => void createSessionInProject(pid)}
-            onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
-            providers={v2Providers}
-            aliases={v2Catalog?.aliases ?? []}
-            presence={v2Presence}
-            onReloadProviders={loadV2ProvidersAndCatalog}
-            onProviders={mergeProviders}
-            onStatus={setStatus}
-          />
-        );
+    switch (tab) {
       case "diff":
         return (
-          <VirtualDiffViewer
+          <CodeMirrorDiffViewer
             title={diff.title}
             diffText={diffOutdated ? "" : diff.text}
             state={diff.state}
             totalBytes={diff.totalBytes}
             outdated={diffOutdated}
-            onLoadFull={diff.target ? () => void loadFullDiff(diff) : undefined}
-            onLoadSample={() =>
-              void window.wovra.m1SampleLargeDiff(4000).then(
-                (s) =>
-                  openDiff({ ...EMPTY_DIFF, title: "长 Diff 样本", text: s.diff, totalBytes: s.bytes }),
-                (err: unknown) => setStatus(`加载样本失败: ${errorText(err)}`)
-              )
+            untrackedFiles={diffState.origin === "workspace" ? diffState.untrackedFiles : []}
+            untrackedTotalCount={diffState.origin === "workspace" ? diffState.untrackedTotalCount : 0}
+            trackedStatusShort={diffState.origin === "workspace" ? diffState.trackedStatusShort : []}
+            omittedTrackedStatusShort={
+              diffState.origin === "workspace" ? diffState.omittedTrackedStatusShort : []
             }
-          />
-        );
-      case "memory":
-        return (
-          <MemoryPanel
-            overview={overview}
-            buddyId={buddy}
-            project={activeProjectMeta}
-            form={memoryForm}
-            onForm={setMemoryForm}
-            refresh={refresh}
-            onStatus={setStatus}
+            totalChangedCount={diffState.origin === "workspace" ? diffState.totalChangedCount : 0}
+            cleanVerified={diffState.origin === "empty" && diffState.cleanVerified}
+            warning={diffState.origin === "workspace" ? diffState.warning : null}
+            onLoadFull={diff.target ? () => void loadFullDiff(diff) : undefined}
+            onRefreshWorkspaceDiff={
+              activeProjectId ? () => void loadWorkspaceDiff(true) : undefined
+            }
+            loadingWorkspaceDiff={diffState.loading}
+            onLoadSample={() => void loadSampleDiff()}
           />
         );
       case "workers":
@@ -1242,6 +1926,93 @@ export function App() {
             onInspectDiff={openDiff}
           />
         );
+      case "terminal":
+        return (
+          <TerminalPanel
+            terminal={terminal}
+            ptys={ptys}
+            workspaceDir={activeProjectMeta?.repo_path ?? overview.workspace_dir}
+            worktreeDir={activeWorktreeDir}
+            projectId={activeProjectId}
+            projectName={activeProjectMeta?.name ?? null}
+          />
+        );
+      case "plugin":
+        return (
+          <div className="scroll-pane">
+            <DeclarativePluginPane
+              plugins={overview.plugins}
+              graph={detail}
+              pluginId={overview.plugins[0]?.id ?? null}
+              onInspectDiff={openDiff}
+              onCreateDraft={(text) => {
+                const cur = draft.getText();
+                draft.set(cur ? `${cur}\n${text}` : text);
+                setStatus("扩展内容已填入草稿，确认后再发送");
+              }}
+            />
+          </div>
+        );
+    }
+  };
+
+  // Fallback renderer for custom `layout.json` trees and `paired-remote` mode
+  const tabBadge = (tab: PanelRef) => (tab.panel_type === "memory" ? pendingProposals : 0);
+  const renderLayoutPanel = (type: PanelType, pluginId: string | null) => {
+    if (type === "session") return renderSessionContent();
+    if (pairedRemote && type === "buddies") {
+      return (
+        <FleetPanel
+          fleet={fleet}
+          fleetError={fleetError}
+          onRefreshFleet={pollFleet}
+          onStatus={setStatus}
+        />
+      );
+    }
+    if (!overview) return <div className="empty-state">等待连接 wovrad…</div>;
+    switch (type) {
+      case "buddies":
+        return (
+          <Sidebar
+            collapsed={false}
+            projects={v2Projects}
+            sessions={v2Sessions}
+            activeSessionId={activeSessionId}
+            activeProjectId={activeProjectId}
+            providers={v2Providers}
+            presence={v2Presence}
+            fleet={fleet}
+            ping={ping}
+            connected={connected}
+            connectionError={connectionError}
+            pendingProposals={pendingProposals}
+            onSelectSession={setActiveSessionId}
+            onAddProject={() => void addProjectFolder()}
+            onCreateSession={(pid) => void createSessionInProject(pid)}
+            onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
+            onOpenPalette={() => openModal({ kind: "palette" })}
+            onOpenSettings={openSettingsTo}
+          />
+        );
+      case "diff":
+        return renderDrawerTab("diff");
+      case "memory":
+        return (
+          <MemoryPanel
+            overview={overview}
+            buddyId={buddy}
+            project={activeProjectMeta}
+            form={memoryForm}
+            onForm={setMemoryForm}
+            refresh={refresh}
+            onStatus={setStatus}
+          />
+        );
+      case "workers":
+        return renderDrawerTab("workers");
+      case "terminal":
+        return renderDrawerTab("terminal");
       case "plugin":
         return (
           <div className="scroll-pane">
@@ -1259,100 +2030,175 @@ export function App() {
             />
           </div>
         );
-      case "terminal":
-        return (
-          <TerminalPanel
-            terminal={terminal}
-            ptys={ptys}
-            workspaceDir={activeProjectMeta?.repo_path ?? overview.workspace_dir}
-            projectId={activeProjectId}
-            projectName={activeProjectMeta?.name ?? null}
-          />
-        );
     }
   };
 
+  // Prefer the live branch from `projectGit` (resolved for the active session's worktree_path)
+  // over the static `branch_name` stored at session creation (P1 #4).
+  const gitBranch =
+    projectGit?.branch ?? activeSessionMeta?.branch_name ?? activeProjectMeta?.default_branch ?? null;
+  const activeWorkerCount = (overview?.pending_graph_total ?? 0) + (anyActive ? 1 : 0);
+
   return (
-    <div className="workbench" style={style}>
-      <header className="topbar">
+    <div
+      className="workbench cindy-workbench"
+      style={style}
+      data-reduce-motion={reduceMotion ? "true" : "false"}
+      data-workbench-mode={pairedRemote ? "paired" : isCustomLayoutTree ? "custom-tree" : "cindy-3pane"}
+    >
+      <header ref={topbarBgRef} className="topbar cindy-topbar">
         <div className="topbar-left">
+          {!pairedRemote && !isCustomLayoutTree && (
+            <button
+              type="button"
+              className={`icon-button ${sidebarCollapsed ? "" : "active"}`}
+              data-action="toggle-sidebar"
+              aria-label={sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏"}
+              aria-pressed={!sidebarCollapsed}
+              title={sidebarCollapsed ? "展开左侧栏 (⌘B)" : "折叠左侧栏 (⌘B)"}
+              onClick={() => setSidebarCollapsed((v) => !v)}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="2" y="2.5" width="12" height="11" rx="2" />
+                <path d="M6 2.5v11" />
+              </svg>
+            </button>
+          )}
           <BrandMark />
           <strong className="brand-name">Wovra</strong>
           {updaterState && (
-            <>
+            <span className="brand-versions" title="产品版本与桌面运行时版本">
               <span className="brand-version" data-app-version={updaterState.currentVersion}>
                 v{updaterState.currentVersion}
               </span>
               <span className="brand-runtime" data-electron-version={updaterState.electronVersion}>
                 Electron {updaterState.electronVersion}
               </span>
-            </>
+            </span>
           )}
           {pairedRemote && <span className="brand-mode">远端 Home 副本</span>}
+
+          {!pairedRemote && activeProjectMeta && (
+            <div className="topbar-context">
+              <span className="topbar-sep" aria-hidden="true">
+                /
+              </span>
+              <span className="topbar-project" title={activeProjectMeta.repo_path}>
+                {activeProjectMeta.name}
+              </span>
+              {activeSessionMeta && (
+                <>
+                  <span className="topbar-sep" aria-hidden="true">
+                    /
+                  </span>
+                  {renamingSession ? (
+                    <input
+                      className="topbar-rename-input"
+                      data-input="rename-session"
+                      aria-label="重命名对话"
+                      autoFocus
+                      value={renameText}
+                      onChange={(e) => setRenameText(e.target.value)}
+                      {...renameIme.handlers}
+                      onBlur={() => void commitRenameSession()}
+                      onKeyDown={(e) => {
+                        // P1 #8: Unified IME guard before rename commit/cancel!
+                        if (renameIme.isComposing(e)) return;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void commitRenameSession();
+                        } else if (e.key === "Escape") {
+                          setRenamingSession(false);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="topbar-session-title"
+                      data-action="rename-session"
+                      title="点击重命名对话"
+                      onClick={() => {
+                        setRenameText(activeSessionMeta.title);
+                        setRenamingSession(true);
+                      }}
+                    >
+                      {activeSessionMeta.title}
+                    </button>
+                  )}
+                </>
+              )}
+              {gitBranch && (
+                <span className="git-branch-pill" data-git-branch={gitBranch} title={`Git 分支: ${gitBranch}`}>
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <circle cx="5" cy="4" r="1.5" />
+                    <circle cx="5" cy="12" r="1.5" />
+                    <circle cx="11" cy="7.5" r="1.5" />
+                    <path d="M5 5.5v5M6.5 4.7c2 0 4.5.5 4.5 1.3" />
+                  </svg>
+                  <span>{gitBranch}</span>
+                </span>
+              )}
+            </div>
+          )}
+
           <HostIdentity
             ping={ping}
             link={connectionError ? "error" : connected ? "ok" : "wait"}
           />
-          {!pairedRemote && overview && (
-            <span className={`state-pill engine-pill ${overview.codex.available ? "ok" : "danger"}`}>
-              Codex {overview.codex.available ? (overview.codex.version ?? "ready") : "offline"}
-            </span>
-          )}
         </div>
-        {overview && (
+
+        {!pairedRemote && overview && (
           <div className="topbar-controls">
-            <div className="btn-group" role="group" aria-label="布局">
-              {overview.layout_presets.map((p) => {
-                const active = !layoutError && layout.preset_id === p.preset_id;
-                return (
-                  <button
-                    key={p.preset_id}
-                    data-preset={p.preset_id}
-                    aria-pressed={active}
-                    className={active ? "active" : ""}
-                    onClick={() => chooseLayout(p)}
-                  >
-                    {p.name}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="select-wrap">
-              <select
-                aria-label="主题选择"
-                value={theme?.id ?? ""}
-                onChange={(e) => {
-                  const next = overview.theme_presets.find((t) => t.id === e.target.value);
-                  if (next) void switchTheme(next);
-                }}
-              >
-                {overview.theme_presets.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <path d="M4.5 6.5 8 10l3.5-3.5" />
-              </svg>
-            </div>
             <button
-              className={`icon-button ${layout.show_terminal ? "active" : ""}`}
-              aria-label={layout.show_terminal ? "隐藏终端" : "显示终端"}
-              aria-pressed={layout.show_terminal}
-              title={layout.show_terminal ? "隐藏终端" : "显示终端"}
-              onClick={() => adjustLayout({ ...layout, show_terminal: !layout.show_terminal })}
+              type="button"
+              className={`topbar-drawer-btn ${drawerOpen && drawerTab === "diff" ? "active" : ""}`}
+              data-action="toggle-drawer-diff"
+              aria-pressed={drawerOpen && drawerTab === "diff"}
+              onClick={() => toggleDrawerTab("diff")}
+            >
+              <span>变更 Diff</span>
+              {changedFiles.length > 0 && (
+                <span className="count-badge">{changedFiles.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`topbar-drawer-btn ${drawerOpen && drawerTab === "workers" ? "active" : ""}`}
+              data-action="toggle-drawer-workers"
+              aria-pressed={drawerOpen && drawerTab === "workers"}
+              onClick={() => toggleDrawerTab("workers")}
+            >
+              <span>Worker 协同</span>
+              {activeWorkerCount > 0 && <span className="count-badge">{activeWorkerCount}</span>}
+            </button>
+            <button
+              type="button"
+              className={`topbar-drawer-btn ${drawerOpen && drawerTab === "terminal" ? "active" : ""}`}
+              data-action="toggle-drawer-terminal"
+              aria-pressed={drawerOpen && drawerTab === "terminal"}
+              onClick={() => toggleDrawerTab("terminal")}
+            >
+              <span>终端</span>
+            </button>
+            <button
+              type="button"
+              className={`icon-button ${settingsOpen ? "active" : ""}`}
+              data-action="topbar-settings"
+              aria-label="设置中心"
+              title="设置中心 (⌘,)"
+              onClick={() => openSettingsTo("appearance")}
             >
               <svg viewBox="0 0 16 16" aria-hidden="true">
-                <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25" />
-                <path d="m4.75 6 2 2-2 2M8.5 10.25h2.75" />
+                <circle cx="8" cy="8" r="2.2" />
+                <path d="M8 2.2v1.3m0 9v1.3M2.2 8h1.3m9 0h1.3M3.9 3.9l.95.95m6.3 6.3.95.95m0-8.2-.95.95m-6.3 6.3-.95.95" />
               </svg>
             </button>
           </div>
         )}
       </header>
 
-      <div className="host-stack" data-host="stack">
+      <div ref={hostStackRef} className="host-stack" data-host="stack">
         <HostUpdateBar
           state={updaterState}
           busy={updaterBusy}
@@ -1397,12 +2243,10 @@ export function App() {
             </span>
             {!pairedRemote && (
               <button
+                type="button"
                 className="host-secondary"
                 data-action="m3-open-fleet"
-                onClick={() => {
-                  setLeftTab("fleet");
-                  showPanel("buddies");
-                }}
+                onClick={() => openSettingsTo("fleet")}
               >
                 前往多机与备份
               </button>
@@ -1414,6 +2258,7 @@ export function App() {
             <strong>布局配置无效，已进入安全模式</strong>
             <span>{layoutError}</span>
             <button
+              type="button"
               className="host-secondary"
               onClick={() => chooseLayout(overview?.layout_presets[0] ?? SAFE_LAYOUT)}
             >
@@ -1440,7 +2285,6 @@ export function App() {
             detail={detail}
             target={{
               account: overview.account_id,
-              // The project on screen is as familiar as the workspace; any other one is asked about.
               repoIdentity:
                 activeProjectMeta && activeProjectMeta.repo_path === summary.repo_path
                   ? summary.repo_identity
@@ -1460,7 +2304,6 @@ export function App() {
                 target: { graphId: summary.id, candidateId: candidate.candidate_id },
               };
               openDiff(source);
-              // Approving needs the whole diff, so do not wait for a second click.
               if (candidate.diff_truncated) void loadFullDiff(source);
             }}
           />
@@ -1472,8 +2315,12 @@ export function App() {
               {toApprove > 0 && `，其中 ${toApprove} 个等待批准`}
             </span>
             <button
+              type="button"
               className="host-secondary"
-              onClick={() => setSelectedGraphId(waitingElsewhere[0].id)}
+              onClick={() => {
+                setSelectedGraphId(waitingElsewhere[0].id);
+                openDrawerTo("workers");
+              }}
             >
               查看
             </button>
@@ -1481,15 +2328,120 @@ export function App() {
         )}
       </div>
 
-      <LayoutTree
-        layout={pairedRemote ? PAIRED_LAYOUT : layout}
-        renderPanel={renderPanel}
-        tabBadge={tabBadge}
-        onActivate={(tab) => showPanel(tab.panel_type, tab.id)}
-      />
+      <div className="workbench-stage">
+        <div ref={workspaceBgRef} className="workbench-stage-bg">
+          {pairedRemote || isCustomLayoutTree ? (
+            <LayoutTree
+              layout={pairedRemote ? PAIRED_LAYOUT : layout}
+              renderPanel={renderLayoutPanel}
+              tabBadge={tabBadge}
+              onActivate={(tab) => showPanel(tab.panel_type, tab.id)}
+            />
+          ) : (
+            <div className="cindy-shell">
+              {sidebarRendered && (
+                <Sidebar
+                  collapsed={sidebarCollapsed}
+                  closing={sidebarClosing}
+                  widthPx={sidebarWidthPx}
+                  projects={v2Projects}
+                  sessions={v2Sessions}
+                  activeSessionId={activeSessionId}
+                  activeProjectId={activeProjectId}
+                  providers={v2Providers}
+                  presence={v2Presence}
+                  fleet={fleet}
+                  ping={ping}
+                  connected={connected}
+                  connectionError={connectionError}
+                  pendingProposals={pendingProposals}
+                  onSelectSession={setActiveSessionId}
+                  onAddProject={() => void addProjectFolder()}
+                  onCreateSession={(pid) => void createSessionInProject(pid)}
+                  onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
+                  onOpenPalette={() => openModal({ kind: "palette" })}
+                  onOpenSettings={openSettingsTo}
+                />
+              )}
+
+              <div className="cindy-canvas" data-panel="session">
+                {renderSessionContent()}
+              </div>
+
+              <RightDrawer
+                open={drawerOpen}
+                activeTab={drawerTab}
+                widthPx={drawerWidth}
+                maxWidthPx={drawerMaxWidthPx}
+                overlay={drawerOverlay}
+                reduceMotion={reduceMotion}
+                diffCount={changedFiles.length}
+                workerCount={activeWorkerCount}
+                onSelectTab={setDrawerTab}
+                onClose={() => setDrawerOpen(false)}
+                onResizeWidth={setDrawerWidth}
+                renderBody={renderDrawerTab}
+              />
+            </div>
+          )}
+        </div>
+
+        <SettingsModal
+          open={settingsOpen}
+          activeTab={settingsTab}
+          onSelectTab={(tab) => openSettingsTo(tab)}
+          onClose={closeModal}
+          overview={overview}
+          buddyId={buddy}
+          activeProject={activeProjectMeta}
+          timeline={timeline}
+          providers={v2Providers}
+          catalog={v2Catalog}
+          presence={v2Presence}
+          fleet={fleet}
+          fleetError={fleetError}
+          updaterState={updaterState}
+          theme={theme}
+          layout={layout}
+          layoutError={layoutError}
+          reduceMotion={reduceMotion}
+          memoryForm={memoryForm}
+          pendingProposals={pendingProposals}
+          onMemoryForm={setMemoryForm}
+          onRefreshOverview={refresh}
+          onRefreshFleet={pollFleet}
+          onReloadProviders={loadV2ProvidersAndCatalog}
+          onProviders={mergeProviders}
+          onSwitchTheme={switchTheme}
+          onChooseLayout={chooseLayout}
+          onToggleReduceMotion={toggleReduceMotion}
+          onScrubWal={scrubWal}
+          onStatus={setStatus}
+          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+          onJumpToHostBar={jumpToHostBar}
+        />
+
+        <CommandPalette
+          open={paletteOpen}
+          projects={v2Projects}
+          sessions={v2Sessions}
+          aliases={v2Catalog?.aliases ?? []}
+          reduceMotion={reduceMotion}
+          onClose={closeModal}
+          onSelectSession={setActiveSessionId}
+          onCreateSession={(pid) => void createSessionInProject(pid)}
+          onAddProject={() => void addProjectFolder()}
+          onSwitchAlias={switchByAlias}
+          onOpenDrawer={openDrawerTo}
+          onOpenSettings={openSettingsTo}
+          onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+          onJumpToHostBar={jumpToHostBar}
+        />
+      </div>
 
       <div className="status-strip" role="status">
-        {status}
+        {visibleStatusText}
       </div>
     </div>
   );
@@ -1505,8 +2457,7 @@ function BrandMark() {
 }
 
 /**
- * What this window is connected to. The pill gives up its details when space is short, so it
- * opens a card with all of them, by mouse or keyboard.
+ * Host-owned connection identity pill. Never reads theme variables.
  */
 function HostIdentity({ ping, link }: { ping: PingInfo | null; link: "ok" | "wait" | "error" }) {
   const [open, setOpen] = useState(false);
@@ -1544,7 +2495,6 @@ function HostIdentity({ ping, link }: { ping: PingInfo | null; link: "ok" | "wai
           <span className="host-identity-part">paired-remote</span>
         )}
       </button>
-      {/* Focusable, so selecting text in it does not close it. */}
       <div
         id="host-identity-card"
         className="host-identity-card"
@@ -1568,27 +2518,26 @@ function HostIdentity({ ping, link }: { ping: PingInfo | null; link: "ok" | "wai
   );
 }
 
-/** Queues a message, or returns what became of it if wovrad has it already. */
 function transmit(
   sessionId: string,
   send: PendingSend,
   expectedDraftVersion: number
 ): Promise<PendingBubble> {
   const { commandId, task, followUp } = send;
-  const message = { commandId, session: sessionId, task, text: send.text.trim(), expectedDraftVersion };
+  const message = {
+    commandId,
+    session: sessionId,
+    task,
+    text: send.text.trim(),
+    expectedDraftVersion,
+  };
   return followUp ? window.wovra.followUp(message) : window.wovra.send(message);
 }
 
-/** Messages wovrad already holds. */
 async function queuedCommands(sessionId: string): Promise<Set<string>> {
   return new Set((await window.wovra.bubbles(sessionId)).map((b) => b.commandId));
 }
 
-/**
- * Reads one immutable diff piece by piece. Pieces of different versions are never joined: if
- * the version moves, everything read so far is thrown away and the read starts again.
- * Null: the attempt has not produced a diff yet.
- */
 async function readWholeDiff(
   target: DiffTarget,
   superseded: () => boolean
@@ -1620,11 +2569,6 @@ async function readWholeDiff(
   throw new Error("候选在加载期间持续变化，已丢弃读到的内容，请稍后重试");
 }
 
-/**
- * Loads one graph's detail, and again when its version moves. A graph the overview no longer
- * lists has no version to watch, so it is read again with every overview instead. A single
- * request runs at a time; changes that arrive meanwhile collapse into one follow-up request.
- */
 function useGraphDetail(
   id: string | null,
   live: GraphSummary | undefined,
@@ -1660,278 +2604,4 @@ function useGraphDetail(
   }, [id, key, retry, onStatus]);
 
   return detail && detail.id === id ? detail : null;
-}
-
-function BuddiesPanel({
-  overview,
-  buddyId,
-  onSelect,
-  timeline,
-  pendingProposals,
-  leftTab,
-  onLeftTab,
-  fleet,
-  fleetError,
-  onRefreshFleet,
-  projects,
-  sessions,
-  activeSessionId,
-  onSelectSession,
-  onAddProject,
-  onCreateSession,
-  onToggleSensitivity,
-  providers,
-  aliases,
-  presence,
-  onReloadProviders,
-  onProviders,
-  onStatus,
-}: {
-  overview: M1Overview;
-  buddyId: string;
-  onSelect: (id: string) => void;
-  timeline: Timeline;
-  pendingProposals: number;
-  leftTab: "buddies" | "accounts" | "devices" | "fleet";
-  onLeftTab: (tab: "buddies" | "accounts" | "devices" | "fleet") => void;
-  fleet: M3FleetStatus | null;
-  fleetError: string | null;
-  onRefreshFleet: () => Promise<M3FleetStatus | null>;
-  projects: V2Project[];
-  sessions: V2Session[];
-  activeSessionId: string;
-  onSelectSession: (sessionId: string) => void;
-  onAddProject: () => void;
-  onCreateSession: (projectId: string) => void;
-  onToggleSensitivity: (project: V2Project) => void;
-  providers: V2ProviderStatus[];
-  aliases: V2RuntimeCatalog["aliases"];
-  presence: V2PresenceStatus | null;
-  onReloadProviders: () => Promise<void>;
-  onProviders: (changed: V2ProviderStatus[]) => void;
-  onStatus: (text: string) => void;
-}) {
-  const [m2PendingCount, setM2PendingCount] = useState(0);
-  const m3ModeAlert =
-    fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed";
-  const authedCount = providers.filter((p) => p.authenticated).length;
-  const { codex } = overview;
-  const scrub = async () => {
-    try {
-      const clean = await window.wovra.scrub();
-      await timeline.refreshAux();
-      onStatus(`Replica WAL 清理: ${clean ? "已截断归零" : "仍有读占用，尚未完成"}`);
-    } catch (err) {
-      onStatus(`Replica WAL 清理失败: ${errorText(err)}`);
-    }
-  };
-
-  return (
-    <div className="left-sidebar">
-      <div className="side-nav" role="tablist" aria-label="左侧栏切换">
-        <button
-          role="tab"
-          aria-selected={leftTab === "buddies"}
-          data-left-tab="buddies"
-          className={leftTab === "buddies" ? "active" : ""}
-          onClick={() => onLeftTab("buddies")}
-        >
-          <span className="tab-label">工作区</span>
-        </button>
-        <button
-          role="tab"
-          aria-selected={leftTab === "accounts"}
-          data-left-tab="accounts"
-          className={leftTab === "accounts" ? "active" : ""}
-          title="订阅账号、额度与模型别名"
-          onClick={() => onLeftTab("accounts")}
-        >
-          <span className="tab-label">账号</span>
-          {authedCount > 0 && <span className="count-badge">{authedCount}</span>}
-        </button>
-        <button
-          role="tab"
-          aria-selected={leftTab === "devices"}
-          data-left-tab="devices"
-          className={leftTab === "devices" ? "active" : ""}
-          title="设备与审批"
-          onClick={() => onLeftTab("devices")}
-        >
-          <span className="tab-label">设备</span>
-          {m2PendingCount > 0 && <span className="count-badge">{m2PendingCount}</span>}
-        </button>
-        <button
-          role="tab"
-          aria-selected={leftTab === "fleet"}
-          data-left-tab="fleet"
-          className={leftTab === "fleet" ? "active" : ""}
-          title={m3ModeAlert ? "多机与备份（Home 当前不能派发任务）" : "多机与备份"}
-          onClick={() => onLeftTab("fleet")}
-        >
-          <span className="tab-label">多机</span>
-          {m3ModeAlert && <span className="count-badge warn">!</span>}
-        </button>
-      </div>
-      {leftTab === "accounts" ? (
-        <AccountsProvidersPanel
-          providers={providers}
-          aliases={aliases}
-          presence={presence}
-          onReload={onReloadProviders}
-          onProviders={onProviders}
-          onStatus={onStatus}
-        />
-      ) : leftTab === "devices" ? (
-        <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />
-      ) : leftTab === "fleet" ? (
-        <FleetPanel
-          fleet={fleet}
-          fleetError={fleetError}
-          onRefreshFleet={onRefreshFleet}
-          onStatus={onStatus}
-        />
-      ) : (
-        <div className="scroll-pane">
-          <div className="v2-pane-header">
-            <span className="pane-title">项目与对话</span>
-            <button
-              className="ghost v2-xs-btn"
-              data-action="v2-add-project"
-              title="添加本地 Git 项目目录"
-              onClick={onAddProject}
-            >
-              + 项目
-            </button>
-          </div>
-          <div className="v2-project-tree" data-project-tree="true">
-            {projects.map((proj) => {
-              const projSessions = sessions.filter((s) => s.project_id === proj.project_id);
-              const isHigh = proj.sensitivity === "high_sensitivity";
-              return (
-                <div key={proj.project_id} className="v2-project-group" data-project-id={proj.project_id}>
-                  <div className="v2-project-row">
-                    <span className="v2-project-name" title={proj.repo_path}>
-                      {proj.name}
-                    </span>
-                    <button
-                      className={`v2-sens-chip ${isHigh ? "high" : "std"}`}
-                      title={
-                        isHigh
-                          ? "高敏隔离（禁止订阅直连，点击切为标准）"
-                          : "标准项目（顺滑订阅模式，点击切为高敏隔离）"
-                      }
-                      onClick={() => onToggleSensitivity(proj)}
-                    >
-                      {isHigh ? "高敏" : "标准"}
-                    </button>
-                    <button
-                      className="ghost v2-xs-btn"
-                      data-action={`v2-new-session-${proj.project_id}`}
-                      title={`在 ${proj.name} 中新建对话`}
-                      onClick={() => onCreateSession(proj.project_id)}
-                    >
-                      +
-                    </button>
-                  </div>
-                  <div className="v2-session-list">
-                    {projSessions.map((sess) => {
-                      const active = sess.session_id === activeSessionId;
-                      return (
-                        <button
-                          key={sess.session_id}
-                          className={`v2-session-item ${active ? "selected" : ""}`}
-                          data-session-id={sess.session_id}
-                          aria-current={active ? "true" : undefined}
-                          onClick={() => onSelectSession(sess.session_id)}
-                        >
-                          <span className={`v2-sess-dot ${sess.status}`} aria-hidden="true" />
-                          <span className="v2-sess-title">{sess.title}</span>
-                          <span className="v2-sess-engine">{sess.harness}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="pane-title">伙伴与角色</div>
-          {overview.buddies.map((b) => {
-            const persona = overview.personas.find((p) => p.id === b.persona_id);
-            return (
-              <button
-                key={b.id}
-                className={`buddy-item ${buddyId === b.id ? "selected" : ""}`}
-                aria-pressed={buddyId === b.id}
-                title={b.title}
-                onClick={() => onSelect(b.id)}
-              >
-                <span
-                  className="buddy-avatar"
-                  aria-hidden="true"
-                  style={{ "--buddy": b.accent_hex } as CSSProperties}
-                >
-                  {[...b.name.trim()][0] ?? "·"}
-                </span>
-                <span className="buddy-text">
-                  <span className="buddy-name">{b.name}</span>
-                  <span className="buddy-sub">
-                    {persona
-                      ? `${persona.name} v${persona.version} · ${persona.model_preference}`
-                      : b.title}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
-
-          <div className="pane-title">引擎适配器</div>
-          <div className="sub-card info-card">
-            <div className="kv-row">
-              <strong>{codex.engine}</strong>
-              <span className={`state-pill ${codex.available ? "ok" : "danger"}`}>
-                {codex.available ? "已就绪" : "未找到"}
-              </span>
-            </div>
-            {codex.available && codex.version && (
-              <div className="kv-row">
-                <span>版本</span>
-                <span className="kv-value">{codex.version}</span>
-              </div>
-            )}
-            <div className="kv-row">
-              <span>沙箱模式</span>
-              <span className="kv-value">{codex.sandbox_mode}</span>
-            </div>
-          </div>
-
-          <div className="pane-title">副本与扩展</div>
-          <div className="sub-card info-card">
-            <div className="kv-row">
-              <span>本地块</span>
-              <span className="kv-value">
-                {timeline.blocks.length} / {timeline.stats?.presentBlocks ?? 0}
-              </span>
-            </div>
-            <div className="kv-row">
-              <span>缺页</span>
-              <span className="kv-value">{timeline.stats?.gapCount ?? 0}</span>
-            </div>
-            <div className="kv-row">
-              <span>待审记忆提案</span>
-              <span className="kv-value">{pendingProposals}</span>
-            </div>
-            <div className="kv-row">
-              <span>声明式扩展</span>
-              <span className="kv-value">{overview.plugins.length}</span>
-            </div>
-            <button className="block" onClick={() => void scrub()}>
-              清理副本 WAL
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
 }

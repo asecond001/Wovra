@@ -546,7 +546,7 @@ impl TurnRunner {
     fn resume_gate(&self, l: &TurnLaunch, model: &str) -> Result<ResumeRecord, M1Error> {
         let (s, p) = (&l.session, &l.project);
         let status = self.providers.status(&s.harness);
-        let head = crate::v2_store::inspect_git_snapshot(&s.work_dir(p)).head_sha;
+        let head = crate::v2_store::inspect_git_head(&s.work_dir(p));
         let key = ResumeBoundaryKey {
             account_id: self.account.clone(),
             workspace_id: format!("{}/{}", self.client.workspace(), p.project_id),

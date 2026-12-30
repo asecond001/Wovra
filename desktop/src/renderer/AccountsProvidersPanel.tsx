@@ -176,7 +176,15 @@ export function AccountsProvidersPanel({
   // The result appears at the very end of the pane, where it would be cut off.
   const resolveRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    if (resolveResult) resolveRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    if (!resolveResult) return;
+    const reduced =
+      document.querySelector(".workbench")?.getAttribute("data-reduce-motion") === "true" ||
+      (typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    resolveRef.current?.scrollIntoView({
+      block: "nearest",
+      behavior: reduced ? "auto" : "smooth",
+    });
   }, [resolveResult]);
 
   const testResolve = async () => {

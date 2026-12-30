@@ -1,7 +1,15 @@
 import { useMemo, useRef, type KeyboardEvent } from "react";
 
+/** Pure check combining native `isComposing`, composition ref, and legacy `keyCode === 229`. */
+export function isImeComposing(
+  e: Pick<KeyboardEvent, "nativeEvent">,
+  composingRef: boolean
+): boolean {
+  return composingRef || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229;
+}
+
 /**
- * Tells a real Enter from the one that confirms an IME candidate. Three signals are
+ * Tells a real keystroke from one that confirms/navigates an IME candidate. Three signals are
  * combined because browsers disagree on the order of keydown and compositionend.
  */
 export function useIme(onEnd?: () => void) {
@@ -20,12 +28,9 @@ export function useIme(onEnd?: () => void) {
           ended.current?.();
         },
       },
+      isComposing: (e: KeyboardEvent) => isImeComposing(e, composing.current),
       isSubmit: (e: KeyboardEvent) =>
-        e.key === "Enter" &&
-        !e.shiftKey &&
-        !composing.current &&
-        !e.nativeEvent.isComposing &&
-        e.nativeEvent.keyCode !== 229,
+        e.key === "Enter" && !e.shiftKey && !isImeComposing(e, composing.current),
     }),
     []
   );

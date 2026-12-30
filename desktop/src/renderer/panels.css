@@ -343,7 +343,7 @@
   font: 500 12px/1.4 var(--wv-ui);
   box-shadow: none;
   cursor: pointer;
-  transition: background-color 0.12s, border-color 0.12s;
+  transition: opacity var(--dur-micro, 120ms) ease;
 }
 
 .wv .wv-btn:hover:not(:disabled) {
@@ -456,7 +456,7 @@
   color: var(--wv-fg);
   font: 400 12.5px/1.5 var(--wv-ui);
   text-overflow: ellipsis;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: opacity var(--dur-micro, 120ms) ease;
 }
 
 .wv textarea.wv-input {
@@ -583,7 +583,7 @@
   border: solid var(--wv-muted);
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(-45deg);
-  transition: transform 0.12s;
+  transition: transform var(--dur-micro, 120ms) var(--ease-out-expo, ease);
 }
 
 .wv details[open] > summary::before {
@@ -640,7 +640,7 @@
   font: 400 12px/1.45 var(--wv-ui);
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.12s, border-color 0.12s;
+  transition: opacity var(--dur-micro, 120ms) ease;
 }
 
 .wv .wv-row:hover {
@@ -740,7 +740,21 @@
 
 .wv.diff-shell > .host-note {
   flex: none;
-  margin: 10px 14px;
+  margin: 5px 10px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  max-height: 52px;
+  overflow-y: auto;
+}
+
+.wv.cm-diff-shell .diff-header {
+  padding: 6px 10px;
+  gap: 4px 8px;
+}
+
+.wv.cm-diff-shell .diff-files {
+  padding: 5px 10px;
 }
 
 .wv .diff-files {
@@ -876,8 +890,10 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 100%;
-  padding: 32px 24px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px;
   color: var(--wv-muted);
   font: 400 12.5px/1.6 var(--wv-ui);
   text-align: center;
@@ -1203,10 +1219,12 @@
 .wv .terminal-bar {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 6px 12px;
+  row-gap: 6px;
+  column-gap: 10px;
+  padding: 7px 12px;
   border-bottom: 1px solid var(--wv-line-soft);
   background: var(--wv-panel);
   color: var(--wv-fg);
@@ -1214,23 +1232,47 @@
 }
 
 .wv .wv-term-title {
+  flex: 1 1 220px;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.wv .wv-term-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .wv .wv-term-title > .wv-tag {
+  flex: 1 1 auto;
+  min-width: 0;
   display: block;
   overflow: hidden;
   font-weight: 400;
   text-overflow: ellipsis;
 }
 
-.wv .terminal-bar > .wv-actions {
-  flex: none;
-  flex-wrap: nowrap;
+.wv .terminal-bar-controls {
+  flex: 1 1 280px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.wv .terminal-bar-controls > .wv-actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .wv .terminal-out {

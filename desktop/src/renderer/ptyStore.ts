@@ -5,6 +5,12 @@ const MAX_CHARS = 64 * 1024;
 export interface PtyView {
   pty: V2PtyInfo;
   text: string;
+  /** Monotonic total characters appended since the last reset (for incremental xterm.js streaming). */
+  totalChars: number;
+  /** Incremented whenever the terminal buffer is reset or cleared. */
+  resetGen: number;
+  /** Non-null when the event stream was interrupted or reported a gap for this terminal. */
+  gapBanner: string | null;
 }
 
 interface Entry {
@@ -13,8 +19,10 @@ interface Entry {
   since: number;
   /** Said once the output that is still being read is there. */
   farewell: string | null;
-  /** Bytes shown so far. Every output event says where it begins. */
+  /** Last contiguous byte offset received without an unresolved gap. */
   end: number;
+  /** True when a gap or failed attach left missing bytes unresolved. */
+  gapDirty: boolean;
   decoder: TextDecoder;
   /** Output that arrives while the scrollback is being read. */
   waiting: { offset: number; bytes: Uint8Array }[] | null;
@@ -100,7 +108,14 @@ export class PtyStore {
 
   clear(projectId: string): void {
     const entry = this.byProject.get(projectId);
-    if (entry) this.show(entry, { text: "" });
+    if (entry) {
+      this.show(entry, {
+        text: "",
+        totalChars: 0,
+        resetGen: entry.view.resetGen + 1,
+        gapBanner: null,
+      });
+    }
   }
 
   note(projectId: string, text: string): void {
@@ -138,11 +153,25 @@ export class PtyStore {
 
   handle(ev: V2PushEvent): void {
     if (ev.kind === "stream.interrupted") {
-      for (const e of this.alive()) this.append(e, "\n[输出流已中断，正在重新连接…]\n");
+      for (const e of this.alive()) {
+        e.gapDirty = true;
+        this.show(e, { gapBanner: "实时输出流已中断，正在重新连接并校验滚动缓冲…" });
+        this.append(e, "\n[输出流已中断，正在重新连接…]\n");
+      }
+    } else if (ev.kind === "stream.ready") {
+      // Only clear gap banners after resyncing scrollback succeeds cleanly.
+      if (this.alive().some((e) => e.gapDirty || e.view.gapBanner !== null)) {
+        void this.sync().catch(() => undefined);
+      }
     } else if (ev.kind === "stream.gap") {
       const why =
         ev.payload.reason === "instance_changed" ? "wovrad 已重启" : "有一段输出没有收到";
-      for (const e of this.alive()) this.append(e, `\n[${why}，正在重新读取]\n`);
+      for (const e of this.alive()) {
+        e.gapDirty = true;
+        // Never claim "已自动重同步" until `list` + `attach` actually succeed without loss (P2 #12).
+        this.show(e, { gapBanner: `${why}，正在重同步终端缓冲…` });
+        this.append(e, `\n[${why}，正在重新读取]\n`);
+      }
       void this.sync().catch(() => undefined);
     } else if (ev.kind === "pty.output" || ev.kind === "pty.exit") {
       // Also one that is not known here yet: its start or the list may still be on the way.
@@ -163,11 +192,19 @@ export class PtyStore {
   }
 
   private add(projectId: string, pty: V2PtyInfo, text: string): Entry {
+    const prevGen = this.byProject.get(projectId)?.view.resetGen ?? 0;
     const entry: Entry = {
-      view: { pty: this.current(pty), text },
+      view: {
+        pty: this.current(pty),
+        text,
+        totalChars: text.length,
+        resetGen: prevGen + 1,
+        gapBanner: null,
+      },
       since: ++this.clock,
       farewell: null,
       end: 0,
+      gapDirty: false,
       decoder: new TextDecoder(),
       waiting: null,
     };
@@ -210,30 +247,65 @@ export class PtyStore {
   ): Promise<void> {
     if (entry.waiting) return;
     const waiting = (entry.waiting = first ? [first] : []);
+    let attachSucceeded = false;
     try {
       const got = await this.deps.attach(entry.view.pty.pty_id, projectId);
       if (this.byProject.get(projectId) !== entry) return;
+      attachSucceeded = true;
       const scrollback = decodeBase64(got.scrollback_b64);
       const from = got.end_offset - scrollback.length;
       const missing = from > entry.end;
       if (got.end_offset > entry.end) {
         if (missing) {
+          // Scrollback ring overtook `entry.end`: rebuild cleanly from snapshot with bumped resetGen
+          // so xterm never mixes fragmented pre-gap/post-gap lines (P2 #6).
           entry.decoder = new TextDecoder();
-          this.append(entry, "\n[更早的输出已不可用]\n");
+          const rebuilt = `[更早的输出已不可用]\n${entry.decoder.decode(scrollback, { stream: true })}`.slice(
+            -MAX_CHARS
+          );
+          entry.end = got.end_offset;
+          this.show(entry, {
+            text: rebuilt,
+            totalChars: rebuilt.length,
+            resetGen: entry.view.resetGen + 1,
+          });
+        } else {
+          const fresh = scrollback.subarray(Math.max(0, entry.end - from));
+          entry.end = got.end_offset;
+          this.append(entry, entry.decoder.decode(fresh, { stream: true }));
         }
-        const fresh = scrollback.subarray(Math.max(0, entry.end - from));
-        entry.end = got.end_offset;
-        this.append(entry, entry.decoder.decode(fresh, { stream: true }));
       }
       if (!got.pty.alive) this.ended.add(got.pty.pty_id);
-      this.show(entry, { pty: this.current(got.pty) });
+      entry.gapDirty = missing;
+      this.show(entry, {
+        pty: this.current(got.pty),
+        gapBanner: missing ? "更早的终端输出已不可用，以下为最新缓冲" : null,
+      });
     } catch {
-      // It ended meanwhile, which its exit event or the next sync says.
+      // P2 #6: Preserve explicit gap state, last contiguous offset `entry.end`, AND the contiguous
+      // prefix `TextDecoder` (do NOT reset `entry.decoder`, because `entry.end` did not move and
+      // any leading byte of a split UTF-8 character at `entry.end` still belongs to the next sync!).
+      entry.gapDirty = true;
+      if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
+        this.show(entry, { gapBanner: "终端滚动缓冲同步失败，存在未补齐的输出缺口" });
+      }
     }
     entry.waiting = null;
     for (const w of waiting) {
-      // Still a hole: show what there is rather than ask forever.
-      if (w.offset > entry.end) entry.end = w.offset;
+      if (w.offset > entry.end) {
+        // P2 #6: NEVER render an out-of-order chunk past `entry.end` (prevents `acbc` duplication),
+        // and preserve `entry.decoder` so split multi-byte UTF-8 chars at `entry.end` decode intact
+        // once resync backfills the missing bytes!
+        entry.gapDirty = true;
+        if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
+          this.show(entry, {
+            gapBanner: attachSucceeded
+              ? "检测到终端输出缺口，部分输出未能补齐"
+              : "终端滚动缓冲同步失败，存在未补齐的输出缺口",
+          });
+        }
+        continue;
+      }
       this.output(projectId, entry, w.offset, w.bytes);
     }
     if (entry.farewell !== null) {
@@ -243,7 +315,12 @@ export class PtyStore {
   }
 
   private append(entry: Entry, text: string): void {
-    if (text) this.show(entry, { text: (entry.view.text + text).slice(-MAX_CHARS) });
+    if (text) {
+      this.show(entry, {
+        text: (entry.view.text + text).slice(-MAX_CHARS),
+        totalChars: entry.view.totalChars + text.length,
+      });
+    }
   }
 
   private show(entry: Entry, change: Partial<PtyView>): void {

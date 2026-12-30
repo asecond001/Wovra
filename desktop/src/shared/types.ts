@@ -521,6 +521,8 @@ export interface TerminalOutput {
   exit_code: number;
   stdout: string;
   stderr: string;
+  /** Canonical execution directory returned by `v2.terminal.exec` for worktree scope verification. */
+  work_dir?: string;
 }
 
 export interface LargeDiffSample {
@@ -908,6 +910,8 @@ export interface V2Project {
   archived: boolean;
   /** Raised by every change. */
   version: number;
+  /** Raised whenever security policy changes (sensitivity, subscription mode, archive). */
+  policy_version?: number;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -917,10 +921,24 @@ export interface V2GitSnapshot {
   git_root: string | null;
   branch: string | null;
   head_sha: string | null;
+  /** True when the repo is initialized with zero commits yet (distinct from HEAD read failure). */
+  unborn_head?: boolean;
   repo_identity: string | null;
+  /** True iff `git status` inspection succeeded cleanly. */
+  status_ok?: boolean;
+  /** Explicit error when `status_ok === false` (never silently dropped to empty arrays). */
+  status_error?: string | null;
+  /** Cryptographic fingerprint of HEAD + status + staged/unstaged diffs for snapshot drift checks. */
+  status_digest?: string | null;
   status_short: string[];
   diff_stat: string;
   changed_files: string[];
+  /** Untracked file paths (capped at 200; exact pre-truncation count in `total_untracked_count`). */
+  untracked_files?: string[];
+  total_changed_count?: number;
+  total_untracked_count?: number;
+  /** True when status output exceeded the 200-entry cap. */
+  truncated?: boolean;
 }
 
 export interface V2Session {
@@ -1320,8 +1338,8 @@ export interface WovraBridge {
     approvalBinding?: ApprovalBinding
   ): Promise<IntegrationDetail>;
   m1SampleLargeDiff(lines?: number): Promise<LargeDiffSample>;
-  /** Runs in the directory of `projectId`, or in the workspace without one. */
-  m1ExecTerminal(command: string, projectId?: string): Promise<TerminalOutput>;
+  /** Runs in the directory of `projectId` (or session's validated worktree when `sessionId` is provided). */
+  m1ExecTerminal(command: string, projectId?: string, sessionId?: string): Promise<TerminalOutput>;
 
   // Fixed M2 mobile follow-up methods (Home pairing, device revocation, online approvals)
   m2HomeStatus(): Promise<M2HomeStatus>;
@@ -1363,7 +1381,10 @@ export interface WovraBridge {
   v2AddProject(input: V2AddProjectInput): Promise<{ project: V2Project; sessions: V2Session[] }>;
   v2UpdateProject(input: V2UpdateProjectInput): Promise<{ project: V2Project; cancelled_messages: number }>;
   v2RemoveProject(projectId: string): Promise<{ project_id: string; removed: boolean }>;
-  v2ProjectGitStatus(projectId: string): Promise<{ project_id: string; git: V2GitSnapshot }>;
+  v2ProjectGitStatus(
+    projectId: string,
+    sessionId?: string
+  ): Promise<{ project_id: string; work_dir?: string; git: V2GitSnapshot }>;
 
   v2ListSessions(projectId?: string, includeArchived?: boolean): Promise<{ sessions: V2Session[] }>;
   v2CreateSession(input: V2CreateSessionInput): Promise<{ session: V2Session }>;

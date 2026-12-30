@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import type { ThemeConfig } from "../shared/types";
+import { motionVars, resolveReduceMotion } from "./motion";
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
 const FONT = /^[\p{L}\p{N}\s,'"._-]{1,300}$/u;
@@ -106,8 +107,12 @@ const BUILTIN: Pick<ThemeConfig, "mode" | "reduce_motion" | "fonts" | "tokens"> 
  * (surfaces, soft accents, shadows) are all derived from the theme's own tokens, so a custom
  * theme needs nothing extra. Host controls (`.host-*`) read none of them.
  */
-export function themeStyle(theme: ThemeConfig | null): CSSProperties {
+export function themeStyle(
+  theme: ThemeConfig | null,
+  osPrefersReduced = false
+): CSSProperties {
   const { tokens: t, fonts, mode, reduce_motion } = theme ?? BUILTIN;
+  const reduced = resolveReduceMotion(reduce_motion, osPrefersReduced);
   const light = luminance(t.bg_panel) > luminance(t.fg_primary);
   const strong = mode === "high-contrast";
   const { fill, ink } = solid(t.accent);
@@ -176,7 +181,7 @@ export function themeStyle(theme: ThemeConfig | null): CSSProperties {
     "--font-ui": fonts.ui,
     "--font-code": fonts.code,
     "--font-term": fonts.terminal,
-    "--motion": reduce_motion ? "0ms" : "140ms",
+    ...motionVars(reduced),
     ...Object.fromEntries(states),
   } as CSSProperties;
 }
