@@ -28,7 +28,7 @@ use wovra_m1::{
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
-const FILE_NAME: &str = "workbench_v2.db";
+pub(crate) const FILE_NAME: &str = "workbench_v2.db";
 const SCHEMA_VERSION: i64 = 4;
 
 const HANDOFF_TABLE: &str = "
@@ -615,6 +615,47 @@ pub struct UpdateSessionInput {
     pub touch_turn: bool,
 }
 
+/// Alias, engine, model, effort and description of what every database starts with.
+pub(crate) const DEFAULT_ALIASES: &[(&str, &str, &str, Option<&str>, &str)] = &[
+    ("neon", "antigravity", "gemini-4-neon-high", Some("high"), "Google Antigravity Gemini Neon (High)"),
+    (
+        "neon-xhigh",
+        "antigravity",
+        "gemini-4-neon-xhigh",
+        Some("xhigh"),
+        "Google Antigravity Gemini Neon (XHigh)",
+    ),
+    ("helium", "antigravity", "gemini-helium-high", Some("high"), "Google Antigravity Gemini Helium (High)"),
+    (
+        "carbon",
+        "antigravity",
+        "gemini-4-carbon-high",
+        Some("high"),
+        "Google Antigravity Gemini Carbon (High)",
+    ),
+    (
+        "hydrogen",
+        "antigravity",
+        "gemini-4-hydrogen-high",
+        Some("high"),
+        "Google Antigravity Gemini Hydrogen (High)",
+    ),
+    (
+        "orchestrator",
+        "antigravity",
+        "gemini-pro-orchestrator-neon",
+        Some("high"),
+        "Google Antigravity Orchestrator (Neon)",
+    ),
+    ("astra", "codex", "gpt-6.3-astra", Some("high"), "Codex GPT-6.3-Astra"),
+    ("codex", "codex", "gpt-5.4", Some("high"), "Codex GPT-5.4"),
+    ("opus", "claude", "claude-opus-4-1", Some("high"), "Claude Code Opus"),
+    ("sonnet", "claude", "claude-sonnet-4-5", Some("medium"), "Claude Code Sonnet"),
+];
+
+/// The first conversation of a new database.
+const DEFAULT_TITLE: &str = "主对话";
+
 pub struct V2Store {
     conn: Mutex<Connection>,
 }
@@ -631,70 +672,6 @@ fn conflict(what: impl std::fmt::Display) -> M1Error {
         ErrorCode::VersionConflict,
         format!("{CONFLICT}: {what} was changed meanwhile; read it again and retry"),
     )
-}
-
-/// Whether the shared database of the first builds belongs to `binding` for certain: no other
-/// binding ever had a role under this state root, and its default project is this workspace.
-fn legacy_is_ours(
-    state_root: &Path,
-    binding: &RoleBinding<'_>,
-    legacy: &Connection,
-    workspace_dir: Option<&Path>,
-) -> Result<bool, M1Error> {
-    let own_record = binding.role_record(state_root);
-    let mut own = false;
-    for entry in fs::read_dir(state_root.join("roles"))? {
-        let path = entry?.path();
-        if path.to_string_lossy().ends_with(".role.json") {
-            if path.file_name() != own_record.file_name() {
-                return Ok(false);
-            }
-            own = true;
-        }
-    }
-    let path: Option<String> = legacy
-        .query_row("SELECT repo_path FROM v2_projects WHERE project_id = 'proj-default'", [], |r| r.get(0))
-        .optional()?;
-    let here = workspace_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
-    Ok(own && path.is_some() && path.map(PathBuf::from) == here)
-}
-
-/// Moves the shared database into `target` if it is this binding's. Otherwise it stays where it
-/// is and nothing of it is used.
-fn adopt_legacy(
-    state_root: &Path,
-    binding: &RoleBinding<'_>,
-    workspace_dir: Option<&Path>,
-    target: &Path,
-) -> Result<(), M1Error> {
-    let shared = state_root.join(FILE_NAME);
-    if target.exists() || !shared.is_file() {
-        return Ok(());
-    }
-    let legacy = Connection::open(&shared)?;
-    legacy.busy_timeout(Duration::from_secs(5))?;
-    if !legacy_is_ours(state_root, binding, &legacy, workspace_dir)? {
-        eprintln!(
-            "wovrad: {} was shared by several workspaces and cannot be assigned to one; it is left untouched and not used",
-            shared.display()
-        );
-        return Ok(());
-    }
-    // A complete copy first, then its final name: an interruption leaves the original.
-    let copy = target.with_extension("db.migrating");
-    let _ = fs::remove_file(&copy);
-    legacy.execute("VACUUM INTO ?1", [copy.display().to_string()])?;
-    drop(legacy);
-    fs::rename(&copy, target)?;
-    for suffix in ["", "-wal", "-shm"] {
-        let old = state_root.join(format!("{FILE_NAME}{suffix}"));
-        if suffix.is_empty() {
-            fs::rename(&old, state_root.join(format!("{FILE_NAME}.migrated")))?;
-        } else {
-            let _ = fs::remove_file(&old);
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M1Error> {
@@ -812,10 +789,50 @@ impl V2Store {
         workspace_dir: Option<&Path>,
     ) -> Result<Self, M1Error> {
         let root = ensure_private_dir(state_root)?;
-        ensure_private_dir(&root.join("workbench"))?;
-        let dir = ensure_private_dir(&binding.workbench_dir(&root))?;
-        adopt_legacy(&root, binding, workspace_dir, &dir.join(FILE_NAME))?;
-        Self::open(&dir, workspace_dir)
+        Self::open(&crate::shared_sessions::prepare(&root, binding)?, workspace_dir)
+    }
+
+    /// Whether the projects and conversations are certainly none, or what `open` creates for the
+    /// workspace `dir` and nobody has changed since.
+    pub(crate) fn is_untouched(conn: &Connection, dir: &Path) -> Result<bool, M1Error> {
+        let p = default_project(dir);
+        Ok(conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM main.v2_session_turns)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_session_switches)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_session_history)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_handoff_packets)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_approvals)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_imported_turns)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_imported_blocks)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_imported_history)
+                AND (SELECT COUNT(*) FROM main.v2_projects) = (SELECT COUNT(*) FROM main.v2_sessions)
+                AND (SELECT COUNT(*) FROM main.v2_projects) <= 1
+                AND NOT EXISTS (SELECT 1 FROM main.v2_projects WHERE NOT (
+                      project_id = ?1 AND name = ?2 AND repo_path = ?3 AND sensitivity = ?4
+                      AND subscription_mode = ?5 AND default_harness = ?6 AND default_model IS ?7
+                      AND default_effort IS ?8 AND sort_order = 0 AND collapsed = 0 AND archived = 0
+                      AND updated_at_ms = created_at_ms AND version = 1 AND policy_version = 1))
+                AND NOT EXISTS (SELECT 1 FROM main.v2_sessions WHERE NOT (
+                      session_id = 'main' AND project_id = ?1 AND title = ?9 AND harness = ?6
+                      AND model IS ?7 AND effort IS ?8 AND worktree_path IS NULL AND status = 'idle'
+                      AND imported_from IS NULL AND external_session_id IS NULL
+                      AND import_idempotency_key IS NULL AND import_revision = 0 AND archived = 0
+                      AND updated_at_ms = created_at_ms AND last_turn_at_ms IS NULL
+                      AND version = 1 AND runtime_version = 0
+                      AND branch_name IS (SELECT default_branch FROM main.v2_projects)))",
+            params![
+                p.project_id,
+                p.name,
+                p.repo_path,
+                sensitivity_to_str(p.sensitivity),
+                sub_mode_to_str(p.subscription_mode),
+                p.harness,
+                p.model,
+                p.effort,
+                DEFAULT_TITLE,
+            ],
+            |r| r.get(0),
+        )?)
     }
 
     /// Opens the database in `dir`, which belongs to one binding alone.
@@ -865,56 +882,8 @@ impl V2Store {
 
     fn seed_default_aliases(&self) -> Result<(), M1Error> {
         let now = now_wall_ms();
-        let defaults: &[(&str, &str, &str, Option<&str>, &str)] = &[
-            (
-                "neon",
-                "antigravity",
-                "gemini-4-neon-high",
-                Some("high"),
-                "Google Antigravity Gemini Neon (High)",
-            ),
-            (
-                "neon-xhigh",
-                "antigravity",
-                "gemini-4-neon-xhigh",
-                Some("xhigh"),
-                "Google Antigravity Gemini Neon (XHigh)",
-            ),
-            (
-                "helium",
-                "antigravity",
-                "gemini-helium-high",
-                Some("high"),
-                "Google Antigravity Gemini Helium (High)",
-            ),
-            (
-                "carbon",
-                "antigravity",
-                "gemini-4-carbon-high",
-                Some("high"),
-                "Google Antigravity Gemini Carbon (High)",
-            ),
-            (
-                "hydrogen",
-                "antigravity",
-                "gemini-4-hydrogen-high",
-                Some("high"),
-                "Google Antigravity Gemini Hydrogen (High)",
-            ),
-            (
-                "orchestrator",
-                "antigravity",
-                "gemini-pro-orchestrator-neon",
-                Some("high"),
-                "Google Antigravity Orchestrator (Neon)",
-            ),
-            ("astra", "codex", "gpt-6.3-astra", Some("high"), "Codex GPT-6.3-Astra"),
-            ("codex", "codex", "gpt-5.4", Some("high"), "Codex GPT-5.4"),
-            ("opus", "claude", "claude-opus-4-1", Some("high"), "Claude Code Opus"),
-            ("sonnet", "claude", "claude-sonnet-4-5", Some("medium"), "Claude Code Sonnet"),
-        ];
         let conn = self.db();
-        for (alias, harness, model_id, effort, desc) in defaults {
+        for (alias, harness, model_id, effort, desc) in DEFAULT_ALIASES {
             conn.execute(
                 "INSERT OR IGNORE INTO v2_model_aliases
                  (alias, harness, model_id, effort, description, builtin, updated_at_ms)
@@ -928,16 +897,7 @@ impl V2Store {
     fn ensure_default_project_and_session(&self, ws_dir: &Path) -> Result<(), M1Error> {
         let canon = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
         let snap = inspect_git_summary(&canon);
-        let project = ProjectSeed {
-            project_id: "proj-default".to_owned(),
-            name: dir_name(&canon, "Default Workspace"),
-            repo_path: canon.display().to_string(),
-            sensitivity: WorkspaceSensitivity::Standard,
-            subscription_mode: SubscriptionMode::SmoothAttended,
-            harness: "antigravity".to_owned(),
-            model: Some("gemini-4-neon-high".to_owned()),
-            effort: Some("high".to_owned()),
-        };
+        let project = default_project(&canon);
         self.write(|tx| {
             let count: i64 = tx.query_row("SELECT COUNT(*) FROM v2_projects", [], |r| r.get(0))?;
             if count > 0 {
@@ -945,7 +905,7 @@ impl V2Store {
             }
             // `main` keeps the timelines of earlier versions attached, unless the user deleted it.
             let id = if session_id_used(tx, "main")? { new_session_id() } else { "main".to_owned() };
-            insert_project(tx, &project, &snap, &id, "主对话")
+            insert_project(tx, &project, &snap, &id, DEFAULT_TITLE)
         })
     }
 
@@ -2534,6 +2494,20 @@ pub(crate) struct ProjectSeed {
     pub effort: Option<String>,
 }
 
+/// What `open` creates for a workspace.
+fn default_project(canon: &Path) -> ProjectSeed {
+    ProjectSeed {
+        project_id: "proj-default".to_owned(),
+        name: dir_name(canon, "Default Workspace"),
+        repo_path: canon.display().to_string(),
+        sensitivity: WorkspaceSensitivity::Standard,
+        subscription_mode: SubscriptionMode::SmoothAttended,
+        harness: "antigravity".to_owned(),
+        model: Some("gemini-4-neon-high".to_owned()),
+        effort: Some("high".to_owned()),
+    }
+}
+
 /// A project never exists without a conversation, so both are written here.
 pub(crate) fn insert_project(
     tx: &Transaction<'_>,
@@ -3599,7 +3573,7 @@ mod tests {
         for (i, (account, workspace)) in bindings.iter().enumerate() {
             let db = tmp.path().join(format!("replica-{i}.db"));
             let binding = RoleBinding { account, workspace, replica_path: &db, remote_identity: None };
-            RoleGuard::claim(&root, &binding, Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep();
+            RoleGuard::claim(&root, &binding, Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep().unwrap();
             let dir = repo(&tmp.path().join(format!("marker-{i}")));
             let s = V2Store::open_bound(&root, &binding, Some(&dir)).unwrap();
             // Each binding gets its own default project, whoever came first.
@@ -3670,22 +3644,17 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_database_goes_only_to_the_binding_it_certainly_belongs_to() {
+    fn the_shared_database_is_brought_up_to_date_when_it_is_taken_over() {
         let tmp = tempfile::tempdir().unwrap();
-        let (dir, other) = (repo(&tmp.path().join("p")), repo(&tmp.path().join("q")));
+        let dir = repo(&tmp.path().join("p"));
         let db = tmp.path().join("replica.db");
-        let bind =
-            |account| RoleBinding { account, workspace: "w1", replica_path: &db, remote_identity: None };
-        let claim = |root: &Path, account| {
-            RoleGuard::claim(root, &bind(account), Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep();
-        };
-
-        // One binding, same workspace: it is taken over, and cleaned up on the way.
+        let alice =
+            RoleBinding { account: "alice", workspace: "w1", replica_path: &db, remote_identity: None };
         let root = tmp.path().join("one");
         private(&root);
         legacy(&root, &dir);
-        claim(&root, "alice");
-        let s = V2Store::open_bound(&root, &bind("alice"), Some(&dir)).unwrap();
+        crate::shared_sessions::adopt(&root, &alice, Some(&dir)).unwrap();
+        let s = V2Store::open_bound(&root, &alice, Some(&dir)).unwrap();
         assert_eq!(s.get_project("proj-default").unwrap().name, "P");
         assert_eq!(s.get_session("main").unwrap().runtime_version, 2, "an engine had been chosen");
         assert_eq!(s.handoff_state("hf-1").unwrap(), Some(HandoffState::Superseded));
@@ -3693,23 +3662,6 @@ mod tests {
         assert!(s.get_handoff_packet("hf-orphan").is_err());
         let e = s.create_session(new_session("proj-default", Some("sess-gone"))).unwrap_err();
         assert!(e.message().contains("ERR_SESSION_ID_USED"));
-        assert!(!root.join(FILE_NAME).exists() && root.join(format!("{FILE_NAME}.migrated")).exists());
-
-        // A second binding has been here, or the workspace is another one: nobody gets it.
-        for (name, accounts, workspace) in
-            [("two", &["alice", "bob"][..], &dir), ("moved", &["alice"][..], &other)]
-        {
-            let root = tmp.path().join(name);
-            private(&root);
-            legacy(&root, &dir);
-            accounts.iter().for_each(|a| claim(&root, a));
-            for a in accounts {
-                let s = V2Store::open_bound(&root, &bind(a), Some(workspace)).unwrap();
-                assert_ne!(s.get_project("proj-default").unwrap().name, "P", "{name}/{a}");
-                assert!(s.get_handoff_packet("hf-2").is_err());
-            }
-            assert!(root.join(FILE_NAME).exists(), "{name}: left where it was");
-        }
     }
 
     #[test]

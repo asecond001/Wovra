@@ -2055,7 +2055,7 @@ mod tests {
         let open = |account: &str, workspace: &str| {
             let db = w.path(&format!("{account}-{workspace}.db"));
             let binding = RoleBinding { account, workspace, replica_path: &db, remote_identity: None };
-            RoleGuard::claim(&root, &binding, Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep();
+            RoleGuard::claim(&root, &binding, Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep().unwrap();
             V2Store::open_bound(&root, &binding, Some(&w.path("home"))).unwrap()
         };
         let stores = [open("alice", "w1"), open("alice", "w2"), open("bob", "w1")];

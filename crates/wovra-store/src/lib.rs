@@ -51,7 +51,7 @@ pub use private::{
 };
 pub use queue::WriteQueue;
 pub use replica::{
-    CachedApproval, CachedApprovalV2, CachedObject, DeviceState, OfflineGrant, Owner, Page,
+    CachedApproval, CachedApprovalV2, CachedObject, DeviceState, HomeLineage, OfflineGrant, Owner, Page,
     REPLICA_SCHEMA_VERSION, ReplicaBinding, ReplicaDb, ReplicaOrigin, SessionPolicyRow, SessionStats, SqlTx,
     TaskProjection, home_lineage, replica_origin,
 };
@@ -213,6 +213,16 @@ pub(crate) fn open_readonly(path: &Path, version: i64) -> Result<Connection> {
         v if v == version => Ok(conn),
         v => Err(StoreError::Corrupt(format!("unexpected schema version {v} in read-only replica"))),
     }
+}
+
+/// Whether a Home that is restored can be called that.
+pub(crate) fn check_home_id(id: &str) -> Result<()> {
+    if wovra_protocol::is_home_id(id) {
+        return Ok(());
+    }
+    Err(StoreError::Corrupt(
+        "ERR_HOME_ID_INVALID: no device can connect to a Home of that name; use 1 to 64 of the characters A-Z a-z 0-9 - _ . : / #".into(),
+    ))
 }
 
 /// Moves the WAL into the database and truncates it. Erased rows are zeroed in the

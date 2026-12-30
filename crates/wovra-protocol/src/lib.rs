@@ -20,7 +20,7 @@ pub const DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wovr
 pub use codec::*;
 pub use feature::*;
 pub use feed::Feed;
-pub use validate::{ProtocolError, validate_relative_path};
+pub use validate::{ProtocolError, is_home_id, validate_relative_path};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MAX_FRAME: usize = 1024 * 1024;

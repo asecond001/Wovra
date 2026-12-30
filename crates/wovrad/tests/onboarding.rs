@@ -166,6 +166,17 @@ impl World {
 
     async fn launch(&self, l: Launch<'_>) -> Running {
         let sock = self.path(&format!("{}.sock", l.name));
+        let state = DaemonState::open(self.config(l)).unwrap();
+        state.resume_turns().unwrap();
+        let listener = LocalListener::bind(&sock).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(serve_listener(listener, Arc::clone(&state), stopped));
+        let client = UnixStream::connect(&sock).await.unwrap();
+        Running { state, client, stop, server, next: 1 }
+    }
+
+    fn config(&self, l: Launch<'_>) -> DaemonConfig {
+        let sock = self.path(&format!("{}.sock", l.name));
         let _ = fs::remove_file(&sock);
         let project = self.path("project");
         fs::create_dir_all(project.join(".wovra")).unwrap();
@@ -190,13 +201,7 @@ impl World {
             user_home: Some(self.path("user")),
             cloud: Arc::clone(&self.cloud),
         });
-        let state = DaemonState::open(cfg).unwrap();
-        state.resume_turns().unwrap();
-        let listener = LocalListener::bind(&sock).unwrap();
-        let (stop, stopped) = oneshot::channel();
-        let server = tokio::spawn(serve_listener(listener, Arc::clone(&state), stopped));
-        let client = UnixStream::connect(&sock).await.unwrap();
-        Running { state, client, stop, server, next: 1 }
+        cfg
     }
 
     /// Whether `needle` is in any file below the directory of this world.
@@ -1664,6 +1669,85 @@ async fn a_cloud_home_is_not_asked_where_another_home_decides() {
     d.stop().await;
 }
 
+/// Both are the account "local" and the workspace "w1", as every machine is at first.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_machines_with_the_same_names_stay_home_and_replica() {
+    for mode in [DaemonRoleMode::EmbeddedHome, DaemonRoleMode::StandaloneHomeService] {
+        let w = World::new(None);
+        let at_home = || Launch { mode: Some(mode), ..Default::default() };
+        let mut a = w.launch(at_home()).await;
+        a.ok("v2.onboarding.skip_local", json!({})).await;
+        let named = a.ok("m2.home.status", json!({})).await["home_id"].clone();
+        a.ok("m2.home.start", json!({})).await;
+        let st = a.ok("v2.home.status", json!({})).await["home"].clone();
+        assert_eq!(st["home_id"], named, "it was named before it was started");
+        let identity = pair_directly(&mut a, "Second Mac", "second-mac").await;
+        let file = w.path("identity.json");
+        fs::write(&file, serde_json::to_vec(&identity).unwrap()).unwrap();
+
+        let replica = |mode| Launch { mode, identity: Some(file.clone()), ..REPLICA };
+        let mut b = w.launch(replica(REPLICA.mode)).await;
+        assert_eq!(b.ok("m2.home.status", json!({})).await["home_id"], Value::Null, "it is no Home");
+        b.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+        let target = json!({
+            "device_id": "home-mac", "lan_addr": st["sync_addr"], "home_cert_fp": st["home_cert_fp"],
+        });
+        b.ok(SET, json!({ "home_mode": "remote_self_hosted_home", "remote": target })).await;
+        // Then it starts again, with and without naming its mode, and goes on every time.
+        for (i, again) in [None, Some(REPLICA.mode), Some(None)].into_iter().enumerate() {
+            if let Some(mode) = again {
+                b.stop().await;
+                b = w.launch(replica(mode)).await;
+            }
+            b.home("connected", |s| s["remote"]["link"]["state"] == "connected").await;
+            let text = format!("text {i}");
+            let rt = a.state.m2_home_runtime_for_test().await.unwrap();
+            rt.submit_as_operator(&format!("task-{i}"), "main", &text).unwrap();
+            let client = b.state.desktop_client_for_test();
+            let arrived = || client.page("main", None, 20).unwrap().blocks.iter().any(|b| b.text == text);
+            for _ in 0..200 {
+                if arrived() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(arrived(), "{mode} {i}: it does not go on");
+            let from = wovra_store::replica_origin(&w.path("b.db")).unwrap().unwrap().home_id;
+            assert_eq!(json!(from), named);
+        }
+        b.stop().await;
+        // The Home is the same one after a restart.
+        a.stop().await;
+        let mut a = w.launch(at_home()).await;
+        a.ok("m2.home.start", json!({})).await;
+        assert_eq!(a.ok("m2.home.status", json!({})).await["home_id"], named);
+        a.stop().await;
+
+        let refused = |l: Launch<'_>| {
+            let e = DaemonState::open(w.config(l)).err().expect("it was opened").to_string();
+            assert!(e.contains("ERR_ROLE_MODE_CONFLICT"), "{e}");
+        };
+        // The Home does not become a replica, also not if the record of its role is lost.
+        refused(Launch { mode: REPLICA.mode, ..Default::default() });
+        for e in fs::read_dir(w.path("state").join("roles")).unwrap().flatten() {
+            if e.path().extension().is_some_and(|x| x == "json") {
+                fs::remove_file(e.path()).unwrap();
+            }
+        }
+        refused(Launch { mode: REPLICA.mode, ..Default::default() });
+        // Nor does its data become that of a new Home.
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::copy(w.path(&format!("a.db{suffix}")), w.path(&format!("c.db{suffix}")));
+        }
+        refused(Launch { name: "c", state_dir: "s3", mode: Some(mode), identity: None, workspace: "w1" });
+        refused(Launch { name: "c", state_dir: "s3", mode: Some(mode), identity: None, workspace: "w1" });
+        // Named again, it is the Home it was.
+        let mut a = w.launch(at_home()).await;
+        assert_eq!(a.ok("m2.home.status", json!({})).await["home_id"], named);
+        a.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn of_many_changes_only_the_last_connection_is_left() {
     let (_relay, url) = start_relay().await;
@@ -2602,6 +2686,25 @@ async fn what_is_left_of_a_revocation_after_a_reset_does_not_use_the_relay_from_
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(calls.load(SeqCst), before, "the relay was contacted");
     assert_ne!(relay.home_state(&route), RelayState::Active);
+    // It runs, and says that it does so without the relay in the settings.
+    let says = |st: &Value, running: bool, connection: &str, error: Value| {
+        assert_eq!(st["home"]["running"], running, "{st}");
+        assert_eq!((&st["connection_state"], &st["error"]), (&json!(connection), &error), "{st}");
+    };
+    let status = "v2.home.status";
+    let st = d.ok(status, json!({})).await;
+    says(&st, true, "relay_unconfigured", json!("ERR_RELAY_NOT_IN_USE"));
+    d.ok("m2.home.stop", json!({})).await;
+    says(&d.ok(status, json!({})).await, false, "relay_error", json!("ERR_HOME_NOT_RUNNING"));
+    // Whoever is in the same network reaches it.
+    d.ok("m2.home.start", json!({ "bind_host": "0.0.0.0" })).await;
+    let st = d.ok(status, json!({})).await;
+    if st["home"]["lan_ready"] == true {
+        says(&st, true, "lan_ready", Value::Null);
+    }
+    d.ok("m2.home.stop", json!({})).await;
+    d.ok("m2.home.start", json!({})).await;
+    assert_eq!(calls.load(SeqCst), before);
 
     // Nor does a setting that does not name the relay, for the Home that runs, for the next one,
     // or for one that it starts.
@@ -2613,7 +2716,8 @@ async fn what_is_left_of_a_revocation_after_a_reset_does_not_use_the_relay_from_
         d.ok(CONFIGURE, setting.clone()).await;
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(calls.load(SeqCst), before, "{setting} contacted the relay");
-        assert_eq!(d.ok("v2.home.status", json!({})).await["home"]["running"], true);
+        let st = d.ok(status, json!({})).await;
+        says(&st, true, "relay_unconfigured", json!("ERR_RELAY_NOT_IN_USE"));
         d.ok("m2.home.stop", json!({})).await;
         d.ok("m2.home.start", json!({})).await;
         tokio::time::sleep(Duration::from_millis(700)).await;

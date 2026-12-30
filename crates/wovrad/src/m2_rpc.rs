@@ -94,7 +94,8 @@ impl<T> Versioned<T> {
 pub struct M2HomeManager {
     home_dir: PathBuf,
     workspace: String,
-    home_id: String,
+    /// `None` if this machine is not a Home.
+    home_id: Option<String>,
     desktop_client: Arc<WovraClient>,
     workspace_dir: Option<PathBuf>,
     draining_for_update: Arc<AtomicBool>,
@@ -120,7 +121,7 @@ impl M2HomeManager {
     pub fn new(
         home_dir: PathBuf,
         workspace: String,
-        home_id: String,
+        home_id: Option<String>,
         desktop_client: Arc<WovraClient>,
         workspace_dir: Option<PathBuf>,
         draining_for_update: Arc<AtomicBool>,
@@ -226,8 +227,8 @@ impl M2HomeManager {
         self.mode
     }
 
-    pub(crate) fn home_id(&self) -> &str {
-        &self.home_id
+    pub(crate) fn home_id(&self) -> Option<&str> {
+        self.home_id.as_deref()
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -360,7 +361,9 @@ impl M2HomeManager {
                 }
                 if guard.is_none() {
                     let mut cfg = HomeServerConfig::local(&self.home_dir, &self.workspace);
-                    cfg.home_id = self.home_id.clone();
+                    cfg.home_id = self.home_id.clone().ok_or_else(|| {
+                        M1Error::new(ErrorCode::Internal, "this machine is not a Home and has no name as one")
+                    })?;
                     cfg.draining_for_update = Arc::clone(&self.draining_for_update);
                     let relay = self.next_relay();
                     let launch = HomeLaunch { relay: relay.clone(), params: params.to_owned() };

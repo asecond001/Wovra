@@ -12,7 +12,7 @@ static MEMORY: LimitedAllocator = LimitedAllocator::new(std::alloc::System, usiz
 
 const USAGE: &str = "wovrad [--socket PATH] [--db PATH] [--workspace ID] [--workspace-dir DIR]
        [--state-dir DIR] [--account ID] [--rebind-workspace] [--claim-replica]
-       [--mode standalone-home|embedded-home|paired-remote]
+       [--mode standalone-home|embedded-home|paired-remote] [--adopt-shared-sessions]
 
 Environment: WOVRA_SOCKET, WOVRA_DB, WOVRA_WORKSPACE, WOVRA_WORKSPACE_DIR, WOVRA_CODEX_BIN,
 WOVRA_DAEMON_MODE, WOVRA_REMOTE_HOME_IDENTITY, WOVRA_ACCOUNT_API_URL or WOVRA_ACCOUNT_DIRECTORY
@@ -31,7 +31,13 @@ needs --claim-replica once, to confirm that it is this account's.
 --mode says which Home decides: this daemon as a service (standalone-home), this daemon when
 the desktop starts it (embedded-home, the default), or one on another machine (paired-remote),
 which is never replaced by a local one while it is offline. A state directory keeps the mode
-it was first used with.";
+it was first used with.
+
+--adopt-shared-sessions starts no daemon. The first builds kept the sessions of all accounts in
+one database, which wovrad never uses by itself, as nothing proves whose they are. This confirms
+that they belong to the account and workspace named, which must not be running, and copies them
+there. It is refused if only others were seen here before, or if a program has the database open.
+Conversations it already has are never replaced, and the original stays where it is.";
 
 /// How often postponed erasure and directory removal are tried again.
 const MAINTENANCE: Duration = Duration::from_secs(30);
@@ -124,10 +130,19 @@ async fn stop_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+fn adopt_shared_sessions(config: DaemonConfig) -> Result<(), String> {
+    let done = DaemonState::adopt_shared_sessions(config).map_err(|e| e.to_string())?;
+    let mut out = serde_json::to_value(done).map_err(|e| e.to_string())?;
+    out["status"] = "adopted".into();
+    println!("{out}");
+    Ok(())
+}
+
 async fn run(config: DaemonConfig) -> Result<(), String> {
     let socket_path = config.socket_path.clone();
     let db_path = config.db_path.clone();
-    let state = DaemonState::open(config).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let state =
+        DaemonState::open_launching(config).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
     // P1-7: Authoritative Windows IPC token always lives at `<state_dir>/ipc.token`
     // and is echoed verbatim as `ipc_token_path` in the startup ready JSON.
     let listener = LocalListener::bind_with_token_dir(&socket_path, state.state_root())
@@ -139,6 +154,8 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         None => Default::default(),
     };
     state.resume_turns().map_err(|e| e.to_string())?;
+    // Nothing can stop the launch any more, so this is what the machine is from now on.
+    state.keep_role().map_err(|e| e.to_string())?;
     let mut ready = serde_json::json!({
         "status": "ready",
         "pid": std::process::id(),
@@ -192,13 +209,23 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
     if args == [READ_DOCUMENT] {
         return serve_document(&MEMORY);
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if let Some(at) = args.iter().position(|a| a == "--adopt-shared-sessions") {
+        args.remove(at);
+        return match config(&args).and_then(adopt_shared_sessions) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("wovrad: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,

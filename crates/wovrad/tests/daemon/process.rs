@@ -60,6 +60,277 @@ fn only_our_own_stale_socket_is_replaced() {
     assert_eq!(mode(), 0o777);
 }
 
+impl Env {
+    fn roles(&self) -> Vec<std::path::PathBuf> {
+        let dir = fs::read_dir(self.db.parent().unwrap().join("wovra-state/roles"));
+        let all = dir.into_iter().flatten().flatten().map(|e| e.path());
+        all.filter(|p| p.extension().is_some_and(|e| e == "json")).collect()
+    }
+
+    fn in_mode(&self, mode: &str) -> std::process::Command {
+        let mut c = self.command();
+        c.args(["--mode", mode]);
+        c
+    }
+}
+
+#[test]
+fn a_launch_that_cannot_listen_does_not_decide_what_the_machine_is() {
+    let env = Env::new();
+    env.start().stop();
+    fs::remove_dir_all(env.db.parent().unwrap()).unwrap();
+    // A new one, also if nothing was named.
+    fs::write(&env.sock, "notes").unwrap();
+    for command in [env.command(), env.in_mode("embedded-home"), env.in_mode("standalone-home")] {
+        assert!(refused(command).contains("ERR_SOCKET_PATH_TAKEN"));
+        assert_eq!(env.roles(), Vec::<std::path::PathBuf>::new());
+        fs::remove_dir_all(env.db.parent().unwrap()).unwrap();
+    }
+    assert!(refused(env.in_mode("embedded-home")).contains("ERR_SOCKET_PATH_TAKEN"));
+    fs::remove_file(&env.sock).unwrap();
+    let replica = Daemon::spawn(env.in_mode("paired-remote"));
+    assert_eq!(replica.ready["daemon_role_mode"], "paired-remote");
+    replica.stop();
+
+    // One from before a Home had a name keeps its record as it was, until a launch succeeds.
+    fs::remove_dir_all(env.db.parent().unwrap()).unwrap();
+    env.start().stop();
+    let record = env.roles().remove(0);
+    let old = r#"{"schema_version":1,"daemon_role_mode":"embedded-home"}"#;
+    fs::write(&record, old).unwrap();
+    fs::write(&env.sock, "notes").unwrap();
+    assert!(refused(env.command()).contains("ERR_SOCKET_PATH_TAKEN"));
+    assert_eq!(fs::read_to_string(&record).unwrap(), old);
+    fs::remove_file(&env.sock).unwrap();
+    env.start().stop();
+    let named = fs::read_to_string(&record).unwrap();
+    assert!(named.contains(r#""home_id":"home-"#), "{named}");
+    env.start().stop();
+    assert_eq!(fs::read_to_string(&record).unwrap(), named);
+}
+
+/// A state directory from when all accounts shared one database of sessions.
+struct Shared {
+    env: Env,
+    state: std::path::PathBuf,
+    db: std::path::PathBuf,
+}
+
+const EARLY_ROLE: &str = r#"{"schema_version":1,"daemon_role_mode":"embedded-home"}"#;
+
+impl Shared {
+    /// The conversation in it is only in its log so far. `early`: Alice's role is from then.
+    fn new(early: bool) -> Self {
+        let env = Env::new();
+        let state = env.db.parent().unwrap().join("wovra-state");
+        let it = Self { db: state.join("workbench_v2.db"), state, env };
+        Daemon::spawn(it.of("alice")).stop();
+        let role = it.env.roles().remove(0);
+        if early {
+            fs::write(&role, EARLY_ROLE).unwrap();
+        } else {
+            fs::remove_file(&role).unwrap();
+        }
+        let made = it.workbenches().remove(0);
+        let conn = rusqlite::Connection::open(&made).unwrap();
+        conn.execute("VACUUM INTO ?1", [it.db.to_str().unwrap()]).unwrap();
+        drop(conn);
+        fs::remove_dir_all(it.state.join("workbench")).unwrap();
+
+        let conn = rusqlite::Connection::open(&it.db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             UPDATE v2_sessions SET title = 'of alice', runtime_version = 1;",
+        )
+        .unwrap();
+        // As a program leaves it that was killed: closing it would move the log into it.
+        let files = it.files();
+        drop(conn);
+        fs::write(&it.db, &files[0]).unwrap();
+        fs::write(it.log(), &files[1]).unwrap();
+        assert!(!files[1].is_empty());
+        it
+    }
+
+    fn of(&self, account: &str) -> std::process::Command {
+        let mut c = self.env.in_mode("embedded-home");
+        c.args(["--account", account, "--db"]).arg(self.env.dir.join(format!("data/{account}.db")));
+        c
+    }
+
+    fn log(&self) -> std::path::PathBuf {
+        self.state.join("workbench_v2.db-wal")
+    }
+
+    fn files(&self) -> [Vec<u8>; 2] {
+        [fs::read(&self.db).unwrap(), fs::read(self.log()).unwrap()]
+    }
+
+    fn workbenches(&self) -> Vec<std::path::PathBuf> {
+        let all = fs::read_dir(self.state.join("workbench")).unwrap().flatten();
+        all.map(|e| e.path().join("workbench_v2.db")).filter(|p| p.exists()).collect()
+    }
+
+    fn adopt(&self, account: &str) -> std::process::Output {
+        self.of(account).arg("--adopt-shared-sessions").output().unwrap()
+    }
+}
+
+fn titles(db: &std::path::Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(db).unwrap();
+    let mut q = db.prepare("SELECT title FROM v2_sessions ORDER BY title").unwrap();
+    q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn a_launch_never_uses_or_changes_the_shared_database() {
+    for early in [false, true] {
+        let it = Shared::new(early);
+        let before = it.files();
+        fs::write(&it.env.sock, "notes").unwrap();
+        assert!(refused(it.of("bob")).contains("ERR_SOCKET_PATH_TAKEN"));
+        fs::remove_file(&it.env.sock).unwrap();
+        for lost in ["nothing", "database", "directory"] {
+            match (lost, it.workbenches()) {
+                ("database", all) => fs::remove_file(&all[0]).unwrap(),
+                ("directory", all) => fs::remove_dir_all(all[0].parent().unwrap()).unwrap(),
+                _ => {}
+            }
+            Daemon::spawn(it.of("bob")).stop();
+            assert_eq!(titles(&it.workbenches()[0]), ["主对话"], "{lost}");
+            assert!(it.files() == before, "{lost}");
+        }
+        Daemon::spawn(it.of("alice")).stop();
+        assert!(it.workbenches().iter().all(|p| titles(p) == ["主对话"]));
+        assert!(it.files() == before);
+    }
+}
+
+#[test]
+fn the_shared_database_is_not_given_to_others_without_a_launch_before() {
+    let it = Shared::new(true);
+    let before = it.files();
+    let out = it.adopt("bob");
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("ERR_SHARED_SESSIONS"));
+    assert!(it.files() == before);
+    assert!(it.adopt("alice").status.success());
+    assert_eq!(titles(&it.workbenches()[0]), ["of alice"]);
+}
+
+#[test]
+fn whoever_confirms_it_gets_the_shared_database_whole() {
+    let it = Shared::new(false);
+    let before = it.files();
+    let running = Daemon::spawn(it.of("alice"));
+    let out = it.adopt("alice");
+    assert!(!out.status.success(), "her daemon still runs");
+    running.stop();
+    assert!(it.files() == before);
+
+    // She has signed in since, but not talked to anybody. Her daemon left a log of its own.
+    let own = it.workbenches().remove(0);
+    let conn = rusqlite::Connection::open(&own).unwrap();
+    conn.execute_batch(
+        "PRAGMA wal_autocheckpoint = 0;
+         INSERT INTO v2_devices VALUES ('d1', '{}');
+         INSERT INTO v2_model_aliases VALUES ('mine', 'codex', 'm', NULL, '', 0, 1);",
+    )
+    .unwrap();
+    let log = |p: &std::path::Path| std::path::PathBuf::from(format!("{}-wal", p.display()));
+    let (main, wal) = (fs::read(&own).unwrap(), fs::read(log(&own)).unwrap());
+    drop(conn);
+    fs::write(&own, main).unwrap();
+    fs::write(log(&own), &wal).unwrap();
+    assert!(!wal.is_empty());
+
+    // Another directory is not what the sessions are about.
+    let out = it.of("alice").args(["--adopt-shared-sessions", "--workspace-dir"]).arg(&it.state).output();
+    assert!(String::from_utf8(out.unwrap().stderr).unwrap().contains("--workspace-dir"));
+
+    let out = it.adopt("alice");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&done["status"], &done["sessions"]), (&"adopted".into(), &1.into()));
+    assert_eq!(done["original"], it.db.to_str().unwrap());
+    assert_eq!(titles(&it.db), ["of alice"]);
+    Daemon::spawn(it.of("alice")).stop();
+    assert_eq!(titles(&own), ["of alice"]);
+    let conn = rusqlite::Connection::open(&own).unwrap();
+    let kept = "SELECT (SELECT COUNT(*) FROM v2_devices WHERE device_id = 'd1')
+                     + (SELECT COUNT(*) FROM v2_model_aliases WHERE alias = 'mine')";
+    assert_eq!(conn.query_row(kept, [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    assert!(!it.adopt("alice").status.success(), "she has them already");
+}
+
+#[test]
+fn a_refused_takeover_does_not_make_a_workspace_look_used() {
+    let it = Shared::new(false);
+    let adopt = |dir: &std::path::Path| {
+        // Neither a role nor a mode is known.
+        let mut c = it.env.command();
+        c.args(["--account", "carol", "--adopt-shared-sessions", "--workspace-dir"]).arg(dir);
+        c.arg("--db").arg(it.env.dir.join("data/carol.db"));
+        c.output().unwrap()
+    };
+    let out = adopt(&it.state);
+    assert!(String::from_utf8(out.stderr).unwrap().contains("--workspace-dir"));
+    let project: String = rusqlite::Connection::open(&it.db)
+        .unwrap()
+        .query_row("SELECT repo_path FROM v2_projects", [], |r| r.get(0))
+        .unwrap();
+    let out = adopt(std::path::Path::new(&project));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn conversations_a_workspace_has_are_never_replaced() {
+    let it = Shared::new(false);
+    Daemon::spawn(it.of("alice")).stop();
+    let own = it.workbenches().remove(0);
+    let conn = rusqlite::Connection::open(&own).unwrap();
+    conn.execute_batch(
+        "INSERT INTO v2_sessions (session_id, project_id, title, created_at_ms, updated_at_ms)
+         VALUES ('new', 'proj-default', 'new', 1, 1);",
+    )
+    .unwrap();
+    drop(conn);
+    let out = it.adopt("alice");
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("ERR_SHARED_SESSIONS"));
+    assert_eq!(titles(&own), ["new", "主对话"]);
+    assert_eq!(titles(&it.db), ["of alice"]);
+    // Said explicitly by moving them away, the shared ones are used. A log that was left behind
+    // is not taken for theirs.
+    let conn = rusqlite::Connection::open(&own).unwrap();
+    conn.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE v2_sessions SET title = 'left behind';")
+        .unwrap();
+    let log = own.with_file_name("workbench_v2.db-wal");
+    let left = fs::read(&log).unwrap();
+    drop(conn);
+    assert!(!left.is_empty());
+    fs::rename(&own, it.state.join("kept.db")).unwrap();
+    fs::write(&log, left).unwrap();
+    assert!(it.adopt("alice").status.success());
+    assert_eq!(titles(&own), ["of alice"]);
+}
+
+#[test]
+fn a_replica_that_never_met_its_home_does_not_become_one() {
+    let env = Env::new();
+    Daemon::spawn(env.in_mode("paired-remote")).stop();
+    fs::remove_file(env.roles().remove(0)).unwrap();
+    assert!(refused(env.command()).contains("ERR_ROLE_MODE_AMBIGUOUS"));
+    assert_eq!(env.roles(), Vec::<std::path::PathBuf>::new());
+    let state = env.db.parent().unwrap().join("wovra-state");
+    let engines = fs::read_dir(&state).unwrap().flatten().filter(|e| e.path().join("m1.db").exists());
+    assert_eq!(engines.count(), 0, "a Home was set up");
+    let again = Daemon::spawn(env.in_mode("paired-remote"));
+    assert_eq!(again.ready["daemon_role_mode"], "paired-remote");
+    again.stop();
+    assert_eq!(Daemon::spawn(env.command()).ready["daemon_role_mode"], "paired-remote");
+}
+
 #[test]
 fn a_daemon_serves_one_workspace_for_life() {
     let env = Env::new();

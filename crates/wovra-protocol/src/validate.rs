@@ -56,6 +56,10 @@ fn id(name: &'static str, s: &str) -> R {
 fn short_id(name: &'static str, s: &str) -> R {
     id_within(name, s, MAX_SHORT_ID)
 }
+/// Whether a Home can be called that. No device connects to one with another name.
+pub fn is_home_id(s: &str) -> bool {
+    short_id("home_id", s).is_ok()
+}
 /// A short id without ":", for ids that are followed by another part in an item key.
 fn key_id(name: &'static str, s: &str) -> R {
     short_id(name, s)?;

@@ -474,6 +474,39 @@ fn split_schema_versions_and_v1_migration_quarantines_unprovable_rows() {
     ));
 }
 
+/// Whatever a backup is restored as, devices have to be able to connect to it.
+#[test]
+fn a_backup_is_only_restored_under_a_name_a_home_can_have() {
+    let tmp = TempDir::new().unwrap();
+    let backup = tmp.path().join("home.wovrabk");
+    let db = init_home(&tmp.path().join("old"), "ws", "home-old", vec![device("mgr", &[Role::Manage])]);
+    create_encrypted_backup(&db, &backup, "a passphrase").unwrap();
+    let long = |n| "h".repeat(n);
+    let bad = [
+        "".into(),
+        "  ".into(),
+        "home\n1".into(),
+        "home\u{7f}".into(),
+        "Zuhause 2".into(),
+        "家".into(),
+        long(65),
+        long(257),
+    ];
+    for id in bad {
+        let target = tmp.path().join("bad");
+        let e = restore_encrypted_backup(&backup, "a passphrase", &target, &id, now(1)).err().unwrap();
+        assert!(e.to_string().contains("ERR_HOME_ID_INVALID"), "{id:?}: {e}");
+        assert!(!target.exists(), "{id:?}");
+    }
+    for (i, id) in ["restored".into(), "Zuhause_2".into(), long(64)].into_iter().enumerate() {
+        let target = tmp.path().join(format!("good-{i}"));
+        drop(restore_encrypted_backup(&backup, "a passphrase", &target, &id, now(1)).unwrap());
+        let lineage = wovra_store::home_lineage(&target.join("home.db")).unwrap().unwrap();
+        assert_eq!(lineage.workspace_id.as_deref(), Some("ws"));
+        assert_eq!(lineage.home_ids, [id, "home-old".to_owned()]);
+    }
+}
+
 /// When a device was revoked is on record for good, also if an earlier build of the same schema
 /// version revoked it, and whatever that build did not know about its relay ticket stays unknown.
 #[test]
@@ -3456,6 +3489,20 @@ fn open_restored_upserts_origin_and_refuses_legacy_confirm_isolation_uncondition
     );
     let backup_dir = tmp.path().join("backup-dir");
     db.backup(&backup_dir).unwrap();
+
+    // A name nobody could connect to changes nothing.
+    let files = || {
+        let all = fs::read_dir(&backup_dir).unwrap().map(|e| e.unwrap().path());
+        let mut all: Vec<_> = all.map(|p| (p.clone(), fs::read(p).ok())).collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    for id in ["", " ", "家", "Zuhause 2", "home\n1", &"h".repeat(65)] {
+        let e = HomeDb::open_restored(&backup_dir, Durability::Off, id, now(100)).err().unwrap();
+        assert!(e.to_string().contains("ERR_HOME_ID_INVALID"), "{id:?}: {e}");
+        assert_eq!(files(), before, "{id:?}");
+    }
 
     let (mut rdb, _) =
         HomeDb::open_restored(&backup_dir, Durability::Off, "home-restored", now(100)).unwrap();

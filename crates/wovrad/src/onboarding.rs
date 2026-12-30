@@ -1175,7 +1175,7 @@ impl OnboardingManager {
             device_id: device_id.to_owned(),
             home,
             relay: Step::NotUsed,
-            home_id: self.p.home.home_id().to_owned(),
+            home_id: self.p.home.home_id().unwrap_or_default().to_owned(),
             routes: self.p.home.routes_of(&at_home).await?,
             account: if account.is_some() { Step::Pending } else { Step::NotSignedIn },
             id_at_home: at_home,

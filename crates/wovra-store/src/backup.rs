@@ -770,6 +770,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
     now: Now,
     fault: RestoreFaultForTest,
 ) -> Result<(HomeDb, Decision, BackupVerifySummary)> {
+    crate::check_home_id(new_home_id)?;
     let target = target_home_dir.as_ref().to_path_buf();
     if target.exists() {
         return Err(StoreError::Corrupt(format!(
