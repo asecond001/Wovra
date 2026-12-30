@@ -15,6 +15,8 @@ import {
   countReviewFindings,
   FEATURE_STATUS_META,
   featureRoundLabel,
+  formatResolvedTargetKey,
+  inspectRebindSelections,
   isPendingInputActionRequiredError,
   isTeamTerminalStatus,
   loopPolicyLabel,
@@ -23,7 +25,9 @@ import {
   rebindComboKey,
   roleLabel,
   TEAM_STATUS_META,
+  type ConfirmedRebindChoice,
   type ParsedReviewReport,
+  type TeamSubstituteOption,
 } from "./teamState";
 
 export interface TeamOverviewCardProps {
@@ -77,7 +81,7 @@ export function TeamOverviewCard({
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [decisionNote, setDecisionNote] = useState("");
   const [expandedReviewFeat, setExpandedReviewFeat] = useState<string | null>(null);
-  const [rebindMap, setRebindMap] = useState<Record<string, string>>({});
+  const [rebindMap, setRebindMap] = useState<Record<string, ConfirmedRebindChoice | undefined>>({});
   const [pendingActionState, setPendingActionState] = useState<{
     action: V2PendingInputAction | "";
     comboKey: string;
@@ -98,44 +102,33 @@ export function TeamOverviewCard({
     return [...roles];
   }, [team.unresolved_roles, team.missing_providers]);
 
-  const currentComboKey = useMemo(
-    () => rebindComboKey(missingRoles, rebindMap),
-    [missingRoles, rebindMap]
-  );
-
-  // P1 #3 (orig P1 #9): Bind rebind selections strictly to current recovery generation.
-  const recoveryGenKey = `${team.team_id}:${team.version}:${team.status}`;
-  useEffect(() => {
-    setRebindMap({});
-    setPendingActionState({ action: "", comboKey: "" });
-    setLocalResumeError(null);
-    setConfirmCancel(false);
-  }, [recoveryGenKey]);
-
-  // Any change to the selected role/target combination immediately clears any prior pending_input_action!
-  useEffect(() => {
-    setPendingActionState({ action: "", comboKey: currentComboKey });
-    setLocalResumeError(null);
-  }, [currentComboKey]);
-
-  const substituteOptions = useMemo(() => {
+  const substituteOptions = useMemo<TeamSubstituteOption[]>(() => {
     if (!catalog) return [];
-    const items: { value: string; label: string; binding: V2RoleBindingInput }[] = [];
+    const items: TeamSubstituteOption[] = [];
     for (const a of catalog.aliases) {
       const h = catalog.harnesses.find((x) => x.id === a.harness);
       if (strict && h && !canChoose(h, strict)) continue;
+      const targetKey = formatResolvedTargetKey(a.harness, a.model_id, a.effort);
       items.push({
         value: `alias:${a.alias}`,
-        label: `@${a.alias} (${a.harness} · ${a.model_id})`,
-        binding: { alias: a.alias },
+        label: `@${a.alias} (${a.harness} · ${a.model_id}${a.effort ? ` · ${a.effort}` : ""})`,
+        resolvedTargetKey: targetKey,
+        // Pin concrete (harness, model, effort) so alias repointing mid-flight cannot silently swap targets!
+        binding: {
+          harness: a.harness,
+          model: a.model_id,
+          ...(a.effort ? { effort: a.effort } : {}),
+        },
       });
     }
     for (const m of catalog.models) {
       const h = catalog.harnesses.find((x) => x.id === m.harness);
       if (strict && h && !canChoose(h, strict)) continue;
+      const targetKey = formatResolvedTargetKey(m.harness, m.model_id, m.default_effort);
       items.push({
         value: `model:${m.harness}/${m.model_id}`,
         label: `${m.harness} / ${m.display_name || m.model_id}`,
+        resolvedTargetKey: targetKey,
         binding: {
           harness: m.harness,
           model: m.model_id,
@@ -146,14 +139,41 @@ export function TeamOverviewCard({
     return items;
   }, [catalog, strict]);
 
+  const currentComboKey = useMemo(
+    () => rebindComboKey(missingRoles, rebindMap, substituteOptions),
+    [missingRoles, rebindMap, substituteOptions]
+  );
+
+  const rebindInspection = useMemo(
+    () => inspectRebindSelections(missingRoles, rebindMap, substituteOptions),
+    [missingRoles, rebindMap, substituteOptions]
+  );
+
+  // Round 3 P1 #2 (orig P1 #9): Bind rebind selections strictly to current recovery generation.
+  const recoveryGenKey = `${team.team_id}:${team.version}:${team.status}`;
+  useEffect(() => {
+    setRebindMap({});
+    setPendingActionState({ action: "", comboKey: "" });
+    setLocalResumeError(null);
+    setConfirmCancel(false);
+  }, [recoveryGenKey]);
+
+  // Any change to the resolved `(roles, harness/model/effort)` combination immediately clears prior pending_input_action!
+  useEffect(() => {
+    setPendingActionState({ action: "", comboKey: currentComboKey });
+    setLocalResumeError(null);
+  }, [currentComboKey]);
+
   const decisions = useMemo(() => availableUserDecisions(team), [team]);
   const pendingActionRequired =
     team.status === "awaiting_auth" &&
     (isPendingInputActionRequiredError(error) || isPendingInputActionRequiredError(team.error));
-  const hasVisibleRebindChoice = missingRoles.some((r) => Boolean(rebindMap[r]));
+  const hasValidVisibleRebindChoice =
+    rebindInspection.validChoiceCount > 0 && rebindInspection.invalidRoles.length === 0;
   const showPendingInputSelector =
-    pendingActionRequired ||
-    (hasVisibleRebindChoice && Boolean(team.planning_completed || team.needs_resume));
+    rebindInspection.invalidRoles.length === 0 &&
+    (pendingActionRequired ||
+      (hasValidVisibleRebindChoice && Boolean(team.planning_completed || team.needs_resume)));
   const displayedPendingAction: V2PendingInputAction | "" =
     pendingActionState.comboKey === currentComboKey ? pendingActionState.action : "";
 
@@ -466,31 +486,77 @@ export function TeamOverviewCard({
             ))}
           </ul>
 
-          {missingRoles.length > 0 && substituteOptions.length > 0 && (
+          {missingRoles.length > 0 && (substituteOptions.length > 0 || rebindInspection.invalidRoles.length > 0) && (
             <div className="team-rebind-grid" data-team-rebind="true">
-              {missingRoles.map((role) => (
-                <div key={role} className="team-rebind-row">
-                  <label htmlFor={`rebind-${team.team_id}-${role}`}>
-                    {roleLabel(role)} 替补
-                  </label>
-                  <select
-                    id={`rebind-${team.team_id}-${role}`}
-                    className="v2-compact-select"
-                    data-rebind-role={role}
-                    value={rebindMap[role] ?? ""}
-                    onChange={(e) =>
-                      setRebindMap((prev) => ({ ...prev, [role]: e.target.value }))
-                    }
-                  >
-                    <option value="">保持原绑定（登录后直接恢复）</option>
-                    {substituteOptions.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ))}
+              {missingRoles.map((role) => {
+                const chosen = rebindMap[role];
+                const invalid = rebindInspection.invalidRoles.find((x) => x.role === role);
+                const selectVal =
+                  chosen && substituteOptions.some((o) => o.value === chosen.value) && !invalid
+                    ? chosen.value
+                    : "";
+                return (
+                  <div key={role} className="team-rebind-row">
+                    <label htmlFor={`rebind-${team.team_id}-${role}`}>
+                      {roleLabel(role)} 替补
+                    </label>
+                    <select
+                      id={`rebind-${team.team_id}-${role}`}
+                      className="v2-compact-select"
+                      data-rebind-role={role}
+                      value={selectVal}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        const opt = substituteOptions.find((o) => o.value === nextVal);
+                        setRebindMap((prev) => ({
+                          ...prev,
+                          [role]:
+                            nextVal && opt
+                              ? { value: nextVal, confirmedTargetKey: opt.resolvedTargetKey }
+                              : undefined,
+                        }));
+                      }}
+                    >
+                      <option value="">保持原绑定（登录后直接恢复）</option>
+                      {substituteOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    {invalid && (
+                      <button
+                        type="button"
+                        className="ghost v2-xs-btn"
+                        data-action={`rebind-reset-${role}`}
+                        onClick={() =>
+                          setRebindMap((prev) => ({
+                            ...prev,
+                            [role]:
+                              invalid.reason === "target_changed" && invalid.newTarget
+                                ? { value: invalid.value, confirmedTargetKey: invalid.newTarget }
+                                : undefined,
+                          }))
+                        }
+                      >
+                        {invalid.reason === "target_changed" ? "确认新目标" : "清除失效选择"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {rebindInspection.invalidRoles.length > 0 && (
+            <div className="v2-warn-line" role="alert" data-team-rebind-invalid="true">
+              {rebindInspection.invalidRoles
+                .map((item) =>
+                  item.reason === "target_changed"
+                    ? `${roleLabel(item.role)} 已选替补 (${item.value}) 已指向新模型 ${item.newTarget}，请点击「确认新目标」或重选后再恢复`
+                    : `${roleLabel(item.role)} 已选替补 (${item.value}) 已在最新目录/安全策略中失效，请重新选择或清除后再恢复`
+                )
+                .join("；")}
             </div>
           )}
 

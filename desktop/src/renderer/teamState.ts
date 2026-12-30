@@ -170,18 +170,6 @@ export function isScopedResponseFresh(opts: {
   return opts.expectedScope === opts.liveScope && opts.requestGen === opts.latestGen;
 }
 
-const WORKER_STATUS_RANK: Record<V2TeamWorkerStatus, number> = {
-  pending: 0,
-  running: 1,
-  waiting: 2,
-  paused: 2,
-  stopping: 3,
-  completed: 4,
-  failed: 4,
-  discarded: 4,
-  cancelled: 4,
-};
-
 function shouldReplaceTeam(
   cur: V2TeamRun,
   incoming: V2TeamRun,
@@ -194,6 +182,13 @@ function shouldReplaceTeam(
   return !preferExistingOnTie;
 }
 
+/**
+ * Compares worker updates without inventing a non-monotonic priority between `waiting`, `running`,
+ * and `paused` (since `waiting <-> running` cycles legitimately at the same millisecond).
+ * Only strictly monotonic progressions (`stop_gen`, `terminal`, `updated_at_ms`, `current_round`,
+ * and initial `pending -> non-pending`) can override; on ties, `preferExistingOnTie` keeps the
+ * live pushed state intact!
+ */
 function shouldReplaceWorker(
   cur: V2TeamWorker,
   incoming: V2TeamWorker,
@@ -213,11 +208,9 @@ function shouldReplaceWorker(
   if (incoming.current_round !== cur.current_round) {
     return incoming.current_round > cur.current_round;
   }
-  const curRank = WORKER_STATUS_RANK[cur.status] ?? 0;
-  const nextRank = WORKER_STATUS_RANK[incoming.status] ?? 0;
-  if (nextRank !== curRank) {
-    return nextRank > curRank;
-  }
+  // Only `pending` -> started is irreversible at the same `(stop_gen, ms, round)`.
+  if (cur.status !== "pending" && incoming.status === "pending") return false;
+  if (cur.status === "pending" && incoming.status !== "pending") return true;
   return !preferExistingOnTie;
 }
 
@@ -306,9 +299,35 @@ export function upsertWorkerInList(list: V2TeamWorker[], incoming: V2TeamWorker)
 }
 
 /**
+ * Additive-only monotonic merge of workers (used by `v2.team.create` / `TEAM_UPSERT`).
+ * NEVER prunes existing workers that were already delivered via live pushes, and prefers existing
+ * live state on ties so late create/write responses cannot delete or regress newer workers.
+ */
+export function mergeWorkersAdditive(
+  current: V2TeamWorker[],
+  incoming: V2TeamWorker[],
+  teamId: string
+): V2TeamWorker[] {
+  const byId = new Map<string, V2TeamWorker>();
+  for (const w of current) {
+    if (w.team_id === teamId) byId.set(w.worker_id, w);
+  }
+  for (const w of incoming) {
+    if (w.team_id !== teamId) continue;
+    const cur = byId.get(w.worker_id);
+    if (!cur || shouldReplaceWorker(cur, w, true)) {
+      byId.set(w.worker_id, w);
+    }
+  }
+  return [...byId.values()].sort(
+    (a, b) => a.created_at_ms - b.created_at_ms || a.worker_id.localeCompare(b.worker_id)
+  );
+}
+
+/**
  * Monotonically merges a `v2.team.get` worker snapshot against live worker updates so a late
- * detail response can never overwrite newer `team.worker.updated` events or drop workers created
- * after the detail request was issued.
+ * detail response can never overwrite newer `team.worker.updated` events (including same-ms
+ * `waiting` vs `running` cycles) or drop workers created after the detail request was issued.
  */
 export function mergeWorkersSnapshot(
   current: V2TeamWorker[],
@@ -327,7 +346,7 @@ export function mergeWorkersSnapshot(
     if (w.team_id !== opts.teamId) continue;
     incomingIds.add(w.worker_id);
     const cur = byId.get(w.worker_id);
-    // Snapshot merges prefer existing live pushes on ties (same stop_gen/ms/round/rank).
+    // Snapshot merges ALWAYS prefer existing live state on ties (including waiting vs running).
     if (!cur || shouldReplaceWorker(cur, w, true)) {
       byId.set(w.worker_id, w);
     }
@@ -444,24 +463,32 @@ export function teamStoreReducer(
       if (state.projectId !== action.projectId || action.team.project_id !== action.projectId) {
         return state;
       }
+      const tid = action.team.team_id;
+      const existingTeam = state.teams.find((t) => t.team_id === tid) ?? null;
+      const teamWasStale = Boolean(
+        existingTeam && !shouldReplaceTeam(existingTeam, action.team, false)
+      );
       const nextTeams = upsertTeamInList(state.teams, action.team);
       let nextWorkersByTeam = state.workersByTeam;
-      if (action.workers) {
-        const merged = mergeWorkersSnapshot(
-          state.workersByTeam[action.team.team_id] ?? [],
-          action.workers,
-          { teamId: action.team.team_id }
-        );
-        nextWorkersByTeam = { ...state.workersByTeam, [action.team.team_id]: merged };
+      if (action.workers && action.workers.length > 0) {
+        // Additive merge ONLY: a late create/write response must NEVER delete live-pushed workers!
+        const merged = mergeWorkersAdditive(state.workersByTeam[tid] ?? [], action.workers, tid);
+        nextWorkersByTeam = { ...state.workersByTeam, [tid]: merged };
       }
       let nextSelection = state.selection;
-      if (action.selectTeam) {
+      if (action.selectTeam && !teamWasStale) {
+        const curWorkers = nextWorkersByTeam[tid] ?? [];
+        const keepExistingWorker =
+          state.selection.teamId === tid &&
+          state.selection.workerId !== null &&
+          curWorkers.some((w) => w.worker_id === state.selection.workerId);
         nextSelection = {
-          teamId: action.team.team_id,
-          workerId:
-            action.selectWorkerId !== undefined
+          teamId: tid,
+          workerId: keepExistingWorker
+            ? state.selection.workerId
+            : action.selectWorkerId !== undefined
               ? action.selectWorkerId
-              : (nextWorkersByTeam[action.team.team_id]?.[0]?.worker_id ?? null),
+              : (curWorkers[0]?.worker_id ?? null),
         };
       }
       return {
@@ -616,7 +643,105 @@ export function mergeWorkerMessages(
   return { messages, maxId };
 }
 
-/** Computes the safe `after_id` to resume worker message sync while also refreshing unconsumed steer status. */
+/**
+ * P2 #1: Strictly separates the continuous history pagination cursor (`historyCursorId` +
+ * `hasMoreHistory`) from live push tail (`liveMaxId`) so a live event arriving during pagination
+ * (e.g. #6001 arriving while history reached #5000) NEVER advances `historyCursorId` past a gap!
+ */
+export interface WorkerMessagesStreamState {
+  workerId: string | null;
+  messages: V2TeamWorkerMessage[];
+  historyCursorId: number;
+  hasMoreHistory: boolean;
+  liveMaxId: number;
+  error: string | null;
+}
+
+export function initialWorkerMessagesStreamState(
+  workerId: string | null = null
+): WorkerMessagesStreamState {
+  return {
+    workerId,
+    messages: [],
+    historyCursorId: 0,
+    hasMoreHistory: false,
+    liveMaxId: 0,
+    error: null,
+  };
+}
+
+export function computeWorkerMessagesFetchStart(
+  state: WorkerMessagesStreamState,
+  mode: "initial" | "incremental" | "continue"
+): number {
+  if (mode === "initial" || state.messages.length === 0) return 0;
+  if (mode === "continue") return state.historyCursorId;
+  // Incremental: check unconsumed steer messages first so `consumed` updates reliably;
+  // never advance past `historyCursorId` when a historical gap (`hasMoreHistory`) still exists!
+  let minUnconsumedSteer = Number.POSITIVE_INFINITY;
+  for (const m of state.messages) {
+    if (m.direction === "user_steer" && !m.consumed && m.id < minUnconsumedSteer) {
+      minUnconsumedSteer = m.id;
+    }
+  }
+  if (Number.isFinite(minUnconsumedSteer)) {
+    const steerAfter = Math.max(0, minUnconsumedSteer - 1);
+    return state.hasMoreHistory ? Math.min(steerAfter, state.historyCursorId) : steerAfter;
+  }
+  return state.historyCursorId;
+}
+
+export function applyWorkerMessageLivePush(
+  state: WorkerMessagesStreamState,
+  msg: V2TeamWorkerMessage
+): WorkerMessagesStreamState {
+  if (state.workerId !== msg.worker_id) return state;
+  const merged = mergeWorkerMessages(msg.worker_id, state.messages, [msg]);
+  return {
+    ...state,
+    messages: merged.messages,
+    // NEVER touch `historyCursorId` or `hasMoreHistory` on a live push!
+    liveMaxId: Math.max(state.liveMaxId, msg.id, merged.maxId),
+  };
+}
+
+export function applyWorkerMessagesPageBatch(
+  state: WorkerMessagesStreamState,
+  opts: {
+    workerId: string;
+    fetched: V2TeamWorkerMessage[];
+    startedAfterId: number;
+    lastContiguousId: number;
+    hitBatchCap: boolean;
+  }
+): WorkerMessagesStreamState {
+  const base = state.workerId === opts.workerId ? state.messages : [];
+  const prevCursor = state.workerId === opts.workerId ? state.historyCursorId : 0;
+  const prevHasMore = state.workerId === opts.workerId ? state.hasMoreHistory : false;
+  const prevLiveMax = state.workerId === opts.workerId ? state.liveMaxId : 0;
+
+  const merged = mergeWorkerMessages(opts.workerId, base, opts.fetched);
+  // Only advance continuous history cursor when this batch started at or before `prevCursor`
+  // (contiguous with confirmed history, never jumping over a gap).
+  const isContiguous = opts.startedAfterId <= prevCursor;
+  const nextHistoryCursorId = isContiguous
+    ? Math.max(prevCursor, opts.lastContiguousId)
+    : prevCursor;
+  const nextHasMoreHistory = isContiguous
+    ? opts.hitBatchCap
+    : prevHasMore;
+
+  return {
+    workerId: opts.workerId,
+    messages: merged.messages,
+    historyCursorId: nextHistoryCursorId,
+    hasMoreHistory: nextHasMoreHistory,
+    liveMaxId: Math.max(prevLiveMax, merged.maxId, nextHistoryCursorId),
+    error: null,
+  };
+}
+
+/** Legacy helper preserved for backward compatibility in tests. */
 export function nextWorkerMessagesSyncAfterId(
   existing: V2TeamWorkerMessage[],
   fullSync: boolean
@@ -1595,28 +1720,98 @@ export function featureRoundLabel(f: V2TeamFeature): string {
   return `R${round}/${max}`;
 }
 
-export function rebindComboKey(
-  visibleMissingRoles: string[],
-  rebindSelections: Record<string, string>
+export interface TeamSubstituteOption {
+  value: string;
+  label: string;
+  /** Concrete resolved `(harness, model, effort)` target key — never just a mutable alias name. */
+  resolvedTargetKey: string;
+  /** Pinned concrete binding `{ harness, model, effort }` sent to `v2.team.resume` so alias repointing cannot swap models. */
+  binding: V2RoleBindingInput;
+}
+
+export interface ConfirmedRebindChoice {
+  value: string;
+  confirmedTargetKey: string;
+}
+
+export function formatResolvedTargetKey(
+  harness: string,
+  model: string,
+  effort?: string | null
 ): string {
-  return [...visibleMissingRoles]
-    .sort()
-    .map((r) => `${r}=${rebindSelections[r] ?? ""}`)
-    .join("|");
+  return `${harness.trim().toLowerCase()}/${model.trim()}/${(effort ?? "").trim().toLowerCase()}`;
 }
 
 /**
- * P1 #3 (orig P1 #9): Builds a strictly scoped `v2.team.resume` payload:
- * - Only submits role overrides that are BOTH currently visible in `visibleMissingRoles` AND
- *   explicitly confirmed by the user.
- * - Binds `pending_input_action` strictly to the current visible `(roles, targets)` combination;
- *   if the selector is hidden OR the combination changed since selection, NEVER submits a stale
- *   `migrate`/`discard`!
+ * Computes a combo key binding every visible missing role to its ACTUAL resolved
+ * `(harness, model, effort)` target (not just an alias name). If `@dev` is repointed from A to B
+ * or disappears from `substituteOptions`, this key changes immediately and invalidates any prior
+ * `pending_input_action`!
+ */
+export function rebindComboKey(
+  visibleMissingRoles: string[],
+  rebindSelections: Record<string, ConfirmedRebindChoice | undefined>,
+  substituteOptions: TeamSubstituteOption[]
+): string {
+  return [...visibleMissingRoles]
+    .sort()
+    .map((r) => {
+      const sel = rebindSelections[r];
+      if (!sel || !sel.value) return `${r}=`;
+      const opt = substituteOptions.find((o) => o.value === sel.value);
+      if (!opt) return `${r}=MISSING:${sel.value}`;
+      if (opt.resolvedTargetKey !== sel.confirmedTargetKey) {
+        return `${r}=DRIFTED:${sel.value}:${sel.confirmedTargetKey}->${opt.resolvedTargetKey}`;
+      }
+      return `${r}=${sel.value}@${opt.resolvedTargetKey}`;
+    })
+    .join("|");
+}
+
+export interface RebindInspection {
+  validChoiceCount: number;
+  invalidRoles: { role: string; value: string; reason: "missing" | "target_changed"; newTarget?: string }[];
+}
+
+export function inspectRebindSelections(
+  visibleMissingRoles: string[],
+  rebindSelections: Record<string, ConfirmedRebindChoice | undefined>,
+  substituteOptions: TeamSubstituteOption[]
+): RebindInspection {
+  let validChoiceCount = 0;
+  const invalidRoles: RebindInspection["invalidRoles"] = [];
+  for (const role of visibleMissingRoles) {
+    const sel = rebindSelections[role];
+    if (!sel || !sel.value) continue;
+    const opt = substituteOptions.find((o) => o.value === sel.value);
+    if (!opt) {
+      invalidRoles.push({ role, value: sel.value, reason: "missing" });
+    } else if (opt.resolvedTargetKey !== sel.confirmedTargetKey) {
+      invalidRoles.push({
+        role,
+        value: sel.value,
+        reason: "target_changed",
+        newTarget: opt.resolvedTargetKey,
+      });
+    } else {
+      validChoiceCount += 1;
+    }
+  }
+  return { validChoiceCount, invalidRoles };
+}
+
+/**
+ * Round 3 P1 #2 (orig P1 #9): Builds a strictly scoped & target-pinned `v2.team.resume` payload:
+ * - Refuses recovery if ANY selected substitute option disappeared from catalog/strict filter OR
+ *   if a selected alias's resolved `(harness, model, effort)` changed since user confirmed it!
+ * - Submits ONLY pinned concrete `{ harness, model, effort }` bindings (no mutable alias drift).
+ * - Binds `pending_input_action` strictly to the confirmed `(roles, resolvedTargets)` combo key;
+ *   never submits a hidden or stale `discard`/`migrate`!
  */
 export function buildTeamResumePayload(opts: {
   visibleMissingRoles: string[];
-  rebindSelections: Record<string, string>;
-  substituteOptions: { value: string; binding: V2RoleBindingInput }[];
+  rebindSelections: Record<string, ConfirmedRebindChoice | undefined>;
+  substituteOptions: TeamSubstituteOption[];
   pendingInputAction: V2PendingInputAction | "";
   pendingInputSelectorVisible: boolean;
   pendingActionComboKey: string | null;
@@ -1629,11 +1824,30 @@ export function buildTeamResumePayload(opts: {
       pendingInputAction?: V2PendingInputAction;
     }
   | { ok: false; error: string } {
+  const inspection = inspectRebindSelections(
+    opts.visibleMissingRoles,
+    opts.rebindSelections,
+    opts.substituteOptions
+  );
+  if (inspection.invalidRoles.length > 0) {
+    const detail = inspection.invalidRoles
+      .map((item) =>
+        item.reason === "target_changed"
+          ? `${roleLabel(item.role)} 已选替补 (${item.value}) 的解析目标已变更为 ${item.newTarget}`
+          : `${roleLabel(item.role)} 已选替补 (${item.value}) 在当前目录或安全策略中已不可用`
+      )
+      .join("；");
+    return {
+      ok: false,
+      error: `${detail}。请重新确认选择有效替补模型（或切回「保持原绑定」）后再恢复`,
+    };
+  }
+
   const visibleSet = new Set(opts.visibleMissingRoles);
   const overrides: Record<string, V2RoleBindingInput> = {};
-  for (const [role, val] of Object.entries(opts.rebindSelections)) {
-    if (!val || !visibleSet.has(role)) continue;
-    const opt = opts.substituteOptions.find((o) => o.value === val);
+  for (const [role, sel] of Object.entries(opts.rebindSelections)) {
+    if (!sel || !sel.value || !visibleSet.has(role)) continue;
+    const opt = opts.substituteOptions.find((o) => o.value === sel.value);
     if (opt) overrides[role] = opt.binding;
   }
 

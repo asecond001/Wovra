@@ -41,6 +41,7 @@ export interface TeamWorkersDrawerProps {
   teams: V2TeamRun[];
   teamsTruncated: boolean;
   teamsError: string | null;
+  teamsSupplementError: string | null;
   selectedTeamId: string | null;
   workers: V2TeamWorker[];
   selectedWorkerId: string | null;
@@ -74,6 +75,7 @@ export function TeamWorkersDrawer({
   teams,
   teamsTruncated,
   teamsError,
+  teamsSupplementError,
   selectedTeamId,
   workers,
   selectedWorkerId,
@@ -378,7 +380,21 @@ export function TeamWorkersDrawer({
 
         {teamsTruncated && (
           <div className="v2-muted-note" data-team-list-truncated="true">
-            当前仅列出最新 200 个团队及待审批/当前会话团队；更早历史团队未全量拉取。
+            项目协同记录超过 200 条上限：当前已加载项目最新 200 条、当前及近期会话补充记录与待审批引用团队；切换到更早历史会话时将自动补查该会话团队。
+          </div>
+        )}
+
+        {teamsSupplementError && (
+          <div className="v2-warn-line" role="alert" data-team-supplement-error="true">
+            <span>部分历史会话/待审批团队补查失败：{teamsSupplementError}</span>{" "}
+            <button
+              type="button"
+              className="ghost v2-xs-btn"
+              data-action="team-retry-supplement"
+              onClick={onRetryTeams}
+            >
+              重试补查
+            </button>
           </div>
         )}
 

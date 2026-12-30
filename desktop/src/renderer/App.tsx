@@ -120,19 +120,22 @@ import { SettingsModal, type SettingsTab } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
 import { TeamWorkersDrawer } from "./TeamWorkersDrawer";
 import {
+  applyWorkerMessageLivePush,
+  applyWorkerMessagesPageBatch,
   checkTeamIntegrationApproval,
+  computeWorkerMessagesFetchStart,
   countActiveTeamWorkers,
   describeTeamError,
   initialTeamStoreState,
+  initialWorkerMessagesStreamState,
   isScopedResponseFresh,
   isWorkerEventForActiveProject,
-  mergeWorkerMessages,
-  nextWorkerMessagesSyncAfterId,
   readFullTeamIntegrationDiff,
   teamIntegrationCandidateKey,
   teamStoreReducer,
   type Cm6MountedProof,
   type TeamIntegrationReviewedDiff,
+  type WorkerMessagesStreamState,
 } from "./teamState";
 import { TerminalPanel, useTerminal } from "./TerminalPanel";
 import { themeProblem, themeStyle } from "./theme";
@@ -373,13 +376,10 @@ export function App() {
   const selectedWorkerId = teamStore.selection.workerId;
   const teamWorkersByTeam = teamStore.workersByTeam;
   const [teamsError, setTeamsError] = useState<string | null>(null);
-  const [workerMessagesState, setWorkerMessagesState] = useState<{
-    workerId: string | null;
-    messages: V2TeamWorkerMessage[];
-    hasMoreAfter: boolean;
-    nextAfterId: number;
-    error: string | null;
-  }>({ workerId: null, messages: [], hasMoreAfter: false, nextAfterId: 0, error: null });
+  const [teamsSupplementError, setTeamsSupplementError] = useState<string | null>(null);
+  const [workerMessagesState, setWorkerMessagesState] = useState<WorkerMessagesStreamState>(() =>
+    initialWorkerMessagesStreamState(null)
+  );
   const [loadingWorkerMessages, setLoadingWorkerMessages] = useState(false);
   const [teamTemplates, setTeamTemplates] = useState<V2TeamTemplate[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
@@ -405,6 +405,8 @@ export function App() {
   activeProjectIdRef.current = activeProjectId;
   const v2ProjectsRef = useRef<V2Project[]>(v2Projects);
   v2ProjectsRef.current = v2Projects;
+  const v2SessionsRef = useRef<V2Session[]>(v2Sessions);
+  v2SessionsRef.current = v2Sessions;
   const approvalsRef = useRef<V2Approval[]>(approvals);
   approvalsRef.current = approvals;
   const teamsRef = useRef<V2TeamRun[]>(teams);
@@ -455,13 +457,8 @@ export function App() {
     if (!projectId || pairedRef.current) {
       dispatchTeamStore({ type: "RESET_PROJECT", projectId: null });
       setTeamsError(null);
-      setWorkerMessagesState({
-        workerId: null,
-        messages: [],
-        hasMoreAfter: false,
-        nextAfterId: 0,
-        error: null,
-      });
+      setTeamsSupplementError(null);
+      setWorkerMessagesState(initialWorkerMessagesStreamState(null));
       return;
     }
     const seenSinceReqStart = new Set<string>();
@@ -482,15 +479,17 @@ export function App() {
       const truncated = res.teams.length >= 200;
       const incoming = [...res.teams];
       const loadedIds = new Set(incoming.map((t) => t.team_id));
+      const supplementFailures: string[] = [];
 
-      // P2 #1: On cold start when >200 teams exist or pending approvals reference an older team,
-      // explicitly fetch active-session teams & pending-approval teams so none are lost behind the 200 cap!
+      // P2 #2: When >200 teams exist or pending approvals reference an older team, supplement from
+      // active session, recent sibling sessions of this project (catching awaiting_integration in
+      // other sessions on cold start!), and pending approval team_ids, surfacing any failure for retry!
       const extraPromises: Promise<void>[] = [];
       const curSess = activeSessionRef.current;
       if (truncated && curSess && curSess !== NO_SESSION) {
         extraPromises.push(
           window.wovra
-            .v2TeamList({ project_id: projectId, session_id: curSess, limit: 50 })
+            .v2TeamList({ project_id: projectId, session_id: curSess, limit: 200 })
             .then((sessRes) => {
               for (const t of sessRes.teams) {
                 if (t.project_id === projectId && !loadedIds.has(t.team_id)) {
@@ -499,8 +498,32 @@ export function App() {
                 }
               }
             })
-            .catch(() => undefined)
+            .catch((err) => {
+              supplementFailures.push(`当前会话(${curSess}): ${describeTeamError(err)}`);
+            })
         );
+      }
+      if (truncated) {
+        const siblingSessions = v2SessionsRef.current
+          .filter((s) => s.project_id === projectId && s.session_id !== curSess)
+          .slice(0, 12);
+        for (const s of siblingSessions) {
+          extraPromises.push(
+            window.wovra
+              .v2TeamList({ project_id: projectId, session_id: s.session_id, limit: 50 })
+              .then((sessRes) => {
+                for (const t of sessRes.teams) {
+                  if (t.project_id === projectId && !loadedIds.has(t.team_id)) {
+                    loadedIds.add(t.team_id);
+                    incoming.push(t);
+                  }
+                }
+              })
+              .catch((err) => {
+                supplementFailures.push(`会话(${s.session_id}): ${describeTeamError(err)}`);
+              })
+          );
+        }
       }
       const pendingApprovalTeamIds = new Set<string>();
       for (const ap of approvalsRef.current) {
@@ -518,7 +541,9 @@ export function App() {
                 incoming.push(d.team);
               }
             })
-            .catch(() => undefined)
+            .catch((err) => {
+              supplementFailures.push(`待审批团队(${tid}): ${describeTeamError(err)}`);
+            })
         );
       }
       if (extraPromises.length > 0) {
@@ -545,6 +570,9 @@ export function App() {
         truncated,
       });
       setTeamsError(null);
+      setTeamsSupplementError(
+        supplementFailures.length > 0 ? supplementFailures.slice(0, 2).join("；") : null
+      );
     } catch (err) {
       if (scopeEpoch === teamScopeEpochRef.current && gen === teamsListGenRef.current) {
         setTeamsError(describeTeamError(err));
@@ -553,6 +581,38 @@ export function App() {
       activeListSeenSetsRef.current.delete(seenSinceReqStart);
     }
   }, []);
+
+  const supplementTeamsForSession = useCallback(
+    async (projectId: string | null, sessionId: string) => {
+      if (!projectId || !sessionId || sessionId === NO_SESSION || pairedRef.current) return;
+      const scopeEpoch = teamScopeEpochRef.current;
+      try {
+        const res = await window.wovra.v2TeamList({
+          project_id: projectId,
+          session_id: sessionId,
+          limit: 200,
+        });
+        if (
+          scopeEpoch !== teamScopeEpochRef.current ||
+          activeProjectIdRef.current !== projectId ||
+          pairedRef.current
+        ) {
+          return;
+        }
+        for (const t of res.teams) {
+          if (t.project_id === projectId) {
+            for (const seen of activeListSeenSetsRef.current) seen.add(t.team_id);
+            dispatchTeamStore({ type: "TEAM_UPSERT", projectId, team: t });
+          }
+        }
+      } catch (err) {
+        if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projectId) {
+          setTeamsSupplementError(`切换会话补查(${sessionId})失败：${describeTeamError(err)}`);
+        }
+      }
+    },
+    []
+  );
 
   const loadTeamDetail = useCallback(async (teamId: string | null) => {
     if (!teamId || pairedRef.current) return;
@@ -655,13 +715,7 @@ export function App() {
       const gen = ++workerMsgsGenRef.current;
       const scopeEpoch = teamScopeEpochRef.current;
       if (!workerId || pairedRef.current) {
-        setWorkerMessagesState({
-          workerId: null,
-          messages: [],
-          hasMoreAfter: false,
-          nextAfterId: 0,
-          error: null,
-        });
+        setWorkerMessagesState(initialWorkerMessagesStreamState(null));
         setLoadingWorkerMessages(false);
         return;
       }
@@ -669,21 +723,20 @@ export function App() {
       setWorkerMessagesState((prev) =>
         prev.workerId === workerId
           ? { ...prev, error: null }
-          : { workerId, messages: [], hasMoreAfter: false, nextAfterId: 0, error: null }
+          : initialWorkerMessagesStreamState(workerId)
       );
       try {
         const PAGE_LIMIT = 200;
         const MAX_PAGES = 25;
-        const curState = workerMessagesStateRef.current;
-        const currentForWorker = curState.workerId === workerId ? curState.messages : [];
-        let afterId =
-          mode === "continue"
-            ? curState.workerId === workerId
-              ? curState.nextAfterId
-              : 0
-            : nextWorkerMessagesSyncAfterId(currentForWorker, mode === "initial");
+        const curState =
+          workerMessagesStateRef.current.workerId === workerId
+            ? workerMessagesStateRef.current
+            : initialWorkerMessagesStreamState(workerId);
+        const startedAfterId = computeWorkerMessagesFetchStart(curState, mode);
+        let afterId = startedAfterId;
+        let lastContiguousId = startedAfterId;
         const fetched: V2TeamWorkerMessage[] = [];
-        let hasMoreAfter = false;
+        let hitBatchCap = false;
 
         for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx += 1) {
           const res = await window.wovra.v2TeamWorkerMessages(workerId, {
@@ -703,32 +756,33 @@ export function App() {
           }
           const batch = res.messages.filter((m) => m.worker_id === workerId);
           fetched.push(...batch);
+          if (batch.length > 0) {
+            lastContiguousId = Math.max(lastContiguousId, batch[batch.length - 1].id);
+          }
           if (batch.length < PAGE_LIMIT) {
-            hasMoreAfter = false;
+            hitBatchCap = false;
             break;
           }
           const lastId = batch[batch.length - 1].id;
           if (lastId <= afterId) {
-            hasMoreAfter = false;
+            hitBatchCap = false;
             break;
           }
           afterId = lastId;
           if (pageIdx === MAX_PAGES - 1) {
-            hasMoreAfter = true;
+            hitBatchCap = true;
           }
         }
 
-        setWorkerMessagesState((prev) => {
-          const base = prev.workerId === workerId ? prev.messages : [];
-          const merged = mergeWorkerMessages(workerId, base, fetched);
-          return {
+        setWorkerMessagesState((prev) =>
+          applyWorkerMessagesPageBatch(prev, {
             workerId,
-            messages: merged.messages,
-            hasMoreAfter,
-            nextAfterId: Math.max(afterId, merged.maxId),
-            error: null,
-          };
-        });
+            fetched,
+            startedAfterId,
+            lastContiguousId,
+            hitBatchCap,
+          })
+        );
       } catch (err) {
         if (
           scopeEpoch === teamScopeEpochRef.current &&
@@ -736,10 +790,9 @@ export function App() {
           selectedWorkerIdRef.current === workerId
         ) {
           setWorkerMessagesState((prev) => ({
-            workerId,
-            messages: prev.workerId === workerId ? prev.messages : [],
-            hasMoreAfter: prev.workerId === workerId ? prev.hasMoreAfter : false,
-            nextAfterId: prev.workerId === workerId ? prev.nextAfterId : 0,
+            ...(prev.workerId === workerId
+              ? prev
+              : initialWorkerMessagesStreamState(workerId)),
             error: describeTeamError(err),
           }));
         }
@@ -1046,7 +1099,43 @@ export function App() {
     const read = ++approvalReads.current;
     try {
       const { approvals: asked } = await window.wovra.v2ListApprovals(true);
-      if (read === approvalReads.current) setApprovals(asked);
+      if (read !== approvalReads.current) return;
+      setApprovals(asked);
+      // P2 #2: Whenever approvals finish loading, pull any referenced team_id not yet loaded in active project!
+      const liveProj = activeProjectIdRef.current;
+      const scopeEpoch = teamScopeEpochRef.current;
+      if (liveProj) {
+        const knownIds = new Set(teamsRef.current.map((t) => t.team_id));
+        const missingTeamIds = new Set<string>();
+        for (const ap of asked) {
+          if (ap.project_id === liveProj && ap.team_id && !knownIds.has(ap.team_id)) {
+            missingTeamIds.add(ap.team_id);
+          }
+        }
+        for (const tid of missingTeamIds) {
+          void window.wovra
+            .v2TeamGet(tid)
+            .then((d) => {
+              if (
+                scopeEpoch !== teamScopeEpochRef.current ||
+                activeProjectIdRef.current !== liveProj ||
+                d.team.project_id !== liveProj
+              ) {
+                return;
+              }
+              for (const seen of activeListSeenSetsRef.current) seen.add(d.team.team_id);
+              dispatchTeamStore({ type: "TEAM_UPSERT", projectId: liveProj, team: d.team });
+            })
+            .catch((err) => {
+              if (
+                scopeEpoch === teamScopeEpochRef.current &&
+                activeProjectIdRef.current === liveProj
+              ) {
+                setTeamsSupplementError(`待审批团队(${tid})补查失败：${describeTeamError(err)}`);
+              }
+            });
+        }
+      }
     } catch (err) {
       setStatus(`读取待审批任务失败: ${errorText(err)}`);
     }
@@ -1623,20 +1712,7 @@ export function App() {
             msg.worker_id === selectedWorkerIdRef.current &&
             msg.team_id === selectedTeamIdRef.current
           ) {
-            setWorkerMessagesState((prev) => {
-              const base = prev.workerId === msg.worker_id ? prev.messages : [];
-              const merged = mergeWorkerMessages(msg.worker_id, base, [msg]);
-              return {
-                workerId: msg.worker_id,
-                messages: merged.messages,
-                hasMoreAfter: prev.workerId === msg.worker_id ? prev.hasMoreAfter : false,
-                nextAfterId: Math.max(
-                  prev.workerId === msg.worker_id ? prev.nextAfterId : 0,
-                  merged.maxId
-                ),
-                error: prev.error,
-              };
-            });
+            setWorkerMessagesState((prev) => applyWorkerMessageLivePush(prev, msg));
           }
           break;
         }
@@ -1713,13 +1789,8 @@ export function App() {
       projectId: !pairedRemote ? activeProjectId : null,
     });
     setTeamsError(null);
-    setWorkerMessagesState({
-      workerId: null,
-      messages: [],
-      hasMoreAfter: false,
-      nextAfterId: 0,
-      error: null,
-    });
+    setTeamsSupplementError(null);
+    setWorkerMessagesState(initialWorkerMessagesStreamState(null));
     setTeamTemplates([]);
     setSelectedTemplateId(null);
     setTeamPlanPreview(null);
@@ -1734,14 +1805,17 @@ export function App() {
     }
   }, [connected, pairedRemote, activeProjectId, loadTeamsForProject, loadTeamTemplates]);
 
-  // P1 #7: Only auto-focus a session's team when the session genuinely changes or selection is invalid.
-  // Never yank an explicit user selection of an older team back on detail refreshes!
+  // P1 #7 & P2 #2: On genuine session switches, auto-focus that session's team AND supplement
+  // that session's teams when the project list was truncated (>200 teams)!
   useEffect(() => {
     if (!activeSessionId) return;
     const sessionChanged = lastAutoSelectedSessionRef.current !== activeSessionId;
     if (sessionChanged) {
       setTeamReviewedDiff(null);
       setMountedCm6Proof(null);
+      if (connected && !pairedRemote && activeProjectId && teamsTruncated) {
+        void supplementTeamsForSession(activeProjectId, activeSessionId);
+      }
     }
     if (teams.length === 0) return;
     lastAutoSelectedSessionRef.current = activeSessionId;
@@ -1750,19 +1824,21 @@ export function App() {
       activeSessionId,
       sessionChanged,
     });
-  }, [activeSessionId, teams.length]);
+  }, [
+    activeSessionId,
+    teams.length,
+    connected,
+    pairedRemote,
+    activeProjectId,
+    teamsTruncated,
+    supplementTeamsForSession,
+  ]);
 
   // P1 #7: Load selected Team detail WITHOUT wiping an atomically requested `selectedWorkerId`!
   useEffect(() => {
     setTeamReviewedDiff((prev) => (prev && prev.teamId === selectedTeamId ? prev : null));
     if (!connected || pairedRemote || !selectedTeamId) {
-      setWorkerMessagesState({
-        workerId: null,
-        messages: [],
-        hasMoreAfter: false,
-        nextAfterId: 0,
-        error: null,
-      });
+      setWorkerMessagesState(initialWorkerMessagesStreamState(null));
       return;
     }
     void loadTeamDetail(selectedTeamId);
@@ -1771,13 +1847,7 @@ export function App() {
   // Load selected Worker messages with strict worker ownership & paginated `after_id` sync
   useEffect(() => {
     workerMsgsGenRef.current += 1;
-    setWorkerMessagesState({
-      workerId: selectedWorkerId,
-      messages: [],
-      hasMoreAfter: false,
-      nextAfterId: 0,
-      error: null,
-    });
+    setWorkerMessagesState(initialWorkerMessagesStreamState(selectedWorkerId));
     if (!connected || pairedRemote || !selectedWorkerId) {
       setLoadingWorkerMessages(false);
       return;
@@ -3168,20 +3238,7 @@ export function App() {
       workerId === selectedWorkerIdRef.current &&
       res.worker.team_id === selectedTeamIdRef.current
     ) {
-      setWorkerMessagesState((prev) => {
-        const base = prev.workerId === workerId ? prev.messages : [];
-        const merged = mergeWorkerMessages(workerId, base, [res.message]);
-        return {
-          workerId,
-          messages: merged.messages,
-          hasMoreAfter: prev.workerId === workerId ? prev.hasMoreAfter : false,
-          nextAfterId: Math.max(
-            prev.workerId === workerId ? prev.nextAfterId : 0,
-            merged.maxId
-          ),
-          error: prev.error,
-        };
-      });
+      setWorkerMessagesState((prev) => applyWorkerMessageLivePush(prev, res.message));
     }
     setStatus(
       res.reapproval_triggered
@@ -3541,12 +3598,13 @@ export function App() {
             teams={teams}
             teamsTruncated={teamsTruncated}
             teamsError={teamsError}
+            teamsSupplementError={teamsSupplementError}
             selectedTeamId={selectedTeamId}
             workers={selectedTeamWorkers}
             selectedWorkerId={selectedWorkerId}
             messages={workerMessagesState.messages}
             messagesOwnerWorkerId={workerMessagesState.workerId}
-            messagesHasMoreAfter={workerMessagesState.hasMoreAfter}
+            messagesHasMoreAfter={workerMessagesState.hasMoreHistory}
             messagesError={workerMessagesState.error}
             loadingMessages={loadingWorkerMessages}
             templates={teamTemplates}

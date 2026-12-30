@@ -11,6 +11,8 @@ import {
 } from "../src/shared/layout";
 import { parseMarkdown } from "../src/renderer/markdown";
 import {
+  applyWorkerMessageLivePush,
+  applyWorkerMessagesPageBatch,
   availableUserDecisions,
   buildTeamResumePayload,
   buildWorkerScopeKey,
@@ -19,12 +21,16 @@ import {
   classifyWorkerMessage,
   clearSteerDraftIfVersion,
   clearTemplateDraftIfMatching,
+  computeWorkerMessagesFetchStart,
   countActiveTeamWorkers,
   countReviewFindings,
   defaultTemplateEditorDraft,
   describeTeamError,
   filterMessagesForWorker,
+  formatResolvedTargetKey,
   initialTeamStoreState,
+  initialWorkerMessagesStreamState,
+  inspectRebindSelections,
   isPendingInputActionRequiredError,
   isScopedResponseFresh,
   isWorkerEventForActiveProject,
@@ -46,6 +52,7 @@ import {
   upsertWorkerInList,
   validateTeamTemplateForm,
   type TeamIntegrationReviewedDiff,
+  type TeamSubstituteOption,
 } from "../src/renderer/teamState";
 import type {
   LayoutConfig,
@@ -350,6 +357,100 @@ test("P1 #6 & P2 #2: monotonic snapshot merging, live-event preservation, reconn
     seenSinceReqStart: new Set(["w-batch"]),
   });
   assert.equal(store.workersByTeam["team-batch"]?.[0]?.status, "running");
+
+  // Round 3 P1 #1a: Live v5 Team + [W, W2] followed by late v4 create response with ONLY [W]
+  // MUST retain v5 Team, MUST NOT delete W2, and MUST NOT reset selection!
+  let r3Store = initialTeamStoreState("proj-1");
+  const tV5 = mockTeam({ team_id: "team-r3", project_id: "proj-1", version: 5, status: "running", updated_at_ms: 5000 });
+  const w1 = mockWorker({ worker_id: "w-1", team_id: "team-r3", status: "running", active_graph_id: "g-live", stop_gen: 0, current_round: 1, updated_at_ms: 8000, created_at_ms: 100 });
+  const w2 = mockWorker({ worker_id: "w-2", team_id: "team-r3", status: "running", stop_gen: 0, current_round: 1, updated_at_ms: 8000, created_at_ms: 200 });
+  r3Store = teamStoreReducer(r3Store, { type: "TEAM_UPSERT", projectId: "proj-1", team: tV5, selectTeam: true, selectWorkerId: "w-2" });
+  r3Store = teamStoreReducer(r3Store, { type: "WORKER_UPSERT", projectId: "proj-1", worker: w1 });
+  r3Store = teamStoreReducer(r3Store, { type: "WORKER_UPSERT", projectId: "proj-1", worker: w2 });
+  // Late v4 create response containing ONLY [w1]
+  r3Store = teamStoreReducer(r3Store, {
+    type: "TEAM_UPSERT",
+    projectId: "proj-1",
+    team: { ...tV5, version: 4, status: "planning", updated_at_ms: 4000 },
+    workers: [{ ...w1, status: "pending", active_graph_id: null }],
+    selectTeam: true,
+    selectWorkerId: "w-1",
+  });
+  assert.equal(r3Store.teams.find((t) => t.team_id === "team-r3")?.version, 5);
+  assert.deepEqual(
+    r3Store.workersByTeam["team-r3"]?.map((w) => w.worker_id),
+    ["w-1", "w-2"],
+    "late create response must NEVER prune live-pushed worker W2"
+  );
+  assert.equal(r3Store.selection.workerId, "w-2", "stale create response must NEVER reset worker selection");
+
+  // Round 3 P1 #1b: Same stop_gen/ms/round stale `waiting` snapshot MUST NOT overwrite live `running` or wipe active_graph_id!
+  const staleWaiting = mockWorker({
+    worker_id: "w-1",
+    team_id: "team-r3",
+    status: "waiting",
+    active_graph_id: null,
+    stop_gen: 0,
+    current_round: 1,
+    updated_at_ms: 8000,
+    created_at_ms: 100,
+  });
+  r3Store = teamStoreReducer(r3Store, {
+    type: "TEAM_DETAIL_SNAPSHOT",
+    projectId: "proj-1",
+    team: tV5,
+    workers: [staleWaiting, w2],
+    seenSinceReqStart: new Set(["w-1"]),
+  });
+  const w1After = r3Store.workersByTeam["team-r3"]?.find((w) => w.worker_id === "w-1");
+  assert.equal(w1After?.status, "running");
+  assert.equal(w1After?.active_graph_id, "g-live");
+
+  // Round 3 P2 #1: Live message #6001 arriving during paginated history (at #5000 with hasMoreHistory=true)
+  // MUST NOT advance historyCursorId past 5000, and unconsumed steer #12 still triggers incremental re-read!
+  let stream = initialWorkerMessagesStreamState("w-1");
+  stream = applyWorkerMessagesPageBatch(stream, {
+    workerId: "w-1",
+    fetched: [
+      { id: 12, worker_id: "w-1", team_id: "team-1", direction: "user_steer", sender: "user", content: "steer", consumed: false, created_at_ms: 12 },
+      { id: 5000, worker_id: "w-1", team_id: "team-1", direction: "worker_output", sender: "worker", content: "m5000", consumed: true, created_at_ms: 5000 },
+    ],
+    startedAfterId: 0,
+    lastContiguousId: 5000,
+    hitBatchCap: true,
+  });
+  assert.equal(stream.historyCursorId, 5000);
+  assert.equal(stream.hasMoreHistory, true);
+  // Live push #6001 arrives while 5001..6000 have not been paged yet!
+  stream = applyWorkerMessageLivePush(stream, {
+    id: 6001,
+    worker_id: "w-1",
+    team_id: "team-1",
+    direction: "worker_output",
+    sender: "worker",
+    content: "live 6001",
+    consumed: true,
+    created_at_ms: 6001,
+  });
+  assert.equal(stream.historyCursorId, 5000, "live push must NEVER advance historyCursorId past gap");
+  assert.equal(stream.hasMoreHistory, true);
+  assert.equal(stream.liveMaxId, 6001);
+  // "continue" resumes strictly at 5000 (closing 5001..6000), NEVER 6001!
+  assert.equal(computeWorkerMessagesFetchStart(stream, "continue"), 5000);
+  // "incremental" with unconsumed steer #12 starts at 11 to refresh steer consumed status!
+  assert.equal(computeWorkerMessagesFetchStart(stream, "incremental"), 11);
+  // After steer #12 becomes consumed=true, incremental resumes at historyCursorId (5000), NOT 6001!
+  stream = applyWorkerMessagesPageBatch(stream, {
+    workerId: "w-1",
+    fetched: [
+      { id: 12, worker_id: "w-1", team_id: "team-1", direction: "user_steer", sender: "user", content: "steer", consumed: true, created_at_ms: 12 },
+    ],
+    startedAfterId: 11,
+    lastContiguousId: 5000,
+    hitBatchCap: true,
+  });
+  assert.equal(stream.messages.find((m) => m.id === 12)?.consumed, true);
+  assert.equal(computeWorkerMessagesFetchStart(stream, "incremental"), 5000);
 
   // Foreign project worker event with no project_id is still rejected
   store = teamStoreReducer(store, {
@@ -903,40 +1004,62 @@ test("P1 #9: resume payload omits default pending_input_action, requires explici
     /迁移.*丢弃/
   );
 
-  const opts = [
-    { value: "alias:neon", binding: { alias: "neon" } },
-    { value: "alias:astra", binding: { alias: "astra" } },
+  const targetNeon = formatResolvedTargetKey("antigravity", "gemini-4-neon-high", "high");
+  const targetAstra = formatResolvedTargetKey("codex", "gpt-6.3-astra", "high");
+  const targetModelB = formatResolvedTargetKey("codex", "gpt-model-b", "medium");
+  const opts: TeamSubstituteOption[] = [
+    {
+      value: "alias:dev",
+      label: "@dev (antigravity · gemini-4-neon-high)",
+      resolvedTargetKey: targetNeon,
+      binding: { harness: "antigravity", model: "gemini-4-neon-high", effort: "high" },
+    },
+    {
+      value: "alias:astra",
+      label: "@astra (codex · gpt-6.3-astra)",
+      resolvedTargetKey: targetAstra,
+      binding: { harness: "codex", model: "gpt-6.3-astra", effort: "high" },
+    },
   ];
+  const selDev = { implementer: { value: "alias:dev", confirmedTargetKey: targetNeon } };
+  const selAstra = { implementer: { value: "alias:astra", confirmedTargetKey: targetAstra } };
+  const selEmpty = { implementer: undefined };
 
-  const comboNeon = rebindComboKey(["implementer"], { implementer: "alias:neon" });
-  const comboAstra = rebindComboKey(["implementer"], { implementer: "alias:astra" });
-  const comboEmpty = rebindComboKey(["implementer"], { implementer: "" });
+  const comboDev = rebindComboKey(["implementer"], selDev, opts);
+  const comboAstra = rebindComboKey(["implementer"], selAstra, opts);
+  const comboEmpty = rebindComboKey(["implementer"], selEmpty, opts);
 
   // Hidden/stale role override (`reviewer`) is dropped; initial pending_input_action is omitted (NOT "migrate")
+  // AND submitted binding pins concrete `{ harness, model, effort }` (no mutable alias)!
   const initial = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
-    rebindSelections: { implementer: "alias:neon", reviewer: "alias:astra" },
+    rebindSelections: {
+      ...selDev,
+      reviewer: { value: "alias:astra", confirmedTargetKey: targetAstra },
+    },
     substituteOptions: opts,
     pendingInputAction: "",
     pendingInputSelectorVisible: true,
-    pendingActionComboKey: comboNeon,
-    currentComboKey: comboNeon,
+    pendingActionComboKey: comboDev,
+    currentComboKey: comboDev,
     requirePendingInputAction: false,
   });
   assert.equal(initial.ok, true);
   if (initial.ok) {
-    assert.deepEqual(initial.roleBindings, { implementer: { alias: "neon" } });
+    assert.deepEqual(initial.roleBindings, {
+      implementer: { harness: "antigravity", model: "gemini-4-neon-high", effort: "high" },
+    });
     assert.equal(initial.pendingInputAction, undefined);
   }
 
   // Round 2 P1 #3 Case 1: Picked `discard`, then reverted to "保持原绑定" (selector hidden) -> MUST NOT submit `discard`!
   const hiddenDiscard = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
-    rebindSelections: { implementer: "" },
+    rebindSelections: selEmpty,
     substituteOptions: opts,
     pendingInputAction: "discard",
     pendingInputSelectorVisible: false,
-    pendingActionComboKey: comboNeon,
+    pendingActionComboKey: comboDev,
     currentComboKey: comboEmpty,
     requirePendingInputAction: false,
   });
@@ -946,45 +1069,93 @@ test("P1 #9: resume payload omits default pending_input_action, requires explici
     assert.equal(hiddenDiscard.pendingInputAction, undefined);
   }
 
-  // Round 2 P1 #3 Case 2: Picked `discard` for Neon, then switched substitute to Astra -> stale `discard` MUST NOT carry over!
+  // Round 2 P1 #3 Case 2: Picked `discard` for @dev, then switched substitute to @astra -> stale `discard` MUST NOT carry over!
   const changedTarget = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
-    rebindSelections: { implementer: "alias:astra" },
+    rebindSelections: selAstra,
     substituteOptions: opts,
     pendingInputAction: "discard",
     pendingInputSelectorVisible: true,
-    pendingActionComboKey: comboNeon,
+    pendingActionComboKey: comboDev,
     currentComboKey: comboAstra,
     requirePendingInputAction: false,
   });
   assert.equal(changedTarget.ok, true);
   if (changedTarget.ok) {
-    assert.deepEqual(changedTarget.roleBindings, { implementer: { alias: "astra" } });
+    assert.deepEqual(changedTarget.roleBindings, {
+      implementer: { harness: "codex", model: "gpt-6.3-astra", effort: "high" },
+    });
     assert.equal(changedTarget.pendingInputAction, undefined);
   }
+
+  // Round 3 P1 #2a: Same-name alias `@dev` repointed from Model A -> Model B after catalog refresh!
+  // Combo key MUST change, inspection MUST flag target_changed, and buildTeamResumePayload MUST block!
+  const optsRepointed: TeamSubstituteOption[] = [
+    {
+      value: "alias:dev",
+      label: "@dev (codex · gpt-model-b)",
+      resolvedTargetKey: targetModelB,
+      binding: { harness: "codex", model: "gpt-model-b", effort: "medium" },
+    },
+  ];
+  const comboRepointed = rebindComboKey(["implementer"], selDev, optsRepointed);
+  assert.notEqual(comboRepointed, comboDev, "alias repointing MUST change comboKey");
+  assert.equal(
+    inspectRebindSelections(["implementer"], selDev, optsRepointed).invalidRoles[0]?.reason,
+    "target_changed"
+  );
+  const blockedRepointed = buildTeamResumePayload({
+    visibleMissingRoles: ["implementer"],
+    rebindSelections: selDev,
+    substituteOptions: optsRepointed,
+    pendingInputAction: "discard",
+    pendingInputSelectorVisible: true,
+    pendingActionComboKey: comboDev,
+    currentComboKey: comboRepointed,
+    requirePendingInputAction: false,
+  });
+  assert.equal(blockedRepointed.ok, false);
+
+  // Round 3 P1 #2b: Selected option disappears (catalog refresh / strict filter -> substituteOptions=[])!
+  // MUST return `{ ok: false }` — NEVER `{ ok: true, pendingInputAction: "discard" }` with empty roleBindings!
+  assert.equal(
+    inspectRebindSelections(["implementer"], selDev, []).invalidRoles[0]?.reason,
+    "missing"
+  );
+  const blockedMissingOpt = buildTeamResumePayload({
+    visibleMissingRoles: ["implementer"],
+    rebindSelections: selDev,
+    substituteOptions: [],
+    pendingInputAction: "discard",
+    pendingInputSelectorVisible: true,
+    pendingActionComboKey: comboDev,
+    currentComboKey: rebindComboKey(["implementer"], selDev, []),
+    requirePendingInputAction: false,
+  });
+  assert.equal(blockedMissingOpt.ok, false);
 
   // When backend requires explicit decision and user has not chosen for current combo, MUST block locally
   const blocked = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
-    rebindSelections: { implementer: "alias:neon" },
+    rebindSelections: selDev,
     substituteOptions: opts,
     pendingInputAction: "",
     pendingInputSelectorVisible: true,
-    pendingActionComboKey: comboNeon,
-    currentComboKey: comboNeon,
+    pendingActionComboKey: comboDev,
+    currentComboKey: comboDev,
     requirePendingInputAction: true,
   });
   assert.equal(blocked.ok, false);
 
-  // When user explicitly picks "discard" for the current visible combo, payload includes it cleanly
+  // When user explicitly picks "discard" for the current visible combo, payload includes pinned target & discard cleanly
   const explicitDiscard = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
-    rebindSelections: { implementer: "alias:neon" },
+    rebindSelections: selDev,
     substituteOptions: opts,
     pendingInputAction: "discard",
     pendingInputSelectorVisible: true,
-    pendingActionComboKey: comboNeon,
-    currentComboKey: comboNeon,
+    pendingActionComboKey: comboDev,
+    currentComboKey: comboDev,
     requirePendingInputAction: true,
   });
   assert.equal(explicitDiscard.ok, true);
