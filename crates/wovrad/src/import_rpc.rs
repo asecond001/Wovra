@@ -2829,15 +2829,24 @@ mod tests {
         let typed = of_event(json!({ "type": "user_message", "message": "go on" }));
         for (one, two) in [(said("user", "go on"), typed.clone()), (typed.clone(), said("user", "go on"))] {
             for late in [&change_event, &change_item] {
-                for is_aborted in [true, false] {
+                for (is_marked, is_aborted) in [(true, true), (true, false), (false, true), (false, false)] {
                     let w = world();
                     let mut late = late.clone();
                     late["turn_id"] = json!("T2");
-                    let mut rows = vec![turn("T1"), one.clone()];
+                    let mut rows = if is_marked {
+                        vec![turn("T1"), one.clone()]
+                    } else {
+                        // Only the messages say which turn they are of.
+                        let context =
+                            json!({ "type": "turn_context", "payload": { "model": "gpt-6.3-astra" } });
+                        vec![of("T1", one.clone()), context]
+                    };
                     rows.extend(
                         is_aborted.then(|| of_event(json!({ "type": "turn_aborted", "turn_id": "T1" }))),
                     );
-                    rows.extend([turn("T2"), two.clone(), of_event(late), said("assistant", "two")]);
+                    rows.extend(is_marked.then(|| turn("T2")));
+                    let two = if is_marked { two.clone() } else { of("T2", two.clone()) };
+                    rows.extend([two, of_event(late), said("assistant", "two")]);
                     let out = w.codex(&rows);
                     let id = out["sessions"][0]["session_id"].as_str().unwrap();
                     let history = crate::handoff::imported_history(&w.store, id).unwrap();

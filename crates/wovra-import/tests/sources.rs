@@ -1619,6 +1619,63 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
             );
         }
     }
+    // The messages say themselves which turn they are of, and the log forgets that in between.
+    let context = codex_row("turn_context", json!({ "model": "gpt-6.3-astra" }));
+    for (one, two) in [(said("user", "go on"), typed("go on")), (typed("go on"), said("user", "go on"))] {
+        for is_aborted in [true, false] {
+            // The first one may also have it from the beginning of the turn.
+            for start in [vec![of("T1", one.clone())], vec![turn("T1"), one.clone()]] {
+                let mut start = start;
+                start.push(context.clone());
+                start.extend(is_aborted.then(|| aborted(json!("T1"))));
+                for end in late("T2") {
+                    let s = read(
+                        &[&start[..], &[of("T2", two.clone()), end, said("assistant", "second")]].concat(),
+                    );
+                    assert_eq!((s.turns.len(), shown(&s, 0)), (2, vec!["user: go on".into()]), "{start:?}");
+                    let got = shown(&s, 1);
+                    assert!(
+                        got.len() == 3 && got[0] == "user: go on" && got[1].starts_with("one.rs"),
+                        "{got:?}"
+                    );
+                    assert_eq!(got[2], "assistant: second");
+                    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+                }
+                // The same turn is the same message.
+                for end in late("T1") {
+                    let s = read(
+                        &[&start[..], &[of("T1", two.clone()), end, said("assistant", "second")]].concat(),
+                    );
+                    assert_eq!(s.turns.len(), 1, "{start:?}");
+                    let got = shown(&s, 0);
+                    assert!(
+                        got.len() == 3 && got[0] == "user: go on" && got[1].starts_with("one.rs"),
+                        "{got:?}"
+                    );
+                }
+            }
+        }
+        // It gets its name only once, by the second place that has it.
+        let s = read(&[
+            one.clone(),
+            context.clone(),
+            of("T1", two.clone()),
+            context.clone(),
+            of("T2", one.clone()),
+            said("assistant", "a"),
+        ]);
+        assert_eq!((s.turns.len(), shown(&s, 0), shown(&s, 1).len()), (2, vec!["user: go on".into()], 2));
+    }
+    // What is typed after an answer is of a turn that has no name yet, not of the one before.
+    let s = read(&[
+        turn("T1"),
+        said("user", "q1"),
+        said("assistant", "first"),
+        typed("q2"),
+        of("T2", said("user", "q2")),
+        said("assistant", "second"),
+    ]);
+    assert_eq!((s.turns.len(), shown(&s, 1)), (2, vec!["user: q2".into(), "assistant: second".into()]));
     // The end of a turn that comes after the next message does not part the copies of that.
     let s = read(&[
         turn("T1"),

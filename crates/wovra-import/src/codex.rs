@@ -165,6 +165,9 @@ struct Same {
 struct Group {
     number: usize,
     is_open: bool,
+    /// The turn it is known to be of, and whether one of the messages says so itself. The log may
+    /// have forgotten its turn since.
+    turn: Option<(String, bool)>,
     texts: HashMap<String, Same>,
     /// Some versions begin to count anew in every turn.
     ids: HashMap<(String, Result<String, usize>), usize>,
@@ -205,6 +208,13 @@ struct Log<'a> {
     report: &'a mut SourceReport,
 }
 
+impl Group {
+    /// Whether it can have a message of this turn. It can get its name late, but only one.
+    fn may_be_of(&self, turn: &str) -> bool {
+        self.turn.as_ref().is_none_or(|(own, _)| own == turn)
+    }
+}
+
 impl Log<'_> {
     /// The turn and the part of the log of the line that is read.
     fn place(&self) -> (Option<String>, usize) {
@@ -230,8 +240,11 @@ impl Log<'_> {
         if !is_same {
             // What was said in another turn was said for that one. A message that is there before
             // any turn has a name may be the first one of this.
-            self.group.is_open &= self.turn.is_none();
+            self.group.is_open &= self.turn.is_none() && self.group.may_be_of(turn);
             self.next_part(self.entries.len());
+        }
+        if self.group.is_open {
+            self.group.turn.get_or_insert_with(|| (turn.to_owned(), false));
         }
         self.left = None;
         self.turn = Some(turn.to_owned());
@@ -250,7 +263,7 @@ impl Log<'_> {
     fn asks(&mut self, from: From, id: Option<&str>, text: &str) -> Asked {
         let (turn, section) = self.place();
         let g = &mut self.group;
-        if !g.is_open {
+        if !g.is_open || turn.as_ref().is_some_and(|t| !g.may_be_of(t)) {
             *g = Group { number: g.number + 1, is_open: true, messages: g.messages, ..Group::default() };
         }
         let group = g.number;
@@ -278,6 +291,12 @@ impl Log<'_> {
             for e in self.entries[at..].iter_mut().filter(|e| !e.is_sure) {
                 (e.turn, e.section) = (None, self.section);
             }
+            self.group.turn.take_if(|(_, is_sure)| !*is_sure);
+        }
+        match (&self.own, &self.turn) {
+            (Some((turn, _)), _) => self.group.turn = Some((turn.clone(), true)),
+            (None, Some(turn)) => _ = self.group.turn.get_or_insert_with(|| (turn.clone(), false)),
+            (None, None) => {}
         }
         self.has_typed |= from != From::Response;
         Asked { group, message }
