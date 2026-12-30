@@ -985,28 +985,57 @@ export function v2ImportPreview(v: unknown): V2ImportPreviewInput {
   return out;
 }
 
-/** Only sessions named one by one can be imported: "all" would take more than was looked at. */
+/**
+ * Only sessions named one by one can be imported, each as the preview has shown it: without its
+ * binding nobody knows what was agreed to.
+ */
 export function v2ImportSelections(v: unknown): V2ImportSelection[] {
   if (!Array.isArray(v) || v.length === 0 || v.length > 200) {
     throw new InvalidArgError("selections must list 1..200 selections");
   }
   return v.map((s: unknown, i) => {
-    const o = record(s, `selections[${i}]`, ["source", "idempotency_keys"], ["path", ...IMPORT_WISH]);
+    const name = `selections[${i}]`;
+    const o = record(s, name, ["source", "idempotency_keys", "bindings"], ["path", ...IMPORT_WISH]);
+    const keys = v2ImportKeys(o.idempotency_keys);
+    const given = record(o.bindings, `${name}.bindings`, keys);
     return {
-      source: v2ImportSource(o.source, `selections[${i}].source`),
-      idempotency_keys: v2ImportKeys(o.idempotency_keys),
-      ...(o.path === undefined ? {} : { path: v2AbsolutePath(o.path, `selections[${i}].path`) }),
+      source: v2ImportSource(o.source, `${name}.source`),
+      idempotency_keys: keys,
+      bindings: Object.fromEntries(
+        keys.map((k) => [k, matching(given[k], `${name}.bindings`, IMPORT_KEY)])
+      ),
+      ...(o.path === undefined ? {} : { path: v2AbsolutePath(o.path, `${name}.path`) }),
       ...v2ImportWish(o),
     };
   });
 }
 
-/** All of `next_cursor`, never a part of it: pages of two revisions do not go together. */
-export function v2ImportCursor(v: unknown): Partial<V2ImportCursor> {
-  const o = record(v, "cursor", ["after_ordinal", "block_offset", "import_revision"]);
+/** All of `previous_cursor`, never a part of it: pages of two revisions do not go together. */
+export function v2ImportCursor(v: unknown): V2ImportCursor {
+  const o = record(v, "cursor", ["before_ordinal", "before_block", "import_revision"]);
   return {
-    ...(o.after_ordinal === null ? {} : { after_ordinal: version(o.after_ordinal, "after_ordinal") }),
-    block_offset: version(o.block_offset, "block_offset"),
+    before_ordinal: version(o.before_ordinal, "before_ordinal"),
+    before_block: version(o.before_block, "before_block"),
     import_revision: version(o.import_revision, "import_revision"),
   };
+}
+
+export function v2SessionIds(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length > 500) throw new InvalidArgError("sessionIds must list 0..500 IDs");
+  return v.map((s: unknown, i) => id(s, `sessionIds[${i}]`));
+}
+
+/** One page of a list. It always gets further than `after`, so that reading it comes to an end. */
+export function v2ListPage(
+  v: unknown,
+  list: "projects" | "sessions",
+  after: string | undefined
+): { items: unknown[]; after: string | undefined } {
+  const o = (v ?? {}) as Record<string, unknown>;
+  const [items, next] = [o[list], o.next_after ?? undefined];
+  const goesOn = typeof next === "string" && (after === undefined || next !== after);
+  if (!Array.isArray(items) || (next !== undefined && (!goesOn || items.length === 0))) {
+    throw new Error(`ERR_INVALID_RESPONSE: wovrad sent no page of ${list}`);
+  }
+  return { items, after: next as string | undefined };
 }

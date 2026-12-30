@@ -1,4 +1,5 @@
 import type {
+  V2ImportBatch,
   V2ImportCursor,
   V2ImportedBlock,
   V2ImportedTurn,
@@ -16,6 +17,8 @@ import type {
   V2ImportSkipped,
   V2ImportSourceApp,
   V2ImportWish,
+  V2SubscriptionMode,
+  V2WorkspaceSensitivity,
   WovraBridge,
 } from "../shared/types";
 import { errorText } from "./errors";
@@ -40,13 +43,26 @@ const PROBLEMS: Record<string, string> = {
   project_conflict: "归属冲突",
   unsafe_path: "目录名疑似含凭据",
   not_found: "来源中已找不到",
+  import_outdated: "预览后有变化",
+  not_checked: "没有检查归属",
 };
 export const problemLabel = (code: string): string => PROBLEMS[code] ?? code;
+
+const HINTS: Record<string, string> = {
+  needs_project: "来源没有说明它在哪个目录工作，或这台电脑上没有那个目录。请指定目标项目或目录。",
+  project_conflict: "它会和安全级别更严的项目共用文件，或它已经在另一个项目里。请确认它属于哪个项目。",
+  unsafe_path: "它的目录名里像是有凭据，不能保存。请另外指定目标项目或目录。",
+  not_found: "来源里没有这个对话了，或没能完整读到它。请重新扫描。",
+  import_outdated: "来源内容、目标项目或安全级别和预览时不同，没有写入。请重新核对后再导入。",
+};
+/** What to do about it. The reason wovrad gives says more, with the names of files in it. */
+export const problemHint = (code: string): string | null => HINTS[code] ?? null;
 
 const FAILURES: Record<string, string> = {
   ERR_SCAN_OUTDATED: "来源里的对话有增减或顺序改变，需要重新扫描",
   ERR_IMPORT_OUTDATED: "导入期间项目、安全级别或对话刚被改过，请重新检查后再导入",
   ERR_HISTORY_CHANGED: "导入历史已更新，需要从头读取",
+  ERR_ROLE_MODE_FORBIDDEN: "这台电脑是另一台 Home 的副本，不能在这里导入。请在 Home 上导入",
   ERR_NOT_FOUND: "来源中已找不到这些对话，请重新扫描",
   ERR_IPC_TIMEOUT: "等待超时，结果未知。重新扫描可看到实际写入的内容",
   ERR_IPC_CLOSED: "与 wovrad 的连接中断，结果未知。重新扫描可看到实际写入的内容",
@@ -55,6 +71,22 @@ export function importErrorText(err: unknown): string {
   const message = errorText(err);
   const code = Object.keys(FAILURES).find((c) => message.includes(c));
   return code ? `${FAILURES[code]}（${code}）` : message;
+}
+
+/** What the security level of a target means for the user, or null at the usual one. */
+export function levelLabel(p: {
+  sensitivity: V2WorkspaceSensitivity;
+  subscription_mode: V2SubscriptionMode;
+}): string | null {
+  if (p.sensitivity === "high_sensitivity") return "高敏 · 严格审批";
+  return p.subscription_mode === "strict_per_task" ? "严格审批" : null;
+}
+
+/** A path in two parts: when there is no room, the first is shortened and the end stays. */
+export function splitPath(path: string): { head: string; tail: string } {
+  const at = [...path.matchAll(/[\\/](?=[^\\/])/g)].map((m) => m.index);
+  const cut = at[at.length - 1] ?? 0;
+  return { head: path.slice(0, cut), tail: path.slice(cut) };
 }
 
 // ------------------------------------------------------------------ scan
@@ -212,6 +244,50 @@ export function setPicked(picks: Picks, items: PickedSession[], on: boolean): Pi
   return next;
 }
 
+/** Nothing of a source that is now read elsewhere stays: neither its sessions nor what was said of them. */
+export function withoutSource(
+  picks: Picks,
+  wishes: Wishes,
+  app: V2ImportSourceApp
+): { picks: Picks; wishes: Wishes } {
+  const gone = [...picks.values()].filter((p) => p.source === app);
+  const rest = setPicked(picks, gone, false);
+  // Also of sessions that are not chosen any more: they may be of that source.
+  return { picks: rest, wishes: new Map([...wishes].filter(([key]) => rest.has(key))) };
+}
+
+/**
+ * Takes over what a new scan says of the chosen sessions. One that is of another directory now
+ * stays chosen, but what the user said about where it goes was about the one before: it is named
+ * in `reset` and has to be decided again.
+ */
+export function refreshPicks(
+  picks: Picks,
+  wishes: Wishes,
+  view: ScanView,
+  paths: SourcePaths
+): { picks: Picks; wishes: Wishes; reset: string[] } {
+  const next = new Map(picks);
+  const said = new Map(wishes);
+  const reset: string[] = [];
+  for (const g of filterScan(view, { source: null, status: "all", query: "" })) {
+    for (const s of g.sessions) {
+      const old = picks.get(s.idempotency_key);
+      if (!old) continue;
+      const now = pickOf(g, s, paths);
+      next.set(now.key, now);
+      if (!sameOrigin(old, now) && said.delete(now.key)) reset.push(now.key);
+    }
+  }
+  return { picks: next, wishes: said, reset };
+}
+
+const sameOrigin = (a: PickedSession, b: PickedSession): boolean =>
+  a.source === b.source &&
+  a.path === b.path &&
+  a.projectPath === b.projectPath &&
+  a.projectName === b.projectName;
+
 export type Tri = "none" | "some" | "all";
 export function triOf(keys: string[], has: (key: string) => boolean): Tri {
   const on = keys.filter(has).length;
@@ -241,8 +317,8 @@ export function wishInput(wish: Wish | undefined): V2ImportWish {
 }
 
 /** Sessions that can be asked for together: of one source, at one place, with one wish. */
-export function batchesOf(picks: Iterable<PickedSession>, wishes: Wishes, size: number): V2ImportSelection[] {
-  const groups = new Map<string, V2ImportSelection>();
+export function batchesOf(picks: Iterable<PickedSession>, wishes: Wishes, size: number): V2ImportBatch[] {
+  const groups = new Map<string, V2ImportBatch>();
   for (const p of picks) {
     const wish = wishInput(wishes.get(p.key));
     const id = JSON.stringify([p.source, p.path ?? null, wish]);
@@ -258,7 +334,7 @@ export function batchesOf(picks: Iterable<PickedSession>, wishes: Wishes, size: 
     }
     group.idempotency_keys.push(p.key);
   }
-  const out: V2ImportSelection[] = [];
+  const out: V2ImportBatch[] = [];
   for (const g of groups.values()) {
     for (let at = 0; at < g.idempotency_keys.length; at += size) {
       out.push({ ...g, idempotency_keys: g.idempotency_keys.slice(at, at + size) });
@@ -279,7 +355,7 @@ const ATTEMPTS = 3;
 
 async function checkBatch(
   preview: (input: V2ImportPreviewInput) => Promise<V2ImportPreviewResult>,
-  batch: V2ImportSelection
+  batch: V2ImportBatch
 ): Promise<Map<string, Checked>> {
   for (let attempt = 1; ; attempt++) {
     const out = new Map<string, Checked>();
@@ -332,6 +408,48 @@ export async function checkTargets(
   }
 }
 
+/** The session as the preview has just read it, with all that decides where it goes. */
+const pickFrom = (old: PickedSession, found: V2ImportPreviewSession): PickedSession => ({
+  ...old,
+  title: found.session.title,
+  turns: found.session.turn_count,
+  projectPath: found.project_path,
+  projectName: found.project_name,
+});
+
+/**
+ * What a check has found out about the sessions themselves. Those in `again` worked somewhere
+ * else when the user said where they go: that is taken back, and they are to be checked anew.
+ */
+export function takeOver(
+  picks: Picks,
+  wishes: Wishes,
+  part: CheckedAll
+): { picks: Picks; wishes: Wishes; again: string[] } {
+  const next = new Map(picks);
+  const said = new Map(wishes);
+  const again: string[] = [];
+  for (const [key, { found }] of part) {
+    const old = picks.get(key);
+    if (!old || !found) continue;
+    const now = pickFrom(old, found);
+    next.set(key, now);
+    if (!sameOrigin(old, now) && said.delete(key)) again.push(key);
+  }
+  return { picks: next, wishes: said, again };
+}
+
+/** Whether what is shown of a session is of the very state that was checked. */
+export const isSameState = (checked: Checked | undefined, sample: V2ImportPreviewSession): boolean =>
+  !checked?.found ||
+  (checked.found.source_version === sample.source_version && checked.found.binding === sample.binding);
+
+/** The source has moved on since it was checked: it cannot be imported until it is looked at again. */
+export const outdatedCheck = (c: Checked): Checked => ({
+  ...c,
+  problem: { code: "import_outdated", reason: "ERR_IMPORT_OUTDATED" },
+});
+
 /** Splits what was chosen into what can be imported and what the user has to decide about. */
 export function readiness(
   picks: Picks,
@@ -349,6 +467,7 @@ export function readiness(
 
 export interface ImportFailure {
   source: V2ImportSourceApp;
+  keys: string[];
   titles: string[];
   message: string;
   /** False if nothing was sent for these. Otherwise some of them may have been written. */
@@ -456,7 +575,10 @@ export async function runImport(
   for (const batch of batchesOf(ready, wishes, IMPORT_BATCH)) {
     const titles = batch.idempotency_keys.map((k) => picks.get(k)?.title ?? k);
     const fail = (message: string, attempted: boolean) => ({
-      failures: [...report.failures, { source: batch.source, titles, message, attempted }],
+      failures: [
+        ...report.failures,
+        { source: batch.source, keys: batch.idempotency_keys, titles, message, attempted },
+      ],
     });
     if (lost || isStopped()) {
       report = {
@@ -467,7 +589,10 @@ export async function runImport(
       continue;
     }
     try {
-      const part = await execute([batch]);
+      const bindings = Object.fromEntries(
+        batch.idempotency_keys.map((k) => [k, checked.get(k)?.found?.binding ?? ""])
+      );
+      const part = await execute([{ ...batch, bindings }]);
       const moved = part.sessions
         .filter((s) => {
           const want = expected.get(JSON.stringify([s.source, s.external_id]));
@@ -491,23 +616,48 @@ export async function runImport(
 }
 
 /** The conversation to open after an import: a new one, else one that has more now. */
-export function sessionToOpen(receipt: V2ImportReceipt): string | null {
-  const by = (action: string) => receipt.sessions.find((s) => s.action === action)?.session_id;
+export function sessionToOpen(
+  receipt: V2ImportReceipt
+): { sessionId: string; projectId: string } | null {
+  const by = (action: string) => {
+    const s = receipt.sessions.find((s) => s.action === action);
+    return s && { sessionId: s.session_id, projectId: s.project_id };
+  };
   return by("created") ?? by("updated") ?? by("unchanged") ?? null;
 }
 
-/** Whether everything went as wished. Anything else is never called a success. */
+/**
+ * How an import ended. `unknown` if a part of it was sent and no receipt came back: some of it
+ * may be there. Anything but `clean` is never called a success.
+ */
+export type Outcome = "clean" | "partial" | "unknown" | "nothing";
+export function outcomeOf(r: ImportReport): Outcome {
+  if (r.failures.some((f) => f.attempted)) return "unknown";
+  if (isClean(r)) return "clean";
+  return r.receipt.sessions.length + r.receipt.omitted_sessions > 0 ? "partial" : "nothing";
+}
+
+/** Whether everything went as wished. */
 export const isClean = (r: ImportReport): boolean =>
   r.failures.length === 0 &&
+  r.moved.length === 0 &&
   r.receipt.skipped_sessions.length === 0 &&
   r.receipt.omitted_skipped_sessions === 0 &&
   r.receipt.conflicting_turns === 0;
 
+/** Sessions of a report that can be looked at once more and imported then. */
+export function toRecheck(r: ImportReport, picks: Picks): PickedSession[] {
+  const keys = new Set([
+    ...r.failures.flatMap((f) => f.keys),
+    ...r.receipt.skipped_sessions.flatMap((s) => s.idempotency_key ?? []),
+  ]);
+  return [...picks.values()].filter((p) => keys.has(p.key));
+}
+
 // ------------------------------------------------------------------ imported history
 
-const HISTORY_PAGE = 50;
-/** Turns shown at first, if there are as many. */
-const HISTORY_TAIL = 20;
+/** Turns asked for at once. wovrad sends fewer if they are long, but always some. */
+const HISTORY_PAGE = 30;
 
 type ReadTurns = (
   sessionId: string,
@@ -516,93 +666,143 @@ type ReadTurns = (
 ) => Promise<V2ImportedTurnPage>;
 
 /**
- * The imported part of a conversation. wovrad reads it only forwards, but the end is what the
- * user goes on from. So all pages are passed once, and of each the cursor it begins at is kept,
- * as wovrad gave it. With that a page before those on screen can be read again later.
+ * The imported part of a conversation, from its end backwards: the end is what the user goes on
+ * from. Only what was asked for is read and kept, however long the conversation is.
  */
 export interface ImportedHistory {
   sessionId: string;
   revision: number;
-  /** Where each page begins; null is the beginning. */
-  starts: (V2ImportCursor | null)[];
   /** Pages without a hole between them, up to the last one. */
   pages: V2ImportedTurn[][];
+  /** Where the page before these ends, as wovrad gave it; null at the beginning. */
+  previous: V2ImportCursor | null;
   totalTurns: number;
 }
 
-/** Of one page, checked to be of the history that was asked for. */
+export const hasEarlier = (h: ImportedHistory | null): boolean => h !== null && h.previous !== null;
+
+/**
+ * One page, checked to be of this conversation, of this state of it, and to end right where it
+ * was asked to. Nothing else may be put together with what is on screen.
+ */
 async function readPage(
   read: ReadTurns,
   sessionId: string,
   at: V2ImportCursor | null
 ): Promise<V2ImportedTurnPage> {
   const page = await read(sessionId, HISTORY_PAGE, at ?? undefined);
-  if (at && page.import_revision !== at.import_revision) {
+  const { turns, previous_cursor: previous, import_revision: revision } = page;
+  if (page.session_id !== sessionId) {
+    throw new Error("ERR_HISTORY_MISMATCH: a page of another conversation");
+  }
+  if ((at && revision !== at.import_revision) || (previous && previous.import_revision !== revision)) {
     throw new Error("ERR_HISTORY_CHANGED: a page of another revision");
   }
+  const [first, last] = [turns[0], turns[turns.length - 1]];
+  const end = last && last.block_offset + last.blocks.length;
+  const meets =
+    !at || !last
+      ? !at
+      : at.before_block > 0
+        ? last.ordinal === at.before_ordinal && end === at.before_block
+        : last.ordinal < at.before_ordinal && last.omitted_blocks === 0;
+  const goesOn =
+    !previous ||
+    (first !== undefined &&
+      previous.before_ordinal === first.ordinal &&
+      previous.before_block === first.block_offset);
+  if (!meets || !goesOn) throw new Error("ERR_HISTORY_MISMATCH: a page from another place");
   return page;
 }
 
-/** Finds the end. Null if nothing was imported, or if nobody wants it any more. */
-export async function openHistory(
-  read: ReadTurns,
-  sessionId: string,
-  isWanted: () => boolean = () => true
-): Promise<ImportedHistory | null> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const starts: (V2ImportCursor | null)[] = [];
-      let pages: V2ImportedTurn[][] = [];
-      let at: V2ImportCursor | null = null;
-      let revision = 0;
-      let last = -1;
-      let totalTurns = 0;
-      do {
-        const page: V2ImportedTurnPage = await readPage(read, sessionId, at);
-        if (!isWanted()) return null;
-        starts.push(at);
-        revision = page.import_revision;
-        for (const t of page.turns) {
-          if (t.ordinal !== last) totalTurns += 1;
-          last = t.ordinal;
-        }
-        pages.push(page.turns);
-        // Only what is shown is kept: a history can be larger than the memory for it.
-        while (pages.length > 1 && countTurns(pages.slice(1)) >= HISTORY_TAIL) pages = pages.slice(1);
-        at = page.next_cursor;
-      } while (at);
-      return totalTurns === 0 ? null : { sessionId, revision, starts, pages, totalTurns };
-    } catch (err) {
-      if (!hasCode(err, "ERR_HISTORY_CHANGED") || attempt >= ATTEMPTS) throw err;
-    }
-  }
+export interface HistoryState {
+  sessionId: string | null;
+  history: ImportedHistory | null;
+  loading: boolean;
+  error: string | null;
 }
-
-const countTurns = (pages: V2ImportedTurn[][]): number =>
-  new Set(pages.flatMap((p) => p.map((t) => t.ordinal))).size;
-
-export const hasEarlier = (h: ImportedHistory | null): boolean =>
-  h !== null && h.pages.length < h.starts.length;
+const NO_HISTORY: HistoryState = { sessionId: null, history: null, loading: false, error: null };
+const HISTORY_UPDATED = "导入历史已更新，已从头重新读取";
 
 /**
- * Puts the page before the ones on screen in front. If the history has changed, nothing of the
- * old one is kept: it is read from the beginning, and `reset` says so.
+ * Reads the imported part of the conversation on screen. As soon as it is known that there is
+ * another state of it, nothing of the old one is left, whether or not the new one can be read.
+ * Every read belongs to one number, and what comes back for an older one is dropped.
  */
-export async function openEarlier(
-  read: ReadTurns,
-  h: ImportedHistory,
-  isWanted: () => boolean = () => true
-): Promise<{ history: ImportedHistory | null; reset: boolean }> {
-  if (!hasEarlier(h)) return { history: h, reset: false };
-  try {
-    const page = await readPage(read, h.sessionId, h.starts[h.starts.length - h.pages.length - 1]);
-    if (page.import_revision !== h.revision) {
-      throw new Error("ERR_HISTORY_CHANGED: a page of another revision");
+export class HistoryReader {
+  private state = NO_HISTORY;
+  private reads = 0;
+
+  constructor(
+    private readonly read: ReadTurns,
+    private readonly onState: (state: HistoryState) => void,
+    private readonly onNotice: (text: string) => void
+  ) {}
+
+  /** The end of a conversation, or of none. `notice` is said once it is there. */
+  async open(sessionId: string | null, notice?: string): Promise<void> {
+    const read = ++this.reads;
+    if (sessionId === null) return this.set(NO_HISTORY);
+    this.set({ sessionId, history: null, loading: true, error: null });
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const page = await readPage(this.read, sessionId, null);
+        if (read !== this.reads) return;
+        const history: ImportedHistory = {
+          sessionId,
+          revision: page.import_revision,
+          pages: [page.turns],
+          previous: page.previous_cursor,
+          totalTurns: page.total_turns,
+        };
+        this.set({ sessionId, history, loading: false, error: null });
+        if (notice) this.onNotice(notice);
+        return;
+      } catch (err) {
+        if (read !== this.reads) return;
+        if (hasCode(err, "ERR_HISTORY_CHANGED") && attempt < ATTEMPTS) continue;
+        this.set({ sessionId, history: null, loading: false, error: importErrorText(err) });
+        return;
+      }
     }
-    return { history: { ...h, pages: [page.turns, ...h.pages] }, reset: false };
-  } catch (err) {
-    if (!hasCode(err, "ERR_HISTORY_CHANGED")) throw err;
-    return { history: await openHistory(read, h.sessionId, isWanted), reset: true };
+  }
+
+  /** Puts the page before the ones on screen in front of them. */
+  async earlier(): Promise<void> {
+    const { sessionId, history, loading } = this.state;
+    if (!history?.previous || loading) return;
+    const read = ++this.reads;
+    this.set({ ...this.state, loading: true });
+    try {
+      const page = await readPage(this.read, history.sessionId, history.previous);
+      if (read !== this.reads) return;
+      this.set({
+        sessionId,
+        history: { ...history, pages: [page.turns, ...history.pages], previous: page.previous_cursor },
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      if (read !== this.reads) return;
+      if (hasCode(err, "ERR_HISTORY_CHANGED")) return this.open(sessionId, HISTORY_UPDATED);
+      this.set({ ...this.state, loading: false });
+      this.onNotice(`读取更早的导入历史失败: ${importErrorText(err)}`);
+    }
+  }
+
+  /** More was imported to these conversations: what is on screen may be an old state. */
+  changed(sessionIds: string[]): void {
+    const { sessionId } = this.state;
+    if (sessionId !== null && sessionIds.includes(sessionId)) void this.open(sessionId, HISTORY_UPDATED);
+  }
+
+  retry(): void {
+    void this.open(this.state.sessionId);
+  }
+
+  private set(state: HistoryState): void {
+    this.state = state;
+    this.onState(state);
   }
 }
 
@@ -612,13 +812,11 @@ export function joinTurns(pages: V2ImportedTurn[][]): V2ImportedTurn[] {
   for (const t of pages.flat()) {
     const last = out[out.length - 1];
     if (last?.ordinal === t.ordinal && last.block_offset + last.blocks.length === t.block_offset) {
-      out[out.length - 1] = {
-        ...last,
-        blocks: [...last.blocks, ...t.blocks],
-        omitted_blocks: t.omitted_blocks,
-      };
+      // Its own list, made below: a turn of very many pages is not copied for each of them.
+      for (const b of t.blocks) last.blocks.push(b);
+      last.omitted_blocks = t.omitted_blocks;
     } else {
-      out.push(t);
+      out.push({ ...t, blocks: [...t.blocks] });
     }
   }
   return out;
@@ -630,7 +828,10 @@ export type ImportedPart =
   | { type: "user" | "assistant"; text: string }
   | { type: "steps"; steps: ImportedStep[] };
 
-/** What was said, with everything done in between as one part that can be opened. */
+/**
+ * What was said, with everything done in between as one part that can be opened. `at` is where a
+ * part ends: that stays the same when blocks before it are added.
+ */
 export function partsOf(blocks: V2ImportedBlock[]): { at: number; part: ImportedPart }[] {
   const out: { at: number; part: ImportedPart }[] = [];
   blocks.forEach((b, at) => {
@@ -638,9 +839,11 @@ export function partsOf(blocks: V2ImportedBlock[]): { at: number; part: Imported
       out.push({ at, part: { type: b.kind, text: b.text } });
       return;
     }
-    const last = out[out.length - 1]?.part;
-    if (last?.type === "steps") last.steps.push(b);
-    else out.push({ at, part: { type: "steps", steps: [b] } });
+    const last = out[out.length - 1];
+    if (last?.part.type === "steps") {
+      last.part.steps.push(b);
+      last.at = at;
+    } else out.push({ at, part: { type: "steps", steps: [b] } });
   });
   return out;
 }

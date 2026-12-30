@@ -46,7 +46,8 @@ import {
 } from "./diffState";
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
-import { ImportWizardModal } from "./ImportWizardModal";
+import { ImportWizardModal, type OpenProblem } from "./ImportWizardModal";
+import { openable, sessionsOf, WorkspaceLists } from "./workspace";
 import { FleetPanel } from "./FleetPanel";
 import {
   beginProjectGitRefresh,
@@ -84,7 +85,6 @@ import {
   refusalText,
   SESSION,
   visibleRuntimeError,
-  visibleSessions,
   type BoundRuntimeError,
 } from "./runtime";
 import {
@@ -543,24 +543,30 @@ export function App() {
     }
   }, []);
 
-  const workspaceReads = useRef(0);
+  const [lists] = useState(
+    () =>
+      new WorkspaceLists(
+        {
+          projects: async () => (await window.wovra.v2ListProjects(false)).projects,
+          sessions: async (ids) => (await window.wovra.v2ListSessions(undefined, false, ids)).sessions,
+        },
+        (view) => {
+          setV2Projects(view.projects);
+          setV2Sessions(view.sessions);
+        },
+        (err) => setStatus(`读取项目与对话失败: ${errorText(err)}`)
+      )
+  );
   const readV2Workspace = useCallback(async (): Promise<V2Session[]> => {
-    const read = ++workspaceReads.current;
-    const [projRes, sessRes, presRes] = await Promise.all([
-      window.wovra.v2ListProjects(false),
-      window.wovra.v2ListSessions(undefined, false),
+    const [view, presRes] = await Promise.all([
+      lists.reload(),
       window.wovra.v2PresenceStatus(),
       loadApprovals(),
     ]);
-    const sessions = visibleSessions(projRes.projects, sessRes.sessions);
-    if (read === workspaceReads.current) {
-      setV2Projects(projRes.projects);
-      setV2Sessions(sessions);
-      setV2Presence(presRes);
-      setWorkspaceKnown(true);
-    }
-    return sessions;
-  }, [loadApprovals]);
+    setV2Presence(presRes);
+    setWorkspaceKnown(true);
+    return view.sessions;
+  }, [lists, loadApprovals]);
 
   const loadV2Workspace = useCallback(async (): Promise<void> => {
     if (pairedRef.current) return;
@@ -571,6 +577,45 @@ export function App() {
     }
   }, [readV2Workspace]);
   loadV2WorkspaceRef.current = loadV2Workspace;
+
+  /**
+   * Shows an imported conversation. What is on screen is only left for it once it is known to be
+   * there, in the project it was imported to, and in the list: else another one would be shown.
+   */
+  const openImported = useCallback(
+    async (sid: string, projectId: string, restore: boolean): Promise<OpenProblem | null> => {
+      const wanted = { sessionId: sid, projectId };
+      const look = async () => {
+        const [{ projects }, { sessions }] = await Promise.all([
+          window.wovra.v2ListProjects(true),
+          window.wovra.v2ListSessions(undefined, true, [sid]),
+        ]);
+        return openable(sessions[0], projects.find((p) => p.project_id === projectId), wanted);
+      };
+      try {
+        let state = await look();
+        if (restore && state === "project_archived") {
+          await window.wovra.v2UpdateProject({ project_id: projectId, archived: false });
+          state = await look();
+        }
+        if (restore && state === "archived") {
+          await window.wovra.v2UpdateSession({ session_id: sid, archived: false });
+          state = await look();
+        }
+        if (state !== "ok") return { reason: state };
+        const { sessions } = await lists.reload();
+        if (!sessions.some((s) => s.session_id === sid && s.project_id === projectId)) {
+          return { reason: "failed", message: "它还没有出现在对话列表里，请重试" };
+        }
+        closeModal();
+        setActiveSessionId(sid);
+        return null;
+      } catch (err) {
+        return { reason: "failed", message: errorText(err) };
+      }
+    },
+    [lists, closeModal]
+  );
 
   const recordsRef = useRef(records);
   recordsRef.current = records;
@@ -841,9 +886,18 @@ export function App() {
           }
           break;
         case "project.changed":
-        case "session.changed":
-          void loadV2Workspace();
+          if (pairedRef.current) break;
+          // One that an import has made: its conversations are told of apart.
+          if (ev.payload.imported === true) void lists.reloadProjects();
+          else void loadV2Workspace();
           break;
+        case "session.changed": {
+          if (pairedRef.current) break;
+          const ids = sessionsOf(ev.payload);
+          if (ids) void lists.changed(ids);
+          else void loadV2Workspace();
+          break;
+        }
         case "session.runtime_switched":
           void loadV2Workspace();
           void loadRecords(String(ev.payload.session_id ?? active));
@@ -886,6 +940,7 @@ export function App() {
     loadApprovals,
     loadV2Workspace,
     loadV2ProvidersAndCatalog,
+    lists,
   ]);
 
   useEffect(() => {
@@ -1805,14 +1860,16 @@ export function App() {
               添加项目
             </button>
           )}
-          <button
-            type="button"
-            className="empty-import"
-            data-action="open-import-empty"
-            onClick={openImport}
-          >
-            导入 Claude Code / Codex / Lody / Cindy 历史
-          </button>
+          {!pairedRemote && (
+            <button
+              type="button"
+              className="empty-import"
+              data-action="open-import-empty"
+              onClick={openImport}
+            >
+              导入 Claude Code / Codex / Lody / Cindy 历史
+            </button>
+          )}
         </div>
       );
     }
@@ -2438,15 +2495,12 @@ export function App() {
         />
 
         <ImportWizardModal
-          open={activeModal?.kind === "import"}
+          open={activeModal?.kind === "import" && !pairedRemote}
           projects={v2Projects}
           reduceMotion={reduceMotion}
           onClose={closeModal}
           onImported={loadV2Workspace}
-          onOpenSession={(sid) => {
-            closeModal();
-            setActiveSessionId(sid);
-          }}
+          onOpenSession={openImported}
           onStatus={setStatus}
           hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
           onJumpToHostBar={jumpToHostBar}

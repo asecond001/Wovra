@@ -1160,6 +1160,8 @@ async fn a_second_computer_uses_the_home_over_lan_or_else_the_relay() {
         (&json!("lan_ready"), &json!("lan"))
     );
 
+    nothing_is_imported_on_a_replica(&w, &mut second).await;
+
     second.ok(set, at(&json!(dead), &fp)).await;
     second.home("over the relay", |s| s["connection_state"] == "relay_connected").await;
     let page = second.state.desktop_client_for_test().page("main", None, 20).unwrap();
@@ -1478,6 +1480,49 @@ const REPLICA: Launch<'static> = Launch {
     mode: Some(DaemonRoleMode::PairedRemoteReplica),
     identity: None,
 };
+
+/// A copy of another Home neither reads the histories of its computer nor writes any workbench.
+async fn nothing_is_imported_on_a_replica(w: &World, d: &mut Running) {
+    let log = w.path("user/.claude/projects/-x/s1.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let row = json!({ "type": "user", "uuid": "u", "cwd": w.path("project"), "message": { "content": "IMPORTMARK" } });
+    fs::write(&log, row.to_string()).unwrap();
+    // Where nobody may look: whoever tries says so.
+    let shut = w.path("user/shut");
+    fs::create_dir_all(&shut).unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    for path in [w.path("user/.claude"), w.path("does-not-exist"), shut.clone()] {
+        let one = json!({ "source": "claude_code", "path": path });
+        let mut all = one.clone();
+        all["all"] = json!(true);
+        for (method, params) in [
+            ("v2.import.scan", json!({ "sources": [one] })),
+            ("v2.import.scan", json!({})),
+            ("v2.import.preview", one.clone()),
+            ("v2.import.execute", json!({ "selections": [all] })),
+            ("v2.import.turns", json!({ "session_id": "main" })),
+            // Refused before it is known what was asked for.
+            ("v2.import.execute", json!({ "nonsense": 1 })),
+        ] {
+            let e = d.call(method, params).await.unwrap_err();
+            assert!(e.contains("ERR_ROLE_MODE_FORBIDDEN"), "{method}: {e}");
+        }
+    }
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+    let sessions = d.ok("v2.session.list", json!({ "include_archived": true })).await;
+    assert!(!sessions.to_string().contains("claude_code"), "{sessions}");
+    assert_eq!(w.on_disk("IMPORTMARK"), Some(log.clone()));
+    fs::remove_file(&log).unwrap();
+    assert_eq!(w.on_disk("IMPORTMARK"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_without_its_home_imports_nothing_either() {
+    let w = World::new(None);
+    let mut d = w.launch(REPLICA).await;
+    nothing_is_imported_on_a_replica(&w, &mut d).await;
+    d.stop().await;
+}
 
 /// A relay with a certificate of its own authority in front of `relay`. Returns URL and CA.
 async fn tls_relay(relay: SocketAddr) -> (String, String) {

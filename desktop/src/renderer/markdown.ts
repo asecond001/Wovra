@@ -193,8 +193,26 @@ function splitTableRow(line: string): string[] {
   return trimmed.split("|").map((c) => c.trim());
 }
 
-/** Parses Markdown text into a safe block AST (handles partial/streaming fences gracefully). */
+/** Quotes in quotes, all blocks and items of a text, and its length. Beyond it is plain text. */
+export const MAX_QUOTE_DEPTH = 12;
+export const MAX_NODES = 5_000;
+export const MAX_SOURCE = 200_000;
+
+const plainBlock = (text: string): BlockNode => ({
+  type: "paragraph",
+  children: [{ type: "text", text }],
+});
+
+/**
+ * Parses Markdown text into a safe block AST (handles partial/streaming fences gracefully).
+ * What a text can ask for is limited, as it may come from anywhere: the rest stays as written.
+ */
 export function parseMarkdown(source: string): BlockNode[] {
+  if (source.length > MAX_SOURCE) return [plainBlock(source)];
+  return parseBlocks(source, 0, { left: MAX_NODES });
+}
+
+function parseBlocks(source: string, depth: number, budget: { left: number }): BlockNode[] {
   if (!source) return [];
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const blocks: BlockNode[] = [];
@@ -207,6 +225,12 @@ export function parseMarkdown(source: string): BlockNode[] {
     if (!trimmed) {
       i++;
       continue;
+    }
+
+    budget.left -= 1;
+    if (budget.left < 0) {
+      blocks.push(plainBlock(lines.slice(i).join("\n")));
+      break;
     }
 
     // Fenced code block (``` or ~~~)
@@ -256,7 +280,12 @@ export function parseMarkdown(source: string): BlockNode[] {
         quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
         i++;
       }
-      blocks.push({ type: "blockquote", blocks: parseMarkdown(quoteLines.join("\n")) });
+      const quoted = quoteLines.join("\n");
+      blocks.push({
+        type: "blockquote",
+        blocks:
+          depth + 1 < MAX_QUOTE_DEPTH ? parseBlocks(quoted, depth + 1, budget) : [plainBlock(quoted)],
+      });
       continue;
     }
 
@@ -265,7 +294,8 @@ export function parseMarkdown(source: string): BlockNode[] {
       const headers = splitTableRow(trimmed).map((cell) => parseInline(cell));
       i += 2;
       const rows: InlineNode[][][] = [];
-      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+      while (i < lines.length && lines[i].trim().includes("|") && budget.left > 0) {
+        budget.left -= headers.length;
         rows.push(splitTableRow(lines[i]).map((cell) => parseInline(cell)));
         i++;
       }
@@ -276,7 +306,8 @@ export function parseMarkdown(source: string): BlockNode[] {
     // Unordered list
     if (/^[-*+]\s+/.test(trimmed)) {
       const items: InlineNode[][] = [];
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+      while (i < lines.length && budget.left >= 0 && /^[-*+]\s+/.test(lines[i].trim())) {
+        budget.left -= 1;
         items.push(parseInline(lines[i].trim().replace(/^[-*+]\s+/, "")));
         i++;
       }
@@ -287,7 +318,8 @@ export function parseMarkdown(source: string): BlockNode[] {
     // Ordered list
     if (/^\d+\.\s+/.test(trimmed)) {
       const items: InlineNode[][] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+      while (i < lines.length && budget.left >= 0 && /^\d+\.\s+/.test(lines[i].trim())) {
+        budget.left -= 1;
         items.push(parseInline(lines[i].trim().replace(/^\d+\.\s+/, "")));
         i++;
       }

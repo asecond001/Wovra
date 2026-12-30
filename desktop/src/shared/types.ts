@@ -1345,6 +1345,10 @@ export interface V2ImportPreviewSession {
   project_name: string;
   target: V2ImportTarget | null;
   target_problem: { code: string; reason: string } | null;
+  /** Names this version of the source. */
+  source_version: string;
+  /** Names all that is agreed to by importing it: the source, the target and its rules. */
+  binding: string | null;
   import_state: V2ImportState;
   sample_turns: V2ImportSampleTurn[];
   next_turn_offset: number | null;
@@ -1360,13 +1364,20 @@ export interface V2ImportPreviewResult {
   redacted_secrets: number;
   field_mapping: V2ImportFieldMapping;
   warnings: string[];
+  /** Parts of the mapping or the warnings had no room and are empty. */
+  is_shortened?: boolean;
   sessions: V2ImportPreviewSession[];
 }
 
-export interface V2ImportSelection extends V2ImportWish {
+export interface V2ImportBatch extends V2ImportWish {
   source: V2ImportSourceApp;
   path?: string;
   idempotency_keys: string[];
+}
+
+/** With the `binding` the preview gave for each key. What is not that any more is left out. */
+export interface V2ImportSelection extends V2ImportBatch {
+  bindings: Record<string, string>;
 }
 
 export interface V2ImportSkipped {
@@ -1405,8 +1416,8 @@ export interface V2ImportReceipt {
 
 /** Belongs together: a page is only of the history that `import_revision` names. */
 export interface V2ImportCursor {
-  after_ordinal: number | null;
-  block_offset: number;
+  before_ordinal: number;
+  before_block: number;
   import_revision: number;
 }
 
@@ -1424,8 +1435,10 @@ export interface V2ImportedTurnPage {
   session_id: string;
   import_revision: number;
   turns: V2ImportedTurn[];
+  total_turns: number;
   has_more: boolean;
-  next_cursor: V2ImportCursor | null;
+  /** Where the page before this one ends. */
+  previous_cursor: V2ImportCursor | null;
 }
 
 export interface V2PtyAttachment {
@@ -1610,7 +1623,11 @@ export interface WovraBridge {
     sessionId?: string
   ): Promise<{ project_id: string; work_dir?: string; git: V2GitSnapshot }>;
 
-  v2ListSessions(projectId?: string, includeArchived?: boolean): Promise<{ sessions: V2Session[] }>;
+  v2ListSessions(
+    projectId?: string,
+    includeArchived?: boolean,
+    sessionIds?: string[]
+  ): Promise<{ sessions: V2Session[] }>;
   v2CreateSession(input: V2CreateSessionInput): Promise<{ session: V2Session }>;
   v2UpdateSession(input: V2UpdateSessionInput): Promise<{ session: V2Session }>;
   v2DeleteSession(sessionId: string): Promise<{ session_id: string; deleted: boolean }>;
@@ -1686,7 +1703,7 @@ export interface WovraBridge {
   v2ImportScan(input: V2ImportScanInput): Promise<V2ImportScanResult>;
   v2ImportPreview(input: V2ImportPreviewInput): Promise<V2ImportPreviewResult>;
   v2ImportExecute(selections: V2ImportSelection[]): Promise<V2ImportReceipt>;
-  /** From the beginning without a cursor. */
+  /** The end of the history, or what is right before the cursor. */
   v2ImportTurns(
     sessionId: string,
     limit?: number,

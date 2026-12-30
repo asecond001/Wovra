@@ -100,8 +100,7 @@ pub fn scrub(text: &str) -> (String, u64) {
 /// The same for a path, by all the same rules. Only the home directory it begins with stays, so
 /// that it still says where something is.
 pub fn scrub_path(path: &str) -> (String, u64) {
-    let homes = ["HOME", "USERPROFILE"].iter().filter_map(|v| std::env::var(v).ok());
-    let home = homes.filter(|h| h.len() > 1).find(|h| {
+    let home = wovra_m1::codex::home_dirs().into_iter().find(|h| {
         path.strip_prefix(h.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
     });
     let (home, rest) = path.split_at(home.map_or(0, |h| h.len()));

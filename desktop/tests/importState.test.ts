@@ -7,6 +7,8 @@ import {
   v2ImportPreview,
   v2ImportScan,
   v2ImportSelections,
+  v2ListPage,
+  v2SessionIds,
 } from "../src/main/validate";
 import { ImportedPartView, ImportedRowView } from "../src/renderer/ImportedHistory";
 import {
@@ -22,9 +24,18 @@ import {
   joinTurns,
   listedSessions,
   mergeReceipts,
-  openEarlier,
-  openHistory,
+  HistoryReader,
+  isSameState,
+  levelLabel,
+  outcomeOf,
+  outdatedCheck,
   partsOf,
+  problemHint,
+  refreshPicks,
+  splitPath,
+  takeOver,
+  toRecheck,
+  withoutSource,
   readiness,
   readScan,
   runImport,
@@ -34,6 +45,7 @@ import {
   stepsSummary,
   triOf,
   type Checked,
+  type HistoryState,
   type ImportReport,
   type PickedSession,
   type Wish,
@@ -205,7 +217,11 @@ test("sessions are only asked for together with the same place and wish", () => 
     { source: "codex", project_dir: "/work/other", idempotency_keys: [key(4)] },
     { source: "codex", path: "/x", idempotency_keys: [key(7)] },
   ]);
-  assert.deepEqual(v2ImportSelections(batches), batches);
+  const bound = batches.map((b) => ({
+    ...b,
+    bindings: Object.fromEntries(b.idempotency_keys.map((k) => [k, key(99)])),
+  }));
+  assert.deepEqual(v2ImportSelections(bound), bound);
 });
 
 const previewed = (
@@ -242,6 +258,8 @@ const previewed = (
         note: null,
       },
   target_problem: about.problem ?? null,
+  source_version: "v1",
+  binding: about.problem ? null : key(1000 + n),
   import_state: { status: "new", new_turns: 1 },
   sample_turns: [
     { ordinal: 0, created_at_ms: null, model: null, blocks: [], omitted_blocks: 0, truncated_texts: 0 },
@@ -382,8 +400,8 @@ test("importing again changes nothing and is still a success, with something to 
   );
   assert.equal(isClean(run), true);
   assert.deepEqual([run.receipt.created_sessions, run.receipt.appended_turns, run.receipt.skipped_turns], [0, 0, 4]);
-  assert.equal(sessionToOpen(run.receipt), "sess-1");
-  assert.equal(sessionToOpen(receipt({ sessions: [into(1, "unchanged"), into(2, "created")] })), "sess-2");
+  assert.deepEqual(sessionToOpen(run.receipt), { sessionId: "sess-1", projectId: "proj-1" });
+  assert.equal(sessionToOpen(receipt({ sessions: [into(1, "unchanged"), into(2, "created")] }))?.sessionId, "sess-2");
   assert.equal(sessionToOpen(receipt()), null);
 });
 
@@ -456,86 +474,198 @@ const turn = (ordinal: number, blocks: V2ImportedBlock[], from = 0, omitted = 0)
 });
 const said = (text: string): V2ImportedBlock => ({ kind: "user", text });
 
-/** As wovrad: forwards only, by a cursor that is good for one revision. */
-function historyOf(turns: number) {
+/** As wovrad: from the end, by a cursor that is good for one revision. Turn `long` has `blocks`. */
+function historyOf(turns: number, long?: { turn: number; blocks: number }) {
   const state = { turns, revision: 1, asked: [] as (V2ImportCursor | undefined)[] };
-  const read = async (_: string, limit = 50, cursor?: V2ImportCursor): Promise<V2ImportedTurnPage> => {
+  const all = () =>
+    Array.from({ length: state.turns }, (_, n) =>
+      Array.from({ length: n === long?.turn ? long.blocks : 1 }, (_x, b) => ({ n, b }))
+    ).flat();
+  const read = async (id: string, limit = 30, cursor?: V2ImportCursor): Promise<V2ImportedTurnPage> => {
     if (cursor) v2ImportCursor(cursor);
     state.asked.push(cursor);
     if (cursor && cursor.import_revision !== state.revision) throw failure("ERR_HISTORY_CHANGED");
-    const from = cursor?.after_ordinal == null ? 0 : cursor.after_ordinal + 1;
-    const until = Math.min(from + limit, state.turns);
+    const before = all().filter(
+      ({ n, b }) =>
+        !cursor || n < cursor.before_ordinal || (n === cursor.before_ordinal && b < cursor.before_block)
+    );
+    const part = before.slice(-limit);
+    const out: V2ImportedTurn[] = [];
+    for (const { n, b } of part) {
+      const text = said(`r${state.revision} t${n}`);
+      if (out[out.length - 1]?.ordinal === n) out[out.length - 1].blocks.push(text);
+      else out.push(turn(n, [text], b));
+    }
     return {
-      session_id: "s",
+      session_id: id,
       import_revision: state.revision,
-      turns: Array.from({ length: until - from }, (_x, i) =>
-        turn(from + i, [said(`r${state.revision} t${from + i}`)])
-      ),
-      has_more: until < state.turns,
-      next_cursor:
-        until < state.turns
-          ? { after_ordinal: until - 1, block_offset: 0, import_revision: state.revision }
+      turns: out,
+      total_turns: state.turns,
+      has_more: before.length > part.length,
+      previous_cursor:
+        before.length > part.length
+          ? {
+              before_ordinal: out[0].ordinal,
+              before_block: out[0].block_offset,
+              import_revision: state.revision,
+            }
           : null,
     };
   };
   return { state, read };
 }
 
+/** A reader with everything it has shown and said. */
+function reading(read: ConstructorParameters<typeof HistoryReader>[0]) {
+  const states: HistoryState[] = [];
+  const notices: string[] = [];
+  const reader = new HistoryReader(read, (s) => states.push(s), (n) => notices.push(n));
+  return { reader, states, notices, now: () => states[states.length - 1] };
+}
+
 test("an imported history opens at its end and is read backwards with the cursors wovrad gave", async () => {
   const { state, read } = historyOf(130);
-  let h = (await openHistory(read, "s"))!;
-  assert.equal(h.totalTurns, 130);
-  assert.deepEqual(h.pages.map((p) => p.length), [30]);
-  assert.equal(hasEarlier(h), true);
-  assert.deepEqual(state.asked.slice(1), [
-    { after_ordinal: 49, block_offset: 0, import_revision: 1 },
-    { after_ordinal: 99, block_offset: 0, import_revision: 1 },
+  const { reader, now } = reading(read);
+  await reader.open("s");
+  assert.equal(now().history!.totalTurns, 130);
+  assert.equal(state.asked.length, 1, "only the end is read, not all that is before it");
+  assert.deepEqual(importedRows(now().history).map((r) => r.turn.ordinal)[0], 100);
+  while (hasEarlier(now().history)) await reader.earlier();
+  assert.deepEqual(state.asked.slice(1, 3), [
+    { before_ordinal: 100, before_block: 0, import_revision: 1 },
+    { before_ordinal: 70, before_block: 0, import_revision: 1 },
   ]);
-  while (hasEarlier(h)) h = (await openEarlier(read, h)).history!;
-  const rows = importedRows(h);
+  const rows = importedRows(now().history);
   assert.deepEqual(rows.map((r) => r.turn.ordinal), Array.from({ length: 130 }, (_, i) => i));
   assert.equal(new Set(rows.map((r) => r.key)).size, 130);
-  assert.equal((await openEarlier(read, h)).history, h);
+  const reads = state.asked.length;
+  await reader.earlier();
+  assert.equal(state.asked.length, reads);
 });
 
-test("a short last page is shown together with the one before", async () => {
-  const h = (await openHistory(historyOf(53).read, "s"))!;
-  assert.deepEqual(h.pages.map((p) => p.length), [50, 3]);
-  assert.equal(await openHistory(historyOf(0).read, "s"), null);
+test("one turn of very many pages is read page by page and keeps its place", async () => {
+  const { state, read } = historyOf(3, { turn: 1, blocks: 128 * 30 });
+  const { reader, now } = reading(read);
+  await reader.open("s");
+  assert.equal(state.asked.length, 1);
+  assert.equal(hasEarlier(now().history), true, "there is more of the same turn");
+  for (let n = 0; n < 3; n++) {
+    const before = importedRows(now().history);
+    await reader.earlier();
+    const after = importedRows(now().history);
+    // What was on screen is still there under the same names, below what is new.
+    assert.deepEqual(after.slice(-before.length).map((r) => r.key), before.map((r) => r.key));
+    assert.equal(after.length, before.length + 30);
+  }
+  while (hasEarlier(now().history)) await reader.earlier();
+  assert.equal(joinTurns(now().history!.pages)[1].blocks.length, 128 * 30);
 });
 
-test("a history that changed is read from the beginning, never joined with the old one", async () => {
+test("steps that begin on the page before keep their name when that is added", () => {
+  const thought = (text: string): V2ImportedBlock => ({ kind: "thinking", text });
+  const history = (pages: V2ImportedTurn[][]) => ({
+    sessionId: "s", revision: 1, pages, previous: null, totalTurns: 1,
+  });
+  const end = [turn(0, [thought("c"), { kind: "assistant", text: "d" }], 2)];
+  const [steps] = importedRows(history([end]));
+  const [question, same] = importedRows(history([[turn(0, [said("a"), thought("b")], 0, 2)], end]));
+  assert.equal(question.part.type, "user");
+  assert.equal(same.key, steps.key);
+  assert.equal(same.part.type === "steps" && same.part.steps.length, 2);
+});
+
+test("a history that changed leaves nothing of the old one, also if the new one cannot be read", async () => {
   const { state, read } = historyOf(130);
-  const old = (await openHistory(read, "s"))!;
+  let isDown = false;
+  const { reader, states, notices, now } = reading(async (id, n, c) => {
+    if (isDown && !c) throw new Error("ERR_IPC_TIMEOUT: no reply");
+    return read(id, n, c);
+  });
+  await reader.open("s");
   Object.assign(state, { turns: 140, revision: 2 });
-  const { history, reset } = await openEarlier(read, old);
-  assert.equal(reset, true);
-  assert.equal(history!.totalTurns, 140);
-  for (const r of importedRows(history)) {
+  isDown = true;
+  const seen = states.length;
+  await reader.earlier();
+  const after = states.slice(seen).filter((s) => s.history?.revision === 1);
+  assert.equal(after.length, 1, "only until it is known, while it is asked for");
+  assert.equal(now().history, null);
+  assert.match(now().error!, /ERR_IPC_TIMEOUT/);
+  assert.deepEqual(notices, [], "nothing is said to be read again that was not");
+  // Again from the end, and not with the cursor that is void.
+  isDown = false;
+  reader.retry();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(state.asked[state.asked.length - 1], undefined);
+  assert.deepEqual([now().history!.revision, now().history!.totalTurns], [2, 140]);
+  for (const r of importedRows(now().history)) {
     assert.ok(r.key.startsWith("imported:2:") && r.part.type === "user" && r.part.text.startsWith("r2 "));
   }
-  // Also if it happens while the end is looked for; one that never holds still is an error.
-  let changes = 0;
-  const once = async (s: string, n?: number, c?: V2ImportCursor) => {
-    if (c && changes++ === 0) state.revision = 3;
-    return read(s, n, c);
-  };
-  assert.equal((await openHistory(once, "s"))!.revision, 3);
-  const never = async (s: string, n?: number, c?: V2ImportCursor) => {
-    if (c) state.revision += 1;
-    return read(s, n, c);
-  };
-  await assert.rejects(openHistory(never, "s"), /ERR_HISTORY_CHANGED/);
 });
 
-test("an answer of another revision than was asked for is not taken", async () => {
+test("news of an import takes the old state away at once, for this conversation only", async () => {
+  const { state, read } = historyOf(5);
+  const { reader, notices, now } = reading(read);
+  await reader.open("s");
+  reader.changed(["other"]);
+  assert.equal(now().history!.revision, 1);
+  Object.assign(state, { turns: 6, revision: 2 });
+  reader.changed(["other", "s"]);
+  assert.deepEqual([now().history, now().loading], [null, true]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual([now().history!.revision, notices.length], [2, 1]);
+});
+
+test("what comes late for another conversation, or for an earlier visit, is dropped", async () => {
+  const { read } = historyOf(3);
+  const waiting: { id: string; answer: () => void }[] = [];
+  const { reader, now } = reading(
+    (id, n, c) =>
+      new Promise((resolve) => waiting.push({ id, answer: () => void read(id, n, c).then(resolve) }))
+  );
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  void reader.open("A");
+  void reader.open("B");
+  void reader.open("A");
+  assert.deepEqual(waiting.map((w) => w.id), ["A", "B", "A"]);
+  waiting[1].answer();
+  waiting[0].answer();
+  await settle();
+  assert.deepEqual([now().sessionId, now().history, now().loading], ["A", null, true]);
+  waiting[2].answer();
+  await settle();
+  assert.equal(now().history!.sessionId, "A");
+  void reader.open("B");
+  void reader.open(null);
+  waiting[3].answer();
+  await settle();
+  assert.deepEqual([now().sessionId, now().history], [null, null]);
+});
+
+test("a page of another conversation, state or place is not taken", async () => {
   const { read } = historyOf(130);
-  const old = (await openHistory(read, "s"))!;
-  const wrong = async (s: string, n?: number, c?: V2ImportCursor) => ({
-    ...(await read(s, n, c)),
-    import_revision: 7,
-  });
-  await assert.rejects(openEarlier(wrong, old), /ERR_HISTORY_CHANGED/);
+  const wrong = async (change: (p: V2ImportedTurnPage) => object, onlyEarlier: boolean) => {
+    const r = reading(async (id, n, c) => {
+      const p = await read(id, n, c);
+      return onlyEarlier && !c ? p : { ...p, ...change(p) };
+    });
+    await r.reader.open("s");
+    if (onlyEarlier) await r.reader.earlier();
+    return r;
+  };
+  const other = await wrong(() => ({ session_id: "B" }), false);
+  assert.equal(other.now().history, null);
+  assert.match(other.now().error!, /ERR_HISTORY_MISMATCH/);
+  for (const change of [
+    () => ({ session_id: "B" }),
+    (p: V2ImportedTurnPage) => ({ turns: p.turns.slice(5) }),
+    (p: V2ImportedTurnPage) => ({ turns: p.turns.map((t) => ({ ...t, ordinal: t.ordinal + 90 })) }),
+  ]) {
+    const r = await wrong(change, true);
+    assert.equal(r.now().history!.pages.length, 1);
+    assert.match(r.notices[0], /ERR_HISTORY_MISMATCH/);
+  }
+  const revision = await wrong(() => ({ import_revision: 7 }), true);
+  assert.equal(revision.now().history!.pages.length, 1, "read again from the end");
 });
 
 test("a turn over several pages is one turn again, unless a part is missing", () => {
@@ -557,7 +687,7 @@ test("what was done between two answers is one part, with an honest summary", ()
     { kind: "assistant", text: "done" },
   ];
   const parts = partsOf(blocks);
-  assert.deepEqual(parts.map((p) => [p.at, p.part.type]), [[0, "user"], [1, "steps"], [4, "assistant"]]);
+  assert.deepEqual(parts.map((p) => [p.at, p.part.type]), [[0, "user"], [3, "steps"], [4, "assistant"]]);
   const steps = parts[1].part;
   assert.equal(steps.type === "steps" && stepsSummary(steps.steps), "1 段思考摘要 · 1 次工具调用 · 1 处文件变更");
 });
@@ -617,11 +747,17 @@ test("the main process refuses anything it does not know, and half of a position
   bad(() => v2ImportSelections([]));
   bad(() => v2ImportSelections([{ source: "codex", idempotency_keys: [] }]));
   bad(() => v2ImportSelections([{ source: "codex", all: true }]));
-  bad(() => v2ImportCursor({ after_ordinal: 3, block_offset: 0 }));
-  assert.deepEqual(v2ImportCursor({ after_ordinal: null, block_offset: 4, import_revision: 2 }), {
-    block_offset: 4,
-    import_revision: 2,
-  });
+  // Nothing is imported that was not agreed to, for each session by its own binding.
+  const one = { source: "codex", idempotency_keys: [key(1), key(2)] };
+  bad(() => v2ImportSelections([one]));
+  bad(() => v2ImportSelections([{ ...one, bindings: { [key(1)]: key(8) } }]));
+  bad(() => v2ImportSelections([{ ...one, bindings: { [key(1)]: key(8), [key(2)]: "" } }]));
+  bad(() => v2ImportSelections([{ ...one, bindings: { [key(1)]: key(8), [key(2)]: key(8), [key(3)]: key(8) } }]));
+  bad(() => v2ImportCursor({ before_ordinal: 3, before_block: 0 }));
+  const cursor = { before_ordinal: 3, before_block: 4, import_revision: 2 };
+  assert.deepEqual(v2ImportCursor(cursor), cursor);
+  bad(() => v2SessionIds(Array(501).fill("s")));
+  bad(() => v2SessionIds(["../x"]));
 });
 
 test("earlier turns go above what is being read, also when the note above it is in view", () => {
@@ -634,4 +770,128 @@ test("earlier turns go above what is being read, also when the note above it is 
   assert.equal(rowOffsetOf(longer, heights, 100, "t50")! + anchor.visibleDelta, 200);
   assert.deepEqual(at(longer, 150), { visibleKey: "t49", visibleDelta: 10 });
   assert.deepEqual(at(["a", "b"], 20), { visibleKey: "a", visibleDelta: 20 });
+});
+
+// ------------------------------------------------------------------ what was agreed to
+
+test("each session is sent with the binding of its preview, and what is refused is in the report", async () => {
+  const picks = picksOf(pick(1), pick(2));
+  const checked = new Map([1, 2].map((n) => [key(n), { found: previewed(n, {}), problem: null }]));
+  let sent: V2ImportSelection[] = [];
+  const run = await runImport(
+    async (s) => {
+      sent = v2ImportSelections(s);
+      return receipt({
+        created_sessions: 1,
+        sessions: [into(1, "created", "proj-1")],
+        skipped_sessions: [
+          { source: "codex", idempotency_key: key(2), title: "Session 2", code: "import_outdated", reason: "ERR_IMPORT_OUTDATED" },
+        ],
+      });
+    },
+    picks,
+    new Map(),
+    checked,
+    () => undefined
+  );
+  assert.deepEqual(sent[0].bindings, { [key(1)]: key(1001), [key(2)]: key(1002) });
+  assert.equal(outcomeOf(run), "partial");
+  assert.deepEqual(toRecheck(run, picks).map((p) => p.key), [key(2)]);
+  assert.match(problemHint("import_outdated")!, /没有写入/);
+});
+
+const reported = (more: Partial<ImportReport>): ImportReport => ({
+  receipt: receipt(), failures: [], moved: [], done: 1, total: 1, stopped: false, ...more,
+});
+
+test("a session that went elsewhere is no success", () => {
+  assert.equal(isClean(reported({ moved: ["other"] })), false);
+  assert.equal(outcomeOf(reported({ moved: ["other"], receipt: receipt({ sessions: [into(1, "created")] }) })), "partial");
+});
+
+test("without a receipt nobody says that nothing was imported", () => {
+  const fail = (attempted: boolean) => ({
+    source: "codex" as const, keys: [key(1)], titles: ["Session 1"], message: "ERR_IPC_TIMEOUT", attempted,
+  });
+  assert.equal(outcomeOf(reported({ failures: [fail(true)] })), "unknown");
+  assert.equal(outcomeOf(reported({ failures: [fail(false)] })), "nothing");
+  assert.equal(outcomeOf(reported({})), "clean");
+  assert.deepEqual(toRecheck(reported({ failures: [fail(true)] }), picksOf(pick(1), pick(2))).map((p) => p.key), [key(1)]);
+});
+
+test("a sample is of the state that was checked, or the check is void", () => {
+  const c: Checked = { found: previewed(1, {}), problem: null };
+  const now = previewed(1, {});
+  assert.equal(isSameState(c, now), true);
+  assert.equal(isSameState(c, { ...now, source_version: "v2" }), false);
+  assert.equal(isSameState(c, { ...now, binding: key(7) }), false);
+  assert.equal(isSameState(undefined, now), true);
+  assert.equal(readiness(picksOf(pick(1)), new Map([[key(1), outdatedCheck(c)]])).ready.length, 0);
+});
+
+test("another place for a source leaves nothing of what was said about the one before", () => {
+  const picks = picksOf(pick(1, { path: "/a" }), pick(2, { source: "lody" }));
+  const wishes = new Map<string, Wish>([
+    [key(1), { kind: "project", projectId: "strict" }],
+    [key(2), { kind: "keep" }],
+    // Not chosen any more, and nobody knows of which source.
+    [key(3), { kind: "keep" }],
+  ]);
+  const rest = withoutSource(picks, wishes, "codex");
+  assert.deepEqual([...rest.picks.keys()], [key(2)]);
+  assert.deepEqual([...rest.wishes.keys()], [key(2)]);
+  // The same session is found at the new place: it goes where it belongs, not where the old one was sent.
+  const again = setPicked(rest.picks, [pick(1, { path: "/b" })], true);
+  assert.deepEqual(batchesOf(again.values(), rest.wishes, 20)[1], {
+    source: "codex", path: "/b", idempotency_keys: [key(1)],
+  });
+});
+
+test("a new scan refreshes what is chosen, and takes back a target if the directory is another", async () => {
+  const scan = async (sessions: [string, number][]) => readScan(async () => scanPage(sessions, null), {}, null);
+  const old = { title: "Old title", turns: 9 };
+  const picks = picksOf(pick(1, old), pick(2, old), pick(3, old));
+  const wishes = new Map<string, Wish>([
+    [key(1), { kind: "project", projectId: "p" }],
+    [key(2), { kind: "keep" }],
+  ]);
+  const now = refreshPicks(picks, wishes, await scan([["app", 1], ["moved", 2]]), {});
+  assert.deepEqual([...now.picks.keys()], [key(1), key(2), key(3)], "all stay chosen");
+  assert.deepEqual([now.picks.get(key(1))!.title, now.picks.get(key(1))!.turns], ["Session 1", 1]);
+  assert.equal(now.picks.get(key(2))!.projectPath, "/work/moved");
+  assert.deepEqual([[...now.wishes.keys()], now.reset], [[key(1)], [key(2)]]);
+  assert.equal(now.picks.get(key(3))!.title, "Old title", "not listed yet");
+});
+
+test("a check that finds another directory asks again without what was said about the one before", () => {
+  const wishes = new Map<string, Wish>([[key(1), { kind: "keep" }], [key(2), { kind: "keep" }]]);
+  const part = new Map<string, Checked>([
+    [key(1), { found: { ...previewed(1, {}), project_path: "/work/other" }, problem: null }],
+    [key(2), { found: previewed(2, {}), problem: null }],
+  ]);
+  const now = takeOver(picksOf(pick(1), pick(2)), wishes, part);
+  assert.deepEqual([now.again, [...now.wishes.keys()]], [[key(1)], [key(2)]]);
+  // Now that it is known it is not asked for ever.
+  assert.deepEqual(takeOver(now.picks, now.wishes, part).again, []);
+});
+
+test("every strict level is named, whichever way it is set", () => {
+  assert.equal(levelLabel({ sensitivity: "standard", subscription_mode: "smooth_attended" }), null);
+  assert.equal(levelLabel({ sensitivity: "standard", subscription_mode: "strict_per_task" }), "严格审批");
+  assert.match(levelLabel({ sensitivity: "high_sensitivity", subscription_mode: "strict_per_task" })!, /高敏.*严格审批/);
+});
+
+test("the end of a path is what can always be read", () => {
+  assert.deepEqual(splitPath("/private/tmp/x/home/Library/Cindy"), { head: "/private/tmp/x/home/Library", tail: "/Cindy" });
+  assert.deepEqual(splitPath("C:\\Users\\me\\Lody\\data"), { head: "C:\\Users\\me\\Lody", tail: "\\data" });
+  assert.deepEqual(splitPath("~/.codex/"), { head: "~", tail: "/.codex/" });
+  for (const short of ["/a", "x", ""]) assert.deepEqual(splitPath(short), { head: "", tail: short });
+});
+
+test("a page of a list goes on, or is refused", () => {
+  assert.deepEqual(v2ListPage({ sessions: [1], next_after: null }, "sessions", "a"), { items: [1], after: undefined });
+  assert.deepEqual(v2ListPage({ sessions: [1], next_after: "b" }, "sessions", "a"), { items: [1], after: "b" });
+  for (const bad of [{}, null, { sessions: [1], next_after: "a" }, { sessions: [], next_after: "b" }]) {
+    assert.throws(() => v2ListPage(bad, "sessions", "a"), /ERR_INVALID_RESPONSE/);
+  }
 });

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   M3FleetStatus,
   PingInfo,
@@ -8,6 +8,9 @@ import type {
   V2Session,
 } from "../shared/types";
 import type { SettingsTab } from "./SettingsModal";
+
+/** Conversations of one project shown at first. An import may bring thousands. */
+const SESSION_ROWS = 100;
 
 function relativeTime(ms: number | null | undefined): string {
   if (!ms) return "";
@@ -98,6 +101,16 @@ export function Sidebar({
   const toggleProject = (projectId: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
   };
+  const byProject = useMemo(() => {
+    const by = new Map<string, V2Session[]>();
+    for (const s of sessions) {
+      const of = by.get(s.project_id);
+      if (of) of.push(s);
+      else by.set(s.project_id, [s]);
+    }
+    return by;
+  }, [sessions]);
+  const [shownRows, setShownRows] = useState<Record<string, number>>({});
 
   return (
     <aside
@@ -175,7 +188,10 @@ export function Sidebar({
           </div>
         )}
         {projects.map((proj) => {
-          const projSessions = sessions.filter((s) => s.project_id === proj.project_id);
+          const own = byProject.get(proj.project_id) ?? [];
+          const room = shownRows[proj.project_id] ?? SESSION_ROWS;
+          // The one on screen is always there, however far down it is.
+          const projSessions = own.filter((s, i) => i < room || s.session_id === activeSessionId);
           const isHigh = proj.sensitivity === "high_sensitivity";
           const isClosed = Boolean(collapsedProjects[proj.project_id]);
           return (
@@ -248,6 +264,18 @@ export function Sidebar({
                       </button>
                     );
                   })}
+                  {own.length > room && (
+                    <button
+                      type="button"
+                      className="ghost v2-xs-btn"
+                      data-action="sidebar-more-sessions"
+                      onClick={() =>
+                        setShownRows((prev) => ({ ...prev, [proj.project_id]: room + 200 }))
+                      }
+                    >
+                      还有 {(own.length - room).toLocaleString("zh-CN")} 个对话，继续显示
+                    </button>
+                  )}
                 </div>
               )}
             </div>

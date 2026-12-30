@@ -137,11 +137,44 @@
 
 .import-path {
   min-width: 0;
+  display: flex;
   overflow: hidden;
   color: var(--fg-faint);
   font: 11px/1.5 var(--font-code);
+  white-space: pre;
+}
+
+/* The end of a path says the most: its beginning gives way first. */
+.import-path > span {
+  overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.import-path > span:first-child {
+  flex: 0 100000 auto;
+  min-width: 0;
+}
+
+.import-path > span:nth-child(2) {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.import-source-root {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.import-source-root > .v2-muted-note {
+  flex-shrink: 0;
+}
+
+.import-row-target {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .import-wrap {
@@ -683,4 +716,11 @@ details.import-section {
 .import-modal .block-card .card-meta {
   display: flex;
   gap: 8px;
+}
+
+.md-plain {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

@@ -112,8 +112,8 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2ProjectGitStatus: (projectId, sessionId) =>
     ipcRenderer.invoke("wovra:v2:projectGitStatus", projectId, sessionId),
 
-  v2ListSessions: (projectId, includeArchived) =>
-    ipcRenderer.invoke("wovra:v2:listSessions", projectId, includeArchived),
+  v2ListSessions: (projectId, includeArchived, sessionIds) =>
+    ipcRenderer.invoke("wovra:v2:listSessions", projectId, includeArchived, sessionIds),
   v2CreateSession: (input) => ipcRenderer.invoke("wovra:v2:createSession", input),
   v2UpdateSession: (input) => ipcRenderer.invoke("wovra:v2:updateSession", input),
   v2DeleteSession: (sessionId) => ipcRenderer.invoke("wovra:v2:deleteSession", sessionId),

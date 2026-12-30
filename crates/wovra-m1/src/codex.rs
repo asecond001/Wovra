@@ -980,6 +980,49 @@ fn jwt_expiry(token: &str) -> Option<u64> {
     serde_json::from_slice::<Value>(&bytes).ok()?.get("exp")?.as_u64()
 }
 
+/// The home directory of the user by all its names, the longest first: with `/tmp/me` also
+/// `/private/tmp/me`, which has the other one in it.
+pub fn home_dirs() -> Vec<String> {
+    use std::sync::Mutex;
+    static REAL: Mutex<Vec<(String, Option<String>)>> = Mutex::new(vec![]);
+    let mut out = vec![];
+    for home in ["HOME", "USERPROFILE"].iter().filter_map(|v| env::var(v).ok()).filter(|h| h.len() > 1) {
+        let home = home.trim_end_matches(['/', '\\']).to_owned();
+        let mut known = REAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let real = known.iter().find(|(h, _)| *h == home).map(|(_, r)| r.clone()).unwrap_or_else(|| {
+            let real = std::fs::canonicalize(&home).ok().map(|p| p.display().to_string());
+            known.push((home.clone(), real.clone()));
+            real
+        });
+        out.extend(real);
+        out.push(home);
+    }
+    out.retain(|h| h.len() > 1);
+    out.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    out.dedup();
+    out
+}
+
+/// `~` for a home directory where a path begins with it, but not for the same names further
+/// inside of another path, nor for one that only begins alike.
+fn shorten_home(text: &str, home: &str) -> String {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let is_slash = |c: char| matches!(c, '/' | '\\');
+    let (mut out, mut at) = (String::with_capacity(text.len()), 0);
+    while let Some(found) = text[at..].find(home) {
+        let (from, until) = (at + found, at + found + home.len());
+        let mut path =
+            text[..from].chars().rev().take_while(|c| in_name(*c) || is_slash(*c) || matches!(c, '.' | '~'));
+        let is_inside = path.next().is_some_and(|c| !is_slash(c)) && path.any(is_slash);
+        let goes_on = text[until..].chars().next().is_some_and(in_name);
+        out.push_str(&text[at..from]);
+        out.push_str(if is_inside || goes_on { home } else { "~" });
+        at = until;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// Removes known secrets and anything shaped like a credential, plus the user's home path.
 pub fn redact(text: &str, secrets: &[String]) -> String {
     let mut text = secrets.iter().filter(|s| s.len() >= 8).fold(text.to_owned(), |t, s| {
@@ -987,10 +1030,8 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
         let quoted = s.replace('/', "\\/");
         t.replace(s.as_str(), "[redacted]").replace(&quoted, "[redacted]")
     });
-    for var in ["HOME", "USERPROFILE"] {
-        if let Some(home) = env::var(var).ok().filter(|h| h.len() > 1) {
-            text = text.replace(&home, "~");
-        }
+    for home in home_dirs() {
+        text = shorten_home(&text, &home);
     }
     // PEM blocks; an unterminated one is removed to the end of the text.
     while let Some(start) = text.find("-----BEGIN ") {
@@ -1039,6 +1080,28 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_is_shortened_only_where_a_path_begins_with_it() {
+        for (text, out) in [
+            ("/Users/me/x and /Users/me", "~/x and ~"),
+            ("PATH=/Users/me/bin:/Users/me/go -I/Users/me/inc", "PATH=~/bin:~/go -I~/inc"),
+            ("file:///Users/me/x \"/Users/me\". /Users/me.", "file://~/x \"~\". ~."),
+            // Something else that has the same names in it.
+            ("/private/Users/me/x", "/private/Users/me/x"),
+            ("/mnt/old-disk/Users/me/x", "/mnt/old-disk/Users/me/x"),
+            ("/Users/me2/x /Users/me-old", "/Users/me2/x /Users/me-old"),
+        ] {
+            assert_eq!(shorten_home(text, "/Users/me"), out);
+        }
+        // Both names of a directory behind a link are the same one, and the longer one goes first.
+        if let Ok(home) = env::var("HOME")
+            && let Ok(real) = std::fs::canonicalize(&home)
+        {
+            assert!(home_dirs().contains(&real.display().to_string()));
+            assert_eq!(redact(&format!("{}/x", real.display()), &[]), "~/x");
+        }
+    }
 
     fn read(lines: &str) -> EventReader<'static> {
         let mut r = EventReader::default();

@@ -1,18 +1,46 @@
-import { Fragment, useMemo, useState } from "react";
+import { Component, Fragment, useMemo, useState, type ReactNode } from "react";
 import { parseMarkdown, tokenizeCode, type BlockNode, type InlineNode } from "./markdown";
+
+/** Shows a text as it is written if it cannot be shown otherwise, and leaves all others alone. */
+export class PlainOnError extends Component<{ text: string; children: ReactNode }, { hasFailed: boolean; text: string }> {
+  state = { hasFailed: false, text: this.props.text };
+
+  static getDerivedStateFromError(): { hasFailed: true } {
+    return { hasFailed: true };
+  }
+
+  /** Another text, or more of it, gets another chance. */
+  static getDerivedStateFromProps(
+    props: { text: string },
+    state: { hasFailed: boolean; text: string }
+  ): Partial<{ hasFailed: boolean; text: string }> | null {
+    return props.text === state.text ? null : { text: props.text, hasFailed: false };
+  }
+
+  render(): ReactNode {
+    if (!this.state.hasFailed) return this.props.children;
+    return (
+      <pre className="md-plain" data-markdown-failed="true">
+        {this.props.text}
+      </pre>
+    );
+  }
+}
 
 /**
  * Pure React Markdown renderer with zero `dangerouslySetInnerHTML`.
  * Supports headings, paragraphs, lists, blockquotes, GFM tables, inline code,
  * syntax-highlighted fenced code blocks with one-click copy, and protocol-validated links.
  */
-export function MarkdownView({
-  text,
-  className = "",
-}: {
-  text: string;
-  className?: string;
-}) {
+export function MarkdownView(props: { text: string; className?: string }) {
+  return (
+    <PlainOnError text={props.text}>
+      <Markdown {...props} />
+    </PlainOnError>
+  );
+}
+
+function Markdown({ text, className = "" }: { text: string; className?: string }) {
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   if (blocks.length === 0) return null;
   return (

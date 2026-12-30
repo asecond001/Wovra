@@ -2,7 +2,18 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { parseInline, parseMarkdown, sanitizeUrl, tokenizeCode } from "../src/renderer/markdown";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  MAX_NODES,
+  MAX_QUOTE_DEPTH,
+  MAX_SOURCE,
+  parseInline,
+  parseMarkdown,
+  sanitizeUrl,
+  tokenizeCode,
+} from "../src/renderer/markdown";
+import { MarkdownView, PlainOnError } from "../src/renderer/MarkdownView";
 
 declare const __DESKTOP__: string;
 
@@ -91,4 +102,48 @@ test("raw HTML/XSS payloads remain inert text nodes and renderer has zero danger
       `${file} must never use dangerouslySetInnerHTML`
     );
   }
+});
+
+test("very deep quotes and very many blocks end as plain text and lose nothing", () => {
+  const deep = `${">".repeat(18_000)} the end`;
+  const spaced = `${"> ".repeat(9_000)}the end`;
+  for (const text of [deep, spaced]) {
+    let depth = 0;
+    let blocks = parseMarkdown(text);
+    while (blocks[0].type === "blockquote") {
+      depth += 1;
+      blocks = blocks[0].blocks;
+    }
+    assert.equal(depth, MAX_QUOTE_DEPTH);
+    assert.match(renderToStaticMarkup(createElement(MarkdownView, { text })), /the end/);
+  }
+  for (const line of ["- x", "1. x", "# x", "> x\n", "---", "| a | b |"]) {
+    const many = `| h | i |\n| --- | --- |\n${`${line}\n`.repeat(MAX_NODES * 2)}\nlast words`;
+    const count = (all: ReturnType<typeof parseMarkdown>): number =>
+      all.reduce(
+        (n, b) =>
+          n + 1 + (b.type === "blockquote" ? count(b.blocks) : b.type === "list" ? b.items.length : b.type === "table" ? b.rows.length : 0),
+        0
+      );
+    const blocks = parseMarkdown(many);
+    assert.ok(count(blocks) <= MAX_NODES + 3, `${line}: ${count(blocks)}`);
+    assert.match(JSON.stringify(blocks[blocks.length - 1]), /last words/);
+  }
+  const long = `**${"x".repeat(MAX_SOURCE)}**`;
+  assert.deepEqual(parseMarkdown(long), [{ type: "paragraph", children: [{ type: "text", text: long }] }]);
+  // An ordinary quote in a quote is what it always was.
+  assert.equal(JSON.stringify(parseMarkdown("> a\n> > b")).match(/blockquote/g)!.length, 2);
+});
+
+test("a message that cannot be shown is shown as it is written, until there is another", () => {
+  const props = { text: "**raw**", children: "fine" };
+  const boundary = new PlainOnError(props);
+  assert.equal(boundary.render(), "fine");
+  boundary.state = { ...boundary.state, ...PlainOnError.getDerivedStateFromError() };
+  assert.match(renderToStaticMarkup(createElement("div", null, boundary.render())), /\*\*raw\*\*/);
+  assert.equal(PlainOnError.getDerivedStateFromProps(props, boundary.state), null);
+  assert.deepEqual(PlainOnError.getDerivedStateFromProps({ text: "new" }, boundary.state), {
+    text: "new",
+    hasFailed: false,
+  });
 });

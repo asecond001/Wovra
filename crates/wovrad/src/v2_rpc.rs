@@ -576,6 +576,11 @@ impl V2Manager {
             // ---------------------------------------------------------- Projects
             "v2.project.list" => {
                 let a: ListProjectsArgs = parse_args(params)?;
+                if a.paged || a.after.is_some() {
+                    let (projects, next) =
+                        self.store.projects_page(a.include_archived, a.after.as_deref(), LIST_BYTES)?;
+                    return Ok(json!({ "projects": projects, "next_after": next }));
+                }
                 let projects = self.store.list_projects(a.include_archived)?;
                 Ok(json!({ "projects": projects }))
             }
@@ -590,7 +595,9 @@ impl V2Manager {
                     default_model: a.default_model,
                     default_effort: a.default_effort,
                 })?;
-                let sessions = self.store.list_sessions(Some(&project.project_id), false)?;
+                // The latest are enough to go on. One that was archived may have very many.
+                let mut sessions = self.store.list_sessions(Some(&project.project_id), false)?;
+                sessions.truncate(100);
                 self.events
                     .emit("project.changed", json!({ "action": "added", "project_id": project.project_id }));
                 Ok(json!({ "project": project, "sessions": sessions }))
@@ -678,6 +685,22 @@ impl V2Manager {
             // ---------------------------------------------------------- Sessions
             "v2.session.list" => {
                 let a: ListSessionsArgs = parse_args(params)?;
+                if a.session_ids.as_ref().is_some_and(|ids| ids.len() > 500) {
+                    return Err(M1Error::new(
+                        ErrorCode::InvalidArgument,
+                        "session_ids has more than 500 IDs",
+                    ));
+                }
+                if a.paged || a.after.is_some() || a.session_ids.is_some() {
+                    let (sessions, next) = self.store.sessions_page(
+                        a.project_id.as_deref(),
+                        a.include_archived,
+                        a.session_ids.as_deref(),
+                        a.after.as_deref(),
+                        LIST_BYTES,
+                    )?;
+                    return Ok(json!({ "sessions": sessions, "next_after": next }));
+                }
                 let sessions = self.store.list_sessions(a.project_id.as_deref(), a.include_archived)?;
                 Ok(json!({ "sessions": sessions }))
             }
@@ -1051,7 +1074,10 @@ impl V2Manager {
             }
 
             // ---------------------------------------------------------- Import
+            // On a copy of another Home there is no workbench to import to, and the histories of
+            // this computer are none of its business. Refused before anything is looked at.
             m if m.starts_with("v2.import.") => {
+                self.role_mode.check_local_home(m)?;
                 let mut grown = vec![];
                 let done = import_rpc::call(
                     &self.store,
@@ -1102,6 +1128,11 @@ struct ApprovalIdArgs {
 struct ListProjectsArgs {
     #[serde(default)]
     include_archived: bool,
+    /// See [`ListSessionsArgs`].
+    #[serde(default)]
+    paged: bool,
+    #[serde(default)]
+    after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1169,7 +1200,20 @@ struct ListSessionsArgs {
     project_id: Option<String>,
     #[serde(default)]
     include_archived: bool,
+    /// Only as many as fit an answer, by their IDs, which do not change: what is there all the
+    /// time is on just one page, whatever happens to it meanwhile. The next page is the one
+    /// `after` the `next_after` of this. Without it there is one answer, which may be too large.
+    #[serde(default)]
+    paged: bool,
+    #[serde(default)]
+    after: Option<String>,
+    /// Only these, if they still exist. Always paged.
+    #[serde(default)]
+    session_ids: Option<Vec<String>>,
 }
+
+/// Bytes of a page of projects or sessions.
+const LIST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

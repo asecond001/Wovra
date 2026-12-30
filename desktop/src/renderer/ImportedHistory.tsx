@@ -1,21 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { V2Session } from "../shared/types";
 import { StepsDisclosure } from "./ExecutionSteps";
 import {
   clipText,
   hasEarlier,
+  HistoryReader,
   importedRows,
-  importErrorText,
   importSourceLabel,
-  openEarlier,
-  openHistory,
   stepsSummary,
-  type ImportedHistory,
+  type HistoryState,
   type ImportedPart,
   type ImportedRow,
   type ImportedStep,
 } from "./importState";
 import { MarkdownView } from "./MarkdownView";
+import { sessionsOf } from "./workspace";
 
 const TEXT_CHARS = 20_000;
 const STEP_CHARS = 2_000;
@@ -32,12 +31,6 @@ export interface ImportedView {
   reload: () => void;
 }
 
-interface Stored {
-  sessionId: string;
-  history: ImportedHistory | null;
-  error: string | null;
-}
-
 /** The part of a conversation from before it was imported, from its end backwards. */
 export function useImportedHistory(
   session: V2Session | null | undefined,
@@ -45,88 +38,42 @@ export function useImportedHistory(
 ): ImportedView {
   const label = importSourceLabel(session?.imported_from);
   const sessionId = label ? session!.session_id : null;
-  const [stored, setStored] = useState<Stored | null>(null);
-  const [loading, setLoading] = useState(false);
-  /** Every read belongs to one number; what comes back for an older one is dropped. */
-  const reads = useRef(0);
-  const busy = useRef(false);
-  const shown = stored?.sessionId === sessionId ? stored : null;
   const status = useRef(onStatus);
   status.current = onStatus;
-
-  const open = useCallback(async (sid: string, notice?: string) => {
-    const read = ++reads.current;
-    const isWanted = () => read === reads.current;
-    busy.current = true;
-    setLoading(true);
-    try {
-      const history = await openHistory(window.wovra.v2ImportTurns, sid, isWanted);
-      if (!isWanted()) return;
-      setStored({ sessionId: sid, history, error: null });
-      if (notice) status.current(notice);
-    } catch (err) {
-      if (isWanted()) setStored({ sessionId: sid, history: null, error: importErrorText(err) });
-    } finally {
-      if (isWanted()) {
-        busy.current = false;
-        setLoading(false);
-      }
-    }
-  }, []);
+  const [state, setState] = useState<HistoryState | null>(null);
+  const [reader] = useState(
+    () => new HistoryReader(window.wovra.v2ImportTurns, setState, (text) => status.current(text))
+  );
 
   useEffect(() => {
+    void reader.open(sessionId);
     if (sessionId === null) return;
-    void open(sessionId);
     const stop = window.wovra.onV2Event((ev) => {
-      const { action, session_ids: ids, session_id: one } = ev.payload ?? {};
-      const isImport = ev.kind === "session.changed" && action === "imported";
-      if (isImport && (Array.isArray(ids) ? ids.includes(sessionId) : one === sessionId)) {
-        void open(sessionId, "导入历史已更新，已从头重新读取");
+      if (ev.kind === "session.changed" && ev.payload?.action === "imported") {
+        reader.changed(sessionsOf(ev.payload) ?? []);
       } else if (ev.kind === "stream.gap") {
-        void open(sessionId);
+        void reader.open(sessionId);
       }
     });
     return () => {
       stop();
-      reads.current += 1;
-      busy.current = false;
-      setLoading(false);
+      void reader.open(null);
     };
-  }, [sessionId, open]);
+  }, [sessionId, reader]);
 
+  // Until it is about this conversation it says nothing.
+  const shown = state?.sessionId === sessionId ? state : null;
   const history = shown?.history ?? null;
-  const loadEarlier = useCallback(() => {
-    if (!history || !hasEarlier(history) || busy.current) return;
-    const read = ++reads.current;
-    const isWanted = () => read === reads.current;
-    busy.current = true;
-    setLoading(true);
-    openEarlier(window.wovra.v2ImportTurns, history, isWanted)
-      .then((next) => {
-        if (!isWanted()) return;
-        setStored({ sessionId: history.sessionId, history: next.history, error: null });
-        if (next.reset) status.current("导入历史已更新，已从头重新读取");
-      })
-      .catch((err: unknown) => {
-        if (isWanted()) status.current(`读取更早的导入历史失败: ${importErrorText(err)}`);
-      })
-      .finally(() => {
-        if (!isWanted()) return;
-        busy.current = false;
-        setLoading(false);
-      });
-  }, [history]);
-
   const rows = useMemo(() => importedRows(history), [history]);
   return {
     label,
     rows,
     totalTurns: history?.totalTurns ?? 0,
     hasEarlier: hasEarlier(history),
-    loading: sessionId !== null && loading,
+    loading: sessionId !== null && (shown?.loading ?? true),
     error: shown?.error ?? null,
-    loadEarlier,
-    reload: () => sessionId !== null && void open(sessionId),
+    loadEarlier: () => void reader.earlier(),
+    reload: () => reader.retry(),
   };
 }
 
@@ -138,7 +85,7 @@ export function ImportedHead({ view }: { view: ImportedView }) {
       <span className="state-pill info" data-imported-source={view.label}>
         导入自 {view.label} · 已脱敏
       </span>
-      <span className="v2-muted-note">
+      <span className="v2-muted-note" data-imported-error={view.error ? "true" : undefined}>
         {view.error
           ? `导入历史读取失败：${view.error}`
           : view.rows.length === 0
@@ -150,7 +97,7 @@ export function ImportedHead({ view }: { view: ImportedView }) {
               : `共 ${view.totalTurns} 轮，已到开头`}
       </span>
       {view.error && (
-        <button type="button" className="ghost v2-xs-btn" onClick={view.reload}>
+        <button type="button" className="ghost v2-xs-btn" data-action="retry-imported" onClick={view.reload}>
           重试
         </button>
       )}

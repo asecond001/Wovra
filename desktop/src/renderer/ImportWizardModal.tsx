@@ -8,26 +8,37 @@ import type {
 } from "../shared/types";
 import { ImportedPartView } from "./ImportedHistory";
 import {
-  batchesOf,
   checkTargets,
   filterScan,
   IMPORT_SOURCES,
   importErrorText,
   importSourceLabel,
   isClean,
+  isSameState,
+  levelLabel,
   listedSessions,
+  outcomeOf,
+  outdatedCheck,
   partsOf,
   pickOf,
+  problemHint,
   problemLabel,
   readiness,
   readScan,
+  refreshPicks,
   runImport,
   sessionToOpen,
   setPicked,
+  splitPath,
+  takeOver,
+  toRecheck,
   triOf,
+  withoutSource,
+  wishInput,
   type Checked,
   type CheckedAll,
   type ImportReport,
+  type Outcome,
   type PickedSession,
   type Picks,
   type ScanFilter,
@@ -39,7 +50,7 @@ import {
   type Wish,
   type Wishes,
 } from "./importState";
-import { isStrict } from "./runtime";
+import type { Openable } from "./workspace";
 
 type Step = "scan" | "preview" | "run";
 
@@ -96,6 +107,17 @@ function TriCheck({
   );
 }
 
+/** A path of which the end can be read when there is no room for all of it. */
+function PathText({ path }: { path: string }) {
+  const { head, tail } = splitPath(path);
+  return (
+    <span className="import-path" title={path}>
+      <span>{head}</span>
+      <span>{tail}</span>
+    </span>
+  );
+}
+
 /** Rows of one project, which can be chosen as a whole. Long ones are shown in parts. */
 function Group({
   id,
@@ -143,7 +165,7 @@ function Group({
             <path d="M6 4.5 9.5 8 6 11.5" />
           </svg>
           <strong>{name}</strong>
-          <span className="import-path">{detail}</span>
+          <PathText path={detail} />
         </button>
         <span className="v2-muted-note">
           {importSourceLabel(source)} · {total} 条
@@ -167,7 +189,14 @@ function Group({
   );
 }
 
-function FieldMapping({ mapping }: { mapping: V2ImportFieldMapping }) {
+/** `isShortened`: parts had no room in the answer. What is empty then is not known to be nothing. */
+function FieldMapping({
+  mapping,
+  isShortened,
+}: {
+  mapping: V2ImportFieldMapping;
+  isShortened: boolean;
+}) {
   const mapped = Object.entries(mapping.mapped ?? {});
   const ignored = Object.entries(mapping.ignored ?? {});
   const missing = mapping.missing ?? [];
@@ -176,10 +205,16 @@ function FieldMapping({ mapping }: { mapping: V2ImportFieldMapping }) {
       <div className="import-section-title">
         字段映射
         <span className="v2-muted-note">
-          {mapped.length} 项对应 · {ignored.length} 项不导入
+          {isShortened && mapped.length === 0 ? "对应关系没有列出" : `${mapped.length} 项对应`} ·{" "}
+          {isShortened && ignored.length === 0 ? "不导入的字段没有列出" : `${ignored.length} 项不导入`}
           {mapping.schemas?.length ? ` · 格式 ${mapping.schemas.join("、")}` : ""}
         </span>
       </div>
+      {isShortened && (
+        <div className="v2-warn-line" data-import-shortened="true">
+          来源的字段太多，这里没有列全。没有列出的字段是否导入，以导入后的内容为准。
+        </div>
+      )}
       <div className="import-mapping">
         {mapped.map(([from, to]) => (
           <div key={from} className="import-mapping-row">
@@ -212,6 +247,8 @@ function Detail({
   similar,
   onWish,
   onDrop,
+  onStale,
+  onRecheck,
 }: {
   pick: PickedSession;
   checked: Checked | undefined;
@@ -221,31 +258,55 @@ function Detail({
   similar: PickedSession[];
   onWish: (keys: string[], wish: Wish | null) => void;
   onDrop: (picks: PickedSession[]) => void;
+  /** What is read now is not what was checked. */
+  onStale: () => void;
+  onRecheck: () => void;
 }) {
   const [offset, setOffset] = useState(0);
   const [sample, setSample] = useState<Sample | null>(null);
   const [forAll, setForAll] = useState(false);
   const [pickError, setPickError] = useState<string | null>(null);
 
+  const [reads, setReads] = useState(0);
+  const { key, source, path } = pick;
+  const place = JSON.stringify(wishInput(wish));
   useEffect(() => {
     let left = false;
     setSample(null);
-    const [batch] = batchesOf([pick], new Map(), 1);
+    // With the same wish as it was checked with, so that both are about the same target.
     window.wovra
-      .v2ImportPreview({ ...batch, limit: 1, sample_turns: SAMPLE_TURNS, turn_offset: offset })
-      .then((page) => !left && setSample({ key: pick.key, page, error: null }))
-      .catch(
-        (err: unknown) => !left && setSample({ key: pick.key, page: null, error: importErrorText(err) })
-      );
+      .v2ImportPreview({
+        source,
+        ...(path === undefined ? {} : { path }),
+        idempotency_keys: [key],
+        ...(JSON.parse(place) as object),
+        limit: 1,
+        sample_turns: SAMPLE_TURNS,
+        turn_offset: offset,
+      })
+      .then((page) => !left && setSample({ key, page, error: null }))
+      .catch((err: unknown) => !left && setSample({ key, page: null, error: importErrorText(err) }));
     return () => {
       left = true;
     };
-  }, [pick, offset]);
+  }, [key, source, path, place, offset, reads]);
+
+  const read = sample?.page?.sessions[0];
+  const isStale = read !== undefined && !isSameState(checked, read);
+  const isMarked = checked?.problem?.code === "import_outdated";
+  const stale = useRef(onStale);
+  stale.current = onStale;
+  useEffect(() => {
+    if (isStale && !isMarked) stale.current();
+  }, [isStale, isMarked]);
 
   const found = checked?.found;
   const target = found?.target;
   const problem = checked?.problem;
-  const shown = sample?.page?.sessions[0];
+  // Never the content of one state beside the target of another.
+  const shown = isStale || isMarked ? undefined : read;
+  const level = target ? levelLabel(target) : null;
+  const notes = sample?.page?.warnings ?? [];
   const keys = forAll ? [...new Set([pick.key, ...similar.map((p) => p.key)])] : [pick.key];
   const chooseDir = async () => {
     try {
@@ -280,10 +341,13 @@ function Detail({
             <div>
               <strong>{target.project_name}</strong>{" "}
               <span className="state-pill">{target.action === "new" ? "新建项目" : "已有项目"}</span>{" "}
-              {target.sensitivity === "high_sensitivity" && (
-                <span className="state-pill warn">高敏隔离</span>
+              {level && (
+                <span className="state-pill warn" data-import-level={level}>
+                  {level}
+                </span>
               )}
             </div>
+            {level && <div className="v2-muted-note">在这个项目里，每条消息都要你批准后才会执行</div>}
             <code className="import-wrap">{target.project_path}</code>
             {target.worktree_path && (
               <div className="import-wrap" data-import-worktree="true">
@@ -296,11 +360,27 @@ function Detail({
         {problem && (
           <div className="import-problem" role="status" data-import-problem={problem.code}>
             <strong>{problemLabel(problem.code)}</strong>
-            <span>{problem.reason}</span>
+            {problemHint(problem.code) && <span>{problemHint(problem.code)}</span>}
+            {problem.code !== "import_outdated" && (
+              <span className="v2-muted-note import-wrap">{problem.reason}</span>
+            )}
             <span className="v2-muted-note">处理之前，这条对话不会导入。</span>
+            {problem.code === "import_outdated" && (
+              <button
+                type="button"
+                className="v2-mini-btn"
+                data-action="import-recheck-one"
+                onClick={() => {
+                  setReads((n) => n + 1);
+                  onRecheck();
+                }}
+              >
+                重新核对
+              </button>
+            )}
           </div>
         )}
-        {checked && problem?.code !== "not_found" && (
+        {checked && problem?.code !== "not_found" && !isMarked && (
           <div className="import-assign">
             <select
               aria-label="指定目标项目"
@@ -314,7 +394,7 @@ function Detail({
               {projects.map((p) => (
                 <option key={p.project_id} value={p.project_id}>
                   {p.name}
-                  {isStrict(p) ? "（高敏）" : ""}
+                  {levelLabel(p) ? `（${levelLabel(p)}）` : ""}
                 </option>
               ))}
             </select>
@@ -387,9 +467,19 @@ function Detail({
             {found!.import_state.conflicting_turns} 轮在来源里已改写，会保留之前导入的内容
           </div>
         )}
+        {notes.map((w, i) => (
+          <div key={`page${i}`} className="v2-warn-line" data-import-page-warning="true">
+            {w}
+          </div>
+        ))}
       </section>
 
-      {sample?.page && <FieldMapping mapping={sample.page.field_mapping} />}
+      {sample?.page && (
+        <FieldMapping
+          mapping={sample.page.field_mapping}
+          isShortened={sample.page.is_shortened === true}
+        />
+      )}
 
       <section className="import-section" data-import-samples="true">
         <div className="import-section-title">
@@ -415,6 +505,7 @@ function Detail({
           </span>
         </div>
         {!sample && <div className="v2-muted-note">正在读取…</div>}
+        {(isStale || isMarked) && <div className="v2-muted-note">来源有变化，重新核对后再显示</div>}
         {sample?.error && <div className="v2-warn-line">{sample.error}</div>}
         {shown?.sample_turns.map((t) => (
           <div key={t.ordinal} className="import-sample" data-import-sample={t.ordinal}>
@@ -436,14 +527,44 @@ function Detail({
   );
 }
 
+const OUTCOMES: Record<Outcome, string> = {
+  clean: "导入完成",
+  partial: "部分完成，请看下面没有导入的内容",
+  unknown: "有一批没有收到回执，结果未知",
+  nothing: "没有导入任何对话",
+};
+
+const CANNOT_OPEN: Record<Exclude<Openable, "ok">, string> = {
+  gone: "这个对话已不在 Wovra 中，可能刚被删除。",
+  elsewhere: "这个对话现在属于另一个项目，请在侧栏中确认后打开。",
+  archived: "这个对话已归档，所以不在侧栏里。",
+  project_archived: "这个对话所在的项目已归档，所以不在侧栏里。",
+};
+/** Why a conversation was not opened. The one on screen stays. */
+export interface OpenProblem {
+  reason: Exclude<Openable, "ok"> | "failed";
+  message?: string;
+}
+interface ToOpen {
+  sessionId: string;
+  projectId: string;
+}
+
 function Report({
   report,
   running,
+  recheck,
+  problem,
+  onRecheck,
   onOpen,
 }: {
   report: ImportReport;
   running: boolean;
-  onOpen: (sessionId: string) => void;
+  /** How many can be looked at once more. */
+  recheck: number;
+  problem: { to: ToOpen; why: OpenProblem } | null;
+  onRecheck: () => void;
+  onOpen: (to: ToOpen, restore?: boolean) => void;
 }) {
   const r = report.receipt;
   const share = report.total === 0 ? 1 : report.done / report.total;
@@ -456,17 +577,14 @@ function Report({
     ["redacted", "脱敏", r.redacted_secrets],
   ];
   const [shown, setShown] = useState(GROUP_ROWS);
+  const [shownSkipped, setShownSkipped] = useState(GROUP_ROWS);
+  const listedSkipped = Math.min(shownSkipped, r.skipped_sessions.length);
+  const outcome = outcomeOf(report);
   return (
     <div className="import-report wv-scrollable" data-import-report={running ? "running" : "done"}>
       <div className="import-progress-head">
-        <strong>
-          {running
-            ? "正在导入…"
-            : isClean(report)
-              ? "导入完成"
-              : r.sessions.length + r.omitted_sessions > 0
-                ? "部分完成，请看下面没有导入的内容"
-                : "没有导入任何对话"}
+        <strong data-import-outcome={running ? "running" : outcome}>
+          {running ? "正在导入…" : OUTCOMES[outcome]}
         </strong>
         <span className="v2-muted-note">
           已处理 {report.done} / {report.total} 条
@@ -493,6 +611,49 @@ function Report({
       <div className="v2-muted-note">
         新建项目 {r.created_projects} 个，用到已有项目 {r.reused_projects} 个
       </div>
+      {problem && (
+        <div className="import-problem" role="alert" data-import-open-problem={problem.why.reason}>
+          <strong>没有打开这个对话</strong>
+          <span>
+            {problem.why.reason === "failed"
+              ? `没能确认它的位置：${problem.why.message ?? ""}`
+              : CANNOT_OPEN[problem.why.reason]}
+          </span>
+          {(problem.why.reason === "archived" || problem.why.reason === "project_archived") && (
+            <button
+              type="button"
+              className="v2-mini-btn"
+              data-action="import-restore-open"
+              onClick={() => onOpen(problem.to, true)}
+            >
+              恢复并打开
+            </button>
+          )}
+          {problem.why.reason === "failed" && (
+            <button
+              type="button"
+              className="v2-mini-btn"
+              data-action="import-retry-open"
+              onClick={() => onOpen(problem.to)}
+            >
+              重试
+            </button>
+          )}
+        </div>
+      )}
+      {!running && recheck > 0 && (
+        <div className="import-problem" data-import-recheck={recheck}>
+          <strong>
+            {outcome === "unknown"
+              ? "回执里的数字不包含结果未知的那一批"
+              : `${count(recheck)} 条对话没有导入`}
+          </strong>
+          <span>重新核对会再读一次来源，并显示哪些已经在 Wovra 中。重复导入不会产生重复内容。</span>
+          <button type="button" className="v2-mini-btn" data-action="import-recheck" onClick={onRecheck}>
+            重新核对这 {count(recheck)} 条
+          </button>
+        </div>
+      )}
       {r.conflicting_turns > 0 && (
         <div className="import-problem" data-import-conflicts={r.conflicting_turns}>
           <strong>{count(r.conflicting_turns)} 轮在来源里已改写</strong>
@@ -508,7 +669,7 @@ function Report({
       {report.failures.map((f, i) => (
         <div key={i} className="import-problem danger" data-import-failure="true">
           <strong>
-            {f.attempted ? "这一批出错" : "这一批没有执行"} · {importSourceLabel(f.source)} ·{" "}
+            {f.attempted ? "这一批结果未知" : "这一批没有执行"} · {importSourceLabel(f.source)} ·{" "}
             {f.titles.length} 条
           </strong>
           <span>{f.message}</span>
@@ -526,18 +687,30 @@ function Report({
       {skipped > 0 && (
         <section className="import-section" data-import-skipped={skipped}>
           <div className="import-section-title">没有导入 {skipped} 条</div>
-          {r.skipped_sessions.slice(0, shown).map((s, i) => (
+          {r.skipped_sessions.slice(0, shownSkipped).map((s, i) => (
             <div key={i} className="import-skipped" data-import-code={s.code}>
               <span className="state-pill warn">{problemLabel(s.code)}</span>
               <span>
                 <strong>{s.title ?? s.external_id ?? s.idempotency_key ?? "未知对话"}</strong>
-                <span className="v2-muted-note">{s.reason}</span>
+                <span className="v2-muted-note" title={s.reason}>
+                  {problemHint(s.code) ?? s.reason}
+                </span>
               </span>
             </div>
           ))}
-          {skipped > Math.min(shown, r.skipped_sessions.length) && (
+          {r.skipped_sessions.length > listedSkipped && (
+            <button
+              type="button"
+              className="ghost v2-xs-btn"
+              data-action="import-more-skipped"
+              onClick={() => setShownSkipped((n) => n + 200)}
+            >
+              还有 {count(r.skipped_sessions.length - listedSkipped)} 条，继续显示
+            </button>
+          )}
+          {r.omitted_skipped_sessions > 0 && (
             <div className="v2-muted-note">
-              另有 {skipped - Math.min(shown, r.skipped_sessions.length)} 条没有列出
+              另有 {count(r.omitted_skipped_sessions)} 条太多，回执没有列出
             </div>
           )}
         </section>
@@ -568,7 +741,11 @@ function Report({
                       : "内容有补充"
                     : "没有变化"}
               </span>
-              <button type="button" className="ghost v2-xs-btn" onClick={() => onOpen(s.session_id)}>
+              <button
+                type="button"
+                className="ghost v2-xs-btn"
+                onClick={() => onOpen({ sessionId: s.session_id, projectId: s.project_id })}
+              >
                 打开
               </button>
             </div>
@@ -611,7 +788,8 @@ export function ImportWizardModal({
   onClose: () => void;
   /** Something may have been written: projects and conversations have to be read again. */
   onImported: () => Promise<void>;
-  onOpenSession: (sessionId: string) => void;
+  /** Shows a conversation if it is there; else says why not and leaves everything as it is. */
+  onOpenSession: (sessionId: string, projectId: string, restore: boolean) => Promise<OpenProblem | null>;
   onStatus: (text: string) => void;
   hasHostApproval?: boolean;
   onJumpToHostBar?: () => void;
@@ -630,6 +808,11 @@ export function ImportWizardModal({
   const [report, setReport] = useState<ImportReport | null>(null);
   const [running, setRunning] = useState(false);
   const [closing, setClosing] = useState(false);
+  /** Sessions whose place was taken back, as the source has moved. */
+  const [reset, setReset] = useState<ReadonlySet<string>>(new Set());
+  const [openProblem, setOpenProblem] = useState<{ to: ToOpen; why: OpenProblem } | null>(null);
+  const latest = useRef({ picks, wishes });
+  latest.current = { picks, wishes };
   const scans = useRef(0);
   const checks = useRef(0);
   const stop = useRef(false);
@@ -646,7 +829,12 @@ export function ImportWizardModal({
     setError(null);
     try {
       const next = await readScan(window.wovra.v2ImportScan, at, after);
-      if (read === scans.current) setView(next);
+      if (read !== scans.current) return;
+      setView(next);
+      const now = refreshPicks(latest.current.picks, latest.current.wishes, next, at);
+      setPicks(now.picks);
+      setWishes(now.wishes);
+      if (now.reset.length > 0) setReset((prev) => new Set([...prev, ...now.reset]));
     } catch (err) {
       if (read === scans.current) setError(importErrorText(err));
     } finally {
@@ -663,8 +851,13 @@ export function ImportWizardModal({
     if (path === null) delete next[app];
     else next[app] = path;
     setPaths(next);
-    // What was chosen of this source was somewhere else.
-    setPicks((prev) => setPicked(prev, [...prev.values()].filter((p) => p.source === app), false));
+    // What was chosen of this source, and said and found out about it, was about another place.
+    const rest = withoutSource(picks, wishes, app);
+    setPicks(rest.picks);
+    setWishes(rest.wishes);
+    latest.current = rest;
+    setChecked((prev) => new Map([...prev].filter(([key]) => rest.picks.has(key))));
+    setFocus((prev) => (prev && rest.picks.has(prev) ? prev : null));
     setView(null);
     void scan(next, null);
   };
@@ -690,12 +883,33 @@ export function ImportWizardModal({
     const read = ++checks.current;
     setChecking(true);
     setError(null);
+    let [todo, said] = [of, at];
     try {
-      await checkTargets(window.wovra.v2ImportPreview, of, at, (part) => {
-        if (read !== checks.current) return false;
-        setChecked((prev) => new Map([...prev, ...part]));
-        return true;
-      });
+      while (todo.length > 0) {
+        const again: PickedSession[] = [];
+        await checkTargets(window.wovra.v2ImportPreview, todo, said, (part) => {
+          if (read !== checks.current) return false;
+          const about = new Map(todo.filter((p) => part.has(p.key)).map((p) => [p.key, p]));
+          const now = takeOver(about, said, part);
+          setPicks((prev) => setPicked(prev, [...now.picks.values()].filter((p) => prev.has(p.key)), true));
+          const known = new Map(part);
+          for (const key of now.again) {
+            known.delete(key);
+            again.push(now.picks.get(key)!);
+          }
+          setChecked((prev) => new Map([...prev, ...known]));
+          return true;
+        });
+        if (read !== checks.current) return;
+        // The source has moved: what the user said was about another directory.
+        const moved = again.map((p) => p.key);
+        said = new Map([...said].filter(([key]) => !moved.includes(key)));
+        if (moved.length > 0) {
+          setWishes(said);
+          setReset((prev) => new Set([...prev, ...moved]));
+        }
+        todo = again;
+      }
     } catch (err) {
       if (read === checks.current) setError(importErrorText(err));
     } finally {
@@ -709,7 +923,14 @@ export function ImportWizardModal({
     setFocus((prev) => (prev && picks.has(prev) ? prev : ([...picks.keys()][0] ?? null)));
     void check([...picks.values()], wishes);
   };
+  const recheck = (key: string) => {
+    const rest = new Map(checked);
+    rest.delete(key);
+    setChecked(rest);
+    void check([...picks.values()].filter((p) => !rest.has(p.key)), wishes);
+  };
   const setWish = (keys: string[], wish: Wish | null) => {
+    setReset((prev) => new Set([...prev].filter((k) => !keys.includes(k))));
     const next = new Map(wishes);
     for (const k of keys) {
       if (wish) next.set(k, wish);
@@ -798,6 +1019,22 @@ export function ImportWizardModal({
     setFocus(null);
     setView(null);
     setError(null);
+    setReset(new Set());
+    setOpenProblem(null);
+  };
+
+  /** Back to the preview with what is not certain to be here, which is read again there. */
+  const recheckReport = () => {
+    if (!report) return;
+    const some = toRecheck(report, picks);
+    setPicks(new Map(some.map((p) => [p.key, p])));
+    setReport(null);
+    setError(null);
+    setOpenProblem(null);
+    setChecked(new Map());
+    setFocus(some[0]?.key ?? null);
+    setStep("preview");
+    void check(some, wishes);
   };
 
   // A report that was closed has been read. One that is finished while closed is kept until then.
@@ -865,9 +1102,11 @@ export function ImportWizardModal({
   const listed = listedSessions(view);
   const total = (view?.sources ?? []).reduce((n, s) => n + s.session_count, 0);
   const newest = report ? sessionToOpen(report.receipt) : null;
-  const openSession = (sid: string) => {
-    onOpenSession(sid);
-    restart();
+  const openSession = async (to: ToOpen, restore = false) => {
+    setOpenProblem(null);
+    const why = await onOpenSession(to.sessionId, to.projectId, restore);
+    if (why) setOpenProblem({ to, why });
+    else restart();
   };
 
   const renderScan = () => (
@@ -876,7 +1115,7 @@ export function ImportWizardModal({
         {IMPORT_SOURCES.map(({ id, label, usual }) => {
           const src = view?.sources.find((s) => s.source_app === id);
           const custom = paths[id];
-          const where = custom ?? (src?.roots.length ? src.roots.join("、") : usual);
+          const roots = custom !== undefined ? [custom] : (src?.roots ?? []);
           return (
             <div
               key={id}
@@ -898,9 +1137,16 @@ export function ImportWizardModal({
                 <span className="import-source-count">
                   {src ? (src.detected ? `${count(src.session_count)} 条对话` : "没有找到") : "…"}
                 </span>
-                <span className="import-path" title={where}>
-                  {where}
-                </span>
+                {roots.length > 0 ? (
+                  <span className="import-source-root" title={roots.join("\n")}>
+                    <PathText path={roots[0]} />
+                    {roots.length > 1 && <span className="v2-muted-note">等 {roots.length} 处</span>}
+                  </span>
+                ) : (
+                  <span className="import-path">
+                    <span>{usual}</span>
+                  </span>
+                )}
               </button>
               <div className="import-source-actions">
                 <button
@@ -1060,9 +1306,16 @@ export function ImportWizardModal({
             </button>
           </div>
         )}
-        {(view?.sources ?? []).some((s) => s.warnings.length > 0) && (
+        {(view?.sources ?? []).some((s) => s.warnings.length > 0 || s.is_shortened) && (
           <details className="import-section">
             <summary>扫描提示</summary>
+            {view!.sources
+              .filter((s) => s.is_shortened)
+              .map((s) => (
+                <div key={`${s.source_app}short`} className="v2-warn-line">
+                  {importSourceLabel(s.source_app)}：字段映射或提示太多，没有列全
+                </div>
+              ))}
             {view!.sources.flatMap((s) =>
               s.warnings.map((w, i) => (
                 <div key={`${s.source_app}${i}`} className="v2-warn-line">
@@ -1093,6 +1346,8 @@ export function ImportWizardModal({
             {(shown) =>
               items.slice(0, shown).map((p) => {
                 const c = checked.get(p.key);
+                const target = c?.found?.target;
+                const level = target ? levelLabel(target) : null;
                 return (
                   <div
                     key={p.key}
@@ -1120,7 +1375,19 @@ export function ImportWizardModal({
                       ) : c.problem ? (
                         <span className="state-pill warn">{problemLabel(c.problem.code)}</span>
                       ) : (
-                        <span className="state-pill ok">→ {c.found?.target?.project_name}</span>
+                        <>
+                          {level && (
+                            <span className="state-pill warn" data-import-level={level}>
+                              {level}
+                            </span>
+                          )}
+                          <span
+                            className="state-pill ok import-row-target"
+                            title={target ? `导入到 ${target.project_name}（${target.project_path}）` : undefined}
+                          >
+                            → {target?.project_name}
+                          </span>
+                        </>
                       )}
                     </button>
                   </div>
@@ -1141,6 +1408,13 @@ export function ImportWizardModal({
           similar={similar}
           onWish={setWish}
           onDrop={drop}
+          onStale={() =>
+            setChecked((prev) => {
+              const c = prev.get(focused.key);
+              return c ? new Map(prev).set(focused.key, outdatedCheck(c)) : prev;
+            })
+          }
+          onRecheck={() => recheck(focused.key)}
         />
       ) : (
         <div className="import-detail" />
@@ -1216,9 +1490,28 @@ export function ImportWizardModal({
           </div>
         )}
 
+        {step !== "run" && [...reset].some((k) => picks.has(k)) && (
+          <div className="import-problem import-error" role="status" data-import-reset="true">
+            <span>
+              {[...reset].filter((k) => picks.has(k)).length} 条对话的来源目录变了，你之前为它们指定的归属已清除，请在预览中重新确认
+            </span>
+            <button type="button" className="v2-mini-btn" onClick={() => setReset(new Set())}>
+              知道了
+            </button>
+          </div>
+        )}
         {step === "scan" && renderScan()}
         {step === "preview" && renderPreview()}
-        {step === "run" && report && <Report report={report} running={running} onOpen={openSession} />}
+        {step === "run" && report && (
+          <Report
+            report={report}
+            running={running}
+            recheck={toRecheck(report, picks).length}
+            problem={openProblem}
+            onRecheck={recheckReport}
+            onOpen={(to, restore) => void openSession(to, restore)}
+          />
+        )}
 
         <div className="import-foot">
           <span className="import-foot-note" data-import-summary="true">
@@ -1289,7 +1582,7 @@ export function ImportWizardModal({
                   type="button"
                   className="primary"
                   data-action="import-open-session"
-                  onClick={() => openSession(newest)}
+                  onClick={() => void openSession(newest)}
                 >
                   打开刚导入的会话
                 </button>

@@ -4696,6 +4696,7 @@ async function checkDaemonRoles(): Promise<number> {
         `window.wovra.m1Overview().then(() => "", (err) => err.message)`
       );
       check("paired daemon still forbids local M1 overview", overviewError.includes("ERR_ROLE_MODE_FORBIDDEN"), overviewError);
+      await checkNoImport(page, "Home offline");
       await page.until(`document.querySelector('[data-m3="status-error"]')`, "offline remote fleet status");
       equal("paired renderer distinguishes an offline fleet from an offline replica", await page.count('[data-host="connection"]'), 0);
 
@@ -5783,7 +5784,11 @@ function writeHistories(root: string) {
   codex(1);
   codexTurns(1, 0, 130, long);
   codex(2);
-  codexTurns(2, 0, 2, (i) => [`给健康检查加上版本号 ${i}`, "已加在 `/healthz` 的响应里。"]);
+  // Quotes in quotes, far more of them than anything can nest.
+  codexTurns(2, 0, 2, (i) => [
+    `给健康检查加上版本号 ${i}`,
+    i === 0 ? `${">".repeat(18_000)} 引用的最里层` : "已加在 `/healthz` 的响应里。",
+  ]);
 
   // Cindy keeps a database, and is running while it is read.
   const cindyDir = path.join(root, "home", "Library", "Application Support", "Cindy");
@@ -5812,10 +5817,12 @@ function writeHistories(root: string) {
     INSERT INTO session_messages VALUES ('m1', 'a1', 'user', '[{"type":"text","text":"统一一下按钮"}]', 1),
       ('m2', 'a1', 'assistant', '[{"type":"text","text":"都改用同一个组件了。"}]', 2);`);
   lody.close();
+  const lodyOther = path.join(at, "lody-moved");
+  fs.cpSync(lodyDir, lodyOther, { recursive: true });
 
   const keyOf = (app: string, id: string) => sha256(`${app}\0${id}`);
   return {
-    web, api, worktree, secret, lodyDir,
+    web, api, worktree, secret, lodyDir, lodyOther,
     files: [claudeFile("e2e-login"), claudeFile("e2e-gone-1"), codexFile(1), cindyFile, path.join(lodyDir, "lody.db")],
     keys: {
       login: keyOf("claude_code", "e2e-login"),
@@ -5949,9 +5956,48 @@ async function checkHistoryImport(): Promise<void> {
   await page.js(`document.querySelector('[data-input="import-search"]').select()`);
   await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
   await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+  equal(
+    "import: a place in the home of the user is shown whole, by whichever name of it",
+    await page.js(`document.querySelector('[data-import-source-card="cindy"] .import-path').title`),
+    path.join(root, "home", "Library", "Application Support", "Cindy")
+  );
+  const chooseProject = (value: string) =>
+    page.js(`(() => {
+      const el = document.querySelector('[data-input="import-project"]');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "${value}");
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const pills = (key: string) => page.js<string>(`${has(key)}.innerText`);
+  const detail = async (key: string) => {
+    await page.click(`${row(key)} .import-row-open`);
+    await page.until(`document.querySelector('[data-import-detail="${key}"] [data-import-sample]')`, "detail");
+  };
+
+  // ---- another place for a source: what was said about the sessions of the old one is gone
+  await picked(h.keys.lody);
+  await toPreview();
+  await detail(h.keys.lody);
+  await chooseProject("proj-default");
+  await page.until(`!${has(h.keys.lody)}.innerText.includes("→ web-app") && ${has(h.keys.lody)}.innerText.includes("→ ")`, "sent to another project");
+  await page.click('[data-action="import-back"]');
+  await answer([h.lodyOther], () => page.click('[data-action="import-dir-lody"]'));
+  await page.until(`${has(h.keys.lody)} && !${has(h.keys.lody)}.querySelector("input").checked`, "nothing of the new place is chosen");
+  await scanned();
+  await picked(h.keys.lody);
+  await toPreview();
+  check("import: another directory for a source clears where its sessions were sent", (await pills(h.keys.lody)).includes("→ web-app"), await pills(h.keys.lody));
+  await page.click('[data-action="import-back"]');
+  await scanned();
   for (const key of ["login", "worktree", "gone1", "gone2", "long", "health", "cindy", "lody"] as const) await picked(h.keys[key]);
   await page.js(`document.querySelector(".import-body").scrollTop = 0`);
   await settle();
+  const cutTails = `[...document.querySelectorAll(".import-source .import-path, .import-chosen .import-path")]
+    .map((e) => e.lastElementChild).filter((e) => e.scrollWidth > e.clientWidth + 1)
+    // Unless the same name is right beside it, all of it.
+    .filter((e) => ![...e.closest(".import-path").parentElement.querySelectorAll("strong")].some(
+      (n) => "/" + n.innerText === e.innerText && n.scrollWidth <= n.clientWidth + 1))
+    .map((e) => e.innerText)`;
+  equal("layout: the end of every path can be read", await page.js(cutTails), []);
   await shot(page, "01-import-scan-dark");
 
   // ---- preview
@@ -5984,6 +6030,7 @@ async function checkHistoryImport(): Promise<void> {
     secret: false, redacted: true, mapping: true, text: true, markup: 0, ran: true,
   });
   await settle();
+  equal("layout: the end of every path can be read in the preview", await page.js(cutTails), []);
   await shot(page, "02-import-preview-dark");
 
   // One of the two is given a project; then both at once.
@@ -6022,7 +6069,7 @@ async function checkHistoryImport(): Promise<void> {
     7
   );
   const cursor = await page.js<object>(
-    `window.wovra.v2ImportTurns(${JSON.stringify(sessions[Object.keys(sessions).find((t) => t.includes("分页"))!])}, 50).then((p) => p.next_cursor)`
+    `window.wovra.v2ImportTurns(${JSON.stringify(sessions[Object.keys(sessions).find((t) => t.includes("分页"))!])}, 50).then((p) => p.previous_cursor)`
   );
   h.growLogin();
   h.growLong();
@@ -6035,16 +6082,62 @@ async function checkHistoryImport(): Promise<void> {
   await toPreview();
   await page.click(`${row(h.keys.login)} .import-row-open`);
   await page.until(`document.querySelector('[data-import-detail="${h.keys.login}"] [data-input="import-project"]')`, "projects to choose from");
-  await page.js(`(() => {
-    const el = document.querySelector('[data-input="import-project"]');
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "proj-default");
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  })()`);
+  await chooseProject("proj-default");
   await page.until(`document.querySelector('[data-import-problem="project_conflict"]')`, "project conflict");
   await page.click('[data-action="import-keep-project"]');
   await page.until(`!document.querySelector("[data-import-problem]") && /2 条可以导入/.test(document.querySelector("[data-import-summary]").innerText)`, "conflict solved");
-  const grown = await run();
-  equal("import: only what is new is added", [grown.created, grown.updated, grown.appended], [0, 2, 2]);
+  // Between looking and importing the project becomes a strict one: that was not agreed to.
+  const webProject = await page.js<string>(
+    `window.wovra.v2ListProjects().then((r) => r.projects.find((p) => p.name === "web-app").project_id)`
+  );
+  const setMode = (mode: string) =>
+    page.js(`window.wovra.v2UpdateProject({ project_id: "${webProject}", subscription_mode: "${mode}" }).then(() => true)`);
+  await setMode("strict_per_task");
+  const part = await run();
+  equal("import: a target that is not what was shown gets nothing", [part.created, part.updated, part.appended], [0, 1, 1]);
+  const outcome = () => page.js<string>(`document.querySelector("[data-import-outcome]").dataset.importOutcome`);
+  equal("import: and that is no success", await outcome(), "partial");
+  await page.click('[data-action="import-recheck"]');
+  await page.until(`/1 条可以导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at again", 60_000);
+  await detail(h.keys.login);
+  equal(
+    "import: a project that asks each time is named as strict in the list and beside it",
+    await page.js(`[".import-chosen", ".import-detail"].map((s) => document.querySelector(s + " [data-import-level]")?.innerText)`),
+    ["严格审批", "严格审批"]
+  );
+  // The receipt gets lost: nobody may say that nothing was imported.
+  testHooks.importExecute = () => {
+    testHooks.importExecute = undefined;
+    throw new Error("ERR_IPC_TIMEOUT: no reply");
+  };
+  await run();
+  equal("import: without a receipt the result is unknown", await outcome(), "unknown");
+  check("import: and is not called nothing", !(await page.text("[data-import-report]")).includes("没有导入任何对话"));
+  await page.click('[data-action="import-recheck"]');
+  await page.until(`/1 条可以导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at once more", 60_000);
+  const sure = await run();
+  equal("import: looking again finds that it was done, and only once", [sure.created, sure.updated, sure.duplicates, await outcome()], [0, 0, 3, "clean"]);
+  await setMode("smooth_attended");
+
+  // ---- an archived one is not in the list: it is not opened as if it were, nor is another
+  const cindySession = sessions["拆分发布流程"];
+  await page.js(`window.wovra.v2UpdateSession({ session_id: "${cindySession}", archived: true }).then(() => true)`);
+  await page.until(`!document.querySelector('[data-session-id="${cindySession}"]')`, "archived");
+  await page.click('[data-action="import-again"]');
+  await scanned();
+  await picked(h.keys.cindy);
+  await toPreview();
+  await run();
+  const onScreen = `document.querySelector("[data-active-session]")?.dataset.activeSession`;
+  const was = await page.js(onScreen);
+  await page.click('[data-action="import-open-session"]');
+  await page.until(`document.querySelector('[data-import-open-problem="archived"]')`, "why it was not opened");
+  equal("import: an archived conversation is not replaced by another", [await page.js(onScreen), await outcome()], [was, "clean"]);
+  await page.click('[data-action="import-restore-open"]');
+  await page.until(`${onScreen} === "${cindySession}" && document.querySelector("[data-imported-turn]") && !document.querySelector('${MODAL}')`, "restored and opened");
+  check("import: it is taken out of the archive and opened when asked to", true);
+  await page.click('[data-sidebar="true"] [data-action="open-import"]');
+  await scanned();
   equal(
     "import: a place in a history that changed is refused, not continued",
     await page.js(`window.wovra.v2ImportTurns(${JSON.stringify(sessions[Object.keys(sessions).find((t) => t.includes("分页"))!])}, 50, ${JSON.stringify(cursor)})
@@ -6060,7 +6153,28 @@ async function checkHistoryImport(): Promise<void> {
     await page.until(`document.querySelector("[data-active-session]")?.dataset.activeSession === "${sid}"`, `session ${sid}`);
     await page.until(`document.querySelector("[data-imported-turn]")`, "imported turns");
   };
-  await openSession(sessions[Object.keys(sessions).find((t) => t.includes("分页"))!]);
+  // Quotes without end are shown as text, and the page lives on.
+  await openSession(sessions[Object.keys(sessions).find((t) => t.includes("健康检查"))!]);
+  await page.until(`document.querySelector('[data-imported-turn="1"]')`, "the turn after it");
+  equal(
+    "history: very deep quotes are cut off and do no harm",
+    await page.js(`(() => {
+      const t = document.querySelector(".timeline");
+      return [t.querySelectorAll("blockquote").length, t.innerText.includes("引用的最里层"), t.innerText.includes("/healthz")];
+    })()`),
+    [12, true, true]
+  );
+  // A history that cannot be read leaves an empty place with a way to try again.
+  testHooks.importTurns = () => {
+    throw new Error("ERR_IPC_TIMEOUT: no reply");
+  };
+  const longSession = sessions[Object.keys(sessions).find((t) => t.includes("分页"))!];
+  await page.click(`[data-session-id="${longSession}"]`);
+  await page.until(`document.querySelector("[data-imported-error]")`, "history that failed");
+  equal("history: nothing of another conversation stays when one cannot be read", await page.count("[data-imported-turn]"), 0);
+  testHooks.importTurns = undefined;
+  await page.click('[data-action="retry-imported"]');
+  await openSession(longSession);
   await page.until(`document.querySelector('[data-imported-turn="130"]')`, "the last imported turn");
   equal("history: it opens at its end", await page.count('[data-imported-turn="0"]'), 0);
   for (let n = 0; n < 6 && !(await page.count('[data-imported-turn="0"]')); n++) {
@@ -6181,6 +6295,7 @@ async function checkHistoryImport(): Promise<void> {
   await page.js(`document.querySelector(".import-body").scrollTop = 0`);
   await settle();
   equal("layout: scanning fits into 900x560", await fits(), []);
+  equal("layout: the end of every path can be read in a small window", await page.js(cutTails), []);
   await shot(page, "04-import-wizard-narrow-light");
   await toPreview().catch(() => undefined);
   await page.until(`document.querySelector("[data-import-samples] [data-import-sample]")`, "sample in the small window");
@@ -6193,6 +6308,79 @@ async function checkHistoryImport(): Promise<void> {
   equal("security: no CSP violation in the wizard and the imported history", await page.getCspViolations(), []);
   h.close();
   await page.close();
+  await checkManySessions(login);
+}
+
+/** More conversations than one answer of wovrad can hold: after a restart they are all there. */
+async function checkManySessions(imported: string): Promise<void> {
+  const COUNT = 12_000;
+  const find = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      const p = path.join(dir, e.name);
+      return e.isDirectory() ? find(p) : e.name === "workbench_v2.db" ? [p] : [];
+    });
+  const holds = (file: string) => {
+    const db = new DatabaseSync(file);
+    try {
+      return db.prepare("SELECT 1 FROM v2_sessions WHERE session_id = ?").get(imported) !== undefined;
+    } catch {
+      return false;
+    } finally {
+      db.close();
+    }
+  };
+  const file = find(path.dirname(process.env.WOVRA_DB!)).find(holds)!;
+  const change = (sql: string) => {
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`PRAGMA busy_timeout = 10000; ${sql}`);
+    } finally {
+      db.close();
+    }
+  };
+  change(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${COUNT})
+    INSERT INTO v2_sessions (session_id, project_id, title, harness, imported_from, created_at_ms, updated_at_ms)
+    SELECT 'e2e-many-' || i, (SELECT project_id FROM v2_sessions WHERE session_id = '${imported}'),
+      'many ' || i || ' ' || hex(zeroblob(100)), 'codex', 'codex', i, i FROM n`);
+  disconnect();
+  const page = await Page.open();
+  try {
+    await page.until(`document.querySelector('[data-session-id="${imported}"]')`, "sidebar of many", 30_000);
+    const all = await page.js<{ count: number; ids: number; bytes: number }>(
+      `window.wovra.v2ListSessions().then(({ sessions }) => ({
+        count: sessions.filter((s) => s.session_id.startsWith("e2e-many-")).length,
+        ids: new Set(sessions.map((s) => s.session_id)).size - sessions.length,
+        bytes: JSON.stringify(sessions).length }))`
+    );
+    check("many: more than one answer can hold is listed, all of it once", all.count === COUNT && all.ids === 0 && all.bytes > 4 * 1024 * 1024, all);
+    const rows = await page.count(".v2-session-item");
+    check("many: the sidebar shows a part and a way to the rest", rows < 400 && (await page.count('[data-action="sidebar-more-sessions"]')) >= 1, rows);
+    await page.click(`[data-session-id="${imported}"]`);
+    await page.until(`document.querySelector("[data-active-session]")?.dataset.activeSession === "${imported}" && document.querySelector("[data-imported-turn]") && document.querySelector("[data-turn]")`, "an imported conversation among many", 30_000);
+    check("many: an imported conversation is still there to go on with", true);
+    equal("many: no CSP violation", await page.getCspViolations(), []);
+  } finally {
+    await page.close();
+    change("DELETE FROM v2_sessions WHERE session_id LIKE 'e2e-many-%'");
+  }
+}
+
+/** On a copy of another Home nothing of this computer is looked at or imported, nor offered. */
+async function checkNoImport(page: Page, state: string): Promise<void> {
+  const key = "a".repeat(64);
+  const calls: Record<string, string> = {
+    scan: "v2ImportScan({})",
+    preview: `v2ImportPreview({ source: "codex", idempotency_keys: ["${key}"] })`,
+    execute: `v2ImportExecute([{ source: "codex", idempotency_keys: ["${key}"], bindings: { ["${key}"]: "${key}" } }])`,
+    turns: `v2ImportTurns("main")`,
+    pick: `v2PickImportPath("directory")`,
+  };
+  const forbidden = "ERR_ROLE_MODE_FORBIDDEN";
+  for (const [name, call] of Object.entries(calls)) {
+    const err = await page.js<string>(`window.wovra.${call}.then(() => "RESOLVED", (e) => String(e))`);
+    check(`import: ${name} is refused on a replica (${state})`, err.includes(forbidden), err);
+  }
+  equal(`import: no way to it on a replica (${state})`, await page.count('[data-action^="open-import"]'), 0);
 }
 
 /** Keeps a picture for a person to look at, when asked to. */
