@@ -355,6 +355,10 @@ if [ "$role" = "reviewer" ]; then
       reply '{"verdict":"PASS","summary":"tried to mutate","findings":[]}'
       exit 0
       ;;
+    *SCENARIO_REVIEWER_FAILS*)
+      echo "fatal: deterministic review failure" >&2
+      exit 1
+      ;;
     *SCENARIO_MISSING_FINDINGS*)
       reply '{"verdict":"PASS","summary":"forgot findings array"}'
       exit 0
@@ -6173,7 +6177,12 @@ async fn round7_accepted_approved_m1_write_gate_reverse_stop_reconcile_dotted_an
     let dirty_wt_cb = Arc::clone(&dirty_wt_path);
     let rb_fired = Arc::new(AtomicBool::new(false));
     let rb_fired2 = Arc::clone(&rb_fired);
+    let rolled_back = Signal::default();
+    let rb_done = rolled_back.clone();
     d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "after_driver_exit" && rb_fired2.load(Ordering::SeqCst) {
+            rb_done.set();
+        }
         if stage == "before_bind_worker_worktree" && !rb_fired2.swap(true, Ordering::SeqCst) {
             // Find the newly registered worktree path, dirty it so non-destructive `git worktree remove`
             // refuses to remove it, AND bump project policy_version so `bind_worker_worktree` fails!
@@ -6205,6 +6214,8 @@ async fn round7_accepted_approved_m1_write_gate_reverse_stop_reconcile_dotted_an
         .await;
     let tid_rb = c_rb["team"]["team_id"].as_str().unwrap().to_owned();
     let _ = d.wait_team_status(&tid_rb, &["awaiting_user", "paused", "failed"]).await;
+    // The hook has paused the team itself, so that says nothing about the rollback.
+    rolled_back.wait("the end of the rollback").await;
     d.state.set_team_stage_hook_for_test(None);
     let wt_rb = dirty_wt_path.lock().unwrap().clone().expect("#8: hook must have captured dirty worktree");
     assert!(wt_rb.is_dir(), "#8: dirty worktree MUST NOT be force-destroyed on rollback!");
@@ -10257,11 +10268,11 @@ async fn a_replaced_implementer_that_is_being_discarded_is_not_reviewed() {
 }
 
 /// A strict team whose review waits for its approval, and whose driver has ended.
-async fn strict_review(d: &mut Running) -> (String, Value, Value) {
+async fn strict_review(d: &mut Running, how: &str) -> (String, Value, Value) {
     d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
         .await;
-    let goal = "用 astra 实现 strict-f1，用 astra 审查 SCENARIO_STRICT_SINGLE";
-    let id = create_team(d, goal, &["strict-f1"], "per_feature_review").await;
+    let goal = format!("用 astra 实现 strict-f1，用 astra 审查 SCENARIO_STRICT_SINGLE {how}");
+    let id = create_team(d, &goal, &["strict-f1"], "per_feature_review").await;
     // The plan, the implementer and the turn of the lead.
     let exited = Signal::default();
     for turn in 0..3 {
@@ -10295,7 +10306,7 @@ async fn an_approved_review_is_settled_while_its_implementer_is_paused() {
     let w = World::new();
     let mut d = w.start().await;
     d.state.enable_team_start_graph_tracking_for_test(true);
-    let (id, now, approval) = strict_review(&mut d).await;
+    let (id, now, approval) = strict_review(&mut d, "").await;
     let worker = find(&now, "workers", "role", "implementer")["worker_id"].clone();
     d.ok("v2.team.worker.pause", json!({ "worker_id": worker })).await;
     d.decide_approval(&approval, true).await;
@@ -10332,16 +10343,23 @@ async fn a_review_that_belongs_to_something_else_is_left_to_the_user() {
     let w = World::new();
     let mut d = w.start().await;
     d.state.enable_team_start_graph_tracking_for_test(true);
-    for stage in ["before_reviewer_admitted", "after_review_turn"] {
+    for (stage, how) in [
+        ("before_reviewer_admitted", ""),
+        ("after_review_turn", ""),
+        ("after_review_turn", "SCENARIO_REVIEWER_FAILS"),
+    ] {
         for wrong in [
             "UPDATE team_executions SET feature_id = 'f2' WHERE team_id = ?1 AND phase = 'review'",
             "UPDATE team_executions SET phase = 'implement' WHERE team_id = ?1 AND phase = 'review'",
             "UPDATE team_features SET active_execution_id = NULL WHERE team_id = ?1",
             "DELETE FROM team_graphs WHERE graph_id IN
                (SELECT graph_id FROM team_executions WHERE team_id = ?1 AND phase = 'review')",
+            "UPDATE team_workers SET active_graph_id = 'g-other' WHERE team_id = ?1 AND role = 'reviewer'",
+            "UPDATE team_executions SET status = 'reconciling' WHERE team_id = ?1 AND phase = 'review'",
+            "DELETE FROM team_executions WHERE team_id = ?1 AND phase = 'review'",
         ] {
-            let context = format!("{stage}: {wrong}");
-            let (id, _, approval) = strict_review(&mut d).await;
+            let context = format!("{stage} {how}: {wrong}");
+            let (id, _, approval) = strict_review(&mut d, how).await;
             let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
             teams.busy_timeout(Duration::from_secs(5)).unwrap();
             let review =
@@ -10367,8 +10385,16 @@ async fn a_review_that_belongs_to_something_else_is_left_to_the_user() {
             assert_eq!(feature["status"], "awaiting_user", "{context}: {now}");
             assert!(feature["latest_review"].is_null(), "{context}: {now}");
             let status = "SELECT status FROM team_executions WHERE execution_id = ?1";
-            let status: String = teams.query_row(status, [&exec], |r| r.get(0)).unwrap();
-            assert_eq!(status, "reconciling", "{context}");
+            let status: Vec<String> = teams
+                .prepare(status)
+                .unwrap()
+                .query_map([&exec], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let left =
+                if wrong.starts_with("DELETE FROM team_executions") { vec![] } else { vec!["reconciling"] };
+            assert_eq!(status, left, "{context}");
             assert_eq!((count("team_executions"), count("team_graphs")), before, "{context}");
             assert_eq!(d.state.team_start_graph_count_for_test(&graph), 1, "{context}");
             assert!(d.pending_approvals().await.is_empty(), "{context}");

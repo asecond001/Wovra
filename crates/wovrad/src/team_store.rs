@@ -1292,6 +1292,51 @@ fn owned_branch(
     Ok(found.pop())
 }
 
+/// Registers the graphs of a store from before there was a register of them, so that what is being
+/// done then does not look as if it were of nobody. But only those that all that is known of them
+/// says are of the same team. Of any other it cannot be told whose it is, least of all by which was
+/// first: it stays known, so nobody else touches it, and what is being done with it is frozen.
+fn register_old_graphs(tx: &Transaction<'_>) -> Result<(), M1Error> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE graph_teams AS
+           SELECT graph_id, team_id FROM team_graphs
+           UNION SELECT graph_id, team_id FROM team_executions
+           UNION SELECT e.graph_id, COALESCE(w.team_id, '') FROM team_executions e
+                 LEFT JOIN team_workers w ON w.worker_id = e.worker_id
+           UNION SELECT active_graph_id, team_id FROM team_workers WHERE active_graph_id IS NOT NULL;
+         INSERT OR IGNORE INTO team_graphs (graph_id, team_id, created_at_ms)
+           SELECT e.graph_id, e.team_id, MIN(e.created_at_ms) FROM team_executions e
+           JOIN team_runs t ON t.team_id = e.team_id
+           WHERE (SELECT COUNT(*) FROM graph_teams g WHERE g.graph_id = e.graph_id) = 1
+           GROUP BY e.graph_id, e.team_id;
+         DELETE FROM team_graphs
+           WHERE (SELECT COUNT(*) FROM graph_teams g WHERE g.graph_id = team_graphs.graph_id) > 1;",
+    )?;
+    let mut st = tx.prepare(
+        "SELECT execution_id FROM team_executions e
+         WHERE status IN ('intent', 'pending_approval', 'starting', 'running')
+           AND (SELECT COUNT(*) FROM graph_teams g WHERE g.graph_id = e.graph_id) > 1",
+    )?;
+    let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    drop(st);
+    for id in ids {
+        let exec = load_execution_in(tx, &id)?;
+        let status: Option<String> = tx
+            .query_row("SELECT status FROM team_runs WHERE team_id = ?1", [&exec.team_id], |r| r.get(0))
+            .optional()?;
+        if status.is_none_or(|s| matches!(s.as_str(), "completed" | "failed" | "cancelled")) {
+            // Nobody goes on with that one.
+            tx.execute("UPDATE team_executions SET status = 'reconciling' WHERE execution_id = ?1", [&id])?;
+            continue;
+        }
+        let why = ownership_mismatch(&format!("graph {:?} of {id:?} is of several teams", exec.graph_id));
+        let of = (exec.feature_id.as_deref(), Some(exec.worker_id.as_str()));
+        freeze_executions_in(tx, &exec.team_id, of, &[&exec], &why.to_string())?;
+    }
+    tx.execute_batch("DROP TABLE graph_teams")?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1593,14 +1638,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
         }
 
         if version < 8 {
-            // There was no register of the graphs. What is being done then is not to look as if it
-            // were of nobody.
-            tx.execute(
-                "INSERT OR IGNORE INTO team_graphs (graph_id, team_id, created_at_ms)
-                 SELECT e.graph_id, e.team_id, e.created_at_ms FROM team_executions e
-                 JOIN team_runs t ON t.team_id = e.team_id ORDER BY e.created_at_ms",
-                [],
-            )?;
+            register_old_graphs(&tx)?;
         }
 
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -5063,6 +5101,14 @@ impl TeamStore {
                 && let Some(fid) = input.feature_id.as_deref()
             {
                 require_reviewable(tx, &cur, fid, None)?;
+                // Nor may there be another review by now, or anything that points to one.
+                if let Some(feature) = cur.features.iter().find(|f| f.feature_id == fid) {
+                    let open = unsettled_reviews(tx, &cur, feature, Some(&worker))?;
+                    let open = open.first().map(|e| format!("{:?} is not settled", e.execution_id));
+                    if let Some(why) = open.or_else(|| dangling_review(feature, Some(&worker))) {
+                        return Err(ownership_mismatch(&format!("a new review of {fid:?}: {why}")));
+                    }
+                }
             }
             let actual_max_steer: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(id), 0) FROM team_worker_messages
@@ -5461,24 +5507,13 @@ impl TeamStore {
             };
             let reviewer = feature.reviewer_worker_id.as_deref();
             let reviewer = reviewer.map(|id| load_worker_in(tx, id)).transpose()?;
-            let mut st = tx.prepare(
-                "SELECT execution_id FROM team_executions
-                 WHERE status IN ('intent', 'pending_approval', 'starting', 'running')
-                   AND (worker_id = ?3 OR graph_id = ?4 OR execution_id = ?5
-                        OR (team_id = ?1 AND feature_id = ?2))
-                 ORDER BY created_at_ms ASC, execution_id ASC",
-            )?;
-            let of = params![
-                team_id,
-                feature_id,
-                feature.reviewer_worker_id,
-                reviewer.as_ref().and_then(|w| w.active_graph_id.as_deref()),
-                feature.active_execution_id,
-            ];
-            let ids: Vec<String> = st.query_map(of, |r| r.get(0))?.collect::<Result<_, _>>()?;
-            let mut open = ids.iter().map(|id| load_execution_in(tx, id)).collect::<Result<Vec<_>, _>>()?;
+            let mut open = unsettled_reviews(tx, &team, feature, reviewer.as_ref())?;
             let why = match (&open[..], reviewer) {
-                ([], _) => return Ok(ReviewClaim::New),
+                // Nothing may point to one either: its graph may have been started.
+                ([], reviewer) => match dangling_review(feature, reviewer.as_ref()) {
+                    None => return Ok(ReviewClaim::New),
+                    Some(why) => why,
+                },
                 ([exec], Some(reviewer)) => match review_mismatch(tx, &team, feature_id, exec, &reviewer)? {
                     None => {
                         let exec = Box::new(open.remove(0));
@@ -5493,15 +5528,17 @@ impl TeamStore {
                 ([_], None) => "it has no reviewer".to_owned(),
                 _ => format!("{} executions are open", open.len()),
             };
+            let ids: Vec<_> = open.iter().map(|e| e.execution_id.as_str()).collect();
             let why = ownership_mismatch(&format!("review of {feature_id:?} ({}): {why}", ids.join(", ")));
             let own: Vec<_> = open.iter().filter(|e| e.team_id == team_id).collect();
-            freeze_executions_in(tx, team_id, Some(feature_id), &own, &why.to_string())?;
+            let of = (Some(feature_id), feature.reviewer_worker_id.as_deref());
+            freeze_executions_in(tx, team_id, of, &own, &why.to_string())?;
             Ok(ReviewClaim::Conflict(Box::new(load_team_in(tx, team_id)?)))
         })
     }
 
-    /// Freezes what `worker` is doing, which turned out to belong to something else. `None` if it does
-    /// nothing any more or the team has been stopped.
+    /// Freezes what `worker` is doing, which turned out to belong to something else or not to be known.
+    /// `None` if the team or the worker has been stopped since.
     pub fn freeze_mismatched_worker(
         &self,
         worker: &TeamWorker,
@@ -5516,12 +5553,14 @@ impl TeamStore {
             let ids: Vec<String> = st
                 .query_map([&worker.worker_id, &worker.team_id], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
-            if ids.is_empty() || !team.status.is_active() {
+            let now = load_worker_in(tx, &worker.worker_id)?;
+            if !team.status.is_active() || !now.is_dispatchable() || now.stop_gen != worker.stop_gen {
                 return Ok(None);
             }
             let open = ids.iter().map(|id| load_execution_in(tx, id)).collect::<Result<Vec<_>, _>>()?;
             let open: Vec<_> = open.iter().collect();
-            freeze_executions_in(tx, &team.team_id, worker.feature_id.as_deref(), &open, why)?;
+            let of = (worker.feature_id.as_deref(), Some(worker.worker_id.as_str()));
+            freeze_executions_in(tx, &team.team_id, of, &open, why)?;
             Ok(Some(load_team_in(tx, &team.team_id)?))
         })
     }
@@ -5838,7 +5877,7 @@ impl TeamStore {
             .transpose()?;
         let exec_target_status = if auth_suspend.is_some() { "auth_suspended" } else { "failed" };
         self.write(|tx| {
-            let exec = load_execution_in(tx, execution_id)?;
+            let exec = load_unsettled_in(tx, execution_id)?;
             if !matches!(exec.status.as_str(), "intent" | "pending_approval" | "starting" | "running") {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
@@ -5850,7 +5889,8 @@ impl TeamStore {
             let worker = load_worker_in(tx, &exec.worker_id)?;
             if worker.status.is_terminal()
                 || matches!(worker.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
-                || worker.active_graph_id.as_deref() != Some(exec.graph_id.as_str())
+                || (!is_review(&exec, &worker)
+                    && worker.active_graph_id.as_deref() != Some(exec.graph_id.as_str()))
             {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
@@ -5972,7 +6012,7 @@ impl TeamStore {
             })
             .transpose()?;
         self.write(|tx| {
-            let exec = load_execution_in(tx, execution_id)?;
+            let exec = load_unsettled_in(tx, execution_id)?;
             if !matches!(exec.status.as_str(), "pending_approval" | "starting" | "running") {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
@@ -5984,7 +6024,8 @@ impl TeamStore {
             let worker = load_worker_in(tx, &exec.worker_id)?;
             if worker.status.is_terminal()
                 || matches!(worker.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
-                || worker.active_graph_id.as_deref() != Some(exec.graph_id.as_str())
+                || (!is_review(&exec, &worker)
+                    && worker.active_graph_id.as_deref() != Some(exec.graph_id.as_str()))
             {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
@@ -7004,6 +7045,39 @@ fn ownership_mismatch(why: &str) -> M1Error {
     M1Error::new(ErrorCode::VersionConflict, format!("ERR_EXECUTION_OWNERSHIP_MISMATCH: {why}"))
 }
 
+/// Whatever may be a review of a feature and is not settled, also if the user has to look at it.
+fn unsettled_reviews(
+    tx: &Transaction<'_>,
+    team: &TeamRun,
+    feature: &TeamFeature,
+    reviewer: Option<&TeamWorker>,
+) -> Result<Vec<TeamExecutionRecord>, M1Error> {
+    let mut st = tx.prepare(
+        "SELECT execution_id FROM team_executions
+         WHERE (worker_id = ?3 OR graph_id = ?4 OR execution_id = ?5
+                OR (team_id = ?1 AND feature_id = ?2 AND (status != 'reconciling' OR phase = 'review')))
+           AND status IN ('intent', 'pending_approval', 'starting', 'running', 'reconciling')
+         ORDER BY created_at_ms ASC, execution_id ASC",
+    )?;
+    let of = params![
+        team.team_id,
+        feature.feature_id,
+        reviewer.map(|w| w.worker_id.as_str()),
+        reviewer.and_then(|w| w.active_graph_id.as_deref()),
+        feature.active_execution_id,
+    ];
+    let ids: Vec<String> = st.query_map(of, |r| r.get(0))?.collect::<Result<_, _>>()?;
+    ids.iter().map(|id| load_execution_in(tx, id)).collect()
+}
+
+/// What still points to a review of a feature of which no execution is known, if so.
+fn dangling_review(feature: &TeamFeature, reviewer: Option<&TeamWorker>) -> Option<String> {
+    let graph = reviewer.and_then(|w| w.active_graph_id.as_deref());
+    let exec = feature.active_execution_id.as_deref();
+    (graph.is_some() || exec.is_some())
+        .then(|| format!("execution {exec:?} with graph {graph:?} is not known"))
+}
+
 /// Why `exec` is not the review of a feature by `reviewer`, if so.
 fn review_mismatch(
     conn: &Connection,
@@ -7022,6 +7096,7 @@ fn review_mismatch(
         (exec.team_id != team.team_id, "the team of the execution"),
         (exec.feature_id.as_deref() != id, "the feature of the execution"),
         (exec.phase != "review", "the phase of the execution"),
+        (exec.status == "reconciling", "the status of the execution"),
         (exec.worker_id != reviewer.worker_id, "the worker of the execution"),
         (!is(&feature.reviewer_worker_id, &reviewer.worker_id), "the reviewer of the feature"),
         (!is(&feature.active_execution_id, &exec.execution_id), "the execution of the feature"),
@@ -7035,6 +7110,26 @@ fn review_mismatch(
     Ok(wrong.iter().find(|(wrong, _)| *wrong).map(|(_, what)| format!("{what} is another one")))
 }
 
+/// Whether all of what belongs to a review has to agree with `exec`. Who has not been stopped then has
+/// no other graph because of that, but because something is wrong.
+fn is_review(exec: &TeamExecutionRecord, worker: &TeamWorker) -> bool {
+    exec.phase == "review" || worker.role == "reviewer"
+}
+
+/// The execution that is to be settled. That it is gone, or a review that waits for the user, says
+/// that something is wrong, unless its worker has been stopped.
+fn load_unsettled_in(tx: &Transaction<'_>, execution_id: &str) -> Result<TeamExecutionRecord, M1Error> {
+    match load_execution_in(tx, execution_id) {
+        Err(e) if e.code() == ErrorCode::NotFound => {
+            Err(ownership_mismatch(&format!("execution {execution_id:?} is not known any more")))
+        }
+        Ok(e) if e.status == "reconciling" && e.phase == "review" => {
+            Err(ownership_mismatch(&format!("review {execution_id:?} waits for the user")))
+        }
+        res => res,
+    }
+}
+
 /// That what `worker` has done in `exec` may be settled, and written to the feature `target`.
 fn require_owned(
     tx: &Transaction<'_>,
@@ -7044,7 +7139,7 @@ fn require_owned(
     target: Option<&str>,
 ) -> Result<(), M1Error> {
     let id = &exec.execution_id;
-    let is_review = exec.phase == "review" || worker.role == "reviewer";
+    let is_review = is_review(exec, worker);
     let Some(feature_id) = exec.feature_id.as_deref() else {
         if target.is_none() && !is_review {
             return Ok(());
@@ -7073,16 +7168,23 @@ fn require_owned(
     Ok(())
 }
 
-/// Leaves `open` executions of a team, their workers and `feature_id` as they are for the user to
-/// look at: nothing of it is dispatched or settled any more.
+/// Leaves `open` executions of a team, their workers, a feature and its worker as they are for the
+/// user to look at: nothing of it is dispatched or settled any more.
 fn freeze_executions_in(
     tx: &Transaction<'_>,
     team_id: &str,
-    feature_id: Option<&str>,
+    (feature_id, worker_id): (Option<&str>, Option<&str>),
     open: &[&TeamExecutionRecord],
     why: &str,
 ) -> Result<(), M1Error> {
     let (now, why) = (now_wall_ms() as i64, scrub(why));
+    // Also a worker with a graph of which no execution is known: that is still to be stopped.
+    tx.execute(
+        "UPDATE team_workers SET status = 'stopping', updated_at_ms = ?3
+         WHERE worker_id = ?1 AND team_id = ?2 AND active_graph_id IS NOT NULL
+           AND status NOT IN ('discarded','cancelled','completed','failed')",
+        params![worker_id, team_id, now],
+    )?;
     for exec in open {
         tx.execute(
             "UPDATE team_executions SET status = 'reconciling', updated_at_ms = ?2 WHERE execution_id = ?1",
@@ -8779,20 +8881,52 @@ mod tests {
             "UPDATE team_features SET reviewer_worker_id = implementer_worker_id",
             "UPDATE team_workers SET feature_id = 'f2' WHERE role = 'reviewer'",
             "UPDATE team_workers SET role = 'tester' WHERE role = 'reviewer'",
+            "UPDATE team_workers SET active_graph_id = 'g-other' WHERE role = 'reviewer'",
+            "UPDATE team_executions SET status = 'reconciling'",
+            // Also if nothing points to it.
+            "UPDATE team_executions SET status = 'reconciling';
+             UPDATE team_features SET active_execution_id = NULL;
+             UPDATE team_workers SET active_graph_id = NULL",
             "DELETE FROM team_graphs",
+            "DELETE FROM team_executions",
         ] {
-            assert!(store.db().execute(wrong, []).unwrap() > 0, "{wrong}");
+            store.db().execute_batch(wrong).unwrap();
+            assert!(store.db().changes() > 0, "{wrong}");
             for refused in [settle("f1"), fail()] {
                 assert!(refused.contains("ERR_EXECUTION_OWNERSHIP_MISMATCH"), "{wrong}: {refused}");
             }
             let ReviewClaim::Conflict(frozen) = claim() else { panic!("{wrong}") };
             assert_eq!(frozen.status, TeamRunStatus::AwaitingUser, "{wrong}");
             assert_eq!(frozen.features[0].status, TeamFeatureStatus::AwaitingUser, "{wrong}");
-            assert_eq!(
-                load_execution_in(&store.db(), &bound.execution_id).unwrap().status,
-                "reconciling",
-                "{wrong}"
-            );
+            let status = load_execution_in(&store.db(), &bound.execution_id).map(|e| e.status);
+            assert_eq!(status.unwrap_or("reconciling".into()), "reconciling", "{wrong}");
+            // Neither is another one started if it was not looked at before.
+            store
+                .db()
+                .execute_batch(
+                    "UPDATE team_runs SET status = 'running'; UPDATE team_features SET status = 'reviewing';
+                     UPDATE team_workers SET status = 'running' WHERE worker_id IN
+                       (SELECT reviewer_worker_id FROM team_features);",
+                )
+                .unwrap();
+            let again = NewExecutionIntentInput {
+                team_id: team.team_id.clone(),
+                expected_policy_version: 1,
+                worker_id: rev_w.worker_id.clone(),
+                feature_id: Some("f1".into()),
+                phase: "review".into(),
+                round: 1,
+                graph_id: "g-rev-2".into(),
+                expected_stop_gen: 0,
+                prompt_digest: "d-rev".into(),
+                steer_ids: vec![],
+                expected_max_steer_id: 0,
+            };
+            if store.get_worker(&rev_w.worker_id).unwrap().role == "reviewer" {
+                store.db().execute("UPDATE team_workers SET status = 'running'", []).unwrap();
+                let refused = store.begin_execution_intent(&again).unwrap_err().to_string();
+                assert!(refused.contains("ERR_EXECUTION_OWNERSHIP_MISMATCH"), "{wrong}: {refused}");
+            }
             store
                 .db()
                 .execute_batch(
@@ -9180,107 +9314,7 @@ mod tests {
         let v5_db = v5_dir.path().join(FILE_NAME);
         {
             let conn = Connection::open(&v5_db).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE team_runs (
-                    team_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, policy_version INTEGER NOT NULL,
-                    session_id TEXT NOT NULL, goal TEXT NOT NULL, template_id TEXT,
-                    loop_policy TEXT NOT NULL DEFAULT 'per_feature_review', combo_test_cmd TEXT,
-                    selected_feature_id TEXT, role_bindings_json TEXT NOT NULL,
-                    required_roles_json TEXT NOT NULL DEFAULT '[]', unresolved_roles_json TEXT NOT NULL DEFAULT '[]',
-                    max_review_rounds INTEGER NOT NULL DEFAULT 3, budget_cap_usd REAL NOT NULL DEFAULT 20.0,
-                    target_branch TEXT NOT NULL, status TEXT NOT NULL,
-                    missing_providers_json TEXT NOT NULL DEFAULT '[]', integration_proposal_json TEXT,
-                    pending_merge_json TEXT, publish_receipt_json TEXT, legacy_merge_evidence_json TEXT,
-                    publish_send_gen INTEGER NOT NULL DEFAULT 0, planning_round INTEGER NOT NULL DEFAULT 1,
-                    planning_completed INTEGER NOT NULL DEFAULT 1, orchestrate_sub_round INTEGER NOT NULL DEFAULT 0,
-                    lead_step_pending INTEGER NOT NULL DEFAULT 0, lead_trigger TEXT,
-                    pending_lead_tool_results_json TEXT NOT NULL DEFAULT '[]', approval_id TEXT,
-                    needs_resume INTEGER NOT NULL DEFAULT 0, error TEXT, version INTEGER NOT NULL DEFAULT 1,
-                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER
-                );
-                CREATE TABLE team_features (
-                    team_id TEXT NOT NULL, feature_id TEXT NOT NULL, ord INTEGER NOT NULL,
-                    title TEXT NOT NULL, description TEXT NOT NULL, role TEXT NOT NULL,
-                    status TEXT NOT NULL, current_round INTEGER NOT NULL DEFAULT 0,
-                    max_rounds INTEGER NOT NULL DEFAULT 3, implementer_worker_id TEXT,
-                    reviewer_worker_id TEXT, active_execution_id TEXT, base_sha TEXT,
-                    commit_sha TEXT, diff_ref TEXT, diff_stat TEXT, test_log TEXT,
-                    latest_review_json TEXT, error TEXT, created_at_ms INTEGER NOT NULL,
-                    updated_at_ms INTEGER NOT NULL, PRIMARY KEY (team_id, feature_id)
-                );
-                CREATE TABLE team_workers (
-                    worker_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, feature_id TEXT,
-                    name TEXT NOT NULL, role TEXT NOT NULL, harness TEXT NOT NULL,
-                    model TEXT NOT NULL, effort TEXT, workspace_mode TEXT NOT NULL,
-                    worktree_path TEXT, branch_name TEXT, worktree_repo_path TEXT,
-                    worktree_base_sha TEXT, worktree_expected_head TEXT, status TEXT NOT NULL,
-                    current_round INTEGER NOT NULL DEFAULT 0, active_graph_id TEXT,
-                    active_approval_id TEXT, report_json TEXT,
-                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE team_executions (
-                    execution_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, worker_id TEXT NOT NULL,
-                    feature_id TEXT, phase TEXT NOT NULL, round INTEGER NOT NULL,
-                    graph_id TEXT NOT NULL, approval_id TEXT, prompt_digest TEXT NOT NULL,
-                    steer_ids_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL,
-                    result_commit_sha TEXT, result_tree_sha TEXT, result_json TEXT,
-                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE team_worker_messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, worker_id TEXT NOT NULL, team_id TEXT NOT NULL,
-                    direction TEXT NOT NULL, sender TEXT NOT NULL, content TEXT NOT NULL,
-                    consumed INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE team_tool_calls (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, execution_id TEXT,
-                    call_seq INTEGER, tool_name TEXT NOT NULL, args_json TEXT NOT NULL,
-                    result_json TEXT, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, completed_at_ms INTEGER
-                );
-                CREATE TABLE team_templates (
-                    template_id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '',
-                    name TEXT NOT NULL, description TEXT NOT NULL, role_bindings_json TEXT NOT NULL,
-                    loop_policy TEXT NOT NULL DEFAULT 'per_feature_review',
-                    max_review_rounds INTEGER NOT NULL DEFAULT 3, builtin INTEGER NOT NULL DEFAULT 0,
-                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE team_owned_branches (
-                    repo_path TEXT NOT NULL, branch_ref TEXT NOT NULL, project_id TEXT NOT NULL,
-                    team_id TEXT NOT NULL, worker_id TEXT, expected_sha TEXT NOT NULL,
-                    created_at_ms INTEGER NOT NULL, PRIMARY KEY (repo_path, branch_ref)
-                );
-                CREATE TABLE team_used_ids (kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (kind, id)) WITHOUT ROWID;
-
-                INSERT INTO team_runs VALUES (
-                    'team-v5-rebind', 'proj-1', 1, 'sess-1', 'v5 reviewing rebind', NULL,
-                    'per_feature_review', NULL, NULL,
-                    '{"implementer":{"alias":"astra","harness":"codex","model":"gpt-6.3-astra","effort":"high"},"reviewer":{"alias":"astra","harness":"codex","model":"gpt-6.3-astra","effort":"high"}}',
-                    '["implementer","reviewer"]', '[]', 3, 20.0, 'main', 'running', '[]',
-                    NULL, NULL, NULL, NULL, 0, 1, 1, 0, 0, NULL, '[]', NULL, 0, NULL, 3, 1000, 1000, NULL
-                );
-                INSERT INTO team_workers VALUES (
-                    'wrk-v5-old-impl', 'team-v5-rebind', 'f1', 'Neon Old', 'implementer',
-                    'antigravity', 'gemini-4-neon-high', 'high', 'write_subset', NULL, NULL, NULL, NULL, NULL,
-                    'cancelled', 1, NULL, NULL, '{"summary":"r1 done","commit_sha":"aaaa"}', 1000, 1000
-                );
-                INSERT INTO team_workers VALUES (
-                    'wrk-v5-rev', 'team-v5-rebind', 'f1', 'Astra Rev', 'reviewer',
-                    'codex', 'gpt-6.3-astra', 'high', 'read_only_snapshot', NULL, NULL, NULL, NULL, NULL,
-                    'running', 1, 'g-v5-rev', NULL, NULL, 1000, 1000
-                );
-                INSERT INTO team_features VALUES (
-                    'team-v5-rebind', 'f1', 0, 'F1', 'Desc', 'implementer', 'reviewing', 0, 3,
-                    'wrk-v5-old-impl', 'wrk-v5-rev', 'exec-v5-rev', '1111', 'aaaa', '1111..aaaa',
-                    'stat', 'log', NULL, NULL, 1000, 1000
-                );
-                INSERT INTO team_executions VALUES (
-                    'exec-v5-rev', 'team-v5-rebind', 'wrk-v5-rev', 'f1', 'review', 1,
-                    'g-v5-rev', NULL, 'dig', '[]', 'running', NULL, NULL, NULL, 1000, 1000
-                );
-                PRAGMA user_version = 5;
-                "#,
-            )
-            .unwrap();
+            conn.execute_batch(V5_REVIEWING).unwrap();
         }
         let upgraded = TeamStore::open(v5_dir.path()).unwrap();
         let old_w = upgraded.get_worker("wrk-v5-old-impl").unwrap();
@@ -10119,5 +10153,192 @@ mod tests {
             vec!["team-shrink-000"]
         );
         assert!(!shrink_p2.has_more);
+    }
+
+    /// A store of schema 5 with a team in the middle of a review with the graph `g-v5-rev`.
+    const V5_REVIEWING: &str = r#"
+                CREATE TABLE team_runs (
+                    team_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, policy_version INTEGER NOT NULL,
+                    session_id TEXT NOT NULL, goal TEXT NOT NULL, template_id TEXT,
+                    loop_policy TEXT NOT NULL DEFAULT 'per_feature_review', combo_test_cmd TEXT,
+                    selected_feature_id TEXT, role_bindings_json TEXT NOT NULL,
+                    required_roles_json TEXT NOT NULL DEFAULT '[]', unresolved_roles_json TEXT NOT NULL DEFAULT '[]',
+                    max_review_rounds INTEGER NOT NULL DEFAULT 3, budget_cap_usd REAL NOT NULL DEFAULT 20.0,
+                    target_branch TEXT NOT NULL, status TEXT NOT NULL,
+                    missing_providers_json TEXT NOT NULL DEFAULT '[]', integration_proposal_json TEXT,
+                    pending_merge_json TEXT, publish_receipt_json TEXT, legacy_merge_evidence_json TEXT,
+                    publish_send_gen INTEGER NOT NULL DEFAULT 0, planning_round INTEGER NOT NULL DEFAULT 1,
+                    planning_completed INTEGER NOT NULL DEFAULT 1, orchestrate_sub_round INTEGER NOT NULL DEFAULT 0,
+                    lead_step_pending INTEGER NOT NULL DEFAULT 0, lead_trigger TEXT,
+                    pending_lead_tool_results_json TEXT NOT NULL DEFAULT '[]', approval_id TEXT,
+                    needs_resume INTEGER NOT NULL DEFAULT 0, error TEXT, version INTEGER NOT NULL DEFAULT 1,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER
+                );
+                CREATE TABLE team_features (
+                    team_id TEXT NOT NULL, feature_id TEXT NOT NULL, ord INTEGER NOT NULL,
+                    title TEXT NOT NULL, description TEXT NOT NULL, role TEXT NOT NULL,
+                    status TEXT NOT NULL, current_round INTEGER NOT NULL DEFAULT 0,
+                    max_rounds INTEGER NOT NULL DEFAULT 3, implementer_worker_id TEXT,
+                    reviewer_worker_id TEXT, active_execution_id TEXT, base_sha TEXT,
+                    commit_sha TEXT, diff_ref TEXT, diff_stat TEXT, test_log TEXT,
+                    latest_review_json TEXT, error TEXT, created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL, PRIMARY KEY (team_id, feature_id)
+                );
+                CREATE TABLE team_workers (
+                    worker_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, feature_id TEXT,
+                    name TEXT NOT NULL, role TEXT NOT NULL, harness TEXT NOT NULL,
+                    model TEXT NOT NULL, effort TEXT, workspace_mode TEXT NOT NULL,
+                    worktree_path TEXT, branch_name TEXT, worktree_repo_path TEXT,
+                    worktree_base_sha TEXT, worktree_expected_head TEXT, status TEXT NOT NULL,
+                    current_round INTEGER NOT NULL DEFAULT 0, active_graph_id TEXT,
+                    active_approval_id TEXT, report_json TEXT,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE team_executions (
+                    execution_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+                    feature_id TEXT, phase TEXT NOT NULL, round INTEGER NOT NULL,
+                    graph_id TEXT NOT NULL, approval_id TEXT, prompt_digest TEXT NOT NULL,
+                    steer_ids_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL,
+                    result_commit_sha TEXT, result_tree_sha TEXT, result_json TEXT,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE team_worker_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, worker_id TEXT NOT NULL, team_id TEXT NOT NULL,
+                    direction TEXT NOT NULL, sender TEXT NOT NULL, content TEXT NOT NULL,
+                    consumed INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE team_tool_calls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, execution_id TEXT,
+                    call_seq INTEGER, tool_name TEXT NOT NULL, args_json TEXT NOT NULL,
+                    result_json TEXT, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, completed_at_ms INTEGER
+                );
+                CREATE TABLE team_templates (
+                    template_id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL, description TEXT NOT NULL, role_bindings_json TEXT NOT NULL,
+                    loop_policy TEXT NOT NULL DEFAULT 'per_feature_review',
+                    max_review_rounds INTEGER NOT NULL DEFAULT 3, builtin INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE team_owned_branches (
+                    repo_path TEXT NOT NULL, branch_ref TEXT NOT NULL, project_id TEXT NOT NULL,
+                    team_id TEXT NOT NULL, worker_id TEXT, expected_sha TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL, PRIMARY KEY (repo_path, branch_ref)
+                );
+                CREATE TABLE team_used_ids (kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (kind, id)) WITHOUT ROWID;
+
+                INSERT INTO team_runs VALUES (
+                    'team-v5-rebind', 'proj-1', 1, 'sess-1', 'v5 reviewing rebind', NULL,
+                    'per_feature_review', NULL, NULL,
+                    '{"implementer":{"alias":"astra","harness":"codex","model":"gpt-6.3-astra","effort":"high"},"reviewer":{"alias":"astra","harness":"codex","model":"gpt-6.3-astra","effort":"high"}}',
+                    '["implementer","reviewer"]', '[]', 3, 20.0, 'main', 'running', '[]',
+                    NULL, NULL, NULL, NULL, 0, 1, 1, 0, 0, NULL, '[]', NULL, 0, NULL, 3, 1000, 1000, NULL
+                );
+                INSERT INTO team_workers VALUES (
+                    'wrk-v5-old-impl', 'team-v5-rebind', 'f1', 'Neon Old', 'implementer',
+                    'antigravity', 'gemini-4-neon-high', 'high', 'write_subset', NULL, NULL, NULL, NULL, NULL,
+                    'cancelled', 1, NULL, NULL, '{"summary":"r1 done","commit_sha":"aaaa"}', 1000, 1000
+                );
+                INSERT INTO team_workers VALUES (
+                    'wrk-v5-rev', 'team-v5-rebind', 'f1', 'Astra Rev', 'reviewer',
+                    'codex', 'gpt-6.3-astra', 'high', 'read_only_snapshot', NULL, NULL, NULL, NULL, NULL,
+                    'running', 1, 'g-v5-rev', NULL, NULL, 1000, 1000
+                );
+                INSERT INTO team_features VALUES (
+                    'team-v5-rebind', 'f1', 0, 'F1', 'Desc', 'implementer', 'reviewing', 0, 3,
+                    'wrk-v5-old-impl', 'wrk-v5-rev', 'exec-v5-rev', '1111', 'aaaa', '1111..aaaa',
+                    'stat', 'log', NULL, NULL, 1000, 1000
+                );
+                INSERT INTO team_executions VALUES (
+                    'exec-v5-rev', 'team-v5-rebind', 'wrk-v5-rev', 'f1', 'review', 1,
+                    'g-v5-rev', NULL, 'dig', '[]', 'running', NULL, NULL, NULL, 1000, 1000
+                );
+                PRAGMA user_version = 5;
+                "#;
+
+    #[test]
+    fn an_old_graph_is_registered_only_if_it_is_of_one_team() {
+        let open = |more: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(dir.path().join(FILE_NAME)).unwrap();
+            conn.execute_batch(V5_REVIEWING).unwrap();
+            // Another team with a worker.
+            conn.execute_batch(
+                "CREATE TEMP TABLE r AS SELECT * FROM team_runs; UPDATE r SET team_id = 'team-b';
+                 INSERT INTO team_runs SELECT * FROM r;
+                 CREATE TEMP TABLE w AS SELECT * FROM team_workers WHERE role = 'reviewer';
+                 UPDATE w SET team_id = 'team-b', worker_id = 'wrk-b', active_graph_id = NULL;
+                 INSERT INTO team_workers SELECT * FROM w;
+                 CREATE TEMP TABLE f AS SELECT * FROM team_features;
+                 UPDATE f SET team_id = 'team-b', reviewer_worker_id = 'wrk-b', active_execution_id = NULL;
+                 INSERT INTO team_features SELECT * FROM f;
+                 CREATE TEMP TABLE e AS SELECT * FROM team_executions;
+                 UPDATE e SET team_id = 'team-b', worker_id = 'wrk-b', execution_id = 'exec-b';",
+            )
+            .unwrap();
+            conn.execute_batch(more).unwrap();
+            drop(conn);
+            let store = TeamStore::open(dir.path()).unwrap();
+            (dir, store)
+        };
+        let owner = |store: &TeamStore| -> Option<String> {
+            let sql = "SELECT team_id FROM team_graphs WHERE graph_id = 'g-v5-rev'";
+            store.db().query_row(sql, [], |r| r.get(0)).optional().unwrap()
+        };
+        let status = |store: &TeamStore, id: &str| load_execution_in(&store.db(), id).unwrap().status;
+
+        // It is of nobody else.
+        let (_dir, store) = open("");
+        assert_eq!(owner(&store).as_deref(), Some("team-v5-rebind"));
+        let claim = store.claim_review("team-v5-rebind", "f1").unwrap();
+        assert!(matches!(claim, ReviewClaim::Claimed(_, e) if e.execution_id == "exec-v5-rev"));
+        assert_eq!(store.get_team("team-b").unwrap().status, TeamRunStatus::Running);
+
+        let register = "CREATE TABLE team_graphs (graph_id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
+                                                  created_at_ms INTEGER NOT NULL);
+                        INSERT INTO team_graphs VALUES ('g-v5-rev', 'team-b', 999);";
+        let ended = "UPDATE team_runs SET status = 'cancelled' WHERE team_id = 'team-b';
+                     UPDATE e SET status = 'cancelled';";
+        let active = "UPDATE team_workers SET active_graph_id = 'g-v5-rev' WHERE worker_id = 'wrk-b';
+                      UPDATE team_features SET active_execution_id = 'exec-b' WHERE team_id = 'team-b';";
+        let mut cases = vec![(register.to_owned(), None)];
+        for at in [999, 1001] {
+            for (other, then) in [(ended, "cancelled"), (active, "reconciling")] {
+                let more = format!(
+                    "{other} UPDATE e SET created_at_ms = {at}; INSERT INTO team_executions SELECT * FROM e;"
+                );
+                cases.push((more, Some(then)));
+            }
+        }
+        // The worker is of the other team.
+        cases.push(("UPDATE team_executions SET worker_id = 'wrk-b'".into(), None));
+        for (more, other) in cases {
+            let (_dir, store) = open(&more);
+            assert_eq!(owner(&store), None, "{more}");
+            assert!(store.is_team_graph("g-v5-rev").unwrap(), "{more}");
+            assert_eq!(status(&store, "exec-v5-rev"), "reconciling", "{more}");
+            let team = store.get_team("team-v5-rebind").unwrap();
+            assert_eq!(team.status, TeamRunStatus::AwaitingUser, "{more}");
+            assert_eq!(team.features[0].status, TeamFeatureStatus::AwaitingUser, "{more}");
+            if let Some(then) = other {
+                assert_eq!(status(&store, "exec-b"), then, "{more}");
+                let is = store.get_team("team-b").unwrap().status;
+                let ended = then == "cancelled";
+                assert_eq!(
+                    is,
+                    if ended { TeamRunStatus::Cancelled } else { TeamRunStatus::AwaitingUser },
+                    "{more}"
+                );
+            }
+            // Not even if it goes on.
+            store
+                .db()
+                .execute_batch(
+                    "UPDATE team_runs SET status = 'running'; UPDATE team_features SET status = 'reviewing';
+                     UPDATE team_workers SET status = 'running';",
+                )
+                .unwrap();
+            let claim = store.claim_review("team-v5-rebind", "f1").unwrap();
+            assert!(matches!(claim, ReviewClaim::Conflict(_)), "{more}: {claim:?}");
+        }
     }
 }
