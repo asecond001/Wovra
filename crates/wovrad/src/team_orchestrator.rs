@@ -1457,6 +1457,30 @@ impl TeamOrchestrator {
                 Ok(None)
             }
             "invalidated" => {
+                if !ownership_ok {
+                    // Round-12 P2: If a mismatched approval was invalidated in Stage 1 and Stage 2
+                    // freeze failed before restart, converge to `reconciling` / `awaiting_user`
+                    // (preserving the graph for inspection) instead of discarding to `Paused`!
+                    let why = format!(
+                        "ERR_APPROVAL_BINDING_MISMATCH: invalidated approval {} ownership mismatch (team={:?}, exec={:?}, graph={:?}, project={}, policy_v={}); froze team for reconciliation",
+                        approval.approval_id,
+                        approval.team_id,
+                        approval.team_execution_id,
+                        approval.graph_id,
+                        approval.project_id,
+                        approval.policy_version
+                    );
+                    if let Some(frozen) = self.team_store.mark_execution_reconciling_if_expected(
+                        &exec.execution_id,
+                        &["pending_approval"],
+                        Some(&approval.approval_id),
+                        Some(team.version),
+                        &why,
+                    )? {
+                        self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                    }
+                    return Ok(None);
+                }
                 self.revoke_execution_and_approval(&exec);
                 if let Ok(paused) = self.team_store.transition_team_status_cas(
                     &team.team_id,
@@ -2045,7 +2069,20 @@ impl TeamOrchestrator {
         role_bindings_override: Option<BTreeMap<String, RoleBindingInput>>,
         pending_input_action: Option<PendingInputAction>,
     ) -> Result<Value, M1Error> {
-        let team = self.team_store.get_team(team_id)?;
+        let mut team = self.team_store.get_team(team_id)?;
+        // Round-12 P2: If Stage-1 invalidated a mismatched approval and Stage-2 team-DB freeze
+        // failed, calling `v2.team.resume` reconciles the stranded `pending_approval` online
+        // without requiring a daemon restart!
+        if team.status == TeamRunStatus::AwaitingApproval
+            && let Some(aid) = team.approval_id.clone()
+            && let Ok((app, _)) = self.v2_store.approval_body(&aid)
+            && app.state == "invalidated"
+        {
+            if let Some(reconciled_err) = self.reconcile_invalidated_pending_execution(&app)? {
+                return Err(reconciled_err);
+            }
+            team = self.team_store.get_team(team_id)?;
+        }
         if !matches!(team.status, TeamRunStatus::AwaitingAuth | TeamRunStatus::Paused) {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
@@ -3359,23 +3396,102 @@ impl TeamOrchestrator {
         Ok(true)
     }
 
+    /// Online conditional reconciliation for an ALREADY-`invalidated` approval whose execution is
+    /// still stranded in `intent`/`pending_approval` (e.g., Stage-1 `v2_approvals -> invalidated`
+    /// succeeded, then Stage-2 `teams_v2.db` freeze hit a transient write error, Round-12 P2):
+    /// - Strictly NEVER touches `approved`/`rejected`/`used` approvals or `starting`/`running`/terminal
+    ///   executions (`find_pending_execution_for_approval` + `mark_execution_reconciling_if_expected`).
+    /// - Propagates any DB read/write error so retries stay safe and deterministic.
+    /// - Returns `Ok(Some(err))` when a stranded execution was conditionally frozen into
+    ///   `reconciling` / `awaiting_user` (converging online WITHOUT requiring a daemon restart!).
+    fn reconcile_invalidated_pending_execution(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<Option<M1Error>, M1Error> {
+        if approval.state != "invalidated" {
+            return Ok(None);
+        }
+        let Some((exec, team)) = self
+            .team_store
+            .find_pending_execution_for_approval(&approval.approval_id, approval.graph_id.as_deref())?
+        else {
+            return Ok(None);
+        };
+        let still_bound = match exec.status.as_str() {
+            "pending_approval" => {
+                exec.approval_id.as_deref() == Some(approval.approval_id.as_str())
+                    && team.status == TeamRunStatus::AwaitingApproval
+                    && team.approval_id.as_deref() == Some(approval.approval_id.as_str())
+            }
+            "intent" => team.status.is_active(),
+            _ => false,
+        };
+        if !still_bound {
+            return Ok(None);
+        }
+        let m1_owner_mismatch = approval.graph_id.as_deref().is_some_and(|gid| {
+            self.m1
+                .get_graph(gid)
+                .ok()
+                .and_then(|g| g.owner.and_then(|o| o.team_id))
+                .is_some_and(|m1_tid| Some(m1_tid.as_str()) != approval.team_id.as_deref())
+        });
+        let ownership_mismatch = approval.team_id.as_deref() != Some(exec.team_id.as_str())
+            || approval.team_execution_id.as_deref() != Some(exec.execution_id.as_str())
+            || approval.graph_id.as_deref() != Some(exec.graph_id.as_str())
+            || approval.project_id != team.project_id
+            || m1_owner_mismatch;
+        let exp_aid =
+            if exec.status == "pending_approval" { Some(approval.approval_id.as_str()) } else { None };
+        let why = if ownership_mismatch {
+            format!(
+                "ERR_APPROVAL_BINDING_MISMATCH: reconciled invalidated approval {} stranded on {:?} execution {} (team={:?}, exec={:?}, graph={:?})",
+                approval.approval_id,
+                exec.status,
+                exec.execution_id,
+                approval.team_id,
+                approval.team_execution_id,
+                approval.graph_id
+            )
+        } else {
+            format!(
+                "ERR_APPROVAL_OUTDATED: reconciled invalidated approval {} stranded on {:?} execution {}",
+                approval.approval_id, exec.status, exec.execution_id
+            )
+        };
+        if let Some(frozen) = self.team_store.mark_execution_reconciling_if_expected(
+            &exec.execution_id,
+            &[exec.status.as_str()],
+            exp_aid,
+            Some(team.version),
+            &why,
+        )? {
+            self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+            let code = if ownership_mismatch { ErrorCode::PolicyDenied } else { ErrorCode::VersionConflict };
+            return Ok(Some(M1Error::new(code, why)));
+        }
+        Ok(None)
+    }
+
     /// Cross-checks M1 graph owner, `TeamStore` execution/team binding (read in ONE consistent
     /// SQLite transaction), and live `v2_approvals` state BEFORE `v2.approval.decide` commits any
-    /// decision (Round-9 #1, Round-10 #1, Round-11 #1):
-    /// - Already-decided/invalidated approvals (`state != "pending"`) — including concurrent duplicate
-    ///   decides racing after another request already claimed `approved -> starting` — return
-    ///   `ERR_APPROVAL_OUTDATED` (or let `decide_approval` do so before mismatch detection) with ZERO
-    ///   mutation to `v2_approvals`, `TeamStore`, or M1!
+    /// decision (Round-9 #1, Round-10 #1, Round-11 #1, Round-12 P2):
+    /// - Already-decided approvals (`state != "pending"`) return `ERR_APPROVAL_OUTDATED` (after
+    ///   reconciling any `invalidated` approval left stranded by a Stage-2 freeze write failure)
+    ///   with ZERO mutation to `approved`/`starting`/`running` executions or M1!
     /// - Legitimate `intent -> pending_approval` handoffs are read atomically in ONE transaction
     ///   (`load_execution_and_team_by_graph_id`) so cross-read skew can NEVER misclassify a valid binding.
     /// - Once any mismatch is detected, `handle_mismatch` NEVER returns `Ok(())` and NEVER falls through
-    ///   to `turns.decide_detailed`: it propagates any DB error, returns `ERR_APPROVAL_OUTDATED` ONLY
-    ///   after confirming `latest.state != "pending"`, or invalidates & conditionally freezes and returns
-    ///   `ERR_APPROVAL_BINDING_MISMATCH`!
+    ///   to `turns.decide_detailed`.
     pub fn validate_team_approval_before_decide(&self, approval_id: &str) -> Result<(), M1Error> {
         self.fire_stage_hook("after_approval_read_before_validate");
         let (approval, _) = self.v2_store.approval_body(approval_id)?;
         if approval.state != "pending" {
+            if approval.state == "invalidated"
+                && let Some(err) = self.reconcile_invalidated_pending_execution(&approval)?
+            {
+                return Err(err);
+            }
             return Ok(());
         }
         let handle_mismatch = |detail: String,
@@ -8240,10 +8356,234 @@ pub fn parse_nl_roles_strict(goal: &str, aliases: &[crate::v2_store::ModelAliasR
     parse_nl_roles_strict_with_catalog(goal, aliases, &HashSet::new())
 }
 
-/// Catalog-aware variant of [`parse_nl_roles_strict`] (Round-10 P2 #2):
-/// Preserves exact registered aliases (e.g. `astra.`) AND real catalog `harness/model` hits
-/// (e.g. `codex/model-with-dot.`) verbatim, while stripping sentence-final `.` from explicit
-/// `harness/model` tokens when the dotted form is NOT a real catalog model!
+/// Single canonical role lexicon driving ALL natural-language role parsing:
+/// clause splitting, `review_requested`, known alias role inference, unknown preposition/`@`
+/// role-label recognition (space, `:`, `：`, `=`, `＝`), and role binding adjudication (Round-12 P1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleCueKind {
+    /// Action verb (`实现`, `implement`, `review`, `verify`, `lead`, ...).
+    Verb,
+    /// Explicit role noun or model-slot label (`实现者`, `编码模型`, `implementer`, `impl`,
+    /// `reviewer`, `verifier`, `lead model`, ...).
+    Label,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RoleCue {
+    text: &'static str,
+    role: &'static str,
+    kind: RoleCueKind,
+}
+
+const ROLE_CUES: &[RoleCue] = &[
+    // --- Implementer labels (longer / more specific first) ---
+    RoleCue { text: "implementation model", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "implementer model", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "coding model", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "dev model", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "implementer", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "developer", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "coder", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "impl", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "实现模型", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "开发模型", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "编码模型", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "编写模型", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "实现者", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "开发者", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "编码者", role: "implementer", kind: RoleCueKind::Label },
+    RoleCue { text: "编写者", role: "implementer", kind: RoleCueKind::Label },
+    // --- Implementer verbs ---
+    RoleCue { text: "implementing", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "implemented", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "implements", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "implement", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "developing", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "developed", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "develops", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "develop", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "building", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "builds", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "built", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "build", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "writing", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "writes", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "write", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "code", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "实现", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "编写", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "开发", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "编码", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "写", role: "implementer", kind: RoleCueKind::Verb },
+    RoleCue { text: "做", role: "implementer", kind: RoleCueKind::Verb },
+    // --- Reviewer labels ---
+    RoleCue { text: "reviewer model", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "review model", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "audit model", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "reviewer", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "verifier", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "auditor", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "审查模型", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "评审模型", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "复审模型", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "审核模型", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "验收模型", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "审查者", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "评审者", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "复审者", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "审核者", role: "reviewer", kind: RoleCueKind::Label },
+    RoleCue { text: "验收者", role: "reviewer", kind: RoleCueKind::Label },
+    // --- Reviewer verbs ---
+    RoleCue { text: "reviewing", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "reviewed", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "reviews", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "review", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "verifying", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "verified", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "verifies", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "verify", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "auditing", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "audited", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "audits", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "audit", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "checking", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "checked", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "checks", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "check", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "审查", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "评审", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "复审", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "验收", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "检查", role: "reviewer", kind: RoleCueKind::Verb },
+    RoleCue { text: "审核", role: "reviewer", kind: RoleCueKind::Verb },
+    // --- Lead labels ---
+    RoleCue { text: "orchestrator model", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "lead model", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "orchestrator", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "coordinator", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "lead", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "编排模型", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "统筹模型", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "主控模型", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "编排者", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "统筹者", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "协调者", role: "lead", kind: RoleCueKind::Label },
+    RoleCue { text: "主控者", role: "lead", kind: RoleCueKind::Label },
+    // --- Lead verbs ---
+    RoleCue { text: "orchestrating", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "orchestrated", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "orchestrates", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "orchestrate", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "coordinating", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "coordinated", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "coordinates", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "coordinate", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "leading", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "leads", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "lead", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "编排", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "统筹", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "协调", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "带队", role: "lead", kind: RoleCueKind::Verb },
+    RoleCue { text: "主控", role: "lead", kind: RoleCueKind::Verb },
+];
+
+/// Finds the earliest occurrence of `cue` in `haystack`, enforcing ASCII token boundaries for
+/// ASCII cues so e.g. `review.v2` NEVER matches `review` and `codex` NEVER matches `code`.
+fn find_earliest_cue_in(haystack: &str, cue: &str) -> Option<usize> {
+    if cue.is_ascii() {
+        let mut off = 0usize;
+        while let Some(rel) = haystack[off..].find(cue) {
+            let pos = off + rel;
+            let end = pos + cue.len();
+            let before_ok = haystack[..pos].chars().next_back().is_none_or(|c| !is_model_token_char(c));
+            let after_ok = haystack[end..].chars().next().is_none_or(|c| !is_model_token_char(c));
+            if before_ok && after_ok {
+                return Some(pos);
+            }
+            off = pos + 1;
+        }
+        None
+    } else {
+        haystack.find(cue)
+    }
+}
+
+/// Finds the latest occurrence of `cue` in `haystack`, enforcing ASCII token boundaries for ASCII cues.
+fn find_latest_cue_in(haystack: &str, cue: &str) -> Option<usize> {
+    if cue.is_ascii() {
+        let mut best = None;
+        let mut off = 0usize;
+        while let Some(rel) = haystack[off..].find(cue) {
+            let pos = off + rel;
+            let end = pos + cue.len();
+            let before_ok = haystack[..pos].chars().next_back().is_none_or(|c| !is_model_token_char(c));
+            let after_ok = haystack[end..].chars().next().is_none_or(|c| !is_model_token_char(c));
+            if before_ok && after_ok {
+                best = Some(pos);
+            }
+            off = pos + 1;
+        }
+        best
+    } else {
+        haystack.rfind(cue)
+    }
+}
+
+fn find_earliest_role_cue(haystack: &str, kind_filter: Option<RoleCueKind>) -> Option<(&'static str, usize)> {
+    ROLE_CUES
+        .iter()
+        .filter(|c| kind_filter.is_none_or(|k| c.kind == k))
+        .filter_map(|c| find_earliest_cue_in(haystack, c.text).map(|pos| (c.role, pos)))
+        .min_by_key(|&(_, pos)| pos)
+}
+
+fn find_latest_role_cue(haystack: &str, kind_filter: Option<RoleCueKind>) -> Option<(&'static str, usize)> {
+    ROLE_CUES
+        .iter()
+        .filter(|c| kind_filter.is_none_or(|k| c.kind == k))
+        .filter_map(|c| find_latest_cue_in(haystack, c.text).map(|pos| (c.role, pos, c.text.len())))
+        .max_by_key(|&(_, pos, len)| (pos + len, len))
+        .map(|(role, pos, _)| (role, pos))
+}
+
+/// Unified prefix-label -> role resolver (Round-12 P1):
+/// Inspects the text immediately preceding a model token (handling whitespace, `:`, `：`, `=`, `＝`,
+/// and an optional trailing `@` on known mentions) and returns the explicit role if matched:
+/// - With explicit assignment punctuation (`:` / `：` / `=` / `＝`), matches ANY cue in `ROLE_CUES`
+///   (`Label` OR `Verb`, e.g. `"编码模型="`, `"实现:"`, `"review="`, `"impl:"`, `"verifier="`).
+/// - Without punctuation (whitespace or direct adjacency), matches ANY `RoleCueKind::Label` cue in
+///   `ROLE_CUES` (e.g. `"实现者"`, `"编码模型"`, `"指定实现模型"`, `"implementer"`, `"impl"`, `"verifier"`),
+///   leaving plain verb objects like `"用neon实现 @src/lib.rs"` unaffected!
+fn resolve_role_prefix_cue(before: &str) -> Option<&'static str> {
+    let trimmed = before.trim_end().trim_end_matches('@').trim_end();
+    let (head, allow_verb) = if let Some(h) = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('：'))
+        .or_else(|| trimmed.strip_suffix('='))
+        .or_else(|| trimmed.strip_suffix('＝'))
+    {
+        (h.trim_end(), true)
+    } else {
+        (trimmed, false)
+    };
+    ROLE_CUES
+        .iter()
+        .filter(|c| allow_verb || c.kind == RoleCueKind::Label)
+        .filter_map(|c| {
+            let prefix = head.strip_suffix(c.text)?;
+            if c.text.is_ascii() && prefix.chars().next_back().is_some_and(is_model_token_char) {
+                return None;
+            }
+            Some((c.role, c.text.len()))
+        })
+        .max_by_key(|&(_, len)| len)
+        .map(|(role, _)| role)
+}
+
+/// Catalog-aware variant of [`parse_nl_roles_strict`] (Round-10 P2 #2, Round-11 P2 #3, Round-12 P1):
+/// Uses ONE unified [`ROLE_CUES`] lexicon for clause splitting, `review_requested`, known alias
+/// mentions, preposition-introduced tokens, and preposition-less role-label `@` mentions!
 pub fn parse_nl_roles_strict_with_catalog(
     goal: &str,
     aliases: &[crate::v2_store::ModelAliasRecord],
@@ -8253,12 +8593,8 @@ pub fn parse_nl_roles_strict_with_catalog(
     let mut unresolved = Vec::new();
     let lower = goal.to_ascii_lowercase();
 
-    let impl_verbs =
-        ["实现", "编写", "开发", "编码", "写", "做", "implement", "build", "code", "write", "develop"];
-    let rev_verbs = ["审查", "评审", "复审", "验收", "检查", "审核", "review", "audit", "verify", "check"];
-    let lead_verbs = ["编排", "统筹", "协调", "带队", "主控", "lead", "orchestrate", "coordinate"];
-
-    let review_requested = rev_verbs.iter().any(|v| lower.contains(v));
+    let review_requested =
+        ROLE_CUES.iter().any(|c| c.role == "reviewer" && find_earliest_cue_in(&lower, c.text).is_some());
 
     let mut mentions: Vec<(usize, usize, String)> = Vec::new();
     let mut occupied: Vec<(usize, usize)> = Vec::new();
@@ -8283,9 +8619,9 @@ pub fn parse_nl_roles_strict_with_catalog(
     }
     mentions.sort_by_key(|m| m.0);
 
-    // #9: Collect ALL explicit model requests (BOTH known mentions AND unknown explicit tokens
-    // across ALL clauses — including preposition-less role-position `@` mentions!) FIRST, before
-    // adjudicating conflicts/unresolved slots per role!
+    // #9 & Round-12 P1: Collect ALL explicit model requests (BOTH known mentions AND unknown
+    // explicit tokens across ALL clauses — using the EXACT SAME `ROLE_CUES` role inference!) FIRST,
+    // before adjudicating conflicts/unresolved slots per role!
     let mut role_all_cands: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
     let clauses = split_clauses(&lower);
     for (idx, (start, end, spec)) in mentions.iter().enumerate() {
@@ -8299,18 +8635,12 @@ pub fn parse_nl_roles_strict_with_catalog(
         }
         let before = &lower[win_start..*start];
         let after = &lower[*end..win_end];
-        let inferred =
-            infer_role_from_window(before, after, &impl_verbs, &rev_verbs, &lead_verbs).or_else(|| {
-                clauses.iter().find(|c| *start >= c.start && *end <= c.end).and_then(|c| {
-                    infer_role_from_window(
-                        &lower[c.start..*start],
-                        &lower[*end..c.end],
-                        &impl_verbs,
-                        &rev_verbs,
-                        &lead_verbs,
-                    )
-                })
-            });
+        let inferred = infer_role_from_window(before, after).or_else(|| {
+            clauses
+                .iter()
+                .find(|c| *start >= c.start && *end <= c.end)
+                .and_then(|c| infer_role_from_window(&lower[c.start..*start], &lower[*end..c.end]))
+        });
         if let Some(role) = inferred {
             let entry = role_all_cands.entry(role.to_owned()).or_default();
             if !entry.iter().any(|(s, _)| s.eq_ignore_ascii_case(spec)) {
@@ -8321,11 +8651,14 @@ pub fn parse_nl_roles_strict_with_catalog(
 
     // 3. Scan EVERY clause for:
     //    (a) explicit preposition-introduced model tokens (`用 X`, `使用 X`, `with X`, `using X`, `by X`), AND
-    //    (b) preposition-less role-position `@` mentions (e.g. `@missing实现，@astra审查`,
-    //        `用neon实现，@astra和@missing审查`), excluding ordinary file references & email addresses!
+    //    (b) preposition-less role-position `@` mentions (driven by the SAME `ROLE_CUES` lexicon!),
+    //        excluding ordinary file references & email addresses!
     for clause in &clauses {
-        let mut unknown_spans =
-            extract_all_explicit_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models);
+        let mut unknown_spans: Vec<(usize, usize, String, Option<&'static str>)> =
+            extract_all_explicit_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models)
+                .into_iter()
+                .map(|(s, e, t)| (s, e, t, None))
+                .collect();
         for item in extract_role_position_at_tokens(
             &lower,
             clause.start,
@@ -8333,38 +8666,22 @@ pub fn parse_nl_roles_strict_with_catalog(
             &alias_set,
             &known_models,
             &occupied,
-            &impl_verbs,
-            &rev_verbs,
-            &lead_verbs,
         ) {
-            if !unknown_spans.iter().any(|&(s, e, _)| item.0 < e && item.1 > s) {
+            if !unknown_spans.iter().any(|&(s, e, _, _)| item.0 < e && item.1 > s) {
                 unknown_spans.push(item);
             }
         }
         unknown_spans.sort_by_key(|t| t.0);
-        for (abs_start, abs_end, tok) in unknown_spans {
+        for (abs_start, abs_end, tok, explicit_role) in unknown_spans {
             let overlaps_known = occupied.iter().any(|&(s, e)| abs_start < e && abs_end > s);
             if overlaps_known {
                 continue;
             }
-            let inferred = infer_role_from_window(
-                &lower[clause.start..abs_start],
-                &lower[abs_end..clause.end],
-                &impl_verbs,
-                &rev_verbs,
-                &lead_verbs,
-            )
-            .or_else(|| {
-                if rev_verbs.iter().any(|v| clause.text.contains(v)) {
-                    Some("reviewer")
-                } else if impl_verbs.iter().any(|v| clause.text.contains(v)) {
-                    Some("implementer")
-                } else if lead_verbs.iter().any(|v| clause.text.contains(v)) {
-                    Some("lead")
-                } else {
-                    None
-                }
-            });
+            let inferred = explicit_role
+                .or_else(|| {
+                    infer_role_from_window(&lower[clause.start..abs_start], &lower[abs_end..clause.end])
+                })
+                .or_else(|| find_earliest_role_cue(clause.text, None).map(|(r, _)| r));
             if let Some(role) = inferred {
                 let entry = role_all_cands.entry(role.to_owned()).or_default();
                 if !entry.iter().any(|(s, _)| s.eq_ignore_ascii_case(&tok)) {
@@ -8404,34 +8721,14 @@ pub fn parse_nl_roles_strict_with_catalog(
     NlParseResult { bindings, unresolved, review_requested }
 }
 
-fn infer_role_from_window(
-    before: &str,
-    after: &str,
-    impl_verbs: &[&str],
-    rev_verbs: &[&str],
-    lead_verbs: &[&str],
-) -> Option<&'static str> {
-    let after_rev = earliest_match(after, rev_verbs);
-    let after_impl = earliest_match(after, impl_verbs);
-    let after_lead = earliest_match(after, lead_verbs);
-
-    let before_rev = latest_match(before, rev_verbs);
-    let before_impl = latest_match(before, impl_verbs);
-    let before_lead = latest_match(before, lead_verbs);
-
-    if after_rev.is_some() || after_impl.is_some() || after_lead.is_some() {
-        [("reviewer", after_rev), ("implementer", after_impl), ("lead", after_lead)]
-            .into_iter()
-            .filter_map(|(r, pos)| pos.map(|p| (r, p)))
-            .min_by_key(|(_, p)| *p)
-            .map(|(r, _)| r)
-    } else {
-        [("reviewer", before_rev), ("implementer", before_impl), ("lead", before_lead)]
-            .into_iter()
-            .filter_map(|(r, pos)| pos.map(|p| (r, p)))
-            .max_by_key(|(_, p)| *p)
-            .map(|(r, _)| r)
+fn infer_role_from_window(before: &str, after: &str) -> Option<&'static str> {
+    if let Some(role) = resolve_role_prefix_cue(before) {
+        return Some(role);
     }
+    if let Some((role, _)) = find_earliest_role_cue(after, None) {
+        return Some(role);
+    }
+    find_latest_role_cue(before, None).map(|(role, _)| role)
 }
 
 struct ClauseSpan<'a> {
@@ -8439,22 +8736,6 @@ struct ClauseSpan<'a> {
     end: usize,
     text: &'a str,
 }
-
-const ROLE_START_WORDS: &[&str] = &[
-    "implement",
-    "build",
-    "code",
-    "write",
-    "develop",
-    "review",
-    "audit",
-    "verify",
-    "check",
-    "lead",
-    "orchestrate",
-    "coordinate",
-    "then",
-];
 
 fn is_model_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
@@ -8643,8 +8924,15 @@ fn lex_model_tokens<'a>(
 
 fn starts_with_role_verb(s: &str) -> bool {
     let trimmed = s.trim_start();
-    ROLE_START_WORDS.iter().any(|w| {
-        trimmed.starts_with(w) && trimmed[w.len()..].chars().next().is_none_or(|c| !is_model_token_char(c))
+    if trimmed.starts_with("then")
+        && trimmed["then".len()..].chars().next().is_none_or(|c| !is_model_token_char(c))
+    {
+        return true;
+    }
+    ROLE_CUES.iter().any(|c| {
+        c.text.is_ascii()
+            && trimmed.starts_with(c.text)
+            && trimmed[c.text.len()..].chars().next().is_none_or(|ch| !is_model_token_char(ch))
     })
 }
 
@@ -8658,8 +8946,8 @@ fn is_english_article_before_noun(tok: &str, after_tok: &str) -> bool {
     // `review with astra, and a`), treat `a` as an explicit alias token!
     !next_word.is_empty()
         && next_word.chars().any(|c| c.is_ascii_alphabetic())
-        && !matches!(next_word, "and" | "or")
-        && !ROLE_START_WORDS.contains(&next_word)
+        && !matches!(next_word, "and" | "or" | "then")
+        && !ROLE_CUES.iter().any(|c| c.text == next_word)
 }
 
 fn is_count_before_classifier(tok: &str, after_tok: &str) -> bool {
@@ -8674,63 +8962,7 @@ fn is_count_before_classifier(tok: &str, after_tok: &str) -> bool {
 }
 
 fn contains_any_role_verb(s: &str) -> bool {
-    const ALL_ROLE_VERBS: &[&str] = &[
-        "实现",
-        "编写",
-        "开发",
-        "编码",
-        "写",
-        "做",
-        "审查",
-        "评审",
-        "复审",
-        "验收",
-        "检查",
-        "审核",
-        "编排",
-        "统筹",
-        "协调",
-        "带队",
-        "主控",
-        "implement",
-        "implementer",
-        "build",
-        "code",
-        "coder",
-        "write",
-        "develop",
-        "developer",
-        "review",
-        "reviewer",
-        "audit",
-        "auditor",
-        "verify",
-        "verifier",
-        "check",
-        "lead",
-        "orchestrate",
-        "orchestrator",
-        "coordinate",
-        "coordinator",
-    ];
-    ALL_ROLE_VERBS.iter().any(|&v| {
-        if v.is_ascii() {
-            let mut off = 0usize;
-            while let Some(rel) = s[off..].find(v) {
-                let pos = off + rel;
-                let end = pos + v.len();
-                let before_ok = s[..pos].chars().next_back().is_none_or(|c| !is_model_token_char(c));
-                let after_ok = s[end..].chars().next().is_none_or(|c| !is_model_token_char(c));
-                if before_ok && after_ok {
-                    return true;
-                }
-                off = end;
-            }
-            false
-        } else {
-            s.contains(v)
-        }
-    })
+    find_earliest_role_cue(s, None).is_some()
 }
 
 fn is_comma_model_continuation(before: &str, after: &str) -> bool {
@@ -9018,10 +9250,10 @@ fn extract_all_explicit_model_tokens(
 }
 
 /// Scans a clause for preposition-less `@`-prefixed model mentions in explicit role positions
-/// (e.g. `"@missing实现，@astra审查"`, `"用neon实现，@astra和@missing审查"`, `"reviewer: @missing"`),
-/// while excluding email addresses (`dev@example.com`) and ordinary file references (`@src/lib.rs`,
-/// `@Cargo.toml`, `@README.md`, `@Makefile`) (Round-10 #2).
-#[allow(clippy::too_many_arguments)]
+/// using the SAME [`ROLE_CUES`] lexicon (e.g. `"@missing实现，@astra审查"`,
+/// `"用neon实现，@astra和@missing审查"`, `"编码模型=@missing，审查模型=@astra"`,
+/// `"impl @missing; verifier @astra"`), while excluding email addresses (`dev@example.com`) and
+/// ordinary file references (`@src/lib.rs`, `@Cargo.toml`, `@README.md`, `@Makefile`) (Round-12 P1).
 fn extract_role_position_at_tokens(
     full: &str,
     cstart: usize,
@@ -9029,34 +9261,9 @@ fn extract_role_position_at_tokens(
     alias_set: &HashSet<String>,
     known_models: &HashSet<String>,
     occupied: &[(usize, usize)],
-    impl_verbs: &[&str],
-    rev_verbs: &[&str],
-    lead_verbs: &[&str],
-) -> Vec<(usize, usize, String)> {
-    const ROLE_NOUNS_AND_VERBS: &[&str] = &[
-        "implementer",
-        "reviewer",
-        "lead",
-        "implement",
-        "build",
-        "develop",
-        "review",
-        "audit",
-        "verify",
-        "orchestrate",
-        "实现",
-        "编写",
-        "开发",
-        "审查",
-        "评审",
-        "复审",
-        "验收",
-        "审核",
-        "编排",
-        "统筹",
-    ];
+) -> Vec<(usize, usize, String, Option<&'static str>)> {
     let clause = &full[cstart..cend];
-    let mut found: Vec<(usize, usize, String)> = Vec::new();
+    let mut found: Vec<(usize, usize, String, Option<&'static str>)> = Vec::new();
     let mut scan = 0usize;
     while let Some(rel) = clause[scan..].find('@') {
         let at_rel = scan + rel;
@@ -9088,104 +9295,31 @@ fn extract_role_position_at_tokens(
         let before_at = &clause[..at_rel];
         let after_at = &clause[at_rel + raw_end..];
 
-        // Qualification (a): Role verb follows in this clause (agent/subject position:
-        // `"@missing实现"`, `"@astra和@missing审查"`, `"@missing review"`).
-        let has_verb_after = earliest_match(after_at, impl_verbs).is_some()
-            || earliest_match(after_at, rev_verbs).is_some()
-            || earliest_match(after_at, lead_verbs).is_some();
+        // Qualification (a): Explicit role label / punctuated role cue right before `@token`
+        // (space, `:`, `：`, `=`, `＝` — unified via `resolve_role_prefix_cue`!).
+        let prefix_role = resolve_role_prefix_cue(before_at);
 
-        // Qualification (b): Explicit role/model label immediately preceding `@token` via
-        // whitespace, `:`, `：`, `=`, or `＝` (e.g. `"实现者 @missing"`, `"指定实现模型 @missing"`,
-        // `"实现模型=@missing"`, `"审查者 @missing"`, `"implementer @missing"`, `"reviewer=@missing"`,
-        // `"reviewer: @missing"`, `"审查：@missing"`) (Round-11 #2).
-        let before_trim = before_at.trim_end();
-        let has_role_punct_before = before_trim
-            .strip_suffix(':')
-            .or_else(|| before_trim.strip_suffix('：'))
-            .or_else(|| before_trim.strip_suffix('='))
-            .or_else(|| before_trim.strip_suffix('＝'))
-            .is_some_and(|head| latest_match(head.trim_end(), ROLE_NOUNS_AND_VERBS).is_some());
-        let has_role_label_before = ends_with_role_label(before_trim);
+        // Qualification (b): Role verb follows in this clause (agent/subject position:
+        // `"@missing实现"`, `"@astra和@missing审查"`, `"@missing review"`).
+        let after_verb_role = find_earliest_role_cue(after_at, Some(RoleCueKind::Verb)).map(|(r, _)| r);
 
         // Qualification (c): Coordinated directly after a known model mention or earlier `@` mention
         // (`"review @astra and @missing"`, `"审查 @astra、@missing"`).
+        let before_trim = before_at.trim_end();
         let coordinated_after_model = strip_trailing_model_coordinator(before_trim).is_some_and(|head| {
             let head_end_abs = cstart + head.len();
             occupied.iter().any(|&(_, e)| e == head_end_abs)
-                || found.iter().any(|&(_, e, _)| e == head_end_abs)
+                || found.iter().any(|&(_, e, _, _)| e == head_end_abs)
         });
 
-        if (has_verb_after || has_role_punct_before || has_role_label_before || coordinated_after_model)
-            && !found.iter().any(|&(s, e, _)| abs_start < e && abs_end > s)
+        let explicit_role = prefix_role.or(after_verb_role);
+        if (explicit_role.is_some() || coordinated_after_model)
+            && !found.iter().any(|&(s, e, _, _)| abs_start < e && abs_end > s)
         {
-            found.push((abs_start, abs_end, format!("@{tok}")));
+            found.push((abs_start, abs_end, format!("@{tok}"), explicit_role));
         }
     }
     found
-}
-
-/// Returns `true` when `s` ends with an explicit role noun or model-slot label (e.g. `实现者`,
-/// `实现模型`, `审查者`, `审查模型`, `implementer`, `reviewer`, `lead model`) that directly
-/// introduces an `@`-prefixed model slot without requiring a colon or `用`/`with` (Round-11 #2).
-fn ends_with_role_label(s: &str) -> bool {
-    const ROLE_PREFIX_LABELS: &[&str] = &[
-        "实现者",
-        "开发者",
-        "编码者",
-        "编写者",
-        "实现模型",
-        "开发模型",
-        "编码模型",
-        "编写模型",
-        "审查者",
-        "评审者",
-        "复审者",
-        "审核者",
-        "验收者",
-        "审查模型",
-        "评审模型",
-        "复审模型",
-        "审核模型",
-        "验收模型",
-        "编排者",
-        "统筹者",
-        "协调者",
-        "主控者",
-        "编排模型",
-        "统筹模型",
-        "主控模型",
-        "implementer",
-        "impl",
-        "coder",
-        "developer",
-        "implementer model",
-        "implementation model",
-        "coding model",
-        "dev model",
-        "reviewer",
-        "auditor",
-        "verifier",
-        "reviewer model",
-        "review model",
-        "audit model",
-        "lead",
-        "orchestrator",
-        "coordinator",
-        "lead model",
-        "orchestrator model",
-    ];
-    let t = s.trim_end();
-    ROLE_PREFIX_LABELS.iter().any(|&lbl| {
-        if let Some(prefix) = t.strip_suffix(lbl) {
-            if lbl.is_ascii() {
-                prefix.chars().next_back().is_none_or(|c| !is_model_token_char(c))
-            } else {
-                true
-            }
-        } else {
-            false
-        }
-    })
 }
 
 /// If `s` ends with a model-list coordinator (`和`, `与`, `跟`, `及`, `以及`, `、`, `,`, `，`, `+`,
@@ -9215,14 +9349,6 @@ fn strip_trailing_model_coordinator(s: &str) -> Option<&str> {
         }
     }
     stripped.then_some(t)
-}
-
-fn earliest_match(haystack: &str, needles: &[&str]) -> Option<usize> {
-    needles.iter().filter_map(|n| haystack.find(n)).min()
-}
-
-fn latest_match(haystack: &str, needles: &[&str]) -> Option<usize> {
-    needles.iter().filter_map(|n| haystack.rfind(n)).max()
 }
 
 const HARD_CLAUSE_SEPS: &[&str] = &["。", ";", "；", "\n", " then ", "并", "然后"];
@@ -10463,6 +10589,111 @@ mod tests {
             r_unused.bindings
         );
         assert!(r_unused.unresolved.is_empty());
+    }
+
+    #[test]
+    fn role_lexicon_parameterized_labels_separators_known_and_unknown() {
+        let aliases = sample_aliases();
+        let impl_labels: Vec<&str> = ROLE_CUES
+            .iter()
+            .filter(|c| c.kind == RoleCueKind::Label && c.role == "implementer")
+            .map(|c| c.text)
+            .collect();
+        let rev_labels: Vec<&str> = ROLE_CUES
+            .iter()
+            .filter(|c| c.kind == RoleCueKind::Label && c.role == "reviewer")
+            .map(|c| c.text)
+            .collect();
+        assert!(!impl_labels.is_empty() && !rev_labels.is_empty());
+
+        for sep in [" ", ":", "：", "=", "＝"] {
+            for &il in &impl_labels {
+                // Known implementer (`@astra`, NOT default neon) + known reviewer (`@neon`)
+                let known_goal = format!("{il}{sep}@astra, reviewer{sep}@neon");
+                let r_known = parse_nl_roles_strict(&known_goal, &aliases);
+                assert_eq!(
+                    r_known.bindings.get("implementer").map(String::as_str),
+                    Some("astra"),
+                    "goal={known_goal:?}: implementer must bind to astra, got {:?}",
+                    r_known.bindings
+                );
+                assert_eq!(
+                    r_known.bindings.get("reviewer").map(String::as_str),
+                    Some("neon"),
+                    "goal={known_goal:?}: reviewer must bind to neon, got {:?}",
+                    r_known.bindings
+                );
+                assert!(r_known.review_requested, "goal={known_goal:?}");
+                assert!(r_known.unresolved.is_empty(), "goal={known_goal:?}: {:?}", r_known.unresolved);
+
+                // Unknown implementer (`@missing`) + known reviewer (`@astra`)
+                let unk_goal = format!("{il}{sep}@missing，审查模型{sep}@astra");
+                let r_unk = parse_nl_roles_strict(&unk_goal, &aliases);
+                assert!(
+                    !r_unk.bindings.contains_key("implementer"),
+                    "goal={unk_goal:?}: unknown @missing MUST block implementer: {:?}",
+                    r_unk.bindings
+                );
+                assert_eq!(
+                    r_unk.bindings.get("reviewer").map(String::as_str),
+                    Some("astra"),
+                    "goal={unk_goal:?}"
+                );
+                assert!(
+                    r_unk
+                        .unresolved
+                        .iter()
+                        .any(|(role, tok, _)| role == "implementer" && tok.contains("@missing")),
+                    "goal={unk_goal:?}: expected implementer @missing in {:?}",
+                    r_unk.unresolved
+                );
+            }
+
+            for &rl in &rev_labels {
+                // Known implementer (`@neon`) + known reviewer (`@astra`)
+                let known_goal = format!("implementer{sep}@neon, {rl}{sep}@astra");
+                let r_known = parse_nl_roles_strict(&known_goal, &aliases);
+                assert_eq!(
+                    r_known.bindings.get("implementer").map(String::as_str),
+                    Some("neon"),
+                    "goal={known_goal:?}"
+                );
+                assert_eq!(
+                    r_known.bindings.get("reviewer").map(String::as_str),
+                    Some("astra"),
+                    "goal={known_goal:?}: reviewer label {rl:?} must bind to astra, got {:?}",
+                    r_known.bindings
+                );
+                assert!(
+                    r_known.review_requested,
+                    "goal={known_goal:?}: reviewer label {rl:?} MUST set review_requested=true!"
+                );
+                assert!(r_known.unresolved.is_empty(), "goal={known_goal:?}: {:?}", r_known.unresolved);
+
+                // Known implementer (`@neon`) + unknown reviewer (`@missing`)
+                let unk_goal = format!("impl{sep}@neon; {rl}{sep}@missing");
+                let r_unk = parse_nl_roles_strict(&unk_goal, &aliases);
+                assert_eq!(
+                    r_unk.bindings.get("implementer").map(String::as_str),
+                    Some("neon"),
+                    "goal={unk_goal:?}"
+                );
+                assert!(
+                    !r_unk.bindings.contains_key("reviewer"),
+                    "goal={unk_goal:?}: unknown @missing MUST block reviewer: {:?}",
+                    r_unk.bindings
+                );
+                assert!(r_unk.review_requested, "goal={unk_goal:?}");
+                assert!(
+                    r_unk
+                        .unresolved
+                        .iter()
+                        .any(|(role, tok, _)| role == "reviewer" && tok.contains("@missing")),
+                    "goal={unk_goal:?}: expected reviewer @missing in {:?}",
+                    r_unk.unresolved
+                );
+            }
+        }
     }
 
     #[test]

@@ -8154,3 +8154,296 @@ async fn round11_invalidate_write_failure_role_label_at_and_unused_alias_dot() {
 
     d.stop().await;
 }
+
+/// Round-12 regression test covering the final 1 P1 + 1 P2 items:
+/// - P1: Unified `ROLE_CUES` lexicon drives clause splitting, `review_requested`, known/unknown
+///   role-label parsing across space/`:`/`=` separators:
+///   ① `"编码模型=@missing，审查模型=@astra"` blocks `awaiting_auth` with ZERO dispatch across
+///      both `v2.team.create` and empty `v2.team.resume` (NEVER injecting default implementer!).
+///   ② `"implementer @neon, verifier @astra"` binds `reviewer = gpt-6.3-astra` and actually runs
+///      a `reviewer` worker (NEVER skipping review!).
+///   ③ `"impl @astra; reviewer @neon"` binds `implementer = gpt-6.3-astra` (Astra, NOT default
+///      Neon!) and `reviewer = gemini-4-neon-high`, verified on final spawned workers!
+/// - P2: When Stage-1 `v2_approvals -> invalidated` succeeds and Stage-2 `team_executions ->
+///   reconciling` hits a SQLite write error, both approve/reject propagate `ERR_STORAGE` with
+///   zero starts; once the fault clears, online retry (`v2.approval.decide` OR `v2.team.resume`)
+///   converges WITHOUT daemon restart to `(invalidated, reconciling, awaiting_user)`!
+#[tokio::test(flavor = "multi_thread")]
+async fn round12_unified_role_labels_and_stage2_freeze_online_reconcile() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    fs::create_dir_all(w.dir().join("logins/api-keys")).unwrap();
+    fs::write(w.dir().join("logins/api-keys/OPENAI_API_KEY"), "sk-proj-r12-0123456789abcdefghij").unwrap();
+
+    // ------------------------------------------------------------------ P2: Stage-2 freeze write failure -> online convergence WITHOUT restart
+    let mut d = w.start_real_egress().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let v2_db = find_db(&w.dir().join("state"), "workbench_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
+        .await;
+
+    let c1 = d
+        .ok(
+            "v2.team.create",
+            json!({ "project_id": "proj-default", "goal": "用 astra 实现 r12-s2-dec，用 astra 审查 SCENARIO_STRICT_SINGLE" }),
+        )
+        .await;
+    let tid_dec = c1["team"]["team_id"].as_str().unwrap().to_owned();
+    let aid_dec = d.wait_team_status(&tid_dec, &["awaiting_approval"]).await["team"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let c2 = d
+        .ok(
+            "v2.team.create",
+            json!({ "project_id": "proj-default", "goal": "用 astra 实现 r12-s2-res，用 astra 审查 SCENARIO_STRICT_SINGLE" }),
+        )
+        .await;
+    let tid_res = c2["team"]["team_id"].as_str().unwrap().to_owned();
+    let aid_res = d.wait_team_status(&tid_res, &["awaiting_approval"]).await["team"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pending = d.pending_approvals().await;
+    let app_dec = pending.iter().find(|a| a["approval_id"] == aid_dec).unwrap().clone();
+    let app_res = pending.iter().find(|a| a["approval_id"] == aid_res).unwrap().clone();
+    let gid_dec = app_dec["graph_id"].as_str().unwrap().to_owned();
+    let gid_res = app_res["graph_id"].as_str().unwrap().to_owned();
+
+    // Tamper ownership on BOTH approvals AND inject a Stage-2 SQLite write failure ONLY on
+    // `team_executions -> reconciling` (so Stage-1 `v2_approvals -> invalidated` succeeds first)!
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        v2c.execute("UPDATE v2_approvals SET team_id = 'team-wrong-r12' WHERE approval_id = ?1", [&aid_dec])
+            .unwrap();
+        v2c.execute(
+            "UPDATE v2_approvals SET team_execution_id = 'exec-wrong-r12' WHERE approval_id = ?1",
+            [&aid_res],
+        )
+        .unwrap();
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.execute(
+            "CREATE TRIGGER fail_stage2_freeze_r12
+             BEFORE UPDATE ON team_executions
+             WHEN NEW.status = 'reconciling'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated_stage2_freeze_failure');
+             END;",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Trigger Stage-2 freeze failure on BOTH approve=true and approve=false!
+    for (label, app_obj, approve) in [("approve", &app_dec, true), ("reject", &app_res, false)] {
+        let err = d
+            .call(
+                "v2.approval.decide",
+                json!({
+                    "approval_id": app_obj["approval_id"],
+                    "approve": approve,
+                    "policy_version": app_obj["policy_version"],
+                    "model": app_obj["model"],
+                    "budget_usd": app_obj["budget_usd"],
+                }),
+            )
+            .await
+            .expect_err(&format!("P2 ({label}): Stage-2 freeze write failure MUST fail RPC"));
+        assert!(
+            err.contains("simulated_stage2_freeze_failure"),
+            "P2 ({label}): expected propagated Stage-2 DB error, got: {err}"
+        );
+    }
+
+    // Verify exact split cross-DB state: (invalidated, pending_approval, awaiting_approval) and 0 starts!
+    for (label, tid, aid, gid) in
+        [("dec", &tid_dec, &aid_dec, &gid_dec), ("res", &tid_res, &aid_res, &gid_res)]
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let ast: String = v2c
+            .query_row("SELECT state FROM v2_approvals WHERE approval_id = ?1", [aid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ast, "invalidated", "P2 ({label}): Stage-1 must have invalidated approval");
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let est: String = tc
+            .query_row("SELECT status FROM team_executions WHERE approval_id = ?1", [aid], |r| r.get(0))
+            .unwrap();
+        let tst: String =
+            tc.query_row("SELECT status FROM team_runs WHERE team_id = ?1", [tid], |r| r.get(0)).unwrap();
+        assert_eq!(est, "pending_approval", "P2 ({label}): execution still pending_approval before retry");
+        assert_eq!(tst, "awaiting_approval", "P2 ({label}): team still awaiting_approval before retry");
+        assert_eq!(d.state.team_start_graph_count_for_test(gid), 0);
+    }
+
+    // Clear Stage-2 transient fault — DO NOT RESTART DAEMON!
+    {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.execute("DROP TRIGGER fail_stage2_freeze_r12", []).unwrap();
+    }
+
+    // Path A: Online retry via `v2.approval.decide` converges WITHOUT restart!
+    let retry_dec = d
+        .call(
+            "v2.approval.decide",
+            json!({
+                "approval_id": app_dec["approval_id"],
+                "approve": true,
+                "policy_version": app_dec["policy_version"],
+                "model": app_dec["model"],
+                "budget_usd": app_dec["budget_usd"],
+            }),
+        )
+        .await
+        .expect_err("P2 (decide retry): must report ERR_APPROVAL_BINDING_MISMATCH");
+    assert!(
+        retry_dec.contains("ERR_APPROVAL_BINDING_MISMATCH"),
+        "P2 (decide retry): expected ERR_APPROVAL_BINDING_MISMATCH, got: {retry_dec}"
+    );
+
+    // Path B: Online recovery via `v2.team.resume` ALSO converges WITHOUT restart!
+    let retry_res = d
+        .call("v2.team.resume", json!({ "team_id": tid_res }))
+        .await
+        .expect_err("P2 (resume retry): must reconcile stranded invalidated approval");
+    assert!(
+        retry_res.contains("ERR_APPROVAL_BINDING_MISMATCH"),
+        "P2 (resume retry): expected ERR_APPROVAL_BINDING_MISMATCH, got: {retry_res}"
+    );
+
+    // Assert BOTH teams converged ONLINE to (invalidated, reconciling, awaiting_user) with 0 starts!
+    for (label, tid, aid, gid) in
+        [("decide_online", &tid_dec, &aid_dec, &gid_dec), ("resume_online", &tid_res, &aid_res, &gid_res)]
+    {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let est: String = tc
+            .query_row("SELECT status FROM team_executions WHERE approval_id = ?1", [aid], |r| r.get(0))
+            .unwrap();
+        let tst: String =
+            tc.query_row("SELECT status FROM team_runs WHERE team_id = ?1", [tid], |r| r.get(0)).unwrap();
+        assert_eq!(est, "reconciling", "P2 ({label}): execution MUST converge online to reconciling!");
+        assert_eq!(tst, "awaiting_user", "P2 ({label}): team MUST converge online to awaiting_user!");
+        assert_eq!(d.state.team_start_graph_count_for_test(gid), 0);
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // Switch to Standard smooth mode (`w.start()`) for P1 E2E role-label assertions!
+    d.ok(
+        "v2.project.update",
+        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+    )
+    .await;
+    d.stop().await;
+    let mut d = w.start().await;
+
+    // ------------------------------------------------------------------ P1 ①: `编码模型=@missing，审查模型=@astra`
+    let attempts_before: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal, blocked_role) in [
+        ("code_model_eq", "编码模型=@missing，审查模型=@astra", "implementer"),
+        ("code_model_colon", "编码模型:@missing，审查模型:@astra", "implementer"),
+        ("impl_eq", "impl=@missing; verifier=@astra", "implementer"),
+        ("verifier_missing", "impl @neon, verifier @missing", "reviewer"),
+    ] {
+        let c = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal })).await;
+        assert_eq!(c["preflight_ok"], false, "P1 ({label}): create MUST block preflight: {c}");
+        assert_eq!(c["team"]["status"], "awaiting_auth", "P1 ({label}): MUST enter awaiting_auth: {c}");
+        assert!(
+            c["workers"].as_array().is_some_and(|w| w.is_empty()),
+            "P1 ({label}): MUST dispatch zero workers: {c}"
+        );
+        assert!(
+            c["team"]["role_bindings"].get(blocked_role).is_none(),
+            "P1 ({label}): MUST NOT silently bind default {blocked_role}: {c}"
+        );
+        assert!(
+            c["team"]["unresolved_roles"]
+                .as_array()
+                .is_some_and(|u| u.iter().any(|slot| slot["role"] == blocked_role
+                    && slot["token"].as_str().is_some_and(|t| t.contains("@missing")))),
+            "P1 ({label}): unresolved_roles must contain ({blocked_role}, @missing): {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(res["preflight_ok"], false, "P1 ({label}): empty resume MUST stay blocked: {res}");
+        assert_eq!(
+            res["team"]["status"], "awaiting_auth",
+            "P1 ({label}): empty resume MUST stay awaiting_auth"
+        );
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "P1 ({label}): ZERO executions allowed!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after, attempts_before,
+        "P1 ①: unresolved role-label goals MUST cause ZERO M1 engine attempts!"
+    );
+
+    // ------------------------------------------------------------------ P1 ②: `implementer @neon, verifier @astra`
+    let c_ver = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "implementer @neon, verifier @astra",
+                "features": [{ "feature_id": "f-r12-ver", "title": "Verifier role" }]
+            }),
+        )
+        .await;
+    assert_eq!(c_ver["preflight_ok"], true, "P1 ②: must pass preflight: {c_ver}");
+    assert_eq!(c_ver["team"]["role_bindings"]["implementer"]["model"], "gemini-4-neon-high");
+    assert_eq!(c_ver["team"]["role_bindings"]["reviewer"]["model"], "gpt-6.3-astra");
+    let tid_ver = c_ver["team"]["team_id"].as_str().unwrap().to_owned();
+    let done_ver = d.wait_team_status(&tid_ver, &["awaiting_integration"]).await;
+    let workers_ver = done_ver["workers"].as_array().unwrap();
+    assert!(
+        workers_ver.iter().any(|wk| wk["role"] == "reviewer" && wk["model"] == "gpt-6.3-astra"),
+        "P1 ②: MUST actually spawn and run reviewer worker (gpt-6.3-astra), got: {workers_ver:?}"
+    );
+    d.ok("v2.team.cancel", json!({ "team_id": tid_ver })).await;
+
+    // ------------------------------------------------------------------ P1 ③: `impl @astra; reviewer @neon`
+    let c_impl = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "impl @astra; reviewer @neon",
+                "features": [{ "feature_id": "f-r12-impl", "title": "Impl Astra" }]
+            }),
+        )
+        .await;
+    assert_eq!(c_impl["preflight_ok"], true, "P1 ③: must pass preflight: {c_impl}");
+    assert_eq!(
+        c_impl["team"]["role_bindings"]["implementer"]["model"], "gpt-6.3-astra",
+        "P1 ③: `impl @astra` MUST bind implementer to Astra (NEVER default Neon!): {c_impl}"
+    );
+    assert_eq!(c_impl["team"]["role_bindings"]["reviewer"]["model"], "gemini-4-neon-high");
+    let tid_impl = c_impl["team"]["team_id"].as_str().unwrap().to_owned();
+    let done_impl = d.wait_team_status(&tid_impl, &["awaiting_integration"]).await;
+    let workers_impl = done_impl["workers"].as_array().unwrap();
+    assert!(
+        workers_impl.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == "gpt-6.3-astra"),
+        "P1 ③: implementer worker MUST run with Astra, got: {workers_impl:?}"
+    );
+    assert!(
+        workers_impl.iter().any(|wk| wk["role"] == "reviewer" && wk["model"] == "gemini-4-neon-high"),
+        "P1 ③: reviewer worker MUST run with Neon, got: {workers_impl:?}"
+    );
+    d.ok("v2.team.cancel", json!({ "team_id": tid_impl })).await;
+
+    d.stop().await;
+}

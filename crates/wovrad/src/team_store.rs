@@ -5193,8 +5193,10 @@ impl TeamStore {
         let now = now_wall_ms() as i64;
         let scrubbed = scrub(reason);
         self.write(|tx| {
-            let Ok(exec) = load_execution_in(tx, execution_id) else {
-                return Ok(None);
+            let exec = match load_execution_in(tx, execution_id) {
+                Ok(e) => e,
+                Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+                Err(e) => return Err(e),
             };
             if !expected_exec_statuses.contains(&exec.status.as_str()) {
                 return Ok(None);
