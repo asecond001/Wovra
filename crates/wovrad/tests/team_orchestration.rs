@@ -8744,3 +8744,192 @@ async fn round14_bare_post_as_explicit_rhs_and_prose_use_guard() {
 
     d.stop().await;
 }
+
+/// Round-15 regression test covering the unified single-pass slot-first parser end-to-end:
+/// - P1 #1: `use @astra for implementation, use @neon for review` AND single-role
+///   `use @astra for implementation` bind Astra (NEVER default Neon!) on actual spawned workers,
+///   symmetric with unregistered `@missing` blocking in `awaiting_auth`.
+/// - P1 #2: `build as implementer, verifier astra`, `use build as implementer, verifier astra`,
+///   `@build as implementer, verifier astra`, `use @build as implementer, verifier astra` block
+///   with ZERO workers/attempts BEFORE registering `build` (create + empty resume), and bind Astra
+///   on actual workers AFTER registering `build -> Astra`!
+/// - P2: Registering `sqlite -> Astra` and `main.go -> Astra` MUST NOT cause false
+///   `ERR_AMBIGUOUS_ROLE_BINDING` or hijack `use @neon to implement a parser that can use SQLite`,
+///   `use @neon to implement a parser that can use @main.go as input`, or
+///   `implement a parser that can use SQLite`!
+#[tokio::test(flavor = "multi_thread")]
+async fn round15_for_implementation_build_as_role_and_registered_prose_use() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    let mut d = w.start().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    // ------------------------------------------------------------------ P1 #1: `for implementation` (registered dual + single)
+    for (label, goal, exp_impl, exp_rev) in [
+        (
+            "for_impl_dual",
+            "use @astra for implementation, use @neon for review",
+            "gpt-6.3-astra",
+            Some("gemini-4-neon-high"),
+        ),
+        ("for_impl_single", "use @astra for implementation", "gpt-6.3-astra", None),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r15-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "P1 #1 ({label}): must pass preflight: {c}");
+        assert_eq!(c["team"]["role_bindings"]["implementer"]["model"], exp_impl);
+        if let Some(rm) = exp_rev {
+            assert_eq!(c["team"]["role_bindings"]["reviewer"]["model"], rm);
+        }
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        let workers = done["workers"].as_array().unwrap();
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == exp_impl),
+            "P1 #1 ({label}): actual implementer worker MUST use {exp_impl}, got: {workers:?}"
+        );
+        if let Some(rm) = exp_rev {
+            assert!(
+                workers.iter().any(|wk| wk["role"] == "reviewer" && wk["model"] == rm),
+                "P1 #1 ({label}): actual reviewer worker MUST use {rm}, got: {workers:?}"
+            );
+        }
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // ------------------------------------------------------------------ P1 #1/#2: Unregistered `for implementation` & `build as implementer`
+    let attempts_before: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal, expected_tok) in [
+        ("for_impl_missing", "use @missing for implementation, use @astra for review", "@missing"),
+        ("build_bare_as", "build as implementer, verifier astra", "build"),
+        ("build_use_bare_as", "use build as implementer, verifier astra", "build"),
+        ("build_at_as", "@build as implementer, verifier astra", "@build"),
+        ("build_use_at_as", "use @build as implementer, verifier astra", "@build"),
+    ] {
+        let c = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal })).await;
+        assert_eq!(c["preflight_ok"], false, "R15 blocked ({label}): create MUST block: {c}");
+        assert_eq!(c["team"]["status"], "awaiting_auth", "R15 blocked ({label}): MUST await auth: {c}");
+        assert!(c["workers"].as_array().is_some_and(|w| w.is_empty()));
+        assert!(c["team"]["role_bindings"].get("implementer").is_none());
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.iter().any(|slot| {
+                slot["role"] == "implementer"
+                    && slot["token"].as_str().is_some_and(|t| t.contains(expected_tok))
+            })),
+            "R15 blocked ({label}): expected (implementer, {expected_tok}) in {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(res["preflight_ok"], false, "R15 blocked ({label}): empty resume MUST stay blocked");
+        assert_eq!(res["team"]["status"], "awaiting_auth");
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "R15 blocked ({label}): ZERO executions allowed!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after, attempts_before,
+        "R15 unregistered slots MUST cause ZERO M1 attempts across create + empty resume!"
+    );
+
+    // Register `build -> Astra` and verify ALL 4 `build` variants now bind Astra cleanly!
+    d.ok(
+        "v2.aliases.set",
+        json!({ "alias": "build", "harness": "codex", "model_id": "gpt-6.3-astra", "effort": "high" }),
+    )
+    .await;
+    for (label, goal) in [
+        ("build_reg_bare", "build as implementer, verifier neon"),
+        ("build_reg_use_bare", "use build as implementer, verifier neon"),
+        ("build_reg_at", "@build as implementer, verifier neon"),
+        ("build_reg_use_at", "use @build as implementer, verifier neon"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r15-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "R15 build reg ({label}): must pass: {c}");
+        assert_eq!(c["team"]["role_bindings"]["implementer"]["model"], "gpt-6.3-astra");
+        assert_eq!(c["team"]["role_bindings"]["reviewer"]["model"], "gemini-4-neon-high");
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        let workers = done["workers"].as_array().unwrap();
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == "gpt-6.3-astra"),
+            "R15 build reg ({label}): actual implementer worker must be Astra, got: {workers:?}"
+        );
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // ------------------------------------------------------------------ P2: Registered `sqlite` & `main.go` aliases MUST NOT hijack prose `use`!
+    d.ok(
+        "v2.aliases.set",
+        json!({ "alias": "sqlite", "harness": "codex", "model_id": "gpt-6.3-astra", "effort": "high" }),
+    )
+    .await;
+    d.ok(
+        "v2.aliases.set",
+        json!({ "alias": "main.go", "harness": "codex", "model_id": "gpt-6.3-astra", "effort": "high" }),
+    )
+    .await;
+    for (label, goal) in [
+        ("reg_sqlite_with_neon", "use @neon to implement a parser that can use SQLite"),
+        ("reg_maingo_with_neon", "use @neon to implement a parser that can use @main.go as input"),
+        ("reg_sqlite_default_impl", "implement a parser that can use SQLite"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r15-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "R15 P2 ({label}): prose use MUST NOT fail/ambiguity: {c}");
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.is_empty()),
+            "R15 P2 ({label}): must have zero unresolved roles: {c}"
+        );
+        assert_eq!(
+            c["team"]["role_bindings"]["implementer"]["model"], "gemini-4-neon-high",
+            "R15 P2 ({label}): registered sqlite/main.go alias MUST NOT hijack implementer to Astra: {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        let workers = done["workers"].as_array().unwrap();
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == "gemini-4-neon-high"),
+            "R15 P2 ({label}): actual implementer worker MUST be Neon, got: {workers:?}"
+        );
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    d.stop().await;
+}
